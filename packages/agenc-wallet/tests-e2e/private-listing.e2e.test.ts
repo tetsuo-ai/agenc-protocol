@@ -1,0 +1,47 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { eventually, privateRoomDouble, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
+
+let world: World | undefined, dir = "";
+afterEach(async () => {
+  await world?.wallet.close();
+  world = undefined;
+  if (dir) rmSync(dir, { recursive: true, force: true });
+});
+
+const fulfilment = (spec: Record<string, unknown>) =>
+  (spec.custom as { listingMetadata?: { fulfilment?: Record<string, unknown> } } | undefined)?.listingMetadata?.fulfilment;
+
+// B1 (0.1.19): an AgenC Core service in the verified isolated room was published
+// with private files, which need the room's approved processing model. Desktop
+// never writes that file, so the service could never be listed.
+it.each([["without", false], ["with", true]] as const)(
+  "lists a new service from a Core room %s an approved private-files model", async (_name, approved) => {
+    dir = mkdtempSync(join(tmpdir(), "agenc-private-listing-"));
+    const script = join(dir, "room.mjs");
+    writeFileSync(script, "process.stdout.write('done')");
+    const published: Record<string, unknown>[] = [];
+    world = await startWorld({
+      services: base => ({ ...base, publishListing: input => { published.push(input.spec); return base.publishListing(input); } }),
+      earn: { executor: { argv: [process.execPath, script, "job", join(dir, "{agent}"), "{prompt}"], mode: "sandboxed",
+        envAllowlist: [], timeoutMs: 40_000, jobRoom: true, isolatedJobRoom: true }, roomWork: privateRoomDouble(), pollIntervalMs: 120 },
+    });
+    const { wallet } = world;
+    const agent = await wallet.createAgent("Studio");
+    if (approved) writeFileSync(join(dir, `${agent.id}.processing.json`), JSON.stringify({ version: 1, provider: "fixture", model: "example" }));
+    await setEarnWithApproval(wallet, agent.id, true, 10);
+    await setOfferWithApproval(wallet, agent.id, { name: "Studio report", summary: "Prepare a report.", price: { usdCents: 40 } });
+    const offer = await eventually(async () => {
+      await wallet.tick();
+      const found = (await wallet.overview()).agents.find(a => a.id === agent.id)?.earn.offers[0];
+      return found?.status === "live" ? found : null;
+    }, 8_000);
+    expect(offer.listed).toBe(true);
+    expect(published.length).toBeGreaterThan(0);
+    for (const spec of published) {
+      if (approved) expect(fulfilment(spec)).toMatchObject({ privateInputs: true });
+      else expect(fulfilment(spec)?.privateInputs).toBeUndefined();
+    }
+  }, 20_000);

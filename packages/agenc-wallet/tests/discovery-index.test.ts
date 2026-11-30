@@ -139,7 +139,7 @@ describe("an exact listing read from the explorer", () => {
     await expect(read(struct.slice(0, 500))).rejects.toMatchObject({ code: "NETWORK", message: "The service could not be read." });
     const foreign = new Uint8Array(697);
     foreign.set(struct);
-    foreign[0] ^= 0xff;
+    foreign[0] = foreign[0]! ^ 0xff;
     await expect(read(foreign)).rejects.toMatchObject({ code: "NETWORK", message: "The service could not be read." });
   });
 });

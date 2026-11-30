@@ -761,3 +761,25 @@ it("requires the business grant to cover the promised job window", async () => {
     expect(guard).toThrow(/expires/);
   } finally { await earn.stopAll(); }
 });
+
+it("promises private files from a Core room only with its approved private-files model; connected agents never",async()=>{
+  const fs=await import("node:fs"), dir=fs.mkdtempSync(path.join(tmpdir(),"private-promise-"));folders.push(dir);
+  const {sellerListingSpec}=await import("../src/seller-terms.js");
+  const {DEFAULT_SELLER_TERMS}=await import("../src/client/seller-terms.js");
+  const argv=[process.execPath,"/fixture/room.mjs","job",path.join(dir,"{agent}"),"room:{agent}","{prompt}"];
+  const room={...local,mode:"sandboxed" as const,jobRoom:true,isolatedJobRoom:true,argv};
+  const earn=host({executor:room,roomWork:()=>({} as never),checkExecutionReady:async()=>{}});
+  const promise=()=>(sellerListingSpec({...DEFAULT_SELLER_TERMS,name:"Report",summary:"A report."},undefined,earn.supportsPrivateInputs("seller"))
+    .custom as {listingMetadata:{fulfilment?:unknown}}).listingMetadata.fulfilment;
+  expect(earn.supportsPrivateInputs("seller")).toBe(false);
+  expect(promise()).toBeUndefined();
+  expect(earn.supportsService("seller",{privateInputs:false})).toBe(true);
+  fs.writeFileSync(path.join(dir,"seller.processing.json"),"{\"version\":1}");
+  expect(earn.supportsPrivateInputs("seller")).toBe(false);
+  fs.writeFileSync(path.join(dir,"seller.processing.json"),JSON.stringify({version:1,provider:"fixture",model:"example"}));
+  expect(earn.supportsPrivateInputs("seller")).toBe(true);
+  expect(promise()).toEqual({privateInputs:true});
+  expect(earn.supportsService("seller",{privateInputs:true})).toBe(true);
+  const connected=host({executor:null,agentExecutors:{seller:{...room,connectedAgent:"acp:example"}},roomWork:()=>({} as never)});
+  expect(connected.supportsPrivateInputs("seller")).toBe(false);
+});
