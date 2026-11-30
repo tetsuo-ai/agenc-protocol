@@ -19,6 +19,10 @@ First version. Not published.
   (`RpcBusyError`, network trouble). Sends and their status checks wait.
   Confirmations are polled every 2 s. Replaces `politeTransport`.
 
+- A listing send cancelled while it still waited for its turn at the limit
+  is known not to have left the wallet: its outcome is settled at once
+  instead of after its blockhash expires (`UnsentSends`).
+
 - `AgentView.balanceKnown` and `WalletOverview.main.balanceKnown` say
   whether a balance was ever read. Offline the wallet still shows the last
   figure it read; one it never read says 0, and these say that 0 is not

@@ -3,7 +3,16 @@
 // pauses every call before anything is asked again (0.1.20).
 import { describe, expect, it } from "vitest";
 import {
+  appendTransactionMessageInstruction,
+  createTransactionMessage,
+  generateKeyPairSigner,
   getAddressDecoder,
+  getBase64EncodedWireTransaction,
+  getSignatureFromTransaction,
+  pipe,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signTransactionMessageWithSigners,
   SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
   SolanaError,
   type RpcTransport,
@@ -290,3 +299,62 @@ describe("reading many accounts", () => {
   });
 });
 
+// W2 (0.1.20): a listing send cancelled while it waited for its turn at the limit never
+// left the wallet. Its outcome is known at once, not unknown until its blockhash expires.
+describe("a send that never left the wallet", () => {
+  async function signedTransfer() {
+    const signer = await generateKeyPairSigner();
+    const message = pipe(
+      createTransactionMessage({ version: 0 }),
+      (m) => setTransactionMessageFeePayerSigner(signer, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: "11111111111111111111111111111111" as never, lastValidBlockHeight: 100n }, m),
+      (m) => appendTransactionMessageInstruction({ programAddress: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", data: new Uint8Array([1]) } as never, m),
+    );
+    const tx = await signTransactionMessageWithSigners(message);
+    return { wire: getBase64EncodedWireTransaction(tx), signature: getSignatureFromTransaction(tx) };
+  }
+
+  function chainWith(answers: (method: string) => unknown) {
+    const methods: string[] = [];
+    const transport = (async (config: { payload: { id: unknown; method: string } }) => {
+      methods.push(config.payload.method);
+      const result = answers(config.payload.method);
+      if (result instanceof Error) throw result;
+      return { jsonrpc: "2.0", id: config.payload.id, result };
+    }) as unknown as RpcTransport;
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs: 60_000 });
+    const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport, limit });
+    return { chain, methods, rpc: chain.gpa as unknown as { sendTransaction(wire: string, config: object): { send(o: object): Promise<unknown> }; getBalance(a: string): { send(): Promise<unknown> } } };
+  }
+
+  it("is known never to have landed when it was cancelled before its turn", async () => {
+    let refuse = true;
+    const { chain, methods, rpc } = chainWith((method) => {
+      if (refuse) { refuse = false; return refused(429); }
+      return method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] } : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1 };
+    });
+    // A refusal: the connection pauses for a minute.
+    await expect(rpc.getBalance("11111111111111111111111111111111").send()).rejects.toBeTruthy();
+    const { wire, signature } = await signedTransfer();
+    const cancel = new AbortController();
+    const sending = rpc.sendTransaction(wire, { encoding: "base64" }).send({ abortSignal: cancel.signal });
+    setTimeout(() => cancel.abort(new DOMException("Listing transport timed out", "TimeoutError")), 20);
+    await expect(sending).rejects.toBeTruthy();
+    expect(methods).toEqual(["getBalance"]);
+    const receipt = { signature, lastValidBlockHeight: "100" };
+    expect(await chain.listingSendOutcome!(receipt)).toBe("failed");
+    expect(await chain.sendNeverLands!(receipt)).toBe(true);
+    // Answered from what the wallet knows: nothing was asked.
+    expect(methods).toEqual(["getBalance"]);
+  });
+
+  it("stays unknown once it was handed to the connection, until the chain says otherwise", async () => {
+    const { chain, methods, rpc } = chainWith((method) => method === "sendTransaction" ? new Error("socket hang up")
+      : method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] }
+      : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1, transactionCount: 1 });
+    const { wire, signature } = await signedTransfer();
+    await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({})).rejects.toBeTruthy();
+    expect(await chain.listingSendOutcome!({ signature, lastValidBlockHeight: "100" })).toBe("pending");
+    expect(methods).toEqual(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
+  });
+});

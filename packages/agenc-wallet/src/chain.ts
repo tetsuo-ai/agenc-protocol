@@ -11,7 +11,7 @@ import {
   address,
   createDefaultRpcTransport,
   createSolanaRpcFromTransport,
-  getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction,
+  getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction, getTransactionDecoder,
   type Address,
   type Blockhash,
   type Instruction,
@@ -246,17 +246,58 @@ const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "g
  * asked again here: the pause it starts holds every call back, and the
  * caller's next pass asks again.
  */
-export function limitedTransport(base: RpcTransport, limit: RpcLimit): RpcTransport {
+export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: UnsentSends): RpcTransport {
   return (async (config: Parameters<RpcTransport>[0]) => {
     const method = (config.payload as { method?: string }).method ?? "";
-    return limit.run(() => {
-      assertRpcAdmission(config);
-      return base(config);
-    }, { ...(config.signal && { signal: config.signal }), wait: SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
+    const signature = method === "sendTransaction" && unsent ? wireSignature(config.payload) : null;
+    let handed = false;
+    try {
+      return await limit.run(() => {
+        assertRpcAdmission(config);
+        handed = true;
+        if (signature !== null) unsent!.handed(signature);
+        return base(config);
+      }, { ...(config.signal && { signal: config.signal }), wait: SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
+    } catch (error) {
+      // Cancelled (a listing send's time ran out) or refused admission while it waited for
+      // its turn: this transaction never left the wallet.
+      if (signature !== null && !handed) unsent!.gaveUp(signature);
+      throw error;
+    }
   }) as RpcTransport;
 }
 
+/** The signature of the transaction a `sendTransaction` call carries, when it can be read. */
+function wireSignature(payload: unknown): string | null {
+  try {
+    const wire = (payload as { params?: unknown[] }).params?.[0];
+    if (typeof wire !== "string") return null;
+    return getSignatureFromTransaction(getTransactionDecoder().decode(Buffer.from(wire, "base64")));
+  } catch {
+    return null;
+  }
+}
 
+/**
+ * W2 (0.1.20): signed transactions whose send gave up while waiting for its turn at the
+ * limit, in this run, and never handed to the connection afterwards. Such a send has a
+ * known outcome at once (it cannot land) instead of an unknown one until its blockhash
+ * expires. Only this run's own sends: after a restart, the chain decides.
+ */
+export class UnsentSends {
+  readonly #unsent = new Set<string>();
+  gaveUp(signature: string): void {
+    this.#unsent.add(signature);
+    // A handful at most in practice; never a leak.
+    if (this.#unsent.size > 1_000) this.#unsent.delete(this.#unsent.values().next().value!);
+  }
+  handed(signature: string): void {
+    this.#unsent.delete(signature);
+  }
+  neverSent(signature: string): boolean {
+    return this.#unsent.has(signature);
+  }
+}
 
 export interface RpcChainOptions {
   network: Exclude<WalletNetwork, "sandbox">;
@@ -311,7 +352,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   }
   // One limit for every call on this connection, sends and their checks included.
   const limit = options.limit ?? new RpcLimit(rpcLimitFor(host, options.minRequestGapMs));
-  const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit);
+  const unsent = new UnsentSends();
+  const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit, unsent);
   const rpc = createSolanaRpcFromTransport(scopedRpcTransport(baseRpc));
   const fetchInfo = async (account: Address) => {
     const { value } = await rpc
@@ -366,6 +408,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     return first == null && last == null ? "expired" : outcome(last);
   }
   async function listingSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome> {
+    // It gave up before it was handed to the connection: it never left this wallet.
+    if (unsent.neverSent(receipt.signature)) return "failed";
     const outcome = await reviewSendOutcome(receipt);
     if (outcome !== "expired") return outcome;
     if (!(receipt.operation?.kind === "funding" && receipt.operation.decision)) return "failed";
@@ -378,7 +422,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     accountChanges: (account, before, until) => readChangePage(rpc, account, before, until),
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,
-    sendNeverLands: receipt => provenNeverLanded(rpc, receipt),
+    sendNeverLands: async receipt => unsent.neverSent(receipt.signature) || provenNeverLanded(rpc, receipt),
     async reviewDebit(signature, payer) {
       const tx = await rpc.getTransaction(signature as Signature, {
         commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
