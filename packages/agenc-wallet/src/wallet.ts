@@ -7551,13 +7551,15 @@ export class AgencWallet {
   }
 
   /**
-   * A service saved before 0.1.19 may promise private files that its room cannot take: no
-   * model is approved for them. It could then never be listed. Until it is listed, its
-   * description is made again the way a new one is, without that promise.
+   * A service saved before 0.1.19 may promise private files that its room cannot take only
+   * because no model is approved for them. It could then never be listed. Until it is listed,
+   * its description is made again the way a new one is, without that promise.
    */
   async #withoutUnservablePrivateFiles(agentId: string): Promise<void> {
     const agent = this.#agentRecord(agentId);
-    if (agent.earn.pendingListingSends?.length || this.#earn.supportsPrivateInputs(agentId)) return;
+    // Only the 0.1.18 case: the room takes private files but for its approved model. Any other
+    // cause (another room, a connected agent, own jobs only) may pass, and the promise must stay.
+    if (agent.earn.pendingListingSends?.length || !this.#earn.missingPrivateModel(agentId)) return;
     for (const offer of agentOffers(agent)) {
       if (offer.listed || offer.status === "awaiting_approval" || !this.#listingNeeds(offer).privateInputs) continue;
       const spec = this.#sellerSpec(agent, { name: offer.name, summary: offer.summary, ...storedTerms(offer) });

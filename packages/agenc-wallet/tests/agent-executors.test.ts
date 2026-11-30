@@ -772,6 +772,7 @@ it("promises private files from a Core room only with its approved private-files
   const promise=()=>(sellerListingSpec({...DEFAULT_SELLER_TERMS,name:"Report",summary:"A report."},undefined,earn.supportsPrivateInputs("seller"))
     .custom as {listingMetadata:{fulfilment?:unknown}}).listingMetadata.fulfilment;
   expect(earn.supportsPrivateInputs("seller")).toBe(false);
+  expect(earn.missingPrivateModel("seller")).toBe(true);
   expect(promise()).toBeUndefined();
   expect(earn.supportsService("seller",{privateInputs:false})).toBe(true);
   fs.writeFileSync(path.join(dir,"seller.processing.json"),"{\"version\":1}");
@@ -782,4 +783,7 @@ it("promises private files from a Core room only with its approved private-files
   expect(earn.supportsService("seller",{privateInputs:true})).toBe(true);
   const connected=host({executor:null,agentExecutors:{seller:{...room,connectedAgent:"acp:example"}},roomWork:()=>({} as never)});
   expect(connected.supportsPrivateInputs("seller")).toBe(false);
+  // Only the approved model was missing above; a connected agent is another cause.
+  expect(earn.missingPrivateModel("seller")).toBe(false);
+  expect(connected.missingPrivateModel("seller")).toBe(false);
 });

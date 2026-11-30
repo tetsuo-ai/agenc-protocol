@@ -78,3 +78,35 @@ it("lists a service saved with private files once its room has no approved model
   expect(fulfilment(published[0]!)).toMatchObject({ privateInputs: true });
   expect(fulfilment(published.at(-1)!)?.privateInputs).toBeUndefined();
 }, 20_000);
+
+// Round 2 (review 24): the rewrite above is only for the missing approved model. Any
+// other reason the room cannot take private files right now may pass, and the promise
+// the person made must still be there when it does.
+it("keeps the private-files promise of an unlisted service while a different room is selected", async () => {
+  dir = mkdtempSync(join(tmpdir(), "agenc-private-listing-"));
+  const script = join(dir, "room.mjs");
+  writeFileSync(script, "process.stdout.write('done')");
+  const published: Record<string, unknown>[] = [];
+  let selected: "core" | "claude-code" = "core";
+  world = await startWorld({
+    services: base => ({ ...base, publishListing: input => { published.push(input.spec); return base.publishListing(input); } }),
+    earn: { executor: { argv: [process.execPath, script, "job", join(dir, "{agent}"), "{prompt}"], mode: "sandboxed",
+      envAllowlist: [], timeoutMs: 40_000, jobRoom: true, isolatedJobRoom: true }, roomWork: privateRoomDouble(), pollIntervalMs: 120,
+      liveRoomState: () => ({ agent: selected, ready: true, coreCommand: null, generation: selected }) },
+  });
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Studio");
+  writeFileSync(join(dir, `${agent.id}.processing.json`), JSON.stringify({ version: 1, provider: "fixture", model: "example" }));
+  // Saved while taking jobs is off: wanted and not listed yet.
+  await setOfferWithApproval(wallet, agent.id, { name: "Studio report", summary: "Prepare a report.", price: { usdCents: 40 } });
+  selected = "claude-code";
+  for (let i = 0; i < 3; i++) await wallet.tick();
+  selected = "core";
+  await setEarnWithApproval(wallet, agent.id, true, 10);
+  await eventually(async () => {
+    await wallet.tick();
+    return (await wallet.overview()).agents.find(a => a.id === agent.id)?.earn.offers[0]?.status === "live";
+  }, 8_000);
+  expect(published.length).toBeGreaterThan(0);
+  for (const spec of published) expect(fulfilment(spec)).toMatchObject({ privateInputs: true });
+}, 20_000);

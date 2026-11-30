@@ -429,9 +429,24 @@ export class EarnHost {
    * without it every private job is refused, so the service must not promise them.
    */
   supportsPrivateInputs(agentId: string): boolean {
+    const executor = this.#privateRoom(agentId);
+    return executor !== null && privateProcessing(executor.argv,agentId) !== "unavailable";
+  }
+
+  /**
+   * Whether the only thing keeping this agent's room from taking private files is the
+   * missing approved model: every other part of {@link supportsPrivateInputs} holds.
+   */
+  missingPrivateModel(agentId: string): boolean {
+    const executor = this.#privateRoom(agentId);
+    return executor !== null && privateProcessing(executor.argv,agentId) === "unavailable";
+  }
+
+  /** The verified isolated room that could receive B's private file handoff, model aside. */
+  #privateRoom(agentId: string): EarnExecutor | null {
     const executor = this.executorFor(agentId);
     return executor?.jobRoom === true && executor.argv[2] !== "peer-job" && !this.connectedAgent(agentId) && executor?.isolatedJobRoom === true && executor.mode === "sandboxed" && !this.ownJobsOnly &&
-      this.#options.roomWork?.(agentId) !== undefined && privateProcessing(executor.argv,agentId) !== "unavailable";
+      this.#options.roomWork?.(agentId) !== undefined ? executor : null;
   }
 
   /** Whether only jobs from this wallet's own addresses are taken. */
