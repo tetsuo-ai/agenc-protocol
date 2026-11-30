@@ -9,6 +9,16 @@ and this package follows [Semantic Versioning](https://semver.org/).
 
 First version. Not published.
 
+- One limit for every Solana call of the wallet on its connection
+  (`RpcLimit`, `limitedTransport`): on AgenC's connection at most 1.5 calls
+  a second with a burst of 20, below its 2 a second with a burst of 30. A
+  refusal (429 or 503) pauses every call for 15 s, doubling on each refusal
+  that follows to 2 minutes; a refused call is not asked again by the
+  connection layer (the caller's next pass asks again), and a read made
+  while the pause has more than 10 s to go fails at once, unsent
+  (`RpcBusyError`, network trouble). Sends and their status checks wait.
+  Confirmations are polled every 2 s. Replaces `politeTransport`.
+
 - `AgentView.balanceKnown` and `WalletOverview.main.balanceKnown` say
   whether a balance was ever read. Offline the wallet still shows the last
   figure it read; one it never read says 0, and these say that 0 is not

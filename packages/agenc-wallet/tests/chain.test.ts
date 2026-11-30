@@ -1,6 +1,6 @@
 // How the wallet talks to a Solana endpoint that turns away anyone who asks
-// too fast: it keeps to the endpoint's pace, and waits out a "too many
-// requests" instead of failing what it was doing.
+// too fast: it keeps to the endpoint's pace, and after a "too many requests"
+// pauses every call before anything is asked again (0.1.20).
 import { describe, expect, it } from "vitest";
 import {
   getAddressDecoder,
@@ -9,7 +9,8 @@ import {
   type RpcTransport,
 } from "@solana/kit";
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
-import { createRpcChain, isNetworkTrouble, politeTransport } from "../src/chain.js";
+import { createRpcChain, isNetworkTrouble, limitedTransport } from "../src/chain.js";
+import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { WalletError } from "../src/errors.js";
 
 function refused(status: number, retryAfter?: string): SolanaError {
@@ -73,10 +74,15 @@ function setup(script: Array<number | "ok"> = []) {
   return { starts, base, options, call, run };
 }
 
+/** A limit on the stand-still clock of `setup`. */
+function limited(options: ReturnType<typeof setup>["options"], pace: Partial<ConstructorParameters<typeof RpcLimit>[0]> = {}) {
+  return new RpcLimit({ ratePerSecond: Infinity, burst: 1, now: options.now, sleep: options.sleep, ...pace });
+}
+
 describe("a paced endpoint", () => {
   it("starts requests a set time apart, in the order they were made", async () => {
     const { starts, base, options, call, run } = setup();
-    const transport = politeTransport(base, { minGapMs: 280, ...options });
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example", 280)));
 
     const answers = await run(Promise.all([1, 2, 3, 4].map((id) => call(transport, id))));
 
@@ -91,75 +97,119 @@ describe("a paced endpoint", () => {
 
   it("does not hold anything back when no pace is set", async () => {
     const { starts, base, options, call, run } = setup();
-    const transport = politeTransport(base, { minGapMs: 0, ...options });
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example")));
     await run(Promise.all([1, 2, 3].map((id) => call(transport, id))));
     expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
+  });
+
+  // W1 (0.1.20): AgenC's connection admits 2 calls a second with a burst of 30. The
+  // wallet sent its calls unpaced: 60 calls at once were 30 refusals.
+  it("keeps AgenC's connection to a burst of 20, then 1.5 calls a second", async () => {
+    const { starts, base, options, call, run } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
+    await run(Promise.all(Array.from({ length: 50 }, (_, id) => call(transport, id))));
+    const at = starts.map((entry) => entry.at);
+    expect(at.slice(0, 20).every((time) => time === 0)).toBe(true);
+    for (let i = 20; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeCloseTo(1000 / 1.5, 0);
+    // Under the connection's own limit at every moment: at most 30 + 2 a second.
+    for (const time of at) expect(at.filter((t) => t <= time).length).toBeLessThanOrEqual(30 + 2 * time / 1000 + 1e-9);
+  });
+
+  it("is the pace a connection gets from its host", () => {
+    expect(rpcLimitFor("marketplace.agenc.tech")).toEqual({ ratePerSecond: 1.5, burst: 20 });
+    expect(rpcLimitFor("api.mainnet-beta.solana.com").ratePerSecond).toBeCloseTo(1000 / 280);
+    expect(rpcLimitFor("rpc.example").ratePerSecond).toBe(Infinity);
+    expect(rpcLimitFor("marketplace.agenc.tech", 0).ratePerSecond).toBe(Infinity);
   });
 });
 
 describe("an endpoint that is too busy", () => {
-  it("is asked again after a growing wait, and the answer comes through", async () => {
-    const { starts, base, options, call, run } = setup([429, 429, 503, "ok"]);
-    const transport = politeTransport(base, { minGapMs: 0, ...options });
-
-    expect(await run(call(transport, 7))).toEqual({ result: 7 });
-
-    // 0.5 s, 1 s, then 2 s.
-    expect(starts.map((entry) => entry.at)).toEqual([0, 500, 1_500, 3_500]);
+  // W1 (0.1.20): a refused call was asked again up to six times (0.5 s, 1 s, 2 s...), and
+  // the layers above asked again too. Now nothing is asked again here, and the whole
+  // connection pauses: 15 s, doubling to 2 minutes.
+  it("is not asked again by this layer: the refusal goes to the caller, once", async () => {
+    const { starts, base, options, call, run } = setup([429]);
+    const transport = limitedTransport(base, limited(options));
+    const error = await run(call(transport, 7)).then(() => null, (cause: unknown) => cause);
+    expect(isNetworkTrouble(error)).toBe(true);
+    expect(starts).toEqual([{ id: 7, at: 0 }]);
   });
 
-  it("is given the time it asks for", async () => {
+  it("pauses everything 15 s after a refusal, doubling on each refusal that follows, up to 2 minutes", async () => {
+    const { starts, base, options, call, run } = setup([429, 429, 503, 429, 429, 429, "ok", 429]);
+    const limit = limited(options, { maxWaitMs: Infinity });
+    const transport = limitedTransport(base, limit);
+    for (let id = 1; id <= 8; id++) await run(call(transport, id)).catch(() => null);
+    expect(starts.map((entry) => entry.at)).toEqual([
+      0, 15_000, 45_000, 105_000, 225_000, 345_000, 465_000,
+      // An answer came between: the next refusal starts again at 15 s.
+      465_000,
+    ]);
+    expect(limit.pausedUntil).toBe(480_000);
+    expect(limit.counts).toMatchObject({ sent: 8, refused: 7, pauses: 7 });
+  });
+
+  it("is given the time it asks for, up to 2 minutes", async () => {
     const { starts, base, options, call, run } = setup();
     let first = true;
     const picky = (async (config: { payload: unknown }) => {
       if (first) {
         first = false;
-        throw refused(429, "3");
+        throw refused(429, "30");
       }
       return base(config as never);
     }) as unknown as RpcTransport;
-    const transport = politeTransport(picky, { minGapMs: 0, ...options });
-
-    await run(call(transport, 1));
-
-    expect(starts).toEqual([{ id: 1, at: 3_000 }]);
+    const transport = limitedTransport(picky, limited(options, { maxWaitMs: Infinity }));
+    await run(call(transport, 1)).catch(() => null);
+    await run(call(transport, 2));
+    expect(starts).toEqual([{ id: 2, at: 30_000 }]);
   });
 
-  it("makes every other request wait as well, so it is not asked ten times at once", async () => {
-    const { starts, base, options, call, run } = setup([429, "ok", "ok", "ok"]);
-    const transport = politeTransport(base, { minGapMs: 100, ...options });
-
-    await run(Promise.all([1, 2, 3].map((id) => call(transport, id))));
-
-    // The first try is refused at 0. Nothing else goes out before the wait is
-    // over, and then everything keeps its pace.
-    expect(starts[0]).toEqual({ id: 1, at: 0 });
-    for (const later of starts.slice(1)) expect(later.at).toBeGreaterThanOrEqual(500);
-    const times = starts.slice(1).map((entry) => entry.at).sort((a, b) => a - b);
-    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(100);
-    expect(times[2]! - times[1]!).toBeGreaterThanOrEqual(100);
-    expect(new Set(starts.slice(1).map((entry) => entry.id))).toEqual(new Set([1, 2, 3]));
+  it("makes every other call wait as well, then keeps the pace with an empty bucket", async () => {
+    const { starts, base, options, call, run } = setup([429]);
+    const transport = limitedTransport(base, limited(options, { ...rpcLimitFor("marketplace.agenc.tech"), maxWaitMs: Infinity }));
+    const results = await run(Promise.all([1, 2, 3, 4].map((id) => call(transport, id).catch(() => null))));
+    // The first is refused at 0 and not asked again. The other three were queued in the
+    // same burst; they already went out with it, so only calls made later wait.
+    expect(results[0]).toBeNull();
+    const later = await run(Promise.all([5, 6, 7].map((id) => call(transport, id))));
+    expect(later.map((answer) => answer.result)).toEqual([5, 6, 7]);
+    const times = starts.filter((entry) => (entry.id as number) >= 5).map((entry) => entry.at);
+    expect(times[0]).toBeGreaterThanOrEqual(15_000);
+    expect(times[1]! - times[0]!).toBeCloseTo(1000 / 1.5, 0);
+    expect(times[2]! - times[1]!).toBeCloseTo(1000 / 1.5, 0);
   });
 
-  it("gives up after a few tries and says why", async () => {
-    const { starts, base, options, call, run } = setup(Array.from({ length: 20 }, () => 429 as const));
-    const transport = politeTransport(base, { minGapMs: 0, retries: 3, ...options });
+  it("refuses at once, unsent, a read while a pause has more than 10 s to go; a send waits", async () => {
+    const { starts, base, options, run } = setup([429]);
+    const transport = limitedTransport(base, limited(options));
+    const ask = (id: number, method: string) => transport({ payload: { id, method } } as never) as Promise<{ result: number }>;
+    await run(ask(1, "getBalance")).catch(() => null);
+    const read = await run(ask(2, "getBalance")).then(() => null, (cause: unknown) => cause);
+    expect(read).toBeInstanceOf(RpcBusyError);
+    expect(isNetworkTrouble(read)).toBe(true);
+    expect(await run(ask(3, "sendTransaction"))).toEqual({ result: 3 });
+    expect(starts).toEqual([{ id: 1, at: 0 }, { id: 3, at: 15_000 }]);
+  });
 
-    const error = await run(call(transport, 1)).then(
-      () => null,
-      (cause: unknown) => cause,
-    );
-
-    expect(starts).toHaveLength(4);
-    expect(isNetworkTrouble(error)).toBe(true);
+  it("does not lengthen the pause for a refusal of a call sent before it began", async () => {
+    const { starts, base, options, call, run } = setup([429, 429, 429]);
+    const limit = limited(options, { maxWaitMs: Infinity });
+    const transport = limitedTransport(base, limit);
+    await run(Promise.all([1, 2, 3].map((id) => call(transport, id).catch(() => null))));
+    expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
+    expect(limit.pausedUntil).toBe(15_000);
+    expect(limit.counts.pauses).toBe(1);
   });
 
   it("passes a plain no straight through", async () => {
     for (const status of [400, 401, 403, 500]) {
       const { starts, base, options, call, run } = setup([status]);
-      const transport = politeTransport(base, { minGapMs: 0, ...options });
+      const limit = limited(options);
+      const transport = limitedTransport(base, limit);
       await expect(run(call(transport, 1))).rejects.toBeInstanceOf(SolanaError);
       expect(starts).toHaveLength(1);
+      expect(limit.pausedUntil).toBe(Number.NEGATIVE_INFINITY);
     }
   });
 });
@@ -239,3 +289,4 @@ describe("reading many accounts", () => {
     });
   });
 });
+

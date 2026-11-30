@@ -6,15 +6,12 @@ import { balanceChanges, workSimulationMessage } from "./work-simulation.js";
 // The one seam between the wallet and a Solana cluster. Everything above this
 // file asks for bytes, balances and a signing client; nothing above it knows
 // whether the cluster is mainnet over RPC or the in-process sandbox.
-import { setTimeout as delay } from "node:timers/promises";
 import {
   AccountRole,
   address,
   createDefaultRpcTransport,
   createSolanaRpcFromTransport,
   getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction,
-  isSolanaError,
-  SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
   type Address,
   type Blockhash,
   type Instruction,
@@ -50,7 +47,8 @@ import { readProtocolConfig } from "./market.js";
 import { reviewBlockhash } from "./review-blockhash.js";
 import { provenNeverLanded } from "./send-expiry.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
-import { assertRpcAdmission, abortableTransport, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
+import { RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
+import { assertRpcAdmission, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
@@ -209,30 +207,8 @@ export async function sendThroughTransport(
   return (await transport.sendAndConfirm(signed)).signature;
 }
 
-/**
- * The free public endpoints. They answer anyone, and turn away anyone who
- * asks too fast: 40 calls of one kind per 10 seconds per address.
- */
-const PUBLIC_RPC_HOSTS = new Set([
-  "api.mainnet-beta.solana.com",
-  "api.devnet.solana.com",
-  "api.testnet.solana.com",
-]);
-/** Time between two requests to a public endpoint, to stay under its limit. */
-const PUBLIC_RPC_MIN_GAP_MS = 280;
-/** How many times a request the endpoint was too busy for is asked again. */
-const BUSY_RETRIES = 6;
-
 /** The HTTP status an endpoint refused a request with, when that is what happened. */
-function refusedStatus(error: unknown): { status: number; retryAfterMs: number | null } | null {
-  if (!isSolanaError(error, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR)) return null;
-  const context = error.context as { statusCode?: number; headers?: Headers };
-  const seconds = Number(context.headers?.get?.("retry-after") ?? "");
-  return {
-    status: context.statusCode ?? 0,
-    retryAfterMs: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null,
-  };
-}
+export { refusedStatus } from "./rpc-limit.js";
 
 /**
  * True when a request failed because the network was busy, down or out of
@@ -241,6 +217,7 @@ function refusedStatus(error: unknown): { status: number; retryAfterMs: number |
 export function isNetworkTrouble(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 6; depth += 1) {
+    if (current instanceof RpcBusyError || current.name === "RpcBusyError") return true;
     const refused = refusedStatus(current);
     if (refused !== null && (refused.status === 429 || refused.status >= 500)) return true;
     if (
@@ -257,79 +234,43 @@ export function isNetworkTrouble(error: unknown): boolean {
 }
 
 /**
- * Wrap an RPC transport so it keeps to an endpoint's pace and waits out a
- * "too many requests" instead of failing.
- *
- *  - Requests start at least `minGapMs` apart, in the order they were made.
- *  - A request the endpoint was too busy for (429 or 503) is asked again, up
- *    to `retries` times, after the wait the endpoint names or a growing one.
- *    Every other request waits that out too, so a busy endpoint is not asked
- *    again by ten callers at once.
- *
- * Asking again is safe for everything this wallet sends: a refused request
- * was never looked at, and a signed transaction sent twice lands once.
+ * The calls of a send that must not give up because of the limit: the send
+ * itself and the reads that follow its outcome. Every other call may fail at
+ * once, unsent, when its turn is too far off.
  */
-export function politeTransport(
-  base: RpcTransport,
-  options: {
-    minGapMs: number;
-    retries?: number;
-    sleep?: (ms: number) => Promise<void>;
-    now?: () => number;
-    jitter?: () => number;
-  },
-): RpcTransport {
-  const sleep = (ms: number, signal?: AbortSignal) => options.sleep === undefined
-    ? delay(ms, undefined, signal === undefined ? {} : { signal })
-    : abortableTransport(signal, () => options.sleep!(ms));
-  const now = options.now ?? Date.now;
-  const jitter = options.jitter ?? Math.random;
-  const retries = options.retries ?? BUSY_RETRIES;
-  let nextStart = 0;
-  let quietUntil = 0;
+const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
-  async function turn(signal?: AbortSignal): Promise<void> {
-    for (;;) {
-      const at = Math.max(now(), nextStart, quietUntil);
-      nextStart = at + options.minGapMs;
-      const wait = at - now();
-      signal?.throwIfAborted();
-      if (wait > 0) await sleep(wait, signal);
-      // Somebody else may have been told to back off while this one waited.
-      if (now() >= quietUntil) return;
-    }
-  }
-
+/**
+ * Wrap an RPC transport so every call takes its turn from `limit`, the one
+ * limit of the wallet's connection (see rpc-limit.ts). A refused call is not
+ * asked again here: the pause it starts holds every call back, and the
+ * caller's next pass asks again.
+ */
+export function limitedTransport(base: RpcTransport, limit: RpcLimit): RpcTransport {
   return (async (config: Parameters<RpcTransport>[0]) => {
-    for (let attempt = 0; ; attempt += 1) {
-      await turn(config.signal);
-      config.signal?.throwIfAborted();
-      try {
-        assertRpcAdmission(config);
-        return await base(config);
-      } catch (error) {
-        const refused = refusedStatus(error);
-        const busy = refused !== null && (refused.status === 429 || refused.status === 503);
-        if (!busy || attempt >= retries) throw error;
-        const wait =
-          refused.retryAfterMs !== null
-            ? Math.min(refused.retryAfterMs, 30_000)
-            : Math.min(8_000, 500 * 2 ** attempt) + Math.floor(jitter() * 250);
-        quietUntil = Math.max(quietUntil, now() + wait);
-      }
-    }
+    const method = (config.payload as { method?: string }).method ?? "";
+    return limit.run(() => {
+      assertRpcAdmission(config);
+      return base(config);
+    }, { ...(config.signal && { signal: config.signal }), wait: SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
   }) as RpcTransport;
 }
+
+
 
 export interface RpcChainOptions {
   network: Exclude<WalletNetwork, "sandbox">;
   /** HTTP RPC endpoint. */
   rpcUrl: string;
   /**
-   * Least time between two requests, in milliseconds. Unset: paced for the
-   * free public endpoints, unpaced for any other.
+   * Least time between two requests, in milliseconds. Unset: AgenC's
+   * connection at 1.5 calls a second (a burst of 20), the free public
+   * endpoints one call every 280 ms, any other unpaced. Every connection
+   * pauses after a refusal.
    */
   minRequestGapMs?: number;
+  /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
+  limit?: RpcLimit;
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
@@ -341,6 +282,9 @@ export interface RpcChainOptions {
 
 /** What the network charges per signature. */
 export { BASE_FEE_LAMPORTS } from "./network-fee.js";
+
+/** Time between two confirmation polls of a send. */
+const CONFIRM_POLL_MS = 2_000;
 
 /** Compute-unit ceiling used whenever a priority fee is configured. */
 const PRICED_COMPUTE_UNIT_LIMIT = 250_000;
@@ -365,12 +309,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   } catch {
     throw new WalletError("BAD_REQUEST", "The network address is not a valid URL.");
   }
-  const baseRpc = options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl });
-  const rpc = createSolanaRpcFromTransport(
-    scopedRpcTransport(politeTransport(baseRpc, {
-      minGapMs: options.minRequestGapMs ?? (PUBLIC_RPC_HOSTS.has(host) ? PUBLIC_RPC_MIN_GAP_MS : 0),
-    })),
-  );
+  // One limit for every call on this connection, sends and their checks included.
+  const limit = options.limit ?? new RpcLimit(rpcLimitFor(host, options.minRequestGapMs));
+  const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit);
+  const rpc = createSolanaRpcFromTransport(scopedRpcTransport(baseRpc));
   const fetchInfo = async (account: Address) => {
     const { value } = await rpc
       .getAccountInfo(account, { commitment: "confirmed", encoding: "base64" })
@@ -378,12 +320,13 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     return value;
   };
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
-  const transport = operationTransport(scopedSendTransport(createRpcTransport({ rpc })));
+  // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
+  const transport = operationTransport(scopedSendTransport(createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS })));
   // Dispatch buyer decisions once, directly. Keep preflight enabled and poll
   // through the normal RPC. Neither the wallet nor the RPC should rebroadcast.
   const direct = createSolanaRpcFromTransport(scopedRpcTransport(baseRpc));
   const reviewTransport = scopedSendTransport({
-    ...createRpcTransport({ rpc: {
+    ...createRpcTransport({ pollIntervalMs: CONFIRM_POLL_MS, rpc: {
       getEpochInfo: rpc.getEpochInfo,
       getSignatureStatuses: rpc.getSignatureStatuses,
       getLatestBlockhash: rpc.getLatestBlockhash,
