@@ -45,3 +45,36 @@ it.each([["without", false], ["with", true]] as const)(
       else expect(fulfilment(spec)?.privateInputs).toBeUndefined();
     }
   }, 20_000);
+
+it("lists a service saved with private files once its room has no approved model for them", async () => {
+  dir = mkdtempSync(join(tmpdir(), "agenc-private-listing-"));
+  const script = join(dir, "room.mjs");
+  writeFileSync(script, "process.stdout.write('done')");
+  const published: Record<string, unknown>[] = [];
+  let slot = "";
+  world = await startWorld({
+    // The first publish finds the approved model gone, as on a 0.1.18 install whose
+    // saved service promised private files that Desktop never approved a model for.
+    services: base => ({ ...base, publishListing: input => {
+      published.push(input.spec);
+      if (published.length === 1) { rmSync(slot); throw new Error("publish interrupted"); }
+      return base.publishListing(input);
+    } }),
+    earn: { executor: { argv: [process.execPath, script, "job", join(dir, "{agent}"), "{prompt}"], mode: "sandboxed",
+      envAllowlist: [], timeoutMs: 40_000, jobRoom: true, isolatedJobRoom: true }, roomWork: privateRoomDouble(), pollIntervalMs: 120 },
+  });
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Studio");
+  slot = join(dir, `${agent.id}.processing.json`);
+  writeFileSync(slot, JSON.stringify({ version: 1, provider: "fixture", model: "example" }));
+  await setEarnWithApproval(wallet, agent.id, true, 10);
+  await setOfferWithApproval(wallet, agent.id, { name: "Studio report", summary: "Prepare a report.", price: { usdCents: 40 } });
+  const offer = await eventually(async () => {
+    await wallet.tick();
+    const found = (await wallet.overview()).agents.find(a => a.id === agent.id)?.earn.offers[0];
+    return found?.status === "live" ? found : null;
+  }, 8_000);
+  expect(offer.listed).toBe(true);
+  expect(fulfilment(published[0]!)).toMatchObject({ privateInputs: true });
+  expect(fulfilment(published.at(-1)!)?.privateInputs).toBeUndefined();
+}, 20_000);

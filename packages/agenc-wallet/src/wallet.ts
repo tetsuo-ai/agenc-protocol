@@ -7483,6 +7483,7 @@ export class AgencWallet {
           const interrupted = () => shutdown || signal.aborted || this.#agentRecord(agentId).earn.pendingListingSends?.some(
             ({ operation }) => !pendingOffers.has(fundedOfferId(operation) ?? ""),
           );
+          if (!shutdown) await this.#withoutUnservablePrivateFiles(agentId);
           const agent = this.#agentRecord(agentId);
           if (agentOffers(agent).length && this.#earn.connectedAgent(agentId) && !shutdown) {
             try { await this.#freshRate(true); await this.#marketFeeBps(); }
@@ -7534,6 +7535,32 @@ export class AgencWallet {
         return false;
       }
     });
+  }
+
+  /**
+   * A service saved before 0.1.19 may promise private files that its room cannot take: no
+   * model is approved for them. It could then never be listed. Until it is listed, its
+   * description is made again the way a new one is, without that promise.
+   */
+  async #withoutUnservablePrivateFiles(agentId: string): Promise<void> {
+    const agent = this.#agentRecord(agentId);
+    if (agent.earn.pendingListingSends?.length || this.#earn.supportsPrivateInputs(agentId)) return;
+    for (const offer of agentOffers(agent)) {
+      if (offer.listed || offer.status === "awaiting_approval" || !this.#listingNeeds(offer).privateInputs) continue;
+      const spec = this.#sellerSpec(agent, { name: offer.name, summary: offer.summary, ...storedTerms(offer) });
+      if (this.#listingNeeds({ ...offer, spec }).privateInputs) continue;
+      const hash = await jobSpecHash(spec);
+      this.#patchOffer(agentId, offer.id, (entry) => {
+        if (entry.listed || entry.specHashHex !== offer.specHashHex) return;
+        entry.spec = spec;
+        entry.specHashHex = hash.hex;
+        entry.specUri = null;
+        entry.lastCheckAt = null;
+        entry.refused = null;
+        delete entry.reconciledForLive;
+      });
+      this.#log(`offer ${agentId}: ${offer.id} no longer promises private files`);
+    }
   }
 
   /** A failed step: say so when a person has to act, otherwise try again later. */
