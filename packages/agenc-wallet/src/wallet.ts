@@ -329,9 +329,14 @@ const OFFER_CHECK_RETRY_MS = 60_000;
  * For this long after a listing is created or its check is first asked, the check's result
  * is also read between housekeeping passes: it usually passes within seconds, and a
  * once-a-minute pass left a passed service off offer for up to 90 seconds. Only the result
- * is read there (a few Solana reads, at most every OFFER_GATE_READ_MS per service), so it
- * stays far below the AgenC connection's 120 weighted calls a minute. The check is still
- * asked at most every OFFER_CHECK_RETRY_MS.
+ * is read there: one service, of any agent, at most every OFFER_GATE_READ_MS for the whole
+ * wallet. A read costs 1 call (the cluster time) plus 2 for the marketplace's own moderator
+ * and 3 for each other registered one (the moderators themselves are read at most every
+ * OFFER_MODERATORS_TTL_MS). With 2 other registered moderators that is 9 calls a read, so
+ * at most 54 a minute however many agents and services wait (measured in
+ * offer-check-pace.e2e.test.ts), against the AgenC connection's 120 weighted calls a minute.
+ * A passed check adds one read of the listing. The check is still asked at most every
+ * OFFER_CHECK_RETRY_MS.
  */
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
@@ -643,10 +648,10 @@ export class AgencWallet {
   #timer: ReturnType<typeof setInterval> | null = null;
   /** Quick reads of a fresh safety check between housekeeping passes. */
   #checkTimer: ReturnType<typeof setInterval> | null = null;
-  readonly #checkPasses = new Set<string>();
-  /** When the fast reads last read each service's check result, and each agent's (wallet clock). */
+  /** When the fast reads last read each service's check result, and any at all (wallet clock). */
   readonly #gateReadAt = new Map<string, number>();
-  readonly #agentGateReadAt = new Map<string, number>();
+  #lastGateReadAt = Number.NEGATIVE_INFINITY;
+  #gateReading = false;
   /** The moderators the fast reads use, read at most every OFFER_MODERATORS_TTL_MS. */
   #moderators: { at: number; value: ListingModerators } | null = null;
   #ticking: Promise<void> | null = null;
@@ -8235,18 +8240,24 @@ export class AgencWallet {
   #readFreshChecks(): void {
     if (this.#closed || this.#ticking !== null || this.#store.state.businessRecovery?.requiresConsent) return;
     const now = this.#now();
+    // One quick read at a time for the whole wallet, at most every OFFER_GATE_READ_MS: the
+    // marketplace connection's limit is per caller, not per agent.
+    if (this.#gateReading || now - this.#lastGateReadAt < OFFER_GATE_READ_MS) return;
+    const lastRead = (offer: OfferRecord) => this.#gateReadAt.get(offer.id) ?? Number.NEGATIVE_INFINITY;
+    let next: { agentId: string; offer: OfferRecord } | undefined;
     for (const agent of Object.values(this.#store.state.agents)) {
-      if (this.#checkPasses.has(agent.id) || now - (this.#agentGateReadAt.get(agent.id) ?? Number.NEGATIVE_INFINITY) < OFFER_GATE_READ_MS) continue;
-      const lastRead = (offer: OfferRecord) => this.#gateReadAt.get(offer.id) ?? Number.NEGATIVE_INFINITY;
-      const [next] = agentOffers(agent).filter((offer) => offer.wanted && offer.status === "being_checked" && offer.listed &&
-        offer.listing !== null && offer.checkFastUntil !== undefined && now < offer.checkFastUntil)
-        .sort((a, b) => lastRead(a) - lastRead(b));
-      if (next === undefined) continue;
-      this.#agentGateReadAt.set(agent.id, now);
-      this.#gateReadAt.set(next.id, now);
-      this.#checkPasses.add(agent.id);
-      void this.#readGate(agent.id, next).finally(() => this.#checkPasses.delete(agent.id));
+      for (const offer of agentOffers(agent)) {
+        if (!offer.wanted || offer.status !== "being_checked" || !offer.listed || offer.listing === null ||
+            offer.checkFastUntil === undefined || now >= offer.checkFastUntil) continue;
+        // Never read first, then the one read longest ago, of any agent; ties keep the order found.
+        if (next === undefined || lastRead(offer) < lastRead(next.offer)) next = { agentId: agent.id, offer };
+      }
     }
+    if (next === undefined) return;
+    this.#lastGateReadAt = now;
+    this.#gateReadAt.set(next.offer.id, now);
+    this.#gateReading = true;
+    void this.#readGate(next.agentId, next.offer).finally(() => { this.#gateReading = false; });
   }
 
   async #readGate(agentId: string, offer: OfferRecord): Promise<void> {
@@ -8273,7 +8284,8 @@ export class AgencWallet {
             account.specUri !== (latest.specUri ?? null) || latest.pendingDeliverySecs !== undefined ||
             !sameChainTerms(account, { ...storedTerms(latest), deliverySecs: Number(account.defaultDeadlineSecs) })) return;
         this.#patchOffer(agentId, offer.id, (entry) => {
-          if (entry.status !== "being_checked" || entry.specHashHex !== offer.specHashHex) return;
+          // Turned off while the listing was read: the pass that follows pauses it, never live first.
+          if (!entry.wanted || entry.status !== "being_checked" || entry.specHashHex !== offer.specHashHex) return;
           entry.status = "live";
           entry.error = null;
           delete entry.fundingConfirmed;

@@ -1,5 +1,5 @@
-import { getAddressDecoder } from "@solana/kit";
-import { getListingModerationDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
+import { getAddressDecoder, lamports } from "@solana/kit";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, findModerationAttestorPda, getListingModerationDiscriminatorBytes, getModerationAttestorEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Chain } from "../src/chain.js";
 import { WalletError } from "../src/errors.js";
@@ -246,4 +246,114 @@ it("reads at most one service of an agent every 10 seconds: 4 new services, 2 ex
   for (let i = 0; i < 9; i++) await step(current);
   await eventually(async () => Object.values(await statuses(wallet, agentId)).every((status) => status === "live"), 5_000);
   expect(seen.calls - passed).toBeLessThanOrEqual(60 * 45 / 60);
+}, 120_000);
+
+// Round 4 (review 28): the quick read's settle rechecked the service before reading the
+// listing back, but not after. A person who took it off offer during that read saw it live.
+it("never shows a service live that was taken off offer while its quick read was reading the listing", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  let hold: Promise<void> | null = null, release = () => {}, held = () => {};
+  const reading = new Promise<void>((resolve) => { held = resolve; });
+  const seen = { asks: 0, hidden: true };
+  let listingAddress = "";
+  world = await startWorld({
+    earn: EARN,
+    chain: chain => new Proxy(chain, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      if (key !== "readAccountInfo") return value.bind(target);
+      return async (address: string, ...rest: unknown[]) => {
+        if (hold && address === listingAddress) { held(); await hold; }
+        const info = await (value as (...a: unknown[]) => ReturnType<Chain["readAccountInfo"]>).apply(target, [address, ...rest]);
+        return seen.hidden && info !== null && MODERATION.every((byte, i) => info.data[i] === byte) ? null : info;
+      };
+    } }),
+    services: base => ({ ...base, attestListing: input => { seen.asks++; return base.attestListing(input); } }),
+  });
+  const current = { clock: world.clock };
+  const { wallet } = world;
+  const agentId = (await wallet.createAgent("Worker")).id;
+  await setEarnWithApproval(wallet, agentId, true, 10);
+  await setOfferWithApproval(wallet, agentId, SERVICE);
+  await eventually(async () => { await wallet.tick(); return seen.asks === 1 && (await offer(wallet, agentId)).status === "being_checked"; });
+  const { id, listing } = await offer(wallet, agentId);
+  listingAddress = listing!;
+  const shown: string[] = [];
+  wallet.on((event) => { if (event.type === "overview") void offer(wallet, agentId).then((o) => shown.push(o.status)); });
+  wallet.start(600_000);
+  await wallet.tick();
+  // The check passed; the quick read finds it and holds on reading the listing back.
+  hold = new Promise<void>((resolve) => { release = resolve; });
+  seen.hidden = false;
+  current.clock.now += 5_000;
+  vi.advanceTimersByTime(5_000);
+  await reading;
+  const off = wallet.setOffer(agentId, null, id);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  hold = null;
+  release();
+  await off;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(shown).not.toContain("live");
+  expect(await offer(wallet, agentId)).toMatchObject({ status: "paused", wanted: false });
+}, 60_000);
+
+// Round 4 (review 28): the quick-read budget was per agent, so several agents together
+// still went over the AgenC connection's 120 calls a minute. It is now one read every
+// 10 seconds for the whole wallet.
+it("keeps the quick reads of 2 agents' new services within 60 Solana calls a minute, with 2 registered moderators", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const seen = { asks: 0, calls: 0, hidden: true };
+  const moderators = [extraModerator(0), extraModerator(1)];
+  world = await startWorld({
+    earn: EARN,
+    chain: chain => new Proxy(chain, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        seen.calls++;
+        const result = (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (key !== "readAccountInfo") return result;
+        return (result as ReturnType<Chain["readAccountInfo"]>).then(info =>
+          seen.hidden && info !== null && MODERATION.every((byte, i) => info.data[i] === byte) ? null : info);
+      };
+    } }),
+    services: base => ({ ...base,
+      trustedModerators: async () => [...await base.trustedModerators(), ...moderators],
+      attestListing: input => { seen.asks++; return base.attestListing(input); } }),
+  });
+  // Both are registered attestors, not exiting: each quick read also reads their records.
+  for (const moderator of moderators) {
+    const [pda, bump] = await findModerationAttestorPda({ attestor: moderator });
+    const data = getModerationAttestorEncoder().encode({ attestor: moderator, assignedBy: moderator, assignedAt: 1n, bump,
+      bondLamports: 0n, registeredAt: 1n, exitAt: 0n, reserved: new Uint8Array(8) });
+    world.sandbox.market.svm.setAccount({ address: pda, data: data as Uint8Array, executable: false, lamports: lamports(10_000_000n),
+      programAddress: AGENC_COORDINATION_PROGRAM_ADDRESS, space: BigInt(data.length) });
+  }
+  const { wallet } = world;
+  const agents: string[] = [];
+  for (const name of ["Writer", "Painter"]) {
+    const agentId = (await wallet.createAgent(name)).id;
+    agents.push(agentId);
+    await setEarnWithApproval(wallet, agentId, true, 10);
+    for (const service of ["Line", "Card"]) await setOfferWithApproval(wallet, agentId, { ...SERVICE, name: `${service} ${name}` });
+  }
+  const all = async () => (await Promise.all(agents.map((agentId) => statuses(wallet, agentId)))).flatMap(Object.values);
+  await eventually(async () => {
+    await wallet.tick();
+    return seen.asks === 4 && (await all()).every((status) => status === "being_checked");
+  });
+  const current = { clock: world.clock };
+  wallet.start(600_000);
+  await wallet.tick();
+  const start = current.clock.now;
+  const before = seen.calls;
+  while (current.clock.now - start < 60_000) await step(current);
+  const minute = seen.calls - before;
+  expect(minute).toBeGreaterThan(0);
+  expect(minute).toBeLessThanOrEqual(60);
+  // The checks pass: each service of both agents goes on offer from the quick reads.
+  seen.hidden = false;
+  for (let i = 0; i < 9; i++) await step(current);
+  await eventually(async () => (await all()).every((status) => status === "live"), 5_000);
 }, 120_000);
