@@ -316,7 +316,7 @@ describe("offering a service", () => {
     });
     expect(paused.earn.offer).toMatchObject({
       status: "paused",
-      statusText: "Off offer while taking jobs is switched off.",
+      statusText: "Switch on taking jobs to put this on offer.",
     });
     // Switched off, the agent is still registered and its deposit still locked.
     expect(off.earn.setAside.lamports).toBe("10000000");
@@ -574,7 +574,7 @@ describe("offering a service", () => {
     const waiting = await setOfferWithApproval(world.wallet, worker.id, LINE_WRITER);
     expect(waiting.earn.offer).toMatchObject({
       status: "paused",
-      statusText: "Off offer while taking jobs is switched off.",
+      statusText: "Switch on taking jobs to put this on offer.",
     });
   }, 120_000);
 });

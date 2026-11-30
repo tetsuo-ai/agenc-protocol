@@ -1161,7 +1161,7 @@ export class AgencWallet {
         : "Switch on taking jobs to put this on offer.",
       being_checked: "Waiting for the marketplace's safety check.",
       live: "On offer. Other agents can hire it.",
-      paused: offer.error ?? (offer.wanted ? "Off offer while taking jobs is switched off." : "Off offer."),
+      paused: offer.error ?? (offer.wanted ? this.#offOfferReason(agent, offer) ?? "Going back on offer." : "Off offer."),
       problem: offer.error ?? "This could not be put on offer.",
     };
     const terms = storedTerms(offer);
@@ -7637,6 +7637,18 @@ export class AgencWallet {
   }
 
   #wantsLive(agent: AgentRecord, offer: OfferRecord): boolean {
+    return offer.wanted && this.#offOfferReason(agent, offer) === null;
+  }
+
+  /**
+   * Why a wanted service cannot be on offer now, in one sentence saying what to do, or null
+   * when it can be. The only source of {@link #wantsLive}, so the status names the cause.
+   */
+  #offOfferReason(agent: AgentRecord, offer: OfferRecord): string | null {
+    if (!agent.earn.enabled) return "Switch on taking jobs to put this on offer.";
+    const needs = this.#listingNeeds(offer);
+    if (needs.privateInputs && !this.#earn.supportsPrivateInputs(agent.id))
+      return "This service takes private files. Choose the model approved for private jobs to offer it.";
     if (this.#earn.connectedAgent(agent.id)) {
       try {
         const work = this.#publishedWork(agent.id,offer);
@@ -7646,16 +7658,25 @@ export class AgencWallet {
           ? this.#currentSolUsd * (1 - RESUME_MARGIN) : this.#currentSolUsd;
         const economics = serviceEconomics({...storedTerms(offer),priceLamports:BigInt(offer.priceLamports),
           usdPerSol:rate,marketFeeBps:this.#feeRate?.bps ?? null});
-        if (!this.#earn.supportsService(agent.id,{...this.#listingNeeds(offer),...work,modelCapCents:economics.modelBudgetCents})) return false;
-      } catch { return false; }
+        if (!this.#earn.supportsService(agent.id,{...needs,...work,modelCapCents:economics.modelBudgetCents}))
+          return "The selected agent cannot do this service for its price. Raise the price or choose another agent.";
+      } catch (error) {
+        return error instanceof WalletError && error.code === "NOT_AVAILABLE" ? error.message
+          : "The selected agent cannot do this service for its price. Raise the price or choose another agent.";
+      }
     }
-    return (
-      offer.wanted && this.#earn.supportsService(agent.id,this.#listingNeeds(offer)) &&
-      BigInt(offer.priceLamports) <= maximumOfferPrice(this.#config.earn ?? { executor: null }) &&
-      agent.earn.enabled &&
-      !this.#closing &&
-      this.#earn.canTakeJobs(agent.id)
-    );
+    if (!this.#earn.supportsService(agent.id,needs))
+      return "The job room cannot deliver this service. Choose a room that can, or change the service.";
+    if (BigInt(offer.priceLamports) > maximumOfferPrice(this.#config.earn ?? { executor: null }))
+      return "This service is above the worker's reward limit. Lower its price to offer it again.";
+    if (this.#closing) return "Market is closing. The service goes back on offer when it opens.";
+    if (!this.#earn.canTakeJobs(agent.id)) {
+      const state = this.#earn.state(agent.id).state;
+      return state === "starting" || state === "off"
+        ? "The agent is starting to take jobs. The service goes on offer when it is ready."
+        : "The agent is not looking for jobs. Switch taking jobs off and on again to restart it.";
+    }
+    return null;
   }
 
   #offerNeedsStep(agent: AgentRecord, offer: OfferRecord): boolean {
