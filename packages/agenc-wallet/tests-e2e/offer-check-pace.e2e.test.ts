@@ -1,3 +1,4 @@
+import { getAddressDecoder } from "@solana/kit";
 import { getListingModerationDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Chain } from "../src/chain.js";
@@ -152,4 +153,97 @@ it("still waits the payment settle window before asking again", async () => {
   await wallet.tick();
   expect(asks).toBe(2);
   expect((await offer(wallet, agentId)).status).toBe("live");
+}, 120_000);
+
+// Round 3 (review 25): a service whose check passed was left being checked while a sibling
+// service's step kept failing, and the quick reads ran a full pass every 5 seconds. The
+// quick reads had no budget across services and moderators either.
+
+/** Fake trusted moderators the marketplace's services may name besides its own. */
+const extraModerator = (i: number) => {
+  const bytes = new Uint8Array(32);
+  bytes[0] = 200 + i;
+  return getAddressDecoder().decode(bytes);
+};
+
+async function store(names: string[], options: { brokenName?: string; extraModerators?: number } = {}) {
+  const seen = { asks: 0, calls: 0, hidden: true };
+  world = await startWorld({
+    earn: EARN,
+    chain: chain => new Proxy(chain, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        seen.calls++;
+        const result = (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (key !== "readAccountInfo") return result;
+        return (result as ReturnType<Chain["readAccountInfo"]>).then(info =>
+          seen.hidden && info !== null && MODERATION.every((byte, i) => info.data[i] === byte) ? null : info);
+      };
+    } }),
+    services: base => ({ ...base,
+      trustedModerators: async () => [...await base.trustedModerators(),
+        ...Array.from({ length: options.extraModerators ?? 0 }, (_, i) => extraModerator(i))],
+      publishListing: input => options.brokenName && JSON.stringify(input.spec).includes(options.brokenName)
+        ? Promise.reject(new Error("The description host is not answering.")) : base.publishListing(input),
+      attestListing: input => { seen.asks++; return base.attestListing(input); } }),
+  });
+  const { wallet } = world;
+  const agentId = (await wallet.createAgent("Worker")).id;
+  await setEarnWithApproval(wallet, agentId, true, 10);
+  for (const name of names) await setOfferWithApproval(wallet, agentId, { ...SERVICE, name });
+  await eventually(async () => {
+    await wallet.tick();
+    const offers = (await wallet.overview()).agents.find((agent) => agent.id === agentId)!.earn.offers;
+    return seen.asks === names.length && offers.filter((o) => o.status === "being_checked").length === names.length;
+  });
+  return { wallet, clock: world.clock, agentId, seen };
+}
+
+const statuses = async (wallet: AgencWallet, agentId: string) =>
+  Object.fromEntries((await wallet.overview()).agents.find((agent) => agent.id === agentId)!.earn.offers.map((o) => [o.name, o.status]));
+
+it("puts a checked service on offer within 10 seconds while a sibling service's step keeps failing", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const current = await store(["Line Writer"], { brokenName: "Broken Writer" });
+  const { wallet, agentId, seen } = current;
+  // A second service whose description never publishes: every pass ends with it unsettled,
+  // so the first one is marked done for that pass and no later pass takes its step.
+  await setOfferWithApproval(wallet, agentId, { ...SERVICE, name: "Broken Writer" });
+  for (let i = 0; i < 2; i++) await wallet.tick();
+  expect(await statuses(wallet, agentId)).toMatchObject({ "Line Writer": "being_checked" });
+  wallet.start(600_000);
+  await wallet.tick();
+  const before = seen.calls;
+  seen.hidden = false;
+  await step(current);
+  await step(current);
+  await eventually(async () => (await statuses(wallet, agentId))["Line Writer"] === "live", 5_000);
+  // No listing pass ran: a quick read and one read of the listing.
+  expect(seen.calls - before).toBeLessThanOrEqual(10);
+  // Settled: nothing more is read between passes.
+  const after = seen.calls;
+  for (let i = 0; i < 4; i++) await step(current);
+  expect(seen.calls).toBe(after);
+}, 60_000);
+
+it("reads at most one service of an agent every 10 seconds: 4 new services, 2 extra moderators", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const names = ["Line Writer", "Poem Writer", "Joke Writer", "Card Writer"];
+  const current = await store(names, { extraModerators: 2 });
+  const { wallet, agentId, seen } = current;
+  wallet.start(600_000);
+  await wallet.tick();
+  const start = current.clock.now;
+  const before = seen.calls;
+  while (current.clock.now - start < 60_000) await step(current);
+  const minute = seen.calls - before;
+  expect(minute).toBeGreaterThan(0);
+  expect(minute).toBeLessThanOrEqual(60);
+  // The checks pass: every service goes on offer from the quick reads, one every 10 seconds.
+  seen.hidden = false;
+  const passed = seen.calls;
+  for (let i = 0; i < 9; i++) await step(current);
+  await eventually(async () => Object.values(await statuses(wallet, agentId)).every((status) => status === "live"), 5_000);
+  expect(seen.calls - passed).toBeLessThanOrEqual(60 * 45 / 60);
 }, 120_000);

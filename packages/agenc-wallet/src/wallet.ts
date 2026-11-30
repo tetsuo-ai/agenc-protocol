@@ -130,6 +130,8 @@ import {
   DEFAULT_REVIEW_WINDOW_SECS,
   FEE_HEADROOM_LAMPORTS,
   findListingGate,
+  candidateModerators,
+  type ListingModerators,
   findTaskGate,
   hireLanded,
   inspectJob,
@@ -334,6 +336,7 @@ const OFFER_CHECK_RETRY_MS = 60_000;
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
 const OFFER_GATE_READ_MS = 10_000;
+const OFFER_MODERATORS_TTL_MS = 60_000;
 /** Steps one housekeeping pass may take for one offer (create, update, switch, check). */
 const OFFER_STEPS_PER_PASS = 4;
 /**
@@ -641,8 +644,11 @@ export class AgencWallet {
   /** Quick reads of a fresh safety check between housekeeping passes. */
   #checkTimer: ReturnType<typeof setInterval> | null = null;
   readonly #checkPasses = new Set<string>();
-  /** When the fast reads last read each service's check result (wallet clock). */
+  /** When the fast reads last read each service's check result, and each agent's (wallet clock). */
   readonly #gateReadAt = new Map<string, number>();
+  readonly #agentGateReadAt = new Map<string, number>();
+  /** The moderators the fast reads use, read at most every OFFER_MODERATORS_TTL_MS. */
+  #moderators: { at: number; value: ListingModerators } | null = null;
   #ticking: Promise<void> | null = null;
   #closed = false;
   #closePromise: Promise<void> | null = null;
@@ -8221,37 +8227,63 @@ export class AgencWallet {
 
   /**
    * Between housekeeping passes, read whether the safety check of a service just listed or
-   * just sent to the check has passed: only that record, at most every OFFER_GATE_READ_MS
-   * per service. Once it has, one listing pass puts the service on offer.
+   * just sent to the check has passed: only that record, for at most one service per agent
+   * every OFFER_GATE_READ_MS (the one read longest ago first), with the moderators read at
+   * most every OFFER_MODERATORS_TTL_MS. A service whose check passed is settled on offer
+   * there, so a sibling service whose step keeps failing cannot hold it back.
    */
   #readFreshChecks(): void {
     if (this.#closed || this.#ticking !== null || this.#store.state.businessRecovery?.requiresConsent) return;
     const now = this.#now();
     for (const agent of Object.values(this.#store.state.agents)) {
-      if (this.#checkPasses.has(agent.id)) continue;
-      const due = agentOffers(agent).filter((offer) => offer.wanted && offer.status === "being_checked" && offer.listed &&
-        offer.listing !== null && offer.checkFastUntil !== undefined && now < offer.checkFastUntil &&
-        now - (this.#gateReadAt.get(offer.id) ?? Number.NEGATIVE_INFINITY) >= OFFER_GATE_READ_MS);
-      if (due.length === 0) continue;
+      if (this.#checkPasses.has(agent.id) || now - (this.#agentGateReadAt.get(agent.id) ?? Number.NEGATIVE_INFINITY) < OFFER_GATE_READ_MS) continue;
+      const lastRead = (offer: OfferRecord) => this.#gateReadAt.get(offer.id) ?? Number.NEGATIVE_INFINITY;
+      const [next] = agentOffers(agent).filter((offer) => offer.wanted && offer.status === "being_checked" && offer.listed &&
+        offer.listing !== null && offer.checkFastUntil !== undefined && now < offer.checkFastUntil)
+        .sort((a, b) => lastRead(a) - lastRead(b));
+      if (next === undefined) continue;
+      this.#agentGateReadAt.set(agent.id, now);
+      this.#gateReadAt.set(next.id, now);
       this.#checkPasses.add(agent.id);
-      void this.#readGates(agent.id, due).finally(() => this.#checkPasses.delete(agent.id));
+      void this.#readGate(agent.id, next).finally(() => this.#checkPasses.delete(agent.id));
     }
   }
 
-  async #readGates(agentId: string, offers: OfferRecord[]): Promise<void> {
+  async #readGate(agentId: string, offer: OfferRecord): Promise<void> {
     const providerAgent = await this.#earn.marketplaceAgent(agentId).catch(() => null);
-    if (providerAgent === null) return;
-    for (const offer of offers) {
-      if (this.#closed) return;
-      this.#gateReadAt.set(offer.id, this.#now());
+    if (providerAgent === null || this.#closed) return;
+    const listing = offer.listing as Address;
+    try {
+      const cached = this.#moderators;
+      const moderators = cached !== null && this.#now() - cached.at < OFFER_MODERATORS_TTL_MS ? cached.value
+        : (this.#moderators = { at: this.#now(), value: await candidateModerators(this.#chain, this.#services) }).value;
       const gate = await findListingGate(this.#chain, this.#services, {
-        listing: offer.listing as Address, specHash: values.hexToBytes(offer.specHashHex), providerAgent,
-      }).catch((error) => { this.#log(`offer ${agentId}: check read: ${describeError(error)}`); return null; });
-      if (gate !== null) {
-        this.#gateReadAt.delete(offer.id);
-        await this.#advanceOffer(agentId);
-        return;
-      }
+        listing, specHash: values.hexToBytes(offer.specHashHex), providerAgent }, moderators);
+      if (gate === null) return;
+      await this.#lock(`offer:${agentId}`, async () => {
+        if (this.#closed) return;
+        const agent = this.#agentRecord(agentId);
+        const latest = agentOffers(agent).find((entry) => entry.id === offer.id);
+        // Only the service whose check was read, as it was, with nothing of it still being sent.
+        if (!latest || latest.status !== "being_checked" || latest.listing !== listing || latest.specHashHex !== offer.specHashHex ||
+            !this.#wantsLive(agent, latest) || agent.earn.pendingListingSends?.length) return;
+        const account = await readListing(this.#chain, listing);
+        if (account === null || Number(account.state) !== LISTING_STATE_ACTIVE ||
+            values.bytesToHex(new Uint8Array(account.specHash)) !== latest.specHashHex || account.price !== BigInt(latest.priceLamports) ||
+            account.specUri !== (latest.specUri ?? null) || latest.pendingDeliverySecs !== undefined ||
+            !sameChainTerms(account, { ...storedTerms(latest), deliverySecs: Number(account.defaultDeadlineSecs) })) return;
+        this.#patchOffer(agentId, offer.id, (entry) => {
+          if (entry.status !== "being_checked" || entry.specHashHex !== offer.specHashHex) return;
+          entry.status = "live";
+          entry.error = null;
+          delete entry.fundingConfirmed;
+          delete entry.checkFastUntil;
+          delete entry.stepBlocked;
+        });
+        this.#emit({ type: "overview" });
+      });
+    } catch (error) {
+      this.#log(`offer ${agentId}: check read: ${describeError(error)}`);
     }
   }
 

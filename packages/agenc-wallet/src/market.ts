@@ -299,10 +299,13 @@ function recordIsUsable(
   );
 }
 
-async function candidateModerators(
+/** The marketplace's moderation root and the approvers whose records count, as read once. */
+export type ListingModerators = { root: ModerationRoot; candidates: Address[] };
+
+export async function candidateModerators(
   chain: Chain,
   services: MarketServices,
-): Promise<{ root: ModerationRoot; candidates: Address[] }> {
+): Promise<ListingModerators> {
   const root = await readModerationRoot(chain);
   const trusted = await services.trustedModerators();
   const candidates = [root.authority, ...trusted.filter((entry) => entry !== root.authority)];
@@ -329,8 +332,10 @@ export async function findListingGate(
   chain: Chain,
   services: MarketServices,
   terms: Pick<ListingTerms, "listing" | "specHash" | "providerAgent">,
+  /** Moderators read a moment ago, so repeated reads skip the root's account. */
+  moderators?: ListingModerators,
 ): Promise<GateAccounts | null> {
-  const { root, candidates } = await candidateModerators(chain, services);
+  const { root, candidates } = moderators ?? await candidateModerators(chain, services);
   if (!root.enabled) return { moderator: root.authority, moderatorIsAttestor: false };
   const nowSecs = await chain.clusterTime();
   for (const moderator of candidates) {
