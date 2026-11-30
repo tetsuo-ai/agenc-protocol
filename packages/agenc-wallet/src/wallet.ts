@@ -324,12 +324,16 @@ function checkOfferDelivery(seconds: number | undefined): void {
 /** The marketplace's safety check is asked at most this often per service. */
 const OFFER_CHECK_RETRY_MS = 60_000;
 /**
- * For this long after a listing is created or its check is first asked, the result is
- * read (and the check asked again) this often instead: the check usually passes within
- * seconds, and a once-a-minute pass left a passed service off offer for up to 90 seconds.
+ * For this long after a listing is created or its check is first asked, the check's result
+ * is also read between housekeeping passes: it usually passes within seconds, and a
+ * once-a-minute pass left a passed service off offer for up to 90 seconds. Only the result
+ * is read there (a few Solana reads, at most every OFFER_GATE_READ_MS per service), so it
+ * stays far below the AgenC connection's 120 weighted calls a minute. The check is still
+ * asked at most every OFFER_CHECK_RETRY_MS.
  */
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
+const OFFER_GATE_READ_MS = 10_000;
 /** Steps one housekeeping pass may take for one offer (create, update, switch, check). */
 const OFFER_STEPS_PER_PASS = 4;
 /**
@@ -637,6 +641,8 @@ export class AgencWallet {
   /** Quick reads of a fresh safety check between housekeeping passes. */
   #checkTimer: ReturnType<typeof setInterval> | null = null;
   readonly #checkPasses = new Set<string>();
+  /** When the fast reads last read each service's check result (wallet clock). */
+  readonly #gateReadAt = new Map<string, number>();
   #ticking: Promise<void> | null = null;
   #closed = false;
   #closePromise: Promise<void> | null = null;
@@ -7973,9 +7979,8 @@ export class AgencWallet {
     if (offer.refused !== null) return settle("problem", offer.refused);
     const now = this.#now();
     const paidAt = offer.approvalAttemptAt ?? null;
-    const retryMs = offer.checkFastUntil !== undefined && now < offer.checkFastUntil ? OFFER_CHECK_FAST_MS : OFFER_CHECK_RETRY_MS;
     if (
-      (offer.lastCheckAt !== null && now - offer.lastCheckAt < retryMs) ||
+      (offer.lastCheckAt !== null && now - offer.lastCheckAt < OFFER_CHECK_RETRY_MS) ||
       // A payment for the check that was already sent may still be landing.
       (paidAt !== null && now - paidAt < APPROVAL_SETTLE_MS)
     ) {
@@ -8215,18 +8220,38 @@ export class AgencWallet {
   }
 
   /**
-   * Between housekeeping passes, take the next listing step of each agent whose service
-   * was just listed or just sent to the safety check, so it goes on offer within seconds
-   * of passing.
+   * Between housekeeping passes, read whether the safety check of a service just listed or
+   * just sent to the check has passed: only that record, at most every OFFER_GATE_READ_MS
+   * per service. Once it has, one listing pass puts the service on offer.
    */
   #readFreshChecks(): void {
     if (this.#closed || this.#ticking !== null || this.#store.state.businessRecovery?.requiresConsent) return;
     const now = this.#now();
     for (const agent of Object.values(this.#store.state.agents)) {
-      if (this.#checkPasses.has(agent.id) || !agentOffers(agent).some((offer) => offer.wanted && offer.status !== "live" &&
-          offer.status !== "awaiting_approval" && offer.checkFastUntil !== undefined && now < offer.checkFastUntil)) continue;
+      if (this.#checkPasses.has(agent.id)) continue;
+      const due = agentOffers(agent).filter((offer) => offer.wanted && offer.status === "being_checked" && offer.listed &&
+        offer.listing !== null && offer.checkFastUntil !== undefined && now < offer.checkFastUntil &&
+        now - (this.#gateReadAt.get(offer.id) ?? Number.NEGATIVE_INFINITY) >= OFFER_GATE_READ_MS);
+      if (due.length === 0) continue;
       this.#checkPasses.add(agent.id);
-      void this.#advanceOffer(agent.id).finally(() => this.#checkPasses.delete(agent.id));
+      void this.#readGates(agent.id, due).finally(() => this.#checkPasses.delete(agent.id));
+    }
+  }
+
+  async #readGates(agentId: string, offers: OfferRecord[]): Promise<void> {
+    const providerAgent = await this.#earn.marketplaceAgent(agentId).catch(() => null);
+    if (providerAgent === null) return;
+    for (const offer of offers) {
+      if (this.#closed) return;
+      this.#gateReadAt.set(offer.id, this.#now());
+      const gate = await findListingGate(this.#chain, this.#services, {
+        listing: offer.listing as Address, specHash: values.hexToBytes(offer.specHashHex), providerAgent,
+      }).catch((error) => { this.#log(`offer ${agentId}: check read: ${describeError(error)}`); return null; });
+      if (gate !== null) {
+        this.#gateReadAt.delete(offer.id);
+        await this.#advanceOffer(agentId);
+        return;
+      }
     }
   }
 

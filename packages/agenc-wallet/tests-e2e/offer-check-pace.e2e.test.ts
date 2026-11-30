@@ -1,19 +1,25 @@
+import { getListingModerationDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
+import type { Chain } from "../src/chain.js";
 import { WalletError } from "../src/errors.js";
 import type { AgencWallet } from "../src/wallet.js";
 import { eventually, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
 
 // B3 (0.1.19): the safety check passed within seconds on mainnet, but the service went
-// on offer 40 to 90 seconds later: the result was read once a minute. It is now read
-// every 5 seconds for the first 2 minutes after the listing is created or the check is
-// first asked, and every 60 seconds after that.
+// on offer 40 to 90 seconds later: the result was read once a minute. For 2 minutes after
+// the listing is created or the check is first asked, the result alone is now also read
+// between housekeeping passes, at most every 10 seconds. Round 2 (review 24): those reads
+// stay far below the AgenC connection's 120 calls a minute, and the check is still asked
+// at most once a minute.
 
 const EARN = {
   executor: { argv: [process.execPath, "-e", "process.stdout.write('done')", "{prompt}"], mode: "sandboxed" as const,
     envAllowlist: [], timeoutMs: 30_000 },
-  pollIntervalMs: 150,
+  // The job finder's own reads stay out of the counts.
+  pollIntervalMs: 600_000,
 };
 const SERVICE = { name: "Line Writer", summary: "One friendly line about anything you name.", price: { usdCents: 30 } };
+const MODERATION = getListingModerationDiscriminatorBytes();
 
 let world: World | undefined;
 afterEach(async () => {
@@ -22,73 +28,103 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-/** A checker that has not seen the new listing yet answers with a temporary failure. */
-async function offering(failures: number) {
-  let asks = 0;
-  world = await startWorld({ earn: EARN, services: base => ({ ...base, attestListing: input => {
-    asks++;
-    if (asks <= failures) return Promise.reject(new WalletError("NETWORK", "The checker has not seen this listing yet."));
-    return base.attestListing(input);
-  } }) });
-  const agent = await world.wallet.createAgent("Worker");
-  return { wallet: world.wallet, clock: world.clock, agentId: agent.id, asks: () => asks };
+/**
+ * One agent with one new service. `hidden` keeps the check's record out of sight, as
+ * while the marketplace's checker has not written it yet; `calls` counts every Solana call.
+ */
+async function offering(options: { failAsks?: boolean } = {}) {
+  const seen = { asks: [] as number[], calls: 0, hidden: true };
+  world = await startWorld({
+    earn: EARN,
+    chain: chain => new Proxy(chain, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        seen.calls++;
+        const result = (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (key !== "readAccountInfo") return result;
+        return (result as ReturnType<Chain["readAccountInfo"]>).then(info =>
+          seen.hidden && info !== null && MODERATION.every((byte, i) => info.data[i] === byte) ? null : info);
+      };
+    } }),
+    services: base => ({ ...base, attestListing: input => {
+      seen.asks.push(world!.clock.now);
+      return options.failAsks ? Promise.reject(new WalletError("NETWORK", "The checker has not seen this listing yet."))
+        : base.attestListing(input);
+    } }),
+  });
+  const { wallet, clock } = world;
+  const agentId = (await wallet.createAgent("Worker")).id;
+  await setEarnWithApproval(wallet, agentId, true, 10);
+  await setOfferWithApproval(wallet, agentId, SERVICE);
+  await eventually(async () => { await wallet.tick(); return seen.asks.length === 1 && (await offer(wallet, agentId)).status === "being_checked"; });
+  return { wallet, clock, agentId, seen };
 }
 
 const offer = async (wallet: AgencWallet, agentId: string) =>
   (await wallet.overview()).agents.find((agent) => agent.id === agentId)!.earn.offers[0]!;
 
-it("asks again and reads the result 5 seconds after a new listing's first check, not a minute", async () => {
-  const { wallet, clock, agentId, asks } = await offering(1);
-  await setEarnWithApproval(wallet, agentId, true, 10);
-  await setOfferWithApproval(wallet, agentId, SERVICE);
-  await eventually(async () => { await wallet.tick(); return asks() === 1 && (await offer(wallet, agentId)).status === "being_checked"; });
-  clock.now += 4_000;
+/** Move the wallet clock and the fake timers on by 5 seconds, then let the fast read finish. */
+async function step(current: { clock: { now: number } }) {
+  current.clock.now += 5_000;
+  vi.advanceTimersByTime(5_000);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+}
+
+it("puts a service on offer within 10 seconds of its check passing, between housekeeping passes", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const current = await offering();
+  const { wallet, agentId, seen } = current;
+  // Housekeeping is far off: only the quick reads can notice the check.
+  wallet.start(600_000);
   await wallet.tick();
-  expect(asks()).toBe(1);
-  clock.now += 1_000;
-  await wallet.tick();
-  expect(asks()).toBe(2);
-  expect((await offer(wallet, agentId)).status).toBe("live");
+  for (let i = 0; i < 3; i++) await step(current);
+  expect((await offer(wallet, agentId)).status).toBe("being_checked");
+  seen.hidden = false;
+  await step(current);
+  await step(current);
+  await eventually(async () => (await offer(wallet, agentId)).status === "live", 5_000);
+  // Read only: the check was not asked again.
+  expect(seen.asks).toHaveLength(1);
 }, 60_000);
 
-it("backs off to once a minute 2 minutes after the check was first asked", async () => {
-  const { wallet, clock, agentId, asks } = await offering(Number.MAX_SAFE_INTEGER);
-  await setEarnWithApproval(wallet, agentId, true, 10);
-  await setOfferWithApproval(wallet, agentId, SERVICE);
-  await eventually(async () => { await wallet.tick(); return asks() === 1; });
-  const times: number[] = [clock.now];
-  const start = clock.now;
-  let seen = 1;
-  while (clock.now - start < 5 * 60_000) {
-    clock.now += 5_000;
-    await wallet.tick();
-    if (asks() > seen) { seen = asks(); times.push(clock.now); }
+it("reads the check at most every 10 seconds, at most 60 Solana calls a minute, for one new service", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const current = await offering();
+  const { wallet, agentId, seen } = current;
+  wallet.start(600_000);
+  await wallet.tick();
+  const start = current.clock.now;
+  const perMinute = [0, 0];
+  while (current.clock.now - start < 2 * 60_000) {
+    const before = seen.calls;
+    await step(current);
+    perMinute[current.clock.now - start <= 60_000 ? 0 : 1]! += seen.calls - before;
   }
-  const gaps = times.slice(1).map((at, i) => at - times[i]!);
-  // Every 5 seconds inside the window, then every 60 seconds.
-  expect(gaps.filter((_, i) => times[i + 1]! - start <= 2 * 60_000).every((gap) => gap === 5_000)).toBe(true);
-  expect(gaps.filter((_, i) => times[i]! - start >= 2 * 60_000).every((gap) => gap === 60_000)).toBe(true);
-  expect(gaps.filter((gap) => gap === 60_000).length).toBeGreaterThanOrEqual(2);
+  expect(perMinute[0]).toBeGreaterThan(0);
+  expect(perMinute[0]).toBeLessThanOrEqual(60);
+  expect(perMinute[1]).toBeLessThanOrEqual(60);
+  expect(seen.asks).toHaveLength(1);
+  // After the window nothing reads between passes.
+  const after = seen.calls;
+  for (let i = 0; i < 4; i++) await step(current);
+  expect(seen.calls).toBe(after);
   expect((await offer(wallet, agentId)).status).toBe("being_checked");
 }, 120_000);
 
-it("reads a fresh check on a 5-second timer between the once-a-minute housekeeping passes", async () => {
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-  const { wallet, clock, agentId, asks } = await offering(1);
-  await setEarnWithApproval(wallet, agentId, true, 10);
-  await setOfferWithApproval(wallet, agentId, SERVICE);
-  await eventually(async () => { await wallet.tick(); return asks() === 1 && (await offer(wallet, agentId)).status === "being_checked"; });
-  wallet.start();
-  // start() runs one pass at once; let it finish so only the timers move on.
-  await wallet.tick();
-  clock.now += 5_000;
-  // The housekeeping timer (60 seconds) does not fire; the quick-read timer does.
-  vi.advanceTimersByTime(5_000);
-  await eventually(async () => (await offer(wallet, agentId)).status === "live", 10_000);
-  expect(asks()).toBe(2);
-}, 60_000);
+it("asks the check again at most once a minute, inside the quick window too", async () => {
+  const { wallet, clock, seen } = await offering({ failAsks: true });
+  const start = clock.now;
+  while (clock.now - start < 5 * 60_000) {
+    clock.now += 5_000;
+    await wallet.tick();
+  }
+  const gaps = seen.asks.slice(1).map((at, i) => at - seen.asks[i]!);
+  expect(gaps.length).toBeGreaterThanOrEqual(4);
+  expect(gaps.every((gap) => gap === 60_000)).toBe(true);
+}, 120_000);
 
-it("still waits the payment settle window before asking again inside the quick window", async () => {
+it("still waits the payment settle window before asking again", async () => {
   let asks = 0, drop = false;
   world = await startWorld({ earn: EARN,
     // The first payment for the check is lost on its way, as a broadcast can be.
