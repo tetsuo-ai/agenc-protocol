@@ -82,6 +82,11 @@ export interface OfferRecord {
    * payment that may still be on its way is not made a second time.
    */
   approvalAttemptAt?: number | null;
+  /**
+   * Until when the safety check's result is read every few seconds: the first
+   * minutes after the listing was created or the check was first asked.
+   */
+  checkFastUntil?: number;
   /** Completed intent during an interrupted pass. Cleared after the full pass. */
   reconciledForLive?: boolean;
   /**

@@ -323,6 +323,13 @@ function checkOfferDelivery(seconds: number | undefined): void {
 }
 /** The marketplace's safety check is asked at most this often per service. */
 const OFFER_CHECK_RETRY_MS = 60_000;
+/**
+ * For this long after a listing is created or its check is first asked, the result is
+ * read (and the check asked again) this often instead: the check usually passes within
+ * seconds, and a once-a-minute pass left a passed service off offer for up to 90 seconds.
+ */
+const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
+const OFFER_CHECK_FAST_MS = 5_000;
 /** Steps one housekeeping pass may take for one offer (create, update, switch, check). */
 const OFFER_STEPS_PER_PASS = 4;
 /**
@@ -627,6 +634,9 @@ export class AgencWallet {
     { reviewDeadlineAt: number; attemptAt: number | null; turnDown: JobRecord["turnDown"] }
   >();
   #timer: ReturnType<typeof setInterval> | null = null;
+  /** Quick reads of a fresh safety check between housekeeping passes. */
+  #checkTimer: ReturnType<typeof setInterval> | null = null;
+  readonly #checkPasses = new Set<string>();
   #ticking: Promise<void> | null = null;
   #closed = false;
   #closePromise: Promise<void> | null = null;
@@ -7786,7 +7796,7 @@ export class AgencWallet {
       if (offer.status !== "awaiting_approval" && (offer.status !== status || offer.error !== error || (status === "live" && offer.fundingConfirmed))) {
         this.#patchOffer(agentId, offerId, (entry) => {
           entry.status = status;
-          if (status === "live") delete entry.fundingConfirmed;
+          if (status === "live") { delete entry.fundingConfirmed; delete entry.checkFastUntil; }
           entry.error = error;
           delete entry.stepBlocked;
         });
@@ -7844,6 +7854,7 @@ export class AgencWallet {
           specHash: values.hexToBytes(offer.specHashHex), specUri,
           priceLamports: BigInt(offer.priceLamports), deliverySecs: offer.pendingDeliverySecs ?? offer.deliverySecs, terms: storedTerms(offer),
         }, admit));
+      this.#patchOffer(agentId, offerId, (entry) => { entry.checkFastUntil = this.#now() + OFFER_CHECK_FAST_WINDOW_MS; });
       this.#dropBalances();
       this.#emit({ type: "overview" });
       this.#emit({ type: "activity" });
@@ -7960,14 +7971,17 @@ export class AgencWallet {
     if (offer.refused !== null) return settle("problem", offer.refused);
     const now = this.#now();
     const paidAt = offer.approvalAttemptAt ?? null;
+    const retryMs = offer.checkFastUntil !== undefined && now < offer.checkFastUntil ? OFFER_CHECK_FAST_MS : OFFER_CHECK_RETRY_MS;
     if (
-      (offer.lastCheckAt !== null && now - offer.lastCheckAt < OFFER_CHECK_RETRY_MS) ||
+      (offer.lastCheckAt !== null && now - offer.lastCheckAt < retryMs) ||
       // A payment for the check that was already sent may still be landing.
       (paidAt !== null && now - paidAt < APPROVAL_SETTLE_MS)
     ) {
       return settle("being_checked");
     }
     this.#patchOffer(agentId, offerId, (entry) => {
+      // The first ask for these words starts the window of quick reads.
+      if (entry.lastCheckAt === null) entry.checkFastUntil = now + OFFER_CHECK_FAST_WINDOW_MS;
       entry.lastCheckAt = now;
       entry.status = "being_checked";
       entry.error = null;
@@ -8194,6 +8208,24 @@ export class AgencWallet {
       void this.tick();
     }, intervalMs ?? 60_000);
     this.#timer.unref?.();
+    this.#checkTimer = setInterval(() => this.#readFreshChecks(), OFFER_CHECK_FAST_MS);
+    this.#checkTimer.unref?.();
+  }
+
+  /**
+   * Between housekeeping passes, take the next listing step of each agent whose service
+   * was just listed or just sent to the safety check, so it goes on offer within seconds
+   * of passing.
+   */
+  #readFreshChecks(): void {
+    if (this.#closed || this.#ticking !== null || this.#store.state.businessRecovery?.requiresConsent) return;
+    const now = this.#now();
+    for (const agent of Object.values(this.#store.state.agents)) {
+      if (this.#checkPasses.has(agent.id) || !agentOffers(agent).some((offer) => offer.wanted && offer.status !== "live" &&
+          offer.status !== "awaiting_approval" && offer.checkFastUntil !== undefined && now < offer.checkFastUntil)) continue;
+      this.#checkPasses.add(agent.id);
+      void this.#advanceOffer(agent.id).finally(() => this.#checkPasses.delete(agent.id));
+    }
   }
 
   /** Stop timers and earning loops and release the folder lock. */
@@ -8209,6 +8241,8 @@ export class AgencWallet {
   async #finishClose(): Promise<void> {
     if (this.#timer !== null) clearInterval(this.#timer);
     this.#timer = null;
+    if (this.#checkTimer !== null) clearInterval(this.#checkTimer);
+    this.#checkTimer = null;
     await this.#earn.stopAll();
     if (this.#ticking !== null) await this.#ticking.catch(() => undefined);
     // Cancellation reaches the transports first. Join their wallet continuations
