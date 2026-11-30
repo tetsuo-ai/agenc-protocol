@@ -82,8 +82,11 @@ function explorerTerms(listing: Record<string, unknown>, terms: Record<string, u
   try {
     if (typeof listing.accountData !== "string") throw new Error("Missing listing bytes");
     const bytes = Buffer.from(listing.accountData, "base64");
+    // Listing accounts are allocated for the longest fields, so the encoded struct may end
+    // before the account does (697 bytes on mainnet, often 544 of them used). The spare
+    // space is ignored; the discriminator and a complete decode are still required.
     const [account, end] = getServiceListingDecoder().read(bytes, 0);
-    if (end !== bytes.length || !getServiceListingDiscriminatorBytes().every((byte, i) => bytes[i] === byte)) {
+    if (end > bytes.length || !getServiceListingDiscriminatorBytes().every((byte, i) => bytes[i] === byte)) {
       throw new Error("Invalid listing account");
     }
     return {

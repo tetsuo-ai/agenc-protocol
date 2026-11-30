@@ -104,3 +104,42 @@ describe("the hosted discovery index", () => {
     expect(asked).toEqual([1, 2, 2]);
   });
 });
+
+describe("an exact listing read from the explorer", () => {
+  const pda = id(11), provider = id(12), authority = id(13);
+  const specUri = "https://agenc.ag/specs/" + "a".repeat(135 - "https://agenc.ag/specs/".length);
+  const fields = {
+    name: "Translator", category: "writing", tags: ["english"], provider, authority, state: "Active", price: "5000", priceMint: null,
+    specHash: "cd".repeat(32), specUri, openJobs: 0, maxOpenJobs: 4,
+    totalHires: "1", version: "1", createdAt: "10", updatedAt: "20",
+  };
+  const struct = getServiceListingEncoder().encode({
+    ...fields, name: values.encodeListingName(fields.name), category: values.encodeListingCategory(fields.category),
+    tags: values.encodeListingTags(fields.tags), state: ListingState.Active, providerAgent: provider, listingId: new Uint8Array(32),
+    specHash: Buffer.from(fields.specHash, "hex"), price: 5000n, defaultDeadlineSecs: 3600n,
+    requiredCapabilities: 1n, operator: authority, operatorFeeBps: 0, ratingCount: 0, totalRating: 0n,
+    totalHires: 1n, version: 1n, createdAt: 10n, updatedAt: 20n, reserved: new Uint8Array(32), bump: 1,
+  });
+  const read = (account: Uint8Array) => createHostedServices({ fetchImpl: async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === `/api/explorer/listings/${pda}`) return Response.json({ success: true, listing: {
+      pda, decoded: fields, accountData: Buffer.from(account).toString("base64"), metadataValid: true, metadataIssues: [] } });
+    if (path === `/listings/${pda}/agent-card.json`) return Response.json({ id: pda, providerAgent: provider, hireability: { hireable: true } });
+    return Response.json({ items: [{ ...fields, state: 0, pda, providerAgent: provider, priceLamports: "5000" }], total: 1 });
+  } }).listServices({ listing: pda, state: "active" });
+
+  it("accepts the spare space of a 697-byte account whose listing ends at 544 bytes", async () => {
+    expect(struct.length).toBe(544);
+    const account = new Uint8Array(697);
+    account.set(struct);
+    expect(await read(account)).toMatchObject([{ listing: pda, providerAgent: provider, priceLamports: 5000n, deliverySecs: 3600 }]);
+  });
+
+  it("still refuses an account too short for its listing, or without the listing discriminator", async () => {
+    await expect(read(struct.slice(0, 500))).rejects.toMatchObject({ code: "NETWORK", message: "The service could not be read." });
+    const foreign = new Uint8Array(697);
+    foreign.set(struct);
+    foreign[0] ^= 0xff;
+    await expect(read(foreign)).rejects.toMatchObject({ code: "NETWORK", message: "The service could not be read." });
+  });
+});
