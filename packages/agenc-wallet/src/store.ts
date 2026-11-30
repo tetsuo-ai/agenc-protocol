@@ -84,6 +84,11 @@ export interface OfferRecord {
   approvalAttemptAt?: number | null;
   /** Completed intent during an interrupted pass. Cleared after the full pass. */
   reconciledForLive?: boolean;
+  /**
+   * `error` is a listing step that needs a person (the room or the agent cannot serve it).
+   * The step is still retried, and the error is cleared once a later step succeeds.
+   */
+  stepBlocked?: true;
   signatures: { create?: string; update?: string; state?: string; approval?: string };
 }
 

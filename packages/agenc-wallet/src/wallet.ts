@@ -32,7 +32,7 @@ import { childRatingSigner } from "./child-rating.js";
 import { deliveredChildShare, signChildShare, stageChildShare } from "./child-share.js";
 import { ChildHires, childDigest, childPolicyFor, readChildEvidence, refuseChild, sameGrant } from "./child-hire.js";
 import { childForJob, childHolds, childOwnsKey, childState } from "./child-hire-store.js";
-import { parseJobBrief } from "@tetsuo-ai/agenc-worker";
+import { ExecutorCapabilityError, parseJobBrief } from "@tetsuo-ai/agenc-worker";
 // The wallet: one main balance, one small wallet per agent, and a journal of
 // every job. It accepts plain requests ("hire this", "approve that"), decides
 // whether the agent's own allowance covers them or a person must say yes,
@@ -637,6 +637,8 @@ export class AgencWallet {
   /** Agents being stopped earning for good right now. */
   readonly #retiring = new Set<string>();
   readonly #quotedContinuation = new AsyncLocalStorage<{ agentId: string; active: boolean }>();
+  /** Listing-step errors from the service's own checks that only a person can resolve. */
+  readonly #personSteps = new WeakSet<Error>();
   readonly #fundingQuotes = new Map<string, { quote: EarnFundingQuote; chainExpires: number; target: bigint; action: string; before: string; offers: OfferRecord[] }>();
   readonly #spendingJob = new AsyncLocalStorage<string>();
   readonly #workQuotes = new Map<string, { quote: WorkerQuote; terms: string; deadline: number; generation: string }>();
@@ -7507,6 +7509,7 @@ export class AgencWallet {
                 again = await this.#offerStep(agentId, offer.id);
               }
               signal.throwIfAborted();
+              this.#offerUnblocked(agentId, offer.id);
               if (!again) {
                 this.#patchOffer(agentId, offer.id, (entry) => {
                   if (entry.wanted === offer.wanted && entry.priceLamports === offer.priceLamports &&
@@ -7563,6 +7566,19 @@ export class AgencWallet {
     }
   }
 
+  /** A listing step that needed a person went through: its error no longer applies. */
+  #offerUnblocked(agentId: string, offerId: string): void {
+    const offer = agentOffers(this.#agentRecord(agentId)).find((entry) => entry.id === offerId);
+    if (!offer?.stepBlocked) return;
+    this.#patchOffer(agentId, offerId, (entry) => {
+      if (!entry.stepBlocked) return;
+      delete entry.stepBlocked;
+      entry.error = null;
+      if (entry.status === "problem") entry.status = entry.listed ? "being_checked" : "getting_ready";
+    });
+    this.#emit({ type: "overview" });
+  }
+
   /** A failed step: say so when a person has to act, otherwise try again later. */
   #offerFailed(agentId: string, attempted: OfferRecord, error: unknown): void {
     this.#log(`offer ${agentId}: ${describeError(error)}`);
@@ -7576,10 +7592,16 @@ export class AgencWallet {
     } else if (/insufficient (funds|lamports)|InsufficientFunds/i.test(text)) {
       message = "This agent's wallet does not hold enough to put the service on offer.";
     }
+    // The room or the agent cannot serve it: retried like any step, but shown until one succeeds.
+    const blocked = message === null && error instanceof Error &&
+      (error instanceof ExecutorCapabilityError || error.name === "ExecutorCapabilityError" || this.#personSteps.has(error));
+    if (blocked) message = error.message;
     if (message === null) return;
     const sentence = message;
     this.#patchOffer(agentId, attempted.id, (offer) => {
       if (offer.status === "awaiting_approval") return;
+      if (blocked) offer.stepBlocked = true;
+      else delete offer.stepBlocked;
       if (error instanceof WalletError && error.code === "APPROVAL_REQUIRED") {
         // The owner may have edited or withdrawn the offer while funding was being checked.
         if (
@@ -7617,8 +7639,13 @@ export class AgencWallet {
   async #readyForOffer(agentId:string,offer:OfferRecord,signal?:AbortSignal) {
     const needs = this.#listingNeeds(offer);
     if (this.#earn.connectedAgent(agentId)) {
-      const work = this.#publishedWork(agentId,offer);
-      const priced = await this.#serviceAdmission(agentId,BigInt(offer.priceLamports),storedTerms(offer),offer.spec);
+      const { work, priced } = await (async () => {
+        const work = this.#publishedWork(agentId,offer);
+        return { work, priced: await this.#serviceAdmission(agentId,BigInt(offer.priceLamports),storedTerms(offer),offer.spec) };
+      })().catch((error: unknown) => {
+        if (error instanceof WalletError && error.code === "NOT_AVAILABLE") this.#personSteps.add(error);
+        throw error;
+      });
       return this.#earn.checkListingReady(agentId,signal,{...needs,...work,modelCapCents:priced.modelBudgetCents});
     }
     return this.#earn.checkListingReady(agentId,signal,needs);
@@ -7761,6 +7788,7 @@ export class AgencWallet {
           entry.status = status;
           if (status === "live") delete entry.fundingConfirmed;
           entry.error = error;
+          delete entry.stepBlocked;
         });
         this.#emit({ type: "overview" });
       }

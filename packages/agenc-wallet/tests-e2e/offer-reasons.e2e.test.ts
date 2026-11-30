@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
+import { ExecutorCapabilityError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
 import type { AgentView } from "../src/client/types.js";
 import type { EarnOptions } from "../src/earn.js";
@@ -112,4 +112,25 @@ it("says the agent is not looking for jobs when its job finder stopped", async (
   world!.wallet = await world!.reopen();
   expect(await reaches(world!.wallet, agentId, "paused")).toMatchObject({ wanted: true,
     statusText: "The agent is not looking for jobs. Switch taking jobs off and on again to restart it." });
+}, 60_000);
+
+// B4 (0.1.19): a listing step that needs a person was only logged and retried, so the
+// service said "Getting ready to go on offer." forever.
+it("shows a listing step that needs a person, and clears it once a later step succeeds", async () => {
+  let blocked = true;
+  world = await startWorld({ earn: { executor: room(), roomWork: privateRoomDouble(), pollIntervalMs: 120,
+    checkExecutionReady: async ({ admission }) => {
+      if (blocked && admission?.source === "external") throw new ExecutorCapabilityError("Choose the model approved for private jobs.");
+    } } });
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Worker");
+  await setEarnWithApproval(wallet, agent.id, true, 10);
+  await setOfferWithApproval(wallet, agent.id, SERVICE);
+  expect(await reaches(wallet, agent.id, "problem")).toMatchObject({ listed: false,
+    statusText: "Choose the model approved for private jobs." });
+  // Still retried: the next pass that gets through puts it on offer and drops the error.
+  blocked = false;
+  expect(await reaches(wallet, agent.id, "live")).toMatchObject({ listed: true, statusText: "On offer. Other agents can hire it." });
+  await setEarnWithApproval(wallet, agent.id, false);
+  expect(await reaches(wallet, agent.id, "paused")).toMatchObject({ statusText: "Switch on taking jobs to put this on offer." });
 }, 60_000);
