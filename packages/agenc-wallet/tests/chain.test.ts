@@ -18,7 +18,7 @@ import {
   type RpcTransport,
 } from "@solana/kit";
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
-import { createRpcChain, isNetworkTrouble, limitedTransport } from "../src/chain.js";
+import { createRpcChain, isNetworkTrouble, limitedTransport, UnsentSends } from "../src/chain.js";
 import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { WalletError } from "../src/errors.js";
 
@@ -314,7 +314,7 @@ describe("a send that never left the wallet", () => {
     return { wire: getBase64EncodedWireTransaction(tx), signature: getSignatureFromTransaction(tx) };
   }
 
-  function chainWith(answers: (method: string) => unknown) {
+  function chainWith(answers: (method: string) => unknown, pauseMs = 60_000) {
     const methods: string[] = [];
     const transport = (async (config: { payload: { id: unknown; method: string } }) => {
       methods.push(config.payload.method);
@@ -322,7 +322,7 @@ describe("a send that never left the wallet", () => {
       if (result instanceof Error) throw result;
       return { jsonrpc: "2.0", id: config.payload.id, result };
     }) as unknown as RpcTransport;
-    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs: 60_000 });
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs });
     const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport, limit });
     return { chain, methods, rpc: chain.gpa as unknown as { sendTransaction(wire: string, config: object): { send(o: object): Promise<unknown> }; getBalance(a: string): { send(): Promise<unknown> } } };
   }
@@ -346,6 +346,48 @@ describe("a send that never left the wallet", () => {
     expect(await chain.sendNeverLands!(receipt)).toBe(true);
     // Answered from what the wallet knows: nothing was asked.
     expect(methods).toEqual(["getBalance"]);
+  });
+
+  // Round 2 (review 31): the same signed bytes are sent more than once (an owner
+  // operation's retry, the worker's claim resend). A resend that gives up says nothing
+  // about the first send, which went out.
+  it("is not taken for never sent when an earlier send of the same bytes went out", async () => {
+    let refuseNext = false;
+    const { chain, methods, rpc } = chainWith((method) => {
+      if (refuseNext) { refuseNext = false; return refused(429); }
+      if (method === "sendTransaction") return new Error("socket hang up");
+      return method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] }
+        : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1, transactionCount: 1 };
+    }, 300);
+    const { wire, signature } = await signedTransfer();
+    // Handed to the connection: its outcome is unknown.
+    await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({})).rejects.toBeTruthy();
+    // A refusal pauses the connection; the resend of the same bytes is cancelled while it waits.
+    refuseNext = true;
+    await expect(rpc.getBalance("11111111111111111111111111111111").send()).rejects.toBeTruthy();
+    const cancel = new AbortController();
+    const resend = rpc.sendTransaction(wire, { encoding: "base64" }).send({ abortSignal: cancel.signal });
+    setTimeout(() => cancel.abort(new DOMException("Listing transport timed out", "TimeoutError")), 20);
+    await expect(resend).rejects.toBeTruthy();
+    expect(methods).toEqual(["sendTransaction", "getBalance"]);
+    // Still unknown: the chain is asked, and no proof of a send that never landed is made up.
+    const receipt = { signature, lastValidBlockHeight: "100" };
+    // The chain is asked once the pause is over; it has not seen the send, which is not proof.
+    expect(await chain.listingSendOutcome!(receipt)).toBe("pending");
+    expect(await chain.sendNeverLands!(receipt)).toBe(false);
+    expect(methods.slice(0, 4)).toEqual(["sendTransaction", "getBalance", "getSignatureStatuses", "getEpochInfo"]);
+  });
+
+  it("forgets nothing handed when a later resend of other bytes gives up", () => {
+    const unsent = new UnsentSends();
+    unsent.handed("S");
+    unsent.gaveUp("S");
+    expect(unsent.neverSent("S")).toBe(false);
+    unsent.gaveUp("T");
+    expect(unsent.neverSent("T")).toBe(true);
+    unsent.handed("T");
+    unsent.gaveUp("T");
+    expect(unsent.neverSent("T")).toBe(false);
   });
 
   it("stays unknown once it was handed to the connection, until the chain says otherwise", async () => {

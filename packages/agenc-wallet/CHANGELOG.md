@@ -21,7 +21,9 @@ First version. Not published.
 
 - A listing send cancelled while it still waited for its turn at the limit
   is known not to have left the wallet: its outcome is settled at once
-  instead of after its blockhash expires (`UnsentSends`).
+  instead of after its blockhash expires (`UnsentSends`). A signature handed
+  to the connection once in the run is never taken for never sent, also when
+  a later resend of the same bytes gives up.
 
 - `AgentView.balanceKnown` and `WalletOverview.main.balanceKnown` say
   whether a balance was ever read. Offline the wallet still shows the last

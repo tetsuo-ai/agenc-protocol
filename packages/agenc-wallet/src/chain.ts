@@ -280,22 +280,31 @@ function wireSignature(payload: unknown): string | null {
 
 /**
  * W2 (0.1.20): signed transactions whose send gave up while waiting for its turn at the
- * limit, in this run, and never handed to the connection afterwards. Such a send has a
- * known outcome at once (it cannot land) instead of an unknown one until its blockhash
- * expires. Only this run's own sends: after a restart, the chain decides.
+ * limit, in this run, and were never handed to the connection, before or after. Such a
+ * send has a known outcome at once (it cannot land) instead of an unknown one until its
+ * blockhash expires. Only this run's own sends: after a restart, the chain decides.
+ *
+ * Round 2 (review 31): the wallet sends the same signed bytes more than once (an owner
+ * operation's retry, the worker's claim resend). A resend that gave up says nothing about
+ * an earlier send of the same bytes that went out, so a signature handed to the
+ * connection once in this run is never "never sent".
  */
 export class UnsentSends {
   readonly #unsent = new Set<string>();
+  /** Every signature handed to the connection in this run. Each costs a fee: few, and kept. */
+  readonly #handed = new Set<string>();
   gaveUp(signature: string): void {
+    if (this.#handed.has(signature)) return;
     this.#unsent.add(signature);
-    // A handful at most in practice; never a leak.
+    // Forgetting one only leaves its outcome to the chain.
     if (this.#unsent.size > 1_000) this.#unsent.delete(this.#unsent.values().next().value!);
   }
   handed(signature: string): void {
+    this.#handed.add(signature);
     this.#unsent.delete(signature);
   }
   neverSent(signature: string): boolean {
-    return this.#unsent.has(signature);
+    return this.#unsent.has(signature) && !this.#handed.has(signature);
   }
 }
 
