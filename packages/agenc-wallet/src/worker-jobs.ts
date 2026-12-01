@@ -101,11 +101,36 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
 }
 
 
+/**
+ * What a yes to a work quote holds the wallet to: the job as the chain and the
+ * spec say it, never a figure that only follows the dollar price. A take's
+ * model allowance is the reward in cents at the current price, so it moves
+ * with every price read; the reward itself stays in the terms (0.1.21: one
+ * price read between the quote and the yes refused every yes).
+ */
 export function workAuthorizationTerms(job: OpenWork | HeldWork, action: WorkAction): string {
   if (action === "release" && "release" in job) {
-    // Whether a separate delivery is possible has no bearing on a refund.
-    const { submit, canSubmit, ...releaseTerms } = job;
+    // Whether a separate delivery is possible has no bearing on a refund, and
+    // neither has what the room did meanwhile: a result that landed, the
+    // worker handing the decision to the owner after its last try, or the
+    // time a correction would have had (practice 12-01: the room's third try
+    // landed between the card and the yes, and the yes was refused).
+    const { submit, canSubmit, resultHash, resultBytes, preview, ownerDecision, correctionEndsAt, ...releaseTerms } = job;
     return JSON.stringify(releaseTerms);
   }
+  if ("modelBudgetCents" in job) {
+    const { modelBudgetCents, ...takeTerms } = job;
+    return JSON.stringify(takeTerms);
+  }
   return JSON.stringify(job);
+}
+
+/**
+ * The transfers a quote showed, as the chain moves them: what, from whom, to
+ * whom and how many lamports. Their dollar figures follow the price, which is
+ * read again for the yes, so they are left out; a different lamport amount,
+ * account or transfer is still a different quote.
+ */
+export function quotedTransfers(flows: readonly { label: string; from: string; to: string; amount: { lamports: string } }[]): string {
+  return JSON.stringify(flows.map(flow => [flow.label, flow.from, flow.to, flow.amount.lamports]));
 }
