@@ -40,6 +40,7 @@ import {
 } from "../src/runtime.js";
 import { SELLER_SETUP_EXIT } from "../src/executor.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
+import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
 
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const CREATOR = address("7Y9dRMi8ZtyDjLdSpzUCsxDgHooZTfp3RyYs2eZWmL39");
@@ -708,5 +709,71 @@ describe("several jobs given up in a row", () => {
       reason: "paused-after-failed-jobs",
     });
     expect(clearWorkerPause(stateDir)).toBe(false);
+  });
+});
+
+// 0.1.21 (mainnet and practice 12-01): a chosen job's first room try ended at
+// once because Core refused its first model call before sending anything, and
+// every later try said "This job has no model budget remaining. Previous spend
+// is exhausted or unknown": the round's money was never given back. A try
+// whose room wrote down what it spent (here: nothing) runs again on the same
+// reservation, with the room told to continue it; one whose spend is unknown
+// still does not.
+describe("a Core room try that failed with its spend written down", () => {
+  async function budgetedJob(firstTry: "nothing-spent" | "unknown") {
+    const held = await heldJob();
+    const { stateDir, ctx } = held;
+    const state = loadState(stateDir);
+    state.openClaim!.modelBudget = { totalCents: 10, remainingCents: 6 };
+    saveState(stateDir, state);
+    const spend = mkdtempSync(path.join(tmpdir(), "agenc-worker-model-spend-"));
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    enrollClaimBudget(spend, WALLET, claim);
+    pinClaim(path.join(spend, WALLET + "-" + claim), "core", 10);
+    const calls: { reservedCents: number | undefined; round: string | undefined; resumeRound: boolean | undefined }[] = [];
+    ctx.modelSpendDir = spend;
+    ctx.modelBudgetForTask = async () => 10;
+    ctx.executorForTask = async (_task, _address, reservedCents, _listing, _metadata, _request, _acceptance, _total, _expires, round, beforeLaunch, _earlier, resumeRound) => {
+      calls.push({ reservedCents, round, resumeRound });
+      beforeLaunch?.();
+      // What Desktop's room writes in the round's ledger: its counts and what Core spent.
+      const ledger = calls.length === 1
+        ? firstTry === "nothing-spent"
+          ? `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:0,calls:0}))`
+          : `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:1000000,calls:64}));` +
+            `fs.writeFileSync(${JSON.stringify(round + ".usage")}, JSON.stringify({reservedCents:6,costUsd:null}))`
+        : "";
+      const end = calls.length === 1 ? "process.stderr.write('Core refused the first model call'); process.exit(1)" : "process.stdout.write('A friendly line.')";
+      return [process.execPath, "-e", `const fs = require("node:fs"); ${ledger}; ${end}`, "{prompt}"];
+    };
+    return { ...held, calls, ledger: path.join(spend, WALLET + "-" + claim) };
+  }
+
+  it("runs again on the same reservation, and the room is told to continue it", async () => {
+    const { ctx, calls, runs, waitOut, ledger, events } = await budgetedJob("nothing-spent");
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    expect(runs()).toBe(1);
+    waitOut();
+    await resumeOpenClaim(ctx, agent);
+    expect(events.filter(event => event.event === "task.execution-failed").map(event => (event as { reason?: string }).reason))
+      .not.toContainEqual(expect.stringMatching(/no model budget remaining/));
+    expect(calls).toEqual([
+      { reservedCents: 6, round: path.join(ledger, "0"), resumeRound: false },
+      { reservedCents: 6, round: path.join(ledger, "0"), resumeRound: true },
+    ]);
+    // No second reservation: the try again holds what the first one was given.
+    expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
+    expect(existsSync(path.join(ledger, "1"))).toBe(false);
+  });
+
+  it("is not run again when the first try's spend is unknown", async () => {
+    const { ctx, calls, waitOut, events } = await budgetedJob("unknown");
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    waitOut();
+    await resumeOpenClaim(ctx, agent);
+    expect(calls).toHaveLength(1);
+    expect(events.filter(event => event.event === "task.execution-failed").at(-1)).toMatchObject({
+      reason: expect.stringMatching(/no model budget remaining/),
+    });
   });
 });
