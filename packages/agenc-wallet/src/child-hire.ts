@@ -26,7 +26,7 @@ import { CHILD_SHARE_PREFIX, childSharePayload } from "./client/child-hire.js";
 import type { ApprovalView, JobTerms } from "./client/types.js";
 import { WalletError } from "./errors.js";
 import { sellerProceeds } from "./seller-terms.js";
-import type { MarketServices } from "./services.js";
+import { matchesJobSpecText, matchesJobSpecTextList, type MarketServices } from "./services.js";
 import { money } from "./views.js";
 
 import { childHolds, childState, type ChildHireRecord, type ChildHireState } from "./child-hire-store.js";
@@ -611,8 +611,8 @@ export class ChildHires {
       refuseChild("The supplier quote, parent claim or policy changed. Review the terms again.");
     const published = parseJobBrief(job.jobSpec);
     if (
-      published.request !== view.request.brief ||
-      JSON.stringify(published.acceptance) !== JSON.stringify(job.acceptance) ||
+      !matchesJobSpecText(published.request, view.request.brief) ||
+      !matchesJobSpecTextList(published.acceptance, job.acceptance) ||
       !published.acceptance.includes(CHILD_LINEAGE + record.grant.parentTask) ||
       (await values.canonicalJobSpecHash(job.jobSpec)).hex !== job.jobSpecHashHex
     )

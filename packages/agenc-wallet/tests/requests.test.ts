@@ -62,7 +62,9 @@ describe("a request's title", () => {
   it("is short, and never empty", () => {
     const long = requestTitle(`Translate ${"this long sentence ".repeat(20)}into French`);
     expect(long.length).toBeLessThanOrEqual(60);
-    expect(long.endsWith("…")).toBe(true);
+    expect(long).toBe("Translate this long sentence this long sentence this long...");
+    expect(requestTitle(" Ｗrite\u00a0about the ﬁrst run… It worked.")).toBe("Write about the first run");
+    expect(requestTitle("😀".repeat(31))).toBe("😀".repeat(28) + "...");
     expect(requestTitle("...")).toBe("Request");
     expect(requestTitle("   ")).toBe("Request");
   });

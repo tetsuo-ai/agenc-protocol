@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { startSandbox } from "../src/sandbox.js";
 import { AgencWallet } from "../src/wallet.js";
+import coffeeBrief from "../tests/fixtures/hosted-coffee-brief.json";
 import { confirmDecision, confirmPayout, CENT, SOL, eventually, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
@@ -92,6 +93,31 @@ function losesTheFirstAnswer(state: { lost: number; blindReads: number }) {
 }
 
 describe("posting a request", () => {
+  it("posts the long coffee brief with the same normalized text as the hosted kit", async () => {
+    world = await startWorld();
+    const { wallet, sandbox } = world;
+    const { input, payload } = coffeeBrief;
+    const posted = await approvedPost(wallet, {
+      request: input.request,
+      acceptance: input.acceptance,
+      reward: { usdCents: 30 },
+    });
+    const title = "Write a short beginner guide to brewing coffee at home...";
+    expect(posted).toMatchObject({ title, status: "waiting" });
+
+    const [pointer] = await findTaskJobSpecPda({ task: posted.task as Address });
+    const pinned = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+    const bytes = await sandbox.services.resolveAgencUri!(pinned.jobSpecUri);
+    const published = JSON.parse(new TextDecoder().decode(bytes));
+    expect(published.payload).toMatchObject({
+      title,
+      instructions: payload.fullDescription,
+      acceptance: [...payload.acceptanceCriteria, expect.stringContaining("Agreed outputs")],
+    });
+    const hash = values.bytesToHex(new Uint8Array(pinned.jobSpecHash));
+    expect((await values.canonicalJobSpecHash(published.payload)).hex).toBe(hash);
+  });
+
   it("posts from the main balance; a stranger takes it, delivers, and is paid on approval", async () => {
     world = await startWorld();
     const { wallet, sandbox } = world;

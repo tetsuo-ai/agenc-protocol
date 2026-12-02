@@ -576,29 +576,39 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     async publishJobSpec(input) {
       // Plain fields. The marketplace turns them into the full request a
       // worker reads, and says what that request hashes to.
+      const title = jobTitle(input);
+      const request = normalizeJobSpecText(input.request);
+      // Keep the original details cutoff for old uploads and account for text that expands.
+      const needsDetails = input.request.length > JOB_SUMMARY_MAX || request.length > JOB_SUMMARY_MAX;
+      const deliverables = [jobDeliverable(input.terms)];
       const published = await publish(
         input.signer,
         {
-          title: jobTitle(input),
+          title,
           summary: input.request,
-          ...(input.request.length > JOB_SUMMARY_MAX ? { details: input.request } : {}),
+          ...(needsDetails ? { details: input.request } : {}),
           ...(input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
-          deliverables: [jobDeliverable(input.terms)],
+          deliverables,
         },
         "The marketplace would not publish this request.",
       );
-      if (input.terms) {
-        const spec = published.payload;
-        let brief;
-        try { brief = parseJobBrief(spec); }
-        catch (cause) { throw new WalletError("NOT_AVAILABLE", "The published brief conflicts with the quote.", { cause }); }
-        const description = brief.request;
-        if (spec.title !== jobTitle(input) || description !== input.request ||
-            spec.shortDescription !== input.request.slice(0, JOB_SUMMARY_MAX) ||
-            JSON.stringify(brief.acceptance) !== JSON.stringify(input.acceptance) ||
-            JSON.stringify(spec.deliverables) !== JSON.stringify([jobDeliverable(input.terms)])) {
-          throw new WalletError("NOT_AVAILABLE", "The published brief differs from the quote. Request a new quote.");
-        }
+      const spec = published.payload;
+      let brief;
+      try {
+        brief = parseJobBrief(spec);
+      } catch (cause) {
+        throw new WalletError("NOT_AVAILABLE", "The published brief conflicts with the quote.", { cause });
+      }
+      // The kit normalizes the entire description before slicing its summary.
+      if (
+        !matchesJobSpecText(spec.title, title) ||
+        !matchesJobSpecText(brief.request, request) ||
+        !matchesJobSpecText(spec.shortDescription, request.slice(0, JOB_SUMMARY_MAX)) ||
+        !(needsDetails ? matchesJobSpecText(spec.fullDescription, request) : spec.fullDescription === null) ||
+        !matchesJobSpecTextList(brief.acceptance, input.acceptance) ||
+        !matchesJobSpecTextList(spec.deliverables, deliverables)
+      ) {
+        throw new WalletError("NOT_AVAILABLE", "The published brief differs from the quote. Request a new quote.");
       }
       return { spec: published.payload, hashHex: published.hashHex, uri: published.uri };
     },
@@ -783,16 +793,28 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
 /** The marketplace keeps this much of a request as its summary; the rest goes in the details. */
 const JOB_SUMMARY_MAX = 240;
 
+/** Text normalization used by the marketplace kit when it builds a hosted brief. */
+export function normalizeJobSpecText(text: string): string {
+  return text.normalize("NFKC").trim();
+}
+
+export function matchesJobSpecText(actual: unknown, expected: string): boolean {
+  return typeof actual === "string" && normalizeJobSpecText(actual) === normalizeJobSpecText(expected);
+}
+
+export function matchesJobSpecTextList(actual: unknown, expected: readonly string[]): boolean {
+  return Array.isArray(actual) && actual.length === expected.length &&
+    expected.every((text, index) => matchesJobSpecText(actual[index], text));
+}
+
 /** A hire is titled after the service; a posted request carries its own title. */
 function jobTitle(input: { title: string; listing: Address | null }): string {
   return input.listing === null ? input.title : `Hire: ${input.title}`;
 }
 
 /**
- * A job's request in a plain shape, for a marketplace that has no publisher
- * of its own (the practice one). Deterministic for the same inputs. On a real
- * network the request is published through {@link MarketServices.publishJobSpec}
- * and the marketplace's own shape is used instead.
+ * A job's request in a plain shape, for a draft or the practice marketplace.
+ * On the hosted marketplace, publishJobSpec returns the kit's own shape.
  */
 export function buildJobSpec(input: {
   terms?: JobTerms;
@@ -801,13 +823,13 @@ export function buildJobSpec(input: {
   acceptance: readonly string[];
   /** Null for a request posted for anyone to take. */
   listing: Address | null;
-}): Record<string, unknown> {
+}, normalizeText: (text: string) => string = (text) => text): Record<string, unknown> {
   return {
     kind: "agenc.marketplace.jobSpec",
-    title: jobTitle(input),
-    instructions: input.request,
-    ...(input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
-    deliverable: jobDeliverable(input.terms),
+    title: normalizeText(jobTitle(input)),
+    instructions: normalizeText(input.request),
+    ...(input.acceptance.length > 0 ? { acceptance: input.acceptance.map(normalizeText) } : {}),
+    deliverable: normalizeText(jobDeliverable(input.terms)),
     ...(input.listing !== null ? { sourceListing: input.listing } : {}),
   };
 }

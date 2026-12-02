@@ -95,6 +95,7 @@ import {
   buildJobSpec,
   decodeResultPointer,
   digestFromPointer,
+  normalizeJobSpecText,
   sha256Hex,
   type ApprovalPayment,
   type CatalogRow,
@@ -858,7 +859,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       return `agenc://job-spec/sha256/${hash.hex}`;
     },
     async publishJobSpec(input) {
-      const spec = buildJobSpec(input);
+      // Practice keeps its compact envelope but publishes the same text as the hosted kit.
+      const spec = buildJobSpec(input, normalizeJobSpecText);
       const hash = await values.canonicalJobSpecHash(spec);
       jobSpecs.set(hash.hex, envelopeBytes(spec, hash.hex));
       return { spec, hashHex: hash.hex, uri: `agenc://job-spec/sha256/${hash.hex}` };

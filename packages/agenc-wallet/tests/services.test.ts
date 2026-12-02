@@ -22,6 +22,8 @@ import {
   tidyText,
 } from "../src/services.js";
 import { openDetailsCache } from "../src/listing-details.js";
+import { requestTitle } from "../src/wallet.js";
+import coffeeBrief from "./fixtures/hosted-coffee-brief.json";
 
 const MODERATOR = "13tuj7ELwtHmeR22kvaSaa2pKqSscyoHtQBF65aHuo6v";
 const LISTING = "AuvhnvakgqfJaBt5CSEnYZGsZYJt5LmCpanZDCWbf9hE";
@@ -487,7 +489,10 @@ describe("the catalog", () => {
  * exact bytes, a listing's stated hash re-derived, a job's plain fields
  * turned into the marketplace's own request shape.
  */
-function specStore(seen: { uploads: unknown[] } = { uploads: [] }): Route {
+function specStore(
+  seen: { uploads: unknown[] } = { uploads: [] },
+  kitPayload?: Record<string, unknown>,
+): Route {
   return async ({ init }) => {
     const headers = new Headers(init?.headers);
     if (!/^application\/json\b/i.test(headers.get("content-type") ?? "")) {
@@ -523,19 +528,22 @@ function specStore(seen: { uploads: unknown[] } = { uploads: [] }): Route {
       if ((await jobSpecHash(payload)).hex !== stated) {
         return json({ error: "Listing job spec payload hash does not match envelope integrity." }, 400);
       }
+    } else if (kitPayload !== undefined) {
+      payload = kitPayload;
     } else {
-      const description = String(parsed.summary ?? parsed.description ?? parsed.title ?? "").trim();
+      const normalize = (text: string) => text.normalize("NFKC").trim();
+      const description = normalize(parsed.summary ?? parsed.description ?? parsed.title ?? "");
       if (!description) {
         return json({ error: "Job spec needs a non-empty title, summary, or description string." }, 400);
       }
       payload = {
         schemaVersion: 1,
         kind: "agenc.marketplace.jobSpec",
-        title: String(parsed.title ?? description.slice(0, 96)),
+        title: normalize(parsed.title ?? description.slice(0, 96)),
         shortDescription: description.slice(0, 240),
-        fullDescription: parsed.details ?? null,
-        acceptanceCriteria: parsed.acceptance ?? [],
-        deliverables: parsed.deliverables ?? [],
+        fullDescription: parsed.details === undefined ? null : normalize(parsed.details),
+        acceptanceCriteria: (parsed.acceptance ?? []).map(normalize),
+        deliverables: (parsed.deliverables ?? []).map(normalize),
         constraints: null,
         attachments: [],
         execution: { sandbox: "default" },
@@ -557,6 +565,60 @@ function specStore(seen: { uploads: unknown[] } = { uploads: [] }): Route {
 }
 
 describe("publishing", () => {
+  it("accepts the kit's payload for the coffee request, including an already quoted title", async () => {
+    // The fixture is buildMarketplaceJobSpecPayload's output from the site's
+    // vendored kit. The input retains the ellipsis from a 0.1.21 quote.
+    const { input, payload } = coffeeBrief;
+    const signer = await generateKeyPairSigner();
+    const seen = { uploads: [] as unknown[] };
+    const endpoint = "POST https://agenc.ag/api/jobspecs";
+    const host = (route: Route) => createHostedServices({ fetchImpl: fakeFetch({ [endpoint]: route }).fetch });
+
+    expect(input.request).toHaveLength(521);
+    const published = await host(specStore(seen, payload)).publishJobSpec({ ...input, signer });
+    expect(published.spec).toEqual(payload);
+    expect(published.hashHex).toBe(coffeeBrief.payloadSha256);
+    expect(seen.uploads).toEqual([{
+      title: input.title,
+      summary: input.request,
+      details: input.request,
+      acceptance: input.acceptance,
+      deliverables: payload.deliverables,
+    }]);
+
+    const title = requestTitle(input.request);
+    expect(title).toBe("Write a short beginner guide to brewing coffee at home...");
+    const fresh = await host(specStore()).publishJobSpec({ ...input, title, signer });
+    expect(fresh.spec).toMatchObject({
+      title,
+      shortDescription: payload.shortDescription,
+      fullDescription: payload.fullDescription,
+      acceptanceCriteria: payload.acceptanceCriteria,
+      deliverables: payload.deliverables,
+    });
+  });
+
+  it("uses the normalized summary boundary and preserves the full request when it expands", async () => {
+    const signer = await generateKeyPairSigner();
+    const { fetch } = fakeFetch({ "POST https://agenc.ag/api/jobspecs": specStore() });
+    const request = "x".repeat(237) + " …";
+    const published = await createHostedServices({ fetchImpl: fetch }).publishJobSpec({
+      title: " Ｆix the ﬁles… ",
+      request,
+      acceptance: ["Ｒeturn the ﬁles.\u00a0 "],
+      listing: LISTING as Address,
+      signer,
+      terms: { ...coffeeBrief.input.terms, listingDurationSecs: 3600 },
+    });
+
+    expect(published.spec).toMatchObject({
+      title: "Hire:  Fix the files...",
+      shortDescription: "x".repeat(237) + " ..",
+      fullDescription: "x".repeat(237) + " ...",
+      acceptanceCriteria: ["Return the files."],
+    });
+  });
+
   it("publishes a job's request through the marketplace, in the marketplace's own shape", async () => {
     const signer = await generateKeyPairSigner();
     const seen = { uploads: [] as unknown[] };
@@ -673,7 +735,9 @@ describe("publishing", () => {
     expect(original.spec.deliverables).toEqual([expect.stringContaining("41 seconds")]);
     for (const change of [
       { acceptance: ["Other checks."] }, { instructions: "Different work." }, { details: "Another brief." },
+      { title: "Different job" }, { fullDescription: "Different work." },
       { acceptanceCriteria: [] }, { shortDescription: "Something else." }, { deliverables: [] },
+      { deliverables: [(original.spec.deliverables as string[])[0]!.replace("41", "42")] },
     ]) {
       const payload = { ...original.spec, ...change };
       const payloadSha256 = (await jobSpecHash(payload)).hex;

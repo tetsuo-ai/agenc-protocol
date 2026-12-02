@@ -197,8 +197,8 @@ import { centsToLamports, lamportsToCents, PRICE_CACHE_MS, type PriceSource } fr
 import { createRecordKeeper, type RecordKeeper } from "./records.js";
 import {
   buildJobSpec,
-
   jobSpecHash,
+  normalizeJobSpecText,
   tidyText,
   type CatalogRow,
   type MarketServices,
@@ -589,7 +589,8 @@ function hireFailureText(
  * It is public with the request.
  */
 export function requestTitle(request: string): string {
-  const line = (request.split("\n").find((entry) => entry.trim().length > 0) ?? "").trim().slice(0, 400);
+  const firstLine = request.split("\n").find((entry) => entry.trim().length > 0) ?? "";
+  const line = normalizeJobSpecText(firstLine).slice(0, 400);
   // The first sentence ends at the first mark that is followed by a space.
   let end = line.length;
   for (let index = 0; index < line.length; index += 1) {
@@ -601,7 +602,15 @@ export function requestTitle(request: string): string {
   }
   // Plain loops, no pattern: no text can make them slow.
   while (end > 0 && " \t\r.!?,;:".includes(line[end - 1]!)) end -= 1;
-  return tidyText(line.slice(0, end), 60) ?? "Request";
+  const title = tidyText(line.slice(0, end), line.length) ?? "Request";
+  const maxLength = 60;
+  if (title.length <= maxLength) return title;
+  const suffix = "...";
+  const limit = maxLength - suffix.length;
+  const boundary = title.lastIndexOf(" ", limit);
+  // An unbroken word can exceed the limit. Keep a complete Unicode code point at the cut.
+  const prefix = title.slice(0, boundary > 0 ? boundary : limit).replace(/[\uD800-\uDBFF]$/u, "");
+  return prefix + suffix;
 }
 
 /** What the journal keeps of a turn-down the chain shows, or nothing. */
