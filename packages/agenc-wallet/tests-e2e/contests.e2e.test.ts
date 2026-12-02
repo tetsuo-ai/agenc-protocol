@@ -104,7 +104,7 @@ it.each([false, true])("protects a posted job before the review deadline (file a
   world = await startWorld();
   const { wallet, sandbox } = world;
   const { approval } = await wallet.quotePost({
-    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 60, outputs,
+    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 300, outputs,
   });
   const job = await wallet.decideApproval(approval!.id, true);
   const task = job.task as Address;
@@ -115,7 +115,8 @@ it.each([false, true])("protects a posted job before the review deadline (file a
   const buyerBefore = await world.balance(wallet.mainAddress);
   const sellerBefore = await world.balance(worker.authority);
   sandbox.advanceClock(20);
-  expect(await sandbox.chain.clusterTime()).toBeLessThan(delivered.autoApproveAt! / 1000 - 10);
+  // More time left than a change request may take to land (its hash lives up to about 60 s on mainnet).
+  expect(await sandbox.chain.clusterTime()).toBeLessThan(delivered.autoApproveAt! / 1000 - 120);
   await wallet.tick();
   await wallet.tick();
   const updated = await wallet.getJob(job.id, true);
@@ -134,7 +135,7 @@ it.each([false, true])("protects a posted job before the review deadline (file a
     ]);
     expect(await world.balance(wallet.mainAddress)).toBe(buyerBefore - sandbox.chain.transferFeeLamports);
     expect((await wallet.listActivity()).filter(item => item.text === updated.requiredFileNotice)).toHaveLength(1);
-    sandbox.advanceClock(41);
+    sandbox.advanceClock(281);
     await wallet.tick();
     expect((await wallet.getJob(job.id, true)).status).toBe("changes_requested");
     expect(await world.balance(worker.authority)).toBe(sellerBefore);
@@ -173,6 +174,36 @@ it.each(["no note host", "too little time"] as const)("warns before payout when 
   expect(await world.balance(wallet.mainAddress)).toBe(before);
 });
 
+// A change request lands within its blockhash's life, up to about 60 s on mainnet, and its clock guard refuses it
+// after the deadline, fee spent. With less than the landing margin left it is not sent at all (0.1.22 review: one sent
+// with 10 to 40 s left could land late and leave the job "checking its change request").
+it.each([[119, false], [121, true]] as const)("asks for changes by itself only with the landing margin left (%i s left)", async (left, asks) => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({
+    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 300, outputs,
+  });
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const hash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!).jobSpecHash;
+  const worker = await enter(task, Uint8Array.from(hash), true, "Welcome aboard!");
+  const delivered = await wallet.getJob(job.id, true);
+  sandbox.advanceClock(delivered.autoApproveAt! / 1000 - await sandbox.chain.clusterTime() - left);
+  const before = await Promise.all([wallet.mainAddress, worker.authority].map(world.balance));
+  await wallet.tick();
+  await wallet.tick();
+  const watched = await wallet.getJob(job.id, true);
+  if (asks) {
+    expect(watched).toMatchObject({ status: "changes_requested", requiredFileNotice: "Asked for changes: welcome.txt is missing." });
+    expect(await world.balance(wallet.mainAddress)).toBe(before[0]! - sandbox.chain.transferFeeLamports);
+  } else {
+    expect(watched.status).toBe("delivered");
+    expect(watched.requiredFileNotice).toMatch(/welcome.txt.*too little time/i);
+    expect(await Promise.all([wallet.mainAddress, worker.authority].map(world.balance))).toEqual(before);
+  }
+});
+
 it("recovers a confirmed automatic change request whose acknowledgement was lost", async () => {
   let loseAcknowledgement = false;
   world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
@@ -185,7 +216,7 @@ it("recovers a confirmed automatic change request whose acknowledgement was lost
   } }) });
   const { wallet, sandbox } = world;
   const { approval } = await wallet.quotePost({
-    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 60, outputs,
+    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 300, outputs,
   });
   const job = await wallet.decideApproval(approval!.id, true);
   const task = job.task as Address;

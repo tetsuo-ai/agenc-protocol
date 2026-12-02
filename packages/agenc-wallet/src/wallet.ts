@@ -365,7 +365,16 @@ const OFFER_CHECK_RETRY_MS = 60_000;
  */
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
-const REQUIRED_FILE_LANDING_MARGIN_SECS = 10;
+/**
+ * Time an automatic "Ask for changes" needs before the review deadline. A buyer decision carries the newest
+ * confirmed blockhash with its whole life (`reviewBlockhash`: 150 blocks, about 30 s measured on mainnet in December
+ * 2026, up to about 60 s when blocks come slower), after the signer reads the task and the submission again through a
+ * connection that allows 2 calls a second. Its clock guard (`sendChangesRequest`) refuses a landing after the
+ * deadline, and that still spends the fee and leaves the job saying the wallet is checking its change request. So
+ * the margin holds the hash's whole life and its confirmation, as the worker's release margin does
+ * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
+ */
+const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
 const requiredFileDeadline = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
 });
