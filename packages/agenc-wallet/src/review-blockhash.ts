@@ -1,22 +1,24 @@
 // Solana decides when a hash expires. Shortening lastValidBlockHeight locally
 // would only stop confirmation polling; the signed transaction could still land.
-import type { GetBlockApi, GetBlocksApi, GetLatestBlockhashApi, Rpc } from "@solana/kit";
-import { WalletError } from "./errors.js";
+import type { GetLatestBlockhashApi, Rpc } from "@solana/kit";
 
-export async function reviewBlockhash(rpc: Rpc<GetBlockApi & GetBlocksApi & GetLatestBlockhashApi>) {
-  const { context, value } = await rpc.getLatestBlockhash({ commitment: "confirmed" }).send();
-  const options = { commitment: "confirmed", transactionDetails: "none", rewards: false } as const;
-  const [tip, slots] = await Promise.all([
-    rpc.getBlock(context.slot, options).send(),
-    rpc.getBlocks(context.slot > 320n ? context.slot - 320n : 0n, context.slot, { commitment: "confirmed" }).send(),
-  ]);
-  const unavailable = () => new WalletError("NETWORK", "A short-lived review transaction could not be prepared. Reopen the delivery and try again.");
-  if (!tip || tip.blockhash !== value.blockhash || slots.at(-1) !== context.slot) throw unavailable();
-  // Count produced blocks, not slots. Skipped slots do not age a blockhash.
-  const lifetime = value.lastValidBlockHeight - tip.blockHeight;
-  const age = lifetime - 16n;
-  if (age < 0n || age >= BigInt(slots.length)) throw unavailable();
-  const block = await rpc.getBlock(slots[slots.length - 1 - Number(age)]!, options).send();
-  if (!block || tip.blockHeight - block.blockHeight !== age) throw unavailable();
-  return { blockhash: block.blockhash, lastValidBlockHeight: block.blockHeight + lifetime };
+/**
+ * The lifetime of a buyer decision: the newest confirmed hash, with the
+ * whole lifetime the node gives it (150 blocks, about 30 s on mainnet in
+ * December 2026, at about 5 blocks a second). The decision is still sent once
+ * and never again, and the state guards ahead of it (the submission's round
+ * and proof hash, the claim's generation, the clock for a change request)
+ * keep a late landing harmless, so all an older hash bought was a sooner
+ * "not sent". It cost every decision: a node simulates a transaction, and so
+ * preflights it, only while its hash has more than 6 blocks left (Agave's
+ * MAX_PROCESSING_AGE less MAX_TRANSACTION_FORWARDING_DELAY), and the signer
+ * reads the task and the submission again first, through a connection that
+ * allows 2 calls a second. Chosen with 16 blocks left, the hash was refused
+ * (BlockhashNotFound) about 3 s later, so on mainnet every Approve and pay,
+ * Ask for changes and Turn down failed its preflight (2026-12-02); with 75
+ * left, after about 15 s.
+ */
+export async function reviewBlockhash(rpc: Rpc<GetLatestBlockhashApi>) {
+  const { value } = await rpc.getLatestBlockhash({ commitment: "confirmed" }).send();
+  return { blockhash: value.blockhash, lastValidBlockHeight: value.lastValidBlockHeight };
 }

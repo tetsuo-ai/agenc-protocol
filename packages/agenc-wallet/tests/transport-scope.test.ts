@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import { expect, it } from "vitest";
 import { generateKeyPairSigner, type RpcTransport } from "@solana/kit";
 import { createRpcChain, transferInstruction } from "../src/chain.js";
+import { reviewBlockhash } from "../src/review-blockhash.js";
 import { createHostedServices } from "../src/services.js";
 import { abortableTransport, inTransportScope, type PendingListingSend } from "../src/transport-scope.js";
 
@@ -182,28 +183,20 @@ it("gives a successful RPC send and its confirmation separate deadlines", async 
   expect(active.pending).toEqual([]);
 });
 
-it("selects a recent hash with 16 produced blocks left and dispatches a review only once", async () => {
+it("gives a review the newest confirmed hash's whole lifetime and dispatches it only once", async () => {
   const active = scope();
-  const slots = Array.from({ length: 160 }, (_, i) => 1000 + 2 * i);
-  const tipSlot = slots.at(-1)!;
-  const selectedSlot = slots[slots.length - 1 - (150 - 16)]!;
   const tipHash = "11111111111111111111111111111111";
-  const shortHash = "11111111111111111111111111111112";
   let sent = 0;
+  const methods: string[] = [];
   const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899",
     transport: (async ({ payload }) => {
       const { method, id, params } = payload as { id: string; method: string; params: unknown[] };
+      methods.push(method);
       let result: unknown;
       switch (method) {
         case "getLatestBlockhash":
-          result = { context: { slot: tipSlot }, value: { blockhash: tipHash, lastValidBlockHeight: 1150 } };
-          break;
-        case "getBlocks":
-          result = slots;
-          break;
-        case "getBlock":
-          expect([tipSlot, selectedSlot]).toContain(params[0]);
-          result = params[0] === tipSlot ? { blockHeight: 1000, blockhash: tipHash } : { blockHeight: 866, blockhash: shortHash };
+          expect(params[0]).toMatchObject({ commitment: "confirmed" });
+          result = { context: { slot: 1318 }, value: { blockhash: tipHash, lastValidBlockHeight: 1150 } };
           break;
         case "sendTransaction": {
           sent++;
@@ -211,13 +204,14 @@ it("selects a recent hash with 16 produced blocks left and dispatches a review o
           const wire = Buffer.from(String(params[0]), "base64");
           const { getTransactionDecoder, getCompiledTransactionMessageDecoder } = await import("@solana/kit");
           const message = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
-          expect(message.lifetimeToken).toBe(shortHash);
-          expect(active.pending[0]?.lastValidBlockHeight).toBe("1016");
+          expect(message.lifetimeToken).toBe(tipHash);
+          // The node's own last valid height, not a shorter one: past it the wallet settles "not sent".
+          expect(active.pending[0]?.lastValidBlockHeight).toBe("1150");
           result = active.pending[0]!.signature;
           break;
         }
         case "getSignatureStatuses":
-          result = { context: { slot: tipSlot }, value: [{ confirmationStatus: "confirmed", err: null }] };
+          result = { context: { slot: 1318 }, value: [{ confirmationStatus: "confirmed", err: null }] };
           break;
         default: throw new Error(method);
       }
@@ -228,4 +222,42 @@ it("selects a recent hash with 16 produced blocks left and dispatches a review o
   await active.run(() => chain.clientFor(signer, { review: true }).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 }));
   expect(sent).toBe(1);
   expect(active.pending).toEqual([]);
+  // One read for the lifetime: the connection allows 2 calls a second, and the signer reads twice more.
+  expect(methods.filter(method => method === "getLatestBlockhash")).toHaveLength(1);
+});
+
+it("leaves a buyer decision every block of its hash's lifetime, enough to outlive its preflight", async () => {
+  // Mainnet 2026-12-02, about 5 blocks a second: a hash chosen with 16 blocks left was refused about 3 s later, and one
+  // with 75 left about 15 s later, because a node preflights only while more than 6 blocks are left and the signer reads
+  // the task and the submission again first. A decision now takes the newest confirmed hash and all of its blocks.
+  const asked: unknown[] = [];
+  const height = 454715041n;
+  const rpc = { getLatestBlockhash: (config: unknown) => {
+    asked.push(config);
+    return { send: async () => ({ context: { slot: 476703587n }, value: { blockhash: "hash", lastValidBlockHeight: height + 150n } }) };
+  } };
+  const chosen = await reviewBlockhash(rpc as never);
+  expect(asked).toEqual([{ commitment: "confirmed" }]);
+  expect(chosen).toEqual({ blockhash: "hash", lastValidBlockHeight: height + 150n });
+  // At least 60 blocks beyond the 6 a preflight needs, where 16 left none to spare.
+  expect(chosen.lastValidBlockHeight - height - 6n).toBeGreaterThanOrEqual(60n);
+});
+
+it("settles a review as not sent only once the chain is past its hash's last valid height", async () => {
+  // The receipt keeps the node's own last valid height, so the longer life only moves when "not sent" can be said.
+  let height = 1150;
+  const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899",
+    transport: (async ({ payload }) => {
+      const { method, id } = payload as { id: string; method: string };
+      const result = method === "getSignatureStatuses" ? { context: { slot: 2000 }, value: [null] }
+        : method === "getEpochInfo" ? { absoluteSlot: 2000, blockHeight: height, epoch: 0, slotIndex: 0, slotsInEpoch: 432000, transactionCount: null }
+        : undefined;
+      if (result === undefined) throw new Error(method);
+      return { jsonrpc: "2.0", id, result };
+    }) as RpcTransport,
+  });
+  const receipt: PendingListingSend = { signature: "1".repeat(64), lastValidBlockHeight: "1150" };
+  expect(await chain.reviewSendOutcome!(receipt)).toBe("pending");
+  height = 1151;
+  expect(await chain.reviewSendOutcome!(receipt)).toBe("expired");
 });
