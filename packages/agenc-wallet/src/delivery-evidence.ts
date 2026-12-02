@@ -19,6 +19,31 @@ export interface Evidence {
   parts: Map<string, Buffer>;
 }
 
+async function verifiedFile(services: MarketServices, file: DeliveryFile, local?: Uint8Array) {
+  const bytes = local ?? await services.fetchFile(file.sha256).catch(() => null);
+  return bytes && bytes.length === file.bytes && digest(bytes) === file.sha256 && !deliveryFileProblem(file.name, bytes) ? bytes : null;
+}
+
+/** Use the submission's committed manifest and bytes, since a listed link alone can be broken. */
+export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[]) {
+  const result = await services.fetchResult({ proofHashHex, resultData }).catch(() => null);
+  if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
+  let raw: string;
+  try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
+  const { files } = splitDelivery(raw);
+  const present = await Promise.all(required.map(async name => {
+    const file = files.find(item => item.name === name);
+    return file && await verifiedFile(services, file);
+  }));
+  return required.filter((_, index) => !present[index]);
+}
+
+export function requireOutputFiles(missing: readonly string[]) {
+  if (missing.length) {
+    throw new WalletError("NOT_ALLOWED", `This delivery is missing ${missing.join(", ")}. Ask for changes or turn it down.`);
+  }
+}
+
 export async function currentSubmission(chain: Chain, task: Address, worker: Address, buyer: Address) {
   const [submission, job, agent] = await Promise.all([readSubmission(chain, task, worker), readTask(chain, task), readAgent(chain, worker)]);
   if (!submission || !job || !agent || job.creator !== buyer || job.status !== TaskStatus.PendingValidation ||
@@ -32,7 +57,7 @@ export async function currentSubmission(chain: Chain, task: Address, worker: Add
 }
 
 export async function verifiedEvidence(current: Awaited<ReturnType<typeof currentSubmission>>, services: MarketServices,
-  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean): Promise<Evidence> {
+  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, allowIncomplete = false): Promise<Evidence> {
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
@@ -50,12 +75,12 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
     files = bundle.files.map(f => ({ name: f.name, sha256: f.sha256, bytes: f.bytes, type: deliveryFileType(f.name) ?? "" }));
     for (const file of bundle.files) parts.set(file.name, Buffer.from(file.base64, "base64"));
   }
-  if ((!text.trim() && !files.length) || (!agreement.allowTextOnly && !files.length) ||
-      agreement.requiredFiles.some(name => !files.some(file => file.name === name)) ||
+  if ((!text.trim() && !files.length) || (!allowIncomplete && ((!agreement.allowTextOnly && !files.length) ||
+      agreement.requiredFiles.some(name => !files.some(file => file.name === name)))) ||
       new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   for (const file of files) {
-    const bytes = parts.get(file.name) ?? await services.fetchFile(file.sha256).catch(() => null);
-    if (!bytes || bytes.length !== file.bytes || digest(bytes) !== file.sha256 || deliveryFileProblem(file.name, bytes)) return unavailable();
+    const bytes = await verifiedFile(services, file, parts.get(file.name));
+    if (!bytes) return unavailable();
     parts.set(file.name, Buffer.from(bytes));
   }
   parts.set("text", Buffer.from(text));

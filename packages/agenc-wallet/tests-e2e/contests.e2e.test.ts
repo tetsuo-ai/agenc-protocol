@@ -2,6 +2,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WalletState } from "../src/store.js";
 import { type TransactionSigner, type Address } from "@solana/kit";
+import { createHash } from "node:crypto";
+import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
 import { inTransportScope } from "../src/transport-scope.js";
@@ -12,11 +14,12 @@ import { startWorld, type World, SOL } from "./harness.js";
 let world: World;
 afterEach(async () => { await world?.wallet.close(); });
 const brief = { request: "Enter a poem about rain.", acceptance: ["Use three lines."], reward: { lamports: "90000001" }, contestEntries: 3, reviewWindowSecs: 60 };
+const outputs = { requiredFiles: ["welcome.txt"], allowTextOnly: false };
 
-async function post(agent = false, contestEntries = 3) {
+async function post(agent = false, contestEntries = 3, required?: typeof outputs) {
   const { wallet, sandbox } = world;
   const deadline = await sandbox.chain.clusterTime() + 900;
-  const input = { ...brief, contestEntries, deadline, idempotencyKey: "contest-post" };
+  const input = { ...brief, contestEntries, deadline, idempotencyKey: "contest-post", ...(required && { outputs: required }) };
   const buyer = await wallet.createAgent("Judge");
   sandbox.fund(buyer.address as Address, SOL);
   await wallet.setBudget(buyer.id, 10000);
@@ -36,7 +39,7 @@ async function post(agent = false, contestEntries = 3) {
   return { task, hash: Uint8Array.from(hash), job, buyer };
 }
 
-async function enter(task: Address, hash: Uint8Array, submit = true) {
+async function enter(task: Address, hash: Uint8Array, submit = true, delivery?: string) {
   const { sandbox } = world;
   const authority = await sandbox.market.fundedSigner();
   const client = sandbox.chain.clientFor(authority);
@@ -45,7 +48,7 @@ async function enter(task: Address, hash: Uint8Array, submit = true) {
   const [worker] = await findAgentPda({ agentId });
   await client.claimTaskWithJobSpec({ task, worker, authority, jobSpecHash: hash });
   const [claim] = await findClaimPda({ task, bidder: worker });
-  const proofHash = values.randomId32();
+  const proofHash = delivery === undefined ? values.randomId32() : await storeDelivery(delivery);
   const submitEntry = () => client.submitTaskResult({ task, worker, claim, authority, proofHash, resultData: new Uint8Array(64).fill(1) });
   if (submit) await submitEntry();
   return { worker, authority: authority.address, async reenter() {
@@ -54,6 +57,75 @@ async function enter(task: Address, hash: Uint8Array, submit = true) {
     await submitEntry();
   } };
 }
+
+async function storeDelivery(body: string) {
+  const bytes = Buffer.from(body);
+  const { sandbox } = world;
+  const uploader = sandbox.services.resultUploader(sandbox.market.moderator.signer)!;
+  await uploadResult({ uploaderUrl: uploader.url, body: bytes, fetchImpl: uploader.fetch! });
+  return createHash("sha256").update(bytes).digest();
+}
+
+async function welcomeDelivery() {
+  const body = "Welcome aboard!";
+  const hash = (await storeDelivery(body)).toString("hex");
+  return `Here is the welcome note.\n\n---\nFiles with this delivery:\n1. welcome.txt (text/plain, ${Buffer.byteLength(body)} bytes)\n   agenc://artifact/sha256/${hash}\n`;
+}
+
+it.each([false, true])("checks a posted job's required files before payment (file attached: %s)", async attached => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({ request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, outputs });
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const hash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!).jobSpecHash;
+  const worker = await enter(task, Uint8Array.from(hash), true, attached ? await welcomeDelivery() : "Welcome aboard!");
+  expect((await wallet.getJob(job.id, true)).result?.files.map(file => file.name)).toEqual(attached ? ["welcome.txt"] : []);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  expect.soft(quote).toMatchObject({ missingRequiredFiles: attached ? [] : ["welcome.txt"], canPay: attached });
+  const before = await world.balance(worker.authority);
+  const approve = () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id);
+  if (attached) {
+    expect((await approve()).status).toBe("paid");
+    expect(await world.balance(worker.authority)).toBeGreaterThan(before);
+  } else {
+    await expect(approve()).rejects.toThrow("This delivery is missing welcome.txt. Ask for changes or turn it down.");
+    expect(await world.balance(worker.authority)).toBe(before);
+    expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+    expect(quote?.actions).toEqual(expect.arrayContaining(["change", "reject"]));
+  }
+});
+
+it.each([false, true])("checks a contest entry's required files before awarding the prize (file attached: %s)", async attached => {
+  let unavailableHash: string | undefined;
+  world = await startWorld({ services: base => ({ ...base,
+    fetchFile: hash => hash === unavailableHash ? Promise.resolve(null) : base.fetchFile(hash),
+  }) });
+  const { wallet } = world;
+  const { task, hash, job } = await post(false, 3, outputs);
+  const worker = await enter(task, hash, true, attached ? await welcomeDelivery() : "Welcome aboard!");
+  const { contestEntries } = await wallet.getJob(job.id, true);
+  const entry = contestEntries![0]!;
+  expect.soft(entry).toMatchObject({ missingRequiredFiles: attached ? [] : ["welcome.txt"] });
+  const before = await world.balance(worker.authority);
+  const selection = () => wallet.quoteContest(job.id, { entryId: entry.id, action: "winner" });
+  if (attached) {
+    const { contestQuote } = await selection();
+    const files = (await wallet.jobDelivery(job.id, true, undefined, entry.id)).files;
+    unavailableHash = files[0]!.sha256;
+    await expect(wallet.decideContest(job.id, contestQuote!.id, true)).rejects.toThrow(/missing welcome\.txt/);
+    expect(await world.balance(worker.authority)).toBe(before);
+    unavailableHash = undefined;
+    expect((await wallet.decideContest(job.id, contestQuote!.id, true)).status).toBe("paid");
+    expect(await world.balance(worker.authority)).toBeGreaterThan(before);
+  } else {
+    await expect(selection()).rejects.toThrow(/missing welcome\.txt/);
+    expect(await world.balance(worker.authority)).toBe(before);
+    const { contestQuote } = await wallet.quoteContest(job.id, { entryId: entry.id, action: "reject", reason: "The required file is missing." });
+    expect((await wallet.decideContest(job.id, contestQuote!.id, true)).contestEntries?.[0]?.status).toBe("rejected");
+  }
+});
 
 it("quotes and posts from the main balance, then refunds the creator when no one enters", async () => {
   world = await startWorld();

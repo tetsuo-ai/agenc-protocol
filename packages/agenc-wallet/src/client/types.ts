@@ -550,6 +550,8 @@ export interface ContestEntry {
   hash: string;
   dataHex: string;
   files?: DeliveryFile[];
+  /** Required file names that are absent from this entry or could not be verified. */
+  missingRequiredFiles?: string[];
   textTruncated?: boolean;
   submittedAt: number;
   status: "submitted" | "rejected" | "winner" | "released" | "closed";

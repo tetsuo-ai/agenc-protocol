@@ -6,7 +6,7 @@ import { contestStake } from "./contest-retirement.js";
 import { classifyChange, indexAccountChanges } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
-import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection } from "./delivery-evidence.js";
+import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
 import { reviewerScope, roomImportEvidence, type RoomImportScope } from "./delivery-evidence.js";
 import { localExchangeHistory, rememberExchange } from "./exchange-history.js";
 import { JobExchangeSession } from "./job-exchange-session.js";
@@ -63,7 +63,11 @@ import {
   AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda,
   AgencError,
   SubmissionStatus,
+  TaskStatus,
+  directClaimState,
   findClaimPda,
+  getTaskClaimDecoder,
+  getTaskClaimDiscriminatorBytes,
   getTaskMarkerSize,
   taskThread,
   values,
@@ -149,6 +153,7 @@ import {
   isRetiredAgent,
   listingsOf,
   readAgent,
+  readProgramAccount,
   readHireableListing,
   hireableListingTerms,
   readListing,
@@ -235,6 +240,22 @@ const HIRE_RECONCILE_GRACE_MS = 150_000;
 const HIRE_BUSY_RETRIES = 8;
 /** A hired job that cannot be posted is refunded after this long. */
 const POSTING_GIVE_UP_MS = 30 * 60_000;
+
+type WorkQuoteEntry = {
+  quote: WorkerQuote;
+  terms: string;
+  deadline: number;
+  generation: string;
+  taskGeneration: string | null;
+  claim: Address;
+  claimedAt: number | null;
+  quotedAtChain: number;
+};
+const WORK_QUOTE_EXPIRED = "That job quote has expired.";
+const WORK_JOB_EXPIRED = "This job expired. Open Jobs to see the actions available now.";
+const WORK_JOB_RELEASED = "This job was given back.";
+const WORK_JOB_UNAVAILABLE = "This job is no longer available for that action.";
+const WORK_JOB_REASSIGNED = "This job is no longer assigned to this worker.";
 
 /** A hire stopped before a later account would cost more than approved. */
 /** The agreed outputs a public job spec names. A malformed agreement is refused. */
@@ -675,7 +696,9 @@ export class AgencWallet {
   readonly #personSteps = new WeakSet<Error>();
   readonly #fundingQuotes = new Map<string, { quote: EarnFundingQuote; chainExpires: number; target: bigint; action: string; before: string; offers: OfferRecord[] }>();
   readonly #spendingJob = new AsyncLocalStorage<string>();
-  readonly #workQuotes = new Map<string, { quote: WorkerQuote; terms: string; deadline: number; generation: string }>();
+  readonly #workQuotes = new Map<string, WorkQuoteEntry>();
+  readonly #closedWorkQuotes = new Map<string, string>();
+  #workQuoteCheck: Promise<void> | null = null;
   /**
    * An agent's waiting hires, found when stopping it for good was refused for
    * them, with what each pays: its loop takes them whatever its smallest pay
@@ -4325,11 +4348,15 @@ export class AgencWallet {
     const [live, clock, claims] = await Promise.all([liveContestEntries(this.#chain, task, historyPage?.checkpoint?.slot), this.#chain.clusterTime(), contestClaims(this.#chain, task)]);
     const previous = job.contestEntries ?? [];
     const archived = await archiveContestEntries(this.#chain, previous, historyPage?.events ?? []);
+    const required = publishedOutputs(job.jobSpec)?.requiredFiles ?? [];
     const entries = await Promise.all(live.map(async ({ entry: snapshot, data }) => {
-      const entry = identifyEntry(snapshot, archived);
-      if (entry.text !== null || entry.uri !== null || entry.files?.length) return entry;
-      const result = await this.#loadResult(entry.hash, data);
-      return { ...entry, text: result?.text ?? null, uri: result?.uri ?? null, textTruncated: result?.textTruncated ?? false, files: result?.files ?? [] };
+      const { missingRequiredFiles: _previousMissing, ...entry } = identifyEntry(snapshot, archived);
+      const [result, missing] = await Promise.all([
+        entry.text !== null || entry.uri !== null || entry.files?.length ? null : this.#loadResult(entry.hash, data),
+        required.length ? reviewRead(missingPublicFiles(this.#services, entry.hash, data, required)) : null,
+      ]);
+      return { ...entry, ...(result && { text: result.text, uri: result.uri, textTruncated: result.textTruncated, files: result.files }),
+        ...(missing !== null && { missingRequiredFiles: missing }) };
     }));
     const history = archived.filter(e => !entries.some(l => l.id === e.id)).map(entry =>
       entry.status === "submitted" ? { ...entry, status: "closed" as const } : entry);
@@ -4434,12 +4461,22 @@ export class AgencWallet {
       const ttl = Math.min(window, this.#config.approvalTtlMs ?? 30 * 60_000);
       const expiry = this.#now() + ttl;
       const { quote } = await contestPlan(this.#chain, job, createNoopSigner(payer), input, newId("contest"), expiry, clock + Math.ceil(ttl / 1000), rate);
+      await this.#requireContestFiles(job, quote);
       quote.overageMicrocents = this.#contestOverage(job, quote).toString();
       quote.allowanceExceeded = quote.overageMicrocents !== "0";
       beforeContestExpiry(expiry, this.#now);
       this.#patchJob(jobId, entry => { entry.contestQuote = quote; });
       return this.#jobView(this.#jobRecord(jobId), agentId === undefined);
     });
+  }
+
+  async #requireContestFiles(job: JobRecord, quote: ContestQuote) {
+    if (quote.action !== "winner") return;
+    const required = publishedOutputs(job.jobSpec)?.requiredFiles;
+    if (!required?.length) return;
+    const entry = job.contestEntries?.find(entry => entry.id === quote.entryId && entry.hash === quote.proof);
+    if (!entry) return contestUnavailable("The entry changed. Refresh the contest.");
+    requireOutputFiles(await missingPublicFiles(this.#services, entry.hash, values.hexToBytes(entry.dataHex), required));
   }
 
   #contestExpense(job: JobRecord, quote: ContestQuote, feeOnly = false) {
@@ -4501,6 +4538,7 @@ export class AgencWallet {
               (this.#contestOverage(job, q) > BigInt(q.overageMicrocents ?? "0"))) {
             throw new WalletError("PRICE_CHANGED", "The payout, allowance or fees changed. Review a new quote.");
           }
+          await abortableTransport(signal, () => this.#requireContestFiles(job, q));
           const need = BigInt(q.networkFee.lamports) + BigInt(q.recordCost.lamports) + await this.#floor();
           if (await this.#chain.getBalance(payer.address) < need) throw new WalletError("NOT_ENOUGH_MONEY", "The paying balance cannot cover these fees.");
           beforeContestExpiry(q.expiresAt, this.#now);
@@ -5108,7 +5146,7 @@ export class AgencWallet {
       () => this.collectJobOutput(jobId, relay, agentId));
   }
 
-  async #deliveryEvidence(jobId: string, agentId?: string, relay = this.#services.exchangeRelay) {
+  async #deliveryEvidence(jobId: string, agentId?: string, relay = this.#services.exchangeRelay, allowIncomplete = false) {
     const job = this.#ownedJob(jobId, agentId);
     if (!job.task || (agentId !== undefined && job.payer !== "agent")) throw new WalletError("NOT_ALLOWED", "This agent does not pay for the job.");
     const signer = await this.#vault.signer(job.payer === "main" ? MAIN_KEY : this.#agentRecord(job.agentId).keyId);
@@ -5118,7 +5156,7 @@ export class AgencWallet {
     const terms = privateInputs ? approvedOutputs(await this.#stagingJournal(), privateInputs) : publishedOutputs(job.jobSpec);
     const bundle = privateInputs ? await this.#buyerOutput(job, current.binding.deliveryHash, journal, signer, relay, current.binding) : undefined;
     // A legacy job without an agreement stays readable; only payment needs one.
-    const evidence = await verifiedEvidence(current, this.#services, bundle, terms ?? DEFAULT_OUTPUT_AGREEMENT, !!privateInputs);
+    const evidence = await verifiedEvidence(current, this.#services, bundle, terms ?? DEFAULT_OUTPUT_AGREEMENT, !!privateInputs, allowIncomplete);
     return { journal, evidence, payer: signer.address, job, privateInputs, terms };
   }
 
@@ -5387,6 +5425,7 @@ export class AgencWallet {
       if (!quote?.canPay || quote.id !== quoteId) {
         throw new WalletError("NOT_ALLOWED", "The delivery or payment terms changed. Open the job and review it again.");
       }
+      requireOutputFiles(await this.#missingReviewFiles(job, provider, quote) ?? []);
       await this.#withReviewPayment(job, quote, "approve", async payer => {
         if (!isOwner) {
           const guard = (this as AgencWallet & { requireDeliveryInspection?: (jobId: string, agentId: string, hash: string, count: number, connection?: string) => Promise<void> }).requireDeliveryInspection;
@@ -5456,6 +5495,26 @@ export class AgencWallet {
     });
   }
 
+  async #missingReviewFiles(job: JobRecord, provider: Address, quote: ReviewQuote, agentId?: string) {
+    const privateInputs = privateRequirementFromSpec(job.jobSpec);
+    if (privateInputs && agentId !== undefined && job.payer !== "agent") return;
+    const agreement = privateInputs ? approvedOutputs(await this.#stagingJournal(), privateInputs) : publishedOutputs(job.jobSpec);
+    const required = agreement?.requiredFiles;
+    if (!required?.length) return;
+    if (privateInputs) {
+      const { evidence } = await this.#deliveryEvidence(job.id, agentId, this.#services.exchangeRelay, true);
+      const binding = evidence.binding;
+      if (binding.deliveryHash !== quote.deliveryHash || binding.round !== quote.submissionCount || binding.generation !== quote.claimGeneration)
+        throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
+      return required.filter(name => !evidence.files.some(file => file.name === name));
+    }
+    const submission = await readSubmission(this.#chain, job.task as Address, provider);
+    if (!submission || submission.account.submissionCount !== quote.submissionCount ||
+        Buffer.from(submission.account.proofHash).toString("hex") !== quote.deliveryHash)
+      throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
+    return missingPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required);
+  }
+
   async reviewRecord(jobId: string, agentId?: string, options: { before?: string; termsOnly?: boolean } = {}): Promise<ReviewRecord> {
     const job = this.#reviewJob(jobId, agentId);
     const provider = await reviewRead(this.#reviewProvider(job));
@@ -5467,6 +5526,12 @@ export class AgencWallet {
       reviewRead(this.#quoteReview(job, provider, rate)),
       options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), 6000),
     ]);
+    const quote = terms?.quote ?? null;
+    const missing = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId)) : undefined;
+    if (quote && missing !== undefined) {
+      quote.canPay = missing !== null && missing.length === 0;
+      if (missing !== null) quote.missingRequiredFiles = missing;
+    }
     const saved = job.role === "working" ? this.#store.state.workRecords?.[jobId] : job;
     const latest = history?.entries.find(entry => entry.action === "change" && entry.round === terms?.lastRevision?.round);
     const revision = terms?.lastRevision;
@@ -5505,7 +5570,7 @@ export class AgencWallet {
       ...(intent && { publication: { ...(intent.intendedDelivery && { intendedDelivery: intent.intendedDelivery }),
         hashes: intent.hashes, published: intent.published ?? [], confirmed: intent.confirmed, ...(intent.receipt && { signature: intent.receipt.signature }) } }),
       historyIncomplete: history?.missing === true, historyAvailable: history?.complete === true, termsAvailable: terms !== null,
-      resubmitBy: terms?.resubmitBy ?? null, quote: terms?.quote ?? null,
+      resubmitBy: terms?.resubmitBy ?? null, quote,
       draft: draft && draft.quoteId === terms?.quote?.id ? draft : null };
   }
 
@@ -6248,9 +6313,68 @@ export class AgencWallet {
 
   pendingWork() {
     for (const [id, { deadline }] of this.#workQuotes) {
-      if (deadline <= monotonicMs()) this.#workQuotes.delete(id);
+      if (deadline <= monotonicMs()) this.#withdrawWorkQuote(id, WORK_QUOTE_EXPIRED);
     }
     return [...this.#workQuotes.values()].map(({ quote }) => structuredClone(quote));
+  }
+
+  async readPendingWork() {
+    await this.#refreshWorkQuotes();
+    return this.pendingWork();
+  }
+
+  #withdrawWorkQuote(id: string, reason: string) {
+    if (!this.#workQuotes.delete(id)) return;
+    this.#closedWorkQuotes.set(id, reason);
+    if (this.#closedWorkQuotes.size > 128) this.#closedWorkQuotes.delete(this.#closedWorkQuotes.keys().next().value!);
+    this.#emit({ type: "approval", approvalId: id });
+    this.#emit({ type: "overview" });
+  }
+
+  async #workQuoteProblem(entry: WorkQuoteEntry, now: number, read?: Chain["readRawAccount"]) {
+    const { action, job } = entry.quote;
+    // A fresh release can still close a claim after the work deadline.
+    if ((job.deadline > 0 && now > job.deadline && (action !== "release" || entry.quotedAtChain <= job.deadline)) ||
+        (!job.cleanup && job.expiresAt !== null && job.expiresAt > 0 && now > job.expiresAt)) return WORK_JOB_EXPIRED;
+    const task = workAddress(job.task);
+    const [account, claim] = await Promise.all([
+      readTask(this.#chain, task, read),
+      readProgramAccount(this.#chain, entry.claim, getTaskClaimDiscriminatorBytes(), data => getTaskClaimDecoder().decode(data), read),
+    ]);
+    if (!account) return WORK_JOB_UNAVAILABLE;
+    const reassigned = entry.taskGeneration !== null && Buffer.from(account.reserved).readBigUInt64LE(3).toString() !== entry.taskGeneration;
+    if (action === "claim") {
+      const state = directClaimState(account, BigInt(now));
+      if (state === "expired") return WORK_JOB_EXPIRED;
+      if (reassigned || state === "occupied" || claim) return "This job is no longer available to take.";
+      if (state !== "available") return WORK_JOB_UNAVAILABLE;
+    } else if (reassigned || (claim && Number(claim.claimedAt) !== entry.claimedAt)) {
+      return WORK_JOB_REASSIGNED;
+    } else if (!claim && account.status === TaskStatus.Open) {
+      return WORK_JOB_RELEASED;
+    } else if (!claim || claim.isCompleted || (!job.cleanup && account.status !== TaskStatus.InProgress && account.status !== TaskStatus.PendingValidation)) {
+      return WORK_JOB_REASSIGNED;
+    }
+  }
+
+  #refreshWorkQuotes(): Promise<void> {
+    if (this.#closed || !this.#workQuotes.size) return Promise.resolve();
+    this.#workQuoteCheck ??= this.#checkPendingWorkQuotes().finally(() => { this.#workQuoteCheck = null; });
+    return this.#workQuoteCheck;
+  }
+
+  async #checkPendingWorkQuotes() {
+    const entries = [...this.#workQuotes];
+    const [now, read] = await Promise.all([
+      this.#chain.clusterTime().catch(() => null),
+      observeAccounts(this.#chain, entries.flatMap(([, entry]) => [workAddress(entry.quote.job.task), entry.claim])),
+    ]);
+    await Promise.all(entries.map(async ([id, entry]) => {
+      const problem = now === null ? undefined : await this.#workQuoteProblem(entry, now, read).catch(() => undefined);
+      if (this.#workQuotes.get(id) === entry && (problem || entry.deadline <= monotonicMs())) {
+        this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
+      }
+    }));
   }
 
   async quoteWork(agentId: string, task: string, action: WorkAction) {
@@ -6258,6 +6382,7 @@ export class AgencWallet {
     if (action !== "claim" && action !== "submit" && action !== "release")
       throw new WalletError("BAD_REQUEST", "Choose a worker action.");
     const dispatch = this.#workLane(agentId, action === "release", true);
+    await this.#refreshWorkQuotes();
     await this.#reconcileWorkAllowance(agentId);
     const rate = await this.#workRate();
     return dispatch(async (ctx, agent) => {
@@ -6295,7 +6420,8 @@ export class AgencWallet {
       // The owner must always be able to read the entire pending list over the wallet socket.
       const pendingBytes = Buffer.byteLength(JSON.stringify([...this.pendingWork(), quote]));
       if (this.#workQuotes.size >= 24 || pendingBytes > MAX_FRAME_BYTES - 4096) throw new WalletError("NOT_ALLOWED", "Too many job requests are waiting.");
-      this.#workQuotes.set(quote.id, { quote, terms, deadline, generation });
+      this.#workQuotes.set(quote.id, { quote, terms, deadline, generation, taskGeneration: job.taskGeneration,
+        claim: job.claimAccount, claimedAt: "claimedAt" in job ? job.claimedAt : null, quotedAtChain: chainNow });
       this.#emit({ type: "approval", approvalId: quote.id });
       this.#emit({ type: "overview" });
       return structuredClone(quote);
@@ -6304,14 +6430,28 @@ export class AgencWallet {
 
   async decideWork(id: string, approve: boolean) {
     const entry = this.#workQuotes.get(id);
-    this.#workQuotes.delete(id);
-    this.#emit({ type: "overview" });
-    if (!entry || entry.deadline <= monotonicMs()) throw new WalletError("NOT_ALLOWED", "That job quote has expired.");
-    if (!approve) return { approved: false };
+    const unavailable = () => new WalletError("NOT_ALLOWED", this.#closedWorkQuotes.get(id) ?? WORK_QUOTE_EXPIRED);
+    if (!entry) throw unavailable();
+    if (!approve) {
+      this.#workQuotes.delete(id);
+      this.#emit({ type: "overview" });
+      if (entry.deadline <= monotonicMs()) throw unavailable();
+      return { approved: false };
+    }
     const { agentId, action, job, charge } = entry.quote;
     const task = workAddress(job.task);
     const dispatch = this.#workLane(agentId, action === "release");
     await dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
+      if (this.#workQuotes.get(id) !== entry) throw unavailable();
+      const read = await observeAccounts(this.#chain, [task, entry.claim]);
+      const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime(), read);
+      if (this.#workQuotes.get(id) !== entry) throw unavailable();
+      if (problem || entry.deadline <= monotonicMs()) {
+        this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
+        throw unavailable();
+      }
+      this.#workQuotes.delete(id);
+      this.#emit({ type: "overview" });
       let rate: number | undefined;
       let sent = false;
       let delivery: SubmissionIntent | undefined;
@@ -6948,14 +7088,20 @@ export class AgencWallet {
   }
 
   #onEarnNotice(agentId: string, notice: EarnNotice): void {
-    if (notice.type === "job-changed" || notice.type === "paid") {
+    if (notice.type === "claim-ended") {
+      const reason = notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;
+      for (const [id, { quote }] of this.#workQuotes) {
+        if (quote.agentId === agentId && quote.job.task === notice.task) this.#withdrawWorkQuote(id, reason);
+      }
+    }
+    if (notice.type === "job-changed" || notice.type === "paid" || notice.type === "claim-ended") {
       // The buyer and provider can share this wallet. Refresh only the matching
       // buyer job, through its lane, without running any automatic settlement.
       const buyer = Object.values(this.#store.state.jobs).find(job =>
         job.role === "buying" && job.task === notice.task && job.phase === "active");
       if (buyer !== undefined) this.#backgroundWork(this.#advance(buyer.id, false, true));
     }
-    if (notice.type === "job-changed") {
+    if (notice.type === "job-changed" || notice.type === "claim-ended") {
       this.#emit({ type: "job", jobId: `earn_${agentId}_${notice.task}` });
     }
     if (notice.type === "state" && this.#earn.state(agentId).state === "working") {
@@ -8112,6 +8258,7 @@ export class AgencWallet {
   }
 
   async #runTick(periodic: boolean): Promise<void> {
+    await this.#refreshWorkQuotes();
     // A restore waiting for consent pauses only seller work: new claims,
     // Earns and offers. Buying jobs, approvals and notices keep moving.
     const sellerPaused = this.#store.state.businessRecovery?.requiresConsent === true;
@@ -8314,7 +8461,10 @@ export class AgencWallet {
       void this.#tick(true);
     }, intervalMs ?? 60_000);
     this.#timer.unref?.();
-    this.#checkTimer = setInterval(() => this.#readFreshChecks(), OFFER_CHECK_FAST_MS);
+    this.#checkTimer = setInterval(() => {
+      this.#readFreshChecks();
+      void this.#refreshWorkQuotes();
+    }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
   }
 

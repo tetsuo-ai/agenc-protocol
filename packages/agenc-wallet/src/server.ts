@@ -252,7 +252,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     overview: () => wallet.overview(),
     "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
-    "work.pending": async () => wallet.pendingWork(),
+    "work.pending": () => wallet.readPendingWork(),
     "work.decide": (p) => wallet.decideWork(text(p.id, "quote"), p.approve === true),
     "work.choose": async (p) => wallet.chooseWork(text(p.agentId, "agent"), p.manual),
     "agents.create": (params) =>

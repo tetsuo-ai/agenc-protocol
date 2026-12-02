@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import path from "node:path";
 import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
+import { findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 import { SANDBOX_USD_PER_SOL } from "../src/sandbox.js";
 
@@ -80,6 +81,69 @@ describe("a work quote's yes after something that moves no lamports", () => {
     await eventually(async () => (await wallet.openWork(id)).held?.preview === "Room output");
     expect(await wallet.decideWork(giveBack.id, true)).toEqual({ approved: true });
     expect((await wallet.openWork(id)).held).toBeNull();
+  }, 30000);
+
+  it("withdraws the Submit card and explains an old press after giving the job back", async () => {
+    const { wallet, id, task } = await setup();
+    await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+    await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
+    const submit = await wallet.quoteWork(id, task, "submit");
+    const giveBack = await wallet.quoteWork(id, task, "release");
+    const approvals: string[] = [];
+    const unsubscribe = wallet.on(event => {
+      if (event.type === "approval") approvals.push(event.approvalId);
+    });
+    try {
+      await wallet.decideWork(giveBack.id, true);
+      expect.soft(wallet.pendingWork().filter(quote => quote.job.task === task)).toEqual([]);
+      expect.soft(approvals).toContain(submit.id);
+      await expect(wallet.decideWork(submit.id, true)).rejects.toThrow("This job was given back.");
+    } finally { unsubscribe(); }
+  }, 30000);
+
+  it("withdraws Submit and Give job back quotes when their job expires", async () => {
+    const { wallet, id, task } = await setup();
+    await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+    await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
+    const submit = await wallet.quoteWork(id, task, "submit");
+    const release = await wallet.quoteWork(id, task, "release");
+    const { sandbox } = world!;
+    sandbox.advanceClock(submit.job.deadline - await sandbox.chain.clusterTime() + 1);
+    const approvals: string[] = [];
+    const unsubscribe = wallet.on(event => {
+      if (event.type === "approval") approvals.push(event.approvalId);
+    });
+    try {
+      await wallet.tick();
+      expect(wallet.pendingWork()).toEqual([]);
+      expect(approvals).toEqual(expect.arrayContaining([submit.id, release.id]));
+      await expect(wallet.decideWork(submit.id, true)).rejects.toThrow("This job expired.");
+      await expect(wallet.decideWork(release.id, true)).rejects.toThrow("This job expired.");
+    } finally { unsubscribe(); }
+  }, 30000);
+
+  it("withdraws a Take job quote when another worker claims the job", async () => {
+    const { wallet, id, task } = await setup();
+    const take = await wallet.quoteWork(id, task, "claim");
+    const { sandbox } = world!;
+    const authority = await sandbox.market.fundedSigner();
+    const client = sandbox.chain.clientFor(authority);
+    const agentId = values.randomId32();
+    await client.registerAgent({ authority, agentId, capabilities: 1n, endpoint: "https://worker.invalid", metadataUri: null, stakeAmount: 10_000_000n });
+    const [worker] = await findAgentPda({ agentId });
+    const [pointer] = await findTaskJobSpecPda({ task });
+    const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+    await client.claimTaskWithJobSpec({ task, worker, authority, jobSpecHash: Uint8Array.from(jobSpecHash) });
+    const approvals: string[] = [];
+    const unsubscribe = wallet.on(event => {
+      if (event.type === "approval") approvals.push(event.approvalId);
+    });
+    try {
+      await wallet.tick();
+      expect(wallet.pendingWork()).toEqual([]);
+      expect(approvals).toContain(take.id);
+      await expect(wallet.decideWork(take.id, true)).rejects.toThrow("This job is no longer available to take.");
+    } finally { unsubscribe(); }
   }, 30000);
 
   it("gives the job back when the worker handed the job to its owner between the card and the yes", async () => {

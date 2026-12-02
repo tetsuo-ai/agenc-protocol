@@ -47,6 +47,7 @@ async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
   const [claimAccount] = await findClaimPda({ task, bidder: agent.agentPda });
   return {
     claimAccount, recordAccount: (await findWorkerStatsPda({ worker: agent.agentPda }))[0],
+    taskGeneration: data.maxWorkers === 1 ? Buffer.from(data.reserved).readBigUInt64LE(3).toString() : null,
     escrowAccount: (await findEscrowPda({ task }))[0],
     submissionAccount: (await findTaskSubmissionPda({ claim: claimAccount }))[0],
     task, reward: data.rewardAmount.toString(), payout: expectedWorkerPayout({ ...data, protocolFeeBps }).toString(),

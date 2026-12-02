@@ -19,7 +19,7 @@ afterEach(async () => {
 
 const POSTCARD = PRACTICE_SERVICES.find((service) => service.picture === true)!;
 
-async function hirePostcard(started: World): Promise<string> {
+async function hirePostcard(started: World, requiredFile?: string): Promise<string> {
   const { wallet, sandbox } = started;
   const listing = await sandbox.addService(POSTCARD);
   const agent = await wallet.createAgent("My assistant");
@@ -28,7 +28,9 @@ async function hirePostcard(started: World): Promise<string> {
     refill: REVIEW_ALLOWANCE,
   });
   await wallet.fundAgent(agent.id, { usdCents: 400 });
-  const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A postcard for my desk." });
+  const { job, approval } = await wallet.hire({ agentId: agent.id, listing, request: "A postcard for my desk.",
+    ...(requiredFile && { outputs: { requiredFiles: [requiredFile], allowTextOnly: false } }) });
+  if (approval) await wallet.decideApproval(approval.id, true);
   // The house provider does the job: the picture and the delivery that lists it.
   expect(await sandbox.workOnce()).toBe(1);
   expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
@@ -36,6 +38,20 @@ async function hirePostcard(started: World): Promise<string> {
 }
 
 describe("a delivery with a picture", () => {
+  it.each(["welcome.txt", "postcard.png"])("enforces the required file %s on a hire", async requiredFile => {
+    world = await startWorld();
+    const { wallet } = world;
+    const jobId = await hirePostcard(world, requiredFile);
+    const present = requiredFile === "postcard.png";
+    const { quote } = await wallet.reviewRecord(jobId, undefined, { termsOnly: true });
+    expect.soft(quote).toMatchObject({ missingRequiredFiles: present ? [] : [requiredFile], canPay: present });
+    if (present) expect((await confirmPayout(wallet, jobId)).status).toBe("paid");
+    else {
+      await expect(confirmPayout(wallet, jobId)).rejects.toThrow("This delivery is missing welcome.txt. Ask for changes or turn it down.");
+      expect((await wallet.getJob(jobId, true)).status).toBe("delivered");
+    }
+  }, 30000);
+
   it("shows the words, lists the picture, and hands the picture over checked", async () => {
     world = await startWorld();
     const { wallet, sandbox } = world;

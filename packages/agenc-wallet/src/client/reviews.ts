@@ -24,6 +24,8 @@ export interface ReviewQuote {
   payer?: string;
   dailyLimitCents?: number | null;
   canPay: boolean;
+  /** Required file names that are absent from this delivery or could not be verified. */
+  missingRequiredFiles?: string[];
   /** The buyer decision checks this round and hash during execution. */
   submissionBound?: true;
   submissionCount: number;

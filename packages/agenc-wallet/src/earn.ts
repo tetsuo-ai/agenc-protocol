@@ -244,6 +244,7 @@ export interface EarnedJob {
 export type EarnNotice =
   | { type: "state" }
   | { type: "job-changed"; task: string }
+  | { type: "claim-ended"; task: string; reason: "released" | "expired" | "closed" }
   | { type: "paid"; task: string; earnedLamports: bigint; signature: string | null }
   | { type: "failed"; task: string; failure: EarnFailure };
 
@@ -1540,9 +1541,16 @@ export class EarnHost {
         if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });
         break;
       case "settlement.auto-accepted":
-      case "claim.released":
         if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });
         this.#log(`earn ${agentId}: ${event.event} ${String(event.task ?? "")}`);
+        break;
+      case "task.given-up":
+      case "claim.released":
+        if (typeof event.task === "string") {
+          const reason = event.event === "task.given-up" ? event.cause : event.how;
+          this.#notify(agentId, { type: "claim-ended", task: event.task,
+            reason: reason === "released" || reason === "expired" ? reason : "closed" });
+        }
         break;
       case "settlement.auto-accept-failed":
       case "claim.release-failed":
