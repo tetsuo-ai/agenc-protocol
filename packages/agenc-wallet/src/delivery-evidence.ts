@@ -38,9 +38,9 @@ export async function missingPublicFiles(services: MarketServices, proofHashHex:
   return required.filter((_, index) => !present[index]);
 }
 
-export function requireOutputFiles(missing: readonly string[]) {
+export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {
   if (missing.length) {
-    throw new WalletError("NOT_ALLOWED", `This delivery is missing ${missing.join(", ")}. Ask for changes or turn it down.`);
+    throw new WalletError("NOT_ALLOWED", `This delivery is missing ${missing.join(", ")}. ${next}`);
   }
 }
 

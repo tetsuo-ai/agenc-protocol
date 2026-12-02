@@ -4471,12 +4471,13 @@ export class AgencWallet {
   }
 
   async #requireContestFiles(job: JobRecord, quote: ContestQuote) {
-    if (quote.action !== "winner") return;
+    if (quote.action !== "winner" && quote.action !== "release") return;
     const required = publishedOutputs(job.jobSpec)?.requiredFiles;
     if (!required?.length) return;
     const entry = job.contestEntries?.find(entry => entry.id === quote.entryId && entry.hash === quote.proof);
     if (!entry) return contestUnavailable("The entry changed. Refresh the contest.");
-    requireOutputFiles(await missingPublicFiles(this.#services, entry.hash, values.hexToBytes(entry.dataHex), required));
+    requireOutputFiles(await missingPublicFiles(this.#services, entry.hash, values.hexToBytes(entry.dataHex), required),
+      quote.action === "winner" ? "Check the files again or reject this entry." : "Check the files again before releasing its share.");
   }
 
   #contestExpense(job: JobRecord, quote: ContestQuote, feeOnly = false) {

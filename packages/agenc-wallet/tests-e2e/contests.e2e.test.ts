@@ -127,6 +127,29 @@ it.each([false, true])("checks a contest entry's required files before awarding 
   }
 });
 
+it("checks required files again before the wallet releases a contest share", async () => {
+  let unavailableHash: string | undefined;
+  world = await startWorld({ services: base => ({ ...base,
+    fetchFile: hash => hash === unavailableHash ? Promise.resolve(null) : base.fetchFile(hash),
+  }) });
+  const { wallet, sandbox } = world;
+  const { task, hash, job } = await post(false, 3, outputs);
+  const worker = await enter(task, hash, true, await welcomeDelivery());
+  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  const file = (await wallet.jobDelivery(job.id, true, undefined, entry.id)).files[0]!;
+  sandbox.advanceClock(job.terms!.contest!.releaseAt - await sandbox.chain.clusterTime());
+  const selection = () => wallet.quoteContest(job.id, { entryId: entry.id, action: "release" });
+  const quote = (await selection()).contestQuote!;
+  const before = await world.balance(worker.authority);
+  unavailableHash = file.sha256;
+  await expect(wallet.decideContest(job.id, quote.id, true)).rejects.toThrow(/missing welcome\.txt/);
+  expect(await world.balance(worker.authority)).toBe(before);
+  await expect(selection()).rejects.toThrow(/missing welcome\.txt/);
+  unavailableHash = undefined;
+  expect((await wallet.decideContest(job.id, quote.id, true)).status).toBe("paid");
+  expect(await world.balance(worker.authority) - before).toBe(BigInt(quote.prize.lamports) + BigInt(quote.entryRefund.lamports));
+});
+
 it("quotes and posts from the main balance, then refunds the creator when no one enters", async () => {
   world = await startWorld();
   const { wallet, sandbox } = world;
