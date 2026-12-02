@@ -92,7 +92,7 @@ import { beforeContestExpiry, contestSigner } from "./contest-deadline.js";
 import type { ContestAction, ContestQuote } from "./client/types.js";
 import { ceilingLamports, jobNetworkFees, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
 import { allowanceUnknown, RESTORED_ALLOWANCE_TEXT } from "./job-money.js";
-import { checkedAcceptance, jobIdentity, resolveJobTerms, type TermsInput } from "./job-terms.js";
+import { jobIdentity, publishedAcceptance, resolveJobTerms, type TermsInput } from "./job-terms.js";
 import { legacyRefreshLimit, buildJobQuote, checkPriceLimit, jobCosts, buyerPriceLimit, allowanceRate } from "./job-quote.js";
 import type { JobTerms, ServiceView } from "./client/types.js";
 import { WALLET_CAPABILITIES } from "./client/types.js";
@@ -197,6 +197,7 @@ import { centsToLamports, lamportsToCents, PRICE_CACHE_MS, type PriceSource } fr
 import { createRecordKeeper, type RecordKeeper } from "./records.js";
 import {
   buildJobSpec,
+  inPublishedForm,
   jobSpecHash,
   normalizeJobSpecText,
   tidyText,
@@ -613,13 +614,23 @@ export function requestTitle(request: string): string {
   while (end > 0 && " \t\r.!?,;:".includes(line[end - 1]!)) end -= 1;
   const title = tidyText(line.slice(0, end), line.length) ?? "Request";
   const maxLength = 60;
-  if (title.length <= maxLength) return title;
+  // In the form the marketplace publishes it, whatever the cut, so the brief shows what the card did.
+  if (title.length <= maxLength) return normalizeJobSpecText(title);
   const suffix = "...";
   const limit = maxLength - suffix.length;
   const boundary = title.lastIndexOf(" ", limit);
   // An unbroken word can exceed the limit. Keep a complete Unicode code point at the cut.
   const prefix = title.slice(0, boundary > 0 ? boundary : limit).replace(/[\uD800-\uDBFF]$/u, "");
-  return prefix + suffix;
+  return normalizeJobSpecText(prefix + suffix);
+}
+
+/**
+ * The agreed terms a hire's brief ends with, in the form the marketplace publishes them: they are the seller's own
+ * words, folded as the kit folds the whole brief. They start on a line of their own, and no folding reaches across a
+ * line break, so the brief is the folded request followed by exactly these.
+ */
+function agreedTermsBlock(agreed: Parameters<typeof publicListingBrief>[1], payingCreator: string | undefined): string {
+  return publicListingBrief("", agreed, payingCreator).normalize("NFKC");
 }
 
 /** What the journal keeps of a turn-down the chain shows, or nothing. */
@@ -2276,11 +2287,12 @@ export class AgencWallet {
   async #hire(params: Parameters<AgencWallet["hire"]>[0], quoteOnly: boolean, fingerprint: string): Promise<{ job: JobView; approval: ApprovalView | null }> {
     const agent = this.#agentRecord(params.agentId);
     refuseReservedPurchase(params as unknown as Record<string, unknown>);
-    const request = typeof params.request === "string" ? params.request.trim() : "";
+    // As the marketplace will publish it, before anything is checked or quoted: the card shows what is published.
+    const request = typeof params.request === "string" ? normalizeJobSpecText(params.request) : "";
     if (request.length === 0 || request.length > 4_000) {
       throw new WalletError("BAD_REQUEST", "Say what you want done, in up to 4,000 characters.");
     }
-    const checks = checkedAcceptance(params.acceptance);
+    const checks = publishedAcceptance(params.acceptance);
     const key = params.idempotencyKey?.trim() || null;
     const again = await this.#sameCall(agent.id, key, "hire", fingerprint, () => jobIdentity(params, quoteOnly, "raw"));
     if (again !== null) return again;
@@ -2323,9 +2335,11 @@ export class AgencWallet {
       throw new WalletError("PRICE_CHANGED", "The listing changed. Request a fresh reply and quote.");
     // Bind the paying creator, who funds and reviews, next to the requester who agreed the terms.
     const payingCreator = agreed ? await this.#hirePayerAddress(agent, terms.priceLamports) : undefined;
-    const approvedRequest = agreed ? publicListingBrief(request, agreed, payingCreator) : request;
+    const approvedRequest = agreed ? request + agreedTermsBlock(agreed, payingCreator) : request;
     if (approvedRequest.length > 4000) throw new WalletError("BAD_REQUEST", "Shorten the request so the selected terms fit the brief.");
-    const spec = buildJobSpec({ title: terms.name, request: approvedRequest, acceptance, listing, terms: jobTerms });
+    // The service's name heads the published brief, so it is in the published form too.
+    const title = normalizeJobSpecText(terms.name);
+    const spec = buildJobSpec({ title, request: approvedRequest, acceptance, listing, terms: jobTerms });
     if (admission.privateInputs) spec.privateInputs = admission.privateInputs;
     if (agreed && payingCreator !== undefined) { spec.agreedTerms = { ...agreed, payingCreator }; jobTerms.inquiry = { ...agreed, payingCreator }; }
     const hash = await jobSpecHash(spec);
@@ -2366,7 +2380,7 @@ export class AgencWallet {
       idempotencyKey: key,
       listing,
       providerAgent: terms.providerAgent,
-      title: terms.name,
+      title,
       request: approvedRequest,
       ...(agreement && { listingAgreement: structuredClone(agreement) }),
       acceptance,
@@ -2557,11 +2571,12 @@ export class AgencWallet {
     deadlineDays?: number;
     acceptance?: string[];
   }): Promise<RequestTerms> {
-    const request = typeof params.request === "string" ? params.request.trim() : "";
+    // As the marketplace will publish it, before anything is checked or quoted: the card shows what is published.
+    const request = typeof params.request === "string" ? normalizeJobSpecText(params.request) : "";
     if (request.length === 0 || request.length > 4_000) {
       throw new WalletError("BAD_REQUEST", "Say what you need, in up to 4,000 characters.");
     }
-    const acceptance = checkedAcceptance(params.acceptance);
+    const acceptance = publishedAcceptance(params.acceptance);
     const clock = await this.#chain.clusterTime();
     const terms = resolveJobTerms(params, clock, this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS, null);
     if (typeof params.reward !== "object" || params.reward === null) {
@@ -3086,7 +3101,7 @@ export class AgencWallet {
       const agreed = await this.#agreedTerms(job.listingAgreement, toAddress(job.listing ?? "", "service"), this.#agentRecord(job.agentId).address);
       const payingCreator = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address;
       if (job.terms?.inquiry?.agreementHash !== agreed.agreementHash || job.terms.inquiry.payingCreator !== payingCreator ||
-          !job.request.endsWith(publicListingBrief("", agreed, payingCreator)))
+          !job.request.endsWith(agreedTermsBlock(agreed, payingCreator)))
         throw new WalletError("PRICE_CHANGED", "The agreed terms or paying wallet changed. Request a new quote.");
     }
     const admission = job.terms?.admission;
@@ -3843,16 +3858,17 @@ export class AgencWallet {
     let jobSpecUri = job.jobSpecUri;
     if (jobSpecUri === null) {
       // A job hired before requests were published first. Publishing it now
-      // only helps if that gives the very request the hire committed to.
-      const published = await this.#services.publishJobSpec({
+      // only helps if that gives the very request the hire committed to, and
+      // text kept in another form than the marketplace publishes never does.
+      const brief = {
         title: job.title,
         request: job.request,
         acceptance: job.acceptance,
         ...(job.terms && { terms: job.terms }),
         listing: request ? null : (job.listing as Address),
-        signer: payer,
-      });
-      if (published.hashHex !== job.jobSpecHashHex) {
+      };
+      const published = inPublishedForm(brief) ? await this.#services.publishJobSpec({ ...brief, signer: payer }) : null;
+      if (published === null || published.hashHex !== job.jobSpecHashHex) {
         await this.#cancelUnposted(job, notPosted);
         return;
       }

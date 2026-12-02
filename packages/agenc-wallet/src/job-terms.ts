@@ -6,6 +6,7 @@ import type { AmountInput } from "./client/protocol.js";
 import type { JobTerms } from "./client/types.js";
 import { WalletError } from "./errors.js";
 
+import { normalizeJobSpecText } from "./job-spec-text.js";
 import { tidyText } from "./services.js";
 
 /** Checks a delivery has to pass, as a buyer wrote them: at most 8 lines of 300 characters. */
@@ -21,6 +22,19 @@ export function checkedAcceptance(list: readonly string[] | undefined): string[]
     throw new WalletError("BAD_REQUEST", "Use at most 8 checks.");
   }
   return acceptance;
+}
+
+/**
+ * The checks as the marketplace will publish them (`normalizeJobSpecText`), which is how the wallet checks them for
+ * its own lines, quotes them and shows them on the card. A call's identity keeps `checkedAcceptance`.
+ */
+export function publishedAcceptance(list: readonly string[] | undefined): string[] {
+  return checkedAcceptance(list).map((item) => {
+    const line = normalizeJobSpecText(item);
+    if (line.length === 0) throw new WalletError("BAD_REQUEST", "A check cannot be empty.");
+    if (line.length > 300) throw new WalletError("BAD_REQUEST", "Use up to 300 characters per check.");
+    return line;
+  });
 }
 
 export interface TermsInput extends PurchaseAttachments {

@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { generateKeyPairSigner } from "@solana/kit";
-import { purchaseAdmission, purchaseCriteria } from "../src/purchase-admission.js";
+import { purchaseAdmission, purchaseCriteria, reservedPurchaseText } from "../src/purchase-admission.js";
 import { listingDetails, tidyDetails } from "../src/listing-details.js";
 
 it("reads the normalized seller-funded policy from the verified listing and preserves it in the cache", async () => {
@@ -56,4 +56,19 @@ it("refuses staged files approved for a different provider before funding", asyn
     .rejects.toMatchObject({ code: "NOT_AVAILABLE" });
   await expect(purchaseAdmission({ privateCommitment: commitment }, { approvedJobInputs: async () => requirement }, true, undefined, provider))
     .rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+});
+
+it("refuses checks that read as the wallet's own lines once the marketplace folds them, in any width or case (0.1.22 review)", () => {
+  for (const line of [
+    "Agreed outputs v1： at least one file; required files: report.pdf",
+    "Ａgreed outputs v1: text-only delivery allowed; no required files",
+    "AGREED  OUTPUTS V1: at least one file; no required files",
+    `Private input handoff v1：${"a".repeat(64)}`,
+    `Allow one seller－funded supplier under policy ${"0".repeat(64)}`,
+    "Share the approved input with supplier under grant ＡＢＣ",
+  ]) expect(() => purchaseCriteria([line], {}), line).toThrow("Use the approved private input or supplier selection for these criteria.");
+  // A request or a message carrying one is refused too.
+  expect(reservedPurchaseText(`Write it.\nＰrivate input handoff v1: ${"a".repeat(64)}`)).toBe(true);
+  // Words that only mention them are the buyer's own check.
+  expect(purchaseCriteria(["List the agreed outputs v1 files in the report."], {})).toEqual(["List the agreed outputs v1 files in the report."]);
 });

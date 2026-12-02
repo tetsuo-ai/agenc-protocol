@@ -95,6 +95,7 @@ import {
   buildJobSpec,
   decodeResultPointer,
   digestFromPointer,
+  inPublishedForm,
   normalizeJobSpecText,
   sha256Hex,
   type ApprovalPayment,
@@ -859,7 +860,9 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       return `agenc://job-spec/sha256/${hash.hex}`;
     },
     async publishJobSpec(input) {
-      // Practice keeps its compact envelope but publishes the same text as the hosted kit.
+      // Practice keeps its compact envelope but publishes the same text as the hosted kit, and, as the hosted
+      // check does, refuses text the kit would publish other than the quote showed it.
+      if (!inPublishedForm(input)) throw new WalletError("NOT_AVAILABLE", "The published brief differs from the quote. Request a new quote.");
       const spec = buildJobSpec(input, normalizeJobSpecText);
       const hash = await values.canonicalJobSpecHash(spec);
       jobSpecs.set(hash.hex, envelopeBytes(spec, hash.hex));

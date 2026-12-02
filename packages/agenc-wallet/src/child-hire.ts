@@ -26,7 +26,8 @@ import { CHILD_SHARE_PREFIX, childSharePayload } from "./client/child-hire.js";
 import type { ApprovalView, JobTerms } from "./client/types.js";
 import { WalletError } from "./errors.js";
 import { sellerProceeds } from "./seller-terms.js";
-import { matchesJobSpecText, matchesJobSpecTextList, type MarketServices } from "./services.js";
+import { normalizeJobSpecText } from "./job-spec-text.js";
+import type { MarketServices } from "./services.js";
 import { money } from "./views.js";
 
 import { childHolds, childState, type ChildHireRecord, type ChildHireState } from "./child-hire-store.js";
@@ -85,12 +86,14 @@ export function checkedChildPolicy(value: ChildHirePolicy): ChildHirePolicy {
   };
 }
 export function checkedChildRequest(value: ChildHireRequest): ChildHireRequest {
+  // The public brief as the marketplace will publish it: the card, the buyer's share grant and the supplier's
+  // published brief all carry exactly this text.
+  const brief = typeof value?.brief === "string" ? normalizeJobSpecText(value.brief) : "";
   if (
     !value ||
     Object.keys(value).some((k) => !["listing", "brief", "outputs", "privateCommitment"].includes(k)) ||
-    typeof value.brief !== "string" ||
-    !value.brief.trim() ||
-    value.brief.length > 4000 ||
+    !brief ||
+    brief.length > 4000 ||
     !Array.isArray(value.outputs) ||
     !value.outputs.length ||
     value.outputs.length > 6 ||
@@ -101,7 +104,7 @@ export function checkedChildRequest(value: ChildHireRequest): ChildHireRequest {
     refuseChild("Choose a service, public brief and required outputs.");
   return {
     listing: address(value.listing),
-    brief: value.brief.trim(),
+    brief,
     outputs: [...value.outputs],
     ...(value.privateCommitment && {
       privateCommitment: value.privateCommitment,
@@ -611,8 +614,8 @@ export class ChildHires {
       refuseChild("The supplier quote, parent claim or policy changed. Review the terms again.");
     const published = parseJobBrief(job.jobSpec);
     if (
-      !matchesJobSpecText(published.request, view.request.brief) ||
-      !matchesJobSpecTextList(published.acceptance, job.acceptance) ||
+      published.request !== view.request.brief ||
+      JSON.stringify(published.acceptance) !== JSON.stringify(job.acceptance) ||
       !published.acceptance.includes(CHILD_LINEAGE + record.grant.parentTask) ||
       (await values.canonicalJobSpecHash(job.jobSpec)).hex !== job.jobSpecHashHex
     )

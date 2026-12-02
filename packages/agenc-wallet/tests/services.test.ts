@@ -17,6 +17,7 @@ import {
   decodeResultPointer,
   digestFromPointer,
   jobSpecHash,
+  normalizeJobSpecText,
   sha256Hex,
   specUploadMessage,
   tidyText,
@@ -565,30 +566,42 @@ function specStore(
 }
 
 describe("publishing", () => {
-  it("accepts the kit's payload for the coffee request, including an already quoted title", async () => {
-    // The fixture is buildMarketplaceJobSpecPayload's output from the site's
-    // vendored kit. The input retains the ellipsis from a 0.1.21 quote.
+  it("publishes the coffee brief, quoted in the kit's form, exactly as the kit does, and uploads nothing in another form", async () => {
+    // The fixture is buildMarketplaceJobSpecPayload's output from the site's vendored kit for the raw input, which
+    // still has the ellipsis title of a 0.1.21 quote. The kit folds every field; the wallet now quotes them folded.
     const { input, payload } = coffeeBrief;
     const signer = await generateKeyPairSigner();
     const seen = { uploads: [] as unknown[] };
     const endpoint = "POST https://agenc.ag/api/jobspecs";
     const host = (route: Route) => createHostedServices({ fetchImpl: fakeFetch({ [endpoint]: route }).fetch });
 
-    expect(input.request).toHaveLength(521);
-    const published = await host(specStore(seen, payload)).publishJobSpec({ ...input, signer });
+    // Text the kit would publish other than the card showed it is not uploaded: the 0.1.21 quote, or one field unfolded.
+    const folded = { title: normalizeJobSpecText(input.title), request: normalizeJobSpecText(input.request) };
+    for (const unfolded of [input, { ...input, ...folded }]) {
+      await expect(host(specStore(seen, payload)).publishJobSpec({ ...unfolded, signer }))
+        .rejects.toMatchObject({ code: "NOT_AVAILABLE", message: "The published brief differs from the quote. Request a new quote." });
+    }
+    expect(seen.uploads).toEqual([]);
+
+    const quoted = { ...input, ...folded, acceptance: input.acceptance.map(normalizeJobSpecText) };
+    expect(quoted.request).not.toBe(input.request);
+    const published = await host(specStore(seen, payload)).publishJobSpec({ ...quoted, signer });
     expect(published.spec).toEqual(payload);
     expect(published.hashHex).toBe(coffeeBrief.payloadSha256);
     expect(seen.uploads).toEqual([{
-      title: input.title,
-      summary: input.request,
-      details: input.request,
-      acceptance: input.acceptance,
+      title: quoted.title,
+      summary: quoted.request,
+      details: quoted.request,
+      acceptance: quoted.acceptance,
       deliverables: payload.deliverables,
     }]);
+    // What the kit published is the quote, character for character.
+    expect(payload).toMatchObject({ title: quoted.title, shortDescription: quoted.request.slice(0, 240),
+      fullDescription: quoted.request, acceptanceCriteria: quoted.acceptance });
 
-    const title = requestTitle(input.request);
+    const title = requestTitle(quoted.request);
     expect(title).toBe("Write a short beginner guide to brewing coffee at home...");
-    const fresh = await host(specStore()).publishJobSpec({ ...input, title, signer });
+    const fresh = await host(specStore()).publishJobSpec({ ...quoted, title, signer });
     expect(fresh.spec).toMatchObject({
       title,
       shortDescription: payload.shortDescription,
@@ -598,21 +611,23 @@ describe("publishing", () => {
     });
   });
 
-  it("uses the normalized summary boundary and preserves the full request when it expands", async () => {
+  it("cuts the summary from the request as published and sends the whole of it when that is longer", async () => {
     const signer = await generateKeyPairSigner();
     const { fetch } = fakeFetch({ "POST https://agenc.ag/api/jobspecs": specStore() });
-    const request = "x".repeat(237) + " …";
+    // Quoted as the kit publishes it, "…" is "...": the request is 241 characters, past the summary's 240.
+    const request = normalizeJobSpecText("x".repeat(237) + " …");
+    expect(request).toHaveLength(241);
     const published = await createHostedServices({ fetchImpl: fetch }).publishJobSpec({
-      title: " Ｆix the ﬁles… ",
+      title: normalizeJobSpecText(" Ｆix the ﬁles… "),
       request,
-      acceptance: ["Ｒeturn the ﬁles.\u00a0 "],
+      acceptance: [normalizeJobSpecText("Ｒeturn the ﬁles.\u00a0 ")],
       listing: LISTING as Address,
       signer,
       terms: { ...coffeeBrief.input.terms, listingDurationSecs: 3600 },
     });
 
     expect(published.spec).toMatchObject({
-      title: "Hire:  Fix the files...",
+      title: "Hire: Fix the files...",
       shortDescription: "x".repeat(237) + " ..",
       fullDescription: "x".repeat(237) + " ...",
       acceptanceCriteria: ["Return the files."],
@@ -738,6 +753,8 @@ describe("publishing", () => {
       { title: "Different job" }, { fullDescription: "Different work." },
       { acceptanceCriteria: [] }, { shortDescription: "Something else." }, { deliverables: [] },
       { deliverables: [(original.spec.deliverables as string[])[0]!.replace("41", "42")] },
+      // Text that folds to the quote's is still not the quote's (0.1.22 review: the folded compare took any of it).
+      { title: "Hire: Ｐroofread" }, { shortDescription: "Read my draft．" }, { acceptanceCriteria: ["Mark every typo．"] },
     ]) {
       const payload = { ...original.spec, ...change };
       const payloadSha256 = (await jobSpecHash(payload)).hex;

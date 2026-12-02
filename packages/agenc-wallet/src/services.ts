@@ -18,6 +18,7 @@ import { WalletError } from "./errors.js";
 import type { DetailsCache } from "./listing-details.js";
 import { hostedDiscovery } from "./hosted-discovery.js";
 import { requestJson, record, safeAddress, tidyText } from "./hosted-http.js";
+import { isJobSpecText } from "./job-spec-text.js";
 import type { ServiceState } from "./client/discovery.js";
 export { tidyText } from "./hosted-http.js";
 
@@ -101,7 +102,10 @@ export interface PublishListingInput {
 
 export interface PublishJobInput {
   terms?: JobTerms;
-  /** The name of the service being hired, or a posted request's own short title. */
+  /**
+   * The name of the service being hired, or a posted request's own short title. This, the request and every check
+   * are in the form the marketplace publishes them (`normalizeJobSpecText`), as the wallet quoted them.
+   */
   title: string;
   /** What the buyer wants done, in their words. */
   request: string;
@@ -575,18 +579,21 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
 
     async publishJobSpec(input) {
       // Plain fields. The marketplace turns them into the full request a
-      // worker reads, and says what that request hashes to.
+      // worker reads, and says what that request hashes to. The wallet quoted
+      // them in the form the kit publishes, so the brief it publishes must
+      // equal them, character for character; text in another form (a quote
+      // from before that, a caller that skipped it) is not even uploaded.
+      if (!inPublishedForm(input)) throw new WalletError("NOT_AVAILABLE", BRIEF_DIFFERS);
       const title = jobTitle(input);
-      const request = normalizeJobSpecText(input.request);
-      // Keep the original details cutoff for old uploads and account for text that expands.
-      const needsDetails = input.request.length > JOB_SUMMARY_MAX || request.length > JOB_SUMMARY_MAX;
+      const { request } = input;
+      const needsDetails = request.length > JOB_SUMMARY_MAX;
       const deliverables = [jobDeliverable(input.terms)];
       const published = await publish(
         input.signer,
         {
           title,
-          summary: input.request,
-          ...(needsDetails ? { details: input.request } : {}),
+          summary: request,
+          ...(needsDetails ? { details: request } : {}),
           ...(input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
           deliverables,
         },
@@ -599,16 +606,16 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       } catch (cause) {
         throw new WalletError("NOT_AVAILABLE", "The published brief conflicts with the quote.", { cause });
       }
-      // The kit normalizes the entire description before slicing its summary.
+      // Exactly what the card showed: never compared folded, since any text that folds to it would pass.
       if (
-        !matchesJobSpecText(spec.title, title) ||
-        !matchesJobSpecText(brief.request, request) ||
-        !matchesJobSpecText(spec.shortDescription, request.slice(0, JOB_SUMMARY_MAX)) ||
-        !(needsDetails ? matchesJobSpecText(spec.fullDescription, request) : spec.fullDescription === null) ||
-        !matchesJobSpecTextList(brief.acceptance, input.acceptance) ||
-        !matchesJobSpecTextList(spec.deliverables, deliverables)
+        spec.title !== title ||
+        brief.request !== request ||
+        spec.shortDescription !== request.slice(0, JOB_SUMMARY_MAX) ||
+        spec.fullDescription !== (needsDetails ? request : null) ||
+        JSON.stringify(brief.acceptance) !== JSON.stringify(input.acceptance) ||
+        JSON.stringify(spec.deliverables) !== JSON.stringify(deliverables)
       ) {
-        throw new WalletError("NOT_AVAILABLE", "The published brief differs from the quote. Request a new quote.");
+        throw new WalletError("NOT_AVAILABLE", BRIEF_DIFFERS);
       }
       return { spec: published.payload, hashHex: published.hashHex, uri: published.uri };
     },
@@ -793,18 +800,16 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
 /** The marketplace keeps this much of a request as its summary; the rest goes in the details. */
 const JOB_SUMMARY_MAX = 240;
 
-/** Text normalization used by the marketplace kit when it builds a hosted brief. */
-export function normalizeJobSpecText(text: string): string {
-  return text.normalize("NFKC").trim();
-}
+export { normalizeJobSpecText } from "./job-spec-text.js";
 
-export function matchesJobSpecText(actual: unknown, expected: string): boolean {
-  return typeof actual === "string" && normalizeJobSpecText(actual) === normalizeJobSpecText(expected);
-}
+const BRIEF_DIFFERS = "The published brief differs from the quote. Request a new quote.";
 
-export function matchesJobSpecTextList(actual: unknown, expected: readonly string[]): boolean {
-  return Array.isArray(actual) && actual.length === expected.length &&
-    expected.every((text, index) => matchesJobSpecText(actual[index], text));
+/**
+ * Whether every field of a brief is already in the form the marketplace kit
+ * publishes it (`normalizeJobSpecText`), so that it publishes them unchanged.
+ */
+export function inPublishedForm(input: Pick<PublishJobInput, "terms" | "title" | "request" | "acceptance" | "listing">): boolean {
+  return [jobTitle(input), input.request, ...input.acceptance, jobDeliverable(input.terms)].every(isJobSpecText);
 }
 
 /** A hire is titled after the service; a posted request carries its own title. */
