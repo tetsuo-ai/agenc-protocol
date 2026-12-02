@@ -16,10 +16,11 @@ import type { MarketServices } from "../src/services.js";
 import { MAX_WORK_RECORD_CACHE_BYTES, StateStore, type JobRecord } from "../src/store.js";
 import { AgencWallet, type WalletConfig } from "../src/wallet.js";
 
-const mocks = vi.hoisted(() => ({ inspect: vi.fn(), tidy: vi.fn(async () => null) }));
+const mocks = vi.hoisted(() => ({ inspect: vi.fn(), turnDown: vi.fn(), tidy: vi.fn(async () => null) }));
 vi.mock("../src/market.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/market.js")>(),
   inspectJob: mocks.inspect,
+  inspectTurnDown: mocks.turnDown,
   sendTidy: mocks.tidy,
 }));
 const NOW = 1_800_000_000_000;
@@ -34,6 +35,7 @@ afterEach(async () => {
   for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
   vi.restoreAllMocks();
   mocks.inspect.mockReset();
+  mocks.turnDown.mockReset();
   mocks.tidy.mockClear();
 });
 
@@ -54,7 +56,7 @@ function job(patch: Partial<JobRecord> = {}): JobRecord {
 function chainJob(status: JobOnChain["status"] = "pending_validation"): JobOnChain {
   return {
     status, deadline: 0, rewardLamports: 2000000n, workers: 1, completions: 1,
-    activated: true, turnDown: null, closed: false,
+    turnDown: null, closed: false,
     submission: { address: TASK as never, status: status === "completed" ? 2 : 1, proofHashHex: HASH,
       resultData: new TextEncoder().encode("artifact pointer"), reviewDeadlineAt: NOW / 1000 + 86400, submissionCount: 1 },
   };
@@ -256,10 +258,10 @@ describe("seller records", () => {
     seedWork(f.dataDir, f.agent.id);
     vi.spyOn(EarnHost.prototype, "tidyUp").mockResolvedValue();
     f.clock.now += 100000;
-    mocks.inspect.mockResolvedValue({ ...chainJob("reject_frozen"), turnDown: {
+    mocks.turnDown.mockResolvedValue({
       disputable: true, disputeUntil: NOW / 1000 + 86400, bondLamports: 10000000n,
       rulingUntil: null, disputeOpen: true, providerSuspended: false, expiryDue: null,
-    } });
+    });
     await f.wallet.tick();
     const id = `earn_${f.agent.id}_${TASK}`;
     expect(await f.wallet.getJob(id, true)).toMatchObject({ status: "in_review", updatedAt: f.clock.now });

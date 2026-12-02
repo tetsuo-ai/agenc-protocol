@@ -222,6 +222,8 @@ export type WorkerContext = {
   gpa: ProgramAccountsSource;
   /** Raw single-account reader. */
   readAccount: AccountReader;
+  /** Optional confirmed snapshot of several protocol accounts, in request order. */
+  readAccounts?: (accounts: readonly Address[]) => Promise<Array<Uint8Array | null>>;
   /**
    * Optional owner/executable-aware reader. The CLI always wires this; legacy
    * embedders may omit it and retain the historical bytes-only contract.
@@ -3305,6 +3307,24 @@ export async function checkSettlements(
   const state = loadState(ctx.stateDir);
   const pending = state.submissions.filter((record) => !record.settled);
   if (pending.length === 0) return [];
+
+  if (ctx.readAccounts) {
+    const addresses = await Promise.all(pending.map(async record => {
+      const task = record.task as Address;
+      const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
+      const [submission] = await findTaskSubmissionPda({ claim });
+      return [task, claim, submission];
+    }));
+    const keys = [...new Set(addresses.flat())];
+    const accounts = await ctx.readAccounts(keys).catch(() => null);
+    if (accounts?.length === keys.length) {
+      // Only this reconciliation uses the snapshot. Agent earnings still
+      // get a separate read when a task appears paid.
+      const batch = new Map(keys.map((key, index) => [key, accounts[index]!]));
+      const read = ctx.readAccount;
+      ctx = { ...ctx, readAccount: async key => batch.has(key) ? batch.get(key)! : read(key) };
+    }
+  }
 
   let resolved: Array<{
     record: SubmissionRecord;

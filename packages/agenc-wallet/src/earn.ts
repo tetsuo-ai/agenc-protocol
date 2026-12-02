@@ -1507,6 +1507,7 @@ export class EarnHost {
       signer: agent.signer,
       gpa: this.#chain.gpa,
       readAccount: (account: Address) => this.#chain.readAccount(account),
+      readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,
       stateDir,
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),

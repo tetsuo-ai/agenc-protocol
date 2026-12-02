@@ -135,6 +135,9 @@ import {
   findTaskGate,
   hireLanded,
   inspectJob,
+  inspectTurnDown,
+  observeAccounts,
+  observeJobs,
   settledOperatorPayment,
   isActivated,
   LISTING_ACCOUNT_SPACE,
@@ -147,6 +150,7 @@ import {
   listingsOf,
   readAgent,
   readHireableListing,
+  hireableListingTerms,
   readListing,
   readTask,
   readProtocolConfig,
@@ -210,7 +214,7 @@ import {
 import { admitQuotedService, serviceEconomics } from "./service-economics.js";
 import { purchaseAdmission, purchaseCriteria, refuseReservedPurchase, type PurchaseAdmission, type PurchaseAttachments } from "./purchase-admission.js";
 import { readAvailability, currentListingIdentity, publishListingMessage, readListingExchange, verifyAgreedTerms } from "./listing-inquiry.js";
-import { publicListingBrief, type ListingAgreement, type ListingMessage } from "./client/listing-exchange.js";
+import { publicListingBrief, type ListingAgreement, type ListingIdentity, type ListingMessage } from "./client/listing-exchange.js";
 import { ServiceDiscovery, recordRow, type ServiceContext } from "./service-discovery.js";
 import { priceCeiling } from "./price-ceiling.js";
 import { providerCannotFundText, serviceNeedsMoney } from "./service-needs-money.js";
@@ -2949,24 +2953,33 @@ export class AgencWallet {
   startListingHeartbeats() {
     if (this.#chain.network !== "mainnet" && !this.#config.listingRelay) return () => {};
     return startProviderHeartbeat(async () => {
+      const candidates = Object.values(this.#store.state.agents).flatMap(agent => {
+        if (!agent.earn.enabled || !this.#earn.canTakeJobs(agent.id) || this.#earn.ownJobsOnly) return [];
+        return agentOffers(agent).flatMap(offer => offer.status === "live" && offer.listing && this.#wantsLive(agent, offer)
+          ? [{ agent, listing: toAddress(offer.listing, "service") }] : []);
+      });
+      const roomChecked = this.#now();
+      const read = await observeAccounts(this.#chain, candidates.map(({ listing }) => listing));
       const serving: ServingListing[] = [];
-      for (const agent of Object.values(this.#store.state.agents)) {
-        if (!agent.earn.enabled || !this.#earn.canTakeJobs(agent.id) || this.#earn.ownJobsOnly) continue;
-        const offers = agentOffers(agent).filter(offer => offer.status === "live" && offer.listing);
-        if (!offers.length) continue;
-        for (const offer of offers) {
-          if (!this.#wantsLive(agent,offer)) continue;
-          const roomChecked = this.#now();
-          const listing = toAddress(offer.listing!, "service");
-          const terms = await readHireableListing(this.#chain, listing).catch(() => null);
-          if (!terms || terms.deliverySecs === null) continue;
+      for (const { agent, listing } of candidates) {
+        try {
+          const account = await readListing(this.#chain, listing, read);
+          if (account?.authority !== agent.address) continue;
+          const terms = hireableListingTerms(listing, account);
+          if (terms.deliverySecs === null) continue;
           const poll = this.#config.earn?.maxIdlePollIntervalMs ?? this.#config.earn?.pollIntervalMs ?? DEFAULT_EARN_IDLE_POLL_INTERVAL_MS;
-          serving.push({ listing, provider: agent.address, version: terms.version.toString(), agentId: agent.id,
+          serving.push({ listing, provider: account.authority, version: terms.version.toString(), agentId: agent.id,
             roomChecked, startSeconds: Math.ceil(poll / 1000), inquiries: agent.inquiryListings?.includes(listing) === true });
-        }
+        } catch { /* An unreadable or unavailable listing cannot advertise. */ }
       }
       return serving;
-    }, (id, message) => this.postListingMessage(id, message), this.#now);
+    }, (id, message) => {
+      // The timer constructs this identity from a verified listing account. If
+      // other rooms took time to check, verify the identity again before signing.
+      return this.#now() - message.roomChecked < 5_000
+        ? this.#postListingMessage(id, message, message)
+        : this.postListingMessage(id, message);
+    }, this.#now);
   }
 
   async listingExchange(listing: string) {
@@ -2978,6 +2991,10 @@ export class AgencWallet {
   async postListingMessage(agentId: string, message: ListingMessage) {
     if (this.#chain.network !== "mainnet" && !this.#config.listingRelay) throw new WalletError("NOT_AVAILABLE", "Provider inquiries use the public marketplace.");
     const identity = await currentListingIdentity(this.#chain, toAddress(message.listing, "service"));
+    return this.#postListingMessage(agentId, message, identity);
+  }
+
+  async #postListingMessage(agentId: string, message: ListingMessage, identity: ListingIdentity) {
     const agent = this.#agentRecord(agentId);
     let admitted: (() => void) | undefined;
     if (message.kind === "availability") {
@@ -3243,7 +3260,8 @@ export class AgencWallet {
   }
 
   /** Move one job as far as it can go right now. Safe to call at any time. */
-  #advance(jobId: string, fundContest = false, observed = false): Promise<void> {
+  #advance(jobId: string, fundContest = false, observed = false,
+    tracking?: { read: ReturnType<typeof observeJobs>; clock: () => Promise<number> }): Promise<void> {
     return this.#lock(`job:${jobId}`, async () => {
       if (this.#store.state.jobs[jobId]?.fundingUnknown) {
         try { await this.#adoptRestoredFunding(jobId); }
@@ -3299,7 +3317,7 @@ export class AgencWallet {
             } else if (child) await this.#spendingJob.run(jobId, advanceFunding);
             else await advanceFunding();
           }
-          else if (before.phase === "active") await this.#stepTrack(before, observed);
+          else if (before.phase === "active") await this.#stepTrack(before, observed, step === 0 ? tracking : undefined);
           else if (before.phase === "done") await this.#spendingJob.run(jobId, () => this.#stepTidy(before));
           else return;
         } catch (error) {
@@ -4038,14 +4056,16 @@ export class AgencWallet {
   }
 
   /** active: mirror the chain, refund a job nobody takes, fetch a delivery. */
-  async #stepTrack(job: JobRecord, observed = false): Promise<void> {
+  async #stepTrack(job: JobRecord, observed = false,
+    tracking?: { read: ReturnType<typeof observeJobs>; clock: () => Promise<number> }): Promise<void> {
     const task = job.task as Address;
     const request = isRequest(job);
     let provider = this.#provider(job);
     // Whether the provider has its record yet: per provider, so it is read
     // again when a request changes hands.
     let knownRecorded = job.providerRecorded;
-    let seen = await inspectJob(this.#chain, task, provider);
+    let read = await tracking?.read;
+    let seen = await inspectJob(this.#chain, task, provider, read);
     if (seen === null) return;
 
     if (job.terms?.contest) {
@@ -4076,6 +4096,7 @@ export class AgencWallet {
             delete entry.parties;
             delete entry.providerRecorded;
           });
+          read = undefined;
           seen = (await inspectJob(this.#chain, task, provider)) ?? seen;
         }
       }
@@ -4088,7 +4109,7 @@ export class AgencWallet {
     // Records saved before parties carried the claim generation read it once.
     const missingGeneration = !!job.parties?.workerRegistration && job.parties.claimGeneration === undefined;
     if (!job.parties || job.parties.workerRegistration !== provider || liveRequestClaim || missingGeneration) {
-      const parties = await readJobParties(this.#chain, task, provider).catch(() => null);
+      const parties = await readJobParties(this.#chain, task, provider, read).catch(() => null);
       if (parties && (parties.workerRegistration || !provider || !job.parties?.workerRegistration)
           && JSON.stringify(job.parties) !== JSON.stringify(parties)) {
         this.#patchJob(job.id, entry => { entry.parties = parties; });
@@ -4134,9 +4155,11 @@ export class AgencWallet {
     let autoRefundAt: number | null = null;
     const configuredAt = request ? null : job.autoRefundTimeoutAt ?? (this.#config.autoRefundAfterMs === undefined
       ? null : (job.hiredAt ?? job.createdAt) + this.#config.autoRefundAfterMs);
+    const clockForTracking = tracking?.clock ?? (() => this.#chain.clusterTime());
+    let openClock: number | undefined;
     if (seen.status === "open") {
-      const clock = await this.#chain.clusterTime();
-      const chainRefundAt = seen.deadline > 0 ? this.#now() + (seen.deadline - clock) * 1000 : null;
+      openClock = await clockForTracking();
+      const chainRefundAt = seen.deadline > 0 ? this.#now() + (seen.deadline - openClock) * 1000 : null;
       autoRefundAt = chainRefundAt === null ? configuredAt
         : configuredAt === null ? chainRefundAt : Math.min(chainRefundAt, configuredAt);
       // Migrate before any early return (including a refund blocked by funding).
@@ -4150,9 +4173,11 @@ export class AgencWallet {
     if (seen.status === "open" && seen.workers === 0) {
       // Also applies to records made by older wallets with a ten-minute
       // autoRefundAt. A queued hire keeps its agreed start window on upgrade.
-      const deadlineDue = seen.deadline > 0 && (await this.#chain.clusterTime()) >= seen.deadline;
+      const deadlineDue = seen.deadline > 0 && (tracking ? openClock! : await this.#chain.clusterTime()) >= seen.deadline;
       const due = deadlineDue || (configuredAt !== null && this.#now() >= configuredAt);
       if (due && !observed) {
+        // The shared poll only observes. Re-read the job and clock before spending.
+        if (tracking) return this.#stepTrack(this.#jobRecord(job.id));
         const payer = await this.#payerSigner(job);
         if (await this.#spendingJob.run(job.id, () => this.#refundBlocked(job, payer.address))) return;
         const signature = await this.#settleChild(job, "cancel", () => sendCancel(this.#chain, payer, task, null));
@@ -4168,9 +4193,10 @@ export class AgencWallet {
     }
 
     if (seen.status === "in_progress" && seen.deadline > 0 && seen.completions === 0 && provider !== null) {
-      const clock = await this.#chain.clusterTime();
+      const clock = await clockForTracking();
       const waitingOnBuyer = seen.submission !== null && seen.submission.status === 1;
       if (!observed && !waitingOnBuyer && clock > seen.deadline + NO_SHOW_GRACE_SECS) {
+        if (tracking) return this.#stepTrack(this.#jobRecord(job.id));
         const payer = await this.#payerSigner(job);
         if (await this.#spendingJob.run(job.id, () => this.#refundBlocked(job, payer.address))) return;
         const signature = await this.#settleChild(job, "cancel", () => sendCancel(this.#chain, payer, task, provider));
@@ -4195,6 +4221,7 @@ export class AgencWallet {
       const recently =
         job.settleAttemptAt != null && this.#now() - job.settleAttemptAt < FROZEN_SETTLE_RETRY_MS;
       if (!observed && seen.turnDown.expiryDue !== null && !recently) {
+        if (tracking) return this.#stepTrack(this.#jobRecord(job.id));
         this.#patchJob(job.id, (entry) => {
           entry.settleAttemptAt = this.#now();
         });
@@ -4677,19 +4704,23 @@ export class AgencWallet {
    */
   async #watchFrozenWork(): Promise<void> {
     const seenNow = new Set<string>();
-    for (const agent of Object.values(this.#store.state.agents)) {
-      const waiting = this.#earn.jobs(agent.id).filter((entry) => entry.state === "delivered");
-      if (waiting.length === 0) continue;
+    const agents = Object.values(this.#store.state.agents).map(agent => ({
+      agent, waiting: this.#earn.jobs(agent.id).filter(entry => entry.state === "delivered"),
+    })).filter(({ waiting }) => waiting.length > 0);
+    const read = await observeAccounts(this.#chain, agents.flatMap(({ waiting }) =>
+      waiting.map(({ task }) => task as Address)));
+    for (const { agent, waiting } of agents) {
       const provider = await this.#earn.marketplaceAgent(agent.id);
       if (provider === null) continue;
       for (const entry of waiting) {
-        const seen = await inspectJob(this.#chain, entry.task as Address, provider);
-        if (seen === null) {
+        const task = entry.task as Address;
+        const frozen = await inspectTurnDown(this.#chain, task, provider, read);
+        if (frozen === undefined) {
           if (this.#frozenWork.has(entry.task)) seenNow.add(entry.task);
           continue;
         }
         const jobId = `earn_${agent.id}_${entry.task}`;
-        if (seen.status !== "reject_frozen" || seen.turnDown === null) {
+        if (frozen === null) {
           if (this.#frozenWork.has(entry.task)) {
             this.#store.update((draft) => {
               const record = (draft.workRecords ??= {})[jobId] ??= {};
@@ -4702,8 +4733,8 @@ export class AgencWallet {
         }
         seenNow.add(entry.task);
         const previous = this.#frozenWork.get(entry.task);
-        const deadline = seen.turnDown.rulingUntil ?? seen.turnDown.disputeUntil;
-        const turnDown = turnDownRecord(seen.turnDown);
+        const deadline = frozen.rulingUntil ?? frozen.disputeUntil;
+        const turnDown = turnDownRecord(frozen);
         if (previous?.reviewDeadlineAt !== deadline || !sameTurnDown(previous.turnDown, turnDown)) {
           this.#store.update((draft) => {
             const record = (draft.workRecords ??= {})[jobId] ??= {};
@@ -4721,7 +4752,7 @@ export class AgencWallet {
         const state = this.#frozenWork.get(entry.task)!;
         const recently =
           state.attemptAt !== null && this.#now() - state.attemptAt < FROZEN_SETTLE_RETRY_MS;
-        if (seen.turnDown.expiryDue !== null && !recently) {
+        if (frozen.expiryDue !== null && !recently) {
           state.attemptAt = this.#now();
           try {
             await sendFrozenExpiry(
@@ -8042,17 +8073,21 @@ export class AgencWallet {
 
   // ------------------------------------------------------------ janitor
 
-  /** One housekeeping pass. The service calls this on a timer. */
+  /** One explicitly requested housekeeping pass. */
   tick(): Promise<void> {
+    return this.#tick(false);
+  }
+
+  #tick(periodic: boolean): Promise<void> {
     if (this.#closed) return Promise.resolve();
     if (this.#ticking !== null) return this.#ticking;
-    this.#ticking = this.#runTick().finally(() => {
+    this.#ticking = this.#runTick(periodic).finally(() => {
       this.#ticking = null;
     });
     return this.#ticking;
   }
 
-  async #runTick(): Promise<void> {
+  async #runTick(periodic: boolean): Promise<void> {
     // A restore waiting for consent pauses only seller work: new claims,
     // Earns and offers. Buying jobs, approvals and notices keep moving.
     const sellerPaused = this.#store.state.businessRecovery?.requiresConsent === true;
@@ -8094,7 +8129,14 @@ export class AgencWallet {
           job.phase === "active" ||
           (job.phase === "done" && ((job.terms?.contest && !job.contestScanned) || !job.tidied || (!job.terms?.contest && job.outcome === "paid" && (!job.finalDeliveryChecked || !job.result?.verified))))),
     );
-    await Promise.all(open.map((job) => this.#advance(job.id)));
+    // Reserve the job lanes in this turn. Anything already advancing, or
+    // reconciling a child purchase, gets its own reads inside its lane.
+    const tracked = new Set(open.filter(job => periodic && job.phase === "active" && job.task !== null &&
+      !job.terms?.contest && !job.fundingUnknown && !childForJob(this.#store.state, job) && !this.#locks.has(`job:${job.id}`)));
+    const read = observeJobs(this.#chain, [...tracked].map(job => ({ task: job.task as Address, provider: this.#provider(job) })));
+    let clock: Promise<number> | undefined;
+    const tracking = { read, clock: () => clock ??= this.#chain.clusterTime() };
+    await Promise.all(open.map(job => this.#advance(job.id, false, false, tracked.has(job) ? tracking : undefined)));
 
     for (const agent of Object.values(this.#store.state.agents)) {
       if (agent.refills.some(entry => entry.work))
@@ -8184,9 +8226,15 @@ export class AgencWallet {
     for (const op of Object.values(this.#store.state.moneyOperations ?? {})) {
       if (op.state === "pending") await this.operationOutcome(op.id).catch(() => null);
     }
+    const agents = Object.values(this.#store.state.agents).filter(agent => {
+      const rule = agent.policy.refill;
+      return rule.enabled && rule.topUpToCents > 0 && rule.perDayCents > 0 && !allowanceUnknown(agent, this.#now());
+    });
+    if (agents.length === 0) return;
     const rate = await this.#freshRate().catch(() => null);
     if (rate === null) return;
-    for (const agent of Object.values(this.#store.state.agents)) {
+    for (const entry of agents) {
+      const agent = this.#agentRecord(entry.id);
       const rule = agent.policy.refill;
       if (!rule.enabled || rule.topUpToCents <= 0 || rule.perDayCents <= 0) continue;
       // After a restore nothing moves to an agent without the owner for a day.
@@ -8213,7 +8261,7 @@ export class AgencWallet {
   start(intervalMs?: number): void {
     if (this.#timer !== null || this.#closed) return;
     let lastTickAt = Date.now();
-    void this.tick();
+    void this.#tick(true);
     this.#timer = setInterval(() => {
       const busy = Object.values(this.#store.state.jobs).some((job) =>
         ["cleared", "hiring", "hired", "active"].includes(job.phase) || (job.phase === "done" && !job.tidied),
@@ -8223,7 +8271,7 @@ export class AgencWallet {
       );
       if (intervalMs === undefined && !busy && Date.now() - lastTickAt < 5 * 60_000) return;
       lastTickAt = Date.now();
-      void this.tick();
+      void this.#tick(true);
     }, intervalMs ?? 60_000);
     this.#timer.unref?.();
     this.#checkTimer = setInterval(() => this.#readFreshChecks(), OFFER_CHECK_FAST_MS);
