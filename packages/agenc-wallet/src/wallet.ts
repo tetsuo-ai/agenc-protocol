@@ -70,7 +70,7 @@ import {
   getTaskModerationSize,
 } from "@tetsuo-ai/marketplace-sdk";
 import { childHireActions } from "./child-hire-store.js";
-import { workerJob, workAddress, quoteTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
+import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
@@ -6296,8 +6296,10 @@ export class AgencWallet {
           await checkWorkFiles(Buffer.from(execution.resultBytesBase64, "base64"), workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha)));
         }
         rate = await this.#workRate();
+        // The yes holds the job's terms and its lamport transfers. Their dollar
+        // figures follow the price, which this fresh read may have moved.
         if (workAuthorizationTerms(current, action) !== entry.terms ||
-          JSON.stringify(quoteTransfers(current, action, rate).flows) !== JSON.stringify(entry.quote.flows))
+          quotedTransfers(quoteTransfers(current, action, rate).flows) !== quotedTransfers(entry.quote.flows))
           throw new WalletError("NOT_ALLOWED", "The job or its quote changed. Review a new quote.");
         if (amount > await this.#chain.getBalance(this.#agentRecord(agentId).address as Address))
           throw new WalletError("NOT_ENOUGH_MONEY", "Other jobs have reserved this money.");

@@ -55,7 +55,7 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, spendClaimRound } from "./revision-budget.js";
+import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import type { AccountInfoReader } from "./account-reader.js";
 import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
@@ -284,7 +284,7 @@ export type WorkerContext = {
   acceptServiceHiresBelowMinReward?: boolean;
   /** Trusted host hook. Called before claiming and before every execution, including recovery. */
   /** `acceptance` is the verified spec's criteria, including the wallet's agreed-outputs line. */
-  executorForTask?: (task: Task, address: Address, reservedCents?: number, listing?: Address | null, listingMetadata?: Uint8Array | null, request?: string, acceptance?: readonly string[], budgetTotalCents?: number, claimExpires?: bigint, claimRound?: string, beforeLaunch?: () => void, earlierDeadlineMs?:number) => Promise<string[]>;
+  executorForTask?: (task: Task, address: Address, reservedCents?: number, listing?: Address | null, listingMetadata?: Uint8Array | null, request?: string, acceptance?: readonly string[], budgetTotalCents?: number, claimExpires?: bigint, claimRound?: string, beforeLaunch?: () => void, earlierDeadlineMs?:number, resumeRound?: boolean) => Promise<string[]>;
   /** The wallet can validate the live claim clock before it commits the round. */
   reserveAtLaunch?: boolean;
   /** Whole-job model authorization, fixed before claiming and persisted across revisions. */
@@ -2118,6 +2118,8 @@ async function executeAndSubmit(
         claimExpires = liveClaim.expiresAt;
       }
       let reservedCents: number | undefined;
+      /** This run continues a round that already ran (`resumableClaimRound`): no new reservation. */
+      let resumeRound = false;
       let commitRound: (() => void) | undefined;
       /** The whole job's model budget, of which this run holds `reservedCents` (the rest waits for revisions). */
       let budgetTotalCents: number | undefined;
@@ -2128,15 +2130,21 @@ async function executeAndSubmit(
         // Legacy/incomplete attempts have unknown spend. Never replenish them.
         reservedCents = marker.modelBudget?.remainingCents ?? 0;
         budgetTotalCents = marker.modelBudget?.totalCents;
-        if (reservedCents <= 0) throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
         const round = marker.revisionSubmissionCount ?? 0;
+        // A try that failed with its spend written down (a Core room round: what Core spent, or that it
+        // sent no model call) is tried again on the same reservation, never on a new one.
+        if (reservedCents <= 0 && ctx.modelSpendDir) {
+          const again = resumableClaimRound(join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress), round);
+          if (again !== null) { reservedCents = again; resumeRound = true; }
+        }
+        if (reservedCents <= 0) throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
         if (ctx.modelSpendDir) claimRound = join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress,String(round));
         let committed = false;
         commitRound = () => {
           if (committed) return;
           executionGuard?.();
           ctx.signal?.throwIfAborted();
-          if (ctx.modelSpendDir) {
+          if (ctx.modelSpendDir && !resumeRound) {
             spendClaimRound(ctx.modelSpendDir,ctx.signer.address,claimAddress,round,reservedCents,ctx.roundCapacity?.(brief.acceptance));
             justReserved = round;
           }
@@ -2149,7 +2157,7 @@ async function executeAndSubmit(
       if (!execute) throw new Error("This revision needs an isolated job room.");
       const executeTurn = turn?.state === "ready" ? turn.execute : execute;
       if (!ctx.reserveAtLaunch) commitRound?.();
-      const argv = ctx.executorForTask === undefined ? ctx.config.executor : await ctx.executorForTask(decodedTask, task, reservedCents, (evidenceState.openClaim?.listing as Address | undefined) ?? null, serviceMetadata, brief.request, brief.acceptance, budgetTotalCents, claimExpires, claimRound, commitRound);
+      const argv = ctx.executorForTask === undefined ? ctx.config.executor : await ctx.executorForTask(decodedTask, task, reservedCents, (evidenceState.openClaim?.listing as Address | undefined) ?? null, serviceMetadata, brief.request, brief.acceptance, budgetTotalCents, claimExpires, claimRound, commitRound, undefined, resumeRound);
       commitRound?.();
       executionGuard();
       const result = await executeTurn({

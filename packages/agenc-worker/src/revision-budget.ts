@@ -103,6 +103,32 @@ export function claimModelCounts(dir: string, justReserved?: number): { tokens: 
   throw Object.assign(new Error("The claim's model usage is unknown."), { name: "ExecutorBudgetError" });
 }
 
+/**
+ * A Core room round that already ran and may run again on what it has left:
+ * its reservation in cents, or null. Only a round whose room wrote down what
+ * it spent (Core said so, or said it sent no model call) and its calls and
+ * tokens, with money, calls and tokens left and no room running on it. The
+ * retry continues the same reservation (the room's `resume`), so it never
+ * asks for more than the round was given; an unknown or exhausted round stays
+ * closed (0.1.21: one try whose first model call Core refused, at no cost,
+ * locked out every retry with "no model budget remaining").
+ */
+export function resumableClaimRound(dir: string, round: number): number | null {
+  try {
+    if (existsSync(join(dir, ".agent-active"))) return null;
+    const {executor, budget} = JSON.parse(readFileSync(join(dir, "admission"), "utf8"));
+    const cents = Number(readFileSync(join(dir, String(round)), "utf8"));
+    const usage = JSON.parse(readFileSync(join(dir, round + ".usage"), "utf8"));
+    const counts = JSON.parse(readFileSync(join(dir, round + ".counts"), "utf8"));
+    const known = executor === "core" && Number.isSafeInteger(budget) && Number.isSafeInteger(cents) && cents > 0 && cents <= budget &&
+      usage.reservedCents === cents && typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 &&
+      Math.round(usage.costUsd * 1_000_000_000) < cents * 10_000_000 &&
+      Number.isSafeInteger(counts.tokens) && counts.tokens >= 0 && counts.tokens < 1_000_000 &&
+      Number.isSafeInteger(counts.calls) && counts.calls >= 0 && counts.calls < 64;
+    return known ? cents : null;
+  } catch { return null; }
+}
+
 export interface RoundCapacity { calls: number; tokens: number; }
 
 export function requireRoundCapacity(dir: string, needed: RoundCapacity) {
