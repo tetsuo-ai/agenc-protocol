@@ -16,8 +16,9 @@ export async function readJobParties(
   chain: Chain,
   task: Address,
   worker: Address | null,
+  read?: Chain["readRawAccount"],
 ): Promise<JobParties | null> {
-  const data = await readTask(chain, task);
+  const data = await readTask(chain, task, read);
   if (
     !data ||
     (await findTaskPda({ creator: data.creator, taskId: data.taskId }))[0] !==
@@ -42,8 +43,9 @@ export async function readJobParties(
       claimAddress,
       getTaskClaimDiscriminatorBytes(),
       (bytes) => getTaskClaimDecoder().decode(bytes),
+      read,
     ),
-    readAgent(chain, worker),
+    readAgent(chain, worker, read),
   ]);
   if (
     !claim ||

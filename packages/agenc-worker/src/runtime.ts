@@ -222,6 +222,8 @@ export type WorkerContext = {
   gpa: ProgramAccountsSource;
   /** Raw single-account reader. */
   readAccount: AccountReader;
+  /** Optional confirmed snapshot of several protocol accounts, in request order. */
+  readAccounts?: (accounts: readonly Address[]) => Promise<Array<Uint8Array | null>>;
   /**
    * Optional owner/executable-aware reader. The CLI always wires this; legacy
    * embedders may omit it and retain the historical bytes-only contract.
@@ -3313,6 +3315,28 @@ export async function checkSettlements(
   const state = loadState(ctx.stateDir);
   const pending = state.submissions.filter((record) => !record.settled);
   if (pending.length === 0) return [];
+
+  if (ctx.readAccounts) {
+    const addresses = await Promise.all(pending.map(async record => {
+      const task = record.task as Address;
+      const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
+      const [submission] = await findTaskSubmissionPda({ claim });
+      return [task, claim, submission];
+    }));
+    const batch = new Map<Address, Uint8Array | null>();
+    // A Solana account batch holds 100 keys. Group by job so the task, claim
+    // and submission always come from the same confirmed snapshot.
+    const jobsPerBatch = Math.floor(100 / 3);
+    for (let start = 0; start < addresses.length; start += jobsPerBatch) {
+      const keys = [...new Set(addresses.slice(start, start + jobsPerBatch).flat())];
+      const accounts = await ctx.readAccounts(keys).catch(() => null);
+      if (accounts?.length !== keys.length) continue;
+      keys.forEach((key, index) => batch.set(key, accounts[index]!));
+    }
+    // Agent earnings and accounts from failed batches still read directly.
+    const read = ctx.readAccount;
+    ctx = { ...ctx, readAccount: async key => batch.has(key) ? batch.get(key)! : read(key) };
+  }
 
   let resolved: Array<{
     record: SubmissionRecord;

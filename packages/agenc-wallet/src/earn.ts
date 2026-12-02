@@ -243,6 +243,7 @@ export interface EarnedJob {
 
 export type EarnNotice =
   | { type: "state" }
+  | { type: "job-changed"; task: string }
   | { type: "paid"; task: string; earnedLamports: bigint; signature: string | null }
   | { type: "failed"; task: string; failure: EarnFailure };
 
@@ -1509,6 +1510,7 @@ export class EarnHost {
       signer: agent.signer,
       gpa: this.#chain.gpa,
       readAccount: (account: Address) => this.#chain.readAccount(account),
+      readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,
       stateDir,
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),
@@ -1532,8 +1534,14 @@ export class EarnHost {
   /** What every run reports alike: pay that arrived, and its own upkeep. */
   #workerEvent(agentId: string, event: WorkerLogEvent): void {
     switch (event.event) {
+      case "task.claimed":
+      case "task.submitted":
+      case "task.submission-recovered":
+        if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });
+        break;
       case "settlement.auto-accepted":
       case "claim.released":
+        if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });
         this.#log(`earn ${agentId}: ${event.event} ${String(event.task ?? "")}`);
         break;
       case "settlement.auto-accept-failed":
@@ -1553,6 +1561,8 @@ export class EarnHost {
             signature:
               typeof event.settlementSignature === "string" ? event.settlementSignature : null,
           });
+        } else if (typeof event.task === "string") {
+          this.#notify(agentId, { type: "job-changed", task: event.task });
         }
         break;
       }

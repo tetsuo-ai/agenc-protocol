@@ -115,6 +115,8 @@ function startsWith(data: Uint8Array, prefix: ArrayLike<number>): boolean {
   return true;
 }
 
+type AccountSnapshotReader = Chain["readRawAccount"];
+
 /**
  * Read and decode one program account. Returns null when the account is
  * absent, owned by another program, closed (tombstoned) or of another type.
@@ -124,8 +126,9 @@ export async function readProgramAccount<T>(
   account: Address,
   discriminator: ArrayLike<number>,
   decode: (data: Uint8Array) => T,
+  read?: AccountSnapshotReader,
 ): Promise<T | null> {
-  const info = await chain.readAccountInfo(account);
+  const info = read ? await read(account) : await chain.readAccountInfo(account);
   if (info === null) return null;
   if (info.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS) return null;
   if (!startsWith(info.data, discriminator)) return null;
@@ -136,24 +139,24 @@ export async function readProgramAccount<T>(
   }
 }
 
-export async function readListing(chain: Chain, listing: Address): Promise<ServiceListing | null> {
-  return readProgramAccount(chain, listing, getServiceListingDiscriminatorBytes(), (data) =>
-    getServiceListingDecoder().decode(data),
+export async function readListing(chain: Chain, listing: Address, read?: AccountSnapshotReader): Promise<ServiceListing | null> {
+  return readProgramAccount(chain, listing, getServiceListingDiscriminatorBytes(),
+    data => getServiceListingDecoder().decode(data), read,
   );
 }
 
-export async function readTask(chain: Chain, task: Address): Promise<Task | null> {
-  return readProgramAccount(chain, task, getTaskDiscriminatorBytes(), (data) =>
-    getTaskDecoder().decode(data),
+export async function readTask(chain: Chain, task: Address, read?: AccountSnapshotReader): Promise<Task | null> {
+  return readProgramAccount(chain, task, getTaskDiscriminatorBytes(), data => getTaskDecoder().decode(data), read,
   );
 }
 
 export async function readAgent(
   chain: Chain,
   agent: Address,
+  read?: AccountSnapshotReader,
 ): Promise<AgentRegistration | null> {
-  return readProgramAccount(chain, agent, getAgentRegistrationDiscriminatorBytes(), (data) =>
-    getAgentRegistrationDecoder().decode(data),
+  return readProgramAccount(chain, agent, getAgentRegistrationDiscriminatorBytes(),
+    data => getAgentRegistrationDecoder().decode(data), read,
   );
 }
 
@@ -212,7 +215,10 @@ export async function readHireableListing(
   listing: Address,
   busyWords?: (maxOpenJobs: number) => string,
 ): Promise<ListingTerms> {
-  const account = await readListing(chain, listing);
+  return hireableListingTerms(listing, await readListing(chain, listing), busyWords);
+}
+
+export function hireableListingTerms(listing: Address, account: ServiceListing | null, busyWords?: (maxOpenJobs: number) => string): ListingTerms {
   if (account === null) {
     throw new WalletError("NOT_FOUND", "That service does not exist.");
   }
@@ -844,7 +850,6 @@ export interface JobOnChain {
   rewardLamports: bigint;
   workers: number;
   completions: number;
-  activated: boolean;
   submission: {
     address: Address;
     status: SubmissionStatus;
@@ -861,6 +866,14 @@ export interface JobOnChain {
    * gone (read as 0).
    */
   closed: boolean;
+}
+
+/** Undefined means the task could not be read, so keep any known turn-down. */
+export async function inspectTurnDown(chain: Chain, task: Address, provider: Address, read?: AccountSnapshotReader) {
+  const seen = await facade.readTask(read ?? snapshotReader(chain), task);
+  if (seen.kind === "missing") return undefined;
+  return seen.kind === "task" && seen.task.status === TaskStatus.RejectFrozen
+    ? readTurnDownOnChain(chain, task, provider) : null;
 }
 
 /** Read a turned-down job's turn-down, or null when the job is not frozen. */
@@ -896,6 +909,7 @@ export async function readSubmission(
   chain: Chain,
   task: Address,
   providerAgent: Address,
+  read?: AccountSnapshotReader,
 ): Promise<{ address: Address; claim: Address; account: TaskSubmission } | null> {
   const [claim] = await findClaimPda({ task, bidder: providerAgent });
   const [submission] = await findTaskSubmissionPda({ claim });
@@ -904,9 +918,32 @@ export async function readSubmission(
     submission,
     getTaskSubmissionDiscriminatorBytes(),
     (data) => getTaskSubmissionDecoder().decode(data),
+    read,
   );
   if (account === null || account.task !== task) return null;
   return { address: submission, claim, account };
+}
+
+/** A fresh account batch for one observation pass. Unlisted addresses and failed batches read normally. */
+export async function observeAccounts(chain: Chain, addresses: readonly Address[]): Promise<AccountSnapshotReader | undefined> {
+  const unique = [...new Set(addresses)];
+  // The RPC splits larger requests into separate slots. Keep each job's
+  // accounts together, or let its lane read them when it observes the job.
+  if (unique.length < 2 || unique.length > 100) return undefined;
+  const accounts = await chain.readRawAccounts(unique).catch(() => null);
+  if (accounts?.length !== unique.length) return undefined;
+  const batch = new Map(unique.map((key, index) => [key, accounts[index]!]));
+  return async key => batch.has(key) ? batch.get(key)! : chain.readRawAccount(key);
+}
+
+export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Address; provider: Address | null }>) {
+  const addresses = await Promise.all(jobs.map(async ({ task, provider }) => {
+    if (provider === null) return [task];
+    const [claim] = await findClaimPda({ task, bidder: provider });
+    const [submission] = await findTaskSubmissionPda({ claim });
+    return [task, submission, claim, provider];
+  })).catch(() => null);
+  return addresses === null ? undefined : observeAccounts(chain, addresses.flat());
 }
 
 export async function settledOperatorPayment(chain: Chain, task: Address) {
@@ -938,18 +975,18 @@ export async function inspectJob(
   chain: Chain,
   task: Address,
   providerAgent: Address | null,
+  read?: AccountSnapshotReader,
 ): Promise<JobOnChain | null> {
-  const read = await facade.readTask(snapshotReader(chain), task);
-  if (read.kind === "missing") return null;
-  if (read.kind === "closed") {
-    const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent);
+  const taskRead = await facade.readTask(read ?? snapshotReader(chain), task);
+  if (taskRead.kind === "missing") return null;
+  if (taskRead.kind === "closed") {
+    const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent, read);
     return {
-      status: read.status,
+      status: taskRead.status,
       deadline: 0,
       rewardLamports: 0n,
       workers: 0,
       completions: 0,
-      activated: false,
       submission:
         submission === null
           ? null
@@ -965,12 +1002,12 @@ export async function inspectJob(
       closed: true,
     };
   }
-  const account = read.task;
+  const account = taskRead.task;
   const status = STATUS_NAMES[Number(account.status)];
   if (status === undefined) {
     throw new WalletError("INTERNAL", "The marketplace reported a job state this wallet does not know.");
   }
-  const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent);
+  const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent, read);
   const turnDown =
     status === "reject_frozen" && providerAgent !== null
       ? await readTurnDownOnChain(chain, task, providerAgent)
@@ -982,7 +1019,6 @@ export async function inspectJob(
     tokenReward: account.rewardMint.__option === "Some",
     workers: account.currentWorkers,
     completions: account.completions,
-    activated: await isActivated(chain, task),
     submission:
       submission === null
         ? null
