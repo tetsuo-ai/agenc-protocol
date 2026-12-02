@@ -15,6 +15,9 @@ let world: World;
 afterEach(async () => { await world?.wallet.close(); });
 const brief = { request: "Enter a poem about rain.", acceptance: ["Use three lines."], reward: { lamports: "90000001" }, contestEntries: 3, reviewWindowSecs: 60 };
 const outputs = { requiredFiles: ["welcome.txt"], allowTextOnly: false };
+const deadlineWords = (ms: number) => new Date(ms).toLocaleString("en-US", {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+});
 
 async function post(agent = false, contestEntries = 3, required?: typeof outputs) {
   const { wallet, sandbox } = world;
@@ -159,8 +162,14 @@ it.each(["no note host", "too little time"] as const)("warns before payout when 
   const watched = await wallet.getJob(job.id, true);
   expect(watched.status).toBe("delivered");
   expect(watched.requiredFileNotice).toMatch(reason === "no note host"
-    ? /welcome.txt.*cannot ask for changes.*collected in 40 seconds/i
-    : /welcome.txt.*too little time.*collected in 5 seconds/i);
+    ? /welcome.txt.*cannot ask for changes/i
+    : /welcome.txt.*too little time/i);
+  expect(watched.requiredFileNotice).toContain(`Payment may be collected from ${deadlineWords(watched.autoApproveAt!)}.`);
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+  sandbox.advanceClock(41);
+  await wallet.tick();
+  const afterDeadline = await wallet.getJob(job.id, true);
+  expect(afterDeadline.requiredFileNotice).toContain("The recorded review deadline has passed. Payment may be collected.");
   expect(await world.balance(wallet.mainAddress)).toBe(before);
 });
 
@@ -212,7 +221,8 @@ it("warns early about a missing-file contest entry and leaves the other entry al
     expect.objectContaining({ worker: missing.worker, status: "submitted", missingRequiredFiles: ["welcome.txt"] }),
     expect.objectContaining({ worker: present.worker, status: "submitted", missingRequiredFiles: [] }),
   ]));
-  expect(watched.requiredFileNotice).toMatch(/a contest entry: welcome.txt.*cannot ask for changes.*collected in 2 days/i);
+  expect(watched.requiredFileNotice).toMatch(/a contest entry: welcome.txt.*cannot ask for changes/i);
+  expect(watched.requiredFileNotice).toContain(`Contest shares can be collected from ${deadlineWords(job.terms!.contest!.releaseAt * 1000)}.`);
   expect((await wallet.listActivity()).filter(item => item.text === watched.requiredFileNotice)).toHaveLength(1);
   expect(await Promise.all([wallet.mainAddress, missing.authority, present.authority].map(world.balance))).toEqual(before);
   expect(await sandbox.chain.clusterTime()).toBeLessThan(job.terms!.contest!.releaseAt);

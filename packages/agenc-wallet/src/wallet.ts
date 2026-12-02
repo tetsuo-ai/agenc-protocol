@@ -83,7 +83,7 @@ import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewA
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
-import { formatMoney, formatWait } from "./client/format.js";
+import { formatMoney } from "./client/format.js";
 import { MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -366,6 +366,9 @@ const OFFER_CHECK_RETRY_MS = 60_000;
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
 const REQUIRED_FILE_LANDING_MARGIN_SECS = 10;
+const requiredFileDeadline = new Intl.DateTimeFormat("en-US", {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+});
 const OFFER_GATE_READ_MS = 10_000;
 const OFFER_MODERATORS_TTL_MS = 60_000;
 /** Steps one housekeeping pass may take for one offer (create, update, switch, check). */
@@ -4386,11 +4389,11 @@ export class AgencWallet {
 
     const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
     const warn = async (reason: string) => {
-      const seconds = await remaining();
-      const when = seconds <= 0 ? "The review window has ended and payment may be collected."
-        : `Payment can be collected ${seconds < 90 ? `in ${seconds} seconds` : formatWait(seconds * 1000, 0)}.`;
+      const deadlinePassed = await remaining() <= 0;
+      const when = deadlinePassed ? "The recorded review deadline has passed. Payment may be collected."
+        : `Payment may be collected from ${requiredFileDeadline.format(deadline * 1000)}.`;
       const problem = missing ? `Missing required file: ${missing.join(", ")}.` : "The required files could not be verified.";
-      this.#requiredFileWarning(job, [provider, submission.proofHashHex, submission.submissionCount, deadline, missing, reason],
+      this.#requiredFileWarning(job, [provider, submission.proofHashHex, submission.submissionCount, deadline, deadlinePassed, missing, reason],
         `${problem} ${reason} ${when}`);
       return false;
     };
@@ -4536,8 +4539,8 @@ export class AgencWallet {
       const names = [...new Set(missingEntries.flatMap(entry => entry.missingRequiredFiles!))].sort().join(", ");
       const releaseAt = job.terms!.contest!.releaseAt;
       const when = releaseOpen ? "Contest shares can now be collected."
-        : `Contest shares can be collected ${formatWait(releaseAt * 1000, clock * 1000)}.`;
-      this.#requiredFileWarning(job, [missingEntries.map(entry => [entry.id, entry.missingRequiredFiles]), releaseOpen],
+        : `Contest shares can be collected from ${requiredFileDeadline.format(releaseAt * 1000)}.`;
+      this.#requiredFileWarning(job, [missingEntries.map(entry => [entry.id, entry.missingRequiredFiles]), releaseAt, releaseOpen],
         `Missing required file in ${missingEntries.length === 1 ? "a contest entry" : `${missingEntries.length} contest entries`}: ${names}. The wallet cannot ask for changes on contest entries. ${when} Review the entries in Market.`);
     } else {
       this.#requiredFileWarning(job, null, null);
