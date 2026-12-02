@@ -12,6 +12,7 @@ import {
   findClaimPda,
   findHireRecordPda,
   findTaskJobSpecPda,
+  findTaskPda,
   findTaskSubmissionPda,
   getTaskClaimEncoder,
   getAgentRegistrationEncoder,
@@ -2469,6 +2470,27 @@ describe("settlement evidence coherence", () => {
     expect(await checkSettlements(ctx, agent)).toEqual([]);
     expect(loadState(stateDir).submissions[0]?.settled).toBe(false);
     expect(loadState(stateDir).totalEarnedBaseline).toBe("50");
+  });
+
+  it("keeps a job's settlement accounts in the same RPC batch across the 100-address limit", async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-settlement-batch-"));
+    pendingState(stateDir, "2000-01-01T00:00:00.000Z");
+    const state = loadState(stateDir);
+    const tasks = await Promise.all(Array.from({ length: 34 }, (_, index) =>
+      findTaskPda({ creator: CREATOR, taskId: new Uint8Array(32).fill(index) })));
+    state.submissions = tasks.map(([task]) => ({ ...state.submissions[0]!, task }));
+    saveState(stateDir, state);
+    const ctx = context(stateDir, new Map(), {}, []);
+    const readAccounts = vi.fn(async (keys: readonly Address[]) => keys.map(() => null));
+    ctx.readAccounts = readAccounts;
+
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(readAccounts.mock.calls.map(([keys]) => keys.length)).toEqual([99, 3]);
+    const [lastTask] = tasks[33]!;
+    const [claim] = await findClaimPda({ task: lastTask, bidder: WORKER });
+    const [submission] = await findTaskSubmissionPda({ claim });
+    expect(readAccounts.mock.calls[1]?.[0]).toEqual([lastTask, claim, submission]);
+    expect(loadState(stateDir).submissions.every(record => !record.settled)).toBe(true);
   });
 
   it("reads a compacted task (revision 9 TaskMarker) instead of failing to decode it", async () => {

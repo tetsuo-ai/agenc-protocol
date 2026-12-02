@@ -13,6 +13,21 @@ const IDLE_WEIGHTED_UNITS_PER_HOUR = 2_300;
 const executor = { argv: [process.execPath, "-e", "process.stdout.write('A friendly line.')", "{prompt}"],
   mode: "sandboxed" as const, envAllowlist: [], timeoutMs: 30_000 };
 
+it("invalidates the displayed balance when an on-demand history read finds a deposit", async () => {
+  const world = await startWorld();
+  try {
+    await world.wallet.tick();
+    const before = (await world.wallet.overview()).main.balance.lamports;
+    world.sandbox.fund(world.wallet.mainAddress, 123_456n);
+    expect((await world.wallet.overview()).main.balance.lamports).toBe(before);
+    expect((await world.wallet.readMoneyHistory()).rows)
+      .toContainEqual(expect.objectContaining({ kind: "deposit", delta: "123456" }));
+    expect((await world.wallet.overview()).main.balance.lamports).toBe(String(BigInt(before) + 123_456n));
+  } finally {
+    await world.wallet.close();
+  }
+});
+
 function priceAccount() {
   const data = Buffer.alloc(101);
   data.set(Buffer.from("22f123639d7ef4cd", "hex"));

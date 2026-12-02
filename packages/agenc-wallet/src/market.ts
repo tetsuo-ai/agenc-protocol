@@ -927,7 +927,9 @@ export async function readSubmission(
 /** A fresh account batch for one observation pass. Unlisted addresses and failed batches read normally. */
 export async function observeAccounts(chain: Chain, addresses: readonly Address[]): Promise<AccountSnapshotReader | undefined> {
   const unique = [...new Set(addresses)];
-  if (unique.length < 2) return undefined;
+  // The RPC splits larger requests into separate slots. Keep each job's
+  // accounts together, or let its lane read them when it observes the job.
+  if (unique.length < 2 || unique.length > 100) return undefined;
   const accounts = await chain.readRawAccounts(unique).catch(() => null);
   if (accounts?.length !== unique.length) return undefined;
   const batch = new Map(unique.map((key, index) => [key, accounts[index]!]));

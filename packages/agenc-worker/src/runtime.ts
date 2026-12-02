@@ -3315,15 +3315,19 @@ export async function checkSettlements(
       const [submission] = await findTaskSubmissionPda({ claim });
       return [task, claim, submission];
     }));
-    const keys = [...new Set(addresses.flat())];
-    const accounts = await ctx.readAccounts(keys).catch(() => null);
-    if (accounts?.length === keys.length) {
-      // Only this reconciliation uses the snapshot. Agent earnings still
-      // get a separate read when a task appears paid.
-      const batch = new Map(keys.map((key, index) => [key, accounts[index]!]));
-      const read = ctx.readAccount;
-      ctx = { ...ctx, readAccount: async key => batch.has(key) ? batch.get(key)! : read(key) };
+    const batch = new Map<Address, Uint8Array | null>();
+    // A Solana account batch holds 100 keys. Group by job so the task, claim
+    // and submission always come from the same confirmed snapshot.
+    const jobsPerBatch = Math.floor(100 / 3);
+    for (let start = 0; start < addresses.length; start += jobsPerBatch) {
+      const keys = [...new Set(addresses.slice(start, start + jobsPerBatch).flat())];
+      const accounts = await ctx.readAccounts(keys).catch(() => null);
+      if (accounts?.length !== keys.length) continue;
+      keys.forEach((key, index) => batch.set(key, accounts[index]!));
     }
+    // Agent earnings and accounts from failed batches still read directly.
+    const read = ctx.readAccount;
+    ctx = { ...ctx, readAccount: async key => batch.has(key) ? batch.get(key)! : read(key) };
   }
 
   let resolved: Array<{

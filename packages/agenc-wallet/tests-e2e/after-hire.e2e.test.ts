@@ -75,6 +75,9 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   await wallet.fundAgent(buyer.id, { usdCents: 500 });
   await setEarnWithApproval(wallet, seller.id, true, 10);
   const { job } = await wallet.post({ agentId: buyer.id, request: "Use the supplied text.", reward: { usdCents: 50 } });
+  // With housekeeping stopped, a local submission must update the buyer's
+  // job before the buyer opens it or next polls for review.
+  await eventually(async () => (await wallet.listJobs({ role: "buying" }, true)).find(row => row.id === job.id)?.status === "delivered");
   const delivery = await eventually(async () => {
     const current = await wallet.getJob(job.id, true);
     return current.result?.text === "First delivery" && current;
@@ -157,6 +160,10 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   } else {
     const draft = await wallet.draftReview(job.id, action, freshNote);
     await wallet.confirmReview(job.id, draft, true);
+    if (action === "reject") {
+      const state = JSON.parse(readFileSync(join(world.dataDir, "state.json"), "utf8")) as WalletState;
+      expect(state.workRecords?.[sellerJob.id]?.turnDown).toMatchObject({ disputable: true, disputeOpen: true });
+    }
   }
   const reviewed = { submissionCount: 2, deliveryHash: second.result!.hash };
   history.pruneSubmissions();
