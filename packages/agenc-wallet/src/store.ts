@@ -309,6 +309,8 @@ export interface JobRecord {
   providerGaveBack?: boolean;
   outcome: "paid" | "refunded" | "problem" | null;
   changesRequested: boolean;
+  requiredFileWarning?: { key: string; text: string };
+  requiredFileChange?: string;
   result: JobResult | null;
   /** Durable download pointer, retained even when a fetch fails or the job is paid. */
   deliveryPointer?: { hash: string; dataBase64: string };
@@ -456,6 +458,7 @@ export interface WalletState extends ChildHireState {
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
     quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;
+    automaticChange?: { note: string; notice: string; claimGeneration?: string; attempted?: boolean };
   }>;
   workRecords?: Record<string, {
     parties?: import("./client/business.js").JobParties;

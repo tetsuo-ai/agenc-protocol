@@ -720,7 +720,7 @@ describe("several jobs given up in a row", () => {
 // reservation, with the room told to continue it; one whose spend is unknown
 // still does not.
 describe("a Core room try that failed with its spend written down", () => {
-  async function budgetedJob(firstTry: "nothing-spent" | "unknown", exit = MODEL_ADMISSION_RETRY_EXIT) {
+  async function budgetedJob(firstTry: "nothing-spent" | "missing-usage", exit = MODEL_ADMISSION_RETRY_EXIT) {
     const held = await heldJob();
     const { stateDir, ctx } = held;
     const state = loadState(stateDir);
@@ -740,11 +740,12 @@ describe("a Core room try that failed with its spend written down", () => {
       const ledger = calls.length === 1
         ? firstTry === "nothing-spent"
           ? `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:0,calls:0}))`
-          : `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:1000000,calls:64}));` +
+          : `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:900,calls:1}));` +
             `fs.writeFileSync(${JSON.stringify(round + ".usage")}, JSON.stringify({reservedCents:6,costUsd:null}))`
         : "";
+      const message = firstTry === "nothing-spent" ? "Core refused the first model call" : "Core did not report usage for a dispatched call";
       const end = calls.length === 1
-        ? `process.stderr.write('Core refused the first model call'); process.exit(${exit})`
+        ? `process.stderr.write(${JSON.stringify(message)}); process.exit(${exit})`
         : "process.stdout.write('A friendly line.')";
       return [process.execPath, "-e", `const fs = require("node:fs"); ${ledger}; ${end}`, "{prompt}"];
     };
@@ -785,8 +786,8 @@ describe("a Core room try that failed with its spend written down", () => {
     expect(events.some(event => event.event === "task.retry-scheduled")).toBe(false);
   });
 
-  it("is not run again when the first try's spend is unknown", async () => {
-    const { ctx, calls, waitOut, events } = await budgetedJob("unknown");
+  it("blocks a same-round retry when a later dispatch has no usage, even with calls and tokens left", async () => {
+    const { ctx, calls, waitOut, events } = await budgetedJob("missing-usage", 1);
     expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
     waitOut();
     await resumeOpenClaim(ctx, agent);

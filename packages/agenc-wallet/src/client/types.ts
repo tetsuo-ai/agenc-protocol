@@ -469,6 +469,8 @@ export interface JobView {
   status: JobStatus;
   /** One plain sentence describing `status`. */
   statusText: string;
+  /** Buyer notice about a required delivery file. */
+  requiredFileNotice?: string;
   createdAt: number;
   updatedAt: number;
   task: string | null;

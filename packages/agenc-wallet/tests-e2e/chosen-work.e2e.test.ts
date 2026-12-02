@@ -191,13 +191,13 @@ it.each([3600, 3601])("discloses both recipients and reconciles a release landin
         const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
         if (message.version !== 0) throw new Error("Expected a version 0 release transaction.");
         const guards = message.instructions.filter(ix => message.staticAccounts[ix.programAddressIndex] === lighthouse.LIGHTHOUSE);
-        // Clock, then the claim (identity and balance), Rent and the task's dispute flag.
-        expect(guards).toHaveLength(5);
+        // Generation and claim identity, then clock, claim balance, Rent and dispute flag.
+        expect(guards).toHaveLength(6);
         for (const guard of guards) {
           expect(guard.accountIndices).toHaveLength(1);
           expect(guard.accountIndices![0]!).toBeGreaterThanOrEqual(message.header.numSignerAccounts);
         }
-        expect(message.staticAccounts[guards[0]!.accountIndices![0]!]).toBe("SysvarC1ock11111111111111111111111111111111");
+        expect(message.staticAccounts[guards[2]!.accountIndices![0]!]).toBe("SysvarC1ock11111111111111111111111111111111");
         verifiedClock = true;
         world!.sandbox.advanceClock(delay);
       }
@@ -256,6 +256,88 @@ it("refuses an approved release that crosses the boundary while signing, before 
   const submit = await wallet.quoteWork(id, task, "submit");
   expect(submit.job.resultHash).toBe(hash);
   expect(submit.dailyRemaining).toEqual(quote.dailyRemaining);
+});
+
+function replaceClaimGeneration(task: string) {
+  const svm = world!.sandbox.market.svm;
+  const raw = svm.getAccount(address(task));
+  if (!raw.exists) throw new Error("Missing practice task");
+  const data = getTaskDecoder().decode(Uint8Array.from(raw.data));
+  const reserved = Buffer.from(data.reserved);
+  reserved.writeBigUInt64LE(reserved.readBigUInt64LE(3) + 1n, 3);
+  svm.setAccount({ ...raw, data: Uint8Array.from(getTaskEncoder().encode({ ...data, reserved })) } as never);
+}
+
+it.each(["generation", "transfers"] as const)("rechecks a submit's %s after uploading and refuses before broadcasting", async change => {
+  let afterUpload: (() => void) | undefined;
+  let broadcasts = 0;
+  let uploading = false;
+  const { wallet, sandbox, id, task } = await setup(undefined, undefined, undefined, {
+    services: base => ({ ...base, resultUploader: signer => {
+      const uploader = base.resultUploader(signer)!;
+      return { ...uploader, fetch: async (...args) => {
+        const response = await uploader.fetch!(...args);
+        uploading = true;
+        afterUpload?.();
+        return response;
+      } };
+    } }),
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (uploading) broadcasts++;
+      return base.sendAndConfirm(tx, guard);
+    } }),
+  });
+  await completedRoom(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const [bidder] = await findAgentPda({ agentId: values.hexToBytes(journal(id).agentIdHex!) });
+  const [claim] = await findClaimPda({ task: address(task), bidder });
+  const [submission] = await findTaskSubmissionPda({ claim });
+  const workerBefore = await world!.balance(quote.job.worker);
+  afterUpload = () => {
+    if (change === "generation") replaceClaimGeneration(task);
+    else {
+      const rent = sandbox.market.svm.getRent();
+      rent.lamportsPerByteYear -= 1n;
+      sandbox.market.svm.setRent(rent);
+    }
+  };
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(change === "generation" ? /no longer assigned/ : /quote changed/);
+  expect(uploading).toBe(true);
+  expect(broadcasts).toBe(0);
+  expect(await sandbox.chain.readAccount(submission)).toBeNull();
+  expect(await world!.balance(quote.job.worker)).toBe(workerBefore);
+});
+
+it.each(["claim", "submit", "release", "contest submit", "expired cleanup"] as const)(
+  "guards an approved %s against a generation change at landing", async kind => {
+  let change: (() => void) | undefined;
+  const { wallet, sandbox, id, task: ordinary } = await setup(undefined, undefined, undefined, {
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const mutate = change;
+      change = undefined;
+      mutate?.();
+      return base.sendAndConfirm(tx, guard);
+    } }),
+  });
+  const task = kind === "contest submit" ? (await sandbox.postOpenJob({ title: "Contest", instructions: "Write one line.",
+    rewardLamports: 50n * CENT, deadlineSeconds: 7200, settlement: "contest" })).task : ordinary;
+  const action = kind === "contest submit" ? "submit" : kind === "expired cleanup" ? "release" : kind;
+  if (action !== "claim") await completedRoom(id, task);
+  if (kind === "expired cleanup") {
+    const held = (await wallet.openWork(id)).held!;
+    sandbox.advanceClock(held.expiresAt! - await sandbox.chain.clusterTime() + 1);
+  }
+  const quote = await wallet.quoteWork(id, task, action);
+  if (kind === "expired cleanup") expect(quote.job.cleanup).toBe(true);
+  const [bidder] = await findAgentPda({ agentId: values.hexToBytes(journal(id).agentIdHex!) });
+  const [claim] = await findClaimPda({ task: address(task), bidder });
+  const [submission] = await findTaskSubmissionPda({ claim });
+  const claimBefore = await world!.balance(claim);
+  change = () => replaceClaimGeneration(task);
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+  expect(change).toBeUndefined();
+  expect(await sandbox.chain.readAccount(submission)).toBeNull();
+  expect(await world!.balance(claim)).toBe(claimBefore);
 });
 
 it("quotes the worker on both sides of the window for a claim protected by a prior dispute", async () => {
@@ -809,7 +891,7 @@ it("pays exactly the late quote when nothing changed, with the landing clock ass
   await assertBalances(quote);
   expect(await world!.balance(quote.job.buyer) - buyer).toBe(BigInt(quote.job.deposit.lamports));
   const claim = quote.flows.find(row => row.label === "Claim deposit returned or paid")!.from;
-  expect(guards).toEqual(["SysvarC1ock11111111111111111111111111111111", claim, claim, lighthouse.RENT, task]);
+  expect(guards).toEqual([task, claim, "SysvarC1ock11111111111111111111111111111111", claim, lighthouse.RENT, task]);
 });
 
 // Owner real test 15 (rt15-a bug 1): with $0.09 the agent's list came back empty and said nothing;

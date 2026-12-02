@@ -1148,10 +1148,12 @@ export async function sendChangesRequest(
   providerAgent: Address,
   changesHash: Uint8Array,
   expected: BoundDelivery,
+  before?: number,
 ): Promise<string> {
   const [claim] = await findClaimPda({ task, bidder: providerAgent });
   const ix = await facade.requestChanges({ task, claim, creator: buyer, changesHash });
-  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "change", ix, expected);
+  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "change", ix, expected,
+    before === undefined ? [] : [lighthouse.assertClockBefore(before)]);
   return result.signature;
 }
 

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
+import { assertTaskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
 import { parseJobBrief } from "./job-brief.js";
@@ -24,6 +25,7 @@ import {
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgencError,
+  facade,
   findAgentPda,
   findClaimPda,
   findHireRecordPda,
@@ -42,6 +44,7 @@ import {
   isTaskStateDirectlyClaimable,
   listOpenTasks,
   listPinnedJobSpecHashes,
+  lighthouse,
   settlementReceiptUrl,
   SubmissionStatus,
   taskThread,
@@ -2302,6 +2305,7 @@ export async function processCandidate(
   options: {
     signal?: AbortSignal;
     inspect?: (facts: VerifiedCandidate) => void;
+    reachedChosenTransport?: () => boolean;
     authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void | (() => void)>;
   } = {},
 ): Promise<ProcessOutcome> {
@@ -2627,7 +2631,7 @@ export async function processCandidate(
   saveState(ctx.stateDir, claimingState);
 
   const parentTask = reboundCandidate.parentTask ?? null;
-  let reservedSignature = false, recordedSignature = false;
+  let reservedSignature = false, recordedSignature = false, createdPin = false;
   const authorize = (boundary: "sign" | "send", signature?: string) => {
     if (boundary === "send" && signature && reservedSignature && !recordedSignature) {
       journal.signed(signature);
@@ -2637,7 +2641,6 @@ export async function processCandidate(
     if (boundary === "sign" && !reservedSignature) {
       journal.reserve();
       reservedSignature = true;
-      let createdPin = false;
       try {
         if (executor && ctx.modelSpendDir) createdPin = pinClaim(join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress),executor,budget,program);
         assertAdmission();
@@ -2645,21 +2648,20 @@ export async function processCandidate(
     }
   };
   try {
-    const { signature } = await ctx.client.claimTaskWithJobSpec(
-      {
-        task,
-        worker: agent.agentPda,
-        authority: ctx.signer,
-        // Assignment is guarded by the moderation BLOCK floor for the exact
-        // content we just fetched and verified.
-        jobSpecHash: verified.jobSpecHash,
-        ...(parentTask !== null ? { parentTask } : {}),
-        ...(hireBinding.legacyListing !== null
-          ? { legacyListing: hireBinding.legacyListing }
-          : {}),
-      },
-      { maxRetries: 0, assertAuthorized: authorize },
-    );
+    const input = {
+      task,
+      worker: agent.agentPda,
+      authority: ctx.signer,
+      // Assignment is guarded by the moderation BLOCK floor for the exact
+      // content we just fetched and verified.
+      jobSpecHash: verified.jobSpecHash,
+      ...(parentTask !== null ? { parentTask } : {}),
+      ...(hireBinding.legacyListing !== null ? { legacyListing: hireBinding.legacyListing } : {}),
+    };
+    const sendOptions = { maxRetries: 0, assertAuthorized: authorize };
+    const { signature } = options.authorizeChosen
+      ? await ctx.client.send([assertTaskClaimGeneration(task, decodedTask), await facade.claimTaskWithJobSpec(input)], sendOptions)
+      : await ctx.client.claimTaskWithJobSpec(input, sendOptions);
     const claimedState = loadState(ctx.stateDir);
     claimedState.openClaim = {
       task: task as string,
@@ -2680,6 +2682,17 @@ export async function processCandidate(
         ? `${error.errorName ?? "AgencError"}: ${error.message}`
         : formatDiagnosticError(error),
     );
+    // The chosen wallet records its receipt before handing the transaction to
+    // the network. A veto before that point must never adopt an unrelated claim.
+    if (options.reachedChosenTransport?.() === false) {
+      if (reservedSignature) journal.clearUnsigned(createdPin);
+      const state = loadState(ctx.stateDir);
+      if (state.openClaim?.task === task) {
+        state.openClaim = null;
+        saveState(ctx.stateDir, state);
+      }
+      return { status: "claim-failed", task, reason };
+    }
     const ambiguousSignature =
       error instanceof AgencError && error.signature !== null
         ? error.signature
@@ -2691,6 +2704,8 @@ export async function processCandidate(
         saveState(ctx.stateDir, pending);
       }
     }
+    if (options.authorizeChosen && error instanceof AgencError &&
+        error.logs.some(line => line.startsWith(`Program ${lighthouse.LIGHTHOUSE} failed:`))) throw error;
     try {
       const claim = await readClaim(ctx, agent, task);
       if (claim !== null) {

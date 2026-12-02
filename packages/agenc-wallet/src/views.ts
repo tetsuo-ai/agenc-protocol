@@ -320,6 +320,8 @@ export function jobView(
   // Turning a delivery down is a person's call.
   const page = job.terms?.contest ? contestPage(job) : null;
   const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && !job.tokenReward;
+  const requiredFileNotice = status === "changes_requested" ? job.requiredFileChange
+    : status === "delivered" ? job.requiredFileWarning?.text : undefined;
   return {
     id: job.id,
     role: job.role,
@@ -338,7 +340,8 @@ export function jobView(
     ...(typeof job.hiredAt === "number" && job.hiredAt > 0 && { hiredAt: job.hiredAt }),
     price,
     status,
-    statusText: statusText(job, status, price, context.now, context.usdPerSol),
+    statusText: requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
+    ...(requiredFileNotice && { requiredFileNotice }),
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     task: job.task,

@@ -97,6 +97,127 @@ it.each([false, true])("checks a posted job's required files before payment (fil
   }
 });
 
+it.each([false, true])("protects a posted job before the review deadline (file attached: %s)", async attached => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({
+    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 60, outputs,
+  });
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const hash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!).jobSpecHash;
+  const worker = await enter(task, Uint8Array.from(hash), true, attached ? await welcomeDelivery() : "Welcome aboard!");
+  const delivered = await wallet.getJob(job.id, true);
+  const buyerBefore = await world.balance(wallet.mainAddress);
+  const sellerBefore = await world.balance(worker.authority);
+  sandbox.advanceClock(20);
+  expect(await sandbox.chain.clusterTime()).toBeLessThan(delivered.autoApproveAt! / 1000 - 10);
+  await wallet.tick();
+  await wallet.tick();
+  const updated = await wallet.getJob(job.id, true);
+  expect(await world.balance(worker.authority)).toBe(sellerBefore);
+  if (attached) {
+    expect(updated.status).toBe("delivered");
+    expect(updated.requiredFileNotice).toBeUndefined();
+    expect(await world.balance(wallet.mainAddress)).toBe(buyerBefore);
+  } else {
+    expect(updated).toMatchObject({
+      status: "changes_requested", requiredFileNotice: "Asked for changes: welcome.txt is missing.", autoApproveAt: null,
+    });
+    const record = await wallet.reviewRecord(job.id);
+    expect(record.entries.filter(e => e.action === "change")).toEqual([
+      expect.objectContaining({ note: "Missing required file: welcome.txt." }),
+    ]);
+    expect(await world.balance(wallet.mainAddress)).toBe(buyerBefore - sandbox.chain.transferFeeLamports);
+    expect((await wallet.listActivity()).filter(item => item.text === updated.requiredFileNotice)).toHaveLength(1);
+    sandbox.advanceClock(41);
+    await wallet.tick();
+    expect((await wallet.getJob(job.id, true)).status).toBe("changes_requested");
+    expect(await world.balance(worker.authority)).toBe(sellerBefore);
+  }
+});
+
+it.each(["no note host", "too little time"] as const)("warns before payout when there is %s", async reason => {
+  world = await startWorld({ services: base => {
+    if (reason !== "no note host") return base;
+    const { postChangeRequest: _postChangeRequest, ...rest } = base;
+    return rest;
+  } });
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({
+    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 60, outputs,
+  });
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const hash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!).jobSpecHash;
+  await enter(task, Uint8Array.from(hash), true, "Welcome aboard!");
+  const before = await world.balance(wallet.mainAddress);
+  sandbox.advanceClock(reason === "no note host" ? 20 : 55);
+  await wallet.tick();
+  const watched = await wallet.getJob(job.id, true);
+  expect(watched.status).toBe("delivered");
+  expect(watched.requiredFileNotice).toMatch(reason === "no note host"
+    ? /welcome.txt.*cannot ask for changes.*collected in 40 seconds/i
+    : /welcome.txt.*too little time.*collected in 5 seconds/i);
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+});
+
+it("recovers a confirmed automatic change request whose acknowledgement was lost", async () => {
+  let loseAcknowledgement = false;
+  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    const sent = await base.sendAndConfirm(tx, guard);
+    if (loseAcknowledgement) {
+      loseAcknowledgement = false;
+      throw new Error("Practice transport lost the acknowledgement.");
+    }
+    return sent;
+  } }) });
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({
+    request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs: 60, outputs,
+  });
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const hash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!).jobSpecHash;
+  const worker = await enter(task, Uint8Array.from(hash), true, "Welcome aboard!");
+  const before = await Promise.all([wallet.mainAddress, worker.authority].map(world.balance));
+  loseAcknowledgement = true;
+  await wallet.tick();
+  expect(loseAcknowledgement).toBe(false);
+  await wallet.close();
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  const notice = "Asked for changes: welcome.txt is missing.";
+  expect(await world.wallet.getJob(job.id, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: notice });
+  expect((await world.wallet.listActivity()).filter(item => item.text === notice)).toHaveLength(1);
+  expect(await Promise.all([wallet.mainAddress, worker.authority].map(world.balance)))
+    .toEqual([before[0]! - sandbox.chain.transferFeeLamports, before[1]]);
+});
+
+it("warns early about a missing-file contest entry and leaves the other entry alone", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const { task, hash, job } = await post(false, 3, outputs);
+  const missing = await enter(task, hash, true, "Welcome aboard!");
+  const present = await enter(task, hash, true, await welcomeDelivery());
+  const before = await Promise.all([wallet.mainAddress, missing.authority, present.authority].map(world.balance));
+  await wallet.tick();
+  await wallet.tick();
+  const watched = await wallet.getJob(job.id, true);
+  expect(watched.contestReleaseOpen).toBe(false);
+  expect(watched.contestEntries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ worker: missing.worker, status: "submitted", missingRequiredFiles: ["welcome.txt"] }),
+    expect.objectContaining({ worker: present.worker, status: "submitted", missingRequiredFiles: [] }),
+  ]));
+  expect(watched.requiredFileNotice).toMatch(/a contest entry: welcome.txt.*cannot ask for changes.*collected in 2 days/i);
+  expect((await wallet.listActivity()).filter(item => item.text === watched.requiredFileNotice)).toHaveLength(1);
+  expect(await Promise.all([wallet.mainAddress, missing.authority, present.authority].map(world.balance))).toEqual(before);
+  expect(await sandbox.chain.clusterTime()).toBeLessThan(job.terms!.contest!.releaseAt);
+});
+
 it.each([false, true])("checks a contest entry's required files before awarding the prize (file attached: %s)", async attached => {
   let unavailableHash: string | undefined;
   world = await startWorld({ services: base => ({ ...base,
