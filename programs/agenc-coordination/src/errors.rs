@@ -1263,4 +1263,12 @@ pub enum CoordinationError {
     InvalidModerationRentPayer,
     #[msg("A listing provider cannot moderate its own listing")]
     ModeratorIsListingProvider,
+    #[msg("This delivery needs verification of its required files")]
+    RequiredFilesVerificationMissing,
+    #[msg("The required-file verifier is unauthorized")]
+    InvalidRequiredFilesVerifier,
+    #[msg("Required-file protection can only be enabled before the first claim on a supported review task")]
+    RequiredFilesPolicyUnavailable,
+    #[msg("A task's verified-file terms are immutable")]
+    RequiredFilesTermsLocked,
 }

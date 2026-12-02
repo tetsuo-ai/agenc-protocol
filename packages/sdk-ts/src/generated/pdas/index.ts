@@ -51,6 +51,7 @@ export * from "./ratingAccount";
 export * from "./recordListingModerationModerationAttestor";
 export * from "./repairReceipt";
 export * from "./reputationStake";
+export * from "./requiredFilesVerifiers";
 export * from "./saleReceipt";
 export * from "./skill";
 export * from "./state";

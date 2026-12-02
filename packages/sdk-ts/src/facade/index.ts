@@ -15,4 +15,5 @@ export * from "./reputation.js";
 export * from "./rating-fees.js";
 export * from "./goods.js";
 export * from "./surface.js";
+export * from "./required-files.js";
 export type { TaskCreationQuotaInput } from "./task-quota.js";

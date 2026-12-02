@@ -29,6 +29,9 @@ import {
   findModerationAttestorPda,
   findModerationConfigPda,
   findProtocolConfigPda,
+  findRequiredFilesVerifiersPda,
+  getRequiredFilesVerifiersDecoder,
+  getRequiredFilesVerifiersDiscriminatorBytes,
   findTaskAttestorConfigPda, getTaskAttestorConfigDiscriminatorBytes,
   findTaskJobSpecPda,
   findTaskModerationPda,
@@ -165,6 +168,12 @@ async function readHireRecord(chain: Chain, task: Address): Promise<HireRecord |
   return readProgramAccount(chain, pda, getHireRecordDiscriminatorBytes(), (data) =>
     getHireRecordDecoder().decode(data),
   );
+}
+
+export async function readRequiredFilesVerifiers(chain: Chain) {
+  const [pda] = await findRequiredFilesVerifiersPda();
+  return readProgramAccount(chain, pda, getRequiredFilesVerifiersDiscriminatorBytes(), data =>
+    getRequiredFilesVerifiersDecoder().decode(data));
 }
 
 export async function readProtocolConfig(chain: Chain): Promise<ProtocolConfig> {
@@ -765,19 +774,22 @@ export async function requestWorker(chain: Chain, task: Address): Promise<Addres
 }
 
 /** True once the job spec is pinned and providers can start. */
-export async function isActivated(chain: Chain, task: Address): Promise<boolean> {
+export async function isActivated(chain: Chain, task: Address, verifyRequiredFiles?: true): Promise<boolean> {
   const [pda] = await findTaskJobSpecPda({ task });
   const spec = await readProgramAccount(chain, pda, getTaskJobSpecDiscriminatorBytes(), (data) =>
     getTaskJobSpecDecoder().decode(data),
   );
-  return spec !== null && spec.jobSpecUri.trim().length > 0;
+  if (spec === null || !spec.jobSpecUri.trim()) return false;
+  if (!verifyRequiredFiles) return true;
+  const account = await readTask(chain, task);
+  return account !== null && facade.requiresVerifiedFiles(account);
 }
 
 /** Pin the attested job spec so providers can read it and start. */
 export async function sendActivation(
   chain: Chain,
   buyer: KeyPairSigner,
-  input: { task: Address; jobSpecHash: Uint8Array; jobSpecUri: string },
+  input: { task: Address; jobSpecHash: Uint8Array; jobSpecUri: string; verifyRequiredFiles?: true },
   gate: GateAccounts,
   /** Approved Rent bytes (hex) of a hire. The job spec's deposit is checked against them, also at landing. */
   approvedRentTerms?: string,
@@ -791,11 +803,18 @@ export async function sendActivation(
     ...gateArgs(gate),
     ...(gate.record !== undefined ? { taskModeration: gate.record } : {}),
   };
-  if (approvedRentTerms === undefined) return (await client.setTaskJobSpec(spec)).signature;
-  const current = await laterRentWithinApproval(chain, approvedRentTerms, [TASK_JOB_SPEC_SPACE]);
-  if (current === null) throw new LaterRentRose();
-  const guard = lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(current, "hex"));
-  return (await client.send([guard, await facade.setTaskJobSpec(spec)])).signature;
+  if (approvedRentTerms === undefined && !input.verifyRequiredFiles) return (await client.setTaskJobSpec(spec)).signature;
+  const instructions = [];
+  if (approvedRentTerms !== undefined) {
+    const current = await laterRentWithinApproval(chain, approvedRentTerms, [TASK_JOB_SPEC_SPACE]);
+    if (current === null) throw new LaterRentRose();
+    instructions.push(lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(current, "hex")));
+  }
+  instructions.push(await facade.setTaskJobSpec(spec));
+  if (input.verifyRequiredFiles) {
+    instructions.push(await facade.enableRequiredFiles({ task: input.task, creator: buyer, jobSpecHash: input.jobSpecHash }));
+  }
+  return (await client.send(instructions)).signature;
 }
 
 /** A hire's later account would cost more than the buyer approved. */
@@ -842,6 +861,7 @@ export interface TurnDownOnChain {
 }
 
 export interface JobOnChain {
+  requiredFilesProtected?: true;
   status: ChainTaskStatus;
   /** Closed markers no longer carry the reward mint. */
   tokenReward?: boolean;
@@ -1014,6 +1034,7 @@ export async function inspectJob(
       : null;
   return {
     status,
+    ...(facade.requiresVerifiedFiles(account) && { requiredFilesProtected: true }),
     deadline: Number(account.deadline),
     rewardLamports: account.rewardAmount,
     tokenReward: account.rewardMint.__option === "Some",

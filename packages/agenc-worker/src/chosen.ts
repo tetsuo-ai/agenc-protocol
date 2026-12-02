@@ -1,3 +1,4 @@
+import { requiredFilesSigner } from "./required-files.js";
 // The picker and the executor use the same verified spec, policy filters and claim instruction.
 import { unwrapOption, type Address } from "@solana/kit";
 import { join } from "node:path";
@@ -252,9 +253,12 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
 }
 
 type Terms = NonNullable<Awaited<ReturnType<typeof taskTerms>>>;
-async function deliveryInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms, data: Task, hash: string) {
+async function deliveryInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms, data: Task, hash: string, simulation: boolean) {
   const input = { task: terms.task, worker: agent.agentPda, authority: ctx.signer, proofHash: hexToBytes(hash), resultData: resultDataFromHashHex(hash) };
-  if (!terms.direct) return facade.submitTaskResult(input);
+  if (!terms.direct) {
+    const verifier = await requiredFilesSigner(ctx, data, simulation);
+    return facade.submitTaskResult({ ...input, ...(verifier && { requiredFilesVerifier: verifier }) });
+  }
   const parent = unwrapOption(data.dependsOn);
   return facade.completeTask({ ...input, creator: data.creator, treasury: terms.treasury,
     ...(data.operatorFeeBps && { operator: data.operator }), ...(data.referrerFeeBps && { referrer: data.referrer }),
@@ -366,7 +370,11 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const [release, submit] = await Promise.all([
     noPendingSend && cleanup && (live || terminal) ? ctx.simulateWork(await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal), guards) :
       idle && !terms.contest && enoughTime ? ctx.simulateWork(await releaseInstruction(ctx, agent, terms), guards) : null,
-    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, marker.execution!.resultHashHex), claimGuards) : null,
+    canDeliver && room ? deliveryInstruction(ctx, agent, terms, read.task, marker.execution!.resultHashHex, true)
+      .catch(error => {
+        if (!facade.requiresVerifiedFiles(read.task)) throw error;
+        return null;
+      }).then(ix => ix && ctx.simulateWork!(ix, claimGuards)) : null,
   ]);
   // Expiry can return the deposit to the worker (for example after a dispute),
   // or pay the buyer or contest treasury. Use the simulated movement.
@@ -414,7 +422,7 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
     const resultUri = ctx.config.resultUploader ? await uploadResult({ uploaderUrl: ctx.config.resultUploader,
       body: new Uint8Array(Buffer.from(resultBytesBase64, "base64")), ...(ctx.uploadFetch && { fetchImpl: ctx.uploadFetch }) }) : resultPlaceholderUri(resultHashHex);
     prepare({ resultHashHex, rewardAmount, resultUri, preparedAt: new Date().toISOString() });
-    ix = await deliveryInstruction(ctx, agent, held, read.task, resultHashHex);
+    ix = await deliveryInstruction(ctx, agent, held, read.task, resultHashHex, false);
   } else {
     prepare();
     // Keep the simulated instruction even if a peer just made the task terminal.

@@ -7,7 +7,7 @@
 
 Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0.1.0).
 
-**106 instructions**, sorted alphabetically. Accounts are listed in wire order; PDA seeds use `"literal"`, `account:<path>`, and `arg:<path>` notation.
+**108 instructions**, sorted alphabetically. Accounts are listed in wire order; PDA seeds use `"literal"`, `account:<path>`, and `arg:<path>` notation.
 
 ## Index
 
@@ -28,6 +28,7 @@ Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0
 - [`close_store`](#close_store)
 - [`close_task`](#close_task)
 - [`complete_task`](#complete_task)
+- [`configure_required_files_verifiers`](#configure_required_files_verifiers)
 - [`configure_task_creation_quota`](#configure_task_creation_quota)
 - [`configure_task_moderation`](#configure_task_moderation)
 - [`configure_task_validation`](#configure_task_validation)
@@ -43,6 +44,7 @@ Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0
 - [`deregister_agent`](#deregister_agent)
 - [`dispute_rejection`](#dispute_rejection)
 - [`distribute_ghost_share`](#distribute_ghost_share)
+- [`enable_required_files`](#enable_required_files)
 - [`execute_proposal`](#execute_proposal)
 - [`expire_bid`](#expire_bid)
 - [`expire_claim`](#expire_claim)
@@ -539,6 +541,26 @@ For collaborative tasks, multiple completions may be needed.
 | 1 | `proof_hash` | `[u8; 32]` |
 | 2 | `result_data` | `Option<[u8; 64]>` |
 
+## configure_required_files_verifiers
+
+Set the independent required-file verifiers by protocol multisig.
+
+### Accounts (4)
+
+| # | Account | Writable | Signer | Optional | PDA / address | Notes |
+|---|---|---|---|---|---|---|
+| 1 | `protocol_config` |  |  |  | PDA ["protocol"] |  |
+| 2 | `required_files_verifiers` | yes |  |  | PDA ["required_files_verifiers"] |  |
+| 3 | `authority` | yes | yes |  |  |  |
+| 4 | `system_program` |  |  |  | address `11111111111111111111111111111111` |  |
+
+### Args (2)
+
+| # | Arg | Type |
+|---|---|---|
+| 1 | `primary` | `pubkey` |
+| 2 | `backup` | `Option<pubkey>` |
+
 ## configure_task_creation_quota
 
 Update rate limiting configuration (multisig gated).
@@ -992,6 +1014,27 @@ Exit path — settles even while paused (money never locks).
 ### Args (0)
 
 _None._
+
+## enable_required_files
+
+Irreversibly bind required-file verification to the published specification.
+
+### Accounts (6)
+
+| # | Account | Writable | Signer | Optional | PDA / address | Notes |
+|---|---|---|---|---|---|---|
+| 1 | `protocol_config` |  |  |  | PDA ["protocol"] |  |
+| 2 | `task` | yes |  |  | PDA ["task", account:task.creator (Task), account:task.task_id (Task)] |  |
+| 3 | `task_job_spec` |  |  |  | PDA ["task_job_spec", account:task] |  |
+| 4 | `task_validation_config` |  |  |  | PDA ["task_validation", account:task] |  |
+| 5 | `required_files_verifiers` |  |  |  | PDA ["required_files_verifiers"] |  |
+| 6 | `creator` |  | yes |  |  | has_one → task |
+
+### Args (1)
+
+| # | Arg | Type |
+|---|---|---|
+| 1 | `job_spec_hash` | `[u8; 32]` |
 
 ## execute_proposal
 

@@ -1,3 +1,4 @@
+import { hasRequiredFileAgreement } from "./client/job-exchange.js";
 import { ExchangeRelay } from "./exchange-relay.js";
 import { briefDeliverable as jobDeliverable, parseJobBrief } from "@tetsuo-ai/agenc-worker";
 import type { JobTerms } from "./client/types.js";
@@ -10,8 +11,8 @@ import type { JobTerms } from "./client/types.js";
 // (the wallet then waits or refunds); they cannot move funds, and every hash
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
-import type { Address, KeyPairSigner } from "@solana/kit";
-import { createPublicUriFetcher, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { address, type Address, type KeyPairSigner } from "@solana/kit";
+import { createPublicUriFetcher, type RequiredFilesVerifier, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
@@ -145,6 +146,7 @@ export interface ResultUploader {
 
 export interface MarketServices {
   readonly exchangeRelay?: ExchangeRelay;
+  readonly requiredFilesVerifier?: RequiredFilesVerifier;
   /**
    * Hireable offers. For discovery, keep all listing IDs until the caller has filtered
    * them, but only read descriptions that can match the supplied constraints.
@@ -320,6 +322,8 @@ export interface HostedServicesOptions {
    * Leave unset to deliver by fingerprint only.
    */
   artifactUploadUrl?: string | null;
+  /** A protocol-authorized verifier that checks published file bytes before co-signing. */
+  requiredFilesVerifier?: { address: string; endpoint: string };
   /**
    * Endpoint that publishes a service's description or a job's request
    * (signed upload). Defaults to the marketplace site's own. Null means
@@ -398,6 +402,28 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     options.artifactUploadUrl == null
       ? null
       : trimBase(options.artifactUploadUrl, "delivery upload");
+  const verifier = options.requiredFilesVerifier;
+  const verifierEndpoint = verifier ? trimBase(verifier.endpoint, "required-file verifier") : null;
+  const requiredFilesVerifier: RequiredFilesVerifier | undefined = verifier && verifierEndpoint
+    ? {
+        address: address(verifier.address),
+        acceptsSpec: hasRequiredFileAgreement,
+        async signSubmission(message, signal) {
+          const { status, body } = await requestJson(fetchImpl, verifierEndpoint, {
+            method: "POST",
+            body: { messageBase64: Buffer.from(message).toString("base64") },
+            ...(signal && { signal }),
+          }, { timeoutMs: 20_000, maxBytes: 4096 });
+          const signature = record(body)?.signatureBase64;
+          if (status !== 200 || typeof signature !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(signature)) {
+            throw new WalletError("NOT_AVAILABLE", status === 422
+              ? "The verifier could not confirm all required files. Check the delivery."
+              : "The required-file verifier did not confirm the delivery. Try again.");
+          }
+          return new Uint8Array(Buffer.from(signature, "base64"));
+        },
+      }
+    : undefined;
   const specUploadUrl =
     options.specUploadUrl === null
       ? null
@@ -501,6 +527,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     requestJson(fetchImpl, siteUrl + path, { method: "GET" }, { timeoutMs, maxBytes: 2 * 1024 * 1024 }), publicFetcher);
   return usesScopedRequests<MarketServices>({
     ...discovery,
+    ...(requiredFilesVerifier && { requiredFilesVerifier }),
     exchangeRelay: new ExchangeRelay(new URL(siteUrl).origin, fetchImpl),
     ...(artifactBaseUrl !== null && artifactUploadUrl !== null ? {
       async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner) {

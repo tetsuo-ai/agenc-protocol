@@ -60,7 +60,7 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { createNoopSigner, address, type Address, type KeyPairSigner } from "@solana/kit";
 import {
-  AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda,
+  AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda, SURFACE_REVISION_REQUIRED_FILES,
   AgencError,
   SubmissionStatus,
   TaskStatus,
@@ -159,6 +159,7 @@ import {
   readListing,
   readTask,
   readProtocolConfig,
+  readRequiredFilesVerifiers,
   prepareTidy, requestDeposits,
   requestLanded,
   requestWorker,
@@ -2297,7 +2298,8 @@ export class AgencWallet {
     const admission = await purchaseAdmission(params, this as Parameters<typeof purchaseAdmission>[1], fulfilment?.privateInputs === true, fulfilment?.supplier?.digest,
       params.privateCommitment === undefined ? undefined : (await readListing(this.#chain, listing))?.authority ?? null);
     const acceptance = purchaseCriteria(checks, admission);
-    acceptance.push(...await this.#agreedOutputLine(params.outputs, admission));
+    const outputs = await this.#agreedOutputsForPurchase(params.outputs, admission);
+    acceptance.push(...outputs.lines);
     if (Object.keys(admission).length) jobTerms.admission = admission;
     const agreement = params.listingAgreement;
     const agreed = agreement && await this.#agreedTerms(agreement, listing, agent.address);
@@ -2339,6 +2341,7 @@ export class AgencWallet {
       buyerMaxPriceCents: params.maxPriceCents ?? null,
       ...(params.maxPriceCents !== undefined && { maxPriceCents: params.maxPriceCents }),
       terms: jobTerms,
+      ...(outputs.verify && { verifyRequiredFiles: true }),
       ...(listingRow?.details === "ready" && { fulfilment: fulfilment ?? {} }),
       role: "buying",
       kind: "hire",
@@ -2656,7 +2659,8 @@ export class AgencWallet {
     const terms = await this.#requestTerms(params);
     const admission = await purchaseAdmission(params, this as Parameters<typeof purchaseAdmission>[1], true, undefined);
     terms.acceptance = purchaseCriteria(terms.acceptance, admission);
-    terms.acceptance.push(...await this.#agreedOutputLine(params.outputs, admission));
+    const outputs = await this.#agreedOutputsForPurchase(params.outputs, admission);
+    terms.acceptance.push(...outputs.lines);
     if (Object.keys(admission).length) terms.terms.admission = admission;
     const rate = terms.rate;
     const deposits = await (terms.terms.contest
@@ -2677,6 +2681,7 @@ export class AgencWallet {
       autonomous ? "agent" : null,
     );
     record.inputFingerprint = fingerprint;
+    if (outputs.verify) record.verifyRequiredFiles = true;
     if ("usdCents" in params.reward) record.maxPriceCents = params.reward.usdCents;
     return this.#queueJob(record, covered ? "agent" : "main", null, rate, false);
   }
@@ -2703,7 +2708,8 @@ export class AgencWallet {
     const terms = await this.#requestTerms(params);
     const admission = await purchaseAdmission(params, this as Parameters<typeof purchaseAdmission>[1], true, undefined);
     terms.acceptance = purchaseCriteria(terms.acceptance, admission);
-    terms.acceptance.push(...await this.#agreedOutputLine(params.outputs, admission));
+    const outputs = await this.#agreedOutputsForPurchase(params.outputs, admission);
+    terms.acceptance.push(...outputs.lines);
     if (Object.keys(admission).length) terms.terms.admission = admission;
     // Said at once here; checked again just before anything is sent.
     if (terms.terms.contest && !quoteOnly) throw new WalletError("NOT_ALLOWED", "Review the contest quote before posting.");
@@ -2720,6 +2726,7 @@ export class AgencWallet {
     }
     const record = await this.#requestRecord("", key, terms, "needs_approval", "main");
     record.inputFingerprint = fingerprint;
+    if (outputs.verify) record.verifyRequiredFiles = true;
     if ("usdCents" in params.reward) record.maxPriceCents = params.reward.usdCents;
     return this.#queueJob(record, "main", null, terms.rate, true);
   }
@@ -3124,6 +3131,10 @@ export class AgencWallet {
 
   /** Last check under the payer lock, before the write-ahead send marker. */
   async #authorizeCreation(job: JobRecord, deposits: JobDeposits): Promise<boolean> {
+    const privateInputs = privateRequirementFromSpec(job.jobSpec);
+    const agreement = await this.#reviewOutputAgreement(job, privateInputs);
+    if ((agreement ? await this.#verifyRequiredFilesPolicy(agreement, !!privateInputs) : false) !== !!job.verifyRequiredFiles)
+      throw new WalletError("PRICE_CHANGED", "Required-file verification changed. Request a new quote.");
     const rate = await this.#checkJobQuote(job, deposits);
     if (job.terms?.contest) {
       const saved = this.#store.state.approvals[job.approvalId!];
@@ -3261,6 +3272,7 @@ export class AgencWallet {
       if (error instanceof WalletError && error.code !== "NETWORK") return null;
       throw error;
     });
+    if (published) this.#assertPublishedFileTerms(job, published);
     const requestDeadline = isRequest(job) ? job.requestDeadline ?? Number(account.deadline) : undefined;
     this.#patchJob(jobId, (entry, draft) => {
       delete entry.fundingUnknown;
@@ -3413,6 +3425,7 @@ export class AgencWallet {
         listing: job.listing as Address,
         signer: payer,
       });
+      this.#assertPublishedFileTerms(job, published);
     } catch (error) {
       if (error instanceof WalletError && error.code !== "NETWORK") {
         this.#failJob(job.id, `${error.message} Nothing was spent.`);
@@ -3448,6 +3461,7 @@ export class AgencWallet {
         listing: null,
         signer: payer,
       });
+      this.#assertPublishedFileTerms(job, published);
     } catch (error) {
       if (error instanceof WalletError && error.code !== "NETWORK") {
         this.#failJob(job.id, `${error.message} Nothing was spent.`);
@@ -3812,7 +3826,7 @@ export class AgencWallet {
       ? "The request could not be posted, so it was cancelled and the reward came back."
       : "The job could not be posted, so it was cancelled and the price returned.";
 
-    if (await isActivated(this.#chain, task)) {
+    if (await isActivated(this.#chain, task, job.verifyRequiredFiles)) {
       await activate();
       return;
     }
@@ -3834,6 +3848,7 @@ export class AgencWallet {
         listing: request ? null : (job.listing as Address),
         signer: payer,
       });
+      this.#assertPublishedFileTerms(job, published);
       if (published.hashHex !== job.jobSpecHashHex) {
         await this.#cancelUnposted(job, notPosted);
         return;
@@ -3920,14 +3935,17 @@ export class AgencWallet {
       const uri = jobSpecUri;
       const rentTerms = request ? undefined : job.approvedCosts?.rentTerms;
       signature = await withPurchaseStep(this.#store, this.#chain, job, "activate", this.#chain.transferFeeLamports,
-        () => sendActivation(this.#chain, payer, { task, jobSpecHash: hash, jobSpecUri: uri }, activationGate, rentTerms));
+        () => sendActivation(this.#chain, payer, {
+          task, jobSpecHash: hash, jobSpecUri: uri,
+          ...(job.verifyRequiredFiles && { verifyRequiredFiles: true }),
+        }, activationGate, rentTerms));
     } catch (error) {
       if (error instanceof LaterRentRose) {
         await this.#cancelUnposted(job, laterRentText(request));
         return;
       }
       this.#log(`job ${job.id} activate: ${describeError(error)}`);
-      if (await isActivated(this.#chain, task)) await activate();
+      if (await isActivated(this.#chain, task, job.verifyRequiredFiles)) await activate();
       return;
     }
     await activate(signature);
@@ -4367,6 +4385,10 @@ export class AgencWallet {
   async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>) {
     if (await this.#reconcileAutomaticChanges(job)) return true;
     const submission = seen?.submission;
+    if (seen?.requiredFilesProtected) {
+      this.#requiredFileWarning(job, null, null);
+      return false;
+    }
     if (!provider || seen?.status !== "pending_validation" || submission?.status !== SubmissionStatus.Submitted) {
       this.#requiredFileWarning(job, null, null);
       return false;
@@ -5240,7 +5262,7 @@ export class AgencWallet {
    * the worker's brief all carry it. A private job keeps the staged agreement,
    * bound by its commitment, and publishes no file name.
    */
-  async #agreedOutputLine(requested: OutputAgreement | undefined, admission: PurchaseAdmission): Promise<string[]> {
+  async #agreedOutputsForPurchase(requested: OutputAgreement | undefined, admission: PurchaseAdmission): Promise<{ lines: string[]; verify: boolean }> {
     let wanted: OutputAgreement | undefined;
     try { wanted = requested === undefined ? undefined : checkOutputAgreement(requested); }
     catch (error) { throw new WalletError("BAD_REQUEST", refusedOutputsText(error)); }
@@ -5249,9 +5271,35 @@ export class AgencWallet {
       if (!staged) throw new WalletError("NOT_ALLOWED", "Choose the private files again so their agreed outputs are recorded.");
       if (wanted && JSON.stringify(wanted) !== JSON.stringify(checkOutputAgreement(staged)))
         throw new WalletError("BAD_REQUEST", "The agreed outputs differ from the approved private files. Choose the files again.");
-      return [];
+      await this.#verifyRequiredFilesPolicy(staged, true);
+      return { lines: [], verify: false };
     }
-    return [outputAgreementCriterion(wanted ?? DEFAULT_OUTPUT_AGREEMENT)];
+    const agreement = wanted ?? DEFAULT_OUTPUT_AGREEMENT;
+    return {
+      lines: [outputAgreementCriterion(agreement)],
+      verify: await this.#verifyRequiredFilesPolicy(agreement, false),
+    };
+  }
+
+  #assertPublishedFileTerms(job: JobRecord, published: PublishedJob) {
+    if (job.verifyRequiredFiles &&
+        (privateRequirementFromSpec(published.spec) ||
+          JSON.stringify(publishedOutputs(job.jobSpec)) !== JSON.stringify(publishedOutputs(published.spec)))) {
+      throw new WalletError("PRICE_CHANGED", "The published required files differ from the approved terms.");
+    }
+  }
+
+  async #verifyRequiredFilesPolicy(agreement: OutputAgreement, privateDelivery: boolean) {
+    if (!agreement.requiredFiles.length && agreement.allowTextOnly) return false;
+    if ((await readProtocolConfig(this.#chain)).surfaceRevision < SURFACE_REVISION_REQUIRED_FILES) return false;
+    if (privateDelivery)
+      throw new WalletError("NOT_AVAILABLE", "This marketplace cannot verify required files for a private delivery yet.");
+    const verifiers = await readRequiredFilesVerifiers(this.#chain);
+    const verifier = this.#services.requiredFilesVerifier?.address;
+    if (!this.#services.fileLinkPrefix || !verifier || verifier === "11111111111111111111111111111111" ||
+        !verifiers || (verifier !== verifiers.primary && verifier !== verifiers.backup))
+      throw new WalletError("NOT_AVAILABLE", "The marketplace's required-file verifier is unavailable. Try again before posting or hiring.");
+    return true;
   }
 
   async approvedJobInputs(commitment: string) {

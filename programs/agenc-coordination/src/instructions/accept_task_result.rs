@@ -298,6 +298,11 @@ pub fn handler(ctx: Context<AcceptTaskResult>) -> Result<()> {
         ctx.accounts.task.status,
         ctx.accounts.task_submission.status,
     )?;
+    #[cfg(not(feature = "mainnet-canary"))]
+    super::required_files::require_verified_submission(
+        &ctx.accounts.task,
+        &ctx.accounts.task_submission,
+    )?;
     require!(
         is_manual_validation_task(&ctx.accounts.task),
         CoordinationError::TaskValidationConfigRequired

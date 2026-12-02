@@ -70,10 +70,7 @@ pub(crate) fn classify_config_migration(len: usize) -> Result<ConfigMigrationAct
     }
 }
 
-/// Validate an operator-supplied `surface_revision`: only `0` (unstamped),
-/// `SURFACE_REVISION_FULL`, `SURFACE_REVISION_BATCH2`,
-/// `SURFACE_REVISION_BATCH3`, `SURFACE_REVISION_BATCH4`, or
-/// `SURFACE_REVISION_AUDIT_HARDENING` are accepted. Pure, unit-testable.
+/// Accept the unstamped value (0) and each supported historical and current revision.
 /// NOTE (batch 4): stamping BATCH4 or any later revision is ENFORCING — it
 /// turns the goods market on (`require_goods_enabled`); rolling back to
 /// BATCH3 turns it off (the coarse kill switch).
@@ -88,6 +85,7 @@ pub(crate) fn is_valid_surface_revision(surface_revision: u16) -> bool {
         || surface_revision == ProtocolConfig::SURFACE_REVISION_TASK_QUOTAS
         || surface_revision == ProtocolConfig::SURFACE_REVISION_FEE_QUALIFIED_RATINGS
         || surface_revision == ProtocolConfig::SURFACE_REVISION_ACCOUNTABLE_REVIEW
+        || surface_revision == ProtocolConfig::SURFACE_REVISION_REQUIRED_FILES
 }
 
 /// Migrate protocol configuration: realloc to the P6.5 surface-versioning layout
@@ -711,10 +709,6 @@ mod tests {
             ProtocolConfig::SURFACE_REVISION_AUDIT_HARDENING
         ));
         assert_eq!(ProtocolConfig::SURFACE_REVISION_AUDIT_HARDENING, 5);
-        assert_eq!(
-            ProtocolConfig::SURFACE_REVISION_CURRENT,
-            ProtocolConfig::SURFACE_REVISION_ACCOUNTABLE_REVIEW
-        );
     }
 
     #[test]
@@ -730,10 +724,18 @@ mod tests {
     }
 
     #[test]
+    fn test_surface_revision_required_files_is_valid() {
+        assert!(is_valid_surface_revision(
+            ProtocolConfig::SURFACE_REVISION_CURRENT
+        ));
+        assert_eq!(ProtocolConfig::SURFACE_REVISION_CURRENT, 10);
+    }
+
+    #[test]
     fn test_surface_revision_unknown_rejected() {
         // Unknown revisions are rejected so an operator cannot stamp a surface the SDK
         // does not understand. (6 is the wallet-authority feed candidate.)
-        for bad in [10u16, 11, u16::MAX] {
+        for bad in [11u16, 12, u16::MAX] {
             assert!(
                 !is_valid_surface_revision(bad),
                 "revision {bad} must be rejected"

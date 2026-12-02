@@ -38,6 +38,7 @@ export * from "./protocolConfig";
 export * from "./purchaseRecord";
 export * from "./reputationDelegation";
 export * from "./reputationStake";
+export * from "./requiredFilesVerifiers";
 export * from "./saleReceipt";
 export * from "./serviceListing";
 export * from "./skillRating";

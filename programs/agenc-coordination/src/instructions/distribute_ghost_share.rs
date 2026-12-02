@@ -183,6 +183,11 @@ pub fn handler(ctx: Context<DistributeGhostShare>) -> Result<()> {
         ctx.accounts.task_submission.status == SubmissionStatus::Submitted,
         CoordinationError::SubmissionNotPending
     );
+    #[cfg(not(feature = "mainnet-canary"))]
+    super::required_files::require_verified_submission(
+        &ctx.accounts.task,
+        &ctx.accounts.task_submission,
+    )?;
     // Temporal partition (spec §3): the crank owns settlement from ghost_at onward;
     // accept_task_result owns it strictly before (validate_contest_accept_window).
     require!(

@@ -192,6 +192,8 @@ export interface ContestRegistration {
 }
 
 export interface JobRecord {
+  /** Agreed before funding. Set atomically when its public spec is pinned. */
+  verifyRequiredFiles?: true;
   parties?: import("./client/business.js").JobParties;
   contestRegistration?: ContestRegistration;
   contestEntries?: Array<import("./client/types.js").ContestEntry & { commitment?: string; observedEvent?: boolean; eventId?: string }>;

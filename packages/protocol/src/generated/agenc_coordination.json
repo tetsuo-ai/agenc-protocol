@@ -3406,6 +3406,102 @@
       ]
     },
     {
+      "name": "configure_required_files_verifiers",
+      "docs": [
+        "Set the independent required-file verifiers by protocol multisig."
+      ],
+      "discriminator": [
+        197,
+        221,
+        222,
+        165,
+        105,
+        191,
+        83,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "protocol_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  114,
+                  111,
+                  116,
+                  111,
+                  99,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "required_files_verifiers",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  113,
+                  117,
+                  105,
+                  114,
+                  101,
+                  100,
+                  95,
+                  102,
+                  105,
+                  108,
+                  101,
+                  115,
+                  95,
+                  118,
+                  101,
+                  114,
+                  105,
+                  102,
+                  105,
+                  101,
+                  114,
+                  115
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "primary",
+          "type": "pubkey"
+        },
+        {
+          "name": "backup",
+          "type": {
+            "option": "pubkey"
+          }
+        }
+      ]
+    },
+    {
       "name": "configure_task_creation_quota",
       "docs": [
         "Update rate limiting configuration (multisig gated).",
@@ -6387,6 +6483,185 @@
         }
       ],
       "args": []
+    },
+    {
+      "name": "enable_required_files",
+      "docs": [
+        "Irreversibly bind required-file verification to the published specification."
+      ],
+      "discriminator": [
+        248,
+        238,
+        20,
+        193,
+        240,
+        63,
+        148,
+        112
+      ],
+      "accounts": [
+        {
+          "name": "protocol_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  114,
+                  111,
+                  116,
+                  111,
+                  99,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "task",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task.creator",
+                "account": "Task"
+              },
+              {
+                "kind": "account",
+                "path": "task.task_id",
+                "account": "Task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "task_job_spec",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107,
+                  95,
+                  106,
+                  111,
+                  98,
+                  95,
+                  115,
+                  112,
+                  101,
+                  99
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "task_validation_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107,
+                  95,
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "required_files_verifiers",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  113,
+                  117,
+                  105,
+                  114,
+                  101,
+                  100,
+                  95,
+                  102,
+                  105,
+                  108,
+                  101,
+                  115,
+                  95,
+                  118,
+                  101,
+                  114,
+                  105,
+                  102,
+                  105,
+                  101,
+                  114,
+                  115
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "creator",
+          "signer": true,
+          "relations": [
+            "task"
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "job_spec_hash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
     },
     {
       "name": "execute_proposal",
@@ -19201,6 +19476,19 @@
       ]
     },
     {
+      "name": "RequiredFilesVerifiers",
+      "discriminator": [
+        88,
+        23,
+        195,
+        199,
+        120,
+        16,
+        28,
+        2
+      ]
+    },
+    {
       "name": "SaleReceipt",
       "discriminator": [
         114,
@@ -23120,6 +23408,26 @@
       "code": 6434,
       "name": "ModeratorIsListingProvider",
       "msg": "A listing provider cannot moderate its own listing"
+    },
+    {
+      "code": 6435,
+      "name": "RequiredFilesVerificationMissing",
+      "msg": "This delivery needs verification of its required files"
+    },
+    {
+      "code": 6436,
+      "name": "InvalidRequiredFilesVerifier",
+      "msg": "The required-file verifier is unauthorized"
+    },
+    {
+      "code": 6437,
+      "name": "RequiredFilesPolicyUnavailable",
+      "msg": "Required-file protection can only be enabled before the first claim on a supported review task"
+    },
+    {
+      "code": 6438,
+      "name": "RequiredFilesTermsLocked",
+      "msg": "A task's verified-file terms are immutable"
     }
   ],
   "types": [
@@ -29654,6 +29962,32 @@
       }
     },
     {
+      "name": "RequiredFilesVerifiers",
+      "docs": [
+        "Protocol-authorized independent signers for public required-file deliveries."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "primary",
+            "type": "pubkey"
+          },
+          {
+            "name": "backup",
+            "docs": [
+              "The zero pubkey means no backup is configured."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "ResolutionType",
       "docs": [
         "Dispute resolution type"
@@ -31223,7 +31557,8 @@
               "set by any `initiate_dispute`. While set, no claim deposit and no",
               "completion bond on the task is forfeited by the cancel drain,",
               "`expire_claim`, a late `release_claim` or `reclaim_terminal_claim`.",
-              "Bytes `[14..16]` MUST stay zeroed (validate_reserved_fields)."
+              "* `_reserved[14]` = `requires_verified_files` (revision 10, canonical boolean).",
+              "Byte `[15]` remains reserved and must stay zeroed."
             ],
             "type": {
               "array": [

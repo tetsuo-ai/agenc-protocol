@@ -170,7 +170,8 @@ export type Task = {
    * set by any `initiate_dispute`. While set, no claim deposit and no
    * completion bond on the task is forfeited by the cancel drain,
    * `expire_claim`, a late `release_claim` or `reclaim_terminal_claim`.
-   * Bytes `[14..16]` MUST stay zeroed (validate_reserved_fields).
+   * * `_reserved[14]` = `requires_verified_files` (revision 10, canonical boolean).
+   * Byte `[15]` remains reserved and must stay zeroed.
    */
   reserved: ReadonlyUint8Array;
   /**
@@ -288,7 +289,8 @@ export type TaskArgs = {
    * set by any `initiate_dispute`. While set, no claim deposit and no
    * completion bond on the task is forfeited by the cancel drain,
    * `expire_claim`, a late `release_claim` or `reclaim_terminal_claim`.
-   * Bytes `[14..16]` MUST stay zeroed (validate_reserved_fields).
+   * * `_reserved[14]` = `requires_verified_files` (revision 10, canonical boolean).
+   * Byte `[15]` remains reserved and must stay zeroed.
    */
   reserved: ReadonlyUint8Array;
   /**

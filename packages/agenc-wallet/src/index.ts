@@ -76,3 +76,5 @@ export {
   writeBackupFile,
   type BackupHeader,
 } from "./backup.js";
+
+export { createRequiredFilesVerifier } from "./required-files-verifier.js";

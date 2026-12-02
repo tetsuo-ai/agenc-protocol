@@ -120,6 +120,10 @@ pub fn handler(
     validate_validator_quorum(parsed_mode, validator_quorum)?;
     validate_attestor(parsed_mode, attestor)?;
     validate_configurable_task(&ctx.accounts.task)?;
+    require!(
+        !ctx.accounts.task.requires_verified_files(),
+        CoordinationError::RequiredFilesTermsLocked
+    );
     validate_task_supports_validation_mode(&ctx.accounts.task, parsed_mode)?;
 
     // The ValidatorQuorum / ExternalAttestation settlement path (validate_task_result)

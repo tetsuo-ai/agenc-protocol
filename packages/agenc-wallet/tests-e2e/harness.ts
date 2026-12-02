@@ -71,6 +71,7 @@ export interface World {
 
 export async function startWorld(options: {
   mainLamports?: bigint;
+  requiredFiles?: boolean;
   transport?: StartSandboxOptions["transport"];
   earn?: EarnOptions;
   /** Disable the fixture host self-test to exercise the configured probe. */
@@ -80,7 +81,8 @@ export async function startWorld(options: {
   services?: (services: MarketServices, sandbox: Sandbox) => MarketServices;
   config?: Partial<WalletConfig>;
 } = {}): Promise<World> {
-  const sandbox: Sandbox = await startSandbox({ followWallClock: false, transport: base => {
+  const sandbox: Sandbox = await startSandbox({ followWallClock: false,
+    ...(options.requiredFiles && { requiredFiles: true }), transport: base => {
     const decorated = options.transport?.(base) ?? base;
     return { ...decorated, async sendAndConfirm(tx,guard) {
       const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);

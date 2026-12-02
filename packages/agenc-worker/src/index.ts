@@ -184,3 +184,5 @@ export { readReviewEnvelope } from "./review-artifact.js";
 
 export { correctChosenWork } from "./chosen-correction.js";
 export { stageChildResult, parkChildRun, enqueueChildResume, takeChildResume } from "./child-result.js";
+
+export type { RequiredFilesVerifier } from "./required-files.js";

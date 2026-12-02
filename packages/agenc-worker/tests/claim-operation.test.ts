@@ -18,7 +18,7 @@ function fakeTx(seed: number) {
   };
 }
 
-type Behavior = "withheld" | "rejected" | "landed";
+type Behavior = "sign-refused" | "withheld" | "rejected" | "landed";
 
 function setup(options: { valid?: boolean; neverLanded?: boolean; status?: unknown } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "claim-operation-"));
@@ -37,6 +37,7 @@ function setup(options: { valid?: boolean; neverLanded?: boolean; status?: unkno
   const send = vi.fn(async (opts: Parameters<Parameters<typeof sendClaimOperation>[5]>[0], behavior: Behavior = "landed") => {
     const tx = fakeTx(++seed);
     opts.assertAuthorized?.("sign");
+    if (behavior === "sign-refused") throw new Error("The co-signer did not confirm the delivery.");
     opts.onSigned?.(tx as never);
     if (behavior === "withheld") throw new AgencError("The signed transaction was withheld.", { signature: "withheld" });
     opts.assertAuthorized?.("send", "sig");
@@ -49,6 +50,13 @@ function setup(options: { valid?: boolean; neverLanded?: boolean; status?: unkno
 }
 
 describe("signed claim operations do not stick", () => {
+  it("retries the same intent after the co-signer refuses before a signed wire exists", async () => {
+    const t = setup();
+    await expect(t.run("sign-refused")).rejects.toThrow("co-signer");
+    expect(await t.run("landed")).toBe("landed-2");
+    expect(t.sendAndConfirm).not.toHaveBeenCalled();
+  });
+
   it("signs again once after the transaction was withheld before dispatch", async () => {
     const t = setup();
     await expect(t.run("withheld")).rejects.toThrow("withheld");

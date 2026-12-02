@@ -163,6 +163,14 @@ pub mod repair_dispute_initiator_counter;
 #[cfg(not(feature = "mainnet-canary"))]
 pub mod request_changes;
 #[cfg(not(feature = "mainnet-canary"))]
+pub mod required_files;
+#[cfg(not(feature = "mainnet-canary"))]
+pub use required_files::{ConfigureRequiredFilesVerifiers, EnableRequiredFiles};
+#[cfg(not(feature = "mainnet-canary"))]
+pub(crate) use required_files::{
+    __client_accounts_configure_required_files_verifiers, __client_accounts_enable_required_files,
+};
+#[cfg(not(feature = "mainnet-canary"))]
 pub mod resolve_dispute;
 #[cfg(not(feature = "mainnet-canary"))]
 pub mod revoke_agent_verification;

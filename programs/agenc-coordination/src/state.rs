@@ -562,9 +562,12 @@ impl ProtocolConfig {
     /// suspension. 106 production instructions.
     pub const SURFACE_REVISION_ACCOUNTABLE_REVIEW: u16 = 9;
 
+    /// Independent verification for required files on CreatorReview tasks.
+    pub const SURFACE_REVISION_REQUIRED_FILES: u16 = 10;
+
     /// Highest surface revision implemented by this binary. Deployment tooling
     /// stamps this value only after the matching artifact has been verified live.
-    pub const SURFACE_REVISION_CURRENT: u16 = Self::SURFACE_REVISION_ACCOUNTABLE_REVIEW;
+    pub const SURFACE_REVISION_CURRENT: u16 = Self::SURFACE_REVISION_REQUIRED_FILES;
 
     /// Validates that launch control bytes do not contain unknown task-type bits.
     /// Kept under the old name so existing migration tests remain source-compatible.
@@ -908,6 +911,26 @@ impl TaskAttestorConfig {
     pub const SIZE: usize = <Self as anchor_lang::Space>::INIT_SPACE.saturating_add(8);
 }
 
+/// Protocol-authorized independent signers for public required-file deliveries.
+#[account]
+#[derive(InitSpace)]
+pub struct RequiredFilesVerifiers {
+    pub primary: Pubkey,
+    /// The zero pubkey means no backup is configured.
+    pub backup: Pubkey,
+    pub bump: u8,
+}
+
+impl RequiredFilesVerifiers {
+    pub const SIZE: usize = 8 + <Self as anchor_lang::Space>::INIT_SPACE;
+
+    pub fn contains(&self, key: Pubkey) -> bool {
+        key != Pubkey::default() && (key == self.primary || key == self.backup)
+    }
+}
+
+const _: () = assert!(RequiredFilesVerifiers::SIZE == 73);
+
 /// Claim-level submission state for manual validation.
 /// PDA seeds: ["task_submission", claim]
 #[account]
@@ -977,6 +1000,14 @@ impl TaskSubmission {
 
     pub fn set_freeze_kind(&mut self, kind: u8) {
         self._reserved[2] = kind;
+    }
+
+    pub fn required_files_verified(&self) -> bool {
+        self._reserved[3] == 1
+    }
+
+    pub fn set_required_files_verified(&mut self, verified: bool) {
+        self._reserved[3] = u8::from(verified);
     }
 }
 
@@ -1330,7 +1361,8 @@ pub struct Task {
     ///     set by any `initiate_dispute`. While set, no claim deposit and no
     ///     completion bond on the task is forfeited by the cancel drain,
     ///     `expire_claim`, a late `release_claim` or `reclaim_terminal_claim`.
-    /// Bytes `[14..16]` MUST stay zeroed (validate_reserved_fields).
+    ///   * `_reserved[14]` = `requires_verified_files` (revision 10, canonical boolean).
+    /// Byte `[15]` remains reserved and must stay zeroed.
     pub _reserved: [u8; 16],
     // === P6.2 demand-side referral leg (APPEND-ONLY — never reorder/insert above) ===
     /// Referrer (embedder who brought the buyer) payee for the §4 4-way split.
@@ -1527,7 +1559,7 @@ impl Task {
     /// Reserved padding must stay zeroed; non-zero implies corruption or an
     /// unexpected write (defense-in-depth, mirrors other reserved-field guards).
     /// Batch 3, deferred-dispute guards, claim-generation tracking and the
-    /// revision 9 dispute flag carve `_reserved[0..14]`. Pending, fee and dispute
+    /// revision 10 required-file flag carve `_reserved[0..15]`. Pending, fee and dispute
     /// bytes are canonical booleans, the generation is an unconstrained `u64`,
     /// and the tail must stay zeroed.
     pub fn validate_reserved_fields(&self) -> bool {
@@ -1535,7 +1567,16 @@ impl Task {
             && self._reserved[11] <= 1
             && self._reserved[12] <= 1
             && self._reserved[13] <= 1
-            && self._reserved[14..] == [0u8; 2]
+            && self._reserved[14] <= 1
+            && self._reserved[15] == 0
+    }
+
+    pub fn requires_verified_files(&self) -> bool {
+        self._reserved[14] == 1
+    }
+
+    pub fn enable_required_files(&mut self) {
+        self._reserved[14] = 1;
     }
 }
 
@@ -4452,7 +4493,7 @@ mod tests {
         disputed._reserved[13] = 2;
         assert!(!disputed.validate_reserved_fields());
         let mut tail14 = Task::default();
-        tail14._reserved[14] = 1;
+        tail14._reserved[14] = 2;
         assert!(!tail14.validate_reserved_fields());
     }
 
@@ -4936,10 +4977,13 @@ mod tests {
             ProtocolConfig::SURFACE_REVISION_ACCOUNTABLE_REVIEW,
             ProtocolConfig::SURFACE_REVISION_FEE_QUALIFIED_RATINGS + 1
         );
-        // Surface 9: this binary implements revision 9.
+        assert_eq!(
+            ProtocolConfig::SURFACE_REVISION_REQUIRED_FILES,
+            ProtocolConfig::SURFACE_REVISION_ACCOUNTABLE_REVIEW + 1
+        );
         assert_eq!(
             ProtocolConfig::SURFACE_REVISION_CURRENT,
-            ProtocolConfig::SURFACE_REVISION_ACCOUNTABLE_REVIEW
+            ProtocolConfig::SURFACE_REVISION_REQUIRED_FILES
         );
     }
 }

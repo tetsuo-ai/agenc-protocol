@@ -1,3 +1,5 @@
+import { createRequiredFilesVerifier } from "./required-files-verifier.js";
+import { hasRequiredFileAgreement } from "./client/job-exchange.js";
 import { operationTransport } from "./operation-transport.js";
 import type { AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
@@ -41,6 +43,7 @@ import {
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
+  SURFACE_REVISION_REQUIRED_FILES,
   createMarketplaceClient,
   facade,
   findAgentPda,
@@ -285,6 +288,8 @@ interface HouseProvider {
 }
 
 export interface StartSandboxOptions {
+  /** Exercise the locally built required-file surface and an independent in-memory verifier. */
+  requiredFiles?: boolean;
   /** Keep the sandbox clock in step with the real clock. Default true. */
   followWallClock?: boolean;
   /** Folder for the house providers' ledgers. Default a fresh temp folder. */
@@ -334,6 +339,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     const config = getProtocolConfigDecoder().decode(Uint8Array.from(account.data));
     const data = getProtocolConfigEncoder().encode({
       ...config,
+      ...(options.requiredFiles && { surfaceRevision: SURFACE_REVISION_REQUIRED_FILES }),
       protocolFeeBps: SANDBOX_PROTOCOL_FEE_BPS,
       minAgentStake: SANDBOX_MIN_AGENT_STAKE,
       // The practice marketplace's own reviewers: the keys that may rule on a
@@ -626,7 +632,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         if (!("postAccounts" in result)) return null;
         const post = new Map(result.postAccounts().map(a => [a.address, BigInt(a.lamports)]));
         const before = accounts.map(a => BigInt(svm.getBalance(a) ?? 0n));
-        return balanceChanges(accounts, before, accounts.map((a, i) => post.get(a) ?? before[i]!), BASE_FEE_LAMPORTS);
+        const fee = BASE_FEE_LAMPORTS * BigInt(Object.keys(tx.signatures).length);
+        return balanceChanges(accounts, before, accounts.map((a, i) => post.get(a) ?? before[i]!), fee);
       } finally { svm.withSigverify(true); }
     },
     clientFor: (signer) => createMarketplaceClient({ transport: sending, signer }),
@@ -782,7 +789,19 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     };
   }
 
+  const verifier = options.requiredFiles ? await generateKeyPairSigner() : null;
+  if (verifier) {
+    const authority = reviewers[0]!;
+    await chain.clientFor(authority).send([await facade.configureRequiredFilesVerifiers({
+      authority, primary: verifier.address, backup: null, multisigSigners: reviewers,
+    })]);
+  }
   const services: MarketServices = {
+    ...(verifier && { requiredFilesVerifier: {
+      address: verifier.address,
+      acceptsSpec: hasRequiredFileAgreement,
+      signSubmission: (message, signal) => createRequiredFilesVerifier(chain, services, verifier).signSubmission(message, signal),
+    } }),
     async listServices(filters) {
       const rows: CatalogRow[] = [];
       for (const entry of listed) {
@@ -1008,6 +1027,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       getBalance: chain.getBalance,
       getMinimumBalanceForRentExemption: chain.getMinimumBalanceForRentExemption,
       uploadFetch: provider.picture ? publishingOutbox(uploadFetch, outboxDir) : uploadFetch,
+      ...(services.requiredFilesVerifier && { requiredFilesVerifier: services.requiredFilesVerifier }),
       resolveAgencUri,
       taskThreadTransport,
     };

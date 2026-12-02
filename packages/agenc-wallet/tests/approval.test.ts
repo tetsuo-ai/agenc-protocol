@@ -238,7 +238,7 @@ describe("an approval this wallet will sign", () => {
     await expect(signApproval(chain, payer, payment, TARGET)).rejects.toMatchObject({
       code: "NOT_AVAILABLE",
       retryable: true,
-      message: expect.stringMatching(/still on revision 8.*only for revision 9\. Nothing was signed\./),
+      message: expect.stringMatching(/still on revision 8.*only for revision 10\. Nothing was signed\./),
     });
   });
 

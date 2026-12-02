@@ -89,11 +89,12 @@ export async function sendClaimOperation(
       maxRetries: 0,
       assertAuthorized(boundary) {
         check?.();
-        if (boundary === "sign") reserve();
         // Only now can the bytes reach the network; before this they were withheld.
         if (boundary === "send") markDispatched();
       },
       onSigned(transaction) {
+        // The verifier may take time or refuse. Persist the attempt once a
+        // full wire exists, still before anything can reach the transport.
         reserve();
         write(signed, JSON.stringify({
           signature: getSignatureFromTransaction(transaction),
@@ -112,6 +113,11 @@ export async function sendClaimOperation(
     if (error instanceof AgencError && error.signature && !existsSync(signed)) {
       reserve();
       write(signed, JSON.stringify({ signature: error.signature }));
+    } else if (reserved && !existsSync(signed)) {
+      // Writing the signed record failed before transport. The same intent
+      // can retry without a receipt to reconcile.
+      rmSync(marker, { force: true });
+      syncDir(dir);
     }
     throw error;
   }

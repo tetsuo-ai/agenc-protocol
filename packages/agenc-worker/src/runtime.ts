@@ -1,3 +1,4 @@
+import { requiredFilesSigner, verifierForTask, type RequiredFilesVerifier } from "./required-files.js";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
@@ -245,6 +246,7 @@ export type WorkerContext = {
   resolveAgencUri?: UriFetcher;
   /** Injectable fetch for the result uploader (tests). */
   uploadFetch?: typeof fetch;
+  requiredFilesVerifier?: RequiredFilesVerifier;
   readReviewArtifact?: (hash: string) => Promise<Uint8Array | null>;
   /** SDK content-rails transport used to resolve anchored change requests. */
   taskThreadTransport?: ReturnType<typeof taskThread.createContentTransport>;
@@ -1845,10 +1847,12 @@ async function submitPreparedResult(
   saveState(ctx.stateDir, broadcastingState);
   const intent = broadcastingMarker.submission;
   try {
+    const terms = await readTask(ctx, task);
+    const verifier = terms && await requiredFilesSigner(ctx, terms, false);
+    const live = verifier || ctx.clusterTime || ctx.executorIdentity || ctx.config.executor.includes("{jobDeadline}")
+      ? await readClaim(ctx, agent, task) : null;
     let assertAuthorized: (() => void) | undefined;
     if (ctx.clusterTime || ctx.executorIdentity || ctx.config.executor.includes("{jobDeadline}")) {
-      const live = await readClaim(ctx,agent,task);
-      const terms = await readTask(ctx,task);
       if (!ctx.clusterTime || !live || !terms) throw new Error("The claim clock is unavailable.");
       const end = await chainDeadline(ctx.clusterTime,ctx.config.executorTimeoutMs,terms.deadline,live.expiresAt);
       const generation = ctx.admissionGeneration?.();
@@ -1865,17 +1869,21 @@ async function submitPreparedResult(
       };
     }
     assertAuthorized?.();
+    const input = {
+      task,
+      worker: agent.agentPda,
+      authority: ctx.signer,
+      proofHash: hexToBytes(intent.resultHashHex),
+      resultData: resultDataFromHashHex(intent.resultHashHex),
+    };
+    const protectedInstructions = verifier && terms && live
+      ? [assertTaskClaimGeneration(task, terms), await facade.submitTaskResult({ ...input, requiredFilesVerifier: verifier })]
+      : null;
+    if (verifier && !protectedInstructions) throw new Error("The current claim could not be verified.");
     const signature = await sendClaimOperation(ctx, agent.agentPda, task,
-      `submit-${broadcastingMarker.revisionSubmissionCount ?? 0}`, intent.resultHashHex, options => ctx.client.submitTaskResult(
-      {
-        task,
-        worker: agent.agentPda,
-        authority: ctx.signer,
-        proofHash: hexToBytes(intent.resultHashHex),
-        resultData: resultDataFromHashHex(intent.resultHashHex),
-      },
-      options,
-    ), assertAuthorized, intent.transactionSignature);
+      `submit-${broadcastingMarker.revisionSubmissionCount ?? 0}`, intent.resultHashHex,
+      options => protectedInstructions ? ctx.client.send(protectedInstructions, options) : ctx.client.submitTaskResult(input, options),
+      assertAuthorized, intent.transactionSignature);
     const record = commitSubmission(ctx, task, intent, { signature });
     return { status: "submitted", task, record };
   } catch (error) {
@@ -2377,6 +2385,10 @@ export async function processCandidate(
   // submit_task_result requires the manual-validation sentinel for every task type, so an automatic claim of any other task could not be submitted.
   if (!chosen && !hireBinding.isHire && !MANUAL_VALIDATION_SENTINEL.every((byte,i)=>decodedTask.constraintHash[i]===byte))
     return {status:"skipped",task,reason:"Automatic work requires buyer review."};
+  if (facade.requiresVerifiedFiles(decodedTask) &&
+      !await verifierForTask(ctx, decodedTask).catch(() => null)) {
+    return { status: "skipped", task, reason: "The marketplace's required-file verifier is unavailable." };
+  }
   if (!chosen && !hireBinding.isHire && ctx.chooseOpenJobs?.()) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
@@ -2444,6 +2456,10 @@ export async function processCandidate(
 
   const verifiedSpec = JSON.parse(new TextDecoder().decode(verified.content));
   const privateInputs = needsPrivateRoom(verifiedSpec);
+  if (facade.requiresVerifiedFiles(decodedTask) &&
+      (privateInputs || !ctx.requiredFilesVerifier?.acceptsSpec(verifiedSpec))) {
+    return { status: "skipped", task, reason: "The verifier cannot check this job's agreed files." };
+  }
   const admitExchange = async () => {
     if (privateInputs && !ctx.roomWork) throw new ExecutorCapabilityError("A verified private room is required.");
     // The production guest dedicates its read-only inbox to the verified

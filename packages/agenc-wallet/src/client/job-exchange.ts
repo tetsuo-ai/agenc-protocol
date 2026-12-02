@@ -169,3 +169,14 @@ export function outputAgreementFromSpec(spec: Record<string, unknown>): OutputAg
   if (outputAgreementCriterion(agreement) !== rows[0]) throw new Error("Invalid agreed outputs.");
   return agreement;
 }
+
+
+/** Whether these published terms describe a supported required-file agreement. */
+export function hasRequiredFileAgreement(spec: Record<string, unknown>): boolean {
+  try {
+    const agreement = outputAgreementFromSpec(spec);
+    return agreement !== undefined && (agreement.requiredFiles.length > 0 || !agreement.allowTextOnly);
+  } catch {
+    return false;
+  }
+}

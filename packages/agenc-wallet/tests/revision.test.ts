@@ -39,10 +39,10 @@ const marketplaceCall: Instruction = {
 };
 
 describe("the revision this service signs for", () => {
-  it("is the SDK's current revision, 9", () => {
+  it("is the SDK's current revision, 10", () => {
     expect(SIGNING_REVISION).toBe(SURFACE_REVISION_CURRENT);
-    expect(SIGNING_REVISION).toBe(9);
-    expect(revisionRefusal(9)).toBeNull();
+    expect(SIGNING_REVISION).toBe(10);
+    expect(revisionRefusal(10)).toBeNull();
   });
 
   it("refuses an older program, naming both revisions, and says to try again later", () => {
@@ -50,7 +50,7 @@ describe("the revision this service signs for", () => {
     expect(refusal.code).toBe("NOT_AVAILABLE");
     expect(refusal.retryable).toBe(true);
     expect(refusal.message).toBe(
-      "The marketplace program is still on revision 8, and this version of the service signs only for revision 9. Nothing was signed. Try again once the marketplace moves to revision 9.",
+      "The marketplace program is still on revision 8, and this version of the service signs only for revision 10. Nothing was signed. Try again once the marketplace moves to revision 10.",
     );
     // It reaches the panel with its retry hint.
     expect(toWalletErrorShape(refusal)).toEqual({
@@ -63,21 +63,21 @@ describe("the revision this service signs for", () => {
   });
 
   it("refuses a newer program as needing an update, not a retry", () => {
-    const refusal = revisionRefusal(10)!;
+    const refusal = revisionRefusal(11)!;
     expect(refusal.code).toBe("NOT_AVAILABLE");
     expect(refusal.retryable).toBe(false);
-    expect(refusal.message).toMatch(/is on revision 10, and this version of the service signs only for revision 9\. Nothing was signed\. Update it/);
+    expect(refusal.message).toMatch(/is on revision 11, and this version of the service signs only for revision 10\. Nothing was signed\. Update it/);
   });
 
   it("never names SOL or the wallet", () => {
-    for (const revision of [0, 8, 10]) {
+    for (const revision of [0, 9, 11]) {
       expect(revisionRefusal(revision)!.message).not.toMatch(/SOL|wallet/);
     }
   });
 });
 
 describe("reading the program's stamp", () => {
-  it("passes revision 9 and refuses anything else, read from the program's own ProtocolConfig", async () => {
+  it("passes revision 10 and refuses anything else, read from the program's own ProtocolConfig", async () => {
     const [config] = await findProtocolConfigPda();
     const asked: Address[] = [];
     const reader = (revision: number, owner: Address = AGENC_COORDINATION_PROGRAM_ADDRESS) =>
@@ -85,12 +85,12 @@ describe("reading the program's stamp", () => {
         asked.push(account);
         return { data: stamped(revision), owner };
       };
-    await expect(assertSigningRevision(reader(9))).resolves.toBeUndefined();
+    await expect(assertSigningRevision(reader(10))).resolves.toBeUndefined();
     expect(asked).toEqual([config]);
     await expect(assertSigningRevision(reader(8))).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
     // An account some other program owns is no stamp at all.
     await expect(
-      assertSigningRevision(reader(9, address("11111111111111111111111111111111"))),
+      assertSigningRevision(reader(10, address("11111111111111111111111111111111"))),
     ).rejects.toMatchObject({ code: "NOT_AVAILABLE", message: expect.stringMatching(/does not say/) });
     await expect(assertSigningRevision(async () => null)).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
   });
@@ -222,8 +222,8 @@ describe("a real network's chain", () => {
     ).rejects.not.toMatchObject({ code: "NOT_AVAILABLE" });
   });
 
-  it("on revision 9 goes on to send", async () => {
-    const { chain, methods } = await endpoint(9);
+  it("on revision 10 goes on to send", async () => {
+    const { chain, methods } = await endpoint(10);
     const signer = await generateKeyPairSigner();
     await expect(chain.assertSigningRevision!()).resolves.toBeUndefined();
     await expect(chain.clientFor(signer).send([marketplaceCall])).rejects.not.toMatchObject({

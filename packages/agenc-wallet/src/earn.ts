@@ -1347,6 +1347,7 @@ export class EarnHost {
         ? { resolveAgencUri: this.#services.resolveAgencUri }
         : {}),
       ...(this.#services.fileLinkPrefix ? { readReviewArtifact: (hash: string) => this.#services.fetchFile(hash) } : {}),
+      ...(this.#services.requiredFilesVerifier && { requiredFilesVerifier: this.#services.requiredFilesVerifier }),
       ...(this.#services.taskThreadTransport !== undefined
         ? { taskThreadTransport: this.#services.taskThreadTransport }
         : {}),

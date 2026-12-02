@@ -23,10 +23,12 @@ import {
   address,
   type AccountMeta,
   type Address,
+  type TransactionSigner,
 } from "@solana/kit";
 import {
   findModerationAttestorPda,
   findModerationBlockPda,
+  findRequiredFilesVerifiersPda,
   findTaskModerationPda,
   getCreateTaskInstructionAsync,
   getCreateTaskHumanlessInstructionAsync,
@@ -388,9 +390,16 @@ export async function claimTaskWithJobSpec(input: ClaimTaskWithJobSpecInput) {
  * Submit a worker result for a claimed task. Auto-derives claim, validation
  * config, submission, and protocol-config PDAs from `task`/`worker`.
  */
-export async function submitTaskResult(input: SubmitTaskResultAsyncInput) {
-  const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
-  return getSubmitTaskResultInstructionAsync({
+export type SubmitTaskResultInput = SubmitTaskResultAsyncInput & {
+  /** Required when the task was published with required-file verification. */
+  requiredFilesVerifier?: TransactionSigner;
+};
+
+export async function submitTaskResult(input: SubmitTaskResultInput) {
+  const { requiredFilesVerifier, ...stableInput } = canonicalizeFacadeInputSignerFields(
+    input, ["authority"], ["requiredFilesVerifier"],
+  );
+  const instruction = await getSubmitTaskResultInstructionAsync({
     ...stableInput,
     proofHash: snapshotFixedBytes(
       stableInput.proofHash,
@@ -403,6 +412,16 @@ export async function submitTaskResult(input: SubmitTaskResultAsyncInput) {
       "submitTaskResult: resultData",
     ),
   });
+  if (!requiredFilesVerifier) return instruction;
+  const [config] = await findRequiredFilesVerifiersPda();
+  return {
+    ...instruction,
+    accounts: [
+      ...instruction.accounts,
+      { address: config, role: AccountRole.READONLY },
+      { address: requiredFilesVerifier.address, role: AccountRole.READONLY_SIGNER, signer: requiredFilesVerifier },
+    ],
+  };
 }
 
 /**

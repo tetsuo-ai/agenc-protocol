@@ -216,7 +216,7 @@ function legs(task: Task): { operator?: Address; referrer?: Address } {
 /**
  * Auto-accept this worker's own deliveries whose review window has passed.
  * The settlement itself is then observed by `checkSettlements` as for any
- * accept. Contests cannot be auto-accepted and are left alone.
+ * accept. Protected contests use their permissionless share instruction.
  */
 export async function collectOverdueReviews(
   ctx: WorkerContext,
@@ -233,34 +233,38 @@ export async function collectOverdueReviews(
     const task = record.task as Address;
     const decoded = await readTask(ctx, task);
     if (decoded === null || decoded.status !== TaskStatus.PendingValidation) continue;
-    if (decoded.taskType === TaskType.Competitive) continue;
+    const contest = decoded.taskType === TaskType.Competitive;
+    if (contest && !facade.requiresVerifiedFiles(decoded)) continue;
     const submission = await readSubmission(ctx, agent, task);
-    if (submission === null || submission.status !== SubmissionStatus.Submitted) continue;
+    if (submission === null || submission.status !== SubmissionStatus.Submitted ||
+        (facade.requiresVerifiedFiles(decoded) && !facade.submissionFilesVerified(submission))) continue;
     now ??= await clusterNowSeconds(ctx);
-    const reviewEnds =
-      Number(submission.reviewDeadlineAt) + (await reviewDebtSeconds(ctx, task));
+    const reviewEnds = contest ? Number(decoded.deadline + facade.CONTEST_SELECTION_WINDOW_SECS)
+      : Number(submission.reviewDeadlineAt) + (await reviewDebtSeconds(ctx, task));
     if (reviewEnds <= 0 || now < reviewEnds) continue;
     const key = `accept:${task}`;
     if (!due(memory, key, now)) continue;
     memory.set(key, now);
     try {
       treasury ??= await readTreasury(ctx);
+      const payees = {
+        task,
+        worker: agent.agentPda,
+        treasury,
+        creator: decoded.creator,
+        workerAuthority: ctx.signer.address,
+        ...legs(decoded),
+      };
       const parent = unwrapOption(decoded.dependsOn);
-      const { signature } = await ctx.client.autoAcceptTaskResult(
-        {
-          task,
-          worker: agent.agentPda,
-          treasury,
-          creator: decoded.creator,
-          workerAuthority: ctx.signer.address,
-          authority: ctx.signer,
-          ...legs(decoded),
-          ...(parent !== null ? { dependencyParent: parent } : {}),
-        },
-        { maxRetries: 0 },
-      );
+      const { signature } = contest
+        ? await ctx.client.send([await facade.distributeGhostShare({ ...payees, cranker: ctx.signer })], { maxRetries: 0 })
+        : await ctx.client.autoAcceptTaskResult({
+            ...payees,
+            authority: ctx.signer,
+            ...(parent !== null ? { dependencyParent: parent } : {}),
+          }, { maxRetries: 0 });
       accepted.push(task);
-      ctx.log({ event: "settlement.auto-accepted", task, signature });
+      ctx.log({ event: contest ? "settlement.contest-share-collected" : "settlement.auto-accepted", task, signature });
     } catch (error) {
       ctx.log({
         event: "settlement.auto-accept-failed",

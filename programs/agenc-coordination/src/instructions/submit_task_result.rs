@@ -151,6 +151,14 @@ pub fn handler(
         .checked_add(1)
         .ok_or(CoordinationError::ArithmeticOverflow)?;
     let result_bytes = result_data.unwrap_or([0u8; RESULT_DATA_SIZE]);
+    #[cfg(not(feature = "mainnet-canary"))]
+    submission.set_required_files_verified(super::required_files::verify_submission(
+        task,
+        ctx.accounts.authority.key(),
+        &proof_hash,
+        &result_bytes,
+        ctx.remaining_accounts,
+    )?);
     increment_pending_submission_count(validation_config)?;
     // Batch 3 WS-CONTEST: mirror the pending count on the Task itself so cancel /
     // ghost-split can read it without the validation config. Schema-gated no-op

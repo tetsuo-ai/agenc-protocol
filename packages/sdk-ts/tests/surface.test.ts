@@ -23,6 +23,7 @@ import {
   SURFACE_REVISION_TASK_QUOTAS,
   SURFACE_REVISION_FEE_QUALIFIED_RATINGS,
   SURFACE_REVISION_ACCOUNTABLE_REVIEW,
+  SURFACE_REVISION_REQUIRED_FILES,
   SURFACE_REVISION_CURRENT,
   SURFACE_REVISION_OFFSET,
   OLD_PROTOCOL_CONFIG_SIZE,
@@ -149,18 +150,19 @@ describe("capabilitiesForRevision (typed mapping)", () => {
 
   it("maps the audit-hardening/current revision as a monotonic full surface", () => {
     expect(SURFACE_REVISION_AUDIT_HARDENING).toBe(5);
-    expect(SURFACE_REVISION_CURRENT).toBe(SURFACE_REVISION_ACCOUNTABLE_REVIEW);
+    expect(SURFACE_REVISION_CURRENT).toBe(SURFACE_REVISION_REQUIRED_FILES);
     const caps = capabilitiesForRevision(SURFACE_REVISION_CURRENT);
     expect(caps.fullSurface).toBe(true);
     expect(caps.goods).toBe(true);
     expect(caps.feeQualifiedRatings).toBe(true);
     expect(caps.accountableReview).toBe(true);
-    expect(caps.surfaceRevision).toBe(9);
+    expect(caps.requiredFiles).toBe(true);
+    expect(caps.surfaceRevision).toBe(10);
   });
 
   it("requires revision 9 for accountable review, and keeps revision 8 a full surface", () => {
     expect(SURFACE_REVISION_ACCOUNTABLE_REVIEW).toBe(9);
-    for (const revision of [0, 1, 4, 5, 6, 7, 8, 10, 65535]) {
+    for (const revision of [0, 1, 4, 5, 6, 7, 8, SURFACE_REVISION_CURRENT + 1, 65535]) {
       const caps = capabilitiesForRevision(revision);
       expect(caps.accountableReview).toBe(false);
       expect(() => assertCapability(caps, "accountableReview")).toThrow(
@@ -183,10 +185,11 @@ describe("capabilitiesForRevision (typed mapping)", () => {
     expect(revision9.taskCreationQuotas).toBe(true);
     expect(revision9.feeQualifiedRatings).toBe(true);
     expect(() => assertCapability(revision9, "accountableReview")).not.toThrow();
+    expect(revision9.requiredFiles).toBe(false);
   });
 
   it("requires the distinct revision-6 wallet-vote capability", () => {
-    for (const revision of [0, 1, 2, 3, 4, 5, 10, 65535]) {
+    for (const revision of [0, 1, 2, 3, 4, 5, SURFACE_REVISION_CURRENT + 1, 65535]) {
       const caps = capabilitiesForRevision(revision);
       expect(caps.feedAuthorityVotes).toBe(false);
       expect(() => assertCapability(caps, "feedAuthorityVotes")).toThrow(
@@ -198,7 +201,7 @@ describe("capabilitiesForRevision (typed mapping)", () => {
   });
 
   it("requires revision 7 for optional task creation quotas", () => {
-    for (const revision of [0, 5, 6, 10, 65535]) {
+    for (const revision of [0, 5, 6, SURFACE_REVISION_CURRENT + 1, 65535]) {
       expect(capabilitiesForRevision(revision).taskCreationQuotas).toBe(false);
     }
     expect(capabilitiesForRevision(7).taskCreationQuotas).toBe(true);
@@ -249,13 +252,13 @@ describe("getDeployedSurface (the acceptance test)", () => {
 });
 
 describe("revision 8 (live on mainnet since 2026-10-28)", () => {
-  it("is exported from the package root, below the current revision 9", async () => {
+  it("is exported from the package root, below the current revision 10", async () => {
     const root = await import("../src/index.js");
     expect(root.SURFACE_REVISION_FEE_QUALIFIED_RATINGS).toBe(8);
     expect(root.SURFACE_REVISION_ACCOUNTABLE_REVIEW).toBe(9);
-    expect(root.SURFACE_REVISION_CURRENT).toBe(9);
+    expect(root.SURFACE_REVISION_CURRENT).toBe(10);
     expect(root.SURFACE_REVISION_CURRENT).toBe(
-      root.SURFACE_REVISION_ACCOUNTABLE_REVIEW,
+      root.SURFACE_REVISION_REQUIRED_FILES,
     );
     expect(root.SURFACE_REVISION_AUTHORITY_FEED).toBe(6);
     expect(root.SURFACE_REVISION_TASK_QUOTAS).toBe(7);

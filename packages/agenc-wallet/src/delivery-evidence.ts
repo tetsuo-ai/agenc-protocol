@@ -24,18 +24,34 @@ async function verifiedFile(services: MarketServices, file: DeliveryFile, local?
   return bytes && bytes.length === file.bytes && digest(bytes) === file.sha256 && !deliveryFileProblem(file.name, bytes) ? bytes : null;
 }
 
-/** Use the submission's committed manifest and bytes, since a listed link alone can be broken. */
-export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[]) {
+async function publicDeliveryFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array) {
   const result = await services.fetchResult({ proofHashHex, resultData }).catch(() => null);
   if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
-  const { files } = splitDelivery(raw);
+  return splitDelivery(raw).files;
+}
+
+/** Use the submission's committed manifest and bytes, since a listed link alone can be broken. */
+export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[]) {
+  const files = await publicDeliveryFiles(services, proofHashHex, resultData);
   const present = await Promise.all(required.map(async name => {
     const file = files.find(item => item.name === name);
     return file && await verifiedFile(services, file);
   }));
   return required.filter((_, index) => !present[index]);
+}
+
+/** A file-free delivery cannot satisfy an agreement requiring at least one file. */
+export async function verifyRequiredPublicFiles(services: MarketServices, hash: string, pointer: Uint8Array, agreement: OutputAgreement) {
+  if (agreement.requiredFiles.length) {
+    requireOutputFiles(await missingPublicFiles(services, hash, pointer, agreement.requiredFiles), "Complete the delivery before submitting.");
+    return;
+  }
+  const files = await publicDeliveryFiles(services, hash, pointer);
+  if (!agreement.allowTextOnly && !(await Promise.all(files.map(file => verifiedFile(services, file)))).some(Boolean)) {
+    throw new WalletError("NOT_ALLOWED", "This delivery needs at least one verifiable file.");
+  }
 }
 
 export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {

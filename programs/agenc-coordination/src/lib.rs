@@ -229,6 +229,23 @@ pub mod agenc_coordination {
         instructions::set_task_job_spec::handler(ctx, job_spec_hash, job_spec_uri, moderator)
     }
 
+    /// Set the independent required-file verifiers by protocol multisig.
+    pub fn configure_required_files_verifiers(
+        ctx: Context<ConfigureRequiredFilesVerifiers>,
+        primary: Pubkey,
+        backup: Option<Pubkey>,
+    ) -> Result<()> {
+        instructions::required_files::configure(ctx, primary, backup)
+    }
+
+    /// Irreversibly bind required-file verification to the published specification.
+    pub fn enable_required_files(
+        ctx: Context<EnableRequiredFiles>,
+        job_spec_hash: [u8; 32],
+    ) -> Result<()> {
+        instructions::required_files::enable(ctx, job_spec_hash)
+    }
+
     /// Create a new task that depends on an existing parent task.
     /// The parent task must not be cancelled or disputed.
     ///

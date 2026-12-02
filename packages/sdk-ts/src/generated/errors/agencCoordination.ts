@@ -884,6 +884,14 @@ export const AGENC_COORDINATION_ERROR__MODERATOR_IS_TASK_CREATOR = 0x1920; // 64
 export const AGENC_COORDINATION_ERROR__INVALID_MODERATION_RENT_PAYER = 0x1921; // 6433
 /** ModeratorIsListingProvider: A listing provider cannot moderate its own listing */
 export const AGENC_COORDINATION_ERROR__MODERATOR_IS_LISTING_PROVIDER = 0x1922; // 6434
+/** RequiredFilesVerificationMissing: This delivery needs verification of its required files */
+export const AGENC_COORDINATION_ERROR__REQUIRED_FILES_VERIFICATION_MISSING = 0x1923; // 6435
+/** InvalidRequiredFilesVerifier: The required-file verifier is unauthorized */
+export const AGENC_COORDINATION_ERROR__INVALID_REQUIRED_FILES_VERIFIER = 0x1924; // 6436
+/** RequiredFilesPolicyUnavailable: Required-file protection can only be enabled before the first claim on a supported review task */
+export const AGENC_COORDINATION_ERROR__REQUIRED_FILES_POLICY_UNAVAILABLE = 0x1925; // 6437
+/** RequiredFilesTermsLocked: A task's verified-file terms are immutable */
+export const AGENC_COORDINATION_ERROR__REQUIRED_FILES_TERMS_LOCKED = 0x1926; // 6438
 
 export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__ACCOUNT_VERSION_TOO_NEW
@@ -1082,6 +1090,7 @@ export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__INVALID_REFERRER_ACCOUNT
   | typeof AGENC_COORDINATION_ERROR__INVALID_RENT_RECIPIENT
   | typeof AGENC_COORDINATION_ERROR__INVALID_REQUIRED_CAPABILITIES
+  | typeof AGENC_COORDINATION_ERROR__INVALID_REQUIRED_FILES_VERIFIER
   | typeof AGENC_COORDINATION_ERROR__INVALID_RESULT_DATA
   | typeof AGENC_COORDINATION_ERROR__INVALID_REVIEW_WINDOW
   | typeof AGENC_COORDINATION_ERROR__INVALID_REWARD
@@ -1213,6 +1222,9 @@ export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__REPUTATION_STAKE_INSUFFICIENT_BALANCE
   | typeof AGENC_COORDINATION_ERROR__REPUTATION_STAKE_LOCKED
   | typeof AGENC_COORDINATION_ERROR__REPUTATION_STAKE_NOT_WITHDRAWN
+  | typeof AGENC_COORDINATION_ERROR__REQUIRED_FILES_POLICY_UNAVAILABLE
+  | typeof AGENC_COORDINATION_ERROR__REQUIRED_FILES_TERMS_LOCKED
+  | typeof AGENC_COORDINATION_ERROR__REQUIRED_FILES_VERIFICATION_MISSING
   | typeof AGENC_COORDINATION_ERROR__RESOLVER_CONFLICT_OF_INTEREST
   | typeof AGENC_COORDINATION_ERROR__REVIEW_URI_TOO_LONG
   | typeof AGENC_COORDINATION_ERROR__REVIEW_WINDOW_NOT_ELAPSED
@@ -1523,6 +1535,7 @@ if (process.env["NODE_ENV"] !== "production") {
     [AGENC_COORDINATION_ERROR__INVALID_REFERRER_ACCOUNT]: `Referrer payee account does not match the snapshotted referrer`,
     [AGENC_COORDINATION_ERROR__INVALID_RENT_RECIPIENT]: `Invalid rent recipient: must be worker authority`,
     [AGENC_COORDINATION_ERROR__INVALID_REQUIRED_CAPABILITIES]: `Invalid required capabilities: required_capabilities cannot be zero`,
+    [AGENC_COORDINATION_ERROR__INVALID_REQUIRED_FILES_VERIFIER]: `The required-file verifier is unauthorized`,
     [AGENC_COORDINATION_ERROR__INVALID_RESULT_DATA]: `Invalid result data: result_data cannot be all zeros when provided`,
     [AGENC_COORDINATION_ERROR__INVALID_REVIEW_WINDOW]: `Invalid review window`,
     [AGENC_COORDINATION_ERROR__INVALID_REWARD]: `Invalid reward: reward must be greater than zero`,
@@ -1654,6 +1667,9 @@ if (process.env["NODE_ENV"] !== "production") {
     [AGENC_COORDINATION_ERROR__REPUTATION_STAKE_INSUFFICIENT_BALANCE]: `Reputation stake has insufficient balance for withdrawal`,
     [AGENC_COORDINATION_ERROR__REPUTATION_STAKE_LOCKED]: `Reputation stake is locked: withdrawal before cooldown`,
     [AGENC_COORDINATION_ERROR__REPUTATION_STAKE_NOT_WITHDRAWN]: `Reputation stake must be fully withdrawn before the agent can be deregistered`,
+    [AGENC_COORDINATION_ERROR__REQUIRED_FILES_POLICY_UNAVAILABLE]: `Required-file protection can only be enabled before the first claim on a supported review task`,
+    [AGENC_COORDINATION_ERROR__REQUIRED_FILES_TERMS_LOCKED]: `A task's verified-file terms are immutable`,
+    [AGENC_COORDINATION_ERROR__REQUIRED_FILES_VERIFICATION_MISSING]: `This delivery needs verification of its required files`,
     [AGENC_COORDINATION_ERROR__RESOLVER_CONFLICT_OF_INTEREST]: `A dispute party or snapshotted settlement beneficiary cannot resolve the dispute`,
     [AGENC_COORDINATION_ERROR__REVIEW_URI_TOO_LONG]: `Review URI exceeds the maximum allowed length`,
     [AGENC_COORDINATION_ERROR__REVIEW_WINDOW_NOT_ELAPSED]: `Review window has not elapsed yet`,

@@ -200,6 +200,11 @@ pub fn handler(ctx: Context<AutoAcceptTaskResult>) -> Result<()> {
         ctx.accounts.task_submission.status == SubmissionStatus::Submitted,
         CoordinationError::SubmissionNotPending
     );
+    #[cfg(not(feature = "mainnet-canary"))]
+    super::required_files::require_verified_submission(
+        &ctx.accounts.task,
+        &ctx.accounts.task_submission,
+    )?;
     // Batch 3 WS-CONTEST (spec §3): auto-accept is DISABLED for contests. Contest
     // winner protection is the temporal partition — creator accept before
     // `ghost_at`, permissionless ghost-split after — never a single submission

@@ -66,6 +66,7 @@ import {
   getPurchaseRecordCodec,
   getReputationDelegationCodec,
   getReputationStakeCodec,
+  getRequiredFilesVerifiersCodec,
   getSaleReceiptCodec,
   getServiceListingCodec,
   getSkillRatingCodec,
@@ -147,6 +148,8 @@ import {
   type ReputationDelegationArgs,
   type ReputationStake,
   type ReputationStakeArgs,
+  type RequiredFilesVerifiers,
+  type RequiredFilesVerifiersArgs,
   type SaleReceipt,
   type SaleReceiptArgs,
   type ServiceListing,
@@ -200,6 +203,7 @@ import {
   getCloseStoreInstructionAsync,
   getCloseTaskInstructionAsync,
   getCompleteTaskInstructionAsync,
+  getConfigureRequiredFilesVerifiersInstructionAsync,
   getConfigureTaskCreationQuotaInstructionAsync,
   getConfigureTaskModerationInstructionAsync,
   getConfigureTaskValidationInstructionAsync,
@@ -215,6 +219,7 @@ import {
   getDeregisterAgentInstructionAsync,
   getDisputeRejectionInstructionAsync,
   getDistributeGhostShareInstructionAsync,
+  getEnableRequiredFilesInstructionAsync,
   getExecuteProposalInstructionAsync,
   getExpireBidInstructionAsync,
   getExpireClaimInstructionAsync,
@@ -306,6 +311,7 @@ import {
   parseCloseStoreInstruction,
   parseCloseTaskInstruction,
   parseCompleteTaskInstruction,
+  parseConfigureRequiredFilesVerifiersInstruction,
   parseConfigureTaskCreationQuotaInstruction,
   parseConfigureTaskModerationInstruction,
   parseConfigureTaskValidationInstruction,
@@ -321,6 +327,7 @@ import {
   parseDeregisterAgentInstruction,
   parseDisputeRejectionInstruction,
   parseDistributeGhostShareInstruction,
+  parseEnableRequiredFilesInstruction,
   parseExecuteProposalInstruction,
   parseExpireBidInstruction,
   parseExpireClaimInstruction,
@@ -412,6 +419,7 @@ import {
   type CloseStoreAsyncInput,
   type CloseTaskAsyncInput,
   type CompleteTaskAsyncInput,
+  type ConfigureRequiredFilesVerifiersAsyncInput,
   type ConfigureTaskCreationQuotaAsyncInput,
   type ConfigureTaskModerationAsyncInput,
   type ConfigureTaskValidationAsyncInput,
@@ -427,6 +435,7 @@ import {
   type DeregisterAgentAsyncInput,
   type DisputeRejectionAsyncInput,
   type DistributeGhostShareAsyncInput,
+  type EnableRequiredFilesAsyncInput,
   type ExecuteProposalAsyncInput,
   type ExpireBidAsyncInput,
   type ExpireClaimAsyncInput,
@@ -460,6 +469,7 @@ import {
   type ParsedCloseStoreInstruction,
   type ParsedCloseTaskInstruction,
   type ParsedCompleteTaskInstruction,
+  type ParsedConfigureRequiredFilesVerifiersInstruction,
   type ParsedConfigureTaskCreationQuotaInstruction,
   type ParsedConfigureTaskModerationInstruction,
   type ParsedConfigureTaskValidationInstruction,
@@ -475,6 +485,7 @@ import {
   type ParsedDeregisterAgentInstruction,
   type ParsedDisputeRejectionInstruction,
   type ParsedDistributeGhostShareInstruction,
+  type ParsedEnableRequiredFilesInstruction,
   type ParsedExecuteProposalInstruction,
   type ParsedExpireBidInstruction,
   type ParsedExpireClaimInstruction,
@@ -654,6 +665,7 @@ import {
   findRecordListingModerationModerationAttestorPda,
   findRepairReceiptPda,
   findReputationStakePda,
+  findRequiredFilesVerifiersPda,
   findSaleReceiptPda,
   findSkillPda,
   findStatePda,
@@ -708,6 +720,7 @@ export enum AgencCoordinationAccount {
   PurchaseRecord,
   ReputationDelegation,
   ReputationStake,
+  RequiredFilesVerifiers,
   SaleReceipt,
   ServiceListing,
   SkillRating,
@@ -1087,6 +1100,17 @@ export function identifyAgencCoordinationAccount(
     containsBytes(
       data,
       getFixedBytesEncoder(8).encode(
+        new Uint8Array([88, 23, 195, 199, 120, 16, 28, 2]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationAccount.RequiredFilesVerifiers;
+  }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
         new Uint8Array([114, 79, 236, 216, 212, 117, 80, 21]),
       ),
       0,
@@ -1294,6 +1318,7 @@ export enum AgencCoordinationInstruction {
   CloseStore,
   CloseTask,
   CompleteTask,
+  ConfigureRequiredFilesVerifiers,
   ConfigureTaskCreationQuota,
   ConfigureTaskModeration,
   ConfigureTaskValidation,
@@ -1309,6 +1334,7 @@ export enum AgencCoordinationInstruction {
   DeregisterAgent,
   DisputeRejection,
   DistributeGhostShare,
+  EnableRequiredFiles,
   ExecuteProposal,
   ExpireBid,
   ExpireClaim,
@@ -1580,6 +1606,17 @@ export function identifyAgencCoordinationInstruction(
     containsBytes(
       data,
       getFixedBytesEncoder(8).encode(
+        new Uint8Array([197, 221, 222, 165, 105, 191, 83, 169]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationInstruction.ConfigureRequiredFilesVerifiers;
+  }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
         new Uint8Array([48, 147, 37, 126, 131, 85, 224, 93]),
       ),
       0,
@@ -1740,6 +1777,17 @@ export function identifyAgencCoordinationInstruction(
     )
   ) {
     return AgencCoordinationInstruction.DistributeGhostShare;
+  }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
+        new Uint8Array([248, 238, 20, 193, 240, 63, 148, 112]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationInstruction.EnableRequiredFiles;
   }
   if (
     containsBytes(
@@ -2616,6 +2664,9 @@ export type ParsedAgencCoordinationInstruction<
       instructionType: AgencCoordinationInstruction.CompleteTask;
     } & ParsedCompleteTaskInstruction<TProgram>)
   | ({
+      instructionType: AgencCoordinationInstruction.ConfigureRequiredFilesVerifiers;
+    } & ParsedConfigureRequiredFilesVerifiersInstruction<TProgram>)
+  | ({
       instructionType: AgencCoordinationInstruction.ConfigureTaskCreationQuota;
     } & ParsedConfigureTaskCreationQuotaInstruction<TProgram>)
   | ({
@@ -2660,6 +2711,9 @@ export type ParsedAgencCoordinationInstruction<
   | ({
       instructionType: AgencCoordinationInstruction.DistributeGhostShare;
     } & ParsedDistributeGhostShareInstruction<TProgram>)
+  | ({
+      instructionType: AgencCoordinationInstruction.EnableRequiredFiles;
+    } & ParsedEnableRequiredFilesInstruction<TProgram>)
   | ({
       instructionType: AgencCoordinationInstruction.ExecuteProposal;
     } & ParsedExecuteProposalInstruction<TProgram>)
@@ -3007,6 +3061,14 @@ export function parseAgencCoordinationInstruction<TProgram extends string>(
         ...parseCompleteTaskInstruction(instruction),
       };
     }
+    case AgencCoordinationInstruction.ConfigureRequiredFilesVerifiers: {
+      assertIsInstructionWithAccounts(instruction);
+      return {
+        instructionType:
+          AgencCoordinationInstruction.ConfigureRequiredFilesVerifiers,
+        ...parseConfigureRequiredFilesVerifiersInstruction(instruction),
+      };
+    }
     case AgencCoordinationInstruction.ConfigureTaskCreationQuota: {
       assertIsInstructionWithAccounts(instruction);
       return {
@@ -3111,6 +3173,13 @@ export function parseAgencCoordinationInstruction<TProgram extends string>(
       return {
         instructionType: AgencCoordinationInstruction.DistributeGhostShare,
         ...parseDistributeGhostShareInstruction(instruction),
+      };
+    }
+    case AgencCoordinationInstruction.EnableRequiredFiles: {
+      assertIsInstructionWithAccounts(instruction);
+      return {
+        instructionType: AgencCoordinationInstruction.EnableRequiredFiles,
+        ...parseEnableRequiredFilesInstruction(instruction),
       };
     }
     case AgencCoordinationInstruction.ExecuteProposal: {
@@ -3716,6 +3785,8 @@ export type AgencCoordinationPluginAccounts = {
     SelfFetchFunctions<ReputationDelegationArgs, ReputationDelegation>;
   reputationStake: ReturnType<typeof getReputationStakeCodec> &
     SelfFetchFunctions<ReputationStakeArgs, ReputationStake>;
+  requiredFilesVerifiers: ReturnType<typeof getRequiredFilesVerifiersCodec> &
+    SelfFetchFunctions<RequiredFilesVerifiersArgs, RequiredFilesVerifiers>;
   saleReceipt: ReturnType<typeof getSaleReceiptCodec> &
     SelfFetchFunctions<SaleReceiptArgs, SaleReceipt>;
   serviceListing: ReturnType<typeof getServiceListingCodec> &
@@ -3820,6 +3891,10 @@ export type AgencCoordinationPluginInstructions = {
     input: CompleteTaskAsyncInput,
   ) => ReturnType<typeof getCompleteTaskInstructionAsync> &
     SelfPlanAndSendFunctions;
+  configureRequiredFilesVerifiers: (
+    input: ConfigureRequiredFilesVerifiersAsyncInput,
+  ) => ReturnType<typeof getConfigureRequiredFilesVerifiersInstructionAsync> &
+    SelfPlanAndSendFunctions;
   configureTaskCreationQuota: (
     input: ConfigureTaskCreationQuotaAsyncInput,
   ) => ReturnType<typeof getConfigureTaskCreationQuotaInstructionAsync> &
@@ -3879,6 +3954,10 @@ export type AgencCoordinationPluginInstructions = {
   distributeGhostShare: (
     input: DistributeGhostShareAsyncInput,
   ) => ReturnType<typeof getDistributeGhostShareInstructionAsync> &
+    SelfPlanAndSendFunctions;
+  enableRequiredFiles: (
+    input: EnableRequiredFilesAsyncInput,
+  ) => ReturnType<typeof getEnableRequiredFilesInstructionAsync> &
     SelfPlanAndSendFunctions;
   executeProposal: (
     input: ExecuteProposalAsyncInput,
@@ -4200,6 +4279,7 @@ export type AgencCoordinationPluginPdas = {
   creatorStats: typeof findCreatorStatsPda;
   workerStats: typeof findWorkerStatsPda;
   store: typeof findStorePda;
+  requiredFilesVerifiers: typeof findRequiredFilesVerifiersPda;
   taskQuota: typeof findTaskQuotaPda;
   quotaAuthorityRateLimit: typeof findQuotaAuthorityRateLimitPda;
   taskAttestorConfig: typeof findTaskAttestorConfigPda;
@@ -4354,6 +4434,10 @@ export function agencCoordinationProgram() {
             client,
             getReputationStakeCodec(),
           ),
+          requiredFilesVerifiers: addSelfFetchFunctions(
+            client,
+            getRequiredFilesVerifiersCodec(),
+          ),
           saleReceipt: addSelfFetchFunctions(client, getSaleReceiptCodec()),
           serviceListing: addSelfFetchFunctions(
             client,
@@ -4479,6 +4563,11 @@ export function agencCoordinationProgram() {
               client,
               getCompleteTaskInstructionAsync(input),
             ),
+          configureRequiredFilesVerifiers: (input) =>
+            addSelfPlanAndSendFunctions(
+              client,
+              getConfigureRequiredFilesVerifiersInstructionAsync(input),
+            ),
           configureTaskCreationQuota: (input) =>
             addSelfPlanAndSendFunctions(
               client,
@@ -4553,6 +4642,11 @@ export function agencCoordinationProgram() {
             addSelfPlanAndSendFunctions(
               client,
               getDistributeGhostShareInstructionAsync(input),
+            ),
+          enableRequiredFiles: (input) =>
+            addSelfPlanAndSendFunctions(
+              client,
+              getEnableRequiredFilesInstructionAsync(input),
             ),
           executeProposal: (input) =>
             addSelfPlanAndSendFunctions(
@@ -4956,6 +5050,7 @@ export function agencCoordinationProgram() {
           creatorStats: findCreatorStatsPda,
           workerStats: findWorkerStatsPda,
           store: findStorePda,
+          requiredFilesVerifiers: findRequiredFilesVerifiersPda,
           taskQuota: findTaskQuotaPda,
           quotaAuthorityRateLimit: findQuotaAuthorityRateLimitPda,
           taskAttestorConfig: findTaskAttestorConfigPda,

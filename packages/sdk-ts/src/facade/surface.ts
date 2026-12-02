@@ -94,8 +94,11 @@ export const SURFACE_REVISION_FEE_QUALIFIED_RATINGS = 8;
  */
 export const SURFACE_REVISION_ACCOUNTABLE_REVIEW = 9;
 
+/** Revision 10 adds independent verification of required files on CreatorReview tasks. */
+export const SURFACE_REVISION_REQUIRED_FILES = 10;
+
 /** Highest surface revision understood by this SDK build. */
-export const SURFACE_REVISION_CURRENT = SURFACE_REVISION_ACCOUNTABLE_REVIEW;
+export const SURFACE_REVISION_CURRENT = SURFACE_REVISION_REQUIRED_FILES;
 
 /**
  * Reviewed release evidence plus the current ProtocolConfig approval set.
@@ -190,6 +193,7 @@ export type CapabilitySet = {
    * deposits, `release_claim`, required records, and the revision 9 wires.
    */
   readonly accountableReview: boolean;
+  readonly requiredFiles: boolean;
 };
 
 /** The conservative capability set: the canary / unstamped / old-layout surface. */
@@ -210,6 +214,7 @@ function canarySurface(surfaceRevision: number): CapabilitySet {
     taskCreationQuotas: false,
     feeQualifiedRatings: false,
     accountableReview: false,
+    requiredFiles: false,
   };
 }
 
@@ -232,6 +237,7 @@ function fullSurface(surfaceRevision: number): CapabilitySet {
     feeQualifiedRatings:
       surfaceRevision >= SURFACE_REVISION_FEE_QUALIFIED_RATINGS,
     accountableReview: surfaceRevision >= SURFACE_REVISION_ACCOUNTABLE_REVIEW,
+    requiredFiles: surfaceRevision >= SURFACE_REVISION_REQUIRED_FILES,
   };
 }
 

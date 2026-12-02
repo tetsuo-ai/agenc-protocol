@@ -3412,6 +3412,102 @@ export type AgencCoordination = {
       ]
     },
     {
+      "name": "configureRequiredFilesVerifiers",
+      "docs": [
+        "Set the independent required-file verifiers by protocol multisig."
+      ],
+      "discriminator": [
+        197,
+        221,
+        222,
+        165,
+        105,
+        191,
+        83,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "protocolConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  114,
+                  111,
+                  116,
+                  111,
+                  99,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "requiredFilesVerifiers",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  113,
+                  117,
+                  105,
+                  114,
+                  101,
+                  100,
+                  95,
+                  102,
+                  105,
+                  108,
+                  101,
+                  115,
+                  95,
+                  118,
+                  101,
+                  114,
+                  105,
+                  102,
+                  105,
+                  101,
+                  114,
+                  115
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "primary",
+          "type": "pubkey"
+        },
+        {
+          "name": "backup",
+          "type": {
+            "option": "pubkey"
+          }
+        }
+      ]
+    },
+    {
       "name": "configureTaskCreationQuota",
       "docs": [
         "Update rate limiting configuration (multisig gated).",
@@ -6393,6 +6489,185 @@ export type AgencCoordination = {
         }
       ],
       "args": []
+    },
+    {
+      "name": "enableRequiredFiles",
+      "docs": [
+        "Irreversibly bind required-file verification to the published specification."
+      ],
+      "discriminator": [
+        248,
+        238,
+        20,
+        193,
+        240,
+        63,
+        148,
+        112
+      ],
+      "accounts": [
+        {
+          "name": "protocolConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  114,
+                  111,
+                  116,
+                  111,
+                  99,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "task",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task.creator",
+                "account": "task"
+              },
+              {
+                "kind": "account",
+                "path": "task.task_id",
+                "account": "task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "taskJobSpec",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107,
+                  95,
+                  106,
+                  111,
+                  98,
+                  95,
+                  115,
+                  112,
+                  101,
+                  99
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "taskValidationConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107,
+                  95,
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "requiredFilesVerifiers",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  113,
+                  117,
+                  105,
+                  114,
+                  101,
+                  100,
+                  95,
+                  102,
+                  105,
+                  108,
+                  101,
+                  115,
+                  95,
+                  118,
+                  101,
+                  114,
+                  105,
+                  102,
+                  105,
+                  101,
+                  114,
+                  115
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "creator",
+          "signer": true,
+          "relations": [
+            "task"
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "jobSpecHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
     },
     {
       "name": "executeProposal",
@@ -19207,6 +19482,19 @@ export type AgencCoordination = {
       ]
     },
     {
+      "name": "requiredFilesVerifiers",
+      "discriminator": [
+        88,
+        23,
+        195,
+        199,
+        120,
+        16,
+        28,
+        2
+      ]
+    },
+    {
       "name": "saleReceipt",
       "discriminator": [
         114,
@@ -23126,6 +23414,26 @@ export type AgencCoordination = {
       "code": 6434,
       "name": "moderatorIsListingProvider",
       "msg": "A listing provider cannot moderate its own listing"
+    },
+    {
+      "code": 6435,
+      "name": "requiredFilesVerificationMissing",
+      "msg": "This delivery needs verification of its required files"
+    },
+    {
+      "code": 6436,
+      "name": "invalidRequiredFilesVerifier",
+      "msg": "The required-file verifier is unauthorized"
+    },
+    {
+      "code": 6437,
+      "name": "requiredFilesPolicyUnavailable",
+      "msg": "Required-file protection can only be enabled before the first claim on a supported review task"
+    },
+    {
+      "code": 6438,
+      "name": "requiredFilesTermsLocked",
+      "msg": "A task's verified-file terms are immutable"
     }
   ],
   "types": [
@@ -29660,6 +29968,32 @@ export type AgencCoordination = {
       }
     },
     {
+      "name": "requiredFilesVerifiers",
+      "docs": [
+        "Protocol-authorized independent signers for public required-file deliveries."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "primary",
+            "type": "pubkey"
+          },
+          {
+            "name": "backup",
+            "docs": [
+              "The zero pubkey means no backup is configured."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "resolutionType",
       "docs": [
         "Dispute resolution type"
@@ -31229,7 +31563,8 @@ export type AgencCoordination = {
               "set by any `initiate_dispute`. While set, no claim deposit and no",
               "completion bond on the task is forfeited by the cancel drain,",
               "`expire_claim`, a late `release_claim` or `reclaim_terminal_claim`.",
-              "Bytes `[14..16]` MUST stay zeroed (validate_reserved_fields)."
+              "* `_reserved[14]` = `requires_verified_files` (revision 10, canonical boolean).",
+              "Byte `[15]` remains reserved and must stay zeroed."
             ],
             "type": {
               "array": [

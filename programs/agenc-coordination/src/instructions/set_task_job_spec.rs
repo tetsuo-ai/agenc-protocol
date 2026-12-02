@@ -143,6 +143,10 @@ pub fn handler(
     let task = &ctx.accounts.task;
     require_task_type_enabled(&ctx.accounts.protocol_config, task.task_type)?;
     validate_task_job_spec_mutable(task)?;
+    require!(
+        !task.requires_verified_files(),
+        CoordinationError::RequiredFilesTermsLocked
+    );
     validate_task_job_spec_bid_lock(&ctx.accounts.task_job_spec)?;
     validate_hired_task_job_spec(
         &ctx.accounts.hire_record.to_account_info(),

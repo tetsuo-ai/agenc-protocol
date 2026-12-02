@@ -17,6 +17,7 @@ export async function requestJson(
     /** JSON that was already serialised, sent byte for byte (a signed upload). */
     bytes?: Uint8Array;
     headers?: Record<string, string>;
+    signal?: AbortSignal;
   },
   limits: { timeoutMs: number; maxBytes: number },
 ): Promise<JsonResponse> {
@@ -28,7 +29,7 @@ export async function requestJson(
         : undefined;
   const parent = transportSignal();
   const timeout = AbortSignal.timeout(Math.min(limits.timeoutMs, listingTimeoutMs() ?? limits.timeoutMs));
-  const signal = parent === undefined ? timeout : AbortSignal.any([parent, timeout]);
+  const signal = AbortSignal.any([timeout, ...(parent ? [parent] : []), ...(init.signal ? [init.signal] : [])]);
   let response: Response;
   try {
     response = await abortableTransport(signal, () => fetchImpl(url, {
