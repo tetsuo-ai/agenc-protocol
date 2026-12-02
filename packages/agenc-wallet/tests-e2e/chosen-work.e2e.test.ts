@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { address, getCompiledTransactionMessageDecoder } from "@solana/kit";
-import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
+import { ExecutorCapabilityError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
@@ -459,6 +459,21 @@ it("recognizes a signed release after losing its response and restarting", async
   world!.wallet = await world!.reopen();
   await eventually(async () => !journal(id).openClaim);
   expect(journal(id).failedJobs.find(row => row.task === task)).toMatchObject({ chosen: true, cause: "released", claimReleased: true });
+});
+
+it("says plainly that the agent gave a job back, and gives the room's own refusal instead of a retry", async () => {
+  let refuse = false;
+  const { wallet, id, task, first } = await setup(async () => {
+    if (refuse) throw new ExecutorCapabilityError("This job needs tools the selected room cannot use.");
+  });
+  await completedRoom(id, task);
+  await assertBalances(await wallet.quoteWork(id, task, "release"));
+  expect((await wallet.openWork(id, 0, task)).eligibility).toEqual({ task, code: "released", retryable: false,
+    message: "This agent gave this job back, so it cannot take the same job again." });
+  refuse = true;
+  for (let ask = 0; ask < 2; ask++)
+    expect((await wallet.openWork(id, 0, first)).eligibility).toEqual({ task: first, code: "room", retryable: true,
+      message: "This job needs tools the selected room cannot use." });
 });
 
 it("keeps the private approval intact when both public quote responses are modified", async () => {

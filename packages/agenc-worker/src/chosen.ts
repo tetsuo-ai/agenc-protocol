@@ -120,17 +120,27 @@ const eligibilityReasons = {
   funds: ["This worker's own money cannot cover the claim deposit and rent for this task. Give the agent money in Market, then list again.", false],
   policy: ["This task does not meet the worker's verified job or spending requirements.", false],
   unavailable: ["Market could not verify this task or simulate the claim. Try again.", true],
+  released: ["This agent gave this job back, so it cannot take the same job again.", false],
+  room: ["The selected room cannot take this job.", true],
 } as const;
 
-export function workEligibility(task: string, code: keyof typeof eligibilityReasons) {
+export function workEligibility(task: string, code: keyof typeof eligibilityReasons, reason?: string) {
   const [message, retryable] = eligibilityReasons[code];
-  return { task, code, message, retryable };
+  return { task, code, message: reason ?? message, retryable };
 }
 
 async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
-  const refused = (code: keyof typeof eligibilityReasons) => ({ job: null, eligibility: workEligibility(task, code) });
+  const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason) });
+  // The room's own words when it refused this job (its tools, model budget or image).
+  const roomRefusal = () => {
+    const cached = cachedJobRefusal(ctx,task,true);
+    return cached && (cached.retryable ? refused("room", cached.reason) : refused("expired"));
+  };
   try {
-    if (ctx.localExecutorReady?.() === false || cachedJobRefusal(ctx,task,true)) return refused("unavailable");
+    if (loadState(ctx.stateDir).failedJobs.some(job => job.task === task && job.cause === "released")) return refused("released");
+    if (ctx.localExecutorReady?.() === false) return refused("unavailable");
+    const refusal = roomRefusal();
+    if (refusal) return refusal;
     const read = await readTaskAccount(ctx, task);
     if (read.kind !== "task") return refused(read.kind);
     const now = await ctx.clusterTime!();
@@ -147,6 +157,8 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     let verified: VerifiedCandidate | undefined;
     const outcome = await processCandidate({ ...ctx, dryRun: true }, agent, candidate(task, read.task), { inspect: facts => { verified = facts; } });
     if (!verified || outcome.status !== "dry-run") {
+      const refusal = roomRefusal();
+      if (refusal) return refusal;
       return refused(outcome.status === "skipped" && (outcome.retryable || /error|unreachable/i.test(outcome.reason)) ? "unavailable" : "policy");
     }
     if (verified.isHire || read.task.creator === ctx.signer.address) return refused("policy");
