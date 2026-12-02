@@ -55,6 +55,10 @@ const BASE_ENV_ALLOWLIST = ["LANG", "LC_ALL", "LC_CTYPE", "TZ"] as const;
  * worker gives such a job up at once and gives the claim back where it can.
  */
 export const SELLER_SETUP_EXIT = 78;
+/** The Core room proved its last attempt was unsent and saved a lower output ceiling. */
+export const MODEL_ADMISSION_RETRY_EXIT = 79;
+/** Core could not admit even the smallest output ceiling, or the allocation is empty. */
+export const MODEL_ALLOWANCE_EXHAUSTED_EXIT = 80;
 
 export class ExecutorError extends Error {
   override name = "ExecutorError";

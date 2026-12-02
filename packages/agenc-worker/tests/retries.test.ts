@@ -38,7 +38,7 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
-import { SELLER_SETUP_EXIT } from "../src/executor.js";
+import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, SELLER_SETUP_EXIT } from "../src/executor.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
 import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
 
@@ -720,7 +720,7 @@ describe("several jobs given up in a row", () => {
 // reservation, with the room told to continue it; one whose spend is unknown
 // still does not.
 describe("a Core room try that failed with its spend written down", () => {
-  async function budgetedJob(firstTry: "nothing-spent" | "unknown") {
+  async function budgetedJob(firstTry: "nothing-spent" | "unknown", exit = MODEL_ADMISSION_RETRY_EXIT) {
     const held = await heldJob();
     const { stateDir, ctx } = held;
     const state = loadState(stateDir);
@@ -743,7 +743,9 @@ describe("a Core room try that failed with its spend written down", () => {
           : `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:1000000,calls:64}));` +
             `fs.writeFileSync(${JSON.stringify(round + ".usage")}, JSON.stringify({reservedCents:6,costUsd:null}))`
         : "";
-      const end = calls.length === 1 ? "process.stderr.write('Core refused the first model call'); process.exit(1)" : "process.stdout.write('A friendly line.')";
+      const end = calls.length === 1
+        ? `process.stderr.write('Core refused the first model call'); process.exit(${exit})`
+        : "process.stdout.write('A friendly line.')";
       return [process.execPath, "-e", `const fs = require("node:fs"); ${ledger}; ${end}`, "{prompt}"];
     };
     return { ...held, calls, ledger: path.join(spend, WALLET + "-" + claim) };
@@ -751,7 +753,9 @@ describe("a Core room try that failed with its spend written down", () => {
 
   it("runs again on the same reservation, and the room is told to continue it", async () => {
     const { ctx, calls, runs, waitOut, ledger, events } = await budgetedJob("nothing-spent");
-    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({
+      status: "execution-failed", reason: expect.stringContaining(`exited with code ${MODEL_ADMISSION_RETRY_EXIT}`),
+    });
     expect(runs()).toBe(1);
     waitOut();
     await resumeOpenClaim(ctx, agent);
@@ -764,6 +768,21 @@ describe("a Core room try that failed with its spend written down", () => {
     // No second reservation: the try again holds what the first one was given.
     expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
     expect(existsSync(path.join(ledger, "1"))).toBe(false);
+  });
+
+  it("stops a chosen Core claim when its known receipt accompanies the no-fit exit", async () => {
+    const { ctx, stateDir, calls, events } = await budgetedJob("nothing-spent", MODEL_ALLOWANCE_EXHAUSTED_EXIT);
+    const state = loadState(stateDir);
+    ctx.checkChosenRoom = async () => {};
+    ctx.withChosenRoom = async execute => execute(new AbortController().signal);
+    state.openClaim!.chosen = true;
+    saveState(stateDir, state);
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({
+      status: "execution-failed", reason: expect.stringContaining(`exited with code ${MODEL_ALLOWANCE_EXHAUSTED_EXIT}`),
+    });
+    expect(loadState(stateDir).openClaim).toMatchObject({ ownerDecision: true, failures: 1 });
+    expect(calls).toHaveLength(1);
+    expect(events.some(event => event.event === "task.retry-scheduled")).toBe(false);
   });
 
   it("is not run again when the first try's spend is unknown", async () => {

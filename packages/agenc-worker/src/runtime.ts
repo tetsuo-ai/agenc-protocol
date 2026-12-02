@@ -63,6 +63,7 @@ import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } fr
 import {
   assertExecutorPromptFits,
   ExecutorError,
+  MODEL_ALLOWANCE_EXHAUSTED_EXIT,
   SELLER_SETUP_EXIT,
   preflightExecutor,
   runExecutor,
@@ -1306,6 +1307,7 @@ function noteJobFailure(
   options: {
     finishedWork?: boolean;
     rewardAmount?: bigint;
+    noRetry?: true;
     /** The work itself ran and failed (see `giveUpJob`). */
     ranWork?: true;
   } = {},
@@ -1320,7 +1322,7 @@ function noteJobFailure(
     ctx.config.maxJobAttempts ?? DEFAULT_MAX_JOB_ATTEMPTS,
   );
   const line = reasonLine(reason);
-  if (failures >= maxAttempts && options.finishedWork !== true) {
+  if (options.noRetry || (failures >= maxAttempts && options.finishedWork !== true)) {
     giveUpJob(ctx, state, { ...marker, failures, lastFailure: line }, {
       cause: "attempts",
       reason: line,
@@ -2030,6 +2032,7 @@ async function executeAndSubmit(
     listing: (evidenceState.openClaim?.listing as Address | undefined) ?? null };
   let stdout: Buffer;
   let watch: ReturnType<typeof setInterval> | undefined;
+  let activeModelRound: { directory: string; round: number } | undefined;
   try {
     // A queued recovery tick can drain after shutdown. Cancellation must not
     // turn an already-spent reservation into an additional failed attempt.
@@ -2140,7 +2143,11 @@ async function executeAndSubmit(
           if (again !== null) { reservedCents = again; resumeRound = true; }
         }
         if (reservedCents <= 0) throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
-        if (ctx.modelSpendDir) claimRound = join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress,String(round));
+        if (ctx.modelSpendDir) {
+          const directory = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
+          activeModelRound = { directory, round };
+          claimRound = join(directory, String(round));
+        }
         let committed = false;
         commitRound = () => {
           if (committed) return;
@@ -2197,7 +2204,15 @@ async function executeAndSubmit(
       await giveUpForSellerSetup(ctx, agent, task, decodedTask);
       return { status: "execution-failed", task, reason };
     }
-    noteJobFailure(ctx, task, reason, { rewardAmount: decodedTask.rewardAmount, ranWork: true });
+    const noCallFits = error instanceof ExecutorError && error.detail.reason === "exit" &&
+      error.detail.exitCode === MODEL_ALLOWANCE_EXHAUSTED_EXIT && activeModelRound !== undefined &&
+      resumableClaimRound(activeModelRound.directory, activeModelRound.round) !== null;
+    // A reduced-ceiling refusal uses the ordinary retry and reservation checks.
+    noteJobFailure(ctx, task, reason, {
+      rewardAmount: decodedTask.rewardAmount,
+      ranWork: true,
+      ...(noCallFits && { noRetry: true }),
+    });
     return { status: "execution-failed", task, reason };
   } finally { clearInterval(watch); }
 
