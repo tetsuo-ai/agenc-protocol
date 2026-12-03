@@ -189,13 +189,15 @@ export function transferInstruction(
  * Hand a transport a fully signed transaction it did not build. The transport
  * needs to know when to stop waiting for it. The newest blockhash never
  * expires before the one the transaction was built on, so its last valid
- * height is a safe place to stop.
+ * height is a safe place to stop. `lifetimes` reads that blockhash when the
+ * sending transport's own read is a send's (see `scopedSendTransport`).
  */
 export async function sendThroughTransport(
   transport: Transport,
   transaction: Transaction,
+  lifetimes: Pick<Transport, "getLatestBlockhash"> = transport,
 ): Promise<string> {
-  const latest = await transport.getLatestBlockhash();
+  const latest = await lifetimes.getLatestBlockhash();
   const message = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
   const signed = {
     ...transaction,
@@ -336,6 +338,17 @@ export { BASE_FEE_LAMPORTS } from "./network-fee.js";
 /** Time between two confirmation polls of a send. */
 const CONFIRM_POLL_MS = 2_000;
 
+/**
+ * While the network has not seen a send and its blockhash is still valid,
+ * the same signed bytes go out again this often (0.1.24). On mainnet on
+ * 2026-12-03 a buyer's turn-down was handed over once, with the node told
+ * never to pass it on again, and it never landed; a worker's Submit expired
+ * unlanded too, and each one sent again by hand landed. A copy carries the
+ * same signature, so at most one can land. Every second poll, so a send's
+ * confirmation stays under the connection's pace of 1.5 calls a second.
+ */
+export const REBROADCAST_MS = 4_000;
+
 /** Compute-unit ceiling used whenever a priority fee is configured. */
 const PRICED_COMPUTE_UNIT_LIMIT = 250_000;
 
@@ -372,17 +385,16 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   };
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
-  const transport = operationTransport(scopedSendTransport(createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS })));
-  // Dispatch buyer decisions once, directly. Keep preflight enabled and poll
-  // through the normal RPC. Neither the wallet nor the RPC should rebroadcast.
-  const direct = createSolanaRpcFromTransport(scopedRpcTransport(baseRpc));
+  const sends = createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  const transport = operationTransport(scopedSendTransport(sends));
+  // Buyer decisions are signed once, with preflight, and polled through the
+  // normal RPC. Until 0.1.24 the node was also told never to pass one on
+  // again (maxRetries 0): one dropped copy and the decision expired unlanded
+  // (a turn-down on mainnet, 2026-12-03). Now the node keeps passing the same
+  // bytes on while their blockhash is valid, and the wallet sends them again
+  // too. Same signature: still one decision.
   const reviewTransport = scopedSendTransport({
-    ...createRpcTransport({ pollIntervalMs: CONFIRM_POLL_MS, rpc: {
-      getEpochInfo: rpc.getEpochInfo,
-      getSignatureStatuses: rpc.getSignatureStatuses,
-      getLatestBlockhash: rpc.getLatestBlockhash,
-      sendTransaction: (wire, config) => direct.sendTransaction(wire, { ...config, encoding: "base64", maxRetries: 0n }),
-    } }),
+    ...createRpcTransport({ pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS, rpc }),
     getLatestBlockhash: () => reviewBlockhash(rpc),
   });
   // Read every time: the stamp changes once, at a release, and a send never
@@ -450,7 +462,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       return value.err === null ? value.accounts?.[0]?.lamports ?? null : null;
     },
     async simulateWork(payer, ix, guards) {
-      const { blockhash } = await transport.getLatestBlockhash();
+      // Not the send transport's blockhash: there, reading one is a send's, and runs that send's checks first.
+      const { blockhash } = await sends.getLatestBlockhash();
       const { tx, accounts } = workSimulationMessage(payer, ix, blockhash, options.computeUnitPrice === undefined ? undefined : PRICED_COMPUTE_UNIT_LIMIT, options.computeUnitPrice, guards);
       const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
         encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
@@ -480,7 +493,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     async sendSigned(transaction) {
       // Only a marketplace call reaches here (a job's safety check).
       await signingRevision();
-      return sendThroughTransport(transport, transaction);
+      return sendThroughTransport(transport, transaction, sends);
     },
     assertSigningRevision: signingRevision,
     readAccount: (account) => network(() => readAccount(account)),

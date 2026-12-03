@@ -42,7 +42,19 @@ interface TransportScope {
   timeoutMs?: number;
   operation?: ListingOperation;
   startConfirmation?: () => void;
+  /**
+   * The send's last checks against the chain. They run before the send's
+   * blockhash is read (see `scopedSendTransport`), never between its
+   * signature and its dispatch.
+   */
   beforeSend?: () => Promise<void>;
+  /**
+   * A last look at the chain's clock only, after the transaction is signed
+   * and right before its dispatch: a step whose time ran out while its
+   * blockhash was read and it was signed is not sent. One read, so the
+   * blockhash keeps nearly all of its life.
+   */
+  finalCheck?: () => Promise<void>;
   sending: (receipt: PendingListingSend) => void;
   confirmed: (signature: string, operation?: ListingOperation) => void;
 }
@@ -147,14 +159,50 @@ export function scopedRpcTransport(base: RpcTransport): RpcTransport {
 }
 
 /**
+ * Blockhashes read right after a scope's checks passed, by check. A
+ * transaction on one of them was signed after its own checks, so it is not
+ * checked again between its signature and its dispatch. Each authorizes one
+ * dispatch.
+ */
+const checkedBlockhashes = new WeakMap<() => Promise<void>, Set<string>>();
+
+/**
  * The signed transport has no local store writes. Cancelling its wait is safe:
  * all later RPC continuations inherit the aborted scope and cannot dispatch.
  * A broadcast already accepted by the cluster remains in the journal.
+ *
+ * A scope's `beforeSend` runs before the send's blockhash is read (0.1.24).
+ * It used to run after signing: a chosen Submit re-read the job (about twenty
+ * calls, two of them simulations) through a connection that allows 1.5 calls a
+ * second and pauses 15 s after a refusal, while the signed transaction's
+ * blockhash, about 30 s of life on mainnet, aged. On 2026-12-03 a first Submit
+ * failed its preflight (nothing more was logged; a blockhash past its life
+ * reads so) and another expired unlanded; each one sent again landed. Now the
+ * checks run first, the blockhash is read after them and the transaction goes
+ * out right after it is signed, with only a scope's `finalCheck` (one clock
+ * read) in between. A transaction whose blockhash was not read here (bytes
+ * signed elsewhere) is still checked before its dispatch, as before. So this
+ * `getLatestBlockhash` is a send's own: read a blockhash for anything else (a
+ * simulation) from the transport underneath.
  */
 export function scopedSendTransport(base: Transport): Transport {
   return {
     ...base,
-    getLatestBlockhash: () => listingRequest(() => base.getLatestBlockhash()),
+    async getLatestBlockhash() {
+      const context = scope.getStore();
+      const check = context?.beforeSend;
+      if (context === undefined || check === undefined) return listingRequest(() => base.getLatestBlockhash());
+      context.signal.throwIfAborted();
+      // The checks' own reads (simulations included) run without the checks, so they never start them again.
+      const { beforeSend: _checks, ...reads } = context;
+      await scope.run(reads, check);
+      context.signal.throwIfAborted();
+      const latest = await listingRequest(() => base.getLatestBlockhash());
+      let checked = checkedBlockhashes.get(check);
+      if (checked === undefined) checkedBlockhashes.set(check, checked = new Set());
+      checked.add(latest.blockhash);
+      return latest;
+    },
     ...(base.getSignatureStatus && {
       getSignatureStatus: (signature: string) => listingRequest(() => base.getSignatureStatus!(signature)),
     }),
@@ -172,8 +220,15 @@ export function scopedSendTransport(base: Transport): Transport {
       if (context === undefined) return send();
       context.signal.throwIfAborted();
       const signature = getSignatureFromTransaction(transaction);
-      if (context.beforeSend) {
+      // Checked just before its blockhash was read (`getLatestBlockhash`): it goes out now, on a fresh blockhash.
+      const checkedFirst = context.beforeSend !== undefined &&
+        checkedBlockhashes.get(context.beforeSend)?.delete(transaction.lifetimeConstraint.blockhash) === true;
+      if (context.beforeSend && !checkedFirst) {
         await context.beforeSend();
+        context.signal.throwIfAborted();
+      }
+      if (context.finalCheck) {
+        await context.finalCheck();
         context.signal.throwIfAborted();
       }
       beforeSend?.();

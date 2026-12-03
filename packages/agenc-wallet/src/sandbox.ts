@@ -632,7 +632,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       } finally { svm.withSigverify(true); }
     },
     clientFor: (signer) => createMarketplaceClient({ transport: sending, signer }),
-    sendSigned: (transaction) => sendThroughTransport(sending, transaction),
+    sendSigned: (transaction) => sendThroughTransport(sending, transaction, decorated),
     readAccount: async (account) => readInfo(account)?.data ?? null,
     readRawAccount: async (account) => {
       const info = readInfo(account);

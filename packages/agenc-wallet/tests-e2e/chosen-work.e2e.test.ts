@@ -432,9 +432,11 @@ it("refunds a provably unused submission reservation and requires a new approval
   await expect(wallet.decideWork(original.id, true)).rejects.toThrow();
   world!.sandbox.market.expireBlockhash();
   const retry = await wallet.quoteWork(id, task, "submit");
+  // Both tries' reservations are refunded: the first try and the one the wallet sent by itself (0.1.24).
   expect(retry.dailyRemaining).toEqual(original.dailyRemaining);
   expect(retry.id).not.toBe(original.id);
-  expect(attempts).toBe(1);
+  // The yes sent a second try once the first was known not to have reached the network, and nothing more.
+  expect(attempts).toBe(2);
   refuse = false;
   await assertBalances(retry);
 });

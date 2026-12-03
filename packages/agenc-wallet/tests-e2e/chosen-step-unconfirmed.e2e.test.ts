@@ -6,8 +6,17 @@
 // the yes gone through, not landed (or refused on chain) is cleared with plain words and the step is offered again
 // (its next quote says the last try did not go through), and pending is kept, said, shown on the job's row and
 // settled by itself once its blockhash runs out. One signed attempt at a time stays the rule.
+//
+// 0.1.24 (2026-12-03, mainnet): two first Submits did not go through (one expired unlanded, one refused in its
+// preflight) and each one sent again by hand landed. A first Submit known not to have reached the network
+// now goes once more by itself, under the same yes, on a new blockhash. At most one try lands; a second one that
+// does not go through either is said as before.
 import { afterEach, expect, it } from "vitest";
 import path from "node:path";
+import {
+  getSignatureFromTransaction, SolanaError, SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE, SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+} from "@solana/kit";
 import { loadState } from "@tetsuo-ai/agenc-worker";
 import type { WalletEvent } from "../src/client/protocol.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -19,19 +28,41 @@ const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room ou
   mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
 const EARN = { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 100 };
 
-/** What the network does with the next sends: "drop" one without an answer, or "land" it and lose the answer. */
-type Next = "drop" | "land-then-lose" | null;
+/**
+ * What the network does with the next sends, in order: "drop" one without an answer, "expire" (drop it, and its
+ * blockhash runs out before it could land), "land" it and lose the answer, or refuse it in the node's preflight,
+ * before it is passed on: "stale" for a blockhash the node does not know, "refuse" for a simulation that fails
+ * (out of compute units).
+ */
+type Next = "drop" | "expire" | "land-then-lose" | "stale" | "refuse" | null;
+
+/** A node's preflight refusal as Kit reads it from the RPC's -32002 answer. */
+function preflight(next: "stale" | "refuse"): SolanaError {
+  return new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE, {
+    accounts: null, fee: null, loadedAccountsDataSize: null, loadedAddresses: null,
+    logs: next === "stale" ? [] : ["Program log: Instruction: SubmitTaskResult", "Program consumed 200000 of 200000 compute units"],
+    postBalances: null, postTokenBalances: null, preBalances: null, preTokenBalances: null, replacementBlockhash: null,
+    returnData: null, unitsConsumed: next === "stale" ? 0n : 200_000n,
+    cause: next === "stale" ? new SolanaError(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+      : new SolanaError(SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED, { index: 3 }),
+  });
+}
 
 async function setup(options: { pending?: () => boolean } = {}) {
-  const sends = { next: null as Next, count: 0 };
+  /** `plan`: what happens to the next sends. `count`: sends that reached the network. `signatures`: every send's. */
+  const sends = { plan: [] as Next[], count: 0, signatures: [] as string[] };
+  const log: string[] = [];
   world = await startWorld({
     earn: EARN,
+    config: { log: line => log.push(line) },
     // While `pending`, the network has not told whether a send landed: its blockhash has not run out yet.
     chain: base => ({ ...base, workOutcome: receipt => options.pending?.() ? Promise.resolve("pending" as const) : base.workOutcome!(receipt) }),
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
-      const next = sends.next;
-      sends.next = null;
-      if (next === "drop") throw new Error("The connection closed before the network answered.");
+      const next = sends.plan.shift() ?? null;
+      sends.signatures.push(getSignatureFromTransaction(tx));
+      if (next === "expire") world!.sandbox.market.expireBlockhash();
+      if (next === "drop" || next === "expire") throw new Error("The connection closed before the network answered.");
+      if (next === "stale" || next === "refuse") throw preflight(next);
       sends.count++;
       const result = await base.sendAndConfirm(tx, guard);
       if (next === "land-then-lose") throw new Error("The connection closed after the network confirmed it.");
@@ -46,7 +77,7 @@ async function setup(options: { pending?: () => boolean } = {}) {
   await wallet.setPolicy(id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
   await setEarnWithApproval(wallet, id, true);
   await eventually(async () => (await wallet.openWork(id).catch(() => null))?.jobs.length === 1);
-  return { wallet, sandbox, id, task: job.task, sends };
+  return { wallet, sandbox, id, task: job.task, sends, log };
 }
 
 const journal = (id: string) => loadState(path.join(world!.dataDir, "earn", id));
@@ -61,13 +92,80 @@ async function roomResult(id: string, task: string) {
   });
 }
 
-it("says a Submit that never reached the network did not go through, offers it again at once, and sends the next one once", async () => {
+it("sends a first Submit that never reached the network once more by itself, on a new blockhash, and it lands once", async () => {
+  // 13:17 CET: a first Submit "expired after submission", never landed, and the one sent again by hand landed.
+  const { wallet, id, task, sends, log } = await setup();
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const balances = await Promise.all(quote.balances.map(row => world!.balance(row.account)));
+  const before = sends.signatures.length;
+  sends.plan = ["expire"];
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  // Two signatures under the one yes: the one that ran out, then one on a new blockhash that landed.
+  const tried = sends.signatures.slice(before);
+  expect(tried).toHaveLength(2);
+  expect(tried[0]).not.toBe(tried[1]);
+  // Every balance moved as the quote said, once: only the second try reached the network.
+  for (const [i, row] of quote.balances.entries())
+    expect(await world!.balance(row.account) - balances[i]!).toBe(BigInt(row.net.lamports));
+  expect(journal(id).openClaim).toBeNull();
+  expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+  expect(await row(task)).toMatchObject({ status: "delivered" });
+  expect(log.some(line => line.includes("did not reach the network; sending it once more on a new blockhash"))).toBe(true);
+  expect(log.some(line => line.includes(`the submit ${tried[0]} did not go through: `) && line.includes("The connection closed before the network answered."))).toBe(true);
+  // The yes is spent: it sends nothing more.
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+  expect(sends.signatures.length - before).toBe(2);
+}, 30_000);
+
+it("sends a first Submit the node refused for an unknown blockhash once more at once, while the network's status still says pending", async () => {
+  // 19:20 CET: "Transaction simulation failed" with nothing more logged. A preflight refusal never leaves the node.
+  let pending = false;
+  const { wallet, id, task, sends, log } = await setup({ pending: () => pending });
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const before = sends.signatures.length;
+  sends.plan = ["stale"];
+  pending = true;
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  // Here the newest blockhash did not change, so the second try is the same transaction sent again: one signature.
+  expect(sends.signatures.length - before).toBe(2);
+  // What the node's simulation said is in the log, not only "Transaction simulation failed".
+  expect(log.some(line => line.includes("SolanaError: Transaction simulation failed <- SolanaError: Blockhash not found"))).toBe(true);
+  pending = false;
+  await eventually(async () => journal(id).submissions.length === 1);
+  expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+}, 30_000);
+
+it("says at once that a Submit refused in its preflight for another reason was not sent, does not send it again, and logs why", async () => {
+  let pending = false;
+  const { wallet, id, task, sends, log } = await setup({ pending: () => pending });
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const worker = await world!.balance(quote.job.worker);
+  const before = sends.signatures.length;
+  sends.plan = ["refuse"];
+  pending = true;
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(
+    "The submission did not reach the network. Nothing was sent and nothing was spent. Submit it again.");
+  // One try only: the same simulation would fail the same way.
+  expect(sends.signatures.length - before).toBe(1);
+  expect(journal(id).openClaim?.chosenAttempt).toBeUndefined();
+  expect(await world!.balance(quote.job.worker)).toBe(worker);
+  const line = log.find(entry => entry.includes("did not go through"));
+  expect(line).toContain("Computational budget exceeded (instruction #4); 200000 compute units");
+  expect(line).toContain("program logs: Program log: Instruction: SubmitTaskResult | Program consumed 200000 of 200000 compute units");
+  pending = false;
+  expect((await wallet.quoteWork(id, task, "submit")).lastTry).toBe("not_landed");
+}, 30_000);
+
+it("says a Submit whose two tries never reached the network did not go through, offers it again at once, and sends the next one once", async () => {
   const { wallet, id, task, sends } = await setup();
   await roomResult(id, task);
   const first = await wallet.quoteWork(id, task, "submit");
   expect(first.lastTry).toBeUndefined();
   const worker = await world!.balance(first.job.worker);
-  sends.next = "drop";
+  sends.plan = ["drop", "drop"];
   const before = sends.count;
   await expect(wallet.decideWork(first.id, true)).rejects.toThrow(
     "The submission did not reach the network. Nothing was sent and nothing was spent. Submit it again.");
@@ -94,7 +192,7 @@ it("keeps a Submit the network has not confirmed, says so, shows it on the job's
   const { wallet, id, task, sends } = await setup({ pending: () => pending });
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
-  sends.next = "drop";
+  sends.plan = ["drop"];
   pending = true;
   await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(
     "The submission was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, Submit comes back in Waiting for you.");
@@ -127,7 +225,7 @@ it("looks at a pending step again by itself while the worker's own loop is slow,
   const { wallet, id, task, sends } = await setup({ pending: () => pending });
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
-  sends.next = "drop";
+  sends.plan = ["drop"];
   pending = true;
   await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
   await wallet.close();
@@ -150,7 +248,7 @@ it("records a Submit that landed although its send had no answer, as a confirmed
   const { wallet, id, task, sends } = await setup();
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
-  sends.next = "land-then-lose";
+  sends.plan = ["land-then-lose"];
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
   expect(sends.count).toBeGreaterThan(0);
   expect(journal(id).openClaim).toBeNull();
@@ -162,7 +260,7 @@ it("says the same for taking a job and giving one back, and offers them again", 
   let pending = false;
   const { wallet, id, task, sends } = await setup({ pending: () => pending });
   const claim = await wallet.quoteWork(id, task, "claim");
-  sends.next = "drop";
+  sends.plan = ["drop"];
   await expect(wallet.decideWork(claim.id, true)).rejects.toThrow(
     "The take did not reach the network. Nothing was sent and nothing was spent. Take it again.");
   // Never taken: the job is free again, and its next Take card says the last try did not go through.
@@ -174,7 +272,7 @@ it("says the same for taking a job and giving one back, and offers them again", 
   await eventually(async () => (await wallet.openWork(id)).held?.canRelease);
   // A release whose outcome is not known yet is kept and said, and its row says so.
   const release = await wallet.quoteWork(id, task, "release");
-  sends.next = "drop";
+  sends.plan = ["drop"];
   pending = true;
   await expect(wallet.decideWork(release.id, true)).rejects.toThrow(
     "The release was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can give the job back again.");
@@ -189,7 +287,7 @@ it("says the same for taking a job and giving one back, and offers them again", 
 it("holds a claim that landed although its send had no answer, and the room starts on it", async () => {
   const { wallet, id, task, sends } = await setup();
   const claim = await wallet.quoteWork(id, task, "claim");
-  sends.next = "land-then-lose";
+  sends.plan = ["land-then-lose"];
   expect(await wallet.decideWork(claim.id, true)).toEqual({ approved: true });
   expect(journal(id).openClaim).toMatchObject({ task, phase: expect.stringMatching(/^(claimed|executed)$/) });
   expect(await eventually(async () => (await wallet.openWork(id)).held?.resultHash)).toMatch(/^[a-f0-9]{64}$/);
@@ -198,15 +296,15 @@ it("holds a claim that landed although its send had no answer, and the room star
 it("settles at once a send the wallet knows never reached the network, while the network's status still says pending", async () => {
   let pending = false;
   let neverLands = false;
-  const sends = { next: null as Next, count: 0 };
+  const sends = { plan: [] as Next[], count: 0, tried: 0 };
   world = await startWorld({
     earn: EARN,
     chain: base => ({ ...base,
       workOutcome: receipt => pending ? Promise.resolve("pending" as const) : base.workOutcome!(receipt),
       sendNeverLands: async receipt => neverLands || base.sendNeverLands!(receipt) }),
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
-      const next = sends.next;
-      sends.next = null;
+      const next = sends.plan.shift() ?? null;
+      sends.tried++;
       if (next === "drop") throw new Error("The connection closed before the network answered.");
       sends.count++;
       return base.sendAndConfirm(tx, guard);
@@ -223,12 +321,14 @@ it("settles at once a send the wallet knows never reached the network, while the
   await roomResult(id, job.task);
   const quote = await wallet.quoteWork(id, job.task, "submit");
   // The send gave up before it was handed to the connection (the wallet's own record proves it), and the network's
-  // status cannot say yet: proof that it never lands is enough, at once.
-  sends.next = "drop";
+  // status cannot say yet: proof that it never lands is enough, at once. So for its second try, sent by itself.
+  sends.plan = ["drop", "drop"];
   pending = true;
   neverLands = true;
+  const before = sends.tried;
   await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(
     "The submission did not reach the network. Nothing was sent and nothing was spent. Submit it again.");
+  expect(sends.tried - before).toBe(2);
   expect(journal(id).openClaim?.chosenAttempt).toBeUndefined();
   expect((await wallet.openWork(id)).held?.canSubmit).toBe(true);
 }, 30_000);
