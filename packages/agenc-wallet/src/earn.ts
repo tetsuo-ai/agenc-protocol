@@ -409,14 +409,30 @@ export class EarnHost {
     for (const agentId of this.#running.keys()) this.#notify(agentId, { type: "state" });
   }
 
-  /** Every job program under way, or let through and about to start, oldest first (`jobProgram`). */
+  /**
+   * Every job program under way, or let through and about to start (`jobProgram`), and every first-hour release on
+   * its way (`refundRelease`), once per agent and job, oldest first: what stopping the wallet now would cut off.
+   */
   programs(): EarnProgram[] {
-    return [...this.#programs.values()].sort((a, b) => a.since - b.since).map((program) => ({ ...program }));
+    const seen = new Set<string>();
+    const programs: EarnProgram[] = [];
+    for (const program of [...this.#programs.values()].sort((a, b) => a.since - b.since)) {
+      const key = `${program.agentId}/${program.task}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      programs.push({ ...program });
+    }
+    return programs;
   }
 
   /** The worker's `jobProgram` hook: count a run from now until it is over, unless admissions are closed. */
   #startProgram(agentId: string, task: string): () => void {
     if (this.admissionsClosed) throw new AdmissionsClosedError();
+    return this.#countWork(agentId, task);
+  }
+
+  /** Count work under way on `task` until the function it returns is called (`programs`). */
+  #countWork(agentId: string, task: string): () => void {
     const id = ++this.#programSeq;
     this.#programs.set(id, { agentId, task, since: Date.now() });
     return () => {
@@ -1646,6 +1662,8 @@ export class EarnHost {
       signal: this.#shutdown.signal,
       jobProgram: (task: Address) => this.#startProgram(agent.agentId, task),
       admitNewJob: () => { if (this.admissionsClosed) throw new AdmissionsClosedError(); },
+      // Never refused: a first-hour release cut off by a stop could land too late to bring the deposit back.
+      refundRelease: (task: Address) => this.#countWork(agent.agentId, task),
       ...(this.#chain.findSettlementSignature !== undefined
         ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }
         : {}),

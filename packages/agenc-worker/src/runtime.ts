@@ -110,6 +110,7 @@ import { formatDiagnosticError, redactSensitiveText } from "./redact.js";
 import {
   claimChainTime,
   clusterNowSeconds,
+  countedRefund,
   readTaskAccount,
   runUpkeep,
   sendReleaseClaim,
@@ -304,6 +305,13 @@ export type WorkerContext = {
    * claim admitted earlier stops there and commits no deposit. A send already issued is reconciled as any other.
    */
   admitNewJob?: () => void;
+  /**
+   * Trusted host hook (0.1.24): a claim's first-hour release for `task` is being prepared and sent, and the function
+   * it returns once its outcome is known, or once that hour is over when it stays unknown (`countedRefund`). Never
+   * refuses: the host counts it as work under way, as a job program, so it is not stopped before the release lands.
+   * A wallet stopped then can come back after that hour, and the deposit then goes to the buyer.
+   */
+  refundRelease?: (task: Address) => () => void;
   /** The wallet can validate the live claim clock before it commits the round. */
   reserveAtLaunch?: boolean;
   /** Whole-job model authorization, fixed before claiming and persisted across revisions. */
@@ -1481,7 +1489,8 @@ async function releaseWithinGraceIfUnfetchable(
     return false;
   }
   try {
-    const signature = await sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n);
+    const signature = await countedRefund(ctx, task, left, () =>
+      sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n));
     const state = loadState(ctx.stateDir);
     if (state.openClaim?.task === task) {
       giveUpJob(ctx, state, state.openClaim, {

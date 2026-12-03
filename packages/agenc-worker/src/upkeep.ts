@@ -336,6 +336,26 @@ export async function sendReleaseClaim(
     options => ctx.client.send(instructions, options), check);
 }
 
+/**
+ * Run a first-hour release counted as work under way (`refundRelease`) until its outcome is known. One whose outcome
+ * stays unknown (sent, but not seen to land or fail) may still land within that hour, so it stays counted until the
+ * `secondsLeft` of the hour are over: a wallet stopped before then could come back too late to send it again.
+ */
+export async function countedRefund<T>(ctx: WorkerContext, task: Address, secondsLeft: number, release: () => Promise<T>): Promise<T> {
+  const over = ctx.refundRelease?.(task);
+  if (over === undefined) return release();
+  try {
+    const result = await release();
+    over();
+    return result;
+  } catch (error) {
+    // Proof that nothing was sent, or the chain's own refusal, is an outcome; anything else is not known yet.
+    if (error instanceof AgencError && (error.signature === null || error.code !== null)) over();
+    else setTimeout(over, Math.max(0, secondsLeft * 1_000)).unref?.();
+    throw error;
+  }
+}
+
 function markReleased(ctx: WorkerContext, task: Address): void {
   const state = loadState(ctx.stateDir);
   const job = state.failedJobs.find((entry) => entry.task === task);
@@ -414,7 +434,8 @@ export async function releaseOwnClaims(
       if (releasable) {
         const lastRefundSecond = claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS);
         const early = now <= Number(lastRefundSecond);
-        const signature = await sendReleaseClaim(ctx, agent, task, decoded, early ? lastRefundSecond + 1n : undefined);
+        const send = () => sendReleaseClaim(ctx, agent, task, decoded, early ? lastRefundSecond + 1n : undefined);
+        const signature = await (early ? countedRefund(ctx, task, Number(lastRefundSecond) - now, send) : send());
         markReleased(ctx, task);
         released.push({ task, how: "released" });
         ctx.log({

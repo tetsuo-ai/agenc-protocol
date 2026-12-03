@@ -634,3 +634,42 @@ it("permits terminal cleanup after an unresolved early release",async()=>{
   expect(await releaseOwnClaims({...w.ctx},agent)).toEqual([{task:TASK,how:"reclaimed"}]);
   expect(send).toHaveBeenCalledTimes(2);
 });
+
+it("counts a first-hour release as work under way until its outcome is known, an unknown one until that hour is over, and no later release", async () => {
+  const { AgencError } = await import("@tetsuo-ai/marketplace-sdk");
+  const counting = (marks: string[]) => () => { marks.push("counted"); return () => { marks.push("over"); }; };
+  const given = async (send: (...args: never[]) => Promise<unknown>, claimedAt: bigint) => {
+    const w = await setup({ send });
+    const marks: string[] = [];
+    w.ctx.refundRelease = counting(marks);
+    givenUp(w.stateDir);
+    w.accounts.set(TASK, taskData(TaskStatus.InProgress));
+    w.accounts.set(w.claim, claimData(BigInt(NOW + 7_200), claimedAt));
+    return { w, marks };
+  };
+  // It lands: counted while it is sent, over once it landed.
+  let whileSent: string[] = [];
+  const landed = await given(async () => { whileSent = [...landed.marks]; return { signature: "release-sig" }; }, BigInt(NOW - 600));
+  expect(await releaseOwnClaims(landed.w.ctx, agent)).toEqual([{ task: TASK, how: "released" }]);
+  expect(whileSent).toEqual(["counted"]);
+  expect(landed.marks).toEqual(["counted", "over"]);
+  // Refused before it was sent: an outcome, over at once.
+  const refused = await given(async () => { throw new AgencError("Refused before sending", { signature: null }); }, BigInt(NOW - 600));
+  expect(await releaseOwnClaims(refused.w.ctx, agent)).toEqual([]);
+  expect(refused.marks).toEqual(["counted", "over"]);
+  // After the first hour the deposit goes to the buyer anyway: nothing to count.
+  const late = await given(async () => ({ signature: "release-sig" }), BigInt(NOW - 3_601));
+  expect(await releaseOwnClaims(late.w.ctx, agent)).toEqual([{ task: TASK, how: "released" }]);
+  expect(late.marks).toEqual([]);
+  // Sent, but not seen to land or fail: it may still land in its hour, so it stays counted until the hour is over.
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  try {
+    const unknown = await given(async () => { throw new AgencError("Interrupted", { signature: "early-practice" }); }, BigInt(NOW - 600));
+    expect(await releaseOwnClaims(unknown.w.ctx, agent)).toEqual([]);
+    expect(unknown.marks).toEqual(["counted"]);
+    vi.advanceTimersByTime(2_999_000);
+    expect(unknown.marks).toEqual(["counted"]);
+    vi.advanceTimersByTime(1_000);
+    expect(unknown.marks).toEqual(["counted", "over"]);
+  } finally { vi.useRealTimers(); }
+});
