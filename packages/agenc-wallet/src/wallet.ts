@@ -45,6 +45,7 @@ import { recordSent } from "./sent-records.js";
 import { disputeMovedLamports, disputeNoteText, hireMovedLamports, turnDownNoteText } from "./money-words.js";
 import { paymentBackLamports, paymentBackNoteText, tidiedNoteText } from "./money-words.js";
 import { abortableTransport, fundedOfferId, inTransportScope, scopeAdapterRequests, listingRequest, transportSignal, withListingOperation, type ListingOperation, type AllowanceCharge, type PendingListingSend } from "./transport-scope.js";
+import { describeSendFailure, preflightRefusal } from "./send-refusal.js";
 import { recordListingCreation, recordSellerDecision, sellerReceipt } from "./seller-operation.js";
 import { saveSellerOffer, type SellerEffect, type SellerDecision } from "./seller-decision.js";
 import { checkHireOperator, checkOperator } from "./payable-operator.js";
@@ -429,6 +430,27 @@ const OFFER_CHECK_FAST_MS = 5_000;
  * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
  */
 const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
+
+/**
+ * The time an automatic change request may still go out (0.1.24): its last check sets it from the review time left,
+ * less the landing margin, and a send still waiting for its turn when it runs out is given up, nothing sent.
+ */
+function landingWindow() {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    signal: controller.signal,
+    until(seconds: number) {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.")),
+        Math.max(0, seconds) * 1000);
+      timer.unref?.();
+    },
+    close() {
+      clearTimeout(timer);
+    },
+  };
+}
 /**
  * How long before its review deadline a delivery that still cannot be read is sent back by itself (0.1.23: outside
  * workers recorded only their delivery's fingerprint, published it nowhere, and the deadline would have paid them).
@@ -4557,24 +4579,29 @@ export class AgencWallet {
     const note = `Missing required file: ${names}.`;
     const notice = `Asked for changes: ${names} ${missing.length === 1 ? "is" : "are"} missing.`;
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
+    const landing = landingWindow();
     const checkBeforeSend = async () => {
       const current = await reviewRead(this.#missingReviewFiles(job, provider, quote));
       if (JSON.stringify(current) !== JSON.stringify(missing))
         throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
-      if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
+      const left = await remaining();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
+      landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
     };
     try {
       await this.#withReviewPayment(job, quote, "change", async payer => {
         const reason = await this.#publishDecision(job, payer, review, job.changes.at(-1)?.hashHex ?? null);
         const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote, deadline);
         this.#recordChanges(job.id, signature, reason.hex, note, notice);
-      }, false, { note, notice, beforeSend: checkBeforeSend });
+      }, false, { note, notice, beforeSend: checkBeforeSend, abandon: landing.signal });
       return true;
     } catch (error) {
-      this.#log(`job ${job.id} automatic change request: ${describeError(error)}`);
+      this.#log(`job ${job.id} automatic change request: ${describeSendFailure(error)}`);
       if (this.#jobRecord(job.id).requiredFileChange === notice) return true;
       return warn("The wallet could not confirm a change request. Review it in Market.");
+    } finally {
+      landing.close();
     }
   }
 
@@ -4617,24 +4644,29 @@ export class AgencWallet {
     const { note, notice } = UNREAD_CHANGE_WORDS[miss.why];
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const task = job.task as Address;
+    const landing = landingWindow();
     const checkBeforeSend = async () => {
       let again: DeliveryMiss | undefined;
       const found = await this.#loadResult(submission.proofHashHex, submission.resultData, false, why => { again = why; });
       if (found !== null || (again !== "unpublished" && again !== "mismatch"))
         throw new WalletError("NOT_ALLOWED", "The delivery may be readable now. Check it again.");
-      if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
+      const left = await remaining();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
+      landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
     };
     try {
       await this.#withReviewPayment(job, quote, "change", async payer => {
         const reason = await this.#publishDecision(job, payer, review, job.changes.at(-1)?.hashHex ?? null);
         const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote, deadline);
         this.#recordChanges(job.id, signature, reason.hex, note, notice);
-      }, false, { note, notice, beforeSend: checkBeforeSend });
+      }, false, { note, notice, beforeSend: checkBeforeSend, abandon: landing.signal });
       return true;
     } catch (error) {
-      this.#log(`job ${job.id} automatic change request for an unread delivery: ${describeError(error)}`);
+      this.#log(`job ${job.id} automatic change request for an unread delivery: ${describeSendFailure(error)}`);
       return this.#jobRecord(job.id).requiredFileChange === notice;
+    } finally {
+      landing.close();
     }
   }
 
@@ -6092,7 +6124,7 @@ export class AgencWallet {
     work: (payer: KeyPairSigner) => Promise<void>,
     /** The person approved this exact delivery and price: that yes covers the charge above the day's amount, once. */
     ownerYes = false,
-    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void> }): Promise<void> {
+    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
     const jobId = job.id;
     const cost = BigInt((action === "reject" ? quote.rejectionTotal : action === "dispute" ? quote.disputeTotal : quote.fee).lamports);
     const payer = await this.#payerSigner(job);
@@ -6155,7 +6187,8 @@ export class AgencWallet {
             ...(resend?.review && { review: resend.review }) };
         });
         await inTransportScope({
-          signal: AbortSignal.timeout(60_000),
+          // An automatic change request still waiting for its turn when its landing time runs out is given up (0.1.24).
+          signal: automaticChange?.abandon ? AbortSignal.any([AbortSignal.timeout(60_000), automaticChange.abandon]) : AbortSignal.timeout(60_000),
           ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
           sending: receipt => {
             checkRoom();
@@ -6274,7 +6307,8 @@ export class AgencWallet {
             break;
           }
           case "dispute": {
-            const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason);
+            const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
+              quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined);
             // rt14-a bug 3: name the person's own agent and what left it, the bond with its deposit.
             this.#store.update(state => {
               this.#note(state, { kind: "note", text: disputeNoteText(state.agents[job.agentId]?.name),
@@ -6796,11 +6830,18 @@ export class AgencWallet {
     this.#emit({ type: "overview" });
   }
 
-  async #workQuoteProblem(entry: WorkQuoteEntry, now: number, read?: Chain["readRawAccount"]) {
+  /** The time part of `#workQuoteProblem`: the job's deadline or its claim's expiry has passed at `now`. */
+  #workQuoteLate(entry: WorkQuoteEntry, now: number) {
     const { action, job } = entry.quote;
     // A fresh release can still close a claim after the work deadline.
     if ((job.deadline > 0 && now > job.deadline && (action !== "release" || entry.quotedAtChain <= job.deadline)) ||
         (!job.cleanup && job.expiresAt !== null && job.expiresAt > 0 && now > job.expiresAt)) return WORK_JOB_EXPIRED;
+  }
+
+  async #workQuoteProblem(entry: WorkQuoteEntry, now: number, read?: Chain["readRawAccount"]) {
+    const { action, job } = entry.quote;
+    const late = this.#workQuoteLate(entry, now);
+    if (late) return late;
     const task = workAddress(job.task);
     const [account, claim] = await Promise.all([
       readTask(this.#chain, task, read),
@@ -6937,9 +6978,16 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
       let rate: number | undefined;
       let sent = false;
-      /** The one signed attempt, once the job's journal holds it. */
+      /** This try's signed attempt, once the job's journal holds it. */
       let attempt: PendingListingSend | undefined;
       let delivery: SubmissionIntent | undefined;
+      /**
+       * Tries of this yes (0.1.24). A second one only for a Submit or Give back whose first try the chain shows
+       * never landed and never can: the yes is for the step done once, and at most one try can land.
+       */
+      let tries = 0;
+      /** The first try's signature, once a second try starts. The same one again (its blockhash unchanged) is a copy. */
+      let firstTry: string | undefined;
       const amount = BigInt(charge.lamports);
       const check = () => {
         this.#workLane(agentId, action === "release");
@@ -6994,6 +7042,21 @@ export class AgencWallet {
           throw error;
         }
       };
+      // 0.1.24: `beforeSend` now runs before the blockhash is read. The clock is read once more after signing, so a
+      // step whose time ran out meanwhile (a release crossing its return window) is still not sent.
+      const finalCheck = async () => {
+        try {
+          check();
+          const now = await this.#chain.clusterTime();
+          const late = this.#workQuoteLate(entry, now);
+          if (late) throw new WalletError("NOT_ALLOWED", late);
+          if (action === "release") releaseQuoteLifetime(job, now);
+          check();
+        } catch (error) {
+          if (error instanceof WalletError) refusal = error;
+          throw error;
+        }
+      };
       const sending = (receipt: PendingListingSend) => {
         check();
         if (sent) throw new Error("This quote already authorized a transaction.");
@@ -7006,7 +7069,9 @@ export class AgencWallet {
             state.openClaim.claimTransactionSignature = receipt.signature;
             state.openClaim.claimLastValidBlockHeight = receipt.lastValidBlockHeight;
           } else {
-            state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }) };
+            // Its exact bytes too (0.1.24): "not landed" is proven on them before the step is offered or sent again.
+            state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }),
+              ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }) };
           }
           saveWorkerState(ctx.stateDir, state);
           attempt = receipt;
@@ -7015,54 +7080,85 @@ export class AgencWallet {
         }
         const micros = (amount * BigInt(Math.ceil(rate! * 1_000_000)) + 9_999_999n) / 10_000_000n;
         this.#store.update(draft => recordSent(draft, receipt.signature, { kind: action, agentId, jobId: task, at: this.#now() }));
+        // A second try keeps its own charge: the first one's stays reserved until the chain settles it. The same
+        // transaction again (same signature) is the first one's charge.
         this.#store.update(draft => this.#reserveCharge(draft.agents[agentId]!, {
-          id, lamports: charge.lamports, usdCents: Number(micros) / 1_000_000, ts: this.#now(),
+          id: tries > 0 && receipt.signature !== firstTry ? `${id}:again` : id, lamports: charge.lamports, usdCents: Number(micros) / 1_000_000, ts: this.#now(),
           signature: receipt.signature, work: { lastValidBlockHeight: receipt.lastValidBlockHeight, ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }), fee: job.networkFee.lamports, rate: rate! },
         }));
       };
-      try {
-        if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
-        await inTransportScope({ signal, sending, beforeSend, confirmed: () => {} }, async () => {
-          if (action === "claim") {
-            await takeOpenWork(ctx, agent, signal, task, authorize, () => sent).catch((error: unknown) => {
-              // The room refused it before anything was signed: its words, not "could not confirm" (0.1.23).
-              if (!sent && error instanceof ChosenWorkRefused) throw new WalletError("NOT_ALLOWED", error.message, { retryable: error.retryable, cause: error });
-              throw error;
-            });
-            await this.#sellerParties(agentId, task, true);
+      const step: ChosenStep = action === "release" && job.cleanup ? "cleanup" : action;
+      for (;;) {
+        try {
+          if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
+          await inTransportScope({ signal, sending, beforeSend, finalCheck, confirmed: () => {} }, async () => {
+            if (action === "claim") {
+              await takeOpenWork(ctx, agent, signal, task, authorize, () => sent).catch((error: unknown) => {
+                // The room refused it before anything was signed: its words, not "could not confirm" (0.1.23).
+                if (!sent && error instanceof ChosenWorkRefused) throw new WalletError("NOT_ALLOWED", error.message, { retryable: error.retryable, cause: error });
+                throw error;
+              });
+              await this.#sellerParties(agentId, task, true);
+            }
+            else await finishChosenWork(ctx, agent, signal, task, action, authorize, intent => { delivery = intent; });
+          });
+          break;
+        } catch (error) {
+          if (refusal) throw refusal;
+          // Why it did not go through, program logs included (0.1.24: a first Submit logged only "Transaction
+          // simulation failed").
+          if (sent) this.#log(`earn ${agentId}: the ${action} ${attempt?.signature ?? ""} did not go through: ${describeSendFailure(error)}`);
+          // A Submit or Give back the connection refused in its preflight never left it: known now, not only once its
+          // blockhash has run out (0.1.24).
+          const refused = sent && action !== "claim" ? preflightRefusal(error) : null;
+          // 0.1.23: a send that ended without an answer is checked at once, in this lane. Landed is the yes gone
+          // through. Not landed, or refused on chain, is cleared so the job offers the step again, and pending is kept
+          // and looked at again until it is known: the person hears which, never only "refresh".
+          const settled = attempt === undefined ? null : await this.#settleChosenStep(agentId, ctx, agent, attempt, 0, refused !== null);
+          if (settled === "landed") {
+            landedLate = true;
+            return;
           }
-          else await finishChosenWork(ctx, agent, signal, task, action, authorize, intent => { delivery = intent; });
-        });
-      } catch (error) {
-        if (refusal) throw refusal;
-        // 0.1.23: a send that ended without an answer is checked at once, in this lane. Landed is the yes gone
-        // through. Not landed, or refused on chain, is cleared so the job offers the step again, and pending is kept
-        // and looked at again until it is known: the person hears which, never only "refresh".
-        const settled = attempt === undefined ? null : await this.#settleChosenStep(agentId, ctx, agent, attempt);
-        if (settled === "landed") {
-          landedLate = true;
-          return;
+          // 0.1.24: a first Submit or Give back that never landed and never can (its blockhash was unknown to the
+          // node, or ran out with nothing on chain) goes once more under the same yes: checked again, signed on a new
+          // blockhash. On mainnet on 2026-12-03 each such first try that was sent again by hand landed.
+          // Never a third, never after a deterministic refusal, and never a take.
+          if (tries === 0 && action !== "claim" && settled === "expired" && refused !== "refused") {
+            this.#log(`earn ${agentId}: the ${action} did not reach the network; sending it once more on a new blockhash`);
+          } else {
+            if (error instanceof WalletError) throw error;
+            if (assertionFailed(error)) throw new WalletError("NOT_ALLOWED", "The job or its quote changed before the transaction landed. Review a new quote.", { cause: error });
+            // The SDK wraps a wallet refusal at the transport boundary in its own error.
+            if (!sent && error instanceof Error && error.cause instanceof WalletError) throw error.cause;
+            const words = settled === "expired" ? CHOSEN_STEP_NOT_LANDED : settled === "failed" ? CHOSEN_STEP_REFUSED
+              : settled === "pending" ? CHOSEN_STEP_PENDING : null;
+            if (words !== null) throw new WalletError("NOT_AVAILABLE", words[step], { cause: error });
+            // A take that ended before its claim was handed to the network sent nothing and spent nothing (the worker
+            // cleared its journal). It read "could not confirm" and needed Refresh jobs (0.1.23): now it says so, the
+            // worker's reason goes to the log, and the take comes back by itself, saying the last try did not go through.
+            if (action === "claim" && !sent) {
+              this.#log(`earn ${agentId}: a take was not sent: ${error instanceof ChosenTakeNotSent ? error.reason : describeError(error)}`);
+              this.#noteChosenTry(agentId, task, "claim", "expired");
+              takeAgain = true;
+              throw new WalletError("NOT_AVAILABLE", CHOSEN_STEP_NOT_LANDED.claim, { cause: error });
+            }
+            // A second try that stopped before it was sent: the first one's words, which did not reach the network.
+            if (tries > 0) throw new WalletError("NOT_AVAILABLE", CHOSEN_STEP_NOT_LANDED[step], { cause: error });
+            throw new WalletError("NOT_AVAILABLE", "The worker could not confirm this action. Refresh the jobs before trying again.", { cause: error });
+          }
+        } finally {
+          // A read that fails here (a 429) keeps the charge reserved for the next pass and never replaces the
+          // send's own outcome, nor stops a second try (0.1.24).
+          if (sent) await this.#reconcileWorkAllowance(agentId).catch((error: unknown) =>
+            this.#log(`earn ${agentId}: checking the ${action}'s charge: ${describeSendFailure(error)}`));
         }
-        if (error instanceof WalletError) throw error;
-        if (assertionFailed(error)) throw new WalletError("NOT_ALLOWED", "The job or its quote changed before the transaction landed. Review a new quote.", { cause: error });
-        // The SDK wraps a wallet refusal at the transport boundary in its own error.
-        if (!sent && error instanceof Error && error.cause instanceof WalletError) throw error.cause;
-        const step: ChosenStep = action === "release" && job.cleanup ? "cleanup" : action;
-        const words = settled === "expired" ? CHOSEN_STEP_NOT_LANDED : settled === "failed" ? CHOSEN_STEP_REFUSED
-          : settled === "pending" ? CHOSEN_STEP_PENDING : null;
-        if (words !== null) throw new WalletError("NOT_AVAILABLE", words[step], { cause: error });
-        // A take that ended before its claim was handed to the network sent nothing and spent nothing (the worker
-        // cleared its journal). It read "could not confirm" and needed Refresh jobs (0.1.23): now it says so, the
-        // worker's reason goes to the log, and the take comes back by itself, saying the last try did not go through.
-        if (action === "claim" && !sent) {
-          this.#log(`earn ${agentId}: a take was not sent: ${error instanceof ChosenTakeNotSent ? error.reason : describeError(error)}`);
-          this.#noteChosenTry(agentId, task, "claim", "expired");
-          takeAgain = true;
-          throw new WalletError("NOT_AVAILABLE", CHOSEN_STEP_NOT_LANDED.claim, { cause: error });
-        }
-        throw new WalletError("NOT_AVAILABLE", "The worker could not confirm this action. Refresh the jobs before trying again.", { cause: error });
-      } finally {
-        if (sent) await this.#reconcileWorkAllowance(agentId);
+        // The first try is settled as not landed and its journal entry cleared: the second one starts over.
+        tries += 1;
+        firstTry = attempt?.signature;
+        sent = false;
+        attempt = undefined;
+        delivery = undefined;
+        readCurrent = undefined;
       }
     })); } catch (error) {
       if (takeAgain) this.#offerTakeAgain(agentId, task);
@@ -7079,9 +7175,11 @@ export class AgencWallet {
    * (`settleChosenSend`: never signs, never sends again). A send this wallet never handed to the network, or one
    * proven never to land, is not landed at once. A step not landed or refused is remembered for its next quote
    * (`#chosenTries`); one still pending is looked at again until it is known (`#watchChosenStep`). Never throws:
-   * an answer that could not be read leaves a recorded attempt pending.
+   * an answer that could not be read leaves a recorded attempt pending. `refused`: the connection refused this
+   * attempt in its preflight, so it never passed it on (0.1.24), and a status that still says pending is not landed.
    */
-  async #settleChosenStep(agentId: string, ctx: WorkerContext, agent: WorkerAgent, attempt?: PendingListingSend, looks = 0): Promise<ChosenSendOutcome | null> {
+  async #settleChosenStep(agentId: string, ctx: WorkerContext, agent: WorkerAgent, attempt?: PendingListingSend, looks = 0,
+    refused = false): Promise<ChosenSendOutcome | null> {
     let settled: Awaited<ReturnType<typeof settleChosenSend>> = null;
     // The job, read before a claim that did not land clears it.
     let task: string | null = null;
@@ -7089,12 +7187,12 @@ export class AgencWallet {
     try {
       const read = ctx.chosenOutcome;
       const neverLands = this.#chain.sendNeverLands;
-      const checking: WorkerContext = attempt === undefined || read === undefined || neverLands === undefined ? ctx : {
+      const checking: WorkerContext = attempt === undefined || read === undefined || (neverLands === undefined && !refused) ? ctx : {
         ...ctx,
         chosenOutcome: async receipt => {
           const outcome = await read(receipt);
           return outcome === "pending" && receipt.signature === attempt.signature &&
-            await neverLands(attempt).catch(() => false) === true ? "expired" : outcome;
+            (refused || await neverLands?.(attempt).catch(() => false) === true) ? "expired" : outcome;
         },
       };
       settled = await settleChosenSend(checking, agent);

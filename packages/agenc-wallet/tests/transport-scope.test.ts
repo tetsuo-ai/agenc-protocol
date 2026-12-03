@@ -200,7 +200,10 @@ it("gives a review the newest confirmed hash's whole lifetime and dispatches it 
           break;
         case "sendTransaction": {
           sent++;
-          expect(params[1]).toMatchObject({ maxRetries: 0, preflightCommitment: "confirmed" });
+          // 0.1.24: the node may pass it on again while its blockhash is valid (a turn-down sent once with
+          // maxRetries 0 was dropped and never landed, 2026-12-03). Same bytes, so still one decision.
+          expect(params[1]).toMatchObject({ preflightCommitment: "confirmed" });
+          expect((params[1] as { maxRetries?: unknown }).maxRetries).toBeUndefined();
           const wire = Buffer.from(String(params[0]), "base64");
           const { getTransactionDecoder, getCompiledTransactionMessageDecoder } = await import("@solana/kit");
           const message = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);

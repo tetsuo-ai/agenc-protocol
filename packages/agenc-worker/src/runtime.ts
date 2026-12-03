@@ -209,7 +209,8 @@ export type WorkerContext = {
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
-  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
+  /** A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24). */
+  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
   roomWork?: RoomWork;
   /** Chain facts that let a saved signed operation be resent while valid, or replaced once it can never land. */
   operationLifetime?: {
@@ -2885,7 +2886,8 @@ async function settleChosenAttempt(
   const task = marker.task as Address;
   const receipt = marker.chosenAttempt!;
   let outcome = await ctx.chosenOutcome?.(receipt);
-  if (outcome === "expired" && receipt.delivery && submission !== null &&
+  // Also while its status still says pending (0.1.24: "not landed" now needs proof, so a lagging status stays pending).
+  if ((outcome === "expired" || outcome === "pending") && receipt.delivery && submission !== null &&
       isMatchingLandedSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
   if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
   if (outcome === "landed") {

@@ -1,5 +1,5 @@
-import { getCompiledTransactionMessageDecoder, type Address, type KeyPairSigner } from "@solana/kit";
-import { recheckSigningAdmission, signerChecksAdmission } from "@tetsuo-ai/marketplace-sdk";
+import { getCompiledTransactionMessageDecoder, type Address, type KeyPairSigner, type Transaction } from "@solana/kit";
+import { recheckSigningAdmission, signerChecksAdmission, signerChecksBeforeBlockhash } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
 import { reservedLamports } from "./child-hire-store.js";
@@ -10,23 +10,52 @@ export function reservedForPayer(store: StateStore, payer: Address, ownJob?: str
   return agent ? reservedLamports(agent, ownJob) : 0n;
 }
 
+/** A transaction's message without its lifetime: what a check before the blockhash and the signature share. */
+function messageWithoutLifetime(transaction: Transaction): string {
+  const { lifetimeToken: _lifetime, ...rest } = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
+  return JSON.stringify(rest, (_key, value: unknown) =>
+    typeof value === "bigint" ? value.toString() : value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value);
+}
+
 /** Worker, seller, transfer and review builders all use the same agent signer.
  * Check the complete debit (including rent and fees), even on paths which
- * otherwise have no funding preflight. The wallet serializes the sends per payer. */
-export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () => bigint): KeyPairSigner & { [signerChecksAdmission]:true } {
+ * otherwise have no funding preflight. The wallet serializes the sends per payer.
+ * 0.1.24: the check (a simulation) runs before the blockhash is read, on the
+ * same transaction with a placeholder lifetime (`signerChecksBeforeBlockhash`),
+ * so its call never ages the blockhash; signing then checks only that the
+ * message and the reserved amount did not change, and simulates again if they
+ * did, or if no such check ran. */
+export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () => bigint):
+  KeyPairSigner & { [signerChecksAdmission]: true; [signerChecksBeforeBlockhash](transaction: Transaction): Promise<void> } {
+  const check = async (transaction: Transaction) => {
+    const after = await chain.balanceAfter?.(transaction, signer.address);
+    if (after == null || after < held())
+      throw new WalletError(
+        "NOT_ENOUGH_MONEY",
+        "This transaction would use SOL reserved for another job.",
+      );
+  };
+  /** The message checked before the blockhash and the amount reserved then. */
+  let checked: { message: string; held: bigint } | undefined;
   return {
     ...signer,
     [signerChecksAdmission]:true,
+    async [signerChecksBeforeBlockhash](transaction) {
+      checked = undefined;
+      const reserved = held();
+      if (reserved <= 0n) return;
+      await check(transaction);
+      checked = { message: messageWithoutLifetime(transaction), held: reserved };
+    },
     async signTransactions(transactions, options) {
-      if (held() > 0n) {
+      const before = checked;
+      checked = undefined;
+      const reserved = held();
+      if (reserved > 0n) {
         if (transactions.length !== 1)
           throw new WalletError("NOT_ALLOWED", "Review one transaction while this payer has reserved funds.");
-        const after = await chain.balanceAfter?.(transactions[0]!, signer.address);
-        if (after == null || after < held())
-          throw new WalletError(
-            "NOT_ENOUGH_MONEY",
-            "This transaction would use SOL reserved for another job.",
-          );
+        if (!(before && reserved <= before.held && before.message === messageWithoutLifetime(transactions[0]!)))
+          await check(transactions[0]!);
       }
       recheckSigningAdmission(options);
       return signer.signTransactions(transactions, options);
