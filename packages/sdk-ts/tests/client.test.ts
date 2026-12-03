@@ -16,6 +16,7 @@ import {
   isSolanaError,
   SolanaError,
   SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED,
   SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
@@ -1544,6 +1545,128 @@ describe("createRpcTransport (polling path, no subscriptions)", () => {
     await expect(client.send([DUMMY_IX])).resolves.toMatchObject({ logs: [] });
     expect(blockhashFetches).toBe(2);
     expect(sendAttempts).toBe(2);
+  });
+
+  it("hands the same signed bytes on again while they are unseen and valid, and lands the first signature", async () => {
+    // A node or leader dropped the first copy: nothing landed until a copy got through (mainnet, 2026-12-03).
+    const sent: Array<{ wire: string; config: Record<string, unknown> }> = [];
+    let landed = false;
+    const rpc = {
+      sendTransaction: (wire: string, config: Record<string, unknown>) => ({
+        send: async () => {
+          sent.push({ wire, config });
+          // The first copy is dropped on its way; the third one lands.
+          if (sent.length === 3) landed = true;
+          return "sig";
+        },
+      }),
+      getSignatureStatuses: () =>
+        thunk({ value: [landed ? { confirmationStatus: "confirmed", err: null } : null] }),
+      getEpochInfo: () => thunk({ blockHeight: 50n }),
+    } as unknown as RpcTransportRpc;
+    const tx = await signedDummyTx(await generateKeyPairSigner());
+    let admitted = 0;
+    const transport = createRpcTransport({ rpc, pollIntervalMs: 1, rebroadcastIntervalMs: 1, timeoutMs: 5_000 });
+    const result = await transport.sendAndConfirm(tx, () => { admitted += 1; });
+    expect(result.signature).toBe(getSignatureFromTransaction(tx));
+    expect(sent).toHaveLength(3);
+    // Every copy is the same signed transaction: one signature, so at most one can land.
+    expect(new Set(sent.map(row => row.wire)).size).toBe(1);
+    expect(sent[0]!.config).toMatchObject({ encoding: "base64", preflightCommitment: "confirmed" });
+    expect(sent[0]!.config.skipPreflight).toBeUndefined();
+    for (const copy of sent.slice(1)) expect(copy.config).toEqual({ encoding: "base64", skipPreflight: true });
+    // The admission was asked before the first send and before each copy.
+    expect(admitted).toBeGreaterThanOrEqual(4);
+  });
+
+  it("sends no copy once the blockhash has run out, nor after the admission refuses, and a failed copy fails nothing", async () => {
+    const sends: Array<Record<string, unknown>> = [];
+    let height = 50n;
+    let statuses = 0;
+    const rpc = {
+      sendTransaction: (_wire: string, config: Record<string, unknown>) => ({
+        send: async () => {
+          sends.push(config);
+          if (config.skipPreflight) throw new Error("429 Too Many Requests");
+          return "sig";
+        },
+      }),
+      getSignatureStatuses: () => {
+        statuses += 1;
+        return thunk({ value: [null] });
+      },
+      getEpochInfo: () => {
+        // Valid for the first few polls, then past the last valid height.
+        if (statuses > 3) height = 10_000n;
+        return thunk({ blockHeight: height });
+      },
+    } as unknown as RpcTransportRpc;
+    const tx = await signedDummyTx(await generateKeyPairSigner());
+    const transport = createRpcTransport({ rpc, pollIntervalMs: 1, rebroadcastIntervalMs: 1, timeoutMs: 5_000 });
+    const expiry = await transport.sendAndConfirm(tx).catch((error: unknown) => error);
+    expect(isBlockhashExpiredError(expiry)).toBe(true);
+    // The first send, then copies only while valid; the failed copies did not end the wait early.
+    const copies = sends.filter(config => config.skipPreflight === true).length;
+    expect(copies).toBeGreaterThan(0);
+    expect(copies).toBeLessThanOrEqual(3);
+
+    // The admission refuses after the first send: no copy goes out.
+    const refusing: Array<Record<string, unknown>> = [];
+    let admitted = 0;
+    let polls = 0;
+    const quiet = createRpcTransport({
+      rpc: {
+        sendTransaction: (_wire: string, config: Record<string, unknown>) => thunk((refusing.push(config), "sig")),
+        getSignatureStatuses: () => thunk({ value: [++polls > 4 ? { confirmationStatus: "confirmed", err: null } : null] }),
+        getEpochInfo: () => thunk({ blockHeight: 50n }),
+      } as unknown as RpcTransportRpc,
+      pollIntervalMs: 1, rebroadcastIntervalMs: 1, timeoutMs: 5_000,
+    });
+    await quiet.sendAndConfirm(tx, () => {
+      admitted += 1;
+      if (admitted > 2) throw new Error("The admission changed.");
+    });
+    expect(refusing).toHaveLength(1);
+  });
+
+  it("sends no copy unless asked", async () => {
+    const sends: unknown[] = [];
+    let polls = 0;
+    const transport = createRpcTransport({
+      rpc: {
+        sendTransaction: (...args: unknown[]) => thunk((sends.push(args), "sig")),
+        getSignatureStatuses: () => thunk({ value: [++polls > 5 ? { confirmationStatus: "confirmed", err: null } : null] }),
+        getEpochInfo: () => thunk({ blockHeight: 50n }),
+      } as unknown as RpcTransportRpc,
+      pollIntervalMs: 1,
+    });
+    await transport.sendAndConfirm(await signedDummyTx(await generateKeyPairSigner()));
+    expect(sends).toHaveLength(1);
+  });
+});
+
+describe("a preflight refusal says why", () => {
+  it("names the simulation's error, its instruction and its compute units in the AgencError message", () => {
+    // 2026-12-03: a first Submit's log read only "Transaction failed: Transaction simulation failed".
+    const blockhash = toAgencError(blockhashPreflightFailure());
+    expect(blockhash.message).toBe("Transaction failed: Transaction simulation failed: Blockhash not found");
+    expect(blockhash.code).toBeNull();
+
+    const budget = new SolanaError(
+      SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+      {
+        accounts: null, fee: null, loadedAccountsDataSize: null, loadedAddresses: null,
+        logs: ["Program ComputeBudget111111111111111111111111111111 invoke [1]", "Program log: Instruction: SubmitTaskResult"],
+        postBalances: null, postTokenBalances: null, preBalances: null, preTokenBalances: null,
+        replacementBlockhash: null, returnData: null, unitsConsumed: 600000n,
+        cause: new SolanaError(SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED, { index: 3 }),
+      },
+    );
+    const hydrated = toAgencError(new Error("wrapped", { cause: budget }));
+    expect(hydrated.message).toBe("Transaction failed: wrapped: Computational budget exceeded (instruction #4); 600000 compute units");
+    expect(hydrated.logs).toEqual(["Program ComputeBudget111111111111111111111111111111 invoke [1]", "Program log: Instruction: SubmitTaskResult"]);
+    // Anything else reads as before.
+    expect(toAgencError(new Error("socket hang up")).message).toBe("Transaction failed: socket hang up");
   });
 });
 
