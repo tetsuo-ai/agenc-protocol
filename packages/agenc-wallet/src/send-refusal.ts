@@ -1,7 +1,5 @@
-// What a failed send's error says about where it stopped, and what the
-// service log keeps of it (0.1.24).
+// What the service log keeps of a failed send (0.1.24).
 import {
-  isSolanaError,
   SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
   SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED,
   SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
@@ -25,22 +23,6 @@ function causes(error: unknown): unknown[] {
     }
   }
   return out;
-}
-
-/**
- * The connection's answer when it refused a signed transaction in its
- * preflight: it simulated the transaction, the simulation failed, and so it
- * never passed it on (a JSON-RPC -32002 answer). "blockhash" when the node
- * did not know the transaction's blockhash: too old, or newer than what that
- * node has seen. Null for anything else, an unknown outcome included.
- */
-export function preflightRefusal(error: unknown): "blockhash" | "refused" | null {
-  const chain = causes(error);
-  const at = chain.findIndex(link =>
-    isSolanaError(link, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE));
-  if (at < 0) return null;
-  return chain.slice(at + 1).some(link => isSolanaError(link, SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND))
-    ? "blockhash" : "refused";
 }
 
 /** How many program log lines a log line keeps, the last ones. */

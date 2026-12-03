@@ -16,7 +16,7 @@ import { reservationSigner } from "../src/child-reservations.js";
 import { WalletError } from "../src/errors.js";
 import { hideFromLog } from "../src/log.js";
 import { RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
-import { describeSendFailure, preflightRefusal } from "../src/send-refusal.js";
+import { describeSendFailure } from "../src/send-refusal.js";
 import { CHECKS_FRESH_MS, inTransportScope, type PendingListingSend } from "../src/transport-scope.js";
 
 /** Produced blocks a recent blockhash stays valid for, and the blocks a node's preflight needs left (Agave). */
@@ -182,16 +182,14 @@ it("hands a dropped first copy on again while its blockhash is valid, the same s
   }
 }, 30_000);
 
-it("tells a preflight refusal from an unknown outcome, and logs what the node's simulation said", async () => {
+it("logs what the node's simulation said when it refused a send in its preflight", async () => {
   const node = busyNode({ blocksPerCall: 200 });
   const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899", transport: node.transport });
   const signer = await generateKeyPairSigner();
   // 200 blocks a call: the blockhash has run out by the time the send arrives.
   const failure = await scope().run(() => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 }))
     .catch((error: unknown) => error);
-  expect(preflightRefusal(failure)).toBe("blockhash");
   expect(describeSendFailure(failure)).toContain("SolanaError #-32002 (preflight refused) unitsConsumed 0 <- SolanaError #7050008 (blockhash not found)");
-  expect(preflightRefusal(new Error("socket hang up"))).toBeNull();
   const logged = describeSendFailure(Object.assign(new Error("Transaction failed"), {
     logs: ["Program log: Instruction: SubmitTaskResult", `Program log: ${"x".repeat(500)}`],
   }));
@@ -382,4 +380,25 @@ it("checks a payer's reserved money again at signing after a long wait for the b
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("stops a send's wait for its turn once its last moment to go has passed, and never hands it over", async () => {
+  // Review of 0.1.24: with a second left and a paused connection, an automatic change request waited out the pause,
+  // its payer locked, only to be refused as it was handed over. Its wait now ends with its last moment.
+  const node = busyNode({ blocksPerCall: 1, refuse: "Refused1111111111111111111111111111111111111" });
+  const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs: 5_000, maxWaitMs: 30_000 });
+  const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899", transport: node.transport, limit });
+  const signer = await generateKeyPairSigner();
+  const pending: PendingListingSend[] = [];
+  const started = Date.now();
+  const failure = await inTransportScope({
+    signal: new AbortController().signal, timeoutMs: 120_000, admission: AbortSignal.timeout(300),
+    // Another caller on the same connection is turned away just after this send is signed: the connection pauses.
+    finalCheck: async () => { await chain.getBalance("Refused1111111111111111111111111111111111111" as Address).catch(() => null); },
+    sending: receipt => { pending.push(receipt); }, confirmed: () => {},
+  }, () => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 })).then(() => null, (error: unknown) => error);
+  expect(failure).toBeInstanceOf(Error);
+  expect(Date.now() - started).toBeLessThan(2_500);
+  expect(limit.counts.pauses).toBe(1);
+  expect(node.methods).not.toContain("sendTransaction");
 });

@@ -48,7 +48,7 @@ import { reviewBlockhash } from "./review-blockhash.js";
 import { provenNeverLanded } from "./send-expiry.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
 import { RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
-import { assertRpcAdmission, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
+import { assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
@@ -107,8 +107,6 @@ export interface Chain {
   assertSigningRevision?(): Promise<void>;
   /** Account bytes, or null when the account does not exist. */
   readAccount(account: Address): Promise<Uint8Array | null>;
-  /** An account's bytes as the cluster finalized it, or null (0.1.24: a Give back's claim gone for good). */
-  readFinalizedAccount?(account: Address): Promise<Uint8Array | null>;
   /** Bytes plus owner, for accounts whose owner matters. */
   readRawAccount(account: Address): Promise<RawAccount | null>;
   /** Several accounts at once, in the order asked; null for one that does not exist. */
@@ -159,7 +157,7 @@ export interface Chain {
 /** Bound read-only adapters too. Mutation continuations are always joined. */
 export function scopedChainReads(chain: Chain): Chain {
   return scopeAdapterRequests(chain, [
-    "readAccount", "readFinalizedAccount", "readRawAccount", "readRawAccounts", "readAccountInfo", "getBalance", "getBalances",
+    "readAccount", "readRawAccount", "readRawAccounts", "readAccountInfo", "getBalance", "getBalances",
     "getMinimumBalanceForRentExemption", "clusterTime", "assertSigningRevision", "listingSendSettled", "listingSendOutcome",
   ]);
 }
@@ -259,13 +257,16 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     const copy = method === "sendTransaction" &&
       (config.payload as { params?: [unknown, { skipPreflight?: unknown }?] }).params?.[1]?.skipPreflight === true;
     let handed = false;
+    // A send's first copy waits for its turn only until its scope's last moment to go (an automatic change request's).
+    const until = sendAdmissionSignal(config);
+    const waiting = until === undefined ? config.signal : config.signal === undefined ? until : AbortSignal.any([config.signal, until]);
     try {
       return await limit.run(() => {
         assertRpcAdmission(config);
         handed = true;
         if (signature !== null) unsent!.handed(signature);
         return base(config);
-      }, { ...(config.signal && { signal: config.signal }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
+      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
     } catch (error) {
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.
@@ -503,10 +504,6 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     },
     assertSigningRevision: signingRevision,
     readAccount: (account) => network(() => readAccount(account)),
-    readFinalizedAccount: (account) => network(async () => {
-      const { value } = await rpc.getAccountInfo(account, { commitment: "finalized", encoding: "base64" }).send();
-      return value === null ? null : new Uint8Array(Buffer.from(value.data[0], "base64"));
-    }),
     readAccountInfo: (account) => network(() => readAccountInfo(account)),
     async readRawAccount(account) {
       return network(async () => {

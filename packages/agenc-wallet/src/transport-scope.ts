@@ -147,11 +147,24 @@ export function scopeAdapterRequests<T extends object>(adapter: T, methods: read
 }
 
 /** Forward cancellation all the way to Kit's HTTP fetch, including queued RPCs. */
-const claimAdmission = new AsyncLocalStorage<(copy: boolean) => void>();
-export function assertRpcAdmission(config: Parameters<RpcTransport>[0]) {
+const claimAdmission = new AsyncLocalStorage<{ admit: (copy: boolean) => void; until?: AbortSignal }>();
+/** A send's own first copy, not a copy of one already out (those go without a preflight, see `REBROADCAST_MS`). */
+function firstSend(config: Parameters<RpcTransport>[0]): boolean | null {
   const payload = config.payload as { method?: string; params?: [unknown, { skipPreflight?: unknown }?] };
-  // A copy of a send already out goes without a preflight (see `REBROADCAST_MS` in chain.ts).
-  if (payload.method === "sendTransaction") claimAdmission.getStore()?.(payload.params?.[1]?.skipPreflight === true);
+  return payload.method === "sendTransaction" ? payload.params?.[1]?.skipPreflight !== true : null;
+}
+export function assertRpcAdmission(config: Parameters<RpcTransport>[0]) {
+  const first = firstSend(config);
+  if (first !== null) claimAdmission.getStore()?.admit(!first);
+}
+/**
+ * The scope's last moment for a send's first copy (`admission`), for its wait
+ * for a turn at the connection's limit (0.1.24): a send that can no longer go
+ * in time stops waiting then, and its payer is free at once (review of
+ * 0.1.24). Not passed on with the call itself: once handed over, it is out.
+ */
+export function sendAdmissionSignal(config: Parameters<RpcTransport>[0]): AbortSignal | undefined {
+  return firstSend(config) === true ? claimAdmission.getStore()?.until : undefined;
 }
 export function scopedRpcTransport(base: RpcTransport): RpcTransport {
   return ((config: Parameters<RpcTransport>[0]) => listingRequest(async () => {
@@ -245,7 +258,7 @@ export function scopedSendTransport(base: Transport): Transport {
       const send = () => {
         beforeSend?.();
         const dispatch = () => base.sendAndConfirm(transaction, beforeSend);
-        return beforeSend || admission ? claimAdmission.run(admit, dispatch) : dispatch();
+        return beforeSend || admission ? claimAdmission.run({ admit, ...(admission && { until: admission }) }, dispatch) : dispatch();
       };
       if (context === undefined) return send();
       context.signal.throwIfAborted();

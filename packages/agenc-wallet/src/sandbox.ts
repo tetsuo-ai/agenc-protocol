@@ -641,8 +641,6 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     clientFor: (signer) => createMarketplaceClient({ transport: sending, signer }),
     sendSigned: (transaction) => sendThroughTransport(sending, transaction, decorated),
     readAccount: async (account) => readInfo(account)?.data ?? null,
-    // The local chain finalizes each transaction as it runs it.
-    readFinalizedAccount: async (account) => readInfo(account)?.data ?? null,
     readRawAccount: async (account) => {
       const info = readInfo(account);
       return info === null ? null : { data: info.data, owner: info.owner, lamports: info.lamports };
