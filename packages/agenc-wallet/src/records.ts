@@ -535,28 +535,36 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
     settledBy: source.settledBy ?? new Map(),
     settledFacts: source.settledFacts ?? new Map(),
   };
-  let known: { at: number; record: MarketRecord; coverage: string } | null = null;
+  let known: { at: number; record: MarketRecord; coverage: ReadonlySet<string> } | null = null;
   let reading: Promise<void> | null = null;
   let failedAt: number | null = null;
   let stale = false;
 
-  function due(coverage: string): boolean {
+  /**
+   * A record read for some services serves any of them: one service fewer on
+   * the list (taken off offer) is no reason to read it all again (0.1.23).
+   */
+  function covers(coverage: readonly string[]): boolean {
+    return known !== null && coverage.every((entry) => known!.coverage.has(entry));
+  }
+
+  function due(coverage: readonly string[]): boolean {
     if (stale) return true;
     if (failedAt !== null && now() - failedAt < RECORD_RETRY_MS) return false;
     if (known === null || now() - known.at >= RECORD_TTL_MS) return true;
-    return coverage !== known.coverage;
+    return !covers(coverage);
   }
 
   return {
     async read(rows, waitMs) {
       // The provider history scan uses the description hashes of the requested listings.
-      const coverage = rows.map((row) => `${row.providerAgent}:${row.listing}:${row.specHashHex}`).sort().join(",");
+      const coverage = rows.map((row) => `${row.providerAgent}:${row.listing}:${row.specHashHex}`);
       if (reading === null && due(coverage)) {
         stale = false;
         const asked = [...rows];
         reading = readMarketRecord(reader, asked).then(
           (record) => {
-            known = { at: now(), record, coverage };
+            known = { at: now(), record, coverage: new Set(coverage) };
             failedAt = null;
             // Jobs still to look up: the next read goes on with them.
             if (record.pending > 0) stale = true;
@@ -581,7 +589,7 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
         ]);
         clearTimeout(timer);
       }
-      const covered = known?.coverage === coverage;
+      const covered = covers(coverage);
       return { record: covered ? known!.record : null, reading: reading !== null || (!covered && failedAt === null) };
     },
     invalidate() {

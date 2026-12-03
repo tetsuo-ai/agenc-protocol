@@ -50,6 +50,7 @@ import { saveSellerOffer, type SellerEffect, type SellerDecision } from "./selle
 import { checkHireOperator, checkOperator } from "./payable-operator.js";
 import { fillCatalogTerms, reducesListingCapacity, resolveTerms, sameChainTerms, sellerProceeds, storedTerms } from "./seller-terms.js";
 import { sellerListingSpec } from "./seller-terms.js";
+import { readListingsNow } from "./listing-now.js";
 import { sameFundingLamports, sameServiceAdmission } from "./seller-funding-match.js";
 import { readServiceRehearsal } from "./service-rehearsal.js";
 import { fractionalQuoteUsd } from "./job-money.js";
@@ -825,6 +826,8 @@ export class AgencWallet {
       fillTerms: (rows) => fillCatalogTerms(this.#chain, rows),
       availability: row => readAvailability(this.#chain, row.listing, row.listingVersion),
       ownServices: (rows) => this.#ownServices(rows), context: (rows, rate) => this.#serviceContext(rows, RECORD_WAIT_MS, rate),
+      // The site's list can be minutes behind the chain (service-discovery.ts). The practice list is read from the chain.
+      ...(this.#chain.network === "mainnet" ? { listings: (addresses: Address[]) => readListingsNow(this.#chain, addresses) } : {}),
       publicNetwork: this.#chain.network === "mainnet", now: this.#now,
     });
     this.#records = createRecordKeeper(
