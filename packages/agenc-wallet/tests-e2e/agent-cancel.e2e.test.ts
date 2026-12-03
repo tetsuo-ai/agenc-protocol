@@ -5,10 +5,13 @@ import path from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { afterEach, expect, it } from "vitest";
+import type { Address } from "@solana/kit";
+import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from "@tetsuo-ai/marketplace-sdk";
 import { connectWallet, type WalletClient } from "../src/client/socket-client.js";
 import { runMarketTool } from "../src/client/tools.js";
+import { readProtocolConfig } from "../src/market.js";
 import { agentToken, serveWallet, type WalletServer } from "../src/server.js";
-import { REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
+import { eventually, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 
 let w: World | undefined;
 let server: WalletServer | undefined;
@@ -49,7 +52,9 @@ it("refuses an agent's cancel of a hire the main balance paid, and leaves it to 
   expect((await agent.call("jobs.get", { jobId: job.id })).job).toMatchObject({ status: "waiting", canRefund: false, approvalInMarket: true });
   expect((await owner.call("jobs.get", { jobId: job.id })).job.canRefund).toBe(true);
 
-  await expect(agent.call("jobs.refund", { jobId: job.id })).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringMatching(/Market/) });
+  // 0.1.23: what the refusal says follows the job. Nothing was delivered, so it says who may cancel it and where.
+  await expect(agent.call("jobs.refund", { jobId: job.id })).rejects.toMatchObject({ code: "NOT_ALLOWED",
+    message: "This hire was paid from the main balance, so only the owner can cancel it, in Market." });
   // The chat tool reaches the same refusal (a paired connection calls this table too).
   const tool = await runMarketTool(agent, a.id, "market_review", { job_id: job.id, action: "refund" });
   expect(tool.ok).toBe(false);
@@ -80,11 +85,44 @@ it("refuses an agent's cancel of a request the main balance paid", async () => {
   expect(await w.balance(a.address)).toBe(0n);
   const funded = await w.balance(wallet.mainAddress);
   expect((await agent.call("jobs.get", { jobId: job.id })).job.canRefund).toBe(false);
-  await expect(agent.call("jobs.refund", { jobId: job.id })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  await expect(agent.call("jobs.refund", { jobId: job.id })).rejects.toMatchObject({ code: "NOT_ALLOWED",
+    message: "This request was paid from the main balance, so only the owner can cancel it, in Market." });
   for (let n = 0; n < 3; n++) await wallet.tick();
   expect(await w.balance(wallet.mainAddress)).toBe(funded);
   expect((await owner.call("jobs.refund", { jobId: job.id })).job.status).toBe("refunded");
 });
+
+it("says the same for a request taken and given back with nothing delivered, and the owner's cancel still works (0.1.23, T9)", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const a = await wallet.createAgent("A");
+  const { agent, owner } = await serve(w, a.id);
+  const asked = await agent.call("market.post", { agentId: a.id, request: "Write a two-line poem about the sea.", reward: { usdCents: 50 } });
+  const job = await wallet.decideApproval(asked.approval!.id, true);
+  const task = (await wallet.getJob(job.id, true)).task as Address;
+  // Someone outside takes it, cannot do it, and gives it back: the request is open again and nothing was delivered.
+  const worker = await sandbox.market.fundedSigner();
+  const agentId = new Uint8Array(32).fill(91);
+  const { minAgentStake } = await readProtocolConfig(sandbox.chain);
+  const client = sandbox.chain.clientFor(worker);
+  await client.send([await facade.registerAgent({ authority: worker, agentId, capabilities: 1n, endpoint: "https://worker.test", metadataUri: null, stakeAmount: minAgentStake })]);
+  const [workerAgent] = await findAgentPda({ agentId });
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+  await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
+  await eventually(async () => { await wallet.tick(); return (await wallet.getJob(job.id, true)).status === "working"; });
+  sandbox.advanceClock(60);
+  await client.send([await facade.releaseClaim({ task, worker: workerAgent, creator: wallet.mainAddress, authority: worker })]);
+  await eventually(async () => { await wallet.tick(); return (await wallet.getJob(job.id, true)).status === "waiting"; });
+  const funded = await w.balance(wallet.mainAddress);
+  const refused = await agent.call("jobs.refund", { jobId: job.id }).then(() => null, (error: unknown) => error);
+  expect(refused).toMatchObject({ code: "NOT_ALLOWED", message: "This request was paid from the main balance, so only the owner can cancel it, in Market." });
+  expect((refused as Error).message).not.toMatch(/delivery/);
+  expect(await w.balance(wallet.mainAddress)).toBe(funded);
+  const { job: cancelled } = await owner.call("jobs.refund", { jobId: job.id });
+  expect(cancelled.status).toBe("refunded");
+  expect(await w.balance(wallet.mainAddress)).toBeGreaterThan(funded);
+}, 60_000);
 
 it("does not let another agent reach the job at all", async () => {
   w = await startWorld();

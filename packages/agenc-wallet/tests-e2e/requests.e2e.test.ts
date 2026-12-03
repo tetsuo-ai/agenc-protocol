@@ -391,7 +391,9 @@ describe("posting a request", () => {
       return job.status === "delivered" ? job : null;
     });
     expect(delivered.canRefund).toBe(false);
-    await expect(wallet.refundJob(big.job.id, false, agent.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    // A delivery waits for review: the refusal says so (0.1.23 keeps these words only where there is one).
+    await expect(wallet.refundJob(big.job.id, false, agent.id)).rejects.toMatchObject({ code: "NOT_ALLOWED",
+      message: "Review the current delivery and confirm this decision in Market." });
     await expect(wallet.approveJob(big.job.id, 5, false, agent.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
     const paid = await confirmPayout(wallet, big.job.id, 5);
     expect(paid.status).toBe("paid");

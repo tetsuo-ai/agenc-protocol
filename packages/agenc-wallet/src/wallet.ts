@@ -5693,6 +5693,23 @@ export class AgencWallet {
     return new WalletError(owner ? "APPROVAL_REQUIRED" : "NOT_ALLOWED", "Review the current delivery and confirm this decision in Market.");
   }
 
+  /**
+   * An agent's cancel of a job the main balance paid: only the owner cancels it, in Market. Its words follow the job
+   * (0.1.23: a request taken and given back, with nothing delivered, read "Review the current delivery"): a delivery
+   * waiting for review is said as one, and anything else as what it is.
+   */
+  #ownerCancels(job: JobRecord): WalletError {
+    if (job.chainStatus === "pending_validation") return this.#reviewRequired(false);
+    if (job.outcome !== null || (job.phase !== "active" && job.phase !== "hired" && job.phase !== "needs_approval"))
+      return new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
+    if (job.chainStatus === "reject_frozen") return new WalletError("NOT_ALLOWED", isRequest(job)
+      ? "This delivery was already turned down. Its reward is on hold until it is reviewed."
+      : "This delivery was already turned down. Its price is on hold until it is reviewed.");
+    return new WalletError("NOT_ALLOWED", isRequest(job)
+      ? "This request was paid from the main balance, so only the owner can cancel it, in Market."
+      : "This hire was paid from the main balance, so only the owner can cancel it, in Market.");
+  }
+
   async #quoteReview(job: JobRecord, provider: Address, rate: number | null) {
     const agent = job.payer === "main" ? null : this.#agentRecord(job.agentId);
     return quoteReview(this.#chain, job.id, job.task as Address, provider, job.role === "buying", rate, {
@@ -6199,12 +6216,12 @@ export class AgencWallet {
     }
     // An agent cancels only what it paid for itself. A job the main balance
     // paid is the owner's purchase: the main key never signs for an agent.
-    if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
+    if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#ownerCancels(initial);
     await this.#advance(jobId, false, true);
     await this.#lock(`job:${jobId}`, async () => {
       const job = this.#jobRecord(jobId);
       // The payer is fixed at approval; checked again where the key is chosen.
-      if (!isOwner && job.payer !== "agent") throw this.#reviewRequired(false);
+      if (!isOwner && job.payer !== "agent") throw this.#ownerCancels(job);
       if (job.outcome === "refunded") return;
       if (job.phase !== "active" && job.phase !== "hired") {
         throw new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
