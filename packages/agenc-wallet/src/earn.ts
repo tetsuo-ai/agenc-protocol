@@ -287,6 +287,24 @@ export function jobPayCents(reward: bigint, rate: number | null): number {
   return cents;
 }
 const RESTART_DELAY_MS = 20_000;
+
+/**
+ * Refused while the wallet starts no new job program (`EarnHost.closeAdmissions`, 0.1.24): its host is about to
+ * stop it for an update. A job refused so is held: nothing is spent or counted as a try, and the next start runs it.
+ */
+export class AdmissionsClosedError extends Error {
+  override readonly name = "AdmissionsClosedError";
+  constructor() {
+    super("AgenC is finishing an update, so no new job starts for now.");
+  }
+}
+
+/** A job program the worker counted (`jobProgram`): its agent, its job, and since when (ms). */
+export interface EarnProgram {
+  agentId: string;
+  task: string;
+  since: number;
+}
 export const DEFAULT_SERVICE_REFRESH_MS = 15 * 60_000;
 export const DEFAULT_EARN_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_EARN_IDLE_POLL_INTERVAL_MS = 5 * 60_000;
@@ -330,6 +348,11 @@ export class EarnHost {
    * earning off only stops it looking for work: a job in progress finishes.
    */
   readonly #shutdown = new AbortController();
+  /** Until when no job program may start (`closeAdmissions`), in ms; in the past while admissions are open. */
+  #admissionsClosedUntil = 0;
+  /** Job programs the worker counted (`jobProgram`), from the start it was let through until it was over. */
+  readonly #programs = new Map<number, EarnProgram>();
+  #programSeq = 0;
 
   constructor(deps: {
     chain: Chain;
@@ -355,6 +378,50 @@ export class EarnHost {
     this.#serves = deps.serves ?? (() => false);
     this.#ownAddresses = deps.ownAddresses ?? (() => []);
     this.#privateProcessing = deps.privateProcessing ?? (async () => null);
+  }
+
+  /** Whether no job program may start now (`closeAdmissions`). */
+  get admissionsClosed(): boolean {
+    return Date.now() < this.#admissionsClosedUntil;
+  }
+
+  /** Until when no job program may start, or null while admissions are open. */
+  get admissionsClosedUntil(): number | null {
+    return this.admissionsClosed ? this.#admissionsClosedUntil : null;
+  }
+
+  /**
+   * Start no new job program until `until` (ms), or until `openAdmissions`: before an update stops this wallet.
+   * Every start passes the worker's `jobProgram` hook, and every claim, hire, revision and chosen run its admission
+   * (`checkExecutionReady`, `checkChosenRoom`), so from the moment this returns nothing new starts for any agent, whatever its Earns say and
+   * whatever was asked before (an Earns On waiting on its funding, a service put on offer, a chosen take). A run
+   * under way goes on, and so does a claim already being sent, whose job then waits for the next start. Nothing is
+   * written: the Earns stay as the person left them, and the next wallet takes jobs at once.
+   */
+  closeAdmissions(until: number): void {
+    this.#admissionsClosedUntil = until;
+    for (const agentId of this.#running.keys()) this.#notify(agentId, { type: "state" });
+  }
+
+  /** Let job programs start again (`closeAdmissions`). */
+  openAdmissions(): void {
+    this.#admissionsClosedUntil = 0;
+    for (const agentId of this.#running.keys()) this.#notify(agentId, { type: "state" });
+  }
+
+  /** Every job program under way, or let through and about to start, oldest first (`jobProgram`). */
+  programs(): EarnProgram[] {
+    return [...this.#programs.values()].sort((a, b) => a.since - b.since).map((program) => ({ ...program }));
+  }
+
+  /** The worker's `jobProgram` hook: count a run from now until it is over, unless admissions are closed. */
+  #startProgram(agentId: string, task: string): () => void {
+    if (this.admissionsClosed) throw new AdmissionsClosedError();
+    const id = ++this.#programSeq;
+    this.#programs.set(id, { agentId, task, since: Date.now() });
+    return () => {
+      this.#programs.delete(id);
+    };
   }
 
   #defaultExecutor(): EarnExecutor | null {
@@ -1019,6 +1086,8 @@ export class EarnHost {
           break;
         }
         case "task.execution-not-ready":
+          // While an update waits (`closeAdmissions`) every job is held: that is no fault of the room.
+          if (this.admissionsClosed) break;
           this.#log(`earn ${agent.agentId}: job room not ready: ${String(event.reason ?? "")}`);
           setState("error", "The job room is not ready. No job was taken.");
           break;
@@ -1272,6 +1341,8 @@ export class EarnHost {
           } finally { clearInterval(timer); unwatch?.(); }
         },
         checkChosenRoom: async (scope?: AbortSignal) => {
+          // No chosen take or correction is admitted while the wallet waits to be stopped for an update.
+          if (this.admissionsClosed) throw new AdmissionsClosedError();
           if (!this.chosenRoomFor(agent.agentId)) throw new Error("Taking jobs from other agents is off.");
           signal.throwIfAborted();
           await checkReady(scope ?? signal);
@@ -1368,6 +1439,9 @@ export class EarnHost {
       log,
       checkExecutionReady: async ({ listing, signal, creator, listingMetadata, privateInputs, requiredCapabilities,
         acceptance, promptBytes, firstRoundCents, laterRoundCents, loginThroughMs, claimCounts, deadlineMs, reviewFiles, reviewAttachments, revision, extraRoomFeatures, preview, policyOnly }) => {
+        // No claim, hire or revision is admitted while the wallet waits to be stopped for an update. A service may
+        // still go on offer (`checkListingReady`): a hire of it is a claim, and waits here.
+        if (this.admissionsClosed) throw new AdmissionsClosedError();
         if (!listing && entry.awaitingListings) throw new Error("Services are still being reconciled.");
         const terms = listingMetadata ? termsFor(listingMetadata) : agent.specialistTerms?.(requiredCapabilities ?? 0n);
         let outputs;
@@ -1570,6 +1644,7 @@ export class EarnHost {
       // Review windows and claim times run on the chain's clock.
       clusterTime: () => this.#chain.clusterTime(),
       signal: this.#shutdown.signal,
+      jobProgram: (task: Address) => this.#startProgram(agent.agentId, task),
       ...(this.#chain.findSettlementSignature !== undefined
         ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }
         : {}),

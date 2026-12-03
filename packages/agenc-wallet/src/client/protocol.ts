@@ -283,6 +283,22 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     result: { activity: ActivityView[] };
   };
 
+  /**
+   * Owner only ("admissions-v1", 0.1.24). Start no new job program for any agent until `untilMs` (ms since the
+   * epoch, within the next two hours) or `admissions.open`: no claim, revision, service hire, chosen take or
+   * correction, or manual start, whatever the agents' Earns say, an Earns On waiting on its funding included.
+   * Runs under way go on. Nothing is written: the next wallet takes jobs as the Earns say. Answers as
+   * `admissions.status` does, read after the close.
+   */
+  "admissions.close": { params: { untilMs: number }; result: import("./types.js").AdmissionsView };
+  /** Owner only. Let job programs start again. */
+  "admissions.open": { params: Record<string, never>; result: import("./types.js").AdmissionsView };
+  /**
+   * Owner only, with no chain read. Whether admissions are closed, which job programs run or are about to start
+   * (what stopping the wallet now would cut off), and which claims wait with none.
+   */
+  "admissions.status": { params: Record<string, never>; result: import("./types.js").AdmissionsView };
+
   /** Switch taking jobs on or off. Off replies while an existing job is still finishing. */
   "earn.set": {
     params: { agentId: string; enabled: boolean; minPayCents?: number; fundingQuoteId?: string };

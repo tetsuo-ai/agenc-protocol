@@ -77,6 +77,7 @@ import {
 import { childHireActions } from "./child-hire-store.js";
 import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
+import type { AdmissionsHeldClaim, AdmissionsView } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
@@ -363,6 +364,8 @@ function isDrawing(text: string): boolean {
 }
 
 const BALANCE_CACHE_MS = 4_000;
+/** The longest `closeAdmissions` may hold new job programs back: an update that waits longer gives up and opens them. */
+const ADMISSIONS_LONGEST_CLOSE_MS = 2 * 60 * 60_000;
 /**
  * How long after a job gives money back to the main balance a read of that
  * balance may still be from before: a connection can lag a little. Only a
@@ -6750,6 +6753,8 @@ export class AgencWallet {
 
   async startManualWork(agentId: string, fundingQuoteId: string) {
     if (!fundingQuoteId || !this.#earn.chosenRoomFor(agentId)) throw new WalletError("NOT_AVAILABLE", "Review the job room and its exact funding quote.");
+    if (this.#earn.admissionsClosed)
+      throw new WalletError("NOT_AVAILABLE", "AgenC is finishing an update. Start the worker again in a moment.", { retryable: true });
     this.#checkBusinessConsent();
     return this.#lock(`seller-confirm:${agentId}`, async () => {
       const saved = this.#store.state.setupQuotes?.[fundingQuoteId];
@@ -7813,8 +7818,69 @@ export class AgencWallet {
     return { ...saved, listing: offer?.listing ?? null, stage: offer?.status ?? "problem", error: offer?.error ?? null };
   }
 
+  // ------------------------------------------------------------- admissions (0.1.24)
+
+  /**
+   * Owner only. Start no new job program for any agent until `untilMs` (ms since the epoch, within the next two
+   * hours) or `openAdmissions`: no claim, revision, service hire, chosen take or correction, or manual start,
+   * whatever the agents' Earns say, an Earns On still waiting on its funding included (`EarnHost.closeAdmissions`).
+   * Runs under way go on. Its host stops this wallet for an update once none runs (`admissions`). Nothing is
+   * written: the Earns stay as the person left them, and the next wallet takes jobs as they say.
+   */
+  closeAdmissions(untilMs: unknown): AdmissionsView {
+    const now = Date.now();
+    if (typeof untilMs !== "number" || !Number.isSafeInteger(untilMs) || untilMs <= now || untilMs > now + ADMISSIONS_LONGEST_CLOSE_MS)
+      throw new WalletError("BAD_REQUEST", "Say until when no new job may start, within the next two hours.");
+    this.#earn.closeAdmissions(untilMs);
+    this.#log(`admissions: closed until ${new Date(untilMs).toISOString()}`);
+    this.#emit({ type: "overview" });
+    return this.admissions();
+  }
+
+  /** Owner only. Let job programs start again (`closeAdmissions`). */
+  openAdmissions(): AdmissionsView {
+    if (this.#earn.admissionsClosed) this.#log("admissions: open");
+    this.#earn.openAdmissions();
+    this.#emit({ type: "overview" });
+    return this.admissions();
+  }
+
+  /**
+   * Owner only, and cheap: no chain read. Whether admissions are closed; every job program under way, or let
+   * through and about to start, which stopping this wallet would cut off (counted where the worker starts each,
+   * `jobProgram`); and every claim no program works on now, each waiting for something else (a room result for the
+   * person's Submit, a job stopped for the person, a step on its way to the network, its turn), which the next
+   * wallet picks up from the journal.
+   */
+  admissions(): AdmissionsView {
+    const name = (agentId: string): string => this.#store.state.agents[agentId]?.name ?? "";
+    const claims = new Map<string, ReturnType<typeof loadWorkerState>["openClaim"]>();
+    for (const agentId of Object.keys(this.#store.state.agents)) {
+      try { claims.set(agentId, loadWorkerState(this.#earn.stateDir(agentId)).openClaim); }
+      catch { /* no journal (never took a job), or one the worker cannot read either: nothing runs from it */ }
+    }
+    const title = (agentId: string, task: string): string | null => {
+      const claim = claims.get(agentId);
+      return claim?.task === task ? claim.title ?? null : null;
+    };
+    const running = this.#earn.programs().map(({ agentId, task, since }) => ({ agentId, agentName: name(agentId), task, title: title(agentId, task), since }));
+    const held: AdmissionsHeldClaim[] = [];
+    for (const [agentId, claim] of claims) {
+      if (!claim || running.some((program) => program.agentId === agentId && program.task === claim.task)) continue;
+      const reason: AdmissionsHeldClaim["reason"] = pendingChosenSend(claim) !== null ? "sending"
+        : claim.ownerDecision === true ? "owner"
+        : claim.chosen === true && claim.phase === "executed" && claim.execution !== undefined ? "result-ready"
+        : "waiting";
+      held.push({ agentId, agentName: name(agentId), task: claim.task, title: claim.title ?? null, reason });
+    }
+    return { closedUntil: this.#earn.admissionsClosedUntil, running, held };
+  }
+
   async setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string): Promise<AgentView> {
     if (enabled) this.#checkBusinessConsent();
+    // Before an update (`closeAdmissions`) nothing new may start, so no Earns are switched on either.
+    if (enabled && this.#earn.admissionsClosed)
+      throw new WalletError("NOT_AVAILABLE", "AgenC is finishing an update. Switch Earns on again in a moment.", { retryable: true });
     const apply = () => this.#setEarn(agentId, enabled, minPayCents, fundingQuoteId);
     return this.#lock(`seller-confirm:${agentId}`, apply);
   }
