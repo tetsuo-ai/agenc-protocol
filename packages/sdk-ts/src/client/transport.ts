@@ -180,9 +180,11 @@ export interface RpcTransportConfig {
    * the transaction still lands at most once, and a copy that a node or a
    * leader dropped gets another chance before its blockhash runs out. Each
    * copy passes the same `beforeSend` admission as the first; once that
-   * refuses, no more copies are sent. A copy that fails is not an error: the
-   * first one is already out, and confirmation goes on. Unset: never (the
-   * RPC node's own retry policy applies).
+   * refuses, no more copies are sent. Copies are best effort: one at a time,
+   * never awaited by the confirmation polls, each request abandoned after
+   * the interval or the confirmation deadline, whichever comes first, and a
+   * copy that fails is not an error (the first one is already out). Unset:
+   * never (the RPC node's own retry policy applies).
    */
   rebroadcastIntervalMs?: number;
 }
@@ -655,23 +657,35 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
       const copyEveryMs = rebroadcastIntervalMs ?? 0;
       let copies = copyEveryMs > 0;
       let copiedAt = Date.now();
-      const sendCopy = async () => {
+      let copying = false;
+      // Best effort: never awaited by the polls, one at a time, and given up
+      // after the interval or the confirmation deadline, whichever is sooner.
+      const sendCopy = () => {
+        const wait = Math.min(copyEveryMs, deadline - Date.now());
+        if (copying || wait <= 0) return;
         try {
           beforeSend?.();
         } catch {
           copies = false;
           return;
         }
+        copying = true;
+        let request: Promise<unknown>;
         try {
-          await rpc
+          request = rpc
             .sendTransaction(wireTransaction, {
               encoding: "base64",
               skipPreflight: true,
             })
-            .send();
-        } catch {
-          // The first copy is already out; confirmation goes on regardless.
+            .send({ abortSignal: AbortSignal.timeout(wait) });
+        } catch (error) {
+          request = Promise.reject(error);
         }
+        // The first copy is already out; confirmation goes on regardless.
+        void request.then(
+          () => { copying = false; },
+          () => { copying = false; },
+        );
       };
       try {
         for (;;) {
@@ -686,7 +700,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
               Date.now() - copiedAt >= copyEveryMs
             ) {
               copiedAt = Date.now();
-              await sendCopy();
+              sendCopy();
             }
             if (epochInfo.blockHeight > lastValidBlockHeight) {
               // The height view says expired, but the status view may simply

@@ -1,6 +1,7 @@
 import {
   isTransactionModifyingSigner,
   isTransactionPartialSigner,
+  type Transaction,
   type TransactionModifyingSigner,
   type TransactionPartialSigner,
   type TransactionSigner,
@@ -8,6 +9,21 @@ import {
 
 /** A signer that awaits its own preflight must recheck just before signing. */
 export const signerChecksAdmission = Symbol.for("@tetsuo-ai/marketplace-sdk/signer-checks-admission");
+
+/**
+ * A signer that checks a transaction against the chain (a simulation, a read)
+ * before it signs can do it before the transaction's blockhash is read: the
+ * client first hands it the same transaction with a placeholder lifetime,
+ * never signed or sent, then reads the blockhash, so those calls never age it.
+ * The signer still gets the transaction to sign as before, and may skip what
+ * the earlier check already covered.
+ */
+export const signerChecksBeforeBlockhash = Symbol.for("@tetsuo-ai/marketplace-sdk/signer-checks-before-blockhash");
+
+/** A signer with checks of its own to run before the blockhash is read. */
+export interface BlockhashFreeChecks {
+  [signerChecksBeforeBlockhash](transaction: Transaction): Promise<void>;
+}
 const admission = Symbol.for("@tetsuo-ai/marketplace-sdk/signing-admission");
 export function recheckSigningAdmission(options: unknown): void {
   (options as { [admission]?: () => void } | undefined)?.[admission]?.();

@@ -25,6 +25,7 @@ import {
   type Address,
   type Instruction,
   type KeyPairSigner,
+  type Transaction,
   type TransactionSigner,
 } from "@solana/kit";
 import {
@@ -45,6 +46,7 @@ import {
   type SignedTransaction,
   type Transport,
 } from "../src/client/index.js";
+import { signerChecksBeforeBlockhash } from "../src/client/admitted-signers.js";
 import {
   AGENC_COORDINATION_ERROR__AGENT_ALREADY_REGISTERED,
   AGENC_COORDINATION_ERROR__AGENT_NOT_FOUND,
@@ -1629,6 +1631,36 @@ describe("createRpcTransport (polling path, no subscriptions)", () => {
     expect(refusing).toHaveLength(1);
   });
 
+  it("never holds confirmation up behind a copy, and gives a copy up after its interval", async () => {
+    // Review of 0.1.24: a copy queued behind a busy connection blocked the next status poll.
+    const aborted: string[] = [];
+    let polls = 0;
+    const rpc = {
+      sendTransaction: (_wire: string, config: Record<string, unknown>) => ({
+        send: (options?: { abortSignal?: AbortSignal }) =>
+          config.skipPreflight
+            ? new Promise((_resolve, reject) => {
+                options?.abortSignal?.addEventListener("abort", () => {
+                  aborted.push("copy");
+                  reject(options.abortSignal!.reason);
+                });
+              })
+            : Promise.resolve("sig"),
+      }),
+      getSignatureStatuses: () => thunk({ value: [++polls > 30 ? { confirmationStatus: "confirmed", err: null } : null] }),
+      getEpochInfo: () => thunk({ blockHeight: 50n }),
+    } as unknown as RpcTransportRpc;
+    const transport = createRpcTransport({ rpc, pollIntervalMs: 1, rebroadcastIntervalMs: 5, timeoutMs: 5_000 });
+    const started = Date.now();
+    const result = await transport.sendAndConfirm(await signedDummyTx(await generateKeyPairSigner()));
+    expect(result.signature).toBeTruthy();
+    // The polls went on while a copy hung: thirty of them, far fewer milliseconds than hanging copies would take.
+    expect(polls).toBe(31);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(aborted.length).toBeGreaterThan(0);
+  });
+
   it("sends no copy unless asked", async () => {
     const sends: unknown[] = [];
     let polls = 0;
@@ -1642,6 +1674,71 @@ describe("createRpcTransport (polling path, no subscriptions)", () => {
     });
     await transport.sendAndConfirm(await signedDummyTx(await generateKeyPairSigner()));
     expect(sends).toHaveLength(1);
+  });
+});
+
+describe("a signer's own chain checks run before the blockhash is read", () => {
+  it("hands such a signer the same message with a placeholder lifetime first, then signs on the fresh blockhash", async () => {
+    // 0.1.24 review: a signer's simulation after the blockhash was read aged it (a paused connection recreated the
+    // first-Submit failure).
+    const steps: string[] = [];
+    const base = await generateKeyPairSigner();
+    let checked: Transaction | undefined;
+    const signer = {
+      ...base,
+      async [signerChecksBeforeBlockhash](transaction: Transaction) {
+        steps.push("check");
+        checked = transaction;
+      },
+      async signTransactions(transactions: readonly Transaction[], config?: unknown) {
+        steps.push("sign");
+        return base.signTransactions(transactions as never, config as never);
+      },
+    } as unknown as TransactionSigner;
+    const capture = fakeTransport();
+    const transport: Transport = {
+      ...capture,
+      async getLatestBlockhash() {
+        steps.push("blockhash");
+        return capture.getLatestBlockhash();
+      },
+      async sendAndConfirm(tx, guard) {
+        steps.push("send");
+        return capture.sendAndConfirm(tx, guard);
+      },
+    };
+    const client = createMarketplaceClient({ transport, signer });
+    await client.send([DUMMY_IX]);
+    expect(steps).toEqual(["check", "blockhash", "sign", "send"]);
+    const placeholder = getCompiledTransactionMessageDecoder().decode(checked!.messageBytes);
+    const sent = getCompiledTransactionMessageDecoder().decode(capture.captured[0]!.messageBytes);
+    expect(placeholder.lifetimeToken).toBe("11111111111111111111111111111111");
+    expect(sent.lifetimeToken).not.toBe(placeholder.lifetimeToken);
+    // The same message otherwise, unsigned.
+    expect({ ...placeholder, lifetimeToken: null }).toEqual({ ...sent, lifetimeToken: null });
+    expect(Object.values(checked!.signatures).every((value) => value === null)).toBe(true);
+  });
+
+  it("sends nothing when such a check refuses, and reads no blockhash", async () => {
+    const base = await generateKeyPairSigner();
+    const signer = {
+      ...base,
+      async [signerChecksBeforeBlockhash]() {
+        throw new Error("This transaction would use SOL reserved for another job.");
+      },
+    } as unknown as TransactionSigner;
+    let blockhashes = 0;
+    const capture = fakeTransport();
+    const client = createMarketplaceClient({
+      transport: { ...capture, async getLatestBlockhash() { blockhashes += 1; return capture.getLatestBlockhash(); } },
+      signer,
+    });
+    const failure = await client.send([DUMMY_IX]).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AgencError);
+    expect((failure as AgencError).signature).toBeNull();
+    expect((failure as AgencError).message).toContain("reserved for another job");
+    expect(blockhashes).toBe(0);
+    expect(capture.sendCalls()).toBe(0);
   });
 });
 
