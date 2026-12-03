@@ -449,16 +449,20 @@ it("pins the actual Codex executor and prices mandatory tool and final turns bef
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
     const ctx=seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
-    const job={acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})],creator:"buyer" as never,task:"task" as never,firstRoundCents:78,promptBytes:20};
+    // A plan call is priced from its request's bytes: the 20-byte job plus the 4 KiB envelope and the route's margin,
+    // and the plan's 8,192-token answer ceiling, at the reviewed rate: 4.18 cents, then 8.71 for the tool and final turns.
+    const job={acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})],creator:"buyer" as never,task:"task" as never,firstRoundCents:5,promptBytes:20};
     const acceptance=[outputAgreementCriterion({allowTextOnly:false,requiredFiles:["answer.txt"]})];
     await expect(ctx.checkExecutionReady!({...job,acceptance})).rejects.toMatchObject({name:"ExecutorBudgetError"});
-    await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:155})).rejects.toThrow(/allowance/);
+    await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:8})).rejects.toThrow(/allowance/);
     expect(check).not.toHaveBeenCalled();
-    await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:156})).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:9})).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({...job,firstRoundCents:4})).rejects.toThrow(/allowance/);
     await expect(ctx.checkExecutionReady!(job)).resolves.toBeTypeOf("function");
     expect(ctx.executorIdentity!()).toBe("codex-plan");
-    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:600001,calls:2})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
-    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:600000,calls:63})})).resolves.toBeTypeOf("function");
+    // The text turn holds 14,832 tokens of the claim's million.
+    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:985_169,calls:2})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
+    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:985_168,calls:63})})).resolves.toBeTypeOf("function");
     await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:0,calls:64})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
     agent="codex-api";
     expect(ctx.executorIdentity!()).toBe("codex-api");
@@ -474,9 +478,12 @@ it("uses the offer's first-round money at activation and availability", async ()
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
     (seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext).log({event:"watch.started"});
-    for(const modelBudgetCents of [20,78]) {
+    // Two fifths are held for revisions: a 6-cent offer leaves 4 cents for the first plan turn, which needs 5.
+    for(const modelBudgetCents of [2,6]) {
       await expect(earn.checkListingReady("seller",undefined,{modelCapCents:modelBudgetCents})).rejects.toMatchObject({name:"ExecutorBudgetError"});
     }
+    await expect(earn.checkListingReady("seller",undefined,{modelCapCents:7})).resolves.toBeTypeOf("function");
+    expect(check).toHaveBeenLastCalledWith(expect.objectContaining({admission:expect.objectContaining({firstRoundCents:5})}));
     await expect(earn.checkListingReady("seller",undefined,{modelCapCents:200})).resolves.toBeTypeOf("function");
     expect(check).toHaveBeenCalledWith(expect.objectContaining({admission:expect.objectContaining({firstRoundCents:120})}));
   } finally {await earn.stopAll();}
