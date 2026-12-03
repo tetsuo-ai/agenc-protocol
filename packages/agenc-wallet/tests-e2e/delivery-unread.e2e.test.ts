@@ -82,3 +82,102 @@ it("says why an outside worker's delivery cannot be read, in the job, its whole 
   expect(shown.result).toMatchObject({ text: "A cat on a mat in the sun\nSaid naps are the best kind of fun", verified: true });
   expect(shown.deliveryUnread).toBeUndefined();
 }, 60_000);
+
+// 0.1.23: the review deadline of such a delivery would pay its worker for nothing. Near the end of its review time,
+// while the wallet runs, it is sent back once with a plain public note, for one network fee; never one that can be
+// read, nor one only unreachable for now (it may be read in time), nor twice.
+const UNREAD_NOTE = "Nothing was uploaded for this delivery, only its fingerprint. Upload it to be paid.";
+const UNREAD_NOTICE = "Asked for changes by itself: nothing was uploaded for this delivery, only its fingerprint, and it was about to be paid.";
+
+/** A request posted from the main balance, taken by a worker from outside that records only its delivery's fingerprint. */
+async function fingerprintOnly(world: World, reviewWindowSecs: number, published: boolean) {
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({ request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs });
+  const posted = await wallet.decideApproval(approval!.id, true);
+  const task = posted.task as Address;
+  const worker = await sandbox.market.fundedSigner();
+  const agentId = new Uint8Array(32).fill(78);
+  const { minAgentStake } = await readProtocolConfig(sandbox.chain);
+  const client = sandbox.chain.clientFor(worker);
+  await client.send([await facade.registerAgent({ authority: worker, agentId, capabilities: 1n, endpoint: "https://outside.test", metadataUri: null, stakeAmount: minAgentStake })]);
+  const [workerAgent] = await findAgentPda({ agentId });
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+  await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
+  const couplet = new TextEncoder().encode("The moon leans close to hear the sea\nAnd hums along in silver key");
+  const proof = createHash("sha256").update(couplet).digest();
+  if (published) {
+    const uploader = sandbox.services.resultUploader(worker)!;
+    await uploader.fetch(uploader.url, { method: "POST", body: couplet });
+  }
+  const resultData = new Uint8Array(64);
+  resultData.set(new TextEncoder().encode(proof.toString("hex")));
+  sandbox.advanceClock(60);
+  await client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: proof, resultData })]);
+  const delivered = await eventually(async () => {
+    await wallet.tick();
+    const job = await wallet.getJob(posted.id, true);
+    return job.status === "delivered" && (job.result || job.deliveryUnread) ? job : null;
+  });
+  return { delivered, balances: () => Promise.all([wallet.mainAddress, worker.address].map(world.balance)) };
+}
+
+it.each(["unpublished", "readable", "unreachable"] as const)("asks for changes by itself once, near the end of its review time, only for a delivery nothing can be read for (%s)", async kind => {
+  w = await startWorld(kind !== "unreachable" ? {} : { services: base => ({ ...base,
+    fetchResult(input) {
+      input.onMiss?.("unreachable");
+      return Promise.resolve(null);
+    } }) });
+  const { wallet, sandbox } = w;
+  const { delivered, balances } = await fingerprintOnly(w, 3 * 3600, kind === "readable");
+  expect(delivered.deliveryUnread).toBe(kind === "readable" ? undefined : kind);
+  const before = await balances();
+
+  // Hours before its end, nothing is sent: the provider may still publish it, and the person may still decide.
+  await wallet.tick();
+  expect((await wallet.getJob(delivered.id, true)).status).toBe("delivered");
+  expect(await balances()).toEqual(before);
+
+  // Less than two hours left.
+  sandbox.advanceClock(delivered.autoApproveAt! / 1000 - await sandbox.chain.clusterTime() - (2 * 3600 - 60));
+  await wallet.tick();
+  await wallet.tick();
+  const watched = await wallet.getJob(delivered.id, true);
+  if (kind !== "unpublished") {
+    expect(watched.status).toBe("delivered");
+    expect(watched.requiredFileNotice).toBeUndefined();
+    expect(await balances()).toEqual(before);
+    return;
+  }
+  expect(watched).toMatchObject({ status: "changes_requested", requiredFileNotice: UNREAD_NOTICE, autoApproveAt: null });
+  const record = await wallet.reviewRecord(delivered.id);
+  expect(record.entries.filter(entry => entry.action === "change")).toEqual([expect.objectContaining({ note: UNREAD_NOTE })]);
+  expect(await balances()).toEqual([before[0]! - sandbox.chain.transferFeeLamports, before[1]]);
+  expect((await wallet.listActivity()).filter(item => item.text === UNREAD_NOTICE)).toHaveLength(1);
+
+  // Once: past the deadline it would have paid by, nothing more is sent and nothing is paid.
+  sandbox.advanceClock(2 * 3600);
+  await wallet.tick();
+  await wallet.tick();
+  expect((await wallet.getJob(delivered.id, true)).status).toBe("changes_requested");
+  expect(await balances()).toEqual([before[0]! - sandbox.chain.transferFeeLamports, before[1]]);
+  expect((await wallet.listActivity()).filter(item => item.text === UNREAD_NOTICE)).toHaveLength(1);
+}, 90_000);
+
+// A review time shorter than the margin: a delivery recorded a moment ago may still be on its way, so it is sent back
+// only once it stayed unreadable a while.
+it("gives a delivery recorded a moment ago a while to be published before asking for changes by itself", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const { delivered, balances } = await fingerprintOnly(w, 30 * 60, false);
+  const before = await balances();
+  await wallet.tick();
+  await wallet.tick();
+  expect((await wallet.getJob(delivered.id, true)).status).toBe("delivered");
+  expect(await balances()).toEqual(before);
+  sandbox.advanceClock(11 * 60);
+  await wallet.tick();
+  await wallet.tick();
+  expect(await wallet.getJob(delivered.id, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: UNREAD_NOTICE });
+  expect(await balances()).toEqual([before[0]! - sandbox.chain.transferFeeLamports, before[1]]);
+}, 90_000);
