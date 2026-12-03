@@ -335,6 +335,13 @@ const RESUME_MARGIN = 0.02;
  * the list is read again.
  */
 const RECORD_WAIT_MS = 4_000;
+/**
+ * How long a terms read (`jobs.reviewRecord` with `termsOnly`) waits for a decision's costs: the quote
+ * and, for a payment, the check of its required files. A quote is about 13 Solana calls, and AgenC's
+ * connection takes about 1.5 a second (`rpc-limit.ts`), so its old 3 s never finished on mainnet and
+ * no turn-down, change request, dispute or payment could be confirmed from Market (0.1.22 K).
+ */
+const REVIEW_TERMS_MS = 40_000;
 /** How long the marketplace's fee rate is used before it is read again. */
 const FEE_RATE_TTL_MS = 10 * 60_000;
 /** After the fee rate could not be read, how long before it is tried again. */
@@ -484,6 +491,8 @@ export interface WalletConfig {
   rateWindowMs?: number;
   /** Deadline per listing transport request or confirmation wait. Default 30 seconds. */
   listingTimeoutMs?: number;
+  /** How long a terms read (`jobs.reviewRecord` with `termsOnly`) waits for a decision's costs. Default 40 seconds. */
+  reviewTermsMs?: number;
   /**
    * The owner-only folder of the wallet's own socket. A private job's per-run exchange socket and token file are
    * made there, so whatever keeps other programs away from the wallet's socket keeps them away from these too.
@@ -5724,12 +5733,16 @@ export class AgencWallet {
     if (!task || !provider) return { entries: [], historyAvailable: !task, termsAvailable: !task, resubmitBy: null, quote: null, draft: null };
     const [claim] = await findClaimPda({ task, bidder: provider });
     const rate = await reviewRead(this.#displayRate());
+    // A terms read waits for the costs as long as the connection needs (REVIEW_TERMS_MS), still bounded;
+    // the record with its history keeps the short bounds, so a slow read never holds the history up.
+    const termsBy = options.termsOnly ? Date.now() + (this.#config.reviewTermsMs ?? REVIEW_TERMS_MS) : null;
+    const termsWait = () => termsBy === null ? undefined : Math.max(1_000, termsBy - Date.now());
     const [terms, history] = await Promise.all([
-      reviewRead(this.#quoteReview(job, provider, rate)),
+      reviewRead(this.#quoteReview(job, provider, rate), termsWait()),
       options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), 6000),
     ]);
     const quote = terms?.quote ?? null;
-    const missing = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId)) : undefined;
+    const missing = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId), termsWait()) : undefined;
     if (quote && missing !== undefined) {
       quote.canPay = missing !== null && missing.length === 0;
       if (missing !== null) quote.missingRequiredFiles = missing;
