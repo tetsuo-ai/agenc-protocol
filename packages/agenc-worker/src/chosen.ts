@@ -137,7 +137,9 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     return cached && (cached.retryable ? refused("room", cached.reason) : refused("expired"));
   };
   try {
-    if (loadState(ctx.stateDir).failedJobs.some(job => job.task === task && job.cause === "released")) return refused("released");
+    // Given back by hand, or by the worker when the job could not run here (its AI model's key, credits or login).
+    if (loadState(ctx.stateDir).failedJobs.some(job => job.task === task &&
+      (job.cause === "released" || (job.cause === "attempts" && job.claimReleased)))) return refused("released");
     if (ctx.localExecutorReady?.() === false) return refused("unavailable");
     const refusal = roomRefusal();
     if (refusal) return refusal;

@@ -45,6 +45,7 @@ import {
   runUp,
   runExecutor,
   runUpkeep,
+  SELLER_SETUP_FAILURE,
   type ExecutorMode,
   type UpkeepMemory,
   type WorkerAgent,
@@ -239,6 +240,12 @@ export interface EarnedJob {
   listing: string | null;
   /** Set when the job was given up. */
   failure: EarnFailure | null;
+  /**
+   * A chosen job the worker stopped on (its program could not run it, or it
+   * kept failing) and will not try again: its claim is still held and waits
+   * for the owner to give it back (`ownerDecision`). Absent for any other job.
+   */
+  stopped?: { reason: string; attempts: number; revision: boolean };
 }
 
 export type EarnNotice =
@@ -661,6 +668,9 @@ export class EarnHost {
       const claim = state.openClaim;
       const evidence = this.#jobEvidence(agentId, claim);
       const reward = claim.execution?.rewardAmount ?? claim.submission?.rewardAmount;
+      // The worker stopped on this chosen job and hands its claim to the owner: nothing works on it now.
+      const stopped = claim.chosen === true && claim.ownerDecision === true && claim.lastFailure !== undefined &&
+        claim.execution === undefined && claim.submission === undefined;
       jobs.push({
         task: claim.task,
         rewardLamports: reward === undefined ? 0n : BigInt(reward),
@@ -678,6 +688,8 @@ export class EarnHost {
         title: claim.title ?? null,
         listing: claim.listing ?? null,
         failure: null,
+        ...(stopped && { stopped: { reason: claim.lastFailure!, attempts: claim.failures ?? 0,
+          revision: claim.revisionSubmissionCount !== undefined } }),
       });
     }
     for (const record of state.submissions) {
@@ -1019,6 +1031,14 @@ export class EarnHost {
           setState("watching");
           break;
         }
+        case "task.owner-decision":
+          // A chosen job the worker stopped on: its claim stays, for the owner to give back (0.1.22 B2).
+          this.#log(
+            `earn ${agent.agentId}: kept ${String(event.task)} for the owner (${String(event.cause)}): ${String(event.reason ?? "")}`,
+          );
+          if (typeof event.task === "string") this.#notify(agent.agentId, { type: "job-changed", task: event.task });
+          setState("watching");
+          break;
         case "worker.paused":
           this.#log(`earn ${agent.agentId}: stopped taking jobs: ${String(event.reason ?? "")}`);
           entry.paused = typeof event.reason === "string" ? event.reason : "unknown failure";
@@ -1585,10 +1605,19 @@ export class EarnHost {
 }
 
 /**
+ * A job the seller's setup could not run (the worker's `SELLER_SETUP_FAILURE`:
+ * no key, a refused key or login, no credits left, no model it may use). It
+ * failed once and was not tried again, so it never "kept failing". Desktop
+ * puts its own reason in place of these words where it knows it.
+ */
+export const SELLER_SETUP_WORDS = "the AI model for paid jobs could not run it";
+
+/**
  * Why a job could not be done, in a few plain words, from the worker's own
  * account of its last failure.
  */
 export function failureWords(reason: string): string {
+  if (reason.startsWith(SELLER_SETUP_FAILURE)) return SELLER_SETUP_WORDS;
   if (/timed out|timeout/i.test(reason)) return "it took longer than a job may take";
   if (/job spec/i.test(reason)) return "the job's description could not be read";
   if (/too large/i.test(reason)) return "the job is too large to run";

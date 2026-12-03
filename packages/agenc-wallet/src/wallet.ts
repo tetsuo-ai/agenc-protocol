@@ -76,7 +76,7 @@ import {
 import { childHireActions } from "./child-hire-store.js";
 import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
-import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec } from "@tetsuo-ai/agenc-worker";
+import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
@@ -5087,7 +5087,8 @@ export class AgencWallet {
         ? { turnDown: this.#frozenWork.get(entry.task)!.turnDown! }
         : {}),
       autoRefundAt: null,
-      outcome: entry.state === "paid" ? "paid" : entry.state === "not_paid" ? "refunded" : null,
+      // A chosen job the worker stopped on reads as a problem for its owner, never as being worked on (0.1.22 B2).
+      outcome: entry.state === "paid" ? "paid" : entry.state === "not_paid" ? "refunded" : entry.stopped ? "problem" : null,
       changesRequested: false,
       result: this.#store.state.workRecords?.[`earn_${agentId}_${entry.task}`]?.result?.hash === entry.resultHashHex
         ? this.#store.state.workRecords![`earn_${agentId}_${entry.task}`]!.result!
@@ -5100,7 +5101,8 @@ export class AgencWallet {
       tidied: true,
       signatures: entry.settlementSignature === null ? {} : { accept: entry.settlementSignature },
       changes: [],
-      error: entry.failure === null ? null : earnFailureSentence(entry.failure),
+      error: entry.stopped ? stoppedJobSentence(entry.stopped, entry.terms?.contest !== undefined)
+        : entry.failure === null ? null : earnFailureSentence(entry.failure),
     }));
   }
 
@@ -8838,11 +8840,37 @@ function earnFailureSentence(failure: EarnedJob["failure"] & object): string {
     case "released": return "Your agent gave this job back.";
     case "cancelled":
       return "The buyer cancelled this job before your agent delivered it.";
-    case "attempts":
-      return failure.attempts > 1
+    case "attempts": {
+      const said = failure.attempts > 1
         ? `Your agent stopped after ${failure.attempts} tries: ${failureWords(failure.reason)}.`
         : `Your agent could not do this job: ${failureWords(failure.reason)}.`;
+      // The worker gave the claim back in its free first hour (its own record says so).
+      return GIVEN_BACK.test(failure.reason) ? `${said} It was given back and the deposit came back.` : said;
+    }
   }
+}
+
+/** How the worker records a claim it gave back within its first hour, with the deposit (agenc-worker runtime.ts). */
+const GIVEN_BACK = /\bthe claim was given back (?:within its first hour )?and the deposit came back\b/;
+
+/**
+ * The status line of a chosen job the worker stopped on, whose claim waits
+ * for the owner (`EarnedJob.stopped`; 0.1.22 B2: one whose program could not
+ * run read "Your agent is working on this job." while the claim's free first
+ * hour ran out): why, and what giving it back does. Where the worker kept the
+ * claim because that hour was over (by the chain's clock), it says so;
+ * otherwise it says the rule, which holds whenever it is read. A contest entry
+ * cannot be given back early, and a revision round's deposit came back with
+ * its delivery.
+ */
+function stoppedJobSentence(stopped: NonNullable<EarnedJob["stopped"]>, contest: boolean): string {
+  const said = earnFailureSentence({ cause: "attempts", reason: stopped.reason, attempts: stopped.attempts });
+  if (contest || stopped.reason.endsWith(SELLER_SETUP_KEPT.contest)) return said;
+  if (stopped.revision) return `${said} You can give it back in Market.`;
+  if (stopped.reason.endsWith(SELLER_SETUP_KEPT.late))
+    return `${said} It is past its first hour, so giving it back now pays the deposit to the buyer. Give it back in Market.`;
+  const rule = "Give it back in Market: within its first hour the deposit comes back, later it goes to the buyer.";
+  return stopped.reason.endsWith(SELLER_SETUP_KEPT.failed) ? `${said} Giving it back did not go through. ${rule}` : `${said} ${rule}`;
 }
 
 /** Decisions that only the person makes: their yes to the exact quote covers the charge above the agent's daily amount, once. */

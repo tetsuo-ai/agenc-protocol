@@ -211,6 +211,9 @@ function statusText(
         return "This job was not paid. The price went back to the buyer.";
       case "failed":
         return job.error ?? "Your agent could not do this job.";
+      case "problem":
+        // A chosen job the worker stopped on: its claim waits for the owner (EarnedJob.stopped).
+        return job.error ?? "Your agent stopped working on this job. Give it back in Market.";
       default:
         return "This job did not complete.";
     }

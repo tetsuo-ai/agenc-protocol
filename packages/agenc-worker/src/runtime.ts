@@ -1255,6 +1255,8 @@ export function giveUpJob(
   if (marker.chosen && !details.claimReleased && details.cause === "attempts") {
     state.openClaim = { ...marker, ownerDecision: true, lastFailure: reason };
     saveState(ctx.stateDir, state);
+    // Nothing more runs for it: its claim waits for the owner, who is told why.
+    ctx.log({ event: "task.owner-decision", task: job.task, cause: job.cause, attempts: job.attempts, reason });
     return job;
   }
   state.openClaim = null;
@@ -1489,11 +1491,37 @@ async function releaseWithinGraceIfUnfetchable(
 }
 
 /**
- * A job the seller's setup cannot run (`SELLER_SETUP_EXIT`: its AI model
- * refused its key). It is given up at once, and the claim is given back while
- * that is still free (within its first hour), so the buyer is not left
- * waiting on a job nobody can do; later than that the claim stays until it
- * can be released, as for any job given up.
+ * The start of the reason a job is given up for when the seller's setup
+ * cannot run it (`SELLER_SETUP_EXIT`). The wallet words such a job from it.
+ */
+export const SELLER_SETUP_FAILURE = "the seller's AI model could not run this job, so it was not tried again";
+
+/**
+ * Why a chosen claim whose job the seller's setup could not run was kept for
+ * its owner instead of given back, as the end of its reason. The wallet tells
+ * the owner what giving it back does from these.
+ */
+export const SELLER_SETUP_KEPT = {
+  /** Its first hour, less the time a release needs to land, was over: a release pays the deposit to the buyer. */
+  late: "; it is past the claim's first hour, so it was not given back",
+  /** The release was refused or did not land. */
+  failed: "; giving the claim back failed",
+  /** Contest and bid claims are never released early. */
+  contest: "; a contest or bid claim cannot be given back early",
+} as const;
+
+/**
+ * A job the seller's setup cannot run (`SELLER_SETUP_EXIT`: no key for its AI
+ * model, a refused key or login, an account with no credits left, no model
+ * it may use). It is given up at once, and the claim is given back while
+ * that is still free (within its first hour, less the time a release needs
+ * to land), so the buyer is not left waiting on a job nobody can do. A
+ * chosen claim is given back by the same rule (0.1.22 B2: one stayed held,
+ * shown as working, while its free hour ran out). Later than that an
+ * automatic job's claim stays until it can be released, as for any job given
+ * up, and a chosen one stays held for its owner, with why: giving it back
+ * then pays the deposit to the buyer, so that is the owner's decision.
+ * Contest and bid claims cannot be given back early.
  */
 async function giveUpForSellerSetup(
   ctx: WorkerContext,
@@ -1505,11 +1533,13 @@ async function giveUpForSellerSetup(
   if (marker === null || marker.task !== task) return;
   const failed: OpenClaim = { ...marker, ranWork: true, failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
-  const why = "the seller's AI model could not run this job, so it was not tried again";
   let released = false;
+  /** Why a chosen claim was not given back, for its owner's record. */
+  let kept = "";
   // The task as read before the claim may still say Open: the claim itself decides.
-  if (!ctx.dryRun && !marker.chosen &&
-      decodedTask.taskType !== TaskType.Competitive && decodedTask.taskType !== TaskType.BidExclusive) {
+  if (decodedTask.taskType === TaskType.Competitive || decodedTask.taskType === TaskType.BidExclusive) {
+    kept = SELLER_SETUP_KEPT.contest;
+  } else if (!ctx.dryRun) {
     try {
       const claim = await readClaim(ctx, agent, task);
       const now = claim === null ? 0 : await clusterNowSeconds(ctx);
@@ -1517,14 +1547,18 @@ async function giveUpForSellerSetup(
         const signature = await sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n);
         released = true;
         ctx.log({ event: "claim.released", task, how: "released", signature, depositBack: true });
+      } else if (claim !== null) {
+        kept = SELLER_SETUP_KEPT.late;
       }
     } catch (error) {
+      kept = SELLER_SETUP_KEPT.failed;
       ctx.log({ event: "claim.release-failed", task, reason: redactSensitiveText(formatDiagnosticError(error)) });
     }
   }
   giveUpJob(ctx, loadState(ctx.stateDir), failed, {
     cause: "attempts",
-    reason: released ? `${why}; the claim was given back and the deposit came back` : why,
+    reason: released ? `${SELLER_SETUP_FAILURE}; the claim was given back and the deposit came back`
+      : marker.chosen ? SELLER_SETUP_FAILURE + kept : SELLER_SETUP_FAILURE,
     rewardAmount: decodedTask.rewardAmount.toString(),
     claimReleased: released,
   });

@@ -476,6 +476,79 @@ it("says plainly that the agent gave a job back, and gives the room's own refusa
       message: "This job needs tools the selected room cannot use." });
 });
 
+// 0.1.22 B2: a chosen job whose program exited 78 (the seller's AI key had no credits) kept its claim and read
+// "Your agent is working on this job." until its free first hour was gone.
+const cannotRun = { executor: { ...executor, argv: [process.execPath, "-e", "process.exit(78)", "{prompt}"] } };
+
+it("gives a chosen job its seller's setup cannot run back in its first hour, with the deposit, and says why", async () => {
+  const { wallet, id, task } = await setup(undefined, undefined, undefined, { earn: cannotRun });
+  const claim = await wallet.quoteWork(id, task, "claim");
+  const before = await world!.balance(claim.job.worker);
+  await wallet.decideWork(claim.id, true);
+  const given = await eventually(async () => journal(id).failedJobs.find(row => row.task === task) ?? null);
+  expect(given).toMatchObject({ chosen: true, cause: "attempts", attempts: 1, claimReleased: true });
+  expect(journal(id).openClaim).toBeNull();
+  // Network fees and the worker's first record are all it cost: the deposit and the claim's rent came back.
+  expect(before - await world!.balance(claim.job.worker)).toBeLessThan(BigInt(claim.job.deposit.lamports));
+  const said = "Your agent could not do this job: the AI model for paid jobs could not run it. It was given back and the deposit came back.";
+  const row = (await wallet.listJobs({ role: "working" }, true)).find(job => job.task === task)!;
+  expect(row).toMatchObject({ status: "failed", statusText: said });
+  expect((await wallet.getJob(row.id, true)).statusText).toBe(said);
+  // Its list says why the agent cannot take it again.
+  expect((await wallet.openWork(id, 0, task)).eligibility).toEqual({ task, code: "released", retryable: false,
+    message: "This agent gave this job back, so it cannot take the same job again." });
+}, 30000);
+
+it("keeps such a job for its owner past the first hour, says what giving it back does now, and never runs it again", async () => {
+  let agent = "";
+  let late = false;
+  // The room starts the job only after the claim's first hour: the clock moves on as its run is checked.
+  const ready = async () => {
+    if (!late && agent && journal(agent).openClaim?.phase === "claimed") { late = true; world!.sandbox.advanceClock(3601); }
+  };
+  const { wallet, id, task } = await setup(ready, undefined, undefined, { earn: cannotRun });
+  agent = id;
+  await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+  await eventually(async () => journal(id).openClaim?.ownerDecision === true);
+  expect(late).toBe(true);
+  expect(journal(id).openClaim).toMatchObject({ chosen: true, failures: 1, lastFailure: expect.stringMatching(/past the claim's first hour/) });
+  expect(journal(id).failedJobs).toEqual([]);
+  const said = "Your agent could not do this job: the AI model for paid jobs could not run it. " +
+    "It is past its first hour, so giving it back now pays the deposit to the buyer. Give it back in Market.";
+  const row = (await wallet.listJobs({ role: "working" }, true)).find(job => job.task === task)!;
+  expect(row).toMatchObject({ status: "problem", statusText: said });
+  expect((await wallet.getJob(row.id, true)).statusText).toBe(said);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  expect(journal(id).openClaim).toMatchObject({ failures: 1, ownerDecision: true });
+  // Giving it back is still the owner's, and the quote says the deposit goes to the buyer.
+  const release = await wallet.quoteWork(id, task, "release");
+  expect(release.job).toMatchObject({ ownerDecision: true, depositReturns: false, canRelease: true });
+}, 30000);
+
+it("says when giving such a job back did not go through, and the person can still give it back with the deposit", async () => {
+  let agent = "";
+  let refuse = false;
+  // The network refuses the worker's own release, sent as soon as the room's run fails.
+  const ready = async () => { if (agent && journal(agent).openClaim?.phase === "claimed") refuse = true; };
+  const { wallet, id, task } = await setup(ready, undefined, undefined, { earn: cannotRun,
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (refuse) throw new Error("connect ECONNREFUSED rpc.example");
+      return base.sendAndConfirm(tx, guard);
+    } }) });
+  agent = id;
+  await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+  await eventually(async () => journal(id).openClaim?.ownerDecision === true);
+  expect(journal(id).openClaim?.lastFailure).toMatch(/giving the claim back failed$/);
+  const row = (await wallet.listJobs({ role: "working" }, true)).find(job => job.task === task)!;
+  expect(row).toMatchObject({ status: "problem", statusText: "Your agent could not do this job: the AI model for paid jobs could not run it. " +
+    "Giving it back did not go through. Give it back in Market: within its first hour the deposit comes back, later it goes to the buyer." });
+  refuse = false;
+  const release = await wallet.quoteWork(id, task, "release");
+  expect(release.job).toMatchObject({ ownerDecision: true, depositReturns: true });
+  await assertBalances(release);
+  expect(journal(id).openClaim).toBeNull();
+}, 30000);
+
 it("keeps the private approval intact when both public quote responses are modified", async () => {
   const { wallet, id, task } = await setup();
   const quote = await wallet.quoteWork(id, task, "claim");
