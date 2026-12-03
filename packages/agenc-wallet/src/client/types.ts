@@ -221,7 +221,10 @@ export interface AgentView {
  */
 export const ADMISSIONS_CAPABILITY = "admissions-v1";
 
-/** A job program under way, or let through and about to start (`admissions.status`). */
+/**
+ * A job program under way, or let through and about to start, or a claim's first-hour release on its way, whose
+ * deposit comes back only if it lands within that hour (`admissions.status`).
+ */
 export interface AdmissionsProgram {
   agentId: string;
   /** The agent's name as the person gave it. */

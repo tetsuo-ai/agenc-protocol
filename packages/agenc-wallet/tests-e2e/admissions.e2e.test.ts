@@ -107,6 +107,47 @@ describe("admissions closed before an update (0.1.24)", () => {
     await eventually(async () => await claimed(second.task), 20_000);
   }, 90_000);
 
+  it.each(["funding check", "signature"])("stops a claim admitted before the close at its %s, so it commits no deposit, and takes it once open", async (where) => {
+    const work = execution();
+    let hold = false;
+    let reach!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => { reach = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const wait = async () => { hold = false; reach(); await released; };
+    world = await startWorld({
+      // Hold the claim after its admission: in its fresh funding check, or on its way to the signature.
+      earn: { ...work.earn, checkExecutionReady: async () => { hold = true; } },
+      chain: (base) => ({
+        ...base,
+        getBalance: async (account) => {
+          if (hold && where === "funding check") await wait();
+          return base.getBalance(account);
+        },
+        clientFor(signer) {
+          const original = base.clientFor(signer);
+          return Object.create(original, {
+            claimTaskWithJobSpec: { value: async (...args: Parameters<typeof original.claimTaskWithJobSpec>) => {
+              if (hold && where === "signature") await wait();
+              return original.claimTaskWithJobSpec(...args);
+            } },
+          }) as typeof original;
+        },
+      }),
+    });
+    const agent = await world.wallet.createAgent("Worker");
+    await setEarnWithApproval(world.wallet, agent.id, true, 10);
+    const job = await post("Admitted before the close");
+    await reached;
+    world.wallet.closeAdmissions(Date.now() + 60_000);
+    release();
+    await delay(1_500);
+    expect(await claimed(job.task)).toBe(false);
+    expect(work.ran(agent.id)).toBe(false);
+    world.wallet.openAdmissions();
+    await eventually(async () => await claimed(job.task), 20_000);
+  }, 60_000);
+
   it("still puts a service on offer, whose hire would be a claim held at the gate, and marks no service a problem", async () => {
     world = await startWorld({ earn: execution().earn });
     const { wallet } = world;
@@ -118,7 +159,10 @@ describe("admissions closed before an update (0.1.24)", () => {
       await wallet.tick();
       return (await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn.offer?.status === "live";
     }, 20_000);
-    expect((await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn.offer?.error ?? null).toBeNull();
+    const earn = (await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn;
+    expect(earn.offer?.status).toBe("live");
+    expect(earn.state).not.toBe("error");
+    expect(earn.lastError).toBeNull();
     expect(wallet.admissions().closedUntil).not.toBeNull();
   }, 60_000);
 

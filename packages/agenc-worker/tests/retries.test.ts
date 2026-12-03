@@ -425,6 +425,22 @@ describe("a job whose job spec cannot be fetched", () => {
     expect(runs()).toBe(1);
   });
 
+  it("gives the claim back in the last minutes of its first hour, counted as work under way until it lands", async () => {
+    const { ctx, accounts, events } = await heldJob();
+    ctx.fetchUri = async () => { throw new Error("connect ECONNREFUSED specs.example"); };
+    // Claimed five minutes before its first hour is over: a stop now could come back too late to give it back.
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claim, claimData(1_800_000_000n - values.CLAIM_RELEASE_GRACE_SECS + 300n));
+    const marks: string[] = [];
+    let whileSent: string[] = [];
+    ctx.refundRelease = () => { marks.push("counted"); return () => { marks.push("over"); }; };
+    ctx.client = { send: async () => { whileSent = [...marks]; return { signature: "release-sig" }; } } as unknown as MarketplaceClient;
+    await resumeOpenClaim(ctx, agent);
+    expect(events.find((event) => event.event === "claim.released")).toMatchObject({ how: "released", depositBack: true });
+    expect(whileSent).toEqual(["counted"]);
+    expect(marks).toEqual(["counted", "over"]);
+  });
+
   it("uses up an attempt when it is fetched but is not the job spec the task names", async () => {
     const { stateDir, ctx, waitOut } = await heldJob();
     ctx.fetchUri = async () => new TextEncoder().encode(JSON.stringify({ payload: { title: "Something else" } }));

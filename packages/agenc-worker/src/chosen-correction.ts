@@ -68,9 +68,9 @@ export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, 
       saveState(ctx.stateDir,state);
       reserved = true;
     };
-    // The host counts this run until it is over, and may refuse it before its slice is reserved (`jobProgram`).
+    // The host counts this run until its replacement result is saved or it fails, and may refuse it before its
+    // slice is reserved (`jobProgram`): a stop before the save would keep the old result and spend the only pass.
     const endProgram = ctx.jobProgram?.(task);
-    let result;
     try {
       const argv = await executorForTask(read.task, task, cents, undefined, undefined, marker.jobEvidence?.request, marker.jobEvidence?.acceptance,
         budget.totalCents, BigInt(cutoff ?? held.expiresAt), claimRound, reserve, deadline);
@@ -80,30 +80,31 @@ export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, 
       const watch = setInterval(() => {
         try { checkTime(); } catch (error) { expiry.abort(error); }
       },250);
+      let result;
       try {
         result = await reviewRoom.execute({argv,reviewInputs,timeoutMs:deadline-monotonicMs(),signal:running,
           envAllowlist:ctx.config.executorEnvAllowlist,prompt});
         running.throwIfAborted();
         checkTime();
       } finally { clearInterval(watch); }
+      if (admit) admit();
+      await ctx.checkTextRevision?.({output:result.stdout});
+      await verifyOutput(result.stdout);
+      const revised = createHash("sha256").update(result.stdout).digest("hex");
+      if (revised === hash) throw new Error("The room returned the same result. Review it before submitting.");
+      const current = await heldWork(ctx, agent);
+      if (current?.task !== task || !current.canSubmit || current.resultHash !== hash ||
+          await ctx.clusterTime!() >= end) throw new Error("The claim changed before the correction finished.");
+      const latest = loadState(ctx.stateDir);
+      if (latest.openClaim?.execution?.resultHashHex !== hash) throw new Error("The result changed.");
+      stop.throwIfAborted();
+      checkTime();
+      if (admit) admit();
+      if (ctx.executorIdentity) requireClaimExecutor(join(modelSpendDir,ctx.signer.address + "-" + held.claimAccount),ctx.executorIdentity(),false,ctx.executorProgram?.());
+      latest.openClaim.execution = { ...marker.execution, resultBytesBase64: result.stdout.toString("base64"),
+        resultHashHex: revised, executedAt: new Date().toISOString() };
+      saveState(ctx.stateDir, latest);
+      return { hash: revised };
     } finally { endProgram?.(); }
-    if (admit) admit();
-    await ctx.checkTextRevision?.({output:result.stdout});
-    await verifyOutput(result.stdout);
-    const revised = createHash("sha256").update(result.stdout).digest("hex");
-    if (revised === hash) throw new Error("The room returned the same result. Review it before submitting.");
-    const current = await heldWork(ctx, agent);
-    if (current?.task !== task || !current.canSubmit || current.resultHash !== hash ||
-        await ctx.clusterTime!() >= end) throw new Error("The claim changed before the correction finished.");
-    const latest = loadState(ctx.stateDir);
-    if (latest.openClaim?.execution?.resultHashHex !== hash) throw new Error("The result changed.");
-    stop.throwIfAborted();
-    checkTime();
-    if (admit) admit();
-    if (ctx.executorIdentity) requireClaimExecutor(join(modelSpendDir,ctx.signer.address + "-" + held.claimAccount),ctx.executorIdentity(),false,ctx.executorProgram?.());
-    latest.openClaim.execution = { ...marker.execution, resultBytesBase64: result.stdout.toString("base64"),
-      resultHashHex: revised, executedAt: new Date().toISOString() };
-    saveState(ctx.stateDir, latest);
-    return { hash: revised };
   });
 }
