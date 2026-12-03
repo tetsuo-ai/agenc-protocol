@@ -215,8 +215,50 @@ export interface AgentView {
   createdAt: number;
 }
 
+/**
+ * The wallet's contract for an update (0.1.24): `admissions.close` starts no new job program for any agent until
+ * a time or `admissions.open`, and `admissions.status` says, without a chain read, which job programs still run.
+ */
+export const ADMISSIONS_CAPABILITY = "admissions-v1";
+
+/** A job program under way, or let through and about to start (`admissions.status`). */
+export interface AdmissionsProgram {
+  agentId: string;
+  /** The agent's name as the person gave it. */
+  agentName: string;
+  task: string;
+  /** The job's title as its journal keeps it, someone else's words, or null. */
+  title: string | null;
+  /** When it was let through, in ms. */
+  since: number;
+}
+
+/** A claim no job program works on now, waiting for something else (`admissions.status`). */
+export interface AdmissionsHeldClaim {
+  agentId: string;
+  agentName: string;
+  task: string;
+  title: string | null;
+  /**
+   * "result-ready": a chosen job's room result waits for the person's Submit. "owner": the worker stopped and
+   * handed the claim to the person. "sending": a step the person said yes to waits for the network. "waiting":
+   * it waits for its turn (admissions closed, a retry, its room).
+   */
+  reason: "result-ready" | "owner" | "sending" | "waiting";
+}
+
+/** What `admissions.status`, `admissions.close` and `admissions.open` answer. */
+export interface AdmissionsView {
+  /** Until when (ms) no new job program starts, or null while admissions are open. */
+  closedUntil: number | null;
+  /** What stopping this wallet now would cut off. */
+  running: AdmissionsProgram[];
+  /** What the next wallet picks up from the journal. */
+  held: AdmissionsHeldClaim[];
+}
+
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", ADMISSIONS_CAPABILITY] as const);
 
 export interface WalletOverview {
   /**
@@ -228,6 +270,7 @@ export interface WalletOverview {
    * - "job-spend-quotes": durable call outcomes, paged approvals and all-in daily limits.
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
+   * - "admissions-v1": `admissions.close`, `admissions.open` and `admissions.status` (see `ADMISSIONS_CAPABILITY`).
    * Clients may ignore this field and any capability they do not recognize.
    */
   capabilities: string[];

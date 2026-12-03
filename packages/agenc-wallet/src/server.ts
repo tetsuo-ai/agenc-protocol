@@ -382,6 +382,9 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       ),
     }),
     "activity.list": async (params) => ({ activity: await wallet.listActivity(params.limit) }),
+    "admissions.close": async (params) => wallet.closeAdmissions(params.untilMs),
+    "admissions.open": async () => wallet.openAdmissions(),
+    "admissions.status": async () => wallet.admissions(),
     "earn.set": (params) =>
       wallet.setEarn(text(params.agentId, "agent"), params.enabled === true, params.minPayCents, params.fundingQuoteId),
     "earn.quote": (params) => wallet.quoteEarn(text(params.agentId, "agent"), params.offer, params.offerId, params.minPayCents),

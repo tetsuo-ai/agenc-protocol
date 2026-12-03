@@ -291,6 +291,13 @@ export type WorkerContext = {
   /** Trusted host hook. Called before claiming and before every execution, including recovery. */
   /** `acceptance` is the verified spec's criteria, including the wallet's agreed-outputs line. */
   executorForTask?: (task: Task, address: Address, reservedCents?: number, listing?: Address | null, listingMetadata?: Uint8Array | null, request?: string, acceptance?: readonly string[], budgetTotalCents?: number, claimExpires?: bigint, claimRound?: string, beforeLaunch?: () => void, earlierDeadlineMs?:number, resumeRound?: boolean) => Promise<string[]>;
+  /**
+   * Trusted host hook for every job program this worker starts (0.1.24): called once a run is about to start for
+   * `task`, before its round is reserved, and the function it returns once that run is over, however it ended. The
+   * host counts what runs this way, and throws to refuse a start (a wallet that takes no new job program before an
+   * update stops it): the job is then held, as when its room is not ready, and nothing is spent or counted as a try.
+   */
+  jobProgram?: (task: Address) => () => void;
   /** The wallet can validate the live claim clock before it commits the round. */
   reserveAtLaunch?: boolean;
   /** Whole-job model authorization, fixed before claiming and persisted across revisions. */
@@ -2071,6 +2078,7 @@ async function executeAndSubmit(
   let stdout: Buffer;
   let watch: ReturnType<typeof setInterval> | undefined;
   let activeModelRound: { directory: string; round: number } | undefined;
+  let endProgram: (() => void) | undefined;
   try {
     // A queued recovery tick can drain after shutdown. Cancellation must not
     // turn an already-spent reservation into an additional failed attempt.
@@ -2078,6 +2086,13 @@ async function executeAndSubmit(
       throw new ExecutorError("executor was stopped before it started", {
         exitCode: null, signal: null, reason: "aborted",
       });
+    }
+    // The host counts this run from here until it is over, and may refuse it before anything is reserved.
+    try {
+      endProgram = ctx.jobProgram?.(task);
+    } catch (error) {
+      ctx.log({ event: "task.execution-not-ready", task, reason: formatDiagnosticError(error) });
+      return { status: "held", task };
     }
     const [claimAddress] = await findClaimPda({task, bidder:agent.agentPda});
     const currentExecutor = ctx.executorIdentity?.();
@@ -2252,7 +2267,10 @@ async function executeAndSubmit(
       ...(noCallFits && { noRetry: true }),
     });
     return { status: "execution-failed", task, reason };
-  } finally { clearInterval(watch); }
+  } finally {
+    clearInterval(watch);
+    endProgram?.();
+  }
 
   const resultBytes = new Uint8Array(stdout);
   const execution: ExecutionIntent = {

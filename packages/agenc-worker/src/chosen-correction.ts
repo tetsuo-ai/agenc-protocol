@@ -68,21 +68,25 @@ export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, 
       saveState(ctx.stateDir,state);
       reserved = true;
     };
-    const argv = await executorForTask(read.task, task, cents, undefined, undefined, marker.jobEvidence?.request, marker.jobEvidence?.acceptance,
-      budget.totalCents, BigInt(cutoff ?? held.expiresAt), claimRound, reserve, deadline);
-    reserve();
-    const expiry = new AbortController();
-    const running = AbortSignal.any([stop,expiry.signal]);
-    const watch = setInterval(() => {
-      try { checkTime(); } catch (error) { expiry.abort(error); }
-    },250);
+    // The host counts this run until it is over, and may refuse it before its slice is reserved (`jobProgram`).
+    const endProgram = ctx.jobProgram?.(task);
     let result;
     try {
-      result = await reviewRoom.execute({argv,reviewInputs,timeoutMs:deadline-monotonicMs(),signal:running,
-        envAllowlist:ctx.config.executorEnvAllowlist,prompt});
-      running.throwIfAborted();
-      checkTime();
-    } finally { clearInterval(watch); }
+      const argv = await executorForTask(read.task, task, cents, undefined, undefined, marker.jobEvidence?.request, marker.jobEvidence?.acceptance,
+        budget.totalCents, BigInt(cutoff ?? held.expiresAt), claimRound, reserve, deadline);
+      reserve();
+      const expiry = new AbortController();
+      const running = AbortSignal.any([stop,expiry.signal]);
+      const watch = setInterval(() => {
+        try { checkTime(); } catch (error) { expiry.abort(error); }
+      },250);
+      try {
+        result = await reviewRoom.execute({argv,reviewInputs,timeoutMs:deadline-monotonicMs(),signal:running,
+          envAllowlist:ctx.config.executorEnvAllowlist,prompt});
+        running.throwIfAborted();
+        checkTime();
+      } finally { clearInterval(watch); }
+    } finally { endProgram?.(); }
     if (admit) admit();
     await ctx.checkTextRevision?.({output:result.stdout});
     await verifyOutput(result.stdout);
