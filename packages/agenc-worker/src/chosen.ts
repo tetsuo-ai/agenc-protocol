@@ -19,6 +19,7 @@ import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } f
 import { decodeHostedBrief } from "./hosted-brief.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
 import { resultDataFromHashHex, resultPlaceholderUri, uploadResult } from "./result.js";
+import { redactSensitiveText } from "./redact.js";
 
 export type WorkerAction = "claim" | "submit" | "release";
 
@@ -143,6 +144,25 @@ export class ChosenWorkRefused extends Error {
   constructor(message: string, readonly retryable: boolean) {
     super(message);
   }
+}
+
+/**
+ * A chosen take that ended before its claim was handed to the network: nothing was sent and nothing was spent.
+ * 0.1.23 (owner's mainnet test, 2026-12-03): such a take read "The worker could not confirm the claim. Refresh the
+ * jobs list." and the reason it stopped was dropped. Its message keeps that reason for the log only; the wallet says
+ * it in plain words and offers the take again.
+ */
+export class ChosenTakeNotSent extends Error {
+  override name = "ChosenTakeNotSent";
+  constructor(readonly reason: string) {
+    super(`The claim was not sent: ${reason}`);
+  }
+}
+
+/** The jobs list's words for a job that cannot be taken now (`inspect`), as a refusal of the take. */
+function notTakeable(code: keyof typeof eligibilityReasons): ChosenWorkRefused {
+  const [message, retryable] = eligibilityReasons[code];
+  return new ChosenWorkRefused(message, retryable);
 }
 
 async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
@@ -270,7 +290,8 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
   authorize: (job: OpenWork, readCurrent: () => Promise<OpenWork | null>) => Promise<void | (() => void)>,
   reachedTransport?: () => boolean) {
   const read = await readTaskAccount(ctx, task);
-  if (read.kind !== "task" || !ctx.withChosenRoom) throw new Error("This job is unavailable.");
+  if (read.kind !== "task") throw notTakeable(read.kind);
+  if (!ctx.withChosenRoom) throw new Error("This job is unavailable.");
   const result = await ctx.withChosenRoom(room => processCandidate({ ...ctx, signal: room }, agent, candidate(task, read.task), {
     signal, ...(reachedTransport && { reachedChosenTransport: reachedTransport }), authorizeChosen: async (facts, budget) => {
       const job = await openTerms(ctx, agent, task, facts, budget);
@@ -288,7 +309,24 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
     const [roomRefused, retryable] = eligibilityReasons.room;
     throw new ChosenWorkRefused((cached?.retryable && roomWords(cached.reason)) || (result.reason === LOCAL_ROOM_NOT_READY ? result.reason : roomRefused), retryable);
   }
-  if (result.status !== "held") throw new Error("The worker could not confirm the claim. Refresh the jobs list.");
+  if (result.status === "held") return;
+  // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
+  if (result.status === "skipped" && result.reason === "no-longer-open") {
+    const code = await takeableNow(ctx, task).catch(() => null);
+    if (code !== null && code !== "available") throw notTakeable(code);
+  }
+  const reason = redactSensitiveText("reason" in result ? result.reason : result.status);
+  // Nothing was handed to the network (the wallet's record of the send says so): the take can be offered again.
+  if (reachedTransport?.() === false) throw new ChosenTakeNotSent(reason);
+  // It was handed over and its outcome is not known here: the wallet settles it from its one signed attempt.
+  throw new Error(`The worker could not confirm the claim: ${reason}`);
+}
+
+/** Whether a job can be taken directly now, as the jobs list reads it (`inspect`). */
+async function takeableNow(ctx: WorkerContext, task: Address): Promise<keyof typeof eligibilityReasons> {
+  const read = await readTaskAccount(ctx, task);
+  if (read.kind !== "task") return read.kind;
+  return directClaimState(read.task, BigInt(await ctx.clusterTime!()));
 }
 
 type Terms = NonNullable<Awaited<ReturnType<typeof taskTerms>>>;

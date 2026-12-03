@@ -250,8 +250,9 @@ export interface EarnedJob {
   /**
    * A chosen job's step the owner said yes to, signed once and not yet
    * confirmed by the network (0.1.23): taking the job, submitting its room
-   * result, giving it back or closing its expired claim. Nothing else is
-   * offered for the job meanwhile. Absent for any other job.
+   * result, giving it back or closing its expired claim. A take counts from
+   * its claim written ahead, before it is signed. Nothing else is offered for
+   * the job meanwhile. Absent for any other job.
    */
   sending?: "claim" | "submit" | "release" | "cleanup";
   /** A chosen job whose room result waits for the owner's Submit, with no step under way (0.1.23). */
@@ -684,8 +685,11 @@ export class EarnHost {
         claim.execution === undefined && claim.submission === undefined;
       // A step the owner said yes to that waits for the network, or the room's result that waits for the owner (0.1.23).
       const send = pendingChosenSend(claim);
+      // A take is being sent from the moment its claim is written ahead, before it is signed: its row never says
+      // the agent is working on a job the network has not confirmed (0.1.23).
       const sending = send !== null ? (send.cleanup ? "cleanup" as const : send.action)
-        : claim.chosen === true && claim.releaseRequestedAt !== undefined ? "release" as const : undefined;
+        : claim.chosen === true && claim.releaseRequestedAt !== undefined ? "release" as const
+        : claim.chosen === true && claim.phase === "claiming" ? "claim" as const : undefined;
       const resultReady = claim.chosen === true && sending === undefined && claim.phase === "executed" && claim.execution !== undefined;
       jobs.push({
         task: claim.task,
