@@ -202,6 +202,8 @@ import {
   normalizeJobSpecText,
   tidyText,
   type CatalogRow,
+  deliveryMissError,
+  type DeliveryMiss,
   type MarketServices,
   type ApprovalPayment,
   type PublishedJob,
@@ -4788,16 +4790,23 @@ export class AgencWallet {
     const pointer = job.deliveryPointer;
     if (pointer === undefined) return;
     if (job.result?.verified && job.result.hash === pointer.hash) return;
-    const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"));
+    let miss: DeliveryMiss | undefined;
+    const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"), false, why => { miss = why; });
     if (privateRequirementFromSpec(job.jobSpec) && result && (!/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(result.text ?? "") || createHash("sha256").update(result.text ?? "").digest("hex") !== pointer.hash)) {
       this.#patchJob(job.id, entry => {
         if (entry.deliveryPointer?.hash === pointer.hash && entry.deliveryPointer.dataBase64 === pointer.dataBase64) entry.result = null;
       });
       return;
     }
-    if (result !== null || job.result !== null) {
+    // Why this delivery could not be read, kept with it so the buyer is told (0.1.23: an outside worker's delivery
+    // showed nothing but its fingerprint). A private delivery is read through its exchange, never from here.
+    const unread = result === null && miss !== undefined && !privateRequirementFromSpec(job.jobSpec) ? { hash: pointer.hash, why: miss } : undefined;
+    if (result !== null || job.result !== null || job.deliveryMiss?.hash !== unread?.hash || job.deliveryMiss?.why !== unread?.why) {
       this.#patchJob(job.id, (entry) => {
-        if (entry.deliveryPointer?.hash === pointer.hash && entry.deliveryPointer.dataBase64 === pointer.dataBase64) entry.result = result;
+        if (entry.deliveryPointer?.hash !== pointer.hash || entry.deliveryPointer.dataBase64 !== pointer.dataBase64) return;
+        entry.result = result;
+        if (unread) entry.deliveryMiss = unread;
+        else delete entry.deliveryMiss;
       });
     }
   }
@@ -4806,9 +4815,10 @@ export class AgencWallet {
     proofHashHex: string,
     resultData: Uint8Array,
     fullText = false,
+    onMiss?: (why: DeliveryMiss) => void,
   ): Promise<JobRecord["result"]> {
     try {
-      const fetched = await this.#services.fetchResult({ proofHashHex, resultData });
+      const fetched = await this.#services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) });
       if (fetched !== null && fetched.bytes.length > 0) {
         let text: string | null = null;
         let files: DeliveryFile[] = [];
@@ -5504,8 +5514,9 @@ export class AgencWallet {
     const pointer = job.deliveryPointer !== undefined
       ? Buffer.from(job.deliveryPointer.dataBase64, "base64")
       : new TextEncoder().encode(view.result?.uri ?? "");
-    const result = await this.#loadResult(hash, pointer, true);
-    if (result === null) throw new WalletError("NETWORK", "The delivery could not be fetched right now. Try again in a moment.");
+    let miss: DeliveryMiss | undefined;
+    const result = await this.#loadResult(hash, pointer, true, why => { miss = why; });
+    if (result === null) throw deliveryMissError(miss);
     return result;
   }
 

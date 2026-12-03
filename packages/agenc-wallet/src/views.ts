@@ -356,6 +356,8 @@ export function jobView(
     // A verified earlier revision is not evidence of the paid commitment.
     result: job.result === null || (job.role === "buying" && job.outcome === "paid" && !job.finalDeliveryChecked)
       ? null : { ...job.result, files: job.result.files ?? [] },
+    // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
+    ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash && { deliveryUnread: job.deliveryMiss.why }),
     autoApproveAt:
       !job.terms?.contest && !job.tokenReward && status === "delivered" && job.reviewDeadlineAt !== null ? job.reviewDeadlineAt * 1000 : null,
     autoRefundAt: !job.terms?.contest && status === "waiting" ? job.autoRefundAt : null,

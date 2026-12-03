@@ -1,6 +1,6 @@
 import { ExchangeRelay } from "./exchange-relay.js";
 import { briefDeliverable as jobDeliverable, parseJobBrief } from "@tetsuo-ai/agenc-worker";
-import type { JobTerms } from "./client/types.js";
+import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./client/types.js";
 // Everything the wallet needs from OUTSIDE the chain, behind one interface:
 // the catalog of services, moderation attestations, job-spec hosting and
 // delivery storage. The hosted implementation talks to the public AgenC
@@ -11,7 +11,7 @@ import type { JobTerms } from "./client/types.js";
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { createPublicUriFetcher, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { createPublicUriFetcher, JobSpecError, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
@@ -199,11 +199,12 @@ export interface MarketServices {
   /**
    * Fetch a delivery. `resultData` is the 64-byte pointer the provider
    * recorded with the job. Returns bytes only when they hash to
-   * `proofHashHex`; otherwise null.
+   * `proofHashHex`; otherwise null, after telling `onMiss` why when asked.
    */
   fetchResult(input: {
     proofHashHex: string;
     resultData: Uint8Array;
+    onMiss?: (why: DeliveryMiss) => void;
   }): Promise<{ bytes: Uint8Array; uri: string | null } | null>;
   /** Delivery publishing for an agent that earns, or null when unavailable. */
   resultUploader(signer: KeyPairSigner): ResultUploader | null;
@@ -262,6 +263,19 @@ export function decodeResultPointer(resultData: Uint8Array): string {
   } catch {
     return "";
   }
+}
+
+/** Why a delivery could not be read (`fetchResult`'s `onMiss`), as `JobView.deliveryUnread` says it. */
+export type DeliveryMiss = DeliveryUnread;
+
+/**
+ * A read of a whole delivery that found nothing, in plain words: a delivery that is not where Market reads deliveries
+ * from, or not what its provider recorded, is not "try again" (0.1.23).
+ */
+export function deliveryMissError(why: DeliveryMiss | undefined): WalletError {
+  return why === "unpublished" || why === "mismatch"
+    ? new WalletError("NOT_FOUND", DELIVERY_UNREAD_WORDS[why])
+    : new WalletError("NETWORK", "The delivery could not be fetched right now. Try again in a moment.");
 }
 
 /** The sha-256 hex a result pointer names, when it names one. */
@@ -711,7 +725,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       );
     },
 
-    async fetchResult({ proofHashHex, resultData }) {
+    async fetchResult({ proofHashHex, resultData, onMiss }) {
       if (!HEX64.test(proofHashHex)) return null;
       const pointer = decodeResultPointer(resultData);
       const candidates: string[] = [];
@@ -720,16 +734,23 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
         candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
       }
+      // Why nothing came back: every place said it has no such delivery (or there was none to ask), some place
+      // could not be reached, or what came back is not what the provider recorded.
+      let why: DeliveryMiss = "unpublished";
       for (const uri of candidates) {
         try {
           const bytes = await publicFetcher(uri);
           if (bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === proofHashHex) {
             return { bytes, uri };
           }
-        } catch {
-          // Try the next place; a miss is not an error.
+          if (why !== "unreachable") why = "mismatch";
+        } catch (error) {
+          // Try the next place; a miss is not an error. Only a place that answered it has no such delivery (a 404)
+          // says it is not there: anything else may be there once the place answers.
+          if (!(error instanceof JobSpecError) || error instanceof JobSpecUnreachableError) why = "unreachable";
         }
       }
+      onMiss?.(why);
       return null;
     },
 

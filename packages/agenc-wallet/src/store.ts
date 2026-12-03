@@ -314,6 +314,8 @@ export interface JobRecord {
   result: JobResult | null;
   /** Durable download pointer, retained even when a fetch fails or the job is paid. */
   deliveryPointer?: { hash: string; dataBase64: string };
+  /** Why the delivery at `deliveryPointer` (this hash) could not be read the last time it was looked for. */
+  deliveryMiss?: { hash: string; why: import("./client/types.js").DeliveryUnread };
   /** The pointer was authenticated against the final paid commitment. */
   finalDeliveryChecked?: boolean;
 
