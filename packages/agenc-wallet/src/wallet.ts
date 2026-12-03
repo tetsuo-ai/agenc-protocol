@@ -729,6 +729,8 @@ export class AgencWallet {
   readonly #personSteps = new WeakSet<Error>();
   readonly #fundingQuotes = new Map<string, { quote: EarnFundingQuote; chainExpires: number; target: bigint; action: string; before: string; offers: OfferRecord[] }>();
   readonly #spendingJob = new AsyncLocalStorage<string>();
+  /** Jobs whose review decision is being sent now: until it ends, one without a receipt is not known to be unsent. */
+  readonly #reviewSending = new Set<string>();
   readonly #workQuotes = new Map<string, WorkQuoteEntry>();
   readonly #closedWorkQuotes = new Map<string, string>();
   #workQuoteCheck: Promise<void> | null = null;
@@ -5766,9 +5768,18 @@ export class AgencWallet {
       await reviewRead(this.#lock(this.#payerLock(job), () => this.#reconcileReview(jobId)));
     }
     const intent = this.#store.state.reviewIntents?.[jobId];
+    // 0.1.22 K: a decision with no transaction handed to the network (none was, or the one that was can
+    // no longer land) and none being sent now is known not sent, and the person may decide again. Say so,
+    // with its note and files to send again as they were. A decision whose outcome is unknown keeps its
+    // receipt and is reconciled first, above.
+    const notSent = intent !== undefined && !intent.confirmed && !intent.receipt && !this.#reviewSending.has(jobId);
+    const again = notSent && intent.action !== "approve"
+      ? intent.review ?? (options.termsOnly ? null : await reviewRead(this.#publishedReview(task, intent))) : null;
     return { entries, ...(history?.continuation && { continuation: history.continuation }),
       ...(intent && { publication: { ...(intent.intendedDelivery && { intendedDelivery: intent.intendedDelivery }),
-        hashes: intent.hashes, published: intent.published ?? [], confirmed: intent.confirmed, ...(intent.receipt && { signature: intent.receipt.signature }) } }),
+        action: intent.action as ReviewAction | "approve",
+        hashes: intent.hashes, published: intent.published ?? [], confirmed: intent.confirmed, ...(intent.receipt && { signature: intent.receipt.signature }),
+        ...(notSent && { notSent: true as const }), ...(again && { review: again }) } }),
       historyIncomplete: history?.missing === true, historyAvailable: history?.complete === true, termsAvailable: terms !== null,
       resubmitBy: terms?.resubmitBy ?? null, quote,
       draft: draft && draft.quoteId === terms?.quote?.id ? draft : null };
@@ -5801,6 +5812,17 @@ export class AgencWallet {
       throw new WalletError("NOT_ALLOWED", "The delivery, deadline or costs changed. Open the job and review it again.");
     }
     return quote;
+  }
+
+  /**
+   * The note and files of a decision's public evidence, read back and checked against its fingerprint:
+   * for a decision saved before its note was kept with it. Its evidence is published after its files.
+   */
+  async #publishedReview(task: string, intent: { action: string; published?: string[] }) {
+    const hash = intent.published?.at(-1);
+    if (!hash) return null;
+    const envelope = await readReviewEnvelope(file => this.#services.fetchFile(file), task, hash, intent.action === "dispute" ? "worker" : "buyer");
+    return { note: envelope.body, attachments: envelope.attachments.map(({ uri, hash: fingerprint }) => ({ uri, hash: fingerprint })) };
   }
 
   /** Check a signed transaction before accepting a new decision for the same job. */
@@ -5910,46 +5932,58 @@ export class AgencWallet {
         }
       };
       checkRoom();
-      this.#store.update(state => {
-        (state.reviewIntents ??= {})[jobId] = { quoteId: quote.id, action, confirmed: false, payer: payer.address, agentId, rate,
-          ...(automaticChange && { automaticChange: { note: automaticChange.note, notice: automaticChange.notice,
-            ...(quote.claimGeneration !== undefined && { claimGeneration: quote.claimGeneration }) } }),
-          ...(action !== "dispute" && { intendedDelivery: { submissionCount: quote.submissionCount, deliveryHash: quote.deliveryHash } }),
-          createdAt: prior?.quoteId === quote.id ? prior.createdAt : this.#now(),
-          hashes: prior && !prior.confirmed ? prior.hashes : [], published: prior && !prior.confirmed ? prior.published ?? [] : [] };
-      });
-      await inTransportScope({
-        signal: AbortSignal.timeout(60_000),
-        ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
-        sending: receipt => {
-          checkRoom();
-          this.#store.update(state => {
+      // 0.1.22 K: the same decision on the same delivery, known not sent (no receipt: none was handed to the
+      // network, or the one that was can no longer land), goes again as it was. Its evidence keeps its time,
+      // so the same note and files are the same public evidence and nothing new is published.
+      const resend = prior !== undefined && !prior.confirmed && !prior.receipt && prior.action === action &&
+        (action === "dispute" || (prior.intendedDelivery?.submissionCount === quote.submissionCount &&
+          prior.intendedDelivery.deliveryHash === quote.deliveryHash)) ? prior : undefined;
+      this.#reviewSending.add(jobId);
+      try {
+        this.#store.update(state => {
+          (state.reviewIntents ??= {})[jobId] = { quoteId: quote.id, action, confirmed: false, payer: payer.address, agentId, rate,
+            ...(automaticChange && { automaticChange: { note: automaticChange.note, notice: automaticChange.notice,
+              ...(quote.claimGeneration !== undefined && { claimGeneration: quote.claimGeneration }) } }),
+            ...(action !== "dispute" && { intendedDelivery: { submissionCount: quote.submissionCount, deliveryHash: quote.deliveryHash } }),
+            createdAt: prior?.quoteId === quote.id || resend ? prior!.createdAt : this.#now(),
+            hashes: prior && !prior.confirmed ? prior.hashes : [], published: prior && !prior.confirmed ? prior.published ?? [] : [],
+            ...(resend?.review && { review: resend.review }) };
+        });
+        await inTransportScope({
+          signal: AbortSignal.timeout(60_000),
+          ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
+          sending: receipt => {
+            checkRoom();
+            this.#store.update(state => {
+              const intent = state.reviewIntents![jobId]!;
+              if (intent.receipt) throw new WalletError("NETWORK", "The review transaction is awaiting confirmation.");
+              intent.receipt = receipt;
+              if (intent.automaticChange) intent.automaticChange.attempted = true;
+              const child = childForJob(state, job);
+              if (child && agentId) {
+                const held = childHolds(state.agents[agentId]!).childHolds?.[job.id];
+                if (!held || BigInt(held.review) < cost) refuseChild("This decision exceeds the supplier review provision.");
+                held.review = String(BigInt(held.review) - cost);
+                (held.pending ??= {})[receipt.signature] = String(cost);
+                (child.reviewDebits ??= {})[receipt.signature] = cost.toString();
+              }
+              if (agentId !== null && rate !== null) {
+                this.#reserveCharge(state.agents[agentId]!, { id: "review:" + jobId + ":" + receipt.signature,
+                  ts: this.#now(), lamports: String(cost),
+                  usdCents: reviewChargeCents(cost, rate),
+                }, receipt.signature);
+              }
+            });
+          },
+          confirmed: signature => this.#store.update(state => {
             const intent = state.reviewIntents![jobId]!;
-            if (intent.receipt) throw new WalletError("NETWORK", "The review transaction is awaiting confirmation.");
-            intent.receipt = receipt;
-            if (intent.automaticChange) intent.automaticChange.attempted = true;
-            const child = childForJob(state, job);
-            if (child && agentId) {
-              const held = childHolds(state.agents[agentId]!).childHolds?.[job.id];
-              if (!held || BigInt(held.review) < cost) refuseChild("This decision exceeds the supplier review provision.");
-              held.review = String(BigInt(held.review) - cost);
-              (held.pending ??= {})[receipt.signature] = String(cost);
-              (child.reviewDebits ??= {})[receipt.signature] = cost.toString();
-            }
-            if (agentId !== null && rate !== null) {
-              this.#reserveCharge(state.agents[agentId]!, { id: "review:" + jobId + ":" + receipt.signature,
-                ts: this.#now(), lamports: String(cost),
-                usdCents: reviewChargeCents(cost, rate),
-              }, receipt.signature);
-            }
-          });
-        },
-        confirmed: signature => this.#store.update(state => {
-          const intent = state.reviewIntents![jobId]!;
-          if (intent.receipt?.signature === signature) intent.confirmed = true;
-        }),
-      }, () => this.#spendingJob.run(job.id, () => work(payer)));
-      await this.#reconcileReview(jobId);
+            if (intent.receipt?.signature === signature) intent.confirmed = true;
+          }),
+        }, () => this.#spendingJob.run(job.id, () => work(payer)));
+        await this.#reconcileReview(jobId);
+      } finally {
+        this.#reviewSending.delete(jobId);
+      }
     });
   }
 
@@ -6081,6 +6115,10 @@ export class AgencWallet {
       ts: Math.floor(this.#store.state.reviewIntents![job.id]!.createdAt / 1000),
     };
     const { bytes: hash, hex } = await taskThread.envelopeHash(envelope);
+    // Kept with the decision: one that is not sent is offered again with these words and files (0.1.22 K).
+    this.#store.update(state => {
+      state.reviewIntents![job.id]!.review = { note: envelope.body, attachments: envelope.attachments.map(({ uri, hash: fingerprint }) => ({ uri, hash: fingerprint })) };
+    });
     publishing(hex);
     const prior = await this.#services.fetchFile(hex).catch(() => null);
     if (!prior || createHash("sha256").update(prior).digest("hex") !== hex) await post.call(this.#services, envelope, payer);

@@ -56,11 +56,28 @@ export interface ReviewEntry {
   note: string | null;
   attachments: ReviewAttachment[];
 }
+/** The person's last decision on a job that has not landed: its evidence fingerprints and where its send stands. */
+export interface ReviewPublication {
+  intendedDelivery?: ReviewedDelivery;
+  hashes: string[];
+  published?: string[];
+  signature?: string;
+  confirmed: boolean;
+  /** The decision. Absent from wallets before 0.1.22 round 6. */
+  action?: ReviewAction | "approve";
+  /**
+   * Known not sent: no transaction for it was handed to the network, or the one that was can no
+   * longer land, and none is being sent now. Deciding again is safe and sends it once.
+   */
+  notSent?: true;
+  /** A decision known not sent: its note and files, to send again as they are, with the same public evidence. */
+  review?: { note: string; attachments: ReviewAttachment[] };
+}
 export interface ReviewRecord {
   entries: ReviewEntry[];
   historyIncomplete?: boolean;
   continuation?: string;
-  publication?: { intendedDelivery?: ReviewedDelivery; hashes: string[]; published?: string[]; signature?: string; confirmed: boolean };
+  publication?: ReviewPublication;
   historyAvailable: boolean;
   termsAvailable: boolean;
   resubmitBy: number | null;
