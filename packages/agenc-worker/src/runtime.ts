@@ -2866,6 +2866,33 @@ export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
 }
 
 /**
+ * Whether the buyer already accepted this Submit's delivery (review of 0.1.24).
+ * Acceptance closes the claim and the delivery's accounts, and a status read
+ * past the blockhash can say nothing of the send: the job's own account still
+ * tells it, completed with this delivery's result, or closed as completed with
+ * this claim and delivery gone. Null when a read fails: no evidence.
+ */
+async function acceptedDelivery(
+  ctx: WorkerContext,
+  agent: WorkerAgent,
+  task: Address,
+  delivery: SubmissionIntent,
+): Promise<boolean | null> {
+  try {
+    const read = await readTaskAccount(ctx, task);
+    if (read.kind === "task") {
+      return read.task.status === TaskStatus.Completed &&
+        Buffer.from(read.task.result).equals(Buffer.from(resultDataFromHashHex(delivery.resultHashHex)));
+    }
+    if (read.kind !== "closed" || read.status !== "completed") return false;
+    const [claim, submission] = await Promise.all([readClaim(ctx, agent, task), readSubmission(ctx, agent, task)]);
+    return claim === null && submission === null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * A chosen Submit or Give back's one signed attempt, settled from what the
  * network says of it, as reconciliation always has: landed is recorded as a
  * confirmed send is (the delivery, or the job given back), failed or expired
@@ -2878,6 +2905,7 @@ export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
  */
 async function settleChosenAttempt(
   ctx: WorkerContext,
+  agent: WorkerAgent,
   state: WorkerState,
   marker: OpenClaim,
   decodedTask: Task | null,
@@ -2894,6 +2922,12 @@ async function settleChosenAttempt(
   // changes (review of 0.1.24).
   if (outcome !== "landed" && outcome !== "failed" && receipt.delivery && submission !== null &&
       isMatchingDeliveredSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  // Before an expiry clears a Submit and its delivery: one the buyer already accepted landed, and its payout is
+  // tracked; a read that fails keeps it pending (review of 0.1.24).
+  if (outcome === "expired" && receipt.delivery) {
+    const accepted = await acceptedDelivery(ctx, agent, task, receipt.delivery);
+    if (accepted !== false) outcome = accepted ? "landed" : "pending";
+  }
   if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
   if (outcome === "landed") {
     if (receipt.delivery) {
@@ -2981,7 +3015,7 @@ export async function settleChosenSend(
   // A read that fails is no evidence, and the status is still read (review of 0.1.24: a 429 here ended the check).
   const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
     readSubmission(ctx, agent, task).catch(() => null)]);
-  return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).outcome };
+  return { ...step, outcome: (await settleChosenAttempt(ctx, agent, state, marker, decodedTask, submission)).outcome };
 }
 
 /**
@@ -3020,7 +3054,7 @@ export async function resumeOpenClaim(
   if (marker.chosen && marker.chosenAttempt) {
     const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
       readSubmission(ctx, agent, task).catch(() => null)]);
-    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
+    return (await settleChosenAttempt(ctx, agent, state, marker, decodedTask, submission, confirmed)).result;
   }
   const [claim, decodedTask, submission] = await Promise.all([
     readClaim(ctx, agent, task),

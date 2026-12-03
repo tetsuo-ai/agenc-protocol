@@ -600,3 +600,26 @@ it("settles a Submit on restart from its status while the reads of its claim and
   sends.unreadAll = false;
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
 }, 30_000);
+
+it("keeps a Submit the buyer accepted while its reply was lost and no status was left, and tracks its payout", async () => {
+  // Review of 0.1.24 (P1): acceptance closed the claim and the delivery's accounts, and a status read past the
+  // blockhash said nothing of the send: the expiry rule cleared the delivery, and the paid job left the worker's ledger.
+  let pending = false;
+  let lagging = false;
+  const { wallet, id, task, job, sends } = await setup({ pending: () => pending, lagging: () => lagging });
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const before = sends.signatures.length;
+  sends.plan = ["land-then-lose"];
+  pending = true;
+  lagging = true;
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
+  // The buyer accepts before the worker looks again, and no status is left for the send: it reads as run out.
+  await job.approve();
+  pending = false;
+  await eventually(async () => journal(id).submissions.length === 1, 10_000);
+  expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+  expect(journal(id).failedJobs).toEqual([]);
+  // The Submit and the buyer's acceptance: nothing was signed again.
+  expect(sends.signatures.length - before).toBe(2);
+}, 30_000);
