@@ -641,8 +641,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             ) => Promise<unknown>;
             respond({ id: request.id, ok: true, result: await handler(params, activeSession) });
           } catch (error) {
-            // Every cause, cleaned of addresses and credentials, with any program log lines (0.1.24): a refused
-            // buyer decision or worker step says why.
+            // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
+            // buyer decision or worker step says why. Never an error's own words, which can carry a credential.
             if (!(error instanceof WalletError) || error.cause !== undefined) log(`${method}: ${describeSendFailure(error)}`);
             respond({ id: request.id, ok: false, error: toWalletErrorShape(error) });
           } finally {

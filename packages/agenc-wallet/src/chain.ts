@@ -107,6 +107,8 @@ export interface Chain {
   assertSigningRevision?(): Promise<void>;
   /** Account bytes, or null when the account does not exist. */
   readAccount(account: Address): Promise<Uint8Array | null>;
+  /** An account's bytes as the cluster finalized it, or null (0.1.24: a Give back's claim gone for good). */
+  readFinalizedAccount?(account: Address): Promise<Uint8Array | null>;
   /** Bytes plus owner, for accounts whose owner matters. */
   readRawAccount(account: Address): Promise<RawAccount | null>;
   /** Several accounts at once, in the order asked; null for one that does not exist. */
@@ -157,7 +159,7 @@ export interface Chain {
 /** Bound read-only adapters too. Mutation continuations are always joined. */
 export function scopedChainReads(chain: Chain): Chain {
   return scopeAdapterRequests(chain, [
-    "readAccount", "readRawAccount", "readRawAccounts", "readAccountInfo", "getBalance", "getBalances",
+    "readAccount", "readFinalizedAccount", "readRawAccount", "readRawAccounts", "readAccountInfo", "getBalance", "getBalances",
     "getMinimumBalanceForRentExemption", "clusterTime", "assertSigningRevision", "listingSendSettled", "listingSendOutcome",
   ]);
 }
@@ -501,6 +503,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     },
     assertSigningRevision: signingRevision,
     readAccount: (account) => network(() => readAccount(account)),
+    readFinalizedAccount: (account) => network(async () => {
+      const { value } = await rpc.getAccountInfo(account, { commitment: "finalized", encoding: "base64" }).send();
+      return value === null ? null : new Uint8Array(Buffer.from(value.data[0], "base64"));
+    }),
     readAccountInfo: (account) => network(() => readAccountInfo(account)),
     async readRawAccount(account) {
       return network(async () => {

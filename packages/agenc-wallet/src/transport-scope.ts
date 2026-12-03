@@ -55,6 +55,14 @@ interface TransportScope {
    * blockhash keeps nearly all of its life.
    */
   finalCheck?: () => Promise<void>;
+  /**
+   * The last moment this scope's send may be handed to the connection (an
+   * automatic change request's landing time, 0.1.24). It is looked at as the
+   * send is handed over, after any wait for its turn, and never once it is
+   * out: a send that went out in time keeps its confirmation (review of
+   * 0.1.24). `signal` still ends everything, confirmation included.
+   */
+  admission?: AbortSignal;
   sending: (receipt: PendingListingSend) => void;
   confirmed: (signature: string, operation?: ListingOperation) => void;
 }
@@ -139,9 +147,11 @@ export function scopeAdapterRequests<T extends object>(adapter: T, methods: read
 }
 
 /** Forward cancellation all the way to Kit's HTTP fetch, including queued RPCs. */
-const claimAdmission = new AsyncLocalStorage<() => void>();
+const claimAdmission = new AsyncLocalStorage<(copy: boolean) => void>();
 export function assertRpcAdmission(config: Parameters<RpcTransport>[0]) {
-  if ((config.payload as {method?:string}).method === "sendTransaction") claimAdmission.getStore()?.();
+  const payload = config.payload as { method?: string; params?: [unknown, { skipPreflight?: unknown }?] };
+  // A copy of a send already out goes without a preflight (see `REBROADCAST_MS` in chain.ts).
+  if (payload.method === "sendTransaction") claimAdmission.getStore()?.(payload.params?.[1]?.skipPreflight === true);
 }
 export function scopedRpcTransport(base: RpcTransport): RpcTransport {
   return ((config: Parameters<RpcTransport>[0]) => listingRequest(async () => {
@@ -165,6 +175,16 @@ export function scopedRpcTransport(base: RpcTransport): RpcTransport {
  * dispatch.
  */
 const checkedBlockhashes = new WeakMap<() => Promise<void>, Set<string>>();
+
+/**
+ * A scope's checks hold for a blockhash read within this long after them. A
+ * longer wait for the read (a paused connection) ran their freshness out: they
+ * run again, and a new blockhash is read after them (review of 0.1.24: a file
+ * could arrive meanwhile). At most {@link CHECK_ROUNDS} rounds; the signed
+ * guards still hold after that.
+ */
+export const CHECKS_FRESH_MS = 3_000;
+const CHECK_ROUNDS = 3;
 
 /**
  * The signed transport has no local store writes. Cancelling its wait is safe:
@@ -192,16 +212,20 @@ export function scopedSendTransport(base: Transport): Transport {
       const context = scope.getStore();
       const check = context?.beforeSend;
       if (context === undefined || check === undefined) return listingRequest(() => base.getLatestBlockhash());
-      context.signal.throwIfAborted();
       // The checks' own reads (simulations included) run without the checks, so they never start them again.
       const { beforeSend: _checks, ...reads } = context;
-      await scope.run(reads, check);
-      context.signal.throwIfAborted();
-      const latest = await listingRequest(() => base.getLatestBlockhash());
-      let checked = checkedBlockhashes.get(check);
-      if (checked === undefined) checkedBlockhashes.set(check, checked = new Set());
-      checked.add(latest.blockhash);
-      return latest;
+      for (let round = 1; ; round += 1) {
+        context.signal.throwIfAborted();
+        await scope.run(reads, check);
+        context.signal.throwIfAborted();
+        const checkedAt = Date.now();
+        const latest = await listingRequest(() => base.getLatestBlockhash());
+        if (Date.now() - checkedAt > CHECKS_FRESH_MS && round < CHECK_ROUNDS) continue;
+        let checked = checkedBlockhashes.get(check);
+        if (checked === undefined) checkedBlockhashes.set(check, checked = new Set());
+        checked.add(latest.blockhash);
+        return latest;
+      }
     },
     ...(base.getSignatureStatus && {
       getSignatureStatus: (signature: string) => listingRequest(() => base.getSignatureStatus!(signature)),
@@ -211,12 +235,18 @@ export function scopedSendTransport(base: Transport): Transport {
         listingRequest(() => base.resolveAddressLookupTables!(addresses)),
     }),
     async sendAndConfirm(transaction, beforeSend) {
+      const context = scope.getStore();
+      const admission = context?.admission;
+      // Looked at as each copy is handed to the connection; a scope's last moment only for the first one.
+      const admit = (copy: boolean) => {
+        if (!copy) admission?.throwIfAborted();
+        beforeSend?.();
+      };
       const send = () => {
         beforeSend?.();
         const dispatch = () => base.sendAndConfirm(transaction, beforeSend);
-        return beforeSend ? claimAdmission.run(beforeSend, dispatch) : dispatch();
+        return beforeSend || admission ? claimAdmission.run(admit, dispatch) : dispatch();
       };
-      const context = scope.getStore();
       if (context === undefined) return send();
       context.signal.throwIfAborted();
       const signature = getSignatureFromTransaction(transaction);
@@ -231,6 +261,8 @@ export function scopedSendTransport(base: Transport): Transport {
         await context.finalCheck();
         context.signal.throwIfAborted();
       }
+      // Too late to hand it over: nothing is written for it, and nothing is sent.
+      admission?.throwIfAborted();
       beforeSend?.();
       context.sending({
         signature,

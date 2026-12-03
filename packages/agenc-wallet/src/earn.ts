@@ -322,6 +322,7 @@ export class EarnHost {
   readonly #serves: (agentId: string) => boolean;
   readonly #ownAddresses: () => Address[];
   readonly #privateProcessing: (agentId: string, task: Address) => Promise<string | null>;
+  readonly #savedBytes: (agentId: string, signature: string) => string | undefined;
   readonly #running = new Map<string, Running>();
   /**
    * Aborted when the wallet closes. A job program in progress is then killed
@@ -345,6 +346,8 @@ export class EarnHost {
     ownAddresses?: () => Address[];
     /** The processing the buyer approved in this job's verified private inputs, or null. */
     privateProcessing?: (agentId: string, task: Address) => Promise<string | null>;
+    /** The exact bytes a chosen step's charge kept with its signature (0.1.24), for an attempt saved without them. */
+    savedBytes?: (agentId: string, signature: string) => string | undefined;
   }) {
     this.#chain = deps.chain;
     this.#services = deps.services;
@@ -355,6 +358,7 @@ export class EarnHost {
     this.#serves = deps.serves ?? (() => false);
     this.#ownAddresses = deps.ownAddresses ?? (() => []);
     this.#privateProcessing = deps.privateProcessing ?? (async () => null);
+    this.#savedBytes = deps.savedBytes ?? (() => undefined);
   }
 
   #defaultExecutor(): EarnExecutor | null {
@@ -1549,20 +1553,22 @@ export class EarnHost {
   }
 
   /**
-   * What became of a chosen step's send. A Submit or Give back whose exact bytes the journal kept (0.1.24) is not
-   * landed only on proof that those bytes never landed and never can (`sendNeverLands`: finalized, the payer's own
-   * history read back past the blockhash). An empty status twice after the height has passed is not that proof: a
-   * send whose answer a 429 hid and whose landing lagging reads missed would be cleared, then offered and signed
-   * again (review of 0.1.24). Until the proof, or when history cannot be read, it stays pending. A take, and an
-   * attempt saved without its bytes, read as before.
+   * What became of a chosen step's send. A Submit or Give back is not landed only on proof that its exact bytes
+   * never landed and never can (`sendNeverLands`: finalized, the payer's own history read back past the blockhash).
+   * An empty status twice after the height has passed is not that proof: a send whose answer a 429 hid and whose
+   * landing lagging reads missed would be cleared, then offered and signed again (review of 0.1.24). Until the
+   * proof, or when history cannot be read, it stays pending. An attempt saved without its bytes (0.1.23) takes
+   * them from its charge, when that kept them, and otherwise stays pending too (lead decision after review). A
+   * take reads as before: its claim on chain says whether it landed.
    */
-  async #chosenOutcome(receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) {
+  async #chosenOutcome(agentId: string, receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string; take?: true }) {
     const outcome = await this.#chain.workOutcome!(receipt);
-    if (outcome !== "expired" || receipt.signedTransaction === undefined) return outcome;
+    if (outcome !== "expired" || receipt.take) return outcome;
+    const bytes = receipt.signedTransaction ?? this.#savedBytes(agentId, receipt.signature);
     const never = this.#chain.sendNeverLands;
-    if (never === undefined) return "pending";
+    if (bytes === undefined || never === undefined) return "pending";
     const proven = await never({ signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight,
-      signedTransaction: receipt.signedTransaction }).catch(() => false);
+      signedTransaction: bytes }).catch(() => false);
     return proven === true ? "expired" : "pending";
   }
 
@@ -1573,11 +1579,12 @@ export class EarnHost {
       signer: agent.signer,
       gpa: this.#chain.gpa,
       readAccount: (account: Address) => this.#chain.readAccount(account),
+      ...(this.#chain.readFinalizedAccount && { readFinalizedAccount: (account: Address) => this.#chain.readFinalizedAccount!(account) }),
       readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,
       stateDir,
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),
-      ...(this.#chain.workOutcome && { chosenOutcome: receipt => this.#chosenOutcome(receipt) }),
+      ...(this.#chain.workOutcome && { chosenOutcome: receipt => this.#chosenOutcome(agent.agentId, receipt) }),
       ...(this.#chain.operationBlockhashValid && this.#chain.sendNeverLands && { operationLifetime: {
         blockhashValid: (hash: string) => this.#chain.operationBlockhashValid!(hash as import("@solana/kit").Blockhash),
         neverLanded: (receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }) => this.#chain.sendNeverLands!(receipt),

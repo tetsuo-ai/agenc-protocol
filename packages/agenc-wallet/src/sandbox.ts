@@ -159,6 +159,8 @@ export interface OpenJob {
    * turn-down always counts on the provider's record.
    */
   turnDown(): Promise<void>;
+  /** The house buyer sends the delivery back for changes: the provider delivers again. */
+  requestChanges(): Promise<void>;
   /** True once someone has delivered and the job waits for approval. */
   delivered(): Promise<boolean>;
 }
@@ -639,6 +641,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     clientFor: (signer) => createMarketplaceClient({ transport: sending, signer }),
     sendSigned: (transaction) => sendThroughTransport(sending, transaction, decorated),
     readAccount: async (account) => readInfo(account)?.data ?? null,
+    // The local chain finalizes each transaction as it runs it.
+    readFinalizedAccount: async (account) => readInfo(account)?.data ?? null,
     readRawAccount: async (account) => {
       const info = readInfo(account);
       return info === null ? null : { data: info.data, owner: info.owner, lamports: info.lamports };
@@ -1269,6 +1273,17 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
           const record = await facade.missingRecordCost(async key => chain.readRawAccount(key), size => chain.getMinimumBalanceForRentExemption(size),
             { creator: buyer.address, workerAgent: claim.worker });
           await sendRejectAndFreeze(chain, buyer, task, claim.worker, reason, undefined, await practiceDelivery(claim.worker), record.lamports);
+        },
+        async requestChanges() {
+          const { sendChangesRequest } = await import("./market.js");
+          const { getTaskClaimDecoder, getTaskClaimDiscriminatorBytes } = await import("@tetsuo-ai/marketplace-sdk");
+          const claims = await gpa.getProgramAccounts({
+            filters: [{ memcmp: { offset: 0, bytes: Uint8Array.from(getTaskClaimDiscriminatorBytes()) } }],
+          });
+          const claim = claims.map((entry) => getTaskClaimDecoder().decode(entry.data)).find((entry) => entry.task === task);
+          if (claim === undefined) throw new Error("nobody has taken the sandbox job");
+          const reason = (await values.sha256(`house buyer asked for changes on ${task}`)) as Uint8Array;
+          await sendChangesRequest(chain, buyer, task, claim.worker, reason, await practiceDelivery(claim.worker));
         },
       };
     },

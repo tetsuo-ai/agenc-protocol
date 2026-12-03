@@ -209,8 +209,11 @@ export type WorkerContext = {
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
-  /** A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24). */
-  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
+  /**
+   * A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24);
+   * a take's says it is one.
+   */
+  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string; take?: true }) => Promise<"pending" | "landed" | "failed" | "expired">;
   roomWork?: RoomWork;
   /** Chain facts that let a saved signed operation be resent while valid, or replaced once it can never land. */
   operationLifetime?: {
@@ -229,6 +232,8 @@ export type WorkerContext = {
   readAccount: AccountReader;
   /** Optional confirmed snapshot of several protocol accounts, in request order. */
   readAccounts?: (accounts: readonly Address[]) => Promise<Array<Uint8Array | null>>;
+  /** An account's bytes as the cluster finalized it (0.1.24: a Give back's claim gone for good). */
+  readFinalizedAccount?: AccountReader;
   /**
    * Optional owner/executable-aware reader. The CLI always wires this; legacy
    * embedders may omit it and retain the historical bytes-only contract.
@@ -1620,6 +1625,40 @@ export function clearWorkerPause(stateDir: string): boolean {
   }
 }
 
+/**
+ * A chosen Submit's delivery on chain (0.1.24): pending, accepted, or already
+ * sent back for changes after it landed. The count rules out an earlier round.
+ */
+function isMatchingDeliveredSubmission(
+  submission: TaskSubmission,
+  intent: SubmissionIntent,
+  priorRevisionSubmissionCount?: number,
+): boolean {
+  return (
+    submission.status !== SubmissionStatus.Idle &&
+    submissionMatchesIntent(submission, intent, priorRevisionSubmissionCount)
+  );
+}
+
+/**
+ * A Give back's claim gone as the cluster finalized it, and as the confirmed
+ * view sees it too (0.1.24): a view lagging a claim taken a moment ago sees
+ * no claim at finalized yet, but sees it confirmed.
+ */
+async function claimGoneForGood(
+  ctx: WorkerContext,
+  agent: WorkerAgent,
+  task: Address,
+): Promise<boolean> {
+  if (ctx.readFinalizedAccount === undefined) return false;
+  const [claimPda] = await findClaimPda({ task, bidder: agent.agentPda });
+  const [finalized, confirmed] = await Promise.all([
+    ctx.readFinalizedAccount(claimPda),
+    ctx.readAccount(claimPda),
+  ]);
+  return finalized === null && confirmed === null;
+}
+
 /** Pending/accepted means the submission transaction definitively landed. */
 function isLandedSubmission(submission: TaskSubmission): boolean {
   return (
@@ -2855,8 +2894,9 @@ export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
  * network says of it, as reconciliation always has: landed is recorded as a
  * confirmed send is (the delivery, or the job given back), failed or expired
  * clears the attempt so the step can be offered again, and pending keeps it.
- * A delivery whose submission the chain holds landed, whatever a status read
- * missed. Never signs.
+ * What the step changed on chain says it landed, whatever a status read
+ * missed or could not read: a delivery the chain holds, or a Give back's
+ * claim gone for good (`claimGone`). Never signs.
  */
 async function settleChosenAttempt(
   ctx: WorkerContext,
@@ -2864,13 +2904,19 @@ async function settleChosenAttempt(
   marker: OpenClaim,
   decodedTask: Task | null,
   submission: OnChainSubmission | null,
+  claimGone = false,
 ): Promise<{ outcome: ChosenSendOutcome; result: ProcessOutcome | null }> {
   const task = marker.task as Address;
   const receipt = marker.chosenAttempt!;
-  let outcome = await ctx.chosenOutcome?.(receipt);
-  // Also while its status still says pending (0.1.24: "not landed" now needs proof, so a lagging status stays pending).
-  if ((outcome === "expired" || outcome === "pending") && receipt.delivery && submission !== null &&
-      isMatchingLandedSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  // A status that cannot be read (a 429) is no answer, and what the step changed on chain still is (review of 0.1.24).
+  let outcome: Awaited<ReturnType<NonNullable<WorkerContext["chosenOutcome"]>>> | undefined;
+  try { outcome = await ctx.chosenOutcome?.(receipt); } catch { outcome = undefined; }
+  // Also while its status still says pending (0.1.24: "not landed" now needs proof, so a lagging status stays
+  // pending), and for a delivery the buyer already sent back for changes (review of 0.1.24).
+  if (outcome !== "landed" && outcome !== "failed" && receipt.delivery && submission !== null &&
+      isMatchingDeliveredSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  // A Give back whose claim is gone for good: the job is not held any more, whatever its charge's receipt still says.
+  if (outcome !== "landed" && !receipt.delivery && claimGone) outcome = "landed";
   if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
   if (outcome === "landed") {
     if (receipt.delivery) {
@@ -2916,7 +2962,7 @@ async function settleChosenClaim(
       ...(marker.title !== undefined && { title: marker.title }), ...(marker.listing !== undefined && { listing: marker.listing }) });
     return "landed";
   }
-  const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature!, lastValidBlockHeight: marker.claimLastValidBlockHeight! });
+  const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature!, lastValidBlockHeight: marker.claimLastValidBlockHeight!, take: true });
   if (!outcome || outcome === "pending" || outcome === "landed") return "pending";
   // It can never land, so the job may be taken again: its signature reservation goes (0.1.23). A journal that cannot
   // be read keeps it, as before: the marker is cleared all the same.
@@ -2955,8 +3001,9 @@ export async function settleChosenSend(
   if (send.action === "claim") {
     return { ...step, outcome: await settleChosenClaim(ctx, agent, state, marker, await readClaim(ctx, agent, task)) };
   }
-  const [decodedTask, submission] = await Promise.all([readTask(ctx, task), readSubmission(ctx, agent, task)]);
-  return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).outcome };
+  const [decodedTask, submission, claimGone] = await Promise.all([readTask(ctx, task), readSubmission(ctx, agent, task),
+    send.action === "release" ? claimGoneForGood(ctx, agent, task) : false]);
+  return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, claimGone)).outcome };
 }
 
 /**
@@ -2996,7 +3043,8 @@ export async function resumeOpenClaim(
 
   // A chosen action gets exactly one signed attempt. Reconciliation never signs.
   if (marker.chosen && marker.chosenAttempt) {
-    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).result;
+    const claimGone = !marker.chosenAttempt.delivery && claim === null && await claimGoneForGood(ctx, agent, task);
+    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, claimGone)).result;
   }
 
   if (marker.chosen && marker.releaseRequestedAt && !ctx.dryRun) {
