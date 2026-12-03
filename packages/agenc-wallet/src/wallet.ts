@@ -385,6 +385,31 @@ const OFFER_CHECK_FAST_MS = 5_000;
  * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
  */
 const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
+/**
+ * How long before its review deadline a delivery that still cannot be read is sent back by itself (0.1.23: outside
+ * workers recorded only their delivery's fingerprint, published it nowhere, and the deadline would have paid them).
+ * Late, so a provider that publishes late, or a delivery store that answers again, still has its delivery read and
+ * paid, and the person can decide by hand first. Early enough that a wallet looking once a minute (every five while
+ * idle), or one that was asleep for a while, still sends it with far more than the landing margin left, and that a
+ * send that fails is tried again on later passes before the deadline.
+ */
+const UNREAD_CHANGE_BEFORE_SECS = 2 * 60 * 60;
+/**
+ * How often a send for an unreadable delivery that did not go (the money, the costs or the note host not there just
+ * now) is tried again: each try reads the decision's costs, about 13 Solana calls, and housekeeping looks every minute.
+ */
+const UNREAD_CHANGE_RETRY_MS = 10 * 60_000;
+/** The public note an automatic "Ask for changes" sends the provider for a delivery that cannot be read, and what the person is told. */
+const UNREAD_CHANGE_WORDS = Object.freeze({
+  unpublished: {
+    note: "Nothing was uploaded for this delivery, only its fingerprint. Upload it to be paid.",
+    notice: "Asked for changes by itself: nothing was uploaded for this delivery, only its fingerprint, and it was about to be paid.",
+  },
+  mismatch: {
+    note: "What was uploaded for this delivery is not what its fingerprint records. Upload it again to be paid.",
+    notice: "Asked for changes by itself: what was uploaded for this delivery is not what was recorded, and it was about to be paid.",
+  },
+});
 const requiredFileDeadline = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
 });
@@ -703,6 +728,8 @@ export class AgencWallet {
   readonly #releaseLock: () => void;
   readonly #listeners = new Set<(event: WalletEvent) => void>();
   readonly #locks = new Map<string, Promise<unknown>>();
+  /** When an automatic change request for an unreadable delivery (its job, hash and round) was last tried. */
+  readonly #unreadChangeTried = new Map<string, number>();
   readonly #panelQuotes = new Map<string, { job: JobRecord; approval: ApprovalRecord }>();
   readonly #jobCalls = new Map<string, { fingerprint: string; run: Promise<unknown> }>();
   readonly #now: () => number;
@@ -4205,6 +4232,7 @@ export class AgencWallet {
     }
     if (protectFiles && await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen)) return;
     await this.#refreshDelivery(this.#jobRecord(job.id));
+    if (protectFiles && !observed && await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
 
     if (seen.status === "completed") {
       if (!this.#jobRecord(job.id).finalDeliveryChecked) {
@@ -4480,6 +4508,62 @@ export class AgencWallet {
       this.#log(`job ${job.id} automatic change request: ${describeError(error)}`);
       if (this.#jobRecord(job.id).requiredFileChange === notice) return true;
       return warn("The wallet could not confirm a change request. Review it in Market.");
+    }
+  }
+
+  /**
+   * 0.1.23 safety net, beside the required-file one above: a delivery that still cannot be read when its review time
+   * is near its end (never published where deliveries are read from, or not what its provider recorded) is sent back
+   * once with a plain public note, for one network fee, instead of being paid by the deadline for nothing. Never for a
+   * delivery that can be read (it is looked for once more just before the send), nor one only unreachable for now,
+   * nor twice for the same delivery: the attempt is kept with the delivery it was for. A turn-down stays the person's.
+   */
+  async #protectUnreadDelivery(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>,
+    clock?: () => Promise<TrackingClock>) {
+    const submission = seen?.submission;
+    if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
+        submission?.status !== SubmissionStatus.Submitted || job.result !== null || privateRequirementFromSpec(job.jobSpec)) return false;
+    const miss = job.deliveryMiss;
+    if (miss?.hash !== submission.proofHashHex || job.deliveryPointer?.hash !== miss.hash ||
+        (miss.why !== "unpublished" && miss.why !== "mismatch")) return false;
+    const deadline = submission.reviewDeadlineAt;
+    const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
+    // The pass's shared clock when there is one: a job outside its last two hours costs no read of its own.
+    const sample = clock ? await clock().catch(() => null) : null;
+    const left = sample !== null ? deadline - sample.seconds : await remaining();
+    if (left > UNREAD_CHANGE_BEFORE_SECS || left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
+    const attempt = `${job.id}:${submission.proofHashHex}:${submission.submissionCount}`;
+    const tried = this.#unreadChangeTried.get(attempt);
+    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS) return false;
+    this.#unreadChangeTried.set(attempt, this.#now());
+    const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
+    if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
+        quote.reviewEndsAt !== deadline * 1000 || !quote.actions.includes("change") || !this.#services.postChangeRequest) return false;
+    const prior = this.#store.state.reviewIntents?.[job.id];
+    if (prior?.automaticChange?.attempted && prior.automaticChange.claimGeneration === quote.claimGeneration &&
+        prior.intendedDelivery?.submissionCount === quote.submissionCount && prior.intendedDelivery.deliveryHash === quote.deliveryHash)
+      return false;
+    const { note, notice } = UNREAD_CHANGE_WORDS[miss.why];
+    const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
+    const task = job.task as Address;
+    const checkBeforeSend = async () => {
+      let again: DeliveryMiss | undefined;
+      const found = await this.#loadResult(submission.proofHashHex, submission.resultData, false, why => { again = why; });
+      if (found !== null || (again !== "unpublished" && again !== "mismatch"))
+        throw new WalletError("NOT_ALLOWED", "The delivery may be readable now. Check it again.");
+      if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
+        throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
+    };
+    try {
+      await this.#withReviewPayment(job, quote, "change", async payer => {
+        const reason = await this.#publishDecision(job, payer, review, job.changes.at(-1)?.hashHex ?? null);
+        const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote, deadline);
+        this.#recordChanges(job.id, signature, reason.hex, note, notice);
+      }, false, { note, notice, beforeSend: checkBeforeSend });
+      return true;
+    } catch (error) {
+      this.#log(`job ${job.id} automatic change request for an unread delivery: ${describeError(error)}`);
+      return this.#jobRecord(job.id).requiredFileChange === notice;
     }
   }
 
