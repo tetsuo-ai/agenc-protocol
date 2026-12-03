@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { ListingTerms } from "./market.js";
-import { isAddress } from "@solana/kit";
-import type { DiscoveryQuery, DiscoveryPage, ServiceSort } from "./client/discovery.js";
+import { isAddress, type Address } from "@solana/kit";
+import type { DiscoveryQuery, DiscoveryPage, ServiceSort, ServiceState } from "./client/discovery.js";
 import { SERVICE_STATES, SERVICE_SORTS } from "./client/discovery.js";
 import type { ProviderView, ServiceView } from "./client/types.js";
 import { WalletError } from "./errors.js";
+import type { ListingNow } from "./listing-now.js";
 import type { KnownRecord, RecordRow } from "./records.js";
 import { distinctOffers, type CatalogRow, type MarketServices } from "./services.js";
 import { sellerProceeds } from "./seller-terms.js";
@@ -162,11 +163,71 @@ interface Ranking {
   context: ServiceContext;
   pending: boolean;
   recordsUnavailable: boolean;
+  /** Some rows could not be checked against the chain: they are as the marketplace's list has them. */
+  unchecked: boolean;
+}
+
+/**
+ * How long a service the marketplace's list showed on offer is remembered, so
+ * that it is found again when it comes back on offer before the list says so.
+ */
+const LISTED_MEMORY_MS = 60 * 60_000;
+const LISTED_MEMORY_MAX = 500;
+/** The most remembered services one search asks the chain about. */
+const LISTED_ASKED_MAX = 100;
+/**
+ * A remembered service the chain shows back on offer, while the marketplace's
+ * list still leaves it out, is shown for this long after it changed on the
+ * chain. The site's list is a few minutes behind the chain at most (it is
+ * rebuilt at most every 45 s and kept 30 s at its edge, up to 90 s while it is
+ * renewed); one it still leaves out after this is left out for a reason of its
+ * own (its safety check ran out, its agent stopped), and the list is followed.
+ */
+const CATCH_UP_MS = 5 * 60_000;
+/** When the chain cannot be read, what it said of a listing this recently still counts. */
+const CHAIN_VIEW_MS = 2 * 60_000;
+const CHAIN_VIEW_MAX = 2_000;
+
+/**
+ * A row of the marketplace's list with the terms the chain has now, or null
+ * when the chain says it is not what the list says: not in that state any
+ * more, full, priced in a token, or committed to other words (a new
+ * description waits for its own safety check, and the list shows it once it
+ * passed). A price, delivery time or capacity changed on the chain is taken
+ * from the chain: a hire is quoted from the chain anyway.
+ */
+function withChainTerms(row: CatalogRow, chain: ListingNow, state: ServiceState): CatalogRow | null {
+  if (chain.state !== state || chain.providerAgent !== row.providerAgent) return null;
+  if (row.specHashHex !== null && chain.specHashHex !== row.specHashHex) return null;
+  if (state === "active" && (chain.tokenPriced || (chain.maxOpenJobs > 0 && chain.openJobs >= chain.maxOpenJobs))) return null;
+  return {
+    ...row,
+    priceLamports: chain.priceLamports,
+    listingVersion: chain.version,
+    maxOpenJobs: chain.maxOpenJobs,
+    deliverySecs: chain.deliverySecs,
+    operator: chain.operator,
+    operatorFeeBps: chain.operatorFeeBps,
+  };
+}
+
+/** True when `version` (a decimal string) is later than `than`; false when either is not known. */
+function laterVersion(version: string, than: string | undefined): boolean {
+  if (than === undefined) return false;
+  try {
+    return BigInt(version) > BigInt(than);
+  } catch {
+    return false;
+  }
 }
 
 export class ServiceDiscovery {
   private readonly snapshots = new Map<string, { expires: number; criteria: string; ranking: Ranking }>();
   private readonly recentRows = new Map<string, { row: CatalogRow; view: ServiceView }>();
+  /** Services the marketplace's list showed on offer, as it showed them last and when, oldest first. */
+  private readonly listed = new Map<string, { row: CatalogRow; at: number }>();
+  /** Each listing as the chain had it at the last read that answered, and when. */
+  private readonly chainView = new Map<string, { listing: ListingNow | null; at: number }>();
   constructor(private readonly source: {
     rate: () => Promise<number | null>;
     availability?: (row: CatalogRow) => Promise<ServiceView["availability"]>;
@@ -174,6 +235,12 @@ export class ServiceDiscovery {
     listServices: MarketServices["listServices"];
     ownServices: (listed: CatalogRow[]) => Promise<CatalogRow[]>;
     context: (rows: CatalogRow[], rate: number | null) => Promise<ServiceContext>;
+    /**
+     * The listings as the chain has them now (listing-now.ts), for a list read
+     * from a site that can be minutes behind the chain. Without it the rows are
+     * as the list has them.
+     */
+    listings?: (addresses: Address[]) => Promise<Map<Address, ListingNow | null>>;
     publicNetwork: boolean;
     now: () => number;
   }) {}
@@ -250,7 +317,88 @@ export class ServiceDiscovery {
       ...(cursor ? { cursor } : {}),
       ...(ranking.pending ? { pending: true } : {}),
       ...(ranking.recordsUnavailable ? { recordsUnavailable: true } : {}),
+      ...(ranking.unchecked ? { unchecked: true } : {}),
     } };
+  }
+
+  /**
+   * The rows of a search as the chain has them now (0.1.23). The marketplace's
+   * list is read from its site, which can be minutes behind the chain: a
+   * service taken off offer stayed on another computer's Hire list, and one put
+   * back on offer stayed off it, for minutes. Each search reads the listings
+   * it may show from the chain in one request (for up to 100), drops the ones
+   * the chain says are no longer what the list says, and takes back a service
+   * the list showed before and leaves out now when the chain shows it back on
+   * offer since then with the same words (`CATCH_UP_MS`). A service new to the
+   * marketplace still comes from the list: only the site can say that it
+   * passed its safety check.
+   */
+  private async current(listed: readonly CatalogRow[], rows: readonly CatalogRow[], state: ServiceState,
+    asked: (row: CatalogRow) => boolean): Promise<{ rows: CatalogRow[]; unchecked: boolean }> {
+    const read = this.source.listings;
+    if (read === undefined) return { rows: [...rows], unchecked: false };
+    const now = this.source.now();
+    // A narrow search reads the words of only the services it may show (hosted-discovery.ts).
+    if (state === "active") this.remember(listed.filter(asked), now);
+    const shown = new Set(rows.map((row) => row.listing));
+    const missing = state !== "active" ? [] : [...this.listed.values()]
+      .filter(({ row }) => !shown.has(row.listing) && asked(row))
+      .slice(-LISTED_ASKED_MAX)
+      .map(({ row }) => row);
+    const addresses = [...rows.filter(asked), ...missing].map((row) => row.listing);
+    if (addresses.length === 0) return { rows: [...rows], unchecked: false };
+    const view = new Map<string, ListingNow | null>();
+    let unchecked = false;
+    try {
+      for (const [listing, value] of await read(addresses)) {
+        view.set(listing, value);
+        this.chainView.delete(listing);
+        this.chainView.set(listing, { listing: value, at: now });
+      }
+      for (const [listing, kept] of this.chainView) {
+        if (this.chainView.size <= CHAIN_VIEW_MAX && now - kept.at < CHAIN_VIEW_MS) break;
+        this.chainView.delete(listing);
+      }
+    } catch {
+      for (const listing of addresses) {
+        const kept = this.chainView.get(listing);
+        if (kept !== undefined && now - kept.at < CHAIN_VIEW_MS) view.set(listing, kept.listing);
+        else unchecked = true;
+      }
+    }
+    const current: CatalogRow[] = [];
+    for (const row of rows) {
+      const chain = view.get(row.listing);
+      // Not asked, not read, or no listing this wallet can read there (a node behind the site, a layout it does not
+      // know): the row stays as the site's list has it. Only what the chain says for certain changes the list.
+      if (!chain) {
+        current.push(row);
+        continue;
+      }
+      const fresh = withChainTerms(row, chain, state);
+      if (fresh !== null) current.push(fresh);
+    }
+    for (const row of missing) {
+      const chain = view.get(row.listing);
+      if (!chain || !laterVersion(chain.version, row.listingVersion) || now - chain.updatedAtMs >= CATCH_UP_MS) continue;
+      const fresh = withChainTerms(row, chain, state);
+      if (fresh !== null) current.push(fresh);
+    }
+    return { rows: current, unchecked };
+  }
+
+  /** Note the services the marketplace's list shows on offer now (`current`). */
+  private remember(listed: readonly CatalogRow[], now: number): void {
+    for (const row of listed) {
+      // A row whose words are still being read is remembered as it was the last time it was whole.
+      if ((row.state ?? "active") !== "active" || row.details === "loading" || row.recordPending) continue;
+      this.listed.delete(row.listing);
+      this.listed.set(row.listing, { row, at: now });
+    }
+    for (const [listing, entry] of this.listed) {
+      if (this.listed.size <= LISTED_MEMORY_MAX && now - entry.at < LISTED_MEMORY_MS) break;
+      this.listed.delete(listing);
+    }
   }
 
   private async rank(params: DiscoveryQuery): Promise<Ranking> {
@@ -298,7 +446,11 @@ export class ServiceDiscovery {
       ...(provider === undefined ? {} : { provider }),
       ...(maxLamports === null ? {} : { maxLamports }),
     });
-    const rows = distinctOffers([...listed, ...(await this.source.ownServices(listed))], (row) => row);
+    // Only the listings this search may show are asked about on the chain.
+    const { rows, unchecked } = await this.current(listed,
+      distinctOffers([...listed, ...(await this.source.ownServices(listed))], (row) => row), params.state ?? "active",
+      (row) => (!exact || row.listing === query) && (provider === undefined || row.providerAgent === provider)
+        && (maxLamports === null || row.priceLamports <= maxLamports));
     const context = await this.source.context(rows, rate);
     const trustFiltered = minRating !== undefined || minPaidJobs !== undefined;
     let pending = trustFiltered && (context.known.record?.pending ?? 0) > 0;
@@ -366,6 +518,6 @@ export class ServiceDiscovery {
         (a.row.priceLamports < b.row.priceLamports ? -1 : a.row.priceLamports > b.row.priceLamports ? 1 : 0) ||
         (a.row.listing < b.row.listing ? -1 : a.row.listing > b.row.listing ? 1 : 0),
     );
-    return { rows: scored.map(({ row }) => row), context, pending, recordsUnavailable };
+    return { rows: scored.map(({ row }) => row), context, pending, recordsUnavailable, unchecked };
   }
 }

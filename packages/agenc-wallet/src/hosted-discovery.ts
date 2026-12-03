@@ -9,7 +9,13 @@ import { SERVICE_STATES, type ServiceState } from "./client/discovery.js";
 import { createPagedIndex, type ReadJson } from "./paged-index.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const CATALOG_TTL_MS = 60_000;
+/**
+ * How long the marketplace's list of services is kept before it is read
+ * again. The site keeps the list 30 s at its edge, so reading it more often
+ * gains little; keeping it a minute on top of that made a service put on offer
+ * show on the Hire list up to a minute later than the site had it (0.1.23).
+ */
+const CATALOG_TTL_MS = 20_000;
 
 const CATALOG_PAGE_SIZE = 100;
 /** How long a provider's list of finished jobs is kept before it is read again. */

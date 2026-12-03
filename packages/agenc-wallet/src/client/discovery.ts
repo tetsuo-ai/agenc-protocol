@@ -28,6 +28,13 @@ export interface DiscoveryPage {
   networkFee: Money;
   pending?: boolean;
   recordsUnavailable?: boolean;
+  /**
+   * Some services could not be checked against the chain for this answer
+   * (0.1.23): they are as the marketplace's list has them, which can be a few
+   * minutes behind. Absent when every one was checked, or when the list is
+   * read from the chain itself.
+   */
+  unchecked?: boolean;
   cursor?: string;
   /** Echoed on the read itself so an agent connection needs no owner-only overview. */
   discovery?: typeof DISCOVERY_CAPABILITY;

@@ -564,6 +564,24 @@ describe("jobs the marketplace's list forgot", () => {
     expect(second.record?.listings.get(LISTING)).toMatchObject({ jobs: count });
   });
 
+  it("serves fewer services from a record read for more, and reads again for a service it does not cover (0.1.23)", async () => {
+    const { source, asked } = await world({
+      accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)]],
+    });
+    const keeper = createRecordKeeper(source(), () => 0);
+    expect((await keeper.read([ROW, OTHER_ROW], 5_000)).record).not.toBeNull();
+    const reads = asked.length;
+    // One service taken off offer: the record already read holds the other one.
+    const fewer = await keeper.read([ROW], 5_000);
+    expect(fewer).toMatchObject({ reading: false });
+    expect(fewer.record?.facts.has(PROVIDER)).toBe(true);
+    expect(asked).toHaveLength(reads);
+    // A service the record does not hold is read.
+    const other = { listing: at(30), providerAgent: OTHER_PROVIDER, specHashHex: SPEC };
+    expect((await keeper.read([ROW, other], 5_000)).record).not.toBeNull();
+    expect(asked.length).toBeGreaterThan(reads);
+  });
+
   it("finds the description and the status where a job's record keeps them", () => {
     const done = taskData({ spec: SPEC });
     expect(Buffer.from(done.slice(TASK_DESCRIPTION_OFFSET, TASK_DESCRIPTION_OFFSET + 32)).toString("hex")).toBe(SPEC);

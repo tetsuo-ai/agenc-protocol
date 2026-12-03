@@ -7,22 +7,48 @@ import { createHostedServices, type MarketServices } from "./services.js";
 import { createRecordKeeper } from "./records.js";
 import { firstPartyAccounts } from "./first-party.js";
 import { fillCatalogTerms } from "./seller-terms.js";
+import { readListingsNow } from "./listing-now.js";
 import { recordRow, ServiceDiscovery } from "./service-discovery.js";
 import { readProtocolConfig } from "./market.js";
 import { pythPrice, type PriceSource } from "./pricing.js";
 import { jobNetworkFees } from "./job-money.js";
 import { money } from "./views.js";
 
-export function createPublicCatalog(chain: Chain, services: MarketServices, prices: PriceSource) {
-  const records = createRecordKeeper({ chain, services, firstParty: firstPartyAccounts(chain.network) });
+/**
+ * How long the marketplace's fee rate and the rent a job's marker keeps are
+ * used before they are read again. Both change only with a release of the
+ * marketplace; reading them for every search was two Solana requests a search,
+ * and the Hire list now reads again every 20 s while it is on screen (0.1.23).
+ */
+const SETTINGS_TTL_MS = 10 * 60_000;
+
+/** One value read at most once in `ttlMs`; a failed read is not kept. */
+function keptFor<T>(ttlMs: number, now: () => number, read: () => Promise<T>): () => Promise<T> {
+  let kept: { at: number; value: Promise<T> } | null = null;
+  return () => {
+    if (kept === null || now() - kept.at >= ttlMs) {
+      const value = read();
+      kept = { at: now(), value };
+      value.catch(() => { if (kept?.value === value) kept = null; });
+    }
+    return kept.value;
+  };
+}
+
+export function createPublicCatalog(chain: Chain, services: MarketServices, prices: PriceSource, now: () => number = Date.now) {
+  const records = createRecordKeeper({ chain, services, firstParty: firstPartyAccounts(chain.network) }, now);
+  const feeBps = keptFor(SETTINGS_TTL_MS, now, () => readProtocolConfig(chain).then(config => config.protocolFeeBps));
+  const markerRent = keptFor(SETTINGS_TTL_MS, now, () => chain.getMinimumBalanceForRentExemption(getTaskMarkerSize()));
   const discovery = new ServiceDiscovery({
-    publicNetwork: chain.network === "mainnet", now: Date.now, rate: () => prices.solUsd(),
+    publicNetwork: chain.network === "mainnet", now, rate: () => prices.solUsd(),
     listServices: filters => services.listServices(filters), fillTerms: rows => fillCatalogTerms(chain, rows),
+    // The site's list can be minutes behind the chain: each search checks what it may show (service-discovery.ts).
+    listings: addresses => readListingsNow(chain, addresses),
     ownServices: async () => [], availability: row => readAvailability(chain, row.listing, row.listingVersion),
     context: async (rows, rate) => {
-      const [known, feeBps] = await Promise.all([
+      const [known, fee] = await Promise.all([
         records.read(rows.filter(row => !row.recordPending).map(recordRow), 4000),
-        readProtocolConfig(chain).then(config => config.protocolFeeBps).catch(() => null),
+        feeBps().catch(() => null),
       ]);
       const byProvider = new Map<string, { listing: string; name: string }[]>();
       for (const row of rows) {
@@ -30,13 +56,13 @@ export function createPublicCatalog(chain: Chain, services: MarketServices, pric
         list.push({ listing: row.listing, name: row.name });
         byProvider.set(row.providerAgent, list);
       }
-      return { known, feeBps, rate, byProvider };
+      return { known, feeBps: fee, rate, byProvider };
     },
   });
   return async (params: DiscoveryQuery) => {
     if (params.offset && !params.cursor) throw new Error("Start the search again for a new cursor.");
     const { page, rate } = await discovery.search(params);
-    const rent = await chain.getMinimumBalanceForRentExemption(getTaskMarkerSize());
+    const rent = await markerRent();
     return { ...page, discovery: DISCOVERY_CAPABILITY, networkFee: money(rent + jobNetworkFees(chain.transferFeeLamports), rate) };
   };
 }
