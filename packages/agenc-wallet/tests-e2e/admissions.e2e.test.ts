@@ -166,6 +166,32 @@ describe("admissions closed before an update (0.1.24)", () => {
     expect(wallet.admissions().closedUntil).not.toBeNull();
   }, 60_000);
 
+  it("holds a slot for admissions while every other request slot is busy, so a renewal is never refused as busy", async () => {
+    world = await startWorld({});
+    const { wallet } = world;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    // Overviews that do not answer until released fill every ordinary slot of the connection.
+    const busy = new Proxy(wallet, {
+      get(target, key) {
+        if (key === "overview") return async () => { await held; return target.overview(); };
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const socketPath = path.join(world.dataDir, "wallet.sock");
+    const ownerToken = "admissions-test-owner-credential-32-chars";
+    server = await serveWallet({ wallet: busy, socketPath, ownerToken, agentExists: (id) => wallet.hasAgent(id) });
+    client = await connectWallet({ socketPath, token: ownerToken });
+    const reads = Array.from({ length: 16 }, () => client!.call("overview", {}));
+    await delay(200);
+    await expect(client.call("overview", {})).rejects.toMatchObject({ code: "BUSY" });
+    expect((await client.call("admissions.close", { untilMs: Date.now() + 60_000 })).closedUntil).not.toBeNull();
+    expect((await client.call("admissions.open", {})).closedUntil).toBeNull();
+    release();
+    await Promise.all(reads);
+  }, 60_000);
+
   it("opens by itself at the time it was closed until", async () => {
     const work = execution();
     world = await startWorld({ earn: work.earn });

@@ -45,6 +45,13 @@ export function brokerSocketPath(socket: string): string {
 
 const MAX_CONNECTIONS = 64;
 const MAX_IN_FLIGHT = 16;
+/**
+ * Requests that hold or lift every agent's admissions for an update (`admissions.*`) answer from memory and keep slots
+ * of their own beyond `MAX_IN_FLIGHT`: a connection busy with other requests still renews the hold, or lifts it. A
+ * renewal refused as busy let the hold lapse during a long install (review of 0.1.24, P1).
+ */
+const CONTROL_METHODS: ReadonlySet<string> = new Set(["admissions.close", "admissions.open", "admissions.status"]);
+const MAX_CONTROL_IN_FLIGHT = 2;
 const HELLO_TIMEOUT_MS = 5_000;
 
 /** Longest socket path every supported system accepts (macOS allows 103). */
@@ -502,6 +509,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     sockets.add(socket);
     let session: Session | null = null;
     let inFlight = 0;
+    let controlInFlight = 0;
     let unsubscribe: (() => void) | null = null;
 
     const send = (value: unknown): void => {
@@ -617,7 +625,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
           });
           return;
         }
-        if (inFlight >= MAX_IN_FLIGHT) {
+        const control = CONTROL_METHODS.has(request.method);
+        if (control ? controlInFlight >= MAX_CONTROL_IN_FLIGHT : inFlight >= MAX_IN_FLIGHT) {
           respond({
             id: request.id,
             ok: false,
@@ -625,7 +634,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
           });
           return;
         }
-        inFlight += 1;
+        if (control) controlInFlight += 1;
+        else inFlight += 1;
         const method = request.method as WalletMethod;
         void (async () => {
           try {
@@ -647,7 +657,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             else if (error.cause !== undefined) log(`${method}: ${describeError(error)}`);
             respond({ id: request.id, ok: false, error: toWalletErrorShape(error) });
           } finally {
-            inFlight -= 1;
+            if (control) controlInFlight -= 1;
+            else inFlight -= 1;
           }
         })();
       },
