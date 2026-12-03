@@ -441,6 +441,27 @@ describe("a job whose job spec cannot be fetched", () => {
     expect(marks).toEqual(["counted", "over"]);
   });
 
+  it("ends the count of a first-hour release with no known outcome once a later look finds the claim gone", async () => {
+    const { AgencError } = await import("@tetsuo-ai/marketplace-sdk");
+    const { ctx, accounts, waitOut } = await heldJob();
+    ctx.fetchUri = async () => { throw new Error("connect ECONNREFUSED specs.example"); };
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claim, claimData(1_800_000_000n - values.CLAIM_RELEASE_GRACE_SECS + 300n));
+    const marks: string[] = [];
+    ctx.refundRelease = () => { marks.push("counted"); return () => { marks.push("over"); }; };
+    // Sent, and not seen to land or fail.
+    ctx.client = { send: async () => { throw new AgencError("Interrupted", { signature: "practice-release" }); } } as unknown as MarketplaceClient;
+    await resumeOpenClaim(ctx, agent);
+    expect(marks).toEqual(["counted"]);
+    // It landed: the next look finds the claim gone and the task open again, and records the claim released.
+    accounts.delete(claim);
+    accounts.set(TASK, taskData(TaskStatus.Open));
+    waitOut();
+    await resumeOpenClaim(ctx, agent);
+    expect(loadState(ctx.stateDir).failedJobs).toEqual([expect.objectContaining({ claimReleased: true })]);
+    expect(marks).toEqual(["counted", "over"]);
+  });
+
   it("uses up an attempt when it is fetched but is not the job spec the task names", async () => {
     const { stateDir, ctx, waitOut } = await heldJob();
     ctx.fetchUri = async () => new TextEncoder().encode(JSON.stringify({ payload: { title: "Something else" } }));

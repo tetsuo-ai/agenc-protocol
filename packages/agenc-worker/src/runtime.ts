@@ -1257,6 +1257,8 @@ export function giveUpJob(
     claimReleased: boolean;
   },
 ): FailedJob {
+  // A claim recorded as released is settled: a first-hour release with no known outcome counts no more.
+  if (details.claimReleased) refundSettled(ctx, marker.task as Address);
   const reason = reasonLine(details.reason);
   const rewardAmount =
     details.rewardAmount ??
