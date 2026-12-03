@@ -444,7 +444,10 @@ it("refunds a provably unused submission reservation and requires a new approval
 it("recognizes a signed release after losing its response and restarting", async () => {
   let lose = false;
   const { wallet, id, task } = await setup(undefined, undefined, undefined, {
-    chain: base => ({ ...base, workOutcome: receipt => lose ? Promise.resolve("pending") : base.workOutcome!(receipt) }),
+    // While `lose`, the finalized view has not caught up with the closed claim yet (0.1.24: a claim gone for good
+    // settles a Give back by itself).
+    chain: base => ({ ...base, workOutcome: receipt => lose ? Promise.resolve("pending") : base.workOutcome!(receipt),
+      readFinalizedAccount: async account => lose ? new Uint8Array(1) : base.readFinalizedAccount!(account) }),
     transport: base => ({ ...base, async sendAndConfirm(tx) {
       const result = await base.sendAndConfirm(tx);
       if (lose) throw new Error("connection closed after confirming");

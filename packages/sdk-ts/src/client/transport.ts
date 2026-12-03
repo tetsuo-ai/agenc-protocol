@@ -181,10 +181,12 @@ export interface RpcTransportConfig {
    * leader dropped gets another chance before its blockhash runs out. Each
    * copy passes the same `beforeSend` admission as the first; once that
    * refuses, no more copies are sent. Copies are best effort: one at a time,
-   * never awaited by the confirmation polls, each request abandoned after
-   * the interval or the confirmation deadline, whichever comes first, and a
-   * copy that fails is not an error (the first one is already out). Unset:
-   * never (the RPC node's own retry policy applies).
+   * never awaited by the confirmation polls, each sent halfway between two
+   * polls (a rate-limited connection has a free turn again by then), each
+   * request abandoned after the interval or the confirmation deadline,
+   * whichever comes first, and a copy that fails is not an error (the first
+   * one is already out). Unset: never (the RPC node's own retry policy
+   * applies).
    */
   rebroadcastIntervalMs?: number;
 }
@@ -658,6 +660,10 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
       let copies = copyEveryMs > 0;
       let copiedAt = Date.now();
       let copying = false;
+      // A copy is due: it goes halfway through the wait before the next poll,
+      // not right after the height read, so a limited connection whose one
+      // free turn that read just took has given one back by then.
+      let copyDue = false;
       // Best effort: never awaited by the polls, one at a time, and given up
       // after the interval or the confirmation deadline, whichever is sooner.
       const sendCopy = () => {
@@ -699,8 +705,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
               epochInfo.blockHeight <= lastValidBlockHeight &&
               Date.now() - copiedAt >= copyEveryMs
             ) {
-              copiedAt = Date.now();
-              sendCopy();
+              copyDue = true;
             }
             if (epochInfo.blockHeight > lastValidBlockHeight) {
               // The height view says expired, but the status view may simply
@@ -737,7 +742,16 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
               `Transaction ${signature} was not confirmed to "${commitment}" within ${timeoutMs}ms`,
             );
           }
-          await sleep(pollIntervalMs);
+          if (copyDue) {
+            copyDue = false;
+            const half = Math.floor(pollIntervalMs / 2);
+            await sleep(half);
+            copiedAt = Date.now();
+            sendCopy();
+            await sleep(pollIntervalMs - half);
+          } else {
+            await sleep(pollIntervalMs);
+          }
         }
       } catch (error) {
         // Anything thrown after submission (real on-chain failure, expiry,

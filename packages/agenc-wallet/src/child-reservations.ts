@@ -17,35 +17,46 @@ function messageWithoutLifetime(transaction: Transaction): string {
     typeof value === "bigint" ? value.toString() : value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value);
 }
 
+/**
+ * How long a check of a payer's reserved money made before the blockhash was
+ * read still holds at signing. A longer wait for the blockhash (a paused
+ * connection) and the check runs again: a debit could have landed meanwhile
+ * (review of 0.1.24).
+ */
+export const RESERVATION_CHECK_FRESH_MS = 3_000;
+
 /** Worker, seller, transfer and review builders all use the same agent signer.
  * Check the complete debit (including rent and fees), even on paths which
  * otherwise have no funding preflight. The wallet serializes the sends per payer.
  * 0.1.24: the check (a simulation) runs before the blockhash is read, on the
  * same transaction with a placeholder lifetime (`signerChecksBeforeBlockhash`),
- * so its call never ages the blockhash; signing then checks only that the
- * message and the reserved amount did not change, and simulates again if they
- * did, or if no such check ran. */
+ * so its call never ages the blockhash. Signing simulates again only when the
+ * message changed, when more is reserved now than the balance that check found
+ * after it, or when the blockhash took longer than
+ * {@link RESERVATION_CHECK_FRESH_MS}; else it signs on that check. That second
+ * simulation is a paced call between the blockhash and the send: rare. */
 export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () => bigint):
   KeyPairSigner & { [signerChecksAdmission]: true; [signerChecksBeforeBlockhash](transaction: Transaction): Promise<void> } {
-  const check = async (transaction: Transaction) => {
+  /** The payer's balance after this transaction, as a simulation finds it. */
+  const balanceAfter = async (transaction: Transaction) => {
     const after = await chain.balanceAfter?.(transaction, signer.address);
     if (after == null || after < held())
       throw new WalletError(
         "NOT_ENOUGH_MONEY",
         "This transaction would use SOL reserved for another job.",
       );
+    return after;
   };
-  /** The message checked before the blockhash and the amount reserved then. */
-  let checked: { message: string; held: bigint } | undefined;
+  /** The message checked before the blockhash, the balance found after it, and when. */
+  let checked: { message: string; after: bigint; at: number } | undefined;
   return {
     ...signer,
     [signerChecksAdmission]:true,
     async [signerChecksBeforeBlockhash](transaction) {
       checked = undefined;
-      const reserved = held();
-      if (reserved <= 0n) return;
-      await check(transaction);
-      checked = { message: messageWithoutLifetime(transaction), held: reserved };
+      if (held() <= 0n) return;
+      const after = await balanceAfter(transaction);
+      checked = { message: messageWithoutLifetime(transaction), after, at: Date.now() };
     },
     async signTransactions(transactions, options) {
       const before = checked;
@@ -54,8 +65,9 @@ export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () 
       if (reserved > 0n) {
         if (transactions.length !== 1)
           throw new WalletError("NOT_ALLOWED", "Review one transaction while this payer has reserved funds.");
-        if (!(before && reserved <= before.held && before.message === messageWithoutLifetime(transactions[0]!)))
-          await check(transactions[0]!);
+        if (!(before && reserved <= before.after && Date.now() - before.at <= RESERVATION_CHECK_FRESH_MS &&
+            before.message === messageWithoutLifetime(transactions[0]!)))
+          await balanceAfter(transactions[0]!);
       }
       recheckSigningAdmission(options);
       return signer.signTransactions(transactions, options);

@@ -4,18 +4,20 @@
 // signed transaction's blockhash (about 150 blocks, some 30 s on mainnet) aged. A buyer's turn-down was handed to the
 // node once, with the node told never to pass it on again, and it expired unlanded too. These tests play a busy
 // connection where every call costs blocks, and a node that drops a first copy.
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   generateKeyPairSigner, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getSignatureFromTransaction,
-  getTransactionDecoder, SolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, type Address, type RpcTransport, type Transaction,
+  getTransactionDecoder, SolanaError, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+  SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, type Address, type RpcTransport, type Transaction,
 } from "@solana/kit";
-import { createMarketplaceClient, type Transport } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, createMarketplaceClient, type Transport } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, limitedTransport, REBROADCAST_MS, transferInstruction, type Chain } from "../src/chain.js";
 import { reservationSigner } from "../src/child-reservations.js";
+import { WalletError } from "../src/errors.js";
 import { hideFromLog } from "../src/log.js";
 import { RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
-import { describeSendFailure, preflightRefusal, sanitizeLogText } from "../src/send-refusal.js";
-import { inTransportScope, type PendingListingSend } from "../src/transport-scope.js";
+import { describeSendFailure, preflightRefusal } from "../src/send-refusal.js";
+import { CHECKS_FRESH_MS, inTransportScope, type PendingListingSend } from "../src/transport-scope.js";
 
 /** Produced blocks a recent blockhash stays valid for, and the blocks a node's preflight needs left (Agave). */
 const LIFETIME = 150;
@@ -188,13 +190,12 @@ it("tells a preflight refusal from an unknown outcome, and logs what the node's 
   const failure = await scope().run(() => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 }))
     .catch((error: unknown) => error);
   expect(preflightRefusal(failure)).toBe("blockhash");
-  expect(describeSendFailure(failure)).toContain("Transaction simulation failed: Blockhash not found");
+  expect(describeSendFailure(failure)).toContain("SolanaError #-32002 (preflight refused) unitsConsumed 0 <- SolanaError #7050008 (blockhash not found)");
   expect(preflightRefusal(new Error("socket hang up"))).toBeNull();
   const logged = describeSendFailure(Object.assign(new Error("Transaction failed"), {
     logs: ["Program log: Instruction: SubmitTaskResult", `Program log: ${"x".repeat(500)}`],
   }));
-  expect(logged).toContain("program logs: Program log: Instruction: SubmitTaskResult | Program log: ");
-  expect(logged.length).toBeLessThan(600);
+  expect(logged).toBe("Error; program logs: Instruction: SubmitTaskResult (and 1 other line)");
 });
 
 it("keeps a step's blockhash fresh when the connection pauses while its checks read the chain", async () => {
@@ -277,32 +278,108 @@ it("checks a payer's reserved money before the blockhash is read, and signs with
   const client = createMarketplaceClient({ signer, transport });
   await client.send([transferInstruction(signer, signer.address, 1n)]);
   expect(steps).toEqual(["simulate 1111", "blockhash", "send"]);
-  // More money reserved meanwhile: the signature checks again, on the transaction it signs.
+  // More money reserved meanwhile, still within what the check found the payer keeps: no second simulation.
   steps.length = 0;
-  const raising = reservationSigner(await generateKeyPairSigner(), {
-    balanceAfter: async (tx: Transaction) => {
-      steps.push(`simulate ${getCompiledTransactionMessageDecoder().decode(tx.messageBytes).lifetimeToken.slice(0, 4)}`);
-      reserved += 1n;
-      return 5_000n;
-    },
-  } as unknown as Chain, () => reserved);
-  await createMarketplaceClient({ signer: raising, transport }).send([transferInstruction(raising, raising.address, 1n)]);
-  expect(steps).toEqual(["simulate 1111", "blockhash", "simulate 1111", "send"]);
+  const raising = (to: bigint): Transport => ({ ...transport, getLatestBlockhash: async () => {
+    reserved = to;
+    return transport.getLatestBlockhash();
+  } });
+  await createMarketplaceClient({ signer, transport: raising(1_500n) }).send([transferInstruction(signer, signer.address, 1n)]);
+  expect(steps).toEqual(["simulate 1111", "blockhash", "send"]);
+  // More than it keeps: the signature checks again, on the transaction it signs.
+  steps.length = 0;
+  reserved = 1_000n;
+  await expect(createMarketplaceClient({ signer, transport: raising(2_500n) }).send([transferInstruction(signer, signer.address, 1n)]))
+    .rejects.toThrow(/reserved for another job/);
+  expect(steps).toEqual(["simulate 1111", "blockhash", "simulate 1111"]);
 });
 
-it("keeps no address or credential from outside text in a log line, even where it is cut", () => {
-  // Review of 0.1.24: a cut before the connection was hidden could leave part of its key in the journal.
-  const connection = "https://rpc.example.test/v1/SECRETKEY0123456789";
-  hideFromLog(connection);
-  const cut = sanitizeLogText(`${"x".repeat(20)} ${connection} failed`, 30);
-  expect(cut).not.toContain("SECRET");
-  expect(sanitizeLogText("fetch https://other.example/?api-key=abc123 failed", 200)).toBe("fetch [address] failed");
-  expect(sanitizeLogText("token=abc123&x=1 Bearer abc.def", 200)).toBe("token=[hidden]&x=1 Bearer [hidden]");
-  const failure = Object.assign(new Error(`connect ECONNREFUSED ${connection}`), {
-    logs: ["Program log: Instruction: SubmitTaskResult", "not a program line: api-key=zzz", `Program log: see ${connection}`],
+it("keeps only codes and known log forms of a failed send, never the words of an RPC or a program", () => {
+  // Review of 0.1.24: an RPC message with `X-API-Key: <value>` or a JSON `access_token` passed the old filters, and
+  // the service log keeps every nested cause.
+  const secret = "s3cr3tVALUE0123456789";
+  hideFromLog(`https://rpc.example.test/v1/${secret}`);
+  const preflightFailure = new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE, {
+    __serverMessage: `upstream refused it; X-API-Key: ${secret}`,
+    accounts: null, fee: null, loadedAccountsDataSize: null, loadedAddresses: null,
+    logs: [`Program ${AGENC_COORDINATION_PROGRAM_ADDRESS} invoke [1]`, "Program log: Instruction: SubmitTaskResult",
+      `Program log: X-API-Key: ${secret}`, `Program ${AGENC_COORDINATION_PROGRAM_ADDRESS} failed: custom program error: 0x1771`],
+    postBalances: null, postTokenBalances: null, preBalances: null, preTokenBalances: null, replacementBlockhash: null,
+    returnData: null, unitsConsumed: 1_200n,
+    cause: new SolanaError(SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM, { code: 6001, index: 2 }),
+  } as never);
+  const failure = new Error(`send failed {"access_token":"${secret}"}`, {
+    cause: new WalletError("NETWORK", `X-API-Key: ${secret}`, { cause: Object.assign(new Error(`connect ECONNREFUSED https://rpc.example.test/v1/${secret}`), {
+      code: "ECONNREFUSED", cause: preflightFailure }) }),
   });
   const line = describeSendFailure(failure);
-  expect(line).not.toContain("SECRET");
-  expect(line).not.toContain("zzz");
-  expect(line).toContain("program logs: Program log: Instruction: SubmitTaskResult | Program log: see [solana connection]");
+  expect(line).not.toContain(secret);
+  expect(line).not.toContain("access_token");
+  expect(line).not.toContain("X-API-Key");
+  expect(line).toBe("Error <- WalletError NETWORK <- Error ECONNREFUSED <- SolanaError #-32002 (preflight refused) unitsConsumed 1200" +
+    " <- SolanaError #4615026 (program error) index 2 code 6001; program logs: AgenC invoke [1] | Instruction: SubmitTaskResult" +
+    " | AgenC failed: custom program error: 0x1771 (and 1 other line)");
+});
+
+it("reads the blockhash again after its checks run again when the wait for it ran their freshness out", async () => {
+  // Review of 0.1.24: a file could arrive while a paused connection held the blockhash read back, after the checks
+  // that said it was missing. A blockhash read long after the checks is read again after they run once more.
+  const node = busyNode({ blocksPerCall: 1, refuse: "Refused1111111111111111111111111111111111111" });
+  const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs: CHECKS_FRESH_MS + 500, maxWaitMs: 30_000 });
+  const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899", transport: node.transport, limit });
+  const signer = await generateKeyPairSigner();
+  let checks = 0;
+  const active = scope(async () => {
+    checks += 1;
+    // Another caller on the same connection is turned away as the first checks end: the blockhash waits out the pause.
+    if (checks === 1) await chain.getBalance("Refused1111111111111111111111111111111111111" as Address).catch(() => null);
+  });
+  const result = await active.run(() => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 }));
+  expect(node.landed.has(result.signature)).toBe(true);
+  expect(checks).toBe(2);
+  expect(node.methods.filter(method => method === "getLatestBlockhash")).toHaveLength(2);
+  expect(node.methods.slice(-3, -1)).toEqual(["getLatestBlockhash", "sendTransaction"]);
+}, 30_000);
+
+it("hands a copy on between two polls, so a connection with one free turn still passes it on", async () => {
+  // Review of 0.1.24: on a limit with one turn at a time, the poll's height read took that turn just before each copy
+  // asked for a free one, so no copy ever went and a dropped first copy expired.
+  const node = busyNode({ blocksPerCall: 0, msPerBlock: 100, dropFirst: true });
+  const limit = new RpcLimit({ ratePerSecond: 1.5, burst: 1 });
+  const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899", transport: node.transport, limit });
+  const signer = await generateKeyPairSigner();
+  const result = await scope().run(() => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 }));
+  expect(node.landed.has(result.signature)).toBe(true);
+  expect(node.copies.length).toBeGreaterThanOrEqual(2);
+  expect(new Set(node.copies.map(copy => copy.signature))).toEqual(new Set([result.signature]));
+}, 30_000);
+
+it("checks a payer's reserved money again at signing after a long wait for the blockhash", async () => {
+  // Review of 0.1.24: a debit could land while a paused connection held the blockhash read back, with the same bytes
+  // and the same reservation, and the check before the blockhash still passed it.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    let after = 2_000n;
+    const steps: string[] = [];
+    const signer = reservationSigner(await generateKeyPairSigner(), {
+      balanceAfter: async () => { steps.push("simulate"); return after; },
+    } as unknown as Chain, () => 1_000n);
+    const transport: Transport = {
+      getLatestBlockhash: async () => {
+        steps.push("blockhash");
+        vi.setSystemTime(Date.now() + 60_000);
+        after = 500n;
+        return { blockhash: "11111111111111111111111111111112" as never, lastValidBlockHeight: 100n };
+      },
+      sendAndConfirm: async tx => {
+        steps.push("send");
+        return { signature: getSignatureFromTransaction(tx), logs: [] };
+      },
+    };
+    await expect(createMarketplaceClient({ signer, transport }).send([transferInstruction(signer, signer.address, 1n)]))
+      .rejects.toThrow(/reserved for another job/);
+    expect(steps).toEqual(["simulate", "blockhash", "simulate"]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

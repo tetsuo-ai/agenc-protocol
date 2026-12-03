@@ -928,6 +928,8 @@ export class AgencWallet {
         const agent = this.#store.state.agents[agentId];
         return agent !== undefined && agentOffers(agent).some((offer) => offer.wanted && offer.listed);
       },
+      savedBytes: (agentId, signature) =>
+        this.#store.state.agents[agentId]?.refills.find(charge => charge.signature === signature && charge.work?.signedTransaction)?.work?.signedTransaction,
       ownAddresses: () => this.#walletIds().map((entry) => entry.address),
       privateProcessing: (agentId, task) => this.#verifiedProcessing(agentId, task),
     });
@@ -4580,14 +4582,15 @@ export class AgencWallet {
     const notice = `Asked for changes: ${names} ${missing.length === 1 ? "is" : "are"} missing.`;
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const landing = landingWindow();
+    // The clock first, then the files (review of 0.1.24): a file that arrives while the clock is read is still seen.
     const checkBeforeSend = async () => {
-      const current = await reviewRead(this.#missingReviewFiles(job, provider, quote));
-      if (JSON.stringify(current) !== JSON.stringify(missing))
-        throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
       const left = await remaining();
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
+      const current = await reviewRead(this.#missingReviewFiles(job, provider, quote));
+      if (JSON.stringify(current) !== JSON.stringify(missing))
+        throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
     };
     try {
       await this.#withReviewPayment(job, quote, "change", async payer => {
@@ -4645,15 +4648,16 @@ export class AgencWallet {
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const task = job.task as Address;
     const landing = landingWindow();
+    // The clock first, then the delivery (review of 0.1.24): one published while the clock is read is still seen.
     const checkBeforeSend = async () => {
-      let again: DeliveryMiss | undefined;
-      const found = await this.#loadResult(submission.proofHashHex, submission.resultData, false, why => { again = why; });
-      if (found !== null || (again !== "unpublished" && again !== "mismatch"))
-        throw new WalletError("NOT_ALLOWED", "The delivery may be readable now. Check it again.");
       const left = await remaining();
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
+      let again: DeliveryMiss | undefined;
+      const found = await this.#loadResult(submission.proofHashHex, submission.resultData, false, why => { again = why; });
+      if (found !== null || (again !== "unpublished" && again !== "mismatch"))
+        throw new WalletError("NOT_ALLOWED", "The delivery may be readable now. Check it again.");
     };
     try {
       await this.#withReviewPayment(job, quote, "change", async payer => {
@@ -6187,8 +6191,10 @@ export class AgencWallet {
             ...(resend?.review && { review: resend.review }) };
         });
         await inTransportScope({
-          // An automatic change request still waiting for its turn when its landing time runs out is given up (0.1.24).
-          signal: automaticChange?.abandon ? AbortSignal.any([AbortSignal.timeout(60_000), automaticChange.abandon]) : AbortSignal.timeout(60_000),
+          signal: AbortSignal.timeout(60_000),
+          // An automatic change request not handed to the network before its landing time runs out is given up
+          // (0.1.24). One handed over in time is confirmed as any other send (review of 0.1.24).
+          ...(automaticChange?.abandon && { admission: automaticChange.abandon }),
           ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
           sending: receipt => {
             checkRoom();
@@ -6982,12 +6988,10 @@ export class AgencWallet {
       let attempt: PendingListingSend | undefined;
       let delivery: SubmissionIntent | undefined;
       /**
-       * Tries of this yes (0.1.24). A second one only for a Submit or Give back whose first try the chain shows
-       * never landed and never can: the yes is for the step done once, and at most one try can land.
+       * Tries of this yes (0.1.24). A second one only for a Submit or Give back whose first try the node refused in
+       * its preflight for a blockhash it did not know: the yes is for the step done once, and at most one try lands.
        */
       let tries = 0;
-      /** The first try's signature, once a second try starts. The same one again (its blockhash unchanged) is a copy. */
-      let firstTry: string | undefined;
       const amount = BigInt(charge.lamports);
       const check = () => {
         this.#workLane(agentId, action === "release");
@@ -7080,15 +7084,16 @@ export class AgencWallet {
         }
         const micros = (amount * BigInt(Math.ceil(rate! * 1_000_000)) + 9_999_999n) / 10_000_000n;
         this.#store.update(draft => recordSent(draft, receipt.signature, { kind: action, agentId, jobId: task, at: this.#now() }));
-        // A second try keeps its own charge: the first one's stays reserved until the chain settles it. The same
-        // transaction again (same signature) is the first one's charge.
+        // A second try's charge is the first one's again: that one went with the refusal that ended its try.
         this.#store.update(draft => this.#reserveCharge(draft.agents[agentId]!, {
-          id: tries > 0 && receipt.signature !== firstTry ? `${id}:again` : id, lamports: charge.lamports, usdCents: Number(micros) / 1_000_000, ts: this.#now(),
+          id, lamports: charge.lamports, usdCents: Number(micros) / 1_000_000, ts: this.#now(),
           signature: receipt.signature, work: { lastValidBlockHeight: receipt.lastValidBlockHeight, ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }), fee: job.networkFee.lamports, rate: rate! },
         }));
       };
       const step: ChosenStep = action === "release" && job.cleanup ? "cleanup" : action;
       for (;;) {
+        /** This try was refused in the node's preflight, and a second one follows. */
+        let again = false;
         try {
           if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
           await inTransportScope({ signal, sending, beforeSend, finalCheck, confirmed: () => {} }, async () => {
@@ -7111,21 +7116,27 @@ export class AgencWallet {
           // A Submit or Give back the connection refused in its preflight never left it: known now, not only once its
           // blockhash has run out (0.1.24).
           const refused = sent && action !== "claim" ? preflightRefusal(error) : null;
-          // 0.1.23: a send that ended without an answer is checked at once, in this lane. Landed is the yes gone
-          // through. Not landed, or refused on chain, is cleared so the job offers the step again, and pending is kept
-          // and looked at again until it is known: the person hears which, never only "refresh".
-          const settled = attempt === undefined ? null : await this.#settleChosenStep(agentId, ctx, agent, attempt, 0, refused !== null);
-          if (settled === "landed") {
-            landedLate = true;
-            return;
-          }
-          // 0.1.24: a first Submit or Give back that never landed and never can (its blockhash was unknown to the
-          // node, or ran out with nothing on chain) goes once more under the same yes: checked again, signed on a new
-          // blockhash. On mainnet on 2026-12-03 each such first try that was sent again by hand landed.
-          // Never a third, never after a deterministic refusal, and never a take.
-          if (tries === 0 && action !== "claim" && settled === "expired" && refused !== "refused") {
-            this.#log(`earn ${agentId}: the ${action} did not reach the network; sending it once more on a new blockhash`);
+          // 0.1.24, lead decision after review: the one case that signs again by itself. The node refused the first
+          // try in its preflight for a blockhash it did not know, so that try never left the node: it can never land
+          // and cost nothing, and that answer is the proof. Its journal entry and its charge go at once, and nothing is
+          // read before the second try (a 429 on such a read stopped it). It goes under the same yes, checked again
+          // and signed on a new blockhash: on mainnet on 2026-12-03 such a first try sent again by hand landed. After
+          // an expiry, even one the chain proves, nothing is signed again by itself: the attempt is settled below,
+          // looked at again while pending, and the card comes back with words, as in 0.1.23. Never a third try,
+          // never after another refusal (the same simulation fails the same way), and never a take.
+          if (tries === 0 && refused === "blockhash" && attempt !== undefined) {
+            this.#forgetRefusedTry(agentId, ctx, task, attempt.signature);
+            again = true;
+            this.#log(`earn ${agentId}: the node refused the ${action} before passing it on; sending it once more on a new blockhash`);
           } else {
+            // 0.1.23: a send that ended without an answer is checked at once, in this lane. Landed is the yes gone
+            // through. Not landed, or refused on chain, is cleared so the job offers the step again, and pending is
+            // kept and looked at again until it is known: the person hears which, never only "refresh".
+            const settled = attempt === undefined ? null : await this.#settleChosenStep(agentId, ctx, agent, attempt, 0, refused !== null);
+            if (settled === "landed") {
+              landedLate = true;
+              return;
+            }
             if (error instanceof WalletError) throw error;
             if (assertionFailed(error)) throw new WalletError("NOT_ALLOWED", "The job or its quote changed before the transaction landed. Review a new quote.", { cause: error });
             // The SDK wraps a wallet refusal at the transport boundary in its own error.
@@ -7148,13 +7159,12 @@ export class AgencWallet {
           }
         } finally {
           // A read that fails here (a 429) keeps the charge reserved for the next pass and never replaces the
-          // send's own outcome, nor stops a second try (0.1.24).
-          if (sent) await this.#reconcileWorkAllowance(agentId).catch((error: unknown) =>
+          // send's own outcome (0.1.24). Not between two tries: the refused try's charge went with its refusal.
+          if (sent && !again) await this.#reconcileWorkAllowance(agentId).catch((error: unknown) =>
             this.#log(`earn ${agentId}: checking the ${action}'s charge: ${describeSendFailure(error)}`));
         }
-        // The first try is settled as not landed and its journal entry cleared: the second one starts over.
+        // The first try was refused before it left the node and is forgotten: the second one starts over.
         tries += 1;
-        firstTry = attempt?.signature;
         sent = false;
         attempt = undefined;
         delivery = undefined;
@@ -7174,9 +7184,10 @@ export class AgencWallet {
    * What became of a chosen step whose send ended without an answer (0.1.23), settled in the lane that sent it
    * (`settleChosenSend`: never signs, never sends again). A send this wallet never handed to the network, or one
    * proven never to land, is not landed at once. A step not landed or refused is remembered for its next quote
-   * (`#chosenTries`); one still pending is looked at again until it is known (`#watchChosenStep`). Never throws:
-   * an answer that could not be read leaves a recorded attempt pending. `refused`: the connection refused this
-   * attempt in its preflight, so it never passed it on (0.1.24), and a status that still says pending is not landed.
+   * (`#chosenTries`); one still pending is looked at again until it is known (`#watchChosenStep`), each look also
+   * reading what it would have changed on chain (`looks`: the looks so far). Never throws: an answer that could not
+   * be read leaves a recorded attempt pending. `refused`: the connection refused this attempt in its preflight, so
+   * it never passed it on (0.1.24): not landed, with no read of its status.
    */
   async #settleChosenStep(agentId: string, ctx: WorkerContext, agent: WorkerAgent, attempt?: PendingListingSend, looks = 0,
     refused = false): Promise<ChosenSendOutcome | null> {
@@ -7190,9 +7201,10 @@ export class AgencWallet {
       const checking: WorkerContext = attempt === undefined || read === undefined || (neverLands === undefined && !refused) ? ctx : {
         ...ctx,
         chosenOutcome: async receipt => {
+          if (refused && receipt.signature === attempt.signature) return "expired";
           const outcome = await read(receipt);
           return outcome === "pending" && receipt.signature === attempt.signature &&
-            (refused || await neverLands?.(attempt).catch(() => false) === true) ? "expired" : outcome;
+            await neverLands?.(attempt).catch(() => false) === true ? "expired" : outcome;
         },
       };
       settled = await settleChosenSend(checking, agent);
@@ -7204,9 +7216,27 @@ export class AgencWallet {
     }
     if (settled === null) return null;
     if (settled.outcome === "expired" || settled.outcome === "failed") this.#noteChosenTry(agentId, task, settled.action, settled.outcome);
-    if (settled.outcome === "pending") this.#watchChosenStep(agentId, looks);
-    this.#emit({ type: "overview" });
+    if (settled.outcome === "pending" && looks < CHOSEN_STEP_CHECKS) this.#watchChosenStep(agentId, looks);
+    // A look that finds it still pending changes nothing shown.
+    if (settled.outcome !== "pending" || looks === 0) this.#emit({ type: "overview" });
     return settled.outcome;
+  }
+
+  /**
+   * A chosen Submit or Give back the node refused in its preflight for a blockhash it did not know (0.1.24): it never
+   * left the node, so it can never land and it cost nothing. Its journal entry and its charge go at once, on that
+   * answer alone, with no read a busy connection could refuse.
+   */
+  #forgetRefusedTry(agentId: string, ctx: WorkerContext, task: string, signature: string): void {
+    const state = loadWorkerState(ctx.stateDir);
+    if (state.openClaim?.task === task && state.openClaim.chosenAttempt?.signature === signature) {
+      delete state.openClaim.chosenAttempt;
+      saveWorkerState(ctx.stateDir, state);
+    }
+    this.#store.update(draft => {
+      const agent = draft.agents[agentId];
+      if (agent) agent.refills = agent.refills.filter(charge => !(charge.work && charge.signature === signature));
+    });
   }
 
   /**
@@ -7231,10 +7261,10 @@ export class AgencWallet {
   }
 
   /**
-   * Look at an agent's chosen step again while the network has not confirmed it (0.1.23): once its blockhash has
-   * run out it is known, and settling it emits an overview, so the step comes back (or the job moves on) without
-   * Refresh jobs. Every 15 s at first, then once a minute, for about half an hour; the worker's own reconciliation
-   * goes on after that. One timer per agent.
+   * Look at an agent's chosen step again while the network has not confirmed it (0.1.23): its status, and since
+   * 0.1.24 what it changed on chain. Once it is known, settling it emits an overview, so the step comes back (or the
+   * job moves on) without Refresh jobs. Every 15 s at first, then once a minute, for about half an hour; the worker's
+   * own reconciliation goes on after that. One timer per agent.
    */
   #watchChosenStep(agentId: string, looks = 0): void {
     if (this.#closed || this.#closing || this.#chosenStepTimers.has(agentId) || !this.#chain.workOutcome) return;
@@ -7253,13 +7283,10 @@ export class AgencWallet {
     try { send = pendingChosenSend(loadWorkerState(this.#earn.stateDir(agentId)).openClaim); } catch { /* no journal, nothing waits */ }
     // Settled meanwhile by the worker's own reconciliation, which says so itself.
     if (send === null) return;
-    const outcome = await this.#chain.workOutcome!(send.receipt).catch(() => "pending" as const);
-    if (outcome === "pending") {
-      if (looks < CHOSEN_STEP_CHECKS) this.#watchChosenStep(agentId, looks);
-      return;
-    }
     try {
-      // Known now: settled in the job's own lane, as a confirmed send is.
+      // Settled in the job's own lane, as a confirmed send is. What it changed on chain is read too, also while its
+      // status still says pending or cannot be read (review of 0.1.24: a landed step whose status lagged was only
+      // looked at by its status, and stayed pending).
       await this.#workLane(agentId, true)((ctx, agent) => this.#settleChosenStep(agentId, ctx, agent, undefined, looks));
     } catch (error) {
       this.#log(`earn ${agentId}: settling a chosen step: ${describeError(error)}`);

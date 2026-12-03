@@ -106,10 +106,11 @@ async function fingerprintOnly(world: World, reviewWindowSecs: number, published
   await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
   const couplet = new TextEncoder().encode("The moon leans close to hear the sea\nAnd hums along in silver key");
   const proof = createHash("sha256").update(couplet).digest();
-  if (published) {
+  const publish = async () => {
     const uploader = sandbox.services.resultUploader(worker)!;
     await uploader.fetch(uploader.url, { method: "POST", body: couplet });
-  }
+  };
+  if (published) await publish();
   const resultData = new Uint8Array(64);
   resultData.set(new TextEncoder().encode(proof.toString("hex")));
   sandbox.advanceClock(60);
@@ -119,8 +120,63 @@ async function fingerprintOnly(world: World, reviewWindowSecs: number, published
     const job = await wallet.getJob(posted.id, true);
     return job.status === "delivered" && (job.result || job.deliveryUnread) ? job : null;
   });
-  return { delivered, balances: () => Promise.all([wallet.mainAddress, worker.address].map(world.balance)) };
+  return { delivered, publish, balances: () => Promise.all([wallet.mainAddress, worker.address].map(world.balance)) };
 }
+
+// Review of 0.1.24: with 121 s left, a change request handed to the network in its last second lost its confirmation
+// when that second ran out. Only the hand-over has to be in time; once out, it is confirmed as any other send.
+it("keeps confirming a change request handed to the network just before its landing time ran out", async () => {
+  let slow = 0;
+  const log: string[] = [];
+  w = await startWorld({ config: { log: line => log.push(line) }, transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    const result = await base.sendAndConfirm(tx, guard);
+    if (slow > 0) await new Promise(resolve => setTimeout(resolve, slow));
+    return result;
+  } }) });
+  const { wallet, sandbox } = w;
+  const { delivered, balances } = await fingerprintOnly(w, 3 * 3600, false);
+  const before = await balances();
+  sandbox.advanceClock(delivered.autoApproveAt! / 1000 - await sandbox.chain.clusterTime() - 121);
+  slow = 2_500;
+  await wallet.tick();
+  slow = 0;
+  expect(log.filter(line => line.includes("automatic change request"))).toEqual([]);
+  expect(await wallet.getJob(delivered.id, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: UNREAD_NOTICE });
+  expect(await balances()).toEqual([before[0]! - sandbox.chain.transferFeeLamports, before[1]]);
+}, 90_000);
+
+// Review of 0.1.24: a change request's last check read the delivery, then the clock, so a delivery published while
+// the clock was read was still sent back. The clock comes first now, then the delivery, then the blockhash.
+it("reads the clock before the delivery in a change request's last check, right before its blockhash", async () => {
+  const events: string[] = [];
+  let posted = false;
+  w = await startWorld({
+    chain: base => ({ ...base, clusterTime: async () => {
+      if (posted) events.push("clock");
+      return base.clusterTime();
+    } }),
+    services: base => ({ ...base,
+      postChangeRequest: async (...args) => {
+        await base.postChangeRequest!(...args);
+        posted = true;
+      },
+      fetchResult: input => {
+        if (posted) events.push("delivery");
+        return base.fetchResult(input);
+      } }),
+    transport: base => ({ ...base, getLatestBlockhash: () => {
+      if (posted) events.push("blockhash");
+      return base.getLatestBlockhash();
+    } }),
+  });
+  const { wallet, sandbox } = w;
+  const { delivered } = await fingerprintOnly(w, 3 * 3600, false);
+  sandbox.advanceClock(delivered.autoApproveAt! / 1000 - await sandbox.chain.clusterTime() - (2 * 3600 - 60));
+  await wallet.tick();
+  expect(await wallet.getJob(delivered.id, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: UNREAD_NOTICE });
+  const at = events.indexOf("blockhash");
+  expect(events.slice(at - 2, at + 1)).toEqual(["clock", "delivery", "blockhash"]);
+}, 90_000);
 
 it.each(["unpublished", "readable", "unreachable"] as const)("asks for changes by itself once, near the end of its review time, only for a delivery nothing can be read for (%s)", async kind => {
   w = await startWorld(kind !== "unreachable" ? {} : { services: base => ({ ...base,
