@@ -112,6 +112,7 @@ import {
   clusterNowSeconds,
   countedRefund,
   readTaskAccount,
+  refundSettled,
   runUpkeep,
   sendReleaseClaim,
   type UpkeepMemory,
@@ -1469,7 +1470,11 @@ async function releaseWithinGraceIfUnfetchable(
     return false;
   }
   const claim = await readClaim(ctx, agent, task);
-  if (claim === null) return false;
+  if (claim === null) {
+    // Gone: a release sent earlier with no known outcome landed, or the claim closed otherwise.
+    refundSettled(ctx, task);
+    return false;
+  }
   const now = await clusterNowSeconds(ctx);
   const left =
     Number(claim.claimedAt) + Number(values.CLAIM_RELEASE_GRACE_SECS) - now;

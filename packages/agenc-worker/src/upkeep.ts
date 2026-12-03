@@ -336,27 +336,50 @@ export async function sendReleaseClaim(
     options => ctx.client.send(instructions, options), check);
 }
 
+/** First-hour releases sent whose outcome is not known yet, by worker ledger and job: still counted (`countedRefund`). */
+const unknownRefunds = new Map<string, () => void>();
+
+/** A job's first-hour release is settled (it landed, or its claim is gone): an unknown outcome counts no more. */
+export function refundSettled(ctx: WorkerContext, task: Address): void {
+  unknownRefunds.get(`${ctx.stateDir}\0${task}`)?.();
+}
+
 /**
  * Run a first-hour release counted as work under way (`refundRelease`) until its outcome is known. One whose outcome
  * stays unknown (sent, but not seen to land or fail) may still land within that hour, so it stays counted until the
- * `secondsLeft` of the hour are over: a wallet stopped before then could come back too late to send it again.
+ * claim is seen released or gone (a later attempt, `markReleased`), or the hour is over: `secondsLeft` from before the
+ * send, so a send that took a while does not move the end. A wallet stopped before then could come back too late.
  */
 export async function countedRefund<T>(ctx: WorkerContext, task: Address, secondsLeft: number, release: () => Promise<T>): Promise<T> {
   const over = ctx.refundRelease?.(task);
   if (over === undefined) return release();
+  const cutoffMs = Date.now() + Math.max(0, secondsLeft) * 1_000;
   try {
     const result = await release();
     over();
+    refundSettled(ctx, task);
     return result;
   } catch (error) {
     // Proof that nothing was sent, or the chain's own refusal, is an outcome; anything else is not known yet.
     if (error instanceof AgencError && (error.signature === null || error.code !== null)) over();
-    else setTimeout(over, Math.max(0, secondsLeft * 1_000)).unref?.();
+    else {
+      // One count per job: this attempt's takes the place of an earlier one's.
+      refundSettled(ctx, task);
+      const key = `${ctx.stateDir}\0${task}`;
+      const end = (): void => {
+        if (unknownRefunds.get(key) !== end) return;
+        unknownRefunds.delete(key);
+        over();
+      };
+      unknownRefunds.set(key, end);
+      setTimeout(end, Math.max(0, cutoffMs - Date.now())).unref?.();
+    }
     throw error;
   }
 }
 
 function markReleased(ctx: WorkerContext, task: Address): void {
+  refundSettled(ctx, task);
   const state = loadState(ctx.stateDir);
   const job = state.failedJobs.find((entry) => entry.task === task);
   if (job === undefined || job.claimReleased) return;

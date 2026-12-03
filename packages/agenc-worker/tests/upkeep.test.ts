@@ -673,3 +673,37 @@ it("counts a first-hour release as work under way until its outcome is known, an
     expect(unknown.marks).toEqual(["counted", "over"]);
   } finally { vi.useRealTimers(); }
 });
+
+it("ends an unknown first-hour release's count once its claim is seen gone, and at the cutoff fixed before the send at the latest", async () => {
+  const { AgencError } = await import("@tetsuo-ai/marketplace-sdk");
+  const given = async (send: (...args: never[]) => Promise<unknown>) => {
+    const w = await setup({ send });
+    const marks: string[] = [];
+    w.ctx.refundRelease = () => { marks.push("counted"); return () => { marks.push("over"); }; };
+    givenUp(w.stateDir);
+    w.accounts.set(TASK, taskData(TaskStatus.InProgress));
+    // Claimed ten minutes ago: 3000 s of its first hour are left.
+    w.accounts.set(w.claim, claimData(BigInt(NOW + 7_200), BigInt(NOW - 600)));
+    return { w, marks };
+  };
+  // A later look finds the claim gone: the release landed after all, and it counts no more.
+  const gone = await given(async () => { throw new AgencError("Interrupted", { signature: "early-practice" }); });
+  expect(await releaseOwnClaims(gone.w.ctx, agent)).toEqual([]);
+  expect(gone.marks).toEqual(["counted"]);
+  gone.w.accounts.delete(gone.w.claim);
+  expect(await releaseOwnClaims({ ...gone.w.ctx }, agent)).toEqual([{ task: TASK, how: "closed" }]);
+  expect(gone.marks).toEqual(["counted", "over"]);
+  // A send that took two seconds before its outcome went unknown: the count still ends at the hour's end.
+  vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+  try {
+    const slow = await given(async () => {
+      vi.setSystemTime(Date.now() + 2_000);
+      throw new AgencError("Interrupted", { signature: "slow-practice" });
+    });
+    expect(await releaseOwnClaims(slow.w.ctx, agent)).toEqual([]);
+    vi.advanceTimersByTime(2_997_000);
+    expect(slow.marks).toEqual(["counted"]);
+    vi.advanceTimersByTime(1_000);
+    expect(slow.marks).toEqual(["counted", "over"]);
+  } finally { vi.useRealTimers(); }
+});
