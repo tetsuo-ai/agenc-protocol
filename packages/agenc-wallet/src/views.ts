@@ -198,6 +198,8 @@ function statusText(
   if (job.terms?.contest && status === "paid") return "The contest prize was paid.";
   if (job.role === "buying" && job.kind === "request") return requestText(job, status, amount, now);
   if (job.role === "working") {
+    // A step the owner said yes to waits for the network: never "working", nor the problem it answers (0.1.23).
+    if (job.workSending !== undefined && (status === "working" || status === "problem")) return SENDING_TEXT[job.workSending];
     switch (status) {
       case "working":
         return "Your agent is working on this job.";
@@ -250,6 +252,14 @@ function statusText(
       return job.error ?? "This did not go through. Nothing was spent.";
   }
 }
+
+/** A chosen job's step the owner said yes to, while the network has not confirmed it (0.1.23). */
+const SENDING_TEXT: Record<NonNullable<JobRecord["workSending"]>, string> = {
+  claim: "Taking the job. Waiting for the network to confirm.",
+  submit: "Submitting. Waiting for the network to confirm.",
+  release: "Giving the job back. Waiting for the network to confirm.",
+  cleanup: "Closing the expired claim. Waiting for the network to confirm.",
+};
 
 /** The same, for a request posted for anyone to take. */
 function requestText(job: JobRecord, status: JobStatus, amount: string, now: number): string {
@@ -345,6 +355,10 @@ export function jobView(
     status,
     statusText: requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
+    // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).
+    ...(job.role === "working" && (status === "working" || status === "problem") && job.workSending !== undefined &&
+      { sending: job.workSending === "cleanup" ? "release" as const : job.workSending }),
+    ...(job.role === "working" && status === "working" && job.workSending === undefined && job.workResultReady && { resultReady: true as const }),
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     task: job.task,

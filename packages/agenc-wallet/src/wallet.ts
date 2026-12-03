@@ -76,7 +76,7 @@ import {
 import { childHireActions } from "./child-hire-store.js";
 import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
-import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT } from "@tetsuo-ai/agenc-worker";
+import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
@@ -257,6 +257,40 @@ const WORK_JOB_EXPIRED = "This job expired. Open Jobs to see the actions availab
 const WORK_JOB_RELEASED = "This job was given back.";
 const WORK_JOB_UNAVAILABLE = "This job is no longer available for that action.";
 const WORK_JOB_REASSIGNED = "This job is no longer assigned to this worker.";
+
+/**
+ * A chosen step whose send ended without an answer (0.1.23: on mainnet a
+ * Submit expired unconfirmed and the person was told nothing). The wallet
+ * checks what became of its one signed attempt and says it, by the step: it
+ * did not reach the network ("expired": its blockhash expired and the
+ * signature is not on chain), the network refused it ("failed": only its fee
+ * was spent), or the network has not confirmed it yet ("pending": it can
+ * still land, so nothing is offered again until Market knows).
+ */
+type ChosenStep = "claim" | "submit" | "release" | "cleanup";
+const CHOSEN_STEP_NOT_LANDED: Record<ChosenStep, string> = {
+  claim: "The claim did not reach the network. Nothing was sent and nothing was spent. Take the job again.",
+  submit: "The submission did not reach the network. Nothing was sent and nothing was spent. Submit it again.",
+  release: "The release did not reach the network. Nothing was sent and nothing was spent. Give the job back again.",
+  cleanup: "The cleanup did not reach the network. Nothing was sent and nothing was spent. Close the expired claim again.",
+};
+const CHOSEN_STEP_REFUSED: Record<ChosenStep, string> = {
+  claim: "The network refused the claim. Only its network fee was spent. Check the job before taking it again.",
+  submit: "The network refused the submission. Only its network fee was spent. Submit it again.",
+  release: "The network refused the release. Only its network fee was spent. Give the job back again.",
+  cleanup: "The network refused the cleanup. Only its network fee was spent. Close the expired claim again.",
+};
+const CHOSEN_STEP_PENDING: Record<ChosenStep, string> = {
+  claim: "The claim was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can take the job again.",
+  submit: "The submission was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, Submit comes back in Waiting for you.",
+  release: "The release was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can give the job back again.",
+  cleanup: "The cleanup was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can close the expired claim again.",
+};
+/** A pending chosen step is looked at again this often at first, while its blockhash runs out (about 150 blocks). */
+const CHOSEN_STEP_CHECK_MS = 15_000;
+const CHOSEN_STEP_QUICK_CHECKS = 8;
+/** Then four times as seldom (once a minute), and after this many looks the worker's own reconciliation is left to it. */
+const CHOSEN_STEP_CHECKS = 40;
 
 /** A hire stopped before a later account would cost more than approved. */
 /** The agreed outputs a public job spec names. A malformed agreement is refused. */
@@ -493,6 +527,11 @@ export interface WalletConfig {
   listingTimeoutMs?: number;
   /** How long a terms read (`jobs.reviewRecord` with `termsOnly`) waits for a decision's costs. Default 40 seconds. */
   reviewTermsMs?: number;
+  /**
+   * How often a chosen job's step that waits for the network is looked at again at first (0.1.23). Default 15
+   * seconds, then once a minute.
+   */
+  chosenStepCheckMs?: number;
   /**
    * The owner-only folder of the wallet's own socket. A private job's per-run exchange socket and token file are
    * made there, so whatever keeps other programs away from the wallet's socket keeps them away from these too.
@@ -743,6 +782,13 @@ export class AgencWallet {
   readonly #workQuotes = new Map<string, WorkQuoteEntry>();
   readonly #closedWorkQuotes = new Map<string, string>();
   #workQuoteCheck: Promise<void> | null = null;
+  /**
+   * A chosen step whose signed attempt did not go through, by agent and job (0.1.23): the next quote for the same
+   * step says so (`WorkerQuote.lastTry`). Kept while the wallet runs, and forgotten when the job's next step is sent.
+   */
+  readonly #chosenTries = new Map<string, { action: WorkAction; outcome: "not_landed" | "failed" }>();
+  /** Agents whose chosen step waits for the network: a timer looks at it again until it is known (0.1.23). */
+  readonly #chosenStepTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * An agent's waiting hires, found when stopping it for good was refused for
    * them, with what each pays: its loop takes them whatever its smallest pay
@@ -5048,7 +5094,12 @@ export class AgencWallet {
         ? []
         : agentOffers(agent).flatMap((offer) => (offer.listing !== null ? [offer.listing] : [])),
     );
-    return this.#earn.jobs(agentId).map((entry) => ({
+    // A Submit is due only where the agent can still submit: Earns on and its job room ready (as `openWork` says).
+    const canSubmit = agent !== undefined && agent.earn.enabled && this.#earn.chosenRoomFor(agentId);
+    const jobs = this.#earn.jobs(agentId);
+    // A chosen step that waits for the network is looked at again until it is known (0.1.23).
+    if (jobs.some(entry => entry.sending !== undefined)) this.#watchChosenStep(agentId);
+    return jobs.map((entry) => ({
       id: `earn_${agentId}_${entry.task}`,
       ...(entry.modelUsage && { modelUsage: entry.modelUsage, settledSellerLamports: entry.earnedLamports?.toString() ?? null }),
       role: "working" as const,
@@ -5114,6 +5165,10 @@ export class AgencWallet {
       changes: [],
       error: entry.stopped ? stoppedJobSentence(entry.stopped, entry.terms?.contest !== undefined)
         : entry.failure === null ? null : earnFailureSentence(entry.failure),
+      ...(entry.sending !== undefined && { workSending: entry.sending }),
+      // Its room's result waits for the owner's Submit (0.1.23). Its time to deliver runs on the chain's clock: a
+      // host weighs `marketplaceDeadline` itself.
+      ...(entry.resultReady && canSubmit && { workResultReady: true as const }),
     }));
   }
 
@@ -6686,10 +6741,13 @@ export class AgencWallet {
         ...(action === "release" ? [] : [BigInt(job.deadline),BigInt("expiresAt" in job ? job.expiresAt : 0)]));
       if ((action === "release" && !view.canRelease) || (action === "submit" && !view.canSubmit))
         throw new WalletError("NOT_ALLOWED", "This job is no longer available for that action.");
+      const tried = this.#chosenTries.get(`${agentId}\n${job.task}`);
       const quote: WorkerQuote = {
         id: newId("work"), agentId, action, job: view, ...quoteTransfers(job, action, rate),
         dailyRemaining: money(this.#workRoom(this.#agentRecord(agentId), rate), rate),
         expiresAt: quotedAt + deadline - start,
+        // The last try of this same step for this job did not go through (0.1.23).
+        ...(tried?.action === action && { lastTry: tried.outcome }),
       };
       const terms = workAuthorizationTerms(job, action);
       for (const pending of this.pendingWork()) {
@@ -6723,6 +6781,8 @@ export class AgencWallet {
     const { agentId, action, job, charge } = entry.quote;
     const task = workAddress(job.task);
     const dispatch = this.#workLane(agentId, action === "release");
+    /** The send ended without an answer, and the check after it found it landed. */
+    let landedLate = false;
     await dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       const read = await observeAccounts(this.#chain, [task, entry.claim]);
@@ -6736,6 +6796,8 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
       let rate: number | undefined;
       let sent = false;
+      /** The one signed attempt, once the job's journal holds it. */
+      let attempt: PendingListingSend | undefined;
       let delivery: SubmissionIntent | undefined;
       const amount = BigInt(charge.lamports);
       const check = () => {
@@ -6806,6 +6868,9 @@ export class AgencWallet {
             state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }) };
           }
           saveWorkerState(ctx.stateDir, state);
+          attempt = receipt;
+          // A new try of this job's step: what became of an earlier one is no longer its news.
+          this.#chosenTries.delete(`${agentId}\n${task}`);
         }
         const micros = (amount * BigInt(Math.ceil(rate! * 1_000_000)) + 9_999_999n) / 10_000_000n;
         this.#store.update(draft => recordSent(draft, receipt.signature, { kind: action, agentId, jobId: task, at: this.#now() }));
@@ -6825,17 +6890,114 @@ export class AgencWallet {
         });
       } catch (error) {
         if (refusal) throw refusal;
+        // 0.1.23: a send that ended without an answer is checked at once, in this lane. Landed is the yes gone
+        // through. Not landed, or refused on chain, is cleared so the job offers the step again, and pending is kept
+        // and looked at again until it is known: the person hears which, never only "refresh".
+        const settled = attempt === undefined ? null : await this.#settleChosenStep(agentId, ctx, agent, attempt);
+        if (settled === "landed") {
+          landedLate = true;
+          return;
+        }
         if (error instanceof WalletError) throw error;
         if (assertionFailed(error)) throw new WalletError("NOT_ALLOWED", "The job or its quote changed before the transaction landed. Review a new quote.", { cause: error });
         // The SDK wraps a wallet refusal at the transport boundary in its own error.
         if (!sent && error instanceof Error && error.cause instanceof WalletError) throw error.cause;
+        const step: ChosenStep = action === "release" && job.cleanup ? "cleanup" : action;
+        const words = settled === "expired" ? CHOSEN_STEP_NOT_LANDED : settled === "failed" ? CHOSEN_STEP_REFUSED
+          : settled === "pending" ? CHOSEN_STEP_PENDING : null;
+        if (words !== null) throw new WalletError("NOT_AVAILABLE", words[step], { cause: error });
         throw new WalletError("NOT_AVAILABLE", "The worker could not confirm this action. Refresh the jobs before trying again.", { cause: error });
       } finally {
         if (sent) await this.#reconcileWorkAllowance(agentId);
       }
     }));
+    // A claim the check found landed is held as a confirmed one is: its parties are read as after any claim.
+    if (landedLate && action === "claim") await this.#sellerParties(agentId, task, true).catch(() => null);
     this.#emit({ type: "overview" });
     return { approved: true };
+  }
+
+  /**
+   * What became of a chosen step whose send ended without an answer (0.1.23), settled in the lane that sent it
+   * (`settleChosenSend`: never signs, never sends again). A send this wallet never handed to the network, or one
+   * proven never to land, is not landed at once. A step not landed or refused is remembered for its next quote
+   * (`#chosenTries`); one still pending is looked at again until it is known (`#watchChosenStep`). Never throws:
+   * an answer that could not be read leaves a recorded attempt pending.
+   */
+  async #settleChosenStep(agentId: string, ctx: WorkerContext, agent: WorkerAgent, attempt?: PendingListingSend, looks = 0): Promise<ChosenSendOutcome | null> {
+    let settled: Awaited<ReturnType<typeof settleChosenSend>> = null;
+    // The job, read before a claim that did not land clears it.
+    let task: string | null = null;
+    try { task = loadWorkerState(ctx.stateDir).openClaim?.task ?? null; } catch { /* the journal says nothing */ }
+    try {
+      const read = ctx.chosenOutcome;
+      const neverLands = this.#chain.sendNeverLands;
+      const checking: WorkerContext = attempt === undefined || read === undefined || neverLands === undefined ? ctx : {
+        ...ctx,
+        chosenOutcome: async receipt => {
+          const outcome = await read(receipt);
+          return outcome === "pending" && receipt.signature === attempt.signature &&
+            await neverLands(attempt).catch(() => false) === true ? "expired" : outcome;
+        },
+      };
+      settled = await settleChosenSend(checking, agent);
+    } catch (error) {
+      this.#log(`earn ${agentId}: checking a chosen step: ${describeError(error)}`);
+      let waiting: ChosenSend | null = null;
+      try { waiting = pendingChosenSend(loadWorkerState(ctx.stateDir).openClaim); } catch { /* the journal says nothing */ }
+      if (waiting !== null) settled = { action: waiting.action, outcome: "pending" };
+    }
+    if (settled === null) return null;
+    if (settled.outcome === "expired" || settled.outcome === "failed") this.#noteChosenTry(agentId, task, settled.action, settled.outcome);
+    if (settled.outcome === "pending") this.#watchChosenStep(agentId, looks);
+    this.#emit({ type: "overview" });
+    return settled.outcome;
+  }
+
+  /** Keep what became of a chosen step's try for that job's next quote of the same step (`WorkerQuote.lastTry`). */
+  #noteChosenTry(agentId: string, task: string | null, action: WorkAction, outcome: "expired" | "failed"): void {
+    if (task === null) return;
+    const key = `${agentId}\n${task}`;
+    this.#chosenTries.delete(key);
+    this.#chosenTries.set(key, { action, outcome: outcome === "expired" ? "not_landed" : "failed" });
+    while (this.#chosenTries.size > 200) this.#chosenTries.delete(this.#chosenTries.keys().next().value!);
+  }
+
+  /**
+   * Look at an agent's chosen step again while the network has not confirmed it (0.1.23): once its blockhash has
+   * run out it is known, and settling it emits an overview, so the step comes back (or the job moves on) without
+   * Refresh jobs. Every 15 s at first, then once a minute, for about half an hour; the worker's own reconciliation
+   * goes on after that. One timer per agent.
+   */
+  #watchChosenStep(agentId: string, looks = 0): void {
+    if (this.#closed || this.#closing || this.#chosenStepTimers.has(agentId) || !this.#chain.workOutcome) return;
+    const quick = this.#config.chosenStepCheckMs ?? CHOSEN_STEP_CHECK_MS;
+    const timer = setTimeout(() => {
+      this.#chosenStepTimers.delete(agentId);
+      this.#backgroundWork(this.#lookAtChosenStep(agentId, looks + 1));
+    }, looks < CHOSEN_STEP_QUICK_CHECKS ? quick : quick * 4);
+    timer.unref?.();
+    this.#chosenStepTimers.set(agentId, timer);
+  }
+
+  async #lookAtChosenStep(agentId: string, looks: number): Promise<void> {
+    if (this.#closed || this.#closing || this.#store.state.agents[agentId] === undefined) return;
+    let send: ChosenSend | null = null;
+    try { send = pendingChosenSend(loadWorkerState(this.#earn.stateDir(agentId)).openClaim); } catch { /* no journal, nothing waits */ }
+    // Settled meanwhile by the worker's own reconciliation, which says so itself.
+    if (send === null) return;
+    const outcome = await this.#chain.workOutcome!(send.receipt).catch(() => "pending" as const);
+    if (outcome === "pending") {
+      if (looks < CHOSEN_STEP_CHECKS) this.#watchChosenStep(agentId, looks);
+      return;
+    }
+    try {
+      // Known now: settled in the job's own lane, as a confirmed send is.
+      await this.#workLane(agentId, true)((ctx, agent) => this.#settleChosenStep(agentId, ctx, agent, undefined, looks));
+    } catch (error) {
+      this.#log(`earn ${agentId}: settling a chosen step: ${describeError(error)}`);
+      if (looks < CHOSEN_STEP_CHECKS) this.#watchChosenStep(agentId, looks);
+    }
   }
 
   async #reconcileWorkAllowance(agentId: string) {
@@ -7396,6 +7558,11 @@ export class AgencWallet {
   }
 
   #onEarnNotice(agentId: string, notice: EarnNotice): void {
+    if (notice.type === "attempt-ended") {
+      // A chosen step that did not go through: its next quote says so, and the job is read again (0.1.23).
+      this.#noteChosenTry(agentId, notice.task, notice.action, notice.outcome);
+      this.#emit({ type: "job", jobId: `earn_${agentId}_${notice.task}` });
+    }
     if (notice.type === "claim-ended") {
       const reason = notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;
       for (const [id, { quote }] of this.#workQuotes) {
@@ -8859,6 +9026,8 @@ export class AgencWallet {
   async #finishClose(): Promise<void> {
     if (this.#timer !== null) clearInterval(this.#timer);
     this.#timer = null;
+    for (const timer of this.#chosenStepTimers.values()) clearTimeout(timer);
+    this.#chosenStepTimers.clear();
     if (this.#checkTimer !== null) clearInterval(this.#checkTimer);
     this.#checkTimer = null;
     await this.#earn.stopAll();
