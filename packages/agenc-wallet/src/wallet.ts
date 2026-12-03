@@ -76,7 +76,7 @@ import {
 import { childHireActions } from "./child-hire-store.js";
 import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
-import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
+import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
@@ -202,6 +202,8 @@ import {
   normalizeJobSpecText,
   tidyText,
   type CatalogRow,
+  deliveryMissError,
+  type DeliveryMiss,
   type MarketServices,
   type ApprovalPayment,
   type PublishedJob,
@@ -4834,16 +4836,23 @@ export class AgencWallet {
     const pointer = job.deliveryPointer;
     if (pointer === undefined) return;
     if (job.result?.verified && job.result.hash === pointer.hash) return;
-    const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"));
+    let miss: DeliveryMiss | undefined;
+    const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"), false, why => { miss = why; });
     if (privateRequirementFromSpec(job.jobSpec) && result && (!/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(result.text ?? "") || createHash("sha256").update(result.text ?? "").digest("hex") !== pointer.hash)) {
       this.#patchJob(job.id, entry => {
         if (entry.deliveryPointer?.hash === pointer.hash && entry.deliveryPointer.dataBase64 === pointer.dataBase64) entry.result = null;
       });
       return;
     }
-    if (result !== null || job.result !== null) {
+    // Why this delivery could not be read, kept with it so the buyer is told (0.1.23: an outside worker's delivery
+    // showed nothing but its fingerprint). A private delivery is read through its exchange, never from here.
+    const unread = result === null && miss !== undefined && !privateRequirementFromSpec(job.jobSpec) ? { hash: pointer.hash, why: miss } : undefined;
+    if (result !== null || job.result !== null || job.deliveryMiss?.hash !== unread?.hash || job.deliveryMiss?.why !== unread?.why) {
       this.#patchJob(job.id, (entry) => {
-        if (entry.deliveryPointer?.hash === pointer.hash && entry.deliveryPointer.dataBase64 === pointer.dataBase64) entry.result = result;
+        if (entry.deliveryPointer?.hash !== pointer.hash || entry.deliveryPointer.dataBase64 !== pointer.dataBase64) return;
+        entry.result = result;
+        if (unread) entry.deliveryMiss = unread;
+        else delete entry.deliveryMiss;
       });
     }
   }
@@ -4852,9 +4861,10 @@ export class AgencWallet {
     proofHashHex: string,
     resultData: Uint8Array,
     fullText = false,
+    onMiss?: (why: DeliveryMiss) => void,
   ): Promise<JobRecord["result"]> {
     try {
-      const fetched = await this.#services.fetchResult({ proofHashHex, resultData });
+      const fetched = await this.#services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) });
       if (fetched !== null && fetched.bytes.length > 0) {
         let text: string | null = null;
         let files: DeliveryFile[] = [];
@@ -5559,8 +5569,9 @@ export class AgencWallet {
     const pointer = job.deliveryPointer !== undefined
       ? Buffer.from(job.deliveryPointer.dataBase64, "base64")
       : new TextEncoder().encode(view.result?.uri ?? "");
-    const result = await this.#loadResult(hash, pointer, true);
-    if (result === null) throw new WalletError("NETWORK", "The delivery could not be fetched right now. Try again in a moment.");
+    let miss: DeliveryMiss | undefined;
+    const result = await this.#loadResult(hash, pointer, true, why => { miss = why; });
+    if (result === null) throw deliveryMissError(miss);
     return result;
   }
 
@@ -5746,6 +5757,23 @@ export class AgencWallet {
 
   #reviewRequired(owner: boolean): WalletError {
     return new WalletError(owner ? "APPROVAL_REQUIRED" : "NOT_ALLOWED", "Review the current delivery and confirm this decision in Market.");
+  }
+
+  /**
+   * An agent's cancel of a job the main balance paid: only the owner cancels it, in Market. Its words follow the job
+   * (0.1.23: a request taken and given back, with nothing delivered, read "Review the current delivery"): a delivery
+   * waiting for review is said as one, and anything else as what it is.
+   */
+  #ownerCancels(job: JobRecord): WalletError {
+    if (job.chainStatus === "pending_validation") return this.#reviewRequired(false);
+    if (job.outcome !== null || (job.phase !== "active" && job.phase !== "hired" && job.phase !== "needs_approval"))
+      return new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
+    if (job.chainStatus === "reject_frozen") return new WalletError("NOT_ALLOWED", isRequest(job)
+      ? "This delivery was already turned down. Its reward is on hold until it is reviewed."
+      : "This delivery was already turned down. Its price is on hold until it is reviewed.");
+    return new WalletError("NOT_ALLOWED", isRequest(job)
+      ? "This request was paid from the main balance, so only the owner can cancel it, in Market."
+      : "This hire was paid from the main balance, so only the owner can cancel it, in Market.");
   }
 
   async #quoteReview(job: JobRecord, provider: Address, rate: number | null) {
@@ -6254,12 +6282,12 @@ export class AgencWallet {
     }
     // An agent cancels only what it paid for itself. A job the main balance
     // paid is the owner's purchase: the main key never signs for an agent.
-    if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
+    if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#ownerCancels(initial);
     await this.#advance(jobId, false, true);
     await this.#lock(`job:${jobId}`, async () => {
       const job = this.#jobRecord(jobId);
       // The payer is fixed at approval; checked again where the key is chosen.
-      if (!isOwner && job.payer !== "agent") throw this.#reviewRequired(false);
+      if (!isOwner && job.payer !== "agent") throw this.#ownerCancels(job);
       if (job.outcome === "refunded") return;
       if (job.phase !== "active" && job.phase !== "hired") {
         throw new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
@@ -6883,7 +6911,11 @@ export class AgencWallet {
         if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
         await inTransportScope({ signal, sending, beforeSend, confirmed: () => {} }, async () => {
           if (action === "claim") {
-            await takeOpenWork(ctx, agent, signal, task, authorize, () => sent);
+            await takeOpenWork(ctx, agent, signal, task, authorize, () => sent).catch((error: unknown) => {
+              // The room refused it before anything was signed: its words, not "could not confirm" (0.1.23).
+              if (!sent && error instanceof ChosenWorkRefused) throw new WalletError("NOT_ALLOWED", error.message, { retryable: error.retryable, cause: error });
+              throw error;
+            });
             await this.#sellerParties(agentId, task, true);
           }
           else await finishChosenWork(ctx, agent, signal, task, action, authorize, intent => { delivery = intent; });

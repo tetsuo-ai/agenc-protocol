@@ -547,7 +547,7 @@ it("rejects a matching public criterion before calling private staging", async (
       },
       async (o) => (world = await startWorld(o)),
     ),
-  ).rejects.toThrow(/approved private input/);
+  ).rejects.toThrow("One of the checks looks like a line AgenC reserves (Share the approved input with supplier under grant). Reword that check.");
 }, 90000);
 
 it("keeps another child's review SOL when the owner reclaims a specific amount", async () => {

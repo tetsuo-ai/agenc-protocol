@@ -938,7 +938,8 @@ export type ProcessOutcome =
   | { status: "submitted"; task: Address; record: SubmissionRecord }
   | { status: "held"; task: Address }
   | { status: "dry-run"; task: Address }
-  | { status: "skipped"; task: Address; reason: string; retryable?: boolean }
+  /** `room`: the room refused the job (its check, its terms or its budget), not a read that failed. */
+  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true }
   | { status: "claim-failed"; task: Address; reason: string }
   | { status: "execution-failed"; task: Address; reason: string };
 
@@ -2309,6 +2310,9 @@ async function listingMetadataForTask(
   return verified.content;
 }
 
+/** A priced room (a connected agent's) whose login or image is not ready: no job can start in it. */
+export const LOCAL_ROOM_NOT_READY = "The selected room needs its login or image.";
+
 /**
  * Attempt ONE candidate end-to-end: re-read + re-filter → verify job spec →
  * claim → execute → submit. Job-spec/claim failures are per-candidate (the
@@ -2326,7 +2330,7 @@ export function cachedJobRefusal(ctx:WorkerContext,task:Address,chosen:boolean,h
       (prior.retryAt === undefined || monotonicMs() < prior.retryAt) && prior.unchanged()) {
     if (prior.expires !== undefined && monotonicMs() >= prior.expires)
       return {status:"skipped" as const,task,reason:"The job deadline passed."};
-    return {status:"skipped" as const,task,reason:prior.reason,retryable:true};
+    return {status:"skipped" as const,task,reason:prior.reason,retryable:true,room:true as const};
   }
   ctx.refusals!.delete(key);
   return undefined;
@@ -2346,7 +2350,7 @@ export async function processCandidate(
   const task = candidate.task;
   const generation = ctx.admissionGeneration?.() ?? "configured";
   if (ctx.localExecutorReady?.() === false)
-    return {status:"skipped", task, reason:"The selected room needs its login or image.", retryable:true};
+    return {status:"skipped", task, reason:LOCAL_ROOM_NOT_READY, retryable:true, room:true};
   const refused = ctx.refusals ??= new Map();
   const chosen = !!(options.authorizeChosen || options.inspect);
   const scan = ctx.candidateScan ?? 0;
@@ -2518,6 +2522,8 @@ export async function processCandidate(
   let budget: number | undefined;
   let expires: number | undefined;
   let priced = false;
+  // Set while the host's room check runs: what it throws is the room's refusal of this job, not a failed read.
+  let roomCheck = false;
   const acceptance = parseJobBrief(verifiedSpec).acceptance;
   const correct = !!(chosen && ctx.reviewRoom && ctx.modelSpendDir && ctx.chosenCorrectionFits?.(acceptance) !== false);
   try {
@@ -2560,15 +2566,19 @@ export async function processCandidate(
     };
     if (ctx.modelBudgetCeiling && ctx.checkExecutionReady) {
       budget = ctx.modelBudgetCeiling(decodedTask, listingMetadata);
+      roomCheck = true;
       await ctx.checkExecutionReady({...requirements, preview:true, policyOnly:true, ...(budget !== undefined && rounds(budget))});
+      roomCheck = false;
     }
     budget = undefined;
     priced = true;
     budget = await ctx.modelBudgetForTask?.(decodedTask, task, listingMetadata);
     if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0))
       throw Object.assign(new Error("This job has no valid model budget."),{name:"ExecutorBudgetError"});
+    roomCheck = true;
     const guard = await ctx.checkExecutionReady?.({...requirements, preview:ctx.dryRun === true,
       ...(budget !== undefined && rounds(budget))});
+    roomCheck = false;
     // The budget was priced at this rate: signing at another one is a different offer.
     const pricedGeneration = budget !== undefined ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) : undefined;
     assertAdmission = () => {
@@ -2589,8 +2599,9 @@ export async function processCandidate(
     await ctx.executorForTask?.(decodedTask, task, undefined, hireBinding.listing, listingMetadata);
   } catch (error) {
     const reason = formatDiagnosticError(error);
-    if (error instanceof Error && (["ExecutorBudgetError","ExecutorCapabilityError","RoomImageError"].includes(error.name) ||
-        (error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === SELLER_SETUP_EXIT))) {
+    const kept = error instanceof Error && (["ExecutorBudgetError","ExecutorCapabilityError","RoomImageError"].includes(error.name) ||
+        (error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === SELLER_SETUP_EXIT));
+    if (kept) {
       const current = () => error.name === "ExecutorBudgetError" ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) ?? "" : "";
       const allowance = current();
       const quoteMs = priced && error.name === "ExecutorBudgetError" ? ctx.quoteLifetimeMs?.() : undefined;
@@ -2598,7 +2609,9 @@ export async function processCandidate(
         ...(expires !== undefined && {expires}), ...(quoteMs !== undefined && {retryAt:monotonicMs()+quoteMs}),unchanged:()=>current()===allowance});
     }
     ctx.log({ event: "task.execution-not-ready", task, reason });
-    return { status: "skipped", task, reason, retryable: true };
+    // The room refused this job (its check, its terms or its budget), as opposed to a read that failed: chosen
+    // work says so in the room's words (`inspect` and `takeOpenWork` in chosen.ts), never "could not verify".
+    return { status: "skipped", task, reason, retryable: true, ...((kept || roomCheck || error instanceof ExecutorError) && { room: true as const }) };
   }
   try {
     await assertFreshClaimFunding(ctx, agent, decodedTask, options.authorizeChosen ? task : undefined);

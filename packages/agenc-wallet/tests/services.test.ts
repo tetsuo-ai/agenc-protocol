@@ -15,6 +15,7 @@ import {
   buildListingSpec,
   createHostedServices,
   decodeResultPointer,
+  deliveryMissError,
   digestFromPointer,
   jobSpecHash,
   normalizeJobSpecText,
@@ -22,6 +23,8 @@ import {
   specUploadMessage,
   tidyText,
 } from "../src/services.js";
+import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
+import { DELIVERY_UNREAD_WORDS } from "../src/client/types.js";
 import { openDetailsCache } from "../src/listing-details.js";
 import { requestTitle } from "../src/wallet.js";
 import coffeeBrief from "./fixtures/hosted-coffee-brief.json";
@@ -1080,6 +1083,45 @@ describe("deliveries", () => {
 
     const unknown = createHostedServices({ fetchImpl: fakeFetch({}).fetch });
     expect(await unknown.fetchResult({ proofHashHex: digest, resultData: pointer })).toBeNull();
+  });
+
+  // 0.1.23: outside workers recorded only their delivery's fingerprint (its hex in the result data) and published it
+  // nowhere Market reads from. The buyer is told why, not shown an empty delivery.
+  it("says why a delivery could not be read: not published, not reachable, or not what was recorded", async () => {
+    const pointer = new Uint8Array(64);
+    pointer.set(new TextEncoder().encode(digest));
+    const read = async (publicFetcher: (uri: string) => Promise<Uint8Array>, resultData = pointer, base: string | null = "https://store.example") => {
+      const why: string[] = [];
+      const services = createHostedServices({ fetchImpl: fakeFetch({}).fetch, ...(base !== null && { artifactBaseUrl: base }), publicFetcher });
+      const found = await services.fetchResult({ proofHashHex: digest, resultData, onMiss: miss => why.push(miss) });
+      return { found, why };
+    };
+    // The store answered that it has no such delivery (404).
+    expect(await read(async () => { throw new JobSpecError("job-spec download refused: 404 Not Found"); })).toEqual({ found: null, why: ["unpublished"] });
+    // The pointer names other bytes than the recorded fingerprint, or nowhere Market reads from.
+    const other = new Uint8Array(64);
+    other.set(new TextEncoder().encode("f".repeat(64)));
+    expect(await read(async () => body, other)).toEqual({ found: null, why: ["unpublished"] });
+    expect(await read(async () => body, pointer, null)).toEqual({ found: null, why: ["unpublished"] });
+    // The store could not be reached, or did not answer in time: maybe later.
+    expect(await read(async () => { throw new JobSpecUnreachableError("job-spec download timed out after 30000ms"); })).toEqual({ found: null, why: ["unreachable"] });
+    expect(await read(async () => { throw new Error("socket hang up"); })).toEqual({ found: null, why: ["unreachable"] });
+    // What came back is not what the provider recorded.
+    expect(await read(async () => new TextEncoder().encode("something else"))).toEqual({ found: null, why: ["mismatch"] });
+    // A provider's own https address that answers 404, beside a store that cannot be reached: maybe later.
+    const https = new Uint8Array(64);
+    https.set(new TextEncoder().encode("https://provider.example/d"));
+    expect(await read(async (uri) => {
+      if (uri.startsWith("https://provider.example")) throw new JobSpecError("job-spec download refused: 404 Not Found");
+      throw new JobSpecUnreachableError("job-spec download failed: 503 Service Unavailable");
+    }, https)).toEqual({ found: null, why: ["unreachable"] });
+    // A delivery that is there is returned and says nothing about a miss.
+    expect(await read(async () => body)).toEqual({ found: { bytes: body, uri: `https://store.example/artifacts/${digest}` }, why: [] });
+    // A whole read that found nothing says why in plain words; only "maybe later" asks to try again.
+    expect(deliveryMissError("unpublished")).toMatchObject({ code: "NOT_FOUND", message: DELIVERY_UNREAD_WORDS.unpublished });
+    expect(deliveryMissError("mismatch")).toMatchObject({ code: "NOT_FOUND", message: DELIVERY_UNREAD_WORDS.mismatch });
+    expect(deliveryMissError("unreachable")).toMatchObject({ code: "NETWORK", message: "The delivery could not be fetched right now. Try again in a moment." });
+    expect(deliveryMissError(undefined)).toMatchObject({ code: "NETWORK" });
   });
 
   it("signs an upload the way the artifact route verifies it", async () => {

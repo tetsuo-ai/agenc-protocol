@@ -944,10 +944,10 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         payerSigner,
       );
     },
-    async fetchResult({ proofHashHex, resultData }) {
+    async fetchResult({ proofHashHex, resultData, onMiss }) {
       const pointed = digestFromPointer(decodeResultPointer(resultData));
-      if (pointed !== null && pointed !== proofHashHex) return null;
-      const bytes = deliveries.get(proofHashHex);
+      const bytes = pointed !== null && pointed !== proofHashHex ? undefined : deliveries.get(proofHashHex);
+      if (bytes === undefined) onMiss?.("unpublished");
       return bytes === undefined
         ? null
         : { bytes, uri: null };

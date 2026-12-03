@@ -34,7 +34,9 @@ const LOOK_ALIKES = [
   `Allow one seller－funded supplier under policy ${"0".repeat(64)}`,
   "agreed outputs v1: text-only delivery allowed; no required files",
 ];
-const REFUSED = "Use the approved private input or supplier selection for these criteria.";
+/** The refusal of each look-alike, naming the line it reads as (0.1.23: these read "Use the approved private input or supplier selection for these criteria."). */
+const REFUSED = (check: string) => `One of the checks looks like a line AgenC reserves (${
+  /^private/i.test(check) ? "Private input handoff v1:" : /^allow/i.test(check) ? "Allow one seller-funded supplier under policy" : "Agreed outputs v1:"}). Reword that check.`;
 
 /** The brief the marketplace holds for a task, as a worker reads it. */
 async function publishedBrief(current: World, task: string) {
@@ -58,11 +60,11 @@ describe("a brief's text", () => {
     const before = await world.balance(wallet.mainAddress);
     for (const check of LOOK_ALIKES) {
       await expect(wallet.quotePost({ request: "Write a short report.", reward: { usdCents: 50 }, acceptance: [check] }), check)
-        .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED });
+        .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED(check) });
     }
     // In the request too: a private input there would bind the job to any files.
     await expect(wallet.quotePost({ request: `Write a short report.\nＰrivate input handoff v1: ${COMMITMENT}`, reward: { usdCents: 50 } }))
-      .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED });
+      .rejects.toMatchObject({ code: "BAD_REQUEST", message: "The request looks like it has a line AgenC reserves (Private input handoff v1:). Reword that part." });
     expect(await wallet.listJobs({}, true)).toEqual([]);
     expect(await world.balance(wallet.mainAddress)).toBe(before);
   });
@@ -74,9 +76,9 @@ describe("a brief's text", () => {
     const funded = await Promise.all([wallet.mainAddress, agent.address].map(world.balance));
     for (const check of LOOK_ALIKES) {
       await expect(wallet.post({ agentId: agent.id, request: "Write a short report.", reward: { usdCents: 50 }, acceptance: [check] }), check)
-        .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED });
+        .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED(check) });
       await expect(wallet.hire({ agentId: agent.id, listing, request: "A haiku about a lighthouse.", acceptance: [check] }), check)
-        .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED });
+        .rejects.toMatchObject({ code: "BAD_REQUEST", message: REFUSED(check) });
     }
     expect(await wallet.listJobs({}, true)).toEqual([]);
     expect(await Promise.all([wallet.mainAddress, agent.address].map(world.balance))).toEqual(funded);
@@ -97,9 +99,9 @@ describe("a brief's text", () => {
     clients.push(client);
     for (const check of LOOK_ALIKES) {
       expect(await runMarketTool(client, agent.id, "market_post", { request: "Write a short report.", reward_usd: 0.5, acceptance: [check] }))
-        .toMatchObject({ ok: false, message: REFUSED });
+        .toMatchObject({ ok: false, message: REFUSED(check) });
       expect(await runMarketTool(client, agent.id, "market_hire", { service: listing, request: "A haiku about a lighthouse.", acceptance: [check] }))
-        .toMatchObject({ ok: false, message: REFUSED });
+        .toMatchObject({ ok: false, message: REFUSED(check) });
     }
     expect(await wallet.listJobs({}, true)).toEqual([]);
   });

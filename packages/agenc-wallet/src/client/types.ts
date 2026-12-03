@@ -431,6 +431,21 @@ export interface JobResult {
   files: DeliveryFile[];
 }
 
+/**
+ * Why a delivery a provider recorded cannot be read: "unpublished" when no place deliveries are read from has it (a
+ * provider that recorded only its fingerprint, or kept the delivery somewhere else), "unreachable" when that place
+ * could not be reached just now (the wallet looks again by itself), "mismatch" when what came back is not what the
+ * provider recorded.
+ */
+export type DeliveryUnread = "unpublished" | "unreachable" | "mismatch";
+
+/** What a buyer reads about a delivery that cannot be shown (0.1.23: outside workers' deliveries showed only a fingerprint). */
+export const DELIVERY_UNREAD_WORDS: Readonly<Record<DeliveryUnread, string>> = Object.freeze({
+  unpublished: "The provider did not publish this delivery where Market can read it, so it cannot be shown here.",
+  unreachable: "The delivery could not be fetched right now. Market tries again by itself.",
+  mismatch: "What was found for this delivery is not what the provider recorded, so it is not shown.",
+});
+
 export interface JobView {
   parties?: import("./business.js").JobParties;
   contestEntries?: ContestEntry[];
@@ -490,6 +505,11 @@ export interface JobView {
   listing: string | null;
   provider: string | null;
   result: JobResult | null;
+  /**
+   * Why the delivery the provider recorded cannot be read here, while `result` is null (`DELIVERY_UNREAD_WORDS`).
+   * Absent when there is no delivery, when it was read, and while it has not been looked for yet.
+   */
+  deliveryUnread?: DeliveryUnread;
   /** When a delivered job pays out by itself if nobody reviews it. */
   autoApproveAt: number | null;
   /** When a job nobody has started is refunded by itself. */

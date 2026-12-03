@@ -11,7 +11,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   FEE_HEADROOM_LAMPORTS, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
-  readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS,
+  readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
@@ -129,18 +129,34 @@ export function workEligibility(task: string, code: keyof typeof eligibilityReas
   return { task, code, message: reason ?? message, retryable };
 }
 
+/** What a person reads of the room's refusal: its own sentence (its terms, its budget), never a program's exit line. */
+function roomWords(reason: string): string | undefined {
+  return /^executor\b/i.test(reason.trim()) ? undefined : reason;
+}
+
+/**
+ * A chosen take the room refused before anything was signed: its check, its terms or its budget (0.1.23: a take the
+ * room's check stopped read "could not confirm"). The wallet answers it as a refusal, in these words.
+ */
+export class ChosenWorkRefused extends Error {
+  override name = "ChosenWorkRefused";
+  constructor(message: string, readonly retryable: boolean) {
+    super(message);
+  }
+}
+
 async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
   const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason) });
   // The room's own words when it refused this job (its tools, model budget or image).
   const roomRefusal = () => {
     const cached = cachedJobRefusal(ctx,task,true);
-    return cached && (cached.retryable ? refused("room", cached.reason) : refused("expired"));
+    return cached && (cached.retryable ? refused("room", roomWords(cached.reason)) : refused("expired"));
   };
   try {
     // Given back by hand, or by the worker when the job could not run here (its AI model's key, credits or login).
     if (loadState(ctx.stateDir).failedJobs.some(job => job.task === task &&
       (job.cause === "released" || (job.cause === "attempts" && job.claimReleased)))) return refused("released");
-    if (ctx.localExecutorReady?.() === false) return refused("unavailable");
+    if (ctx.localExecutorReady?.() === false) return refused("room", LOCAL_ROOM_NOT_READY);
     const refusal = roomRefusal();
     if (refusal) return refusal;
     const read = await readTaskAccount(ctx, task);
@@ -161,6 +177,10 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     if (!verified || outcome.status !== "dry-run") {
       const refusal = roomRefusal();
       if (refusal) return refusal;
+      // The room's check refused it (a failed self-test, a room that cannot start): the room's words, never a failed
+      // read's (0.1.23: T10 read "could not verify this task" while the room's check said why). Its own sentence for
+      // people is the host's to say: what it found is kept outside the wallet.
+      if (outcome.status === "skipped" && outcome.room) return refused("room");
       return refused(outcome.status === "skipped" && (outcome.retryable || /error|unreachable/i.test(outcome.reason)) ? "unavailable" : "policy");
     }
     if (verified.isHire || read.task.creator === ctx.signer.address) return refused("policy");
@@ -262,6 +282,12 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
       });
     },
   }));
+  // The room refused it before anything was signed: in the words the jobs list gives (`inspect`).
+  if (result.status === "skipped" && result.room) {
+    const cached = cachedJobRefusal(ctx, task, true);
+    const [roomRefused, retryable] = eligibilityReasons.room;
+    throw new ChosenWorkRefused((cached?.retryable && roomWords(cached.reason)) || (result.reason === LOCAL_ROOM_NOT_READY ? result.reason : roomRefused), retryable);
+  }
   if (result.status !== "held") throw new Error("The worker could not confirm the claim. Refresh the jobs list.");
 }
 
