@@ -118,7 +118,10 @@ describe("admissions closed before an update (0.1.24)", () => {
       await wallet.tick();
       return (await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn.offer?.status === "live";
     }, 20_000);
-    expect((await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn.offer?.error ?? null).toBeNull();
+    const earn = (await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn;
+    expect(earn.offer?.status).toBe("live");
+    expect(earn.state).not.toBe("error");
+    expect(earn.lastError).toBeNull();
     expect(wallet.admissions().closedUntil).not.toBeNull();
   }, 60_000);
 
