@@ -6607,9 +6607,20 @@ export class AgencWallet {
     const rate = await this.#workRate();
     return dispatch(async (ctx, agent) => {
       const generation = this.#earn.generationFor(agentId);
-      const job = action === "claim" ? (await browseOpenWork(ctx, agent, 0, target)).jobs[0] : await heldWork(ctx, agent);
-      if (job?.task !== task)
-        throw new WalletError("NOT_ALLOWED", "This job is no longer available for that action.");
+      // A claim reads the same page the list does (`openWork`), and its eligibility too.
+      const page = action !== "claim" ? null : this.#earn.hasChosenClaim(agentId)
+        ? { jobs: [] as OpenWork[], eligibility: workEligibility(target, "held") }
+        : await browseOpenWork(ctx, agent, 0, target);
+      const job = page ? page.jobs[0] : await heldWork(ctx, agent);
+      if (job?.task !== task) {
+        // Why this agent cannot take it, in the page's own words (0.1.22 F2: a job it gave back, or its room's
+        // refusal, read "This job is no longer available for that action."). Those words only when it names none.
+        // NOT_ALLOWED, never NOT_AVAILABLE: Desktop reads a NOT_AVAILABLE that says retryable as the revision gate.
+        const why = page && "eligibility" in page ? page.eligibility : undefined;
+        throw why !== undefined && why.code !== "available"
+          ? new WalletError("NOT_ALLOWED", why.message, { retryable: why.retryable })
+          : new WalletError("NOT_ALLOWED", WORK_JOB_UNAVAILABLE);
+      }
       if (action === "submit") {
         const bytes = loadWorkerState(ctx.stateDir).openClaim?.execution?.resultBytesBase64;
         if (!bytes) throw new WalletError("NOT_AVAILABLE", "The room result is unavailable.");

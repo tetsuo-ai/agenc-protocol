@@ -476,6 +476,25 @@ it("says plainly that the agent gave a job back, and gives the room's own refusa
       message: "This job needs tools the selected room cannot use." });
 });
 
+// 0.1.22 F2: the same agent asked to take a job again answered "This job is no longer available for that action."
+// The claim says why it cannot, as the list does, and whether trying again can help.
+it("answers a claim it cannot make with the list's own reason and whether to try again", async () => {
+  let refuse = false;
+  const { wallet, id, task, first } = await setup(async () => {
+    if (refuse) throw new ExecutorCapabilityError("This job needs tools the selected room cannot use.");
+  });
+  await completedRoom(id, task);
+  await expect(wallet.quoteWork(id, first, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: true,
+    message: "Finish or release the worker's current job before choosing another." });
+  await assertBalances(await wallet.quoteWork(id, task, "release"));
+  await expect(wallet.quoteWork(id, task, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: false,
+    message: "This agent gave this job back, so it cannot take the same job again." });
+  refuse = true;
+  await expect(wallet.quoteWork(id, first, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: true,
+    message: "This job needs tools the selected room cannot use." });
+  expect(wallet.pendingWork()).toEqual([]);
+});
+
 // 0.1.22 B2: a chosen job whose program exited 78 (the seller's AI key had no credits) kept its claim and read
 // "Your agent is working on this job." until its free first hour was gone.
 const cannotRun = { executor: { ...executor, argv: [process.execPath, "-e", "process.exit(78)", "{prompt}"] } };
@@ -494,8 +513,10 @@ it("gives a chosen job its seller's setup cannot run back in its first hour, wit
   const row = (await wallet.listJobs({ role: "working" }, true)).find(job => job.task === task)!;
   expect(row).toMatchObject({ status: "failed", statusText: said });
   expect((await wallet.getJob(row.id, true)).statusText).toBe(said);
-  // Its list says why the agent cannot take it again.
+  // Its list says why the agent cannot take it again, and so does a claim of it (F2).
   expect((await wallet.openWork(id, 0, task)).eligibility).toEqual({ task, code: "released", retryable: false,
+    message: "This agent gave this job back, so it cannot take the same job again." });
+  await expect(wallet.quoteWork(id, task, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: false,
     message: "This agent gave this job back, so it cannot take the same job again." });
 }, 30000);
 
