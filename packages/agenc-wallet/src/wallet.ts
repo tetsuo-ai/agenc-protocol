@@ -399,6 +399,13 @@ const UNREAD_CHANGE_BEFORE_SECS = 2 * 60 * 60;
  * now) is tried again: each try reads the decision's costs, about 13 Solana calls, and housekeeping looks every minute.
  */
 const UNREAD_CHANGE_RETRY_MS = 10 * 60_000;
+/**
+ * How long a delivery stays unreadable before it is sent back, when its whole review time is shorter than the margin
+ * above: one recorded moments ago may still be on its way to where deliveries are read from. Not waited for when less
+ * time than that is left. In the last minutes a send that did not go is tried on every pass.
+ */
+const UNREAD_SETTLE_SECS = 10 * 60;
+const UNREAD_LAST_TRIES_SECS = 15 * 60;
 /** The public note an automatic "Ask for changes" sends the provider for a delivery that cannot be read, and what the person is told. */
 const UNREAD_CHANGE_WORDS = Object.freeze({
   unpublished: {
@@ -730,6 +737,8 @@ export class AgencWallet {
   readonly #locks = new Map<string, Promise<unknown>>();
   /** When an automatic change request for an unreadable delivery (its job, hash and round) was last tried. */
   readonly #unreadChangeTried = new Map<string, number>();
+  /** When (chain time) this wallet first saw a delivery it could not read (its job, hash and round). */
+  readonly #unreadSince = new Map<string, number>();
   readonly #panelQuotes = new Map<string, { job: JobRecord; approval: ApprovalRecord }>();
   readonly #jobCalls = new Map<string, { fingerprint: string; run: Promise<unknown> }>();
   readonly #now: () => number;
@@ -4530,11 +4539,15 @@ export class AgencWallet {
     const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
     // The pass's shared clock when there is one: a job outside its last two hours costs no read of its own.
     const sample = clock ? await clock().catch(() => null) : null;
-    const left = sample !== null ? deadline - sample.seconds : await remaining();
-    if (left > UNREAD_CHANGE_BEFORE_SECS || left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
+    const now = sample !== null ? sample.seconds : await this.#chain.clusterTime();
     const attempt = `${job.id}:${submission.proofHashHex}:${submission.submissionCount}`;
+    const since = this.#unreadSince.get(attempt) ?? now;
+    if (!this.#unreadSince.has(attempt)) this.#unreadSince.set(attempt, now);
+    const left = deadline - now;
+    if (left > UNREAD_CHANGE_BEFORE_SECS || left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
+    if (now - since < UNREAD_SETTLE_SECS && left > UNREAD_SETTLE_SECS + REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
     const tried = this.#unreadChangeTried.get(attempt);
-    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS) return false;
+    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && left > UNREAD_LAST_TRIES_SECS) return false;
     this.#unreadChangeTried.set(attempt, this.#now());
     const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
     if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
