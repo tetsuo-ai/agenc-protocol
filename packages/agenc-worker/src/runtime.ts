@@ -2590,8 +2590,9 @@ export async function processCandidate(
           (!hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) ||
           (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)))
         throw new Error("The claim admission changed.");
+      // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
       if (pricedGeneration !== undefined && ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) !== pricedGeneration)
-        throw new Error("The claim admission changed.");
+        throw new Error("The claim admission changed: the price its budget was set at moved.");
       if (guard) guard();
     };
     await admitExchange();
@@ -2653,7 +2654,7 @@ export async function processCandidate(
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
   try { assertAdmission?.(); }
-  catch { return { status: "skipped", task, reason: "The selected job room changed.", retryable: true }; }
+  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true }; }
   const claimStartedAt = new Date().toISOString();
   // Write-ahead marker: if the process dies anywhere after this point, startup
   // reconciles the canonical claim PDA before considering another task.

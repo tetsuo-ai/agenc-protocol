@@ -77,7 +77,7 @@ import {
 import { childHireActions } from "./child-hire-store.js";
 import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
-import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
+import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
@@ -271,8 +271,14 @@ const WORK_JOB_REASSIGNED = "This job is no longer assigned to this worker.";
  * still land, so nothing is offered again until Market knows).
  */
 type ChosenStep = "claim" | "submit" | "release" | "cleanup";
+/**
+ * 0.1.23 (owner's mainnet test, 2026-12-03, "Write a haiku about spring rain"): a take that ended before its claim
+ * was handed to the network read only "The worker could not confirm this action. Refresh the jobs before trying
+ * again." A take is said as a Submit is: not sent ("did not reach the network"), still pending ("Taking the job."),
+ * and its card comes back by itself when nothing was sent (`#offerTakeAgain`).
+ */
 const CHOSEN_STEP_NOT_LANDED: Record<ChosenStep, string> = {
-  claim: "The claim did not reach the network. Nothing was sent and nothing was spent. Take the job again.",
+  claim: "The take did not reach the network. Nothing was sent and nothing was spent. Take it again.",
   submit: "The submission did not reach the network. Nothing was sent and nothing was spent. Submit it again.",
   release: "The release did not reach the network. Nothing was sent and nothing was spent. Give the job back again.",
   cleanup: "The cleanup did not reach the network. Nothing was sent and nothing was spent. Close the expired claim again.",
@@ -284,7 +290,7 @@ const CHOSEN_STEP_REFUSED: Record<ChosenStep, string> = {
   cleanup: "The network refused the cleanup. Only its network fee was spent. Close the expired claim again.",
 };
 const CHOSEN_STEP_PENDING: Record<ChosenStep, string> = {
-  claim: "The claim was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can take the job again.",
+  claim: "Taking the job. Waiting for the network to confirm.",
   submit: "The submission was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, Submit comes back in Waiting for you.",
   release: "The release was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can give the job back again.",
   cleanup: "The cleanup was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can close the expired claim again.",
@@ -6911,7 +6917,9 @@ export class AgencWallet {
     const dispatch = this.#workLane(agentId, action === "release");
     /** The send ended without an answer, and the check after it found it landed. */
     let landedLate = false;
-    await dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
+    /** A take that ended before its claim was handed to the network: its card comes back once this lane is free. */
+    let takeAgain = false;
+    try { await dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       const read = await observeAccounts(this.#chain, [task, entry.claim]);
       const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime(), read);
@@ -7038,11 +7046,23 @@ export class AgencWallet {
         const words = settled === "expired" ? CHOSEN_STEP_NOT_LANDED : settled === "failed" ? CHOSEN_STEP_REFUSED
           : settled === "pending" ? CHOSEN_STEP_PENDING : null;
         if (words !== null) throw new WalletError("NOT_AVAILABLE", words[step], { cause: error });
+        // A take that ended before its claim was handed to the network sent nothing and spent nothing (the worker
+        // cleared its journal). It read "could not confirm" and needed Refresh jobs (0.1.23): now it says so, the
+        // worker's reason goes to the log, and the take comes back by itself, saying the last try did not go through.
+        if (action === "claim" && !sent) {
+          this.#log(`earn ${agentId}: a take was not sent: ${error instanceof ChosenTakeNotSent ? error.reason : describeError(error)}`);
+          this.#noteChosenTry(agentId, task, "claim", "expired");
+          takeAgain = true;
+          throw new WalletError("NOT_AVAILABLE", CHOSEN_STEP_NOT_LANDED.claim, { cause: error });
+        }
         throw new WalletError("NOT_AVAILABLE", "The worker could not confirm this action. Refresh the jobs before trying again.", { cause: error });
       } finally {
         if (sent) await this.#reconcileWorkAllowance(agentId);
       }
-    }));
+    })); } catch (error) {
+      if (takeAgain) this.#offerTakeAgain(agentId, task);
+      throw error;
+    }
     // A claim the check found landed is held as a confirmed one is: its parties are read as after any claim.
     if (landedLate && action === "claim") await this.#sellerParties(agentId, task, true).catch(() => null);
     this.#emit({ type: "overview" });
@@ -7084,6 +7104,18 @@ export class AgencWallet {
     if (settled.outcome === "pending") this.#watchChosenStep(agentId, looks);
     this.#emit({ type: "overview" });
     return settled.outcome;
+  }
+
+  /**
+   * Quote a take again by itself after one that never reached the network (0.1.23), so its card is back in Waiting
+   * for you without Refresh jobs, saying the last try did not go through (`WorkerQuote.lastTry`). It waits for the
+   * job's lane, moves nothing and asks the person again. A job that cannot be taken now is only logged.
+   */
+  #offerTakeAgain(agentId: string, task: string): void {
+    if (this.#closed || this.#closing) return;
+    this.#backgroundWork(this.quoteWork(agentId, task, "claim").then(() => undefined, (error: unknown) => {
+      this.#log(`earn ${agentId}: offering a take again: ${describeError(error)}`);
+    }));
   }
 
   /** Keep what became of a chosen step's try for that job's next quote of the same step (`WorkerQuote.lastTry`). */
@@ -7694,6 +7726,9 @@ export class AgencWallet {
       // A chosen step that did not go through: its next quote says so, and the job is read again (0.1.23).
       this.#noteChosenTry(agentId, notice.task, notice.action, notice.outcome);
       this.#emit({ type: "job", jobId: `earn_${agentId}_${notice.task}` });
+      // A take that never landed comes back by itself, as a Submit does: nothing was spent. Whoever settled it (the
+      // check after its send, the wallet's own look or the worker's reconciliation) says so here.
+      if (notice.action === "claim" && notice.outcome === "expired") this.#offerTakeAgain(agentId, notice.task);
     }
     if (notice.type === "claim-ended") {
       const reason = notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;

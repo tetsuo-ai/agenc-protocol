@@ -164,7 +164,7 @@ it("says the same for taking a job and giving one back, and offers them again", 
   const claim = await wallet.quoteWork(id, task, "claim");
   sends.next = "drop";
   await expect(wallet.decideWork(claim.id, true)).rejects.toThrow(
-    "The claim did not reach the network. Nothing was sent and nothing was spent. Take the job again.");
+    "The take did not reach the network. Nothing was sent and nothing was spent. Take it again.");
   // Never taken: the job is free again, and its next Take card says the last try did not go through.
   expect(journal(id).openClaim).toBeNull();
   expect((await wallet.openWork(id)).jobs.map(job => job.task)).toEqual([task]);

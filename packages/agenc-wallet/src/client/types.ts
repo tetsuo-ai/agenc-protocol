@@ -488,7 +488,9 @@ export interface JobView {
    * A working job the owner chose: the step they said yes to (take the job,
    * submit its room result, give it back), signed once and not yet confirmed
    * by the network. `statusText` says so, and nothing else is offered for the
-   * job until the network does (0.1.23). Absent otherwise.
+   * job until the network does (0.1.23). A take says so from the moment its
+   * claim is written ahead, before it is signed: only a confirmed claim is a
+   * job taken. Absent otherwise.
    */
   sending?: WorkAction;
   /**
