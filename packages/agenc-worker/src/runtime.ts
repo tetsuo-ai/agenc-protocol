@@ -298,6 +298,12 @@ export type WorkerContext = {
    * update stops it): the job is then held, as when its room is not ready, and nothing is spent or counted as a try.
    */
   jobProgram?: (task: Address) => () => void;
+  /**
+   * Trusted host hook (0.1.24): throws while the host lets no new job start (a wallet that waits to be stopped for an
+   * update). Asked with each claim's admission, so again right before the claim is signed and before it is sent: a
+   * claim admitted earlier stops there and commits no deposit. A send already issued is reconciled as any other.
+   */
+  admitNewJob?: () => void;
   /** The wallet can validate the live claim clock before it commits the round. */
   reserveAtLaunch?: boolean;
   /** Whole-job model authorization, fixed before claiming and persisted across revisions. */
@@ -2537,6 +2543,8 @@ export async function processCandidate(
   // landed claim, but cannot begin another lifecycle it cannot fund through
   // submission.
   let assertAdmission: () => void;
+  /** Set once the host refused this claim because it lets no new job start (`admitNewJob`): held, not failed. */
+  let closedForUpdate = false;
   let budget: number | undefined;
   let expires: number | undefined;
   let priced = false;
@@ -2602,6 +2610,8 @@ export async function processCandidate(
     assertAdmission = () => {
       options.signal?.throwIfAborted();
       ctx.signal?.throwIfAborted();
+      try { ctx.admitNewJob?.(); }
+      catch (error) { closedForUpdate = true; throw error; }
       if ((ctx.admissionGeneration?.() ?? "configured") !== generation ||
           (deadlineMs !== undefined && monotonicMs() >= deadlineMs) ||
           (options.authorizeChosen && ctx.chosenRoomCurrent?.() === false) ||
@@ -2672,7 +2682,10 @@ export async function processCandidate(
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
   try { assertAdmission?.(); }
-  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true }; }
+  catch (error) {
+    const reason = formatDiagnosticError(error);
+    return { status: "skipped", task, reason: closedForUpdate ? reason : `The selected job room changed: ${reason}`, retryable: true };
+  }
   const claimStartedAt = new Date().toISOString();
   // Write-ahead marker: if the process dies anywhere after this point, startup
   // reconciles the canonical claim PDA before considering another task.
@@ -2810,6 +2823,8 @@ export async function processCandidate(
         const failedState = loadState(ctx.stateDir);
         if (failedState.openClaim?.task === task) failedState.openClaim = null;
         saveState(ctx.stateDir, failedState);
+        // Refused before its signature because an update closed admissions (`admitNewJob`): held, so tried again.
+        if (closedForUpdate && error.signature === null) return { status: "skipped", task, reason, retryable: true };
         ctx.log({ event: "task.claim-failed", task, reason });
         return { status: "claim-failed", task, reason };
       } else {

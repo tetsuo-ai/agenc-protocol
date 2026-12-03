@@ -1645,6 +1645,7 @@ export class EarnHost {
       clusterTime: () => this.#chain.clusterTime(),
       signal: this.#shutdown.signal,
       jobProgram: (task: Address) => this.#startProgram(agent.agentId, task),
+      admitNewJob: () => { if (this.admissionsClosed) throw new AdmissionsClosedError(); },
       ...(this.#chain.findSettlementSignature !== undefined
         ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }
         : {}),
