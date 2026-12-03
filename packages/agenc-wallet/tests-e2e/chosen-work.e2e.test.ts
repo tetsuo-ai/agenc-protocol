@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { address, getCompiledTransactionMessageDecoder } from "@solana/kit";
-import { ExecutorCapabilityError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
+import { ExecutorCapabilityError, ExecutorError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
@@ -493,6 +493,32 @@ it("answers a claim it cannot make with the list's own reason and whether to try
   await expect(wallet.quoteWork(id, first, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: true,
     message: "This job needs tools the selected room cannot use." });
   expect(wallet.pendingWork()).toEqual([]);
+});
+
+// 0.1.23: on the PC the ChatGPT plan room's check refused a take of T10 before any money moved, and the chat read
+// "Market could not verify this task or simulate the claim. Try again." The room refused it: its list and its claim
+// say so (the host says what the room's check found), and so does a yes the room refuses after the quote.
+it("says the room refused a take its check stopped, at the list, the claim and the yes, never that the task could not be verified", async () => {
+  let refuse: Error | null = null;
+  const { wallet, id, task, first } = await setup(async () => { if (refuse) throw refuse; });
+  const said = { code: "NOT_ALLOWED", retryable: true, message: "The selected room cannot take this job." };
+  refuse = new Error("self-test failed");
+  expect((await wallet.openWork(id, 0, task)).eligibility).toEqual({ task, code: "room", retryable: true, message: said.message });
+  await expect(wallet.quoteWork(id, task, "claim")).rejects.toMatchObject(said);
+  // A check program that exited with the seller's-setup code is kept for the job; its exit line is never the words.
+  refuse = new ExecutorError("executor exited with code 78 — task execution failed, nothing submitted", { exitCode: 78, signal: null, reason: "exit" });
+  for (let ask = 0; ask < 2; ask++)
+    expect((await wallet.openWork(id, 0, first)).eligibility).toEqual({ task: first, code: "room", retryable: true, message: said.message });
+  await expect(wallet.quoteWork(id, first, "claim")).rejects.toMatchObject(said);
+  // The room passed when the card was made and refused at the yes: nothing was signed, and the yes says why.
+  refuse = null;
+  const quote = await wallet.quoteWork(id, task, "claim");
+  refuse = new Error("self-test failed");
+  await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject(said);
+  expect(journal(id).openClaim ?? null).toBeNull();
+  expect(world!.sandbox.deliveries.size).toBe(0);
+  refuse = null;
+  expect((await wallet.openWork(id, 0, task)).jobs.map(job => job.task)).toEqual([task]);
 });
 
 // 0.1.22 B2: a chosen job whose program exited 78 (the seller's AI key had no credits) kept its claim and read

@@ -76,7 +76,7 @@ import {
 import { childHireActions } from "./child-hire-store.js";
 import { workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
-import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT } from "@tetsuo-ai/agenc-worker";
+import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
@@ -6818,7 +6818,11 @@ export class AgencWallet {
         if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
         await inTransportScope({ signal, sending, beforeSend, confirmed: () => {} }, async () => {
           if (action === "claim") {
-            await takeOpenWork(ctx, agent, signal, task, authorize, () => sent);
+            await takeOpenWork(ctx, agent, signal, task, authorize, () => sent).catch((error: unknown) => {
+              // The room refused it before anything was signed: its words, not "could not confirm" (0.1.23).
+              if (!sent && error instanceof ChosenWorkRefused) throw new WalletError("NOT_ALLOWED", error.message, { retryable: error.retryable, cause: error });
+              throw error;
+            });
             await this.#sellerParties(agentId, task, true);
           }
           else await finishChosenWork(ctx, agent, signal, task, action, authorize, intent => { delivery = intent; });
