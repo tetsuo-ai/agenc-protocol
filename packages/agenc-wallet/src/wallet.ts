@@ -925,8 +925,6 @@ export class AgencWallet {
         const agent = this.#store.state.agents[agentId];
         return agent !== undefined && agentOffers(agent).some((offer) => offer.wanted && offer.listed);
       },
-      savedBytes: (agentId, signature) =>
-        this.#store.state.agents[agentId]?.refills.find(charge => charge.signature === signature && charge.work?.signedTransaction)?.work?.signedTransaction,
       ownAddresses: () => this.#walletIds().map((entry) => entry.address),
       privateProcessing: (agentId, task) => this.#verifiedProcessing(agentId, task),
     });
@@ -7063,7 +7061,7 @@ export class AgencWallet {
             state.openClaim.claimTransactionSignature = receipt.signature;
             state.openClaim.claimLastValidBlockHeight = receipt.lastValidBlockHeight;
           } else {
-            // Its exact bytes too (0.1.24): "not landed" is proven on them before the step is offered or sent again.
+            // Its exact bytes too (0.1.24), kept with it in the journal.
             state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }),
               ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }) };
           }
@@ -7238,16 +7236,6 @@ export class AgencWallet {
     }
   }
 
-  /** Whether the agent's chosen step waits on an attempt with this signature that was saved without its bytes. */
-  #attemptWaitsOnBytes(agentId: string, signature: string): boolean {
-    try {
-      const attempt = loadWorkerState(this.#earn.stateDir(agentId)).openClaim?.chosenAttempt;
-      return attempt?.signature === signature && attempt.signedTransaction === undefined;
-    } catch {
-      return false;
-    }
-  }
-
   async #reconcileWorkAllowance(agentId: string) {
     if (!this.#chain.workOutcome) return;
     for (const charge of this.#agentRecord(agentId).refills) {
@@ -7262,9 +7250,6 @@ export class AgencWallet {
         const debit = await this.#chain.reviewDebit?.(receipt.signature, payer).catch(() => null);
         if (debit) measured = debit.debit > debit.fee ? debit.debit : debit.fee;
         else if (await this.#chain.sendNeverLands?.(receipt).catch(() => false) !== true) continue;
-        // Never landed, and a chosen step's attempt saved without its bytes (0.1.23) still waits to be proven with
-        // this charge's: the charge, their only copy, stays until that attempt is settled (review of 0.1.24).
-        else if (this.#attemptWaitsOnBytes(agentId, receipt.signature)) continue;
       }
       this.#store.update(draft => {
         const agent = draft.agents[agentId]!;

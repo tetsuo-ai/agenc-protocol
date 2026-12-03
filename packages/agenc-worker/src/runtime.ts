@@ -209,11 +209,8 @@ export type WorkerContext = {
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
-  /**
-   * A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24);
-   * a take's says it is one.
-   */
-  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string; take?: true }) => Promise<"pending" | "landed" | "failed" | "expired">;
+  /** A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24). */
+  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
   roomWork?: RoomWork;
   /** Chain facts that let a saved signed operation be resent while valid, or replaced once it can never land. */
   operationLifetime?: {
@@ -2875,7 +2872,9 @@ export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
  * clears the attempt so the step can be offered again, and pending keeps it.
  * A delivery the chain holds landed, whatever a status read missed or could
  * not read. A Give back is settled from its status only: a claim that is not
- * seen can be one a lagging read misses (review of 0.1.24). Never signs.
+ * seen can be one a lagging read misses (review of 0.1.24). `confirmed`: the
+ * signature the network just confirmed for this send, landed with no second
+ * read (review of 0.1.24). Never signs.
  */
 async function settleChosenAttempt(
   ctx: WorkerContext,
@@ -2883,14 +2882,16 @@ async function settleChosenAttempt(
   marker: OpenClaim,
   decodedTask: Task | null,
   submission: OnChainSubmission | null,
+  confirmed?: string,
 ): Promise<{ outcome: ChosenSendOutcome; result: ProcessOutcome | null }> {
   const task = marker.task as Address;
   const receipt = marker.chosenAttempt!;
   // A status that cannot be read (a 429) is no answer, and what the step changed on chain still is (review of 0.1.24).
   let outcome: Awaited<ReturnType<NonNullable<WorkerContext["chosenOutcome"]>>> | undefined;
-  try { outcome = await ctx.chosenOutcome?.(receipt); } catch { outcome = undefined; }
-  // Also while its status still says pending (0.1.24: "not landed" now needs proof, so a lagging status stays
-  // pending), and for a delivery the buyer already sent back for changes (review of 0.1.24).
+  if (confirmed === receipt.signature) outcome = "landed";
+  else try { outcome = await ctx.chosenOutcome?.(receipt); } catch { outcome = undefined; }
+  // Also while its status still says pending or cannot be read, and for a delivery the buyer already sent back for
+  // changes (review of 0.1.24).
   if (outcome !== "landed" && outcome !== "failed" && receipt.delivery && submission !== null &&
       isMatchingDeliveredSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
   if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
@@ -2938,7 +2939,7 @@ async function settleChosenClaim(
       ...(marker.title !== undefined && { title: marker.title }), ...(marker.listing !== undefined && { listing: marker.listing }) });
     return "landed";
   }
-  const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature!, lastValidBlockHeight: marker.claimLastValidBlockHeight!, take: true });
+  const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature!, lastValidBlockHeight: marker.claimLastValidBlockHeight! });
   if (!outcome || outcome === "pending" || outcome === "landed") return "pending";
   // It can never land, so the job may be taken again: its signature reservation goes (0.1.23). A journal that cannot
   // be read keeps it, as before: the marker is cleared all the same.
@@ -2991,6 +2992,8 @@ export async function settleChosenSend(
 export async function resumeOpenClaim(
   ctx: WorkerContext,
   agent: WorkerAgent,
+  /** The signature of a chosen step the network just confirmed (see `settleChosenAttempt`). */
+  confirmed?: string,
 ): Promise<ProcessOutcome | null> {
   const state = loadState(ctx.stateDir);
   if (state.openClaim === null) {
@@ -3012,16 +3015,18 @@ export async function resumeOpenClaim(
   }
   let marker = state.openClaim;
   const task = marker.task as Address;
+  // A chosen action gets exactly one signed attempt. Reconciliation never signs. A read that fails is no evidence,
+  // and its status is still read (review of 0.1.24: restart's reads could end it first).
+  if (marker.chosen && marker.chosenAttempt) {
+    const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
+      readSubmission(ctx, agent, task).catch(() => null)]);
+    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
+  }
   const [claim, decodedTask, submission] = await Promise.all([
     readClaim(ctx, agent, task),
     readTask(ctx, task),
     readSubmission(ctx, agent, task),
   ]);
-
-  // A chosen action gets exactly one signed attempt. Reconciliation never signs.
-  if (marker.chosen && marker.chosenAttempt) {
-    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).result;
-  }
 
   if (marker.chosen && marker.releaseRequestedAt && !ctx.dryRun) {
     if (!claim && !submission) {

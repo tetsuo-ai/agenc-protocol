@@ -7,7 +7,7 @@ import {
   SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
   SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
 } from "@solana/kit";
-import { AGENC_COORDINATION_PROGRAM_ADDRESS, lighthouse } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, AgencCoordinationInstruction, getAgencErrorName, lighthouse } from "@tetsuo-ai/marketplace-sdk";
 
 const MAX_DEPTH = 12;
 
@@ -52,6 +52,19 @@ const PROGRAMS = new Map<string, string>([
 const program = (id: string) => PROGRAMS.get(id) ?? "a program";
 const ID = "([1-9A-HJ-NP-Za-km-z]{32,44})";
 const NAME = "([A-Za-z][A-Za-z0-9_]{0,63})";
+/**
+ * Names a program log line gives are kept only when they are AgenC's own, from
+ * its IDL as the SDK generates it: an instruction name, or an error whose name
+ * and number match (review of 0.1.24: a log line is RPC text). Any other is
+ * "unknown".
+ */
+const instruction = (name: string) =>
+  typeof (AgencCoordinationInstruction as unknown as Record<string, unknown>)[name] === "number" ? name : "unknown";
+const programError = (name: string, number: string) => {
+  const known = getAgencErrorName(Number(number));
+  const plain = (text: string) => text.replace(/_/g, "").toLowerCase();
+  return known !== null && plain(known.replace(/^AGENC_COORDINATION_ERROR__/, "")) === plain(name) ? `${known} (${number})` : "unknown";
+};
 
 /** The program log lines a log line keeps, each rewritten from its known form. Any other line is only counted. */
 const LOG_FORMS: ReadonlyArray<readonly [RegExp, (found: RegExpMatchArray) => string]> = [
@@ -62,9 +75,9 @@ const LOG_FORMS: ReadonlyArray<readonly [RegExp, (found: RegExpMatchArray) => st
   [new RegExp(`^Program ${ID} failed: custom program error: (0x[0-9a-fA-F]{1,8})$`),
     found => `${program(found[1]!)} failed: custom program error: ${found[2]}`],
   [new RegExp(`^Program ${ID} failed: `), found => `${program(found[1]!)} failed`],
-  [new RegExp(`^Program log: Instruction: ${NAME}$`), found => `Instruction: ${found[1]}`],
+  [new RegExp(`^Program log: Instruction: ${NAME}$`), found => `Instruction: ${instruction(found[1]!)}`],
   [new RegExp(`^Program log: AnchorError .*Error Code: ${NAME}\\. Error Number: (\\d{1,6})\\.`),
-    found => `AnchorError ${found[1]} (${found[2]})`],
+    found => `AnchorError ${programError(found[1]!, found[2]!)}`],
 ];
 
 function logLine(line: unknown): string | null {

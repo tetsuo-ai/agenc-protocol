@@ -10,7 +10,7 @@
 // 0.1.24 (2026-12-03, mainnet): two first Submits did not go through (one expired unlanded, one refused in its
 // preflight) and each one sent again by hand landed. Nothing is signed again without the person (lead decision after
 // review): not after an expiry, nor after a refusal, which does not prove the bytes never reached the network. The
-// attempt keeps its record and its charge until it is known, and the card comes back with words, as in 0.1.23.
+// attempt keeps its record and its charge until it is known, and the card comes back on the 0.1.23 rule, with words.
 import { afterEach, expect, it } from "vitest";
 import path from "node:path";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -65,15 +65,17 @@ const KEY = "s3cr3tVALUE0123456789";
 const turnedAway = () => new WalletError("NETWORK", "The network could not be reached. Try again in a moment.", {
   cause: new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { headers: new Headers(), message: `Too Many Requests; X-API-Key: ${KEY}`, statusCode: 429 }) });
 
-async function setup(options: { pending?: (receipt: { signedTransaction?: string }) => boolean; lagging?: () => boolean; unreadable?: () => boolean } = {}) {
+async function setup(options: { pending?: (receipt: { signedTransaction?: string }) => boolean; lagging?: () => boolean; unreadable?: () => boolean;
+  unproven?: () => boolean } = {}) {
   /**
    * `plan`: what happens to the next sends. `count`: sends that reached the network. `signatures`: every send's.
    * `refuseOutcomeRead`: the outcome read that many reads from now is turned away (429). `behind`: reads come from
    * nodes behind the claim's creation. `unreadAfterLoss`: after a send whose answer is lost, that many reads of its
-   * delivery are turned away. `unreadClaims`: every read of a claim is turned away.
+   * delivery are turned away. `unreadAll`: every read of a claim or a delivery is turned away. `statusTurnedAway`:
+   * every status read is turned away, in words that carry the connection's key.
    */
   const sends = { plan: [] as Next[], count: 0, signatures: [] as string[], refuseOutcomeRead: 0, behind: false,
-    unreadAfterLoss: 0, unread: 0, unreadClaims: false };
+    unreadAfterLoss: 0, unread: 0, unreadAll: false, statusTurnedAway: false };
   const log: string[] = [];
   const submission = getTaskSubmissionDiscriminatorBytes();
   const claim = getTaskClaimDiscriminatorBytes();
@@ -85,11 +87,12 @@ async function setup(options: { pending?: (receipt: { signedTransaction?: string
     // While `pending`, the network has not told whether a send landed: its blockhash has not run out yet. While
     // `lagging`, the reads lag the chain: two empty status reads past the last valid height say "expired", and a
     // landed delivery's account is not seen yet. While `unreadable`, every status read is turned away (429). Every
-    // single-account reader (a finalized one too, where there is one) sees what such reads see.
+    // single-account reader (a finalized one too, where there is one) sees what such reads see. While `unproven`, no
+    // send can be proven never to land (the payer's history does not reach back far enough).
     chain: base => {
       const read = (reader: (account: Address) => Promise<Uint8Array | null>) => async (account: Address) => {
         const data = await reader(account);
-        if (is(claim, data) && sends.unreadClaims) throw turnedAway();
+        if ((is(claim, data) || is(submission, data)) && sends.unreadAll) throw turnedAway();
         if (is(submission, data) && sends.unread > 0) {
           sends.unread -= 1;
           throw refused();
@@ -99,8 +102,9 @@ async function setup(options: { pending?: (receipt: { signedTransaction?: string
       const readers = Object.fromEntries(Object.entries(base).flatMap(([key, value]) => /^read(Finalized)?Account$/.test(key) &&
         typeof value === "function" ? [[key, read(account => (value as Chain["readAccount"]).call(base, account))]] : []));
       return { ...base, ...readers,
-        workOutcome: receipt => (sends.refuseOutcomeRead > 0 && --sends.refuseOutcomeRead === 0) || options.unreadable?.()
-          ? Promise.reject(refused())
+        sendNeverLands: receipt => options.unproven?.() ? Promise.resolve(false) : base.sendNeverLands!(receipt),
+        workOutcome: receipt => sends.statusTurnedAway ? Promise.reject(turnedAway())
+          : (sends.refuseOutcomeRead > 0 && --sends.refuseOutcomeRead === 0) || options.unreadable?.() ? Promise.reject(refused())
           : options.pending?.(receipt) ? Promise.resolve("pending" as const)
           : options.lagging?.() ? Promise.resolve("expired" as const) : base.workOutcome!(receipt) } as Chain;
     },
@@ -143,31 +147,10 @@ async function roomResult(id: string, task: string) {
   });
 }
 
-it("keeps a dropped first Submit pending and signs nothing more while only empty reads say it expired, until the chain proves it", async () => {
-  // Review of 0.1.24 (P1): two empty status reads past the last valid height are not proof. The dropped send's
-  // blockhash is still valid here, so its saved bytes could still land.
-  const { wallet, id, task, sends } = await setup();
-  await roomResult(id, task);
-  const quote = await wallet.quoteWork(id, task, "submit");
-  const before = sends.signatures.length;
-  sends.plan = ["drop"];
-  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
-  expect(sends.signatures.length - before).toBe(1);
-  const kept = journal(id).openClaim?.chosenAttempt;
-  expect(kept?.signature).toBe(sends.signatures.at(-1));
-  // Its exact bytes are kept with it, for that proof.
-  expect(kept?.signedTransaction).toEqual(expect.any(String));
-  expect((await wallet.openWork(id)).held?.canSubmit).toBe(false);
-  // The blockhash runs out: now it is proven, cleared, and offered again; nothing was spent.
-  world!.sandbox.market.expireBlockhash();
-  await eventually(async () => journal(id).openClaim?.chosenAttempt === undefined, 10_000);
-  expect((await wallet.quoteWork(id, task, "submit")).lastTry).toBe("not_landed");
-  expect(sends.signatures.length - before).toBe(1);
-}, 30_000);
-
 it("never signs again a first Submit that landed while a lost answer and lagging reads hid it", async () => {
-  // Review of 0.1.24 (P1): its answer was lost (as behind a 429), and status and account reads lag. Signing again
-  // would cost another fee, or submit again if the buyer had asked for changes meanwhile.
+  // Review of 0.1.24 (P1): its answer was lost (as behind a 429), and status and account reads lag. On the 0.1.23
+  // rule its card comes back and the person decides; nothing is signed again by itself, and once the reads catch up
+  // the delivery is recorded.
   let lagging = false;
   const { wallet, id, task, sends } = await setup({ lagging: () => lagging });
   await roomResult(id, task);
@@ -175,9 +158,8 @@ it("never signs again a first Submit that landed while a lost answer and lagging
   const before = sends.signatures.length;
   sends.plan = ["land-then-lose"];
   lagging = true;
-  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/did not reach the network/);
   expect(sends.signatures.length - before).toBe(1);
-  expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(sends.signatures.at(-1));
   lagging = false;
   await eventually(async () => journal(id).submissions.length === 1, 10_000);
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
@@ -423,11 +405,12 @@ it("settles at once a send the wallet knows never reached the network, while the
   expect((await wallet.openWork(id)).held?.canSubmit).toBe(true);
 }, 30_000);
 
-it("keeps a Submit saved without its bytes (0.1.23) pending once its blockhash runs out, unless its charge kept them", async () => {
-  // Lead decision after review of 0.1.24: empty status reads past the last valid height do not prove a send never
-  // lands; its saved bytes can. A Submit that 0.1.23 saved has none in the job's journal.
+it("brings back the card of a Submit saved without its bytes (0.1.23) once its blockhash runs out, as 0.1.23 did", async () => {
+  // Lead decision after review of 0.1.24: nothing is signed again without the person, so the card comes back on the
+  // 0.1.23 rule (a blockhash run out by the confirmed height, and no status for the signature with history), with no
+  // proof from the payer's finalized history and no saved bytes needed; even when the charge that kept them is gone.
   let pending = false;
-  const { wallet, id, task, sends } = await setup({ pending: () => pending });
+  const { wallet, id, task, sends } = await setup({ pending: () => pending, unproven: () => true });
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
   sends.plan = ["drop"];
@@ -435,28 +418,16 @@ it("keeps a Submit saved without its bytes (0.1.23) pending once its blockhash r
   await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
   const signature = journal(id).openClaim!.chosenAttempt!.signature;
   await wallet.close();
-  // As 0.1.23 saved it: no bytes in the journal, none with its charge.
+  // As 0.1.23 saved it: no bytes in the journal, and no charge left with them.
   const saved = journal(id);
   delete saved.openClaim!.chosenAttempt!.signedTransaction;
   saveState(path.join(world!.dataDir, "earn", id), saved);
   const file = path.join(world!.dataDir, "state.json");
   const records = JSON.parse(readFileSync(file, "utf8")) as WalletState;
-  const charge = records.agents[id]!.refills.find(row => row.signature === signature)!;
-  const bytes = charge.work!.signedTransaction!;
-  delete charge.work!.signedTransaction;
+  records.agents[id]!.refills = records.agents[id]!.refills.filter(row => row.signature !== signature);
   writeFileSync(file, JSON.stringify(records));
   world!.sandbox.market.expireBlockhash();
   pending = false;
-  world!.wallet = await world!.reopen({ chosenStepCheckMs: 50 });
-  await eventually(async () => (await world!.wallet.openWork(id).catch(() => null))?.held);
-  expect(await row(task)).toMatchObject({ sending: "submit" });
-  // Its status now reads as run out, again and again, and nothing proves it never landed: it stays.
-  await new Promise(resolve => setTimeout(resolve, 1_500));
-  expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(signature);
-  // Its charge kept the bytes: proven, cleared, and offered again. Nothing more was signed.
-  await world!.wallet.close();
-  charge.work!.signedTransaction = bytes;
-  writeFileSync(file, JSON.stringify(records));
   world!.wallet = await world!.reopen({ chosenStepCheckMs: 50 });
   await eventually(async () => journal(id).openClaim?.chosenAttempt === undefined, 10_000);
   expect((await world!.wallet.quoteWork(id, task, "submit")).lastTry).toBe("not_landed");
@@ -553,11 +524,11 @@ it("logs a chosen step's failed check by its kind and codes, never in the connec
   // with its key.
   const { wallet, id, task, sends, log } = await setup();
   const claim = await wallet.quoteWork(id, task, "claim");
-  sends.plan = ["land-then-lose"];
-  // Every read of the claim is turned away, in words that carry the connection's key: here, the check after the take.
-  sends.unreadClaims = true;
+  sends.plan = ["drop"];
+  // Every status read is turned away, in words that carry the connection's key: here, the check after the take.
+  sends.statusTurnedAway = true;
   await wallet.decideWork(claim.id, true).catch(() => null);
-  sends.unreadClaims = false;
+  sends.statusTurnedAway = false;
   expect(log.find(entry => entry.includes("checking a chosen step:")))
     .toBe(`earn ${id}: checking a chosen step: WalletError NETWORK <- SolanaError #8100002 (HTTP error) statusCode 429`);
 }, 30_000);
@@ -574,36 +545,58 @@ it("still reads a Submit's status when the read of its delivery is turned away",
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
 }, 30_000);
 
-it("keeps a charge's saved bytes while a Submit saved without them still waits on them", async () => {
-  // Review of 0.1.24: the allowance check could prove such a charge never landed and drop it, and with it the only copy
-  // of the bytes the job's own attempt needed to be proven too. The attempt then stayed pending for good.
-  let mode: "all" | "journal" | "none" = "none";
-  const { wallet, id, task, sends } = await setup({
-    pending: receipt => mode === "all" || (mode === "journal" && receipt.signedTransaction === undefined) });
+it("brings a refused Give back's card back once its blockhash runs out, with no proof from finalized history", async () => {
+  // Review of 0.1.24 (P1): the card waited for the payer's finalized history to prove the bytes never landed; while
+  // it could not, the pending attempt blocked a new Give back and its deposit's refund time could pass.
+  let pending = false;
+  const { wallet, id, task, sends } = await setup({ pending: () => pending, unproven: () => true });
+  await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+  await eventually(async () => (await wallet.openWork(id)).held?.canRelease);
+  const release = await wallet.quoteWork(id, task, "release");
+  const before = sends.signatures.length;
+  sends.plan = ["stale"];
+  pending = true;
+  await expect(wallet.decideWork(release.id, true)).rejects.toThrow(/has not confirmed it yet/);
+  world!.sandbox.market.expireBlockhash();
+  pending = false;
+  await eventually(async () => (await wallet.openWork(id)).held?.canRelease, 10_000);
+  expect((await wallet.quoteWork(id, task, "release")).lastTry).toBe("not_landed");
+  expect(sends.signatures.length - before).toBe(1);
+}, 30_000);
+
+it("lets the worker go when the network confirms its Give back, even while status reads are turned away", async () => {
+  // Review of 0.1.24: after a confirmed Give back the worker asked for its status again; with those reads turned
+  // away (429) it stayed pending, and the job held, although the network had confirmed it.
+  let unreadable = false;
+  const { wallet, id, task } = await setup({ unreadable: () => unreadable });
+  await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+  await eventually(async () => (await wallet.openWork(id)).held?.canRelease);
+  const release = await wallet.quoteWork(id, task, "release");
+  unreadable = true;
+  expect(await wallet.decideWork(release.id, true)).toEqual({ approved: true });
+  expect(journal(id).openClaim).toBeNull();
+  expect(journal(id).failedJobs).toMatchObject([{ task, cause: "released", claimReleased: true }]);
+}, 30_000);
+
+it("settles a Submit on restart from its status while the reads of its claim and delivery are turned away", async () => {
+  // Review of 0.1.24: restart's reconciliation read the claim, the job and the delivery first, and one turned away
+  // ended it before the status was read.
+  let pending = false;
+  let lagging = false;
+  const { wallet, id, task, sends } = await setup({ pending: () => pending, lagging: () => lagging });
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
-  sends.plan = ["drop"];
-  mode = "all";
+  sends.plan = ["land-then-lose"];
+  pending = true;
+  lagging = true;
   await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
-  const signature = journal(id).openClaim!.chosenAttempt!.signature;
   await wallet.close();
-  // As 0.1.23 saved it: no bytes in the journal; its charge kept them.
-  const saved = journal(id);
-  delete saved.openClaim!.chosenAttempt!.signedTransaction;
-  saveState(path.join(world!.dataDir, "earn", id), saved);
-  world!.sandbox.market.expireBlockhash();
-  // The allowance check reads the charge first and proves it never landed, while the job's attempt still waits.
-  mode = "journal";
-  world!.wallet = await world!.reopen({ chosenStepCheckMs: 50 });
-  await eventually(async () => (await world!.wallet.openWork(id).catch(() => null))?.held);
-  await world!.wallet.tick();
-  expect(heldCharges(id)).toEqual([signature]);
-  // The attempt is proven with the charge's bytes and cleared, and the charge goes after it.
-  mode = "none";
-  await eventually(async () => journal(id).openClaim?.chosenAttempt === undefined, 10_000);
-  await eventually(async () => {
-    await world!.wallet.tick();
-    return heldCharges(id).length === 0;
-  }, 10_000);
-  expect((await world!.wallet.quoteWork(id, task, "submit")).lastTry).toBe("not_landed");
+  // The status says landed now. Only the worker's own reconciliation looks: the wallet's own look waits ten minutes.
+  pending = false;
+  lagging = false;
+  sends.unreadAll = true;
+  world!.wallet = await world!.reopen({ chosenStepCheckMs: 600_000 });
+  await eventually(async () => journal(id).submissions.length === 1, 10_000);
+  sends.unreadAll = false;
+  expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
 }, 30_000);

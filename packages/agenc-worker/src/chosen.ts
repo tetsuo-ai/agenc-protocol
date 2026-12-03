@@ -504,6 +504,7 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
     ...heldClaimGuards(task, read.task, held.claimAccount, BigInt(held.claimedAt)),
     ...(action === "release" ? releaseGuards(held.releaseWindow, held.releaseState, held) : []),
   ];
-  await ctx.client.send([...guards, ix], { maxRetries: 0, assertAuthorized });
-  await resumeOpenClaim(ctx, agent);
+  const { signature } = await ctx.client.send([...guards, ix], { maxRetries: 0, assertAuthorized });
+  // Confirmed: landed, with no second status read a busy connection could refuse (review of 0.1.24).
+  await resumeOpenClaim(ctx, agent, signature);
 }

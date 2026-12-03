@@ -10,7 +10,7 @@ import {
   getTransactionDecoder, SolanaError, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, type Address, type RpcTransport, type Transaction,
 } from "@solana/kit";
-import { AGENC_COORDINATION_PROGRAM_ADDRESS, createMarketplaceClient, type Transport } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_ERROR__SUBMISSION_ALREADY_PENDING, AGENC_COORDINATION_PROGRAM_ADDRESS, createMarketplaceClient, type Transport } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, limitedTransport, REBROADCAST_MS, transferInstruction, type Chain } from "../src/chain.js";
 import { reservationSigner } from "../src/child-reservations.js";
 import { WalletError } from "../src/errors.js";
@@ -401,4 +401,19 @@ it("stops a send's wait for its turn once its last moment to go has passed, and 
   expect(Date.now() - started).toBeLessThan(2_500);
   expect(limit.counts.pauses).toBe(1);
   expect(node.methods).not.toContain("sendTransaction");
+});
+
+it("keeps an instruction or error name from a program's log only when it is one of AgenC's own", () => {
+  // Review of 0.1.24: names in a log line's known forms were copied as they came, and a log line is RPC text. Now
+  // they go through AgenC's own names, from its IDL as the SDK generates them; any other is "unknown".
+  const logs = [
+    "Program log: Instruction: SubmitTaskResult",
+    "Program log: Instruction: s3cr3tVALUE0123456789",
+    `Program log: AnchorError occurred. Error Code: SubmissionAlreadyPending. Error Number: ${AGENC_COORDINATION_ERROR__SUBMISSION_ALREADY_PENDING}. Error Message: Task submission already pending review.`,
+    "Program log: AnchorError occurred. Error Code: s3cr3tVALUE0123456789. Error Number: 6084. Error Message: x.",
+  ];
+  const line = describeSendFailure(Object.assign(new Error("Transaction failed"), { logs }));
+  expect(line).not.toContain("s3cr3t");
+  expect(line).toBe("Error; program logs: Instruction: SubmitTaskResult | Instruction: unknown" +
+    ` | AnchorError AGENC_COORDINATION_ERROR__SUBMISSION_ALREADY_PENDING (${AGENC_COORDINATION_ERROR__SUBMISSION_ALREADY_PENDING}) | AnchorError unknown`);
 });
