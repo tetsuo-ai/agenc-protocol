@@ -392,8 +392,8 @@ export class EarnHost {
 
   /**
    * Start no new job program until `until` (ms), or until `openAdmissions`: before an update stops this wallet.
-   * Every start passes the worker's `jobProgram` hook and every claim, revision and chosen run the room's check
-   * (`checkReady`), so from the moment this returns nothing new starts for any agent, whatever its Earns say and
+   * Every start passes the worker's `jobProgram` hook, and every claim, hire, revision and chosen run its admission
+   * (`checkExecutionReady`, `checkChosenRoom`), so from the moment this returns nothing new starts for any agent, whatever its Earns say and
    * whatever was asked before (an Earns On waiting on its funding, a service put on offer, a chosen take). A run
    * under way goes on, and so does a claim already being sent, whose job then waits for the next start. Nothing is
    * written: the Earns stay as the person left them, and the next wallet takes jobs at once.
@@ -1186,8 +1186,6 @@ export class EarnHost {
     };
     let goodProbe: string | undefined;
     const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false) => {
-      // No claim, revision or chosen run is admitted while the wallet waits to be stopped for an update.
-      if (this.admissionsClosed) throw new AdmissionsClosedError();
       const admission = requested && { ...requested, fileTransport: requested.fileTransport && !!fileLinkPrefix };
       const current = guard();
       current();
@@ -1343,6 +1341,8 @@ export class EarnHost {
           } finally { clearInterval(timer); unwatch?.(); }
         },
         checkChosenRoom: async (scope?: AbortSignal) => {
+          // No chosen take or correction is admitted while the wallet waits to be stopped for an update.
+          if (this.admissionsClosed) throw new AdmissionsClosedError();
           if (!this.chosenRoomFor(agent.agentId)) throw new Error("Taking jobs from other agents is off.");
           signal.throwIfAborted();
           await checkReady(scope ?? signal);
@@ -1439,6 +1439,9 @@ export class EarnHost {
       log,
       checkExecutionReady: async ({ listing, signal, creator, listingMetadata, privateInputs, requiredCapabilities,
         acceptance, promptBytes, firstRoundCents, laterRoundCents, loginThroughMs, claimCounts, deadlineMs, reviewFiles, reviewAttachments, revision, extraRoomFeatures, preview, policyOnly }) => {
+        // No claim, hire or revision is admitted while the wallet waits to be stopped for an update. A service may
+        // still go on offer (`checkListingReady`): a hire of it is a claim, and waits here.
+        if (this.admissionsClosed) throw new AdmissionsClosedError();
         if (!listing && entry.awaitingListings) throw new Error("Services are still being reconciled.");
         const terms = listingMetadata ? termsFor(listingMetadata) : agent.specialistTerms?.(requiredCapabilities ?? 0n);
         let outputs;

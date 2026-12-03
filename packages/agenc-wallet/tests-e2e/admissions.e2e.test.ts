@@ -14,7 +14,7 @@ import { connectWallet, type WalletClient } from "../src/client/socket-client.js
 import { ADMISSIONS_CAPABILITY } from "../src/client/types.js";
 import type { EarnOptions } from "../src/earn.js";
 import { serveWallet, type WalletServer } from "../src/server.js";
-import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { CENT, eventually, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
 let server: WalletServer | null = null;
@@ -106,6 +106,21 @@ describe("admissions closed before an update (0.1.24)", () => {
     expect(wallet.openAdmissions().closedUntil).toBeNull();
     await eventually(async () => await claimed(second.task), 20_000);
   }, 90_000);
+
+  it("still puts a service on offer, whose hire would be a claim held at the gate, and marks no service a problem", async () => {
+    world = await startWorld({ earn: execution().earn });
+    const { wallet } = world;
+    const agent = await wallet.createAgent("Seller");
+    await setEarnWithApproval(wallet, agent.id, true, 10);
+    wallet.closeAdmissions(Date.now() + 120_000);
+    await setOfferWithApproval(wallet, agent.id, { name: "Line Writer", summary: "Write a friendly line.", price: { usdCents: 50 } });
+    await eventually(async () => {
+      await wallet.tick();
+      return (await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn.offer?.status === "live";
+    }, 20_000);
+    expect((await wallet.overview()).agents.find((entry) => entry.id === agent.id)!.earn.offer?.error ?? null).toBeNull();
+    expect(wallet.admissions().closedUntil).not.toBeNull();
+  }, 60_000);
 
   it("opens by itself at the time it was closed until", async () => {
     const work = execution();
