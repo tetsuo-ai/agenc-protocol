@@ -469,6 +469,19 @@ export interface JobView {
   status: JobStatus;
   /** One plain sentence describing `status`. */
   statusText: string;
+  /**
+   * A working job the owner chose: the step they said yes to (take the job,
+   * submit its room result, give it back), signed once and not yet confirmed
+   * by the network. `statusText` says so, and nothing else is offered for the
+   * job until the network does (0.1.23). Absent otherwise.
+   */
+  sending?: WorkAction;
+  /**
+   * A working job the owner chose whose room result is ready and waits for
+   * their Submit, with no step under way: also while its Submit card is being
+   * quoted again (0.1.23). Absent otherwise.
+   */
+  resultReady?: true;
   /** Buyer notice about a required delivery file. */
   requiredFileNotice?: string;
   createdAt: number;
@@ -771,4 +784,11 @@ export interface WorkerQuote {
   expiresAt: number;
   charge: Money;
   dailyRemaining: Money;
+  /**
+   * The last signed try of this same step for this job did not go through
+   * (0.1.23): "not_landed" when it never reached the network (nothing was
+   * sent or spent), "failed" when the network refused it (only its fee was
+   * spent). Absent otherwise.
+   */
+  lastTry?: "not_landed" | "failed";
 }

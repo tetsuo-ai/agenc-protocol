@@ -36,6 +36,7 @@ import {
   hexToBytes,
   loadState,
   saveState,
+  pendingChosenSend,
   pendingOwnerClaim,
   readJobEvidence,
   readClaimAccountRentMinimums,
@@ -246,6 +247,15 @@ export interface EarnedJob {
    * for the owner to give it back (`ownerDecision`). Absent for any other job.
    */
   stopped?: { reason: string; attempts: number; revision: boolean };
+  /**
+   * A chosen job's step the owner said yes to, signed once and not yet
+   * confirmed by the network (0.1.23): taking the job, submitting its room
+   * result, giving it back or closing its expired claim. Nothing else is
+   * offered for the job meanwhile. Absent for any other job.
+   */
+  sending?: "claim" | "submit" | "release" | "cleanup";
+  /** A chosen job whose room result waits for the owner's Submit, with no step under way (0.1.23). */
+  resultReady?: true;
 }
 
 export type EarnNotice =
@@ -253,7 +263,9 @@ export type EarnNotice =
   | { type: "job-changed"; task: string }
   | { type: "claim-ended"; task: string; reason: "released" | "expired" | "closed" }
   | { type: "paid"; task: string; earnedLamports: bigint; signature: string | null }
-  | { type: "failed"; task: string; failure: EarnFailure };
+  | { type: "failed"; task: string; failure: EarnFailure }
+  /** A chosen step's signed attempt did not land ("expired") or was refused on chain ("failed"), and was cleared (0.1.23). */
+  | { type: "attempt-ended"; task: string; action: "claim" | "submit" | "release"; outcome: "expired" | "failed" };
 
 const DEFAULT_MAX_REWARD_LAMPORTS = 1_000_000_000n;
 /** Never advertise more than this worker can accept. */
@@ -671,6 +683,11 @@ export class EarnHost {
       // The worker stopped on this chosen job and hands its claim to the owner: nothing works on it now.
       const stopped = claim.chosen === true && claim.ownerDecision === true && claim.lastFailure !== undefined &&
         claim.execution === undefined && claim.submission === undefined;
+      // A step the owner said yes to that waits for the network, or the room's result that waits for the owner (0.1.23).
+      const send = pendingChosenSend(claim);
+      const sending = send !== null ? (send.cleanup ? "cleanup" as const : send.action)
+        : claim.chosen === true && claim.releaseRequestedAt !== undefined ? "release" as const : undefined;
+      const resultReady = claim.chosen === true && sending === undefined && claim.phase === "executed" && claim.execution !== undefined;
       jobs.push({
         task: claim.task,
         rewardLamports: reward === undefined ? 0n : BigInt(reward),
@@ -690,6 +707,8 @@ export class EarnHost {
         failure: null,
         ...(stopped && { stopped: { reason: claim.lastFailure!, attempts: claim.failures ?? 0,
           revision: claim.revisionSubmissionCount !== undefined } }),
+        ...(sending !== undefined && { sending }),
+        ...(resultReady && { resultReady: true as const }),
       });
     }
     for (const record of state.submissions) {
@@ -847,7 +866,9 @@ export class EarnHost {
         const agentIdBytes = hexToBytes(state.agentIdHex);
         const [agentPda] = await findAgentPda({ agentId: agentIdBytes });
         const agent = { agentId, signer: key, minRewardLamports: 0n };
-        const ctx: WorkerContext = { ...this.#chainContext(agent, stateDir), config: this.#config(agent, []), log: () => {} };
+        // A chosen step this reconciliation settles as not landed is told, so Market offers it again at once (0.1.23).
+        const ctx: WorkerContext = { ...this.#chainContext(agent, stateDir), config: this.#config(agent, []),
+          log: event => { if (event.event === "chosen.attempt-ended") this.#workerEvent(agentId, event); } };
         const registered = { agentId: agentIdBytes, agentPda, registered: true, justRegistered: false };
         if (reconcile) await resumeOpenClaim(ctx, registered);
         return await work(ctx, registered, this.#shutdown.signal);
@@ -1570,6 +1591,12 @@ export class EarnHost {
           const reason = event.event === "task.given-up" ? event.cause : event.how;
           this.#notify(agentId, { type: "claim-ended", task: event.task,
             reason: reason === "released" || reason === "expired" ? reason : "closed" });
+        }
+        break;
+      case "chosen.attempt-ended":
+        if (typeof event.task === "string" && (event.action === "claim" || event.action === "submit" || event.action === "release") &&
+          (event.outcome === "expired" || event.outcome === "failed")) {
+          this.#notify(agentId, { type: "attempt-ended", task: event.task, action: event.action, outcome: event.outcome });
         }
         break;
       case "settlement.auto-accept-failed":

@@ -2805,6 +2805,144 @@ export async function processCandidate(
   return executeAndSubmit(ctx, agent, task, decodedTask, prompt, verified, undefined, listingMetadata);
 }
 
+/** What the network says of a chosen step's one signed attempt. */
+export type ChosenSendOutcome = "landed" | "failed" | "expired" | "pending";
+
+/** A chosen job's step the owner said yes to, and its one signed attempt (0.1.23). */
+export type ChosenSend = {
+  action: "claim" | "submit" | "release";
+  /** A release that closes a claim that expired. */
+  cleanup?: true;
+  receipt: { signature: string; lastValidBlockHeight: string };
+};
+
+/**
+ * The chosen step this journal waits on, or null: a Submit or Give back whose
+ * attempt is kept in `chosenAttempt`, or a Take job whose claim was signed and
+ * handed over (its receipt on the "claiming" marker). Nothing else is offered
+ * for the job while one waits. Reads the journal only.
+ */
+export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
+  if (!marker?.chosen) return null;
+  const attempt = marker.chosenAttempt;
+  if (attempt) {
+    return { action: attempt.delivery ? "submit" : "release", ...(attempt.cleanup && { cleanup: true as const }),
+      receipt: { signature: attempt.signature, lastValidBlockHeight: attempt.lastValidBlockHeight } };
+  }
+  if (marker.phase === "claiming" && marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
+    return { action: "claim", receipt: { signature: marker.claimTransactionSignature, lastValidBlockHeight: marker.claimLastValidBlockHeight } };
+  }
+  return null;
+}
+
+/**
+ * A chosen Submit or Give back's one signed attempt, settled from what the
+ * network says of it, as reconciliation always has: landed is recorded as a
+ * confirmed send is (the delivery, or the job given back), failed or expired
+ * clears the attempt so the step can be offered again, and pending keeps it.
+ * A delivery whose submission the chain holds landed, whatever a status read
+ * missed. Never signs.
+ */
+async function settleChosenAttempt(
+  ctx: WorkerContext,
+  state: WorkerState,
+  marker: OpenClaim,
+  decodedTask: Task | null,
+  submission: OnChainSubmission | null,
+): Promise<{ outcome: ChosenSendOutcome; result: ProcessOutcome | null }> {
+  const task = marker.task as Address;
+  const receipt = marker.chosenAttempt!;
+  let outcome = await ctx.chosenOutcome?.(receipt);
+  if (outcome === "expired" && receipt.delivery && submission !== null &&
+      isMatchingLandedSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
+  if (outcome === "landed") {
+    if (receipt.delivery) {
+      const record = commitSubmission(ctx, task, receipt.delivery, { signature: receipt.signature });
+      return { outcome, result: { status: "submitted", task, record } };
+    }
+    giveUpJob(ctx, state, marker, { cause: receipt.cleanup ? "expired" : "released",
+      reason: receipt.cleanup ? "The owner closed the expired claim." : "The worker gave the job back.", claimReleased: true,
+      ...(decodedTask && { rewardAmount: decodedTask.rewardAmount.toString() }) });
+    ctx.log({ event: "claim.released", task, how: receipt.cleanup ? "expired" : "released", signature: receipt.signature });
+    return { outcome, result: null };
+  }
+  delete marker.chosenAttempt;
+  saveState(ctx.stateDir, state);
+  ctx.log({ event: "chosen.attempt-ended", task, action: receipt.delivery ? "submit" : "release",
+    ...(receipt.cleanup && { cleanup: true }), outcome, signature: receipt.signature });
+  return { outcome, result: { status: "held", task } };
+}
+
+/**
+ * A chosen Take job whose claim was signed and handed over, settled the same
+ * way. Its claim on chain is a landed claim: the job is held as a confirmed
+ * claim leaves it, for the room to start. Failed or expired with no claim on
+ * chain clears the marker: the job was never taken. Otherwise it waits.
+ * Never signs and never starts the room.
+ */
+async function settleChosenClaim(
+  ctx: WorkerContext,
+  agent: WorkerAgent,
+  state: WorkerState,
+  marker: OpenClaim,
+  claim: TaskClaim | null,
+): Promise<ChosenSendOutcome> {
+  const task = marker.task as Address;
+  if (claim !== null) {
+    if (ctx.modelSpendDir) {
+      const [account] = await findClaimPda({ task, bidder: agent.agentPda });
+      claimSignatureJournal(ctx.modelSpendDir, ctx.signer.address, task, account).confirmed(marker.claimTransactionSignature);
+    }
+    state.openClaim = { ...marker, phase: "claimed" };
+    saveState(ctx.stateDir, state);
+    ctx.log({ event: "task.claimed", task, signature: marker.claimTransactionSignature ?? null,
+      ...(marker.title !== undefined && { title: marker.title }), ...(marker.listing !== undefined && { listing: marker.listing }) });
+    return "landed";
+  }
+  const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature!, lastValidBlockHeight: marker.claimLastValidBlockHeight! });
+  if (!outcome || outcome === "pending" || outcome === "landed") return "pending";
+  // It can never land, so the job may be taken again: its signature reservation goes (0.1.23). A journal that cannot
+  // be read keeps it, as before: the marker is cleared all the same.
+  const [account] = await findClaimPda({ task, bidder: agent.agentPda });
+  try {
+    claimSignatureJournal(ctx.modelSpendDir ?? ctx.stateDir, ctx.signer.address, task, account).clearNeverLanded(marker.claimTransactionSignature!);
+  } catch (error) {
+    ctx.log({ event: "chosen.claim-journal-kept", task, reason: formatDiagnosticError(error) });
+  }
+  state.openClaim = null;
+  saveState(ctx.stateDir, state);
+  ctx.log({ event: "chosen.attempt-ended", task, action: "claim", outcome, signature: marker.claimTransactionSignature });
+  return outcome;
+}
+
+/**
+ * What became of a chosen step whose send ended without an answer (0.1.23:
+ * on mainnet a Submit expired unconfirmed, and nothing said so). Settles its
+ * one signed attempt as reconciliation does (see `settleChosenAttempt` and
+ * `settleChosenClaim`) and says how: "landed" (applied as a confirmed send),
+ * "expired" (known not landed: its blockhash expired and the signature is not
+ * on chain) or "failed" (refused on chain), both cleared so the step can be
+ * offered again, or "pending" (kept: it can still land). Null when no chosen
+ * step waits. Never signs, never sends again and never starts the room.
+ */
+export async function settleChosenSend(
+  ctx: WorkerContext,
+  agent: WorkerAgent,
+): Promise<(Omit<ChosenSend, "receipt"> & { outcome: ChosenSendOutcome }) | null> {
+  const state = loadState(ctx.stateDir);
+  const marker = state.openClaim;
+  const send = pendingChosenSend(marker);
+  if (send === null || marker === null) return null;
+  const task = marker.task as Address;
+  const step = { action: send.action, ...(send.cleanup && { cleanup: true as const }) };
+  if (send.action === "claim") {
+    return { ...step, outcome: await settleChosenClaim(ctx, agent, state, marker, await readClaim(ctx, agent, task)) };
+  }
+  const [decodedTask, submission] = await Promise.all([readTask(ctx, task), readSubmission(ctx, agent, task)]);
+  return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).outcome };
+}
+
 /**
  * Resume a crash-recovered lifecycle from its durable phase. Canonical chain
  * state wins: landed submissions are ledgered, request_changes starts a new
@@ -2842,23 +2980,7 @@ export async function resumeOpenClaim(
 
   // A chosen action gets exactly one signed attempt. Reconciliation never signs.
   if (marker.chosen && marker.chosenAttempt) {
-    const receipt = marker.chosenAttempt;
-    const outcome = await ctx.chosenOutcome?.(receipt);
-    if (!outcome || outcome === "pending") return { status: "held", task };
-    if (outcome === "landed") {
-      if (receipt.delivery) {
-        const record = commitSubmission(ctx, task, receipt.delivery, { signature: receipt.signature });
-        return { status: "submitted", task, record };
-      }
-      giveUpJob(ctx, state, marker, { cause: receipt.cleanup ? "expired" : "released",
-        reason: receipt.cleanup ? "The owner closed the expired claim." : "The worker gave the job back.", claimReleased: true,
-        ...(decodedTask && { rewardAmount: decodedTask.rewardAmount.toString() }) });
-      ctx.log({ event: "claim.released", task, how: receipt.cleanup ? "expired" : "released", signature: receipt.signature });
-      return null;
-    }
-    delete marker.chosenAttempt;
-    saveState(ctx.stateDir, state);
-    return { status: "held", task };
+    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).result;
   }
 
   if (marker.chosen && marker.releaseRequestedAt && !ctx.dryRun) {
@@ -3008,11 +3130,7 @@ export async function resumeOpenClaim(
 
   if (claim === null && marker.phase === "claiming") {
     if (marker.chosen && marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
-      const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature, lastValidBlockHeight: marker.claimLastValidBlockHeight });
-      if (!outcome || outcome === "pending" || outcome === "landed") return { status: "held", task };
-      state.openClaim = null;
-      saveState(ctx.stateDir, state);
-      return null;
+      return await settleChosenClaim(ctx, agent, state, marker, null) === "pending" ? { status: "held", task } : null;
     }
     const startedAt = Date.parse(marker.claimedAt);
     if (

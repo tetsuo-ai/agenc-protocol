@@ -7,6 +7,7 @@ import {
   unlinkSync,
   existsSync,
   readFileSync,
+  readdirSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
@@ -92,6 +93,23 @@ export function claimSignatureJournal(
       if (createdPin) { unlinkSync(join(dir,"admission")); syncDir(dir); }
       unlinkSync(path);
       syncDir(dir);
+    },
+    /**
+     * The claim signed as `signature` can never land: the chain says its blockhash expired with no claim, or that
+     * it failed (0.1.23: a chosen Take job whose send never reached the network). Only then may the claim be signed
+     * again, so the job can be taken again. Only an attempt that ran nothing is cleared: no confirmed claim, no
+     * measured or active round, and the attempt is this one (or was never signed). Its admission pin goes with
+     * it, since only a landed claim runs under it. False, with nothing changed, otherwise.
+     */
+    clearNeverLanded(signature: string): boolean {
+      if (!existsSync(path) || existsSync(confirmed) || !existsSync(join(dir, "format"))) return false;
+      const attempt = readFileSync(path, "utf8");
+      if (attempt !== "" && attempt !== signature) return false;
+      if (readdirSync(dir).some(name => /^(?:-1|\d)/.test(name) || name === ".agent-active" || name === ".reserving")) return false;
+      if (existsSync(join(dir, "admission"))) unlinkSync(join(dir, "admission"));
+      unlinkSync(path);
+      syncDir(dir);
+      return true;
     },
   };
 }

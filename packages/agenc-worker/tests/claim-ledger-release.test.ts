@@ -52,3 +52,31 @@ it("keeps a live reservation exclusive and recovers it when its owner exits",asy
   } finally { child.kill("SIGKILL"); await exited; }
   expect(readFileSync(spendClaimRound(dir,"seller" as never,"claim" as never,0,10),"utf8")).toBe("10");
 });
+
+it("lets a claim that can never land be signed again, and only one that ran nothing (0.1.23)", () => {
+  const dir = root(), claim = join(dir, "seller-claim");
+  const journal = claimSignatureJournal(dir, "seller", "task", "claim");
+  // A Take job's claim was reserved, pinned and signed, and its blockhash expired with no claim on chain.
+  journal.reserve();
+  writeFileSync(join(claim, "admission"), JSON.stringify({ executor: "core", budget: 50 }));
+  journal.signed("Sig1111");
+  expect(journal.clearNeverLanded("Sig2222")).toBe(false);
+  expect(journal.exists()).toBe(true);
+  expect(journal.clearNeverLanded("Sig1111")).toBe(true);
+  expect(journal.exists()).toBe(false);
+  expect(existsSync(join(claim, "admission"))).toBe(false);
+  // Taken again: a new reservation, then that claim landed. A landed claim, or one whose rounds ran, is never cleared.
+  journal.reserve();
+  journal.signed("Sig3333");
+  journal.confirmed("Sig3333");
+  expect(journal.clearNeverLanded("Sig3333")).toBe(false);
+  expect(journal.exists()).toBe(true);
+  const other = claimSignatureJournal(dir, "seller", "task2", "claim2");
+  other.reserve();
+  other.signed("Sig4444");
+  writeFileSync(join(dir, "seller-claim2", "0"), "10");
+  expect(other.clearNeverLanded("Sig4444")).toBe(false);
+  expect(other.exists()).toBe(true);
+  // Nothing reserved at all: nothing to clear.
+  expect(claimSignatureJournal(dir, "seller", "task3", "claim3").clearNeverLanded("Sig5555")).toBe(false);
+});

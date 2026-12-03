@@ -193,6 +193,13 @@ export interface ContestRegistration {
 
 export interface JobRecord {
   parties?: import("./client/business.js").JobParties;
+  /**
+   * A worker's chosen job only, read from its journal and never saved here
+   * (0.1.23): the step the owner said yes to that waits for the network, and
+   * whether its room result waits for the owner's Submit.
+   */
+  workSending?: "claim" | "submit" | "release" | "cleanup";
+  workResultReady?: true;
   contestRegistration?: ContestRegistration;
   contestEntries?: Array<import("./client/types.js").ContestEntry & { commitment?: string; observedEvent?: boolean; eventId?: string }>;
   contestQuote?: import("./client/types.js").ContestQuote;
