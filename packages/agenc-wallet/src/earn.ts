@@ -108,10 +108,10 @@ export const MINIMUM_MESSAGE_BYTES = 18 * 1024;
 function firstTurnFits(cents:number, bytes:number):boolean {
   return Number.isSafeInteger(cents) && (bytes + MINIMUM_MESSAGE_BYTES + 64) * 40 + 100 <= cents * 200_000;
 }
-// Codex checks the same envelope in the host proxy before sending its first request.
-function codexApiFirstTurn(cents: number, promptBytes: number, calls = 1): boolean {
-  return Number.isSafeInteger(cents) && codexMinimum(false, promptBytes, calls > 1).units <= cents * CODEX_PRICE.cent;
-}
+// Codex checks the same envelope in the host proxy before sending its first request. A ChatGPT plan call is priced
+// from the request's bytes as well, with the plan's answer ceiling in place of the API key's output count.
+const codexFirstTurn = (plan: boolean) => (cents: number, promptBytes: number, calls = 1): boolean =>
+  Number.isSafeInteger(cents) && codexMinimum(plan, promptBytes, calls > 1).units <= cents * CODEX_PRICE.cent;
 /** Agents that bill per call at a published first-call price and keep an identified, expiring login. */
 const pricedAgent = (agent?: string): boolean => agent === "acp" || agent === "pi";
 type ListingNeeds = {promptBytes?:number; requiredFiles?:readonly string[]; allowTextOnly?:boolean; privateInputs?:boolean; servicePin?:boolean; serviceDigest?:string; modelCapCents?:number; extraRoomFeatures?:boolean};
@@ -377,9 +377,8 @@ export class EarnHost {
   #publicJobs(adapter:string) {
     const adapters = this.#options.connectedPublicJobs;
     if (adapters && Object.hasOwn(adapters,adapter)) return adapters[adapter];
-    if (adapter === "codex-api") return {sampleFile:"answer.txt", canDeliver:()=>true, firstTurnFits:codexApiFirstTurn};
-    if (adapter === "codex-plan") return {sampleFile:"answer.txt", canDeliver:()=>true,
-      firstTurnFits:(cents:number, _bytes:number, calls = 1) => Number.isSafeInteger(cents) && cents * CODEX_PRICE.cent >= codexMinimum(true, 0, calls > 1).units};
+    if (adapter === "codex-api") return {sampleFile:"answer.txt", canDeliver:()=>true, firstTurnFits:codexFirstTurn(false)};
+    if (adapter === "codex-plan") return {sampleFile:"answer.txt", canDeliver:()=>true, firstTurnFits:codexFirstTurn(true)};
     if (adapter === "acp" || adapter === "pi") {
       const room = this.#options.liveRoomState?.();
       const price = room?.firstCall;
