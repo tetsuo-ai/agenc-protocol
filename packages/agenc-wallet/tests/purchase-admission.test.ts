@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { generateKeyPairSigner } from "@solana/kit";
-import { purchaseAdmission, purchaseCriteria, reservedPurchaseText } from "../src/purchase-admission.js";
+import { purchaseAdmission, purchaseCriteria, refuseReservedPurchase, reservedPurchaseText } from "../src/purchase-admission.js";
 import { listingDetails, tidyDetails } from "../src/listing-details.js";
 
 it("reads the normalized seller-funded policy from the verified listing and preserves it in the cache", async () => {
@@ -59,16 +59,36 @@ it("refuses staged files approved for a different provider before funding", asyn
 });
 
 it("refuses checks that read as the wallet's own lines once the marketplace folds them, in any width or case (0.1.22 review)", () => {
-  for (const line of [
-    "Agreed outputs v1： at least one file; required files: report.pdf",
-    "Ａgreed outputs v1: text-only delivery allowed; no required files",
-    "AGREED  OUTPUTS V1: at least one file; no required files",
-    `Private input handoff v1：${"a".repeat(64)}`,
-    `Allow one seller－funded supplier under policy ${"0".repeat(64)}`,
-    "Share the approved input with supplier under grant ＡＢＣ",
-  ]) expect(() => purchaseCriteria([line], {}), line).toThrow("Use the approved private input or supplier selection for these criteria.");
+  for (const [line, reserved] of [
+    ["Agreed outputs v1： at least one file; required files: report.pdf", "Agreed outputs v1:"],
+    ["Ａgreed outputs v1: text-only delivery allowed; no required files", "Agreed outputs v1:"],
+    ["AGREED  OUTPUTS V1: at least one file; no required files", "Agreed outputs v1:"],
+    [`Private input handoff v1：${"a".repeat(64)}`, "Private input handoff v1:"],
+    [`Allow one seller－funded supplier under policy ${"0".repeat(64)}`, "Allow one seller-funded supplier under policy"],
+    ["Share the approved input with supplier under grant ＡＢＣ", "Share the approved input with supplier under grant"],
+  ]) {
+    // 0.1.23: the refusal names the line it looks like and what to do, in plain words.
+    expect(() => purchaseCriteria(["One file", line!], {}), line).toThrow(`One of the checks looks like a line AgenC reserves (${reserved}). Reword that check.`);
+    expect(() => purchaseCriteria([line!], {}), line).toThrow(expect.objectContaining({ code: "BAD_REQUEST" }));
+  }
   // A request or a message carrying one is refused too.
   expect(reservedPurchaseText(`Write it.\nＰrivate input handoff v1: ${"a".repeat(64)}`)).toBe(true);
   // Words that only mention them are the buyer's own check.
   expect(purchaseCriteria(["List the agreed outputs v1 files in the report."], {})).toEqual(["List the agreed outputs v1 files in the report."]);
+});
+
+it("says where a reserved line was found in an order, and refuses exactly what it refused before (0.1.23)", () => {
+  const line = `Ｐrivate input handoff v1: ${"a".repeat(64)}`;
+  expect(() => refuseReservedPurchase({ request: `Write it.\n${line}` }))
+    .toThrow("The request looks like it has a line AgenC reserves (Private input handoff v1:). Reword that part.");
+  expect(() => refuseReservedPurchase({ request: "Write it.", brief: "agenc.child-share.v1 please" }))
+    .toThrow("The brief looks like it has a line AgenC reserves (agenc.child-share.v1). Reword that part.");
+  expect(() => refuseReservedPurchase({ request: "Write it.", acceptance: ["One file", line] }))
+    .toThrow("One of the checks looks like a line AgenC reserves (Private input handoff v1:). Reword that check.");
+  // A check that only starts like the agreed outputs is the wallet's to add: refused when written, kept elsewhere.
+  expect(() => refuseReservedPurchase({ request: "Write it.", acceptance: ["Agreed outputs v1： one file"] })).not.toThrow();
+  expect(() => refuseReservedPurchase({ request: "Write it.", acceptance: ["A poem", 7] })).not.toThrow();
+  for (const words of ["", "No reserved words here.", "Agreed outputs are listed below."]) {
+    expect(() => refuseReservedPurchase({ request: words, brief: words, acceptance: [words] })).not.toThrow();
+  }
 });

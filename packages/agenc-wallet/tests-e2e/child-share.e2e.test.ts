@@ -88,7 +88,7 @@ it.skipIf(!("exchangeContext" in taskThread))(
       // E: a share grant written into checkout data or chat is refused.
       await expect(
         wallet.hire({ agentId: f.buyer.id, listing: f.listing, request: "Again", acceptance: [childShareCriterion(supplier, request)] }),
-      ).rejects.toThrow(/approved private input/);
+      ).rejects.toThrow("One of the checks looks like a line AgenC reserves (Share the approved input with supplier under grant). Reword that check.");
       await expect(
         featureRoutes(wallet)["child.request"]({ grant: f.grant, request, shareGrant: "A".repeat(86) + "==" }, { role: "owner", agentId: null }),
       ).rejects.toThrow(/approves shared files/);
