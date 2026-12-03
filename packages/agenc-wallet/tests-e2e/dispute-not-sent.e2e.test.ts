@@ -7,6 +7,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { getSignatureFromTransaction, type Address } from "@solana/kit";
+import { getTaskSubmissionDiscriminatorBytes, lighthouse } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
 import { WalletError } from "../src/errors.js";
 import type { WalletState } from "../src/store.js";
@@ -230,3 +231,79 @@ it.each(["reject", "change"] as const)("sends a %s that failed after its evidenc
   await expect(w.wallet.confirmReview(job.id, { ...draft, quoteId: record.quote!.id }, true)).rejects.toThrow();
   expect(charges(agent.id)).toHaveLength(1);
 }, 60_000);
+
+it("refuses a dispute that would now cost more than the person approved, and sends nothing", async () => {
+  // Review of 0.1.24 (P2): the bond account's deposit was read again at send time and checked only against the
+  // balance. It is now priced from the Rent the transaction asserts, and bounded by the approved total.
+  let raise = false;
+  w = await startWorld({
+    earn: EARN,
+    chain: base => ({ ...base, async readRawAccount(account: Address) {
+      const raw = await base.readRawAccount(account);
+      if (!raise || account !== lighthouse.RENT || raw === null) return raw;
+      // The rent per byte doubles between the quote and the send.
+      const data = Buffer.from(raw.data);
+      data.writeBigUInt64LE(data.readBigUInt64LE(0) * 2n, 0);
+      return { ...raw, data: new Uint8Array(data) };
+    } }),
+  });
+  const { seller, sellerJob } = await turnedDown();
+  const draft = await w.wallet.draftReview(sellerJob.id, "dispute", "The brief asked for no rhyme.", [], seller.id);
+  const before = await w.balance(seller.address);
+  raise = true;
+  const failed = await w.wallet.confirmReview(sellerJob.id, draft, true).then(() => null, (cause: unknown) => cause as WalletError);
+  expect(failed).toMatchObject({ code: "PRICE_CHANGED" });
+  expect(failed!.message).toContain("This now costs more than you approved.");
+  expect(await w.balance(seller.address)).toBe(before);
+  expect(state().reviewIntents![sellerJob.id]!.receipt).toBeUndefined();
+  // At the approved Rent it goes, and the transaction asserts that Rent.
+  raise = false;
+  const record = await w.wallet.reviewRecord(sellerJob.id);
+  await w.wallet.confirmReview(sellerJob.id, { action: "dispute", quoteId: record.quote!.id,
+    note: record.publication!.review!.note, attachments: record.publication!.review!.attachments }, true);
+  expect(before - await w.balance(seller.address)).toBe(BigInt(record.quote!.disputeTotal.lamports));
+}, 120_000);
+
+it("reads the delivery for a turn-down before the decision's blockhash, never between the blockhash and the send", async () => {
+  // Review of 0.1.24 (P2): the buyer's signer read the task and the submission after the blockhash was read, and a
+  // paused connection there aged it (a turn-down on mainnet, 2026-12-03, never landed).
+  const events: string[] = [];
+  let watching = false;
+  const isSubmission = (data: Uint8Array) => getTaskSubmissionDiscriminatorBytes().every((byte, i) => data[i] === byte);
+  w = await startWorld({
+    earn: EARN,
+    chain: base => ({ ...base, async readAccountInfo(account: Address) {
+      const info = await base.readAccountInfo(account);
+      if (watching && info !== null && isSubmission(info.data)) events.push("delivery");
+      return info;
+    } }),
+    transport: base => ({ ...base,
+      async getLatestBlockhash() {
+        if (watching) events.push("blockhash");
+        return base.getLatestBlockhash();
+      },
+      async sendAndConfirm(tx, guard) {
+        if (watching) events.push("send");
+        return base.sendAndConfirm(tx, guard);
+      } }),
+  });
+  const { wallet } = w;
+  const buyer = await wallet.createAgent("Buyer");
+  const seller = await wallet.createAgent("My assistant");
+  await wallet.setPolicy(buyer.id, { askAboveCents: 1000, refill: REVIEW_ALLOWANCE });
+  await wallet.setPolicy(seller.id, { askAboveCents: 1000, refill: { enabled: true, topUpToCents: 1, perDayCents: 3000 } });
+  await wallet.fundAgent(buyer.id, { usdCents: 500 });
+  await setEarnWithApproval(wallet, seller.id, true, 10);
+  const { job } = await wallet.post({ agentId: buyer.id, request: "Write one line.", reward: { usdCents: 50 } });
+  await eventually(async () => (await wallet.getJob(job.id, true)).result?.text === "Done work.", 60_000);
+  const draft = await wallet.draftReview(job.id, "reject", "The line is missing a rhyme.");
+  watching = true;
+  await wallet.confirmReview(job.id, draft, true);
+  watching = false;
+  const send = events.lastIndexOf("send");
+  const blockhash = events.lastIndexOf("blockhash", send);
+  expect(send).toBeGreaterThan(0);
+  expect(blockhash).toBeGreaterThan(0);
+  expect(events.slice(0, blockhash)).toContain("delivery");
+  expect(events.slice(blockhash + 1, send)).not.toContain("delivery");
+}, 120_000);

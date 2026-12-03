@@ -1548,6 +1548,24 @@ export class EarnHost {
     };
   }
 
+  /**
+   * What became of a chosen step's send. A Submit or Give back whose exact bytes the journal kept (0.1.24) is not
+   * landed only on proof that those bytes never landed and never can (`sendNeverLands`: finalized, the payer's own
+   * history read back past the blockhash). An empty status twice after the height has passed is not that proof: a
+   * send whose answer a 429 hid and whose landing lagging reads missed would be cleared, then offered and signed
+   * again (review of 0.1.24). Until the proof, or when history cannot be read, it stays pending. A take, and an
+   * attempt saved without its bytes, read as before.
+   */
+  async #chosenOutcome(receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) {
+    const outcome = await this.#chain.workOutcome!(receipt);
+    if (outcome !== "expired" || receipt.signedTransaction === undefined) return outcome;
+    const never = this.#chain.sendNeverLands;
+    if (never === undefined) return "pending";
+    const proven = await never({ signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight,
+      signedTransaction: receipt.signedTransaction }).catch(() => false);
+    return proven === true ? "expired" : "pending";
+  }
+
   /** How the worker reaches the chain as this agent. */
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
@@ -1559,7 +1577,7 @@ export class EarnHost {
       readAccountInfo: this.#chain.readAccountInfo,
       stateDir,
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),
-      ...(this.#chain.workOutcome && { chosenOutcome: receipt => this.#chain.workOutcome!(receipt) }),
+      ...(this.#chain.workOutcome && { chosenOutcome: receipt => this.#chosenOutcome(receipt) }),
       ...(this.#chain.operationBlockhashValid && this.#chain.sendNeverLands && { operationLifetime: {
         blockhashValid: (hash: string) => this.#chain.operationBlockhashValid!(hash as import("@solana/kit").Blockhash),
         neverLanded: (receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }) => this.#chain.sendNeverLands!(receipt),

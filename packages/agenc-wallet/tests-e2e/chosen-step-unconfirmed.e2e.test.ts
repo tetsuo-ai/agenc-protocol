@@ -14,10 +14,11 @@
 import { afterEach, expect, it } from "vitest";
 import path from "node:path";
 import {
-  getSignatureFromTransaction, SolanaError, SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED,
+  getSignatureFromTransaction, SolanaError, SOLANA_ERROR__INSTRUCTION_ERROR__COMPUTATIONAL_BUDGET_EXCEEDED, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE, SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
 } from "@solana/kit";
 import { loadState } from "@tetsuo-ai/agenc-worker";
+import { getTaskSubmissionDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
 import type { WalletEvent } from "../src/client/protocol.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -48,15 +49,30 @@ function preflight(next: "stale" | "refuse"): SolanaError {
   });
 }
 
-async function setup(options: { pending?: () => boolean } = {}) {
-  /** `plan`: what happens to the next sends. `count`: sends that reached the network. `signatures`: every send's. */
-  const sends = { plan: [] as Next[], count: 0, signatures: [] as string[] };
+async function setup(options: { pending?: () => boolean; lagging?: () => boolean } = {}) {
+  /**
+   * `plan`: what happens to the next sends. `count`: sends that reached the network. `signatures`: every send's.
+   * `refuseOutcomeRead`: the outcome read that many reads from now is turned away (429).
+   */
+  const sends = { plan: [] as Next[], count: 0, signatures: [] as string[], refuseOutcomeRead: 0 };
   const log: string[] = [];
+  const submission = getTaskSubmissionDiscriminatorBytes();
+  const isSubmission = (data: Uint8Array | null) => data !== null && submission.every((byte, i) => data[i] === byte);
   world = await startWorld({
     earn: EARN,
     config: { log: line => log.push(line) },
-    // While `pending`, the network has not told whether a send landed: its blockhash has not run out yet.
-    chain: base => ({ ...base, workOutcome: receipt => options.pending?.() ? Promise.resolve("pending" as const) : base.workOutcome!(receipt) }),
+    // While `pending`, the network has not told whether a send landed: its blockhash has not run out yet. While
+    // `lagging`, the reads lag the chain: two empty status reads past the last valid height say "expired", and a
+    // landed delivery's account is not seen yet.
+    chain: base => ({ ...base,
+      workOutcome: receipt => sends.refuseOutcomeRead > 0 && --sends.refuseOutcomeRead === 0
+        ? Promise.reject(new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { headers: new Headers(), message: "Too Many Requests", statusCode: 429 }))
+        : options.pending?.() ? Promise.resolve("pending" as const)
+        : options.lagging?.() ? Promise.resolve("expired" as const) : base.workOutcome!(receipt),
+      readAccount: async account => {
+        const data = await base.readAccount(account);
+        return options.lagging?.() && isSubmission(data) ? null : data;
+      } }),
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
       const next = sends.plan.shift() ?? null;
       sends.signatures.push(getSignatureFromTransaction(tx));
@@ -118,6 +134,47 @@ it("sends a first Submit that never reached the network once more by itself, on 
   expect(sends.signatures.length - before).toBe(2);
 }, 30_000);
 
+it("keeps a dropped first Submit pending and signs nothing more while only empty reads say it expired, until the chain proves it", async () => {
+  // Review of 0.1.24 (P1): two empty status reads past the last valid height are not proof. The dropped send's
+  // blockhash is still valid here, so its saved bytes could still land.
+  const { wallet, id, task, sends } = await setup();
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const before = sends.signatures.length;
+  sends.plan = ["drop"];
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
+  expect(sends.signatures.length - before).toBe(1);
+  const kept = journal(id).openClaim?.chosenAttempt;
+  expect(kept?.signature).toBe(sends.signatures.at(-1));
+  // Its exact bytes are kept with it, for that proof.
+  expect(kept?.signedTransaction).toEqual(expect.any(String));
+  expect((await wallet.openWork(id)).held?.canSubmit).toBe(false);
+  // The blockhash runs out: now it is proven, cleared, and offered again; nothing was spent.
+  world!.sandbox.market.expireBlockhash();
+  await eventually(async () => journal(id).openClaim?.chosenAttempt === undefined, 10_000);
+  expect((await wallet.quoteWork(id, task, "submit")).lastTry).toBe("not_landed");
+  expect(sends.signatures.length - before).toBe(1);
+}, 30_000);
+
+it("never signs again a first Submit that landed while a lost answer and lagging reads hid it", async () => {
+  // Review of 0.1.24 (P1): its answer was lost (as behind a 429), and status and account reads lag. Signing again
+  // would cost another fee, or submit again if the buyer had asked for changes meanwhile.
+  let lagging = false;
+  const { wallet, id, task, sends } = await setup({ lagging: () => lagging });
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const before = sends.signatures.length;
+  sends.plan = ["land-then-lose"];
+  lagging = true;
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/has not confirmed it yet/);
+  expect(sends.signatures.length - before).toBe(1);
+  expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(sends.signatures.at(-1));
+  lagging = false;
+  await eventually(async () => journal(id).submissions.length === 1, 10_000);
+  expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+  expect(sends.signatures.length - before).toBe(1);
+}, 30_000);
+
 it("sends a first Submit the node refused for an unknown blockhash once more at once, while the network's status still says pending", async () => {
   // 19:20 CET: "Transaction simulation failed" with nothing more logged. A preflight refusal never leaves the node.
   let pending = false;
@@ -131,7 +188,7 @@ it("sends a first Submit the node refused for an unknown blockhash once more at 
   // Here the newest blockhash did not change, so the second try is the same transaction sent again: one signature.
   expect(sends.signatures.length - before).toBe(2);
   // What the node's simulation said is in the log, not only "Transaction simulation failed".
-  expect(log.some(line => line.includes("SolanaError: Transaction simulation failed <- SolanaError: Blockhash not found"))).toBe(true);
+  expect(log.some(line => line.includes("SolanaError #-32002: Transaction simulation failed <- SolanaError #7050008: Blockhash not found"))).toBe(true);
   pending = false;
   await eventually(async () => journal(id).submissions.length === 1);
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
@@ -165,7 +222,8 @@ it("says a Submit whose two tries never reached the network did not go through, 
   const first = await wallet.quoteWork(id, task, "submit");
   expect(first.lastTry).toBeUndefined();
   const worker = await world!.balance(first.job.worker);
-  sends.plan = ["drop", "drop"];
+  // Each try is dropped and its blockhash runs out, so the chain proves it never landed.
+  sends.plan = ["expire", "expire"];
   const before = sends.count;
   await expect(wallet.decideWork(first.id, true)).rejects.toThrow(
     "The submission did not reach the network. Nothing was sent and nothing was spent. Submit it again.");
@@ -205,9 +263,11 @@ it("keeps a Submit the network has not confirmed, says so, shows it on the job's
   await expect(wallet.quoteWork(id, task, "submit")).rejects.toThrow();
   await new Promise(resolve => setTimeout(resolve, 500));
   expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(signature);
-  // Its blockhash runs out and it never landed: Market learns it by itself and says so, with no refresh.
+  // Its blockhash runs out and it never landed: Market learns it by itself and says so, with no refresh. Not before
+  // (0.1.24): until then the dropped send could still land.
   const events: WalletEvent[] = [];
   const stop = wallet.on(event => events.push(event));
+  world!.sandbox.market.expireBlockhash();
   pending = false;
   await eventually(async () => journal(id).openClaim?.chosenAttempt === undefined);
   await eventually(async () => events.some(event => event.type === "overview"));
@@ -236,6 +296,7 @@ it("looks at a pending step again by itself while the worker's own loop is slow,
   expect(await row(task)).toMatchObject({ sending: "submit" });
   const events: WalletEvent[] = [];
   const stop = reopened.on(event => events.push(event));
+  world!.sandbox.market.expireBlockhash();
   pending = false;
   await eventually(async () => journal(id).openClaim?.chosenAttempt === undefined, 10_000);
   await eventually(async () => events.some(event => event.type === "overview"));
@@ -278,6 +339,7 @@ it("says the same for taking a job and giving one back, and offers them again", 
     "The release was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can give the job back again.");
   expect(await row(task)).toMatchObject({ sending: "release", statusText: "Giving the job back. Waiting for the network to confirm." });
   expect((await wallet.openWork(id)).held?.canRelease).toBe(false);
+  world!.sandbox.market.expireBlockhash();
   pending = false;
   await eventually(async () => (await wallet.openWork(id)).held?.canRelease);
   expect((await wallet.quoteWork(id, task, "release")).lastTry).toBe("not_landed");
@@ -331,4 +393,21 @@ it("settles at once a send the wallet knows never reached the network, while the
   expect(sends.tried - before).toBe(2);
   expect(journal(id).openClaim?.chosenAttempt).toBeUndefined();
   expect((await wallet.openWork(id)).held?.canSubmit).toBe(true);
+}, 30_000);
+
+it("still sends the second try when the charge check after the first is turned away", async () => {
+  // Review of 0.1.24: that check runs between the two tries; a 429 on it ended the yes with a network error, and the
+  // second try never started. Its charge stays reserved for the next check.
+  const { wallet, id, task, sends, log } = await setup();
+  await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const before = sends.signatures.length;
+  sends.plan = ["expire"];
+  // The first outcome read settles the first try; the next one is the charge check.
+  sends.refuseOutcomeRead = 2;
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(sends.refuseOutcomeRead).toBe(0);
+  expect(sends.signatures.length - before).toBe(2);
+  expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+  expect(log.some(line => line.includes("checking the submit's charge: SolanaError #8100002: HTTP error (429)"))).toBe(true);
 }, 30_000);

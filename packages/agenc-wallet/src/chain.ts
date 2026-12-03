@@ -252,6 +252,10 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
   return (async (config: Parameters<RpcTransport>[0]) => {
     const method = (config.payload as { method?: string }).method ?? "";
     const signature = method === "sendTransaction" && unsent ? wireSignature(config.payload) : null;
+    // Another copy of a send already out (no preflight, see REBROADCAST_MS) goes only on a free turn (0.1.24): it
+    // never waits behind confirmation polls or other calls, and a refusal of it starts no pause.
+    const copy = method === "sendTransaction" &&
+      (config.payload as { params?: [unknown, { skipPreflight?: unknown }?] }).params?.[1]?.skipPreflight === true;
     let handed = false;
     try {
       return await limit.run(() => {
@@ -259,7 +263,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         handed = true;
         if (signature !== null) unsent!.handed(signature);
         return base(config);
-      }, { ...(config.signal && { signal: config.signal }), wait: SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
+      }, { ...(config.signal && { signal: config.signal }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
     } catch (error) {
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.

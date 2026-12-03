@@ -25,6 +25,7 @@ import {
   createTransactionMessage,
   generateKeyPairSigner,
   getCompiledTransactionMessageDecoder,
+  getCompiledTransactionMessageEncoder,
   getBase58Decoder,
   getTransactionEncoder,
   lamports,
@@ -612,9 +613,13 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     workOutcome: async ({ signature }) => landedListingSends.has(signature) ? "landed" : failedWorkSends.has(signature) ? "failed" : inFlight.has(signature) ? "pending" : "expired",
     async balanceAfter(tx, payer) {
       syncClock();
+      // As an RPC node does with replaceRecentBlockhash: the simulation runs on the newest blockhash, whatever the
+      // transaction carries (0.1.24: a reservation is checked before the blockhash is read, on a placeholder one).
+      const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+      const current = { ...tx, messageBytes: getCompiledTransactionMessageEncoder().encode({ ...message, lifetimeToken: svm.latestBlockhash() }) };
       svm.withSigverify(false);
       try {
-        const result = svm.simulateTransaction(tx);
+        const result = svm.simulateTransaction(current as typeof tx);
         return "postAccounts" in result ? BigInt(result.postAccounts().find(a => a.address === payer)?.lamports ?? 0) : null;
       } finally { svm.withSigverify(true); }
     },

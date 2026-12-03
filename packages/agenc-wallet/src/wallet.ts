@@ -427,6 +427,27 @@ const OFFER_CHECK_FAST_MS = 5_000;
  * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
  */
 const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
+
+/**
+ * The time an automatic change request may still go out (0.1.24): its last check sets it from the review time left,
+ * less the landing margin, and a send still waiting for its turn when it runs out is given up, nothing sent.
+ */
+function landingWindow() {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    signal: controller.signal,
+    until(seconds: number) {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.")),
+        Math.max(0, seconds) * 1000);
+      timer.unref?.();
+    },
+    close() {
+      clearTimeout(timer);
+    },
+  };
+}
 /**
  * How long before its review deadline a delivery that still cannot be read is sent back by itself (0.1.23: outside
  * workers recorded only their delivery's fingerprint, published it nowhere, and the deadline would have paid them).
@@ -4555,24 +4576,29 @@ export class AgencWallet {
     const note = `Missing required file: ${names}.`;
     const notice = `Asked for changes: ${names} ${missing.length === 1 ? "is" : "are"} missing.`;
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
+    const landing = landingWindow();
     const checkBeforeSend = async () => {
       const current = await reviewRead(this.#missingReviewFiles(job, provider, quote));
       if (JSON.stringify(current) !== JSON.stringify(missing))
         throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
-      if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
+      const left = await remaining();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
+      landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
     };
     try {
       await this.#withReviewPayment(job, quote, "change", async payer => {
         const reason = await this.#publishDecision(job, payer, review, job.changes.at(-1)?.hashHex ?? null);
         const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote, deadline);
         this.#recordChanges(job.id, signature, reason.hex, note, notice);
-      }, false, { note, notice, beforeSend: checkBeforeSend });
+      }, false, { note, notice, beforeSend: checkBeforeSend, abandon: landing.signal });
       return true;
     } catch (error) {
-      this.#log(`job ${job.id} automatic change request: ${describeError(error)}`);
+      this.#log(`job ${job.id} automatic change request: ${describeSendFailure(error)}`);
       if (this.#jobRecord(job.id).requiredFileChange === notice) return true;
       return warn("The wallet could not confirm a change request. Review it in Market.");
+    } finally {
+      landing.close();
     }
   }
 
@@ -4615,24 +4641,29 @@ export class AgencWallet {
     const { note, notice } = UNREAD_CHANGE_WORDS[miss.why];
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const task = job.task as Address;
+    const landing = landingWindow();
     const checkBeforeSend = async () => {
       let again: DeliveryMiss | undefined;
       const found = await this.#loadResult(submission.proofHashHex, submission.resultData, false, why => { again = why; });
       if (found !== null || (again !== "unpublished" && again !== "mismatch"))
         throw new WalletError("NOT_ALLOWED", "The delivery may be readable now. Check it again.");
-      if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
+      const left = await remaining();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
+      landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
     };
     try {
       await this.#withReviewPayment(job, quote, "change", async payer => {
         const reason = await this.#publishDecision(job, payer, review, job.changes.at(-1)?.hashHex ?? null);
         const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote, deadline);
         this.#recordChanges(job.id, signature, reason.hex, note, notice);
-      }, false, { note, notice, beforeSend: checkBeforeSend });
+      }, false, { note, notice, beforeSend: checkBeforeSend, abandon: landing.signal });
       return true;
     } catch (error) {
-      this.#log(`job ${job.id} automatic change request for an unread delivery: ${describeError(error)}`);
+      this.#log(`job ${job.id} automatic change request for an unread delivery: ${describeSendFailure(error)}`);
       return this.#jobRecord(job.id).requiredFileChange === notice;
+    } finally {
+      landing.close();
     }
   }
 
@@ -6090,7 +6121,7 @@ export class AgencWallet {
     work: (payer: KeyPairSigner) => Promise<void>,
     /** The person approved this exact delivery and price: that yes covers the charge above the day's amount, once. */
     ownerYes = false,
-    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void> }): Promise<void> {
+    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
     const jobId = job.id;
     const cost = BigInt((action === "reject" ? quote.rejectionTotal : action === "dispute" ? quote.disputeTotal : quote.fee).lamports);
     const payer = await this.#payerSigner(job);
@@ -6153,7 +6184,8 @@ export class AgencWallet {
             ...(resend?.review && { review: resend.review }) };
         });
         await inTransportScope({
-          signal: AbortSignal.timeout(60_000),
+          // An automatic change request still waiting for its turn when its landing time runs out is given up (0.1.24).
+          signal: automaticChange?.abandon ? AbortSignal.any([AbortSignal.timeout(60_000), automaticChange.abandon]) : AbortSignal.timeout(60_000),
           ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
           sending: receipt => {
             checkRoom();
@@ -6272,7 +6304,8 @@ export class AgencWallet {
             break;
           }
           case "dispute": {
-            const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason);
+            const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
+              quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined);
             // rt14-a bug 3: name the person's own agent and what left it, the bond with its deposit.
             this.#store.update(state => {
               this.#note(state, { kind: "note", text: disputeNoteText(state.agents[job.agentId]?.name),
@@ -7031,7 +7064,9 @@ export class AgencWallet {
             state.openClaim.claimTransactionSignature = receipt.signature;
             state.openClaim.claimLastValidBlockHeight = receipt.lastValidBlockHeight;
           } else {
-            state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }) };
+            // Its exact bytes too (0.1.24): "not landed" is proven on them before the step is offered or sent again.
+            state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }),
+              ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }) };
           }
           saveWorkerState(ctx.stateDir, state);
           attempt = receipt;
@@ -7107,7 +7142,10 @@ export class AgencWallet {
             throw new WalletError("NOT_AVAILABLE", "The worker could not confirm this action. Refresh the jobs before trying again.", { cause: error });
           }
         } finally {
-          if (sent) await this.#reconcileWorkAllowance(agentId);
+          // A read that fails here (a 429) keeps the charge reserved for the next pass and never replaces the
+          // send's own outcome, nor stops a second try (0.1.24).
+          if (sent) await this.#reconcileWorkAllowance(agentId).catch((error: unknown) =>
+            this.#log(`earn ${agentId}: checking the ${action}'s charge: ${describeSendFailure(error)}`));
         }
         // The first try is settled as not landed and its journal entry cleared: the second one starts over.
         tries += 1;
