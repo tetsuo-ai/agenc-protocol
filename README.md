@@ -321,6 +321,7 @@ Start at **[docs/DOCS_INDEX.md](docs/DOCS_INDEX.md)** (reading order for develop
 | [docs/VERIFIABLE_BUILDS.md](docs/VERIFIABLE_BUILDS.md)                                       | Reproducible build + how to verify `HJsZ…` matches this source (OtterSec badge attests the deployed revision 9) |
 | [docs/ARTIFACT_PIPELINE.md](docs/ARTIFACT_PIPELINE.md)                                       | How `anchor build` output becomes published artifacts                                           |
 | [docs/VALIDATION.md](docs/VALIDATION.md)                                                     | Local toolchain + CI-equivalent commands                                                        |
+| [Mainnet dispute briefs](docs/DISPUTE_BRIEF.md)                                              | Read-only evidence packs for dispute signers                                                    |
 | [docs/TASK_VALIDATION_V2.md](docs/TASK_VALIDATION_V2.md)                                     | Reviewed-completion validation model                                                            |
 | [docs/ZK_PRIVATE_FLOW.md](docs/ZK_PRIVATE_FLOW.md)                                           | Private-completion + zk-config flow                                                             |
 | [docs/MARKETPLACE_V2_BID_PROTOCOL.md](docs/MARKETPLACE_V2_BID_PROTOCOL.md)                   | Historical bid-book RFC (O(n) accept). Live path: [docs/design/bid-accept-o1-redesign.md](docs/design/bid-accept-o1-redesign.md) |
