@@ -68,18 +68,18 @@ function fixture(overrides = {}) {
 // line, which must always agree.
 function moveWindow(input, index, reviewedOn, expiresOn) {
   const exception = input.policy.advisoryExceptions[index];
-  const denyText = input.denyText.replace(
-    new RegExp(
-      `(\\{ id = "${exception.id}", reason = "[^"]*)reviewed ${exception.reviewedOn}; expires ${exception.expiresOn}`,
-    ),
+  const window = new RegExp(
+    `(\\{ id = "${exception.id}", reason = "[^"]*)reviewed ${exception.reviewedOn}; expires ${exception.expiresOn}`,
+  );
+  assert.match(
+    input.denyText,
+    window,
+    `fixture must find the ${exception.id} deny.toml window`,
+  );
+  input.denyText = input.denyText.replace(
+    window,
     `$1reviewed ${reviewedOn}; expires ${expiresOn}`,
   );
-  assert.notEqual(
-    denyText,
-    input.denyText,
-    `fixture must move the ${exception.id} deny.toml window`,
-  );
-  input.denyText = denyText;
   exception.reviewedOn = reviewedOn;
   exception.expiresOn = expiresOn;
   return input;

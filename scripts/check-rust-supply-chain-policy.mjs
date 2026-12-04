@@ -44,8 +44,7 @@ const EXPECTED_EXCEPTIONS = [
     requiresStableRust: false,
   },
   {
-    // AVX-512 backend arithmetic bug. It is not reachable in this repository;
-    // see supply-chain/reviews/2026-11-29-curve25519-dalek.json. The review
+    // The policy links the current AVX-512 review. Its host-build assessment
     // holds only while validateStableRustBuilds passes.
     id: "RUSTSEC-2026-0620",
     kind: "vulnerability",

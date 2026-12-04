@@ -51,9 +51,9 @@
       "lockfile": "programs/agenc-coordination/Cargo.lock",
       "owners": ["@7etsuo", "@signerless"],
       "tracking": "CARGO-MAINT-001",
-      "reviewedOn": "2026-11-20",
-      "expiresOn": "2026-12-20",
-      "reason": "Thirty-day maintenance exception after rechecking the exact locked Anchor/Solana graph, the RustSec entry and bincode call sites; see supply-chain/reviews/2026-11-20-bincode.json. RustSec lists no patched version for this unmaintained advisory; replacing the serializer requires an upstream compatibility migration.",
+      "reviewedOn": "2026-12-04",
+      "expiresOn": "2027-01-03",
+      "reason": "RustSec lists no patched bincode release. Anchor 0.32.1 and the locked Solana crates still use its 1.x serialization format. See supply-chain/reviews/2026-12-04-bincode.json.",
       "remediation": "Remove this exception as soon as the Anchor and Solana dependency graph no longer resolves bincode 1.3.3; otherwise re-review the exact locked package before expiry."
     },
     {
@@ -67,9 +67,9 @@
       "lockfile": "programs/agenc-coordination/Cargo.lock",
       "owners": ["@7etsuo", "@signerless"],
       "tracking": "CARGO-VULN-001",
-      "reviewedOn": "2026-11-29",
-      "expiresOn": "2026-12-20",
-      "reason": "Not reachable in this repository; see supply-chain/reviews/2026-11-29-curve25519-dalek.json. In 4.1.3 the affected AVX-512 backend is compiled only when a nightly rustc builds the crate for x86_64. The SBF program build never compiles curve25519-dalek, every host build here uses pinned stable Rust (1.85.0, and 1.82.0 for the MSRV check), and the policy validator rejects nightly toolchains and AVX-512 or backend overrides. The fix is curve25519-dalek 5.1.0, which no locked Solana crate accepts: solana-pubkey 2.4.0, solana-zk-sdk 2.3.13 and solana-curve25519 2.3.13 require ^4.1.3, as do the newest solana-zk-sdk and solana-curve25519 releases.",
+      "reviewedOn": "2026-12-04",
+      "expiresOn": "2027-01-03",
+      "reason": "The SBF dependency graphs omit curve25519-dalek. Stable host Rust excludes the affected AVX-512 backend in 4.1.3. All four locked callers require ^4.1.3 and the first fix is 5.1.0. See supply-chain/reviews/2026-12-04-curve25519-dalek.json.",
       "remediation": "Remove this exception as soon as the Anchor and Solana dependency graph resolves a patched curve25519-dalek (>=5.1.0) or no longer resolves 4.1.3; otherwise re-review the exact locked package before expiry. A nightly toolchain, a curve25519_dalek_backend cfg, an AVX-512 target feature or target-cpu=native in any build voids this review."
     }
   ]
