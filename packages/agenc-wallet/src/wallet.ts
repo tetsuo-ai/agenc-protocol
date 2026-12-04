@@ -7061,9 +7061,10 @@ export class AgencWallet {
             state.openClaim.claimTransactionSignature = receipt.signature;
             state.openClaim.claimLastValidBlockHeight = receipt.lastValidBlockHeight;
           } else {
-            // Its exact bytes too (0.1.24), kept with it in the journal.
+            // Its exact bytes too (0.1.24), kept with it in the journal, and a Submit's claim by its generation.
             state.openClaim.chosenAttempt = { signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight, ...(action === "release" && job.cleanup && { cleanup: true }), ...(delivery && { delivery }),
-              ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }) };
+              ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }),
+              ...(delivery && entry.taskGeneration !== null && { claimGeneration: entry.taskGeneration }) };
           }
           saveWorkerState(ctx.stateDir, state);
           attempt = receipt;

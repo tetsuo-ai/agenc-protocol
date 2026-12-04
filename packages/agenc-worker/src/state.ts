@@ -85,9 +85,10 @@ export type OpenClaim = {
   ownerDecision?: true;
   /**
    * A chosen Submit or Give back's signed attempt. `signedTransaction` (0.1.24): its exact bytes, saved before
-   * dispatch, so "it never landed and never can" is proven on those bytes before the step is offered or sent again.
+   * dispatch. `claimGeneration` (0.1.24): a Submit's claim, by the job's claim generation when it was quoted.
    */
-  chosenAttempt?: { signature: string; lastValidBlockHeight: string; cleanup?: true; delivery?: SubmissionIntent; signedTransaction?: string };
+  chosenAttempt?: { signature: string; lastValidBlockHeight: string; cleanup?: true; delivery?: SubmissionIntent; signedTransaction?: string;
+    claimGeneration?: string };
   /** A selected claim holds the room output for owner approval. */
   chosen?: true;
   jobEvidence?: JobEvidence;
@@ -487,11 +488,12 @@ function openClaim(value: unknown, label: string): OpenClaim {
   let chosenAttempt: OpenClaim["chosenAttempt"];
   if (parsed.chosenAttempt !== undefined) {
     const attempt = record(parsed.chosenAttempt, label);
-    exactKeys(attempt, label, ["signature", "lastValidBlockHeight"], ["delivery", "cleanup", "signedTransaction"]);
+    exactKeys(attempt, label, ["signature", "lastValidBlockHeight"], ["delivery", "cleanup", "signedTransaction", "claimGeneration"]);
     chosenAttempt = { signature: nonempty(attempt.signature, label), lastValidBlockHeight: decimal(attempt.lastValidBlockHeight, label),
       ...(attempt.cleanup !== undefined && { cleanup: onlyTrue(attempt.cleanup, label) }),
       ...(attempt.delivery !== undefined && { delivery: submissionIntent(attempt.delivery, label) }),
-      ...(attempt.signedTransaction !== undefined && { signedTransaction: signedWire(attempt.signedTransaction, `${label}.signedTransaction`) }) };
+      ...(attempt.signedTransaction !== undefined && { signedTransaction: signedWire(attempt.signedTransaction, `${label}.signedTransaction`) }),
+      ...(attempt.claimGeneration !== undefined && { claimGeneration: decimal(attempt.claimGeneration, `${label}.claimGeneration`) }) };
   }
   const phase = parsed.phase;
   if (

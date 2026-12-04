@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
-import { assertTaskClaimGeneration } from "./claim-generation.js";
+import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
 import { parseJobBrief } from "./job-brief.js";
@@ -2868,25 +2868,23 @@ export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
 /**
  * Whether the buyer already accepted this Submit's delivery (review of 0.1.24).
  * Acceptance closes the claim and the delivery's accounts, and a status read
- * past the blockhash can say nothing of the send: the job's own account still
- * tells it, completed with this delivery's result, or closed as completed with
- * this claim and delivery gone. Null when a read fails: no evidence.
+ * past the blockhash can say nothing of the send. A single-worker job still
+ * tells it: completed on this claim (its claim generation) with this
+ * delivery's result. A contest or a collaborative job never says whose
+ * delivery it took, so nothing is inferred there. Null when the job cannot be
+ * read: no evidence.
  */
 async function acceptedDelivery(
   ctx: WorkerContext,
-  agent: WorkerAgent,
   task: Address,
-  delivery: SubmissionIntent,
+  receipt: NonNullable<OpenClaim["chosenAttempt"]>,
 ): Promise<boolean | null> {
+  if (receipt.delivery === undefined || receipt.claimGeneration === undefined) return false;
   try {
     const read = await readTaskAccount(ctx, task);
-    if (read.kind === "task") {
-      return read.task.status === TaskStatus.Completed &&
-        Buffer.from(read.task.result).equals(Buffer.from(resultDataFromHashHex(delivery.resultHashHex)));
-    }
-    if (read.kind !== "closed" || read.status !== "completed") return false;
-    const [claim, submission] = await Promise.all([readClaim(ctx, agent, task), readSubmission(ctx, agent, task)]);
-    return claim === null && submission === null;
+    return read.kind === "task" && read.task.taskType === TaskType.Exclusive && read.task.maxWorkers === 1 &&
+      read.task.status === TaskStatus.Completed && taskClaimGeneration(read.task) === receipt.claimGeneration &&
+      Buffer.from(read.task.result).equals(Buffer.from(resultDataFromHashHex(receipt.delivery.resultHashHex)));
   } catch {
     return null;
   }
@@ -2905,7 +2903,6 @@ async function acceptedDelivery(
  */
 async function settleChosenAttempt(
   ctx: WorkerContext,
-  agent: WorkerAgent,
   state: WorkerState,
   marker: OpenClaim,
   decodedTask: Task | null,
@@ -2925,7 +2922,7 @@ async function settleChosenAttempt(
   // Before an expiry clears a Submit and its delivery: one the buyer already accepted landed, and its payout is
   // tracked; a read that fails keeps it pending (review of 0.1.24).
   if (outcome === "expired" && receipt.delivery) {
-    const accepted = await acceptedDelivery(ctx, agent, task, receipt.delivery);
+    const accepted = await acceptedDelivery(ctx, task, receipt);
     if (accepted !== false) outcome = accepted ? "landed" : "pending";
   }
   if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
@@ -3015,7 +3012,7 @@ export async function settleChosenSend(
   // A read that fails is no evidence, and the status is still read (review of 0.1.24: a 429 here ended the check).
   const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
     readSubmission(ctx, agent, task).catch(() => null)]);
-  return { ...step, outcome: (await settleChosenAttempt(ctx, agent, state, marker, decodedTask, submission)).outcome };
+  return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).outcome };
 }
 
 /**
@@ -3054,7 +3051,7 @@ export async function resumeOpenClaim(
   if (marker.chosen && marker.chosenAttempt) {
     const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
       readSubmission(ctx, agent, task).catch(() => null)]);
-    return (await settleChosenAttempt(ctx, agent, state, marker, decodedTask, submission, confirmed)).result;
+    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
   }
   const [claim, decodedTask, submission] = await Promise.all([
     readClaim(ctx, agent, task),
