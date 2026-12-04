@@ -1,0 +1,33 @@
+{
+  "advisory": "https://github.com/advisories/GHSA-c859-jr93-m5j4",
+  "owner": "protocol maintainers",
+  "reviewedAt": "2026-12-04T19:30:18Z",
+  "expiresAt": "2027-01-03T00:00:00Z",
+  "package": {
+    "name": "minimatch",
+    "version": "9.0.9",
+    "root": ".",
+    "node": "node_modules/minimatch",
+    "integrity": "sha512-OBwBN9AL4dqmETlpS2zasx+vTeWclWzkblfZk7KTA5j3jeOONz/tRCnZomUyvNg83wL5Zv9Ss6HMJXAgL8R2Yg==",
+    "severity": "moderate",
+    "dev": true
+  },
+  "finding": "Versions 7.4.0 through 11.0.7 can match unintended paths when escape() is used to turn literal text into a glob. The fix is in 11.0.8.",
+  "exposure": "The only locked caller is TypeDoc 0.28.13 in the root development graph. Its installed dist/lib/utils/fs.js and dist/lib/utils/paths.js import the Minimatch constructor. Neither imports escape(). The SDK, marketplace-tools and marketplace-mcp run TypeDoc for documentation. The six runtime scans exclude this archive.",
+  "compatibility": "The current Markdown plugin requires TypeDoc 0.28.x. All stable 0.28.x releases specify one of the minimatch ranges below. Each excludes 11.0.8. The downgrade npm suggests requires TypeScript 4.x while the workspace uses 5.9.3.",
+  "typedocRanges": [
+    "^10.2.4",
+    "^10.2.5",
+    "^9.0.5"
+  ],
+  "latestTypeDoc": "0.28.20",
+  "sources": [
+    "https://registry.npmjs.org/typedoc",
+    "https://registry.npmjs.org/typedoc-plugin-markdown/4.9.0",
+    "supply-chain/reviews/2026-12-04-npm-minimatch.json"
+  ],
+  "verification": "The registry archive matched the locked SHA-512. npm 11.18.0 accepted all 12 scans. The root full scan reported this advisory and GHSA-g3hv-75wg-m249 through minimatch, typedoc and typedoc-plugin-markdown. All six runtime scans had zero findings.",
+  "removalCondition": "Remove when the supported documentation toolchain resolves a patched minimatch. Reassess immediately if a runtime consumer appears or a caller uses escape() on external input.",
+  "auditObservedAt": "2026-12-04T19:30:20.379Z",
+  "rootLockSha256": "dfa97c6d29e5aebf46e87043b699f65df9440284074beedf8712993de97b3ab7"
+}

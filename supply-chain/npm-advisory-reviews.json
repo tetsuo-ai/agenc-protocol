@@ -13,6 +13,19 @@
       "expiresAt": "2027-01-03T00:00:00Z",
       "owner": "protocol maintainers",
       "reason": "TypeDoc 0.28.13 uses this exact dev-only archive to generate API docs. TypeDoc 0.28.20 still requires minimatch ^10.2.5. Both ranges exclude the fix in 11.0.1. Remove this review when the supported docs toolchain accepts a patched version. See supply-chain/reviews/2026-12-04-npm-minimatch.json."
+    },
+    {
+      "advisory": "https://github.com/advisories/GHSA-c859-jr93-m5j4",
+      "package": "minimatch",
+      "version": "9.0.9",
+      "root": ".",
+      "node": "node_modules/minimatch",
+      "integrity": "sha512-OBwBN9AL4dqmETlpS2zasx+vTeWclWzkblfZk7KTA5j3jeOONz/tRCnZomUyvNg83wL5Zv9Ss6HMJXAgL8R2Yg==",
+      "severity": "moderate",
+      "reviewedAt": "2026-12-04T19:30:18Z",
+      "expiresAt": "2027-01-03T00:00:00Z",
+      "owner": "protocol maintainers",
+      "reason": "TypeDoc uses the Minimatch constructor in development documentation builds. Its supported versions exclude the fix in 11.0.8. The reviewed caller does not use escape(). See supply-chain/reviews/2026-12-04-npm-minimatch-escape.json."
     }
   ]
 }
