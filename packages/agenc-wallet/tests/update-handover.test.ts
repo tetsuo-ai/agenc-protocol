@@ -245,12 +245,40 @@ it("recognizes the earning setting a legacy wallet saved after losing its reques
   expect(savedClaimStatus(f.data, true)).toBe("idle");
 });
 
+it("recognizes a legacy setting saved after disconnect while the sending Desktop still runs", () => {
+  const f = profile();
+  mkdirSync(f.dir, { recursive: true });
+  const stat = statSync(join(f.data, "service.lock"), { bigint: true });
+  const digest = createHash("sha256").update(JSON.stringify(["seller", true, 75])).digest("hex");
+  linkSync(join(f.data, "service.lock"), join(f.dir, `preference-${stat.dev}-${stat.ino}-${process.pid}-s${digest}-test-disconnected-`));
+  const save = (minPayCents: number) => writeFileSync(join(f.data, "state.json"),
+    JSON.stringify({ agents: { seller: { earn: { enabled: true, minPayCents } } } }), { mode: 0o600 });
+  save(50);
+  expect(savedClaimStatus(f.data, true)).toBe("lostPreference");
+  save(75);
+  expect(savedClaimStatus(f.data, true)).toBe("idle");
+});
+
+it.each(["submitting", "releasing", "correcting"] as const)("shows %s until the active owner action reaches its next checkpoint", phase => {
+  const f = profile();
+  f.mark({ ...base, chosen: true, phase: "executed", execution });
+  const watch = watchPaidClaims(f.data, ["worker"]);
+  clean.push(watch);
+  const done = watch.activity("worker", phase);
+  expect(f.words()).toEqual([phase]);
+  // A journal write inside the upload or correction cannot restore the old prompt.
+  f.mark({ ...base, chosen: true, phase: "executed", execution });
+  expect(f.words()).toEqual([phase]);
+  done();
+  expect(f.words()).toEqual(["decision"]);
+});
+
 it("reads each journal snapshot on request after the CLI has loaded", async () => {
   const f = profile();
   const data = join(f.data, "mainnet");
   const journal = join(data, "earn", "agent_first");
   const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "update-status", "--stdio", "--data-dir", f.data],
-    { stdio: ["pipe", "pipe", "ignore"] });
+    { cwd: new URL("../", import.meta.url), stdio: ["pipe", "pipe", "ignore"] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const exit = once(child, "close");
   try {

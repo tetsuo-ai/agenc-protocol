@@ -2361,17 +2361,27 @@ export function cachedJobRefusal(ctx:WorkerContext,task:Address,chosen:boolean,h
   return undefined;
 }
 
+interface CandidateOptions {
+  signal?: AbortSignal;
+  inspect?: (facts: VerifiedCandidate) => void;
+  reachedChosenTransport?: () => boolean;
+  authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void | (() => void)>;
+}
+
 export async function processCandidate(
   ctx: WorkerContext,
   agent: WorkerAgent,
   candidate: ClaimCandidate,
-  options: {
-    signal?: AbortSignal;
-    inspect?: (facts: VerifiedCandidate) => void;
-    reachedChosenTransport?: () => boolean;
-    authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void | (() => void)>;
-  } = {},
+  options: CandidateOptions = {},
 ): Promise<ProcessOutcome> {
+  let checkpoint: (() => void) | undefined;
+  const beforeClaim = () => { if (!options.authorizeChosen) checkpoint = ctx.beginPaidExecution?.(); };
+  try { return await processAdmittedCandidate(ctx, agent, candidate, options, beforeClaim); }
+  finally { checkpoint?.(); }
+}
+
+async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, candidate: ClaimCandidate,
+  options: CandidateOptions, beforeClaim: () => void): Promise<ProcessOutcome> {
   const task = candidate.task;
   const generation = ctx.admissionGeneration?.() ?? "configured";
   if (ctx.localExecutorReady?.() === false)
@@ -2683,6 +2693,9 @@ export async function processCandidate(
   }
   try { assertAdmission?.(); }
   catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true }; }
+  // One parent-loss checkpoint covers the first dispatch, confirmation,
+  // execution and durable submission. Recovery takes its own checkpoint.
+  beforeClaim();
   const claimStartedAt = new Date().toISOString();
   // Write-ahead marker: if the process dies anywhere after this point, startup
   // reconciles the canonical claim PDA before considering another task.
@@ -2853,7 +2866,7 @@ export async function processCandidate(
   }
 
   if (options.authorizeChosen) return { status: "held", task };
-  return executeAndSubmit(ctx, agent, task, decodedTask, prompt, verified, undefined, listingMetadata);
+  return runAndSaveResult(ctx, agent, task, decodedTask, prompt, verified, undefined, listingMetadata);
 }
 
 /** What the network says of a chosen step's one signed attempt. */

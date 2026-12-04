@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -27,7 +27,7 @@ it.each(["submit", "release"] as const)("drains an approved %s after the quote i
   const dir = mkdtempSync(join(tmpdir(), "paid-finish-"));
   const gate = new PaidExecutions();
   const now = Math.floor(Date.now() / 1000);
-  const chain = { network: "sandbox", transferFeeLamports: 0n, clusterTime: async () => now,
+  const chain = { network: "mainnet", transferFeeLamports: 0n, clusterTime: async () => now,
     getBalances: async (keys: unknown[]) => keys.map(() => 0n), getBalance: async () => 10000000000n, getMinimumBalanceForRentExemption: async () => 0n,
     readAccount: async () => null, readAccountInfo: async () => null } as unknown as Chain;
   vi.spyOn(KeyVault, "open").mockReturnValue({ has: () => true, address: () => address,
@@ -59,6 +59,27 @@ it.each(["submit", "release"] as const)("drains an approved %s after the quote i
     vi.spyOn(EarnHost.prototype, "jobDeposits").mockResolvedValue(0n);
     vi.spyOn(EarnHost.prototype, "start").mockImplementation(async () => {});
     await wallet.setEarn(id, true);
+    // A reconciled preference can leave this paid job on its recovery lane
+    // until the owner finishes it. New claims still have no worker lane.
+    vi.spyOn(EarnHost.prototype, "isRecovering").mockReturnValue(true);
+    vi.spyOn(EarnHost.prototype, "chosenRoomFor").mockReturnValue(true);
+    vi.mocked(EarnHost.prototype.workerLane).mockImplementation(() => { throw new Error("New claims are gated."); });
+    const marker = join(dir, "update-handover", "jobs", createHash("sha256").update(id).digest("hex"));
+    const status = () => readFileSync(marker, "ascii");
+    expect(status()).toBe("decision");
+    const correction = barrier(), correcting = barrier();
+    vi.spyOn(worker, "correctChosenWork").mockImplementation(async () => {
+      correcting.resolve();
+      await correction.promise;
+      return { hash: "corrected" };
+    });
+    const correctingWork = wallet.correctWork(id, address, state.openClaim.execution!.resultHashHex, "Change the heading.");
+    try {
+      await Promise.race([correcting.promise, correctingWork.then(() => { throw new Error("Missing correction"); })]);
+      expect(status()).toBe("correcting");
+    } finally { correction.resolve(); }
+    await correctingWork;
+    expect(status()).toBe("decision");
     const quote = await wallet.quoteWork(id, address, action);
     const finishing = barrier();
     const entered = barrier();
@@ -74,6 +95,7 @@ it.each(["submit", "release"] as const)("drains an approved %s after the quote i
     const closing = gate.drain();
     try {
       expect(wallet.pendingWork()).toEqual([]);
+      expect(status()).toBe(action === "submit" ? "submitting" : "releasing");
       const waiting = await Promise.race([closing.then(() => false), new Promise<boolean>(resolve => setImmediate(() => resolve(true)))]);
       expect(waiting).toBe(true);
       expect(() => gate.begin()).toThrow("closing");

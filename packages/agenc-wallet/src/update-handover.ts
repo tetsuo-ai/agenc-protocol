@@ -7,7 +7,8 @@ import { readPrivateFile } from "./vault.js";
 import { loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
 
 // Only a status word crosses the process boundary. Names, results and receipts stay in the journal.
-type Status = "working" | "decision" | "sending" | "refund" | "unknown";
+export type ClaimActivity = (agent: string, phase: "submitting" | "releasing" | "correcting") => () => void;
+type Status = "submitting" | "releasing" | "correcting" | "working" | "decision" | "sending" | "refund" | "unknown";
 
 function status(state: WorkerState): Status | null {
   const claim = state.openClaim;
@@ -82,9 +83,7 @@ function legacyPreference(data: string): "preference" | "lostPreference" | null 
     let lost = false;
     try { process.kill(Number(pid), 0); }
     catch (error) { lost = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-    // A reply still in flight belongs to its sender. On parent loss the
-    // old store can prove a spent quote or a completed preference change.
-    if (!lost) return "preference";
+    // A spent quote or saved change can outlive the connection and its sender.
     if (evidence && /^s?[0-9a-f]{64}$/.test(evidence)) {
       if (!outcomes) {
         const state = JSON.parse(readPrivateFile(join(data, "state.json"), MAX_STATE_BYTES)) as WalletState;
@@ -98,7 +97,7 @@ function legacyPreference(data: string): "preference" | "lostPreference" | null 
       }
       if (outcomes.has(evidence)) continue;
     }
-    return "lostPreference";
+    return lost || name.includes("-disconnected-") ? "lostPreference" : "preference";
   }
   return null;
 }
@@ -139,7 +138,7 @@ export function assertNewClaimsOpen(data: string): void {
 }
 
 /** Called under service.lock, before starting any worker. Desktop pins this exact lock inode. */
-export function watchPaidClaims(data: string, agents: readonly string[]): () => void {
+export function watchPaidClaims(data: string, agents: readonly string[]) {
   const root = join(data, "earn");
   const dir = join(data, "update-handover");
   const jobs = join(dir, "jobs");
@@ -149,7 +148,11 @@ export function watchPaidClaims(data: string, agents: readonly string[]): () => 
   mkdirSync(jobs, { mode: 0o700 });
   const held = new Map<string, Set<string>>();
   const words = new Map<string, Status>();
+  const journal = new Map<string, Status | null>();
+  const active = new Map<string, "submitting" | "releasing" | "correcting">();
   const publish = (agent: string, word: Status | null) => {
+    journal.set(agent, word);
+    if (word === "decision" || word === "working") word = active.get(agent) ?? word;
     if ((words.get(agent) ?? null) === word) return;
     const file = join(jobs, createHash("sha256").update(agent).digest("hex"));
     if (word === null) {
@@ -181,7 +184,7 @@ export function watchPaidClaims(data: string, agents: readonly string[]): () => 
   }
 
   const unwatch = observeWorkerSaves(root, (agent, state) => {
-    const previous = words.get(agent) ?? null;
+    const previous = journal.get(agent) ?? null;
     const next = status(state);
     // Publish before checking for a hold. Desktop publishes its hold before reading these
     // files. Even if both processes race, at least one sees the other. The signed claim,
@@ -200,5 +203,13 @@ export function watchPaidClaims(data: string, agents: readonly string[]): () => 
   });
   try { linkSync(join(data, "service.lock"), join(dir, "owner")); }
   catch (error) { unwatch(); throw error; }
-  return unwatch;
+  const activity: ClaimActivity = (agent, phase) => {
+    active.set(agent, phase);
+    publish(agent, journal.get(agent) ?? null);
+    return () => {
+      active.delete(agent);
+      publish(agent, journal.get(agent) ?? null);
+    };
+  };
+  return Object.assign(unwatch, { activity });
 }

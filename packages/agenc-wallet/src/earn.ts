@@ -138,7 +138,7 @@ export interface JobAdmission {
 }
 
 export interface EarnOptions {
-  assertNewClaimsOpen?: () => void;
+  assertNewClaimsOpen?: (agentId: string) => void;
   beginPaidExecution?: () => () => void;
   /** Trusted capability and pricing checks for additional in-room model adapters. */
   connectedPublicJobs?:Readonly<Record<string,{sampleFile?:string; canDeliver:(name:string)=>boolean; firstTurnFits:(cents:number,promptBytes:number,calls?:number)=>boolean}>>;
@@ -193,6 +193,8 @@ export interface EarnOptions {
 }
 
 export interface EarnAgent {
+  /** A recovery-only lane may finish chosen work while the owner still has Earns on. */
+  resumeChosen?: () => boolean;
   chooseOpenJobs?: () => boolean;
   admitsListing?: (listing: Address) => boolean;
   capabilities?: bigint;
@@ -1254,7 +1256,7 @@ export class EarnHost {
       ...(agent.admitsListing && { admitsListing: agent.admitsListing }),
       ...(agent.chooseOpenJobs && { chooseOpenJobs: agent.chooseOpenJobs }),
       onWorkerReady: (dispatch, read) => { entry.dispatch = dispatch; entry.read = read; },
-      ...(!entry.recoveryOnly && !this.ownJobsOnly && executor.mode === "sandboxed" &&
+      ...((!entry.recoveryOnly || agent.resumeChosen?.()) && !this.ownJobsOnly && executor.mode === "sandboxed" &&
         this.#options.chosenRoomEnabled && (executor.readiness || this.#options.checkExecutionReady) ? {
         withChosenRoom: async (work) => {
           const stop = new AbortController();
@@ -1263,7 +1265,7 @@ export class EarnHost {
           const unwatch = this.#options.watchChosenRoom?.(revoke);
           const selected = guard();
           const check = () => {
-            try { selected(); if (!this.chosenRoomFor(agent.agentId)) revoke(); }
+            try { selected(); if (!this.chosenRoomFor(agent.agentId) || (entry.recoveryOnly && !agent.resumeChosen?.())) revoke(); }
             catch { revoke(); }
           };
           const timer = setInterval(check, 25);
@@ -1562,7 +1564,7 @@ export class EarnHost {
       stateDir,
       ...(this.#chain.claimDispatched && { claimDispatched: signature => this.#chain.claimDispatched!(signature) }),
       ...(this.#options.beginPaidExecution && { beginPaidExecution: this.#options.beginPaidExecution }),
-      ...(this.#options.assertNewClaimsOpen && { assertNewClaimsOpen: this.#options.assertNewClaimsOpen }),
+      ...(this.#options.assertNewClaimsOpen && { assertNewClaimsOpen: () => this.#options.assertNewClaimsOpen!(agent.agentId) }),
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),
       // As 0.1.23 read it: nothing is signed again without the person, so a blockhash run out with no status for the
       // signature brings the step's card back, and the person decides (lead decision after review of 0.1.24).

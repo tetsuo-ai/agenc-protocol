@@ -121,7 +121,10 @@ export interface AgentRecord {
   /** Set by a restore: until then the ledger may miss spends made after the backup. */
   allowanceUnknownUntil?: number;
   earn: {
+    /** Latest owner choice, also fences an older funding receipt. */
+    preferenceId?: string;
     pendingEnable?: {
+      disabled?: true;
       minPayCents?: number;
       fundingQuoteId?: string;
       approval?: NonNullable<WalletState["setupQuotes"]>[string];

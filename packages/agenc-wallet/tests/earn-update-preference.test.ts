@@ -2,6 +2,7 @@ import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import * as worker from "@tetsuo-ai/agenc-worker";
 import * as market from "../src/market.js";
 import { WalletError } from "../src/errors.js";
 import type { Chain } from "../src/chain.js";
@@ -26,32 +27,38 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "manual", "offer", "transient", "off"])("reconciles an interrupted Earns On at startup (%s)", async mode => {
+function seller(mode = "pending") {
   let now = 1_800_000_000_000;
   const balance = 10_000_000_000n;
   const getBalance = vi.fn(async () => balance);
   const outcome = vi.fn(async () => mode);
+  const clock = vi.fn(async () => Math.floor(now / 1000));
   const chain = {
-    listingSendOutcome: outcome,
+    listingSendOutcome: outcome, clientFor: () => ({}),
     network: "sandbox", transferFeeLamports: 5000n,
     getMinimumBalanceForRentExemption: async () => 1000n,
     getBalances: async (list: unknown[]) => list.map(() => balance),
     getBalance, readAccount: async () => null, readAccountInfo: async () => null,
-    clusterTime: async () => Math.floor(now / 1000),
+    clusterTime: clock,
   } as unknown as Chain;
   vi.spyOn(KeyVault, "open").mockReturnValue({
     has: () => true, address: () => address, create: async () => address,
     signer: async () => ({ address }), ids: () => [],
   } as unknown as KeyVault);
   vi.spyOn(EarnHost.prototype, "startupRequirement").mockResolvedValue(1_000_000_000n);
-  vi.spyOn(EarnHost.prototype, "start").mockImplementation(async () => {});
+  const start = vi.spyOn(EarnHost.prototype, "start").mockImplementation(async () => {});
   vi.spyOn(market, "readProtocolConfig").mockResolvedValue({ protocolFeeBps: 100 } as Awaited<ReturnType<typeof market.readProtocolConfig>>);
   vi.spyOn(EarnHost.prototype, "supportsService").mockReturnValue(true);
   const config: WalletConfig = {
     chain, dataDir: directory(), now: () => now, unlockSecret: Buffer.alloc(32),
-    prices: fixedPrice(100), services: {} as MarketServices,
+    prices: fixedPrice(100), services: { resultUploader: () => null } as unknown as MarketServices,
     earn: { chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, executor: { argv: ["fixture"], mode: "sandboxed", envAllowlist: [], timeoutMs: 1000 } },
   };
+  return { config, balance, getBalance, outcome, start, clock, now: () => now, setNow: (at: number) => { now = at; } };
+}
+
+it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "manual", "offer", "transient", "off"])("reconciles an interrupted Earns On at startup (%s)", async mode => {
+  const { config, balance, getBalance, outcome, now, setNow } = seller(mode);
   const old = await AgencWallet.open(config);
   wallets.push(old);
   const agent = await old.createAgent("Seller");
@@ -71,13 +78,13 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
     const restarted = directory();
     const snapshot = join(restarted, "state.json");
     copyFileSync(join(config.dataDir, "state.json"), snapshot);
-    const earn = () => StateStore.open(snapshot, now).state.agents[agent.id]!.earn;
+    const earn = () => StateStore.open(snapshot, now()).state.agents[agent.id]!.earn;
     expect(earn()).toMatchObject({ enabled: false, pendingEnable: mode === "manual" ? { manual: true } :
       mode === "offer" ? { offer: { input: offer } } : { minPayCents: 75 } });
     if (quote) expect(earn().pendingEnable?.approval?.quote).toEqual(quote);
     if (mode === "landed" || mode === "failed") {
       const approval = earn().pendingEnable!.approval!;
-      StateStore.open(snapshot, now).update(draft => {
+      StateStore.open(snapshot, now()).update(draft => {
         draft.agents[agent.id]!.earn.pendingListingSends = [{
           signature: "recorded", lastValidBlockHeight: "11",
           operation: { kind: "funding", text: "Funding", lamports: "1", mainBalance: String(balance), priorObservation: null,
@@ -85,9 +92,9 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
               effect: { minPayCents: 75 }, expiresAt: approval.quote.expiresAt } },
         }];
       });
-      now = approval.quote.expiresAt + 1;
+      setNow(approval.quote.expiresAt + 1);
     }
-    if (mode === "expired") now += 300_001;
+    if (mode === "expired") setNow(now() + 300_001);
     if (mode === "changed") getBalance.mockResolvedValue(0n);
     let retrying = mode === "transient" || mode === "off";
     const failed = vi.fn();
@@ -116,4 +123,123 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
     finish(balance);
     await enable.catch(() => {});
   }
+});
+
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
+it("keeps a manual approval when shutdown starts during the clock read", async () => {
+  const { config, clock, now } = seller();
+  const wallet = await AgencWallet.open(config);
+  wallets.push(wallet);
+  const agent = await wallet.createAgent("Seller");
+  const quote = await wallet.quoteManualWork(agent.id);
+  const entered = pending<void>(), time = pending<number>();
+  clock.mockImplementationOnce(() => { entered.resolve(); return time.promise; });
+  const enable = wallet.startManualWork(agent.id, quote.quoteId);
+  await entered.promise;
+  const closed = wallet.close();
+  time.resolve(Math.floor(now() / 1000));
+  await expect(enable).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+  await closed;
+  const snapshot = join(config.dataDir, "state.json");
+  expect(StateStore.open(snapshot, now()).state.agents[agent.id]!.earn.pendingEnable?.approval?.quote).toEqual(quote);
+  wallets.push(await AgencWallet.open(config));
+  await expect.poll(() => StateStore.open(snapshot, now()).state.agents[agent.id]!.earn.chooseOpenJobs).toBe(true);
+});
+
+it("retries a valid approval after the funding clock RPC fails", async () => {
+  const { config, clock, now } = seller();
+  const wallet = await AgencWallet.open(config);
+  wallets.push(wallet);
+  const { id } = await wallet.createAgent("Seller");
+  const quote = await wallet.quoteEarn(id);
+  clock.mockRejectedValueOnce(new Error("clock unavailable"));
+  await expect(wallet.setEarn(id, true, undefined, quote.quoteId)).rejects.toMatchObject({ code: "NETWORK" });
+  const earn = () => StateStore.open(join(config.dataDir, "state.json"), now()).state.agents[id]!.earn;
+  expect(earn().pendingEnable?.approval?.quote).toEqual(quote);
+  await wallet.tick();
+  expect(earn().enabled).toBe(true);
+  expect(earn().pendingEnable).toBeUndefined();
+});
+
+it("persists Off while an older recovery owns the seller queue, including across restart", async () => {
+  const { config, getBalance, balance, now } = seller();
+  const old = await AgencWallet.open(config);
+  wallets.push(old);
+  const { id } = await old.createAgent("Seller");
+  const quote = await old.quoteEarn(id);
+  getBalance.mockRejectedValueOnce(new WalletError("NETWORK", "Retry."));
+  await expect(old.setEarn(id, true, undefined, quote.quoteId)).rejects.toMatchObject({ code: "NETWORK" });
+  await old.close();
+  const entered = pending<void>(), balanceRead = pending<bigint>();
+  getBalance.mockImplementationOnce(() => { entered.resolve(); return balanceRead.promise; });
+  const wallet = await AgencWallet.open(config);
+  wallets.push(wallet);
+  await entered.promise;
+  const off = wallet.setEarn(id, false, 83);
+  const copy = directory();
+  try {
+    copyFileSync(join(config.dataDir, "state.json"), join(copy, "state.json"));
+    const saved = () => StateStore.open(join(copy, "state.json"), now()).state.agents[id]!.earn;
+    expect(saved().pendingEnable).toMatchObject({ disabled: true, minPayCents: 83 });
+    wallets.push(await AgencWallet.open({ ...config, dataDir: copy }));
+    await expect.poll(() => saved().pendingEnable).toBeUndefined();
+    expect(saved()).toMatchObject({ enabled: false, minPayCents: 83 });
+  } finally { balanceRead.resolve(balance); await off; }
+  expect(StateStore.open(join(config.dataDir, "state.json"), now()).state.agents[id]!.earn).toMatchObject({ enabled: false, minPayCents: 83 });
+});
+
+it("drains paid work at startup and during upkeep while a preference receipt remains unresolved", async () => {
+  const { config, getBalance, start, now } = seller();
+  const old = await AgencWallet.open(config);
+  wallets.push(old);
+  const { id } = await old.createAgent("Seller");
+  await old.setEarn(id, true);
+  const quote = await old.quoteEarn(id, undefined, undefined, 75);
+  getBalance.mockRejectedValueOnce(new WalletError("NETWORK", "Retry."));
+  await expect(old.setEarn(id, true, 75, quote.quoteId)).rejects.toMatchObject({ code: "NETWORK" });
+  await old.close();
+  const store = StateStore.open(join(config.dataDir, "state.json"), now());
+  store.update(draft => {
+    const earn = draft.agents[id]!.earn;
+    earn.pendingListingSends = [{ signature: "pending", lastValidBlockHeight: "42",
+      operation: { kind: "funding", text: "Funding", lamports: "1", mainBalance: "1000", priorObservation: null,
+        decision: { network: "sandbox", action: earn.pendingEnable!.approval!.action, quoteId: quote.quoteId,
+          effect: { minPayCents: 75 }, expiresAt: quote.expiresAt } } }];
+  });
+  store.close();
+  start.mockRestore();
+  const dir = join(config.dataDir, "earn", id);
+  const seed = () => {
+    const state = worker.emptyState();
+    state.agentIdHex = "ab".repeat(32);
+    state.openClaim = { task: address, chosen: true, phase: "claimed", claimedAt: new Date().toISOString() };
+    worker.saveState(dir, state);
+  };
+  vi.spyOn(worker, "checkSettlements").mockResolvedValue([]);
+  vi.spyOn(worker, "runUpkeep").mockResolvedValue({ autoAccepted: [], released: [], turnDowns: [] });
+  const checks: { gated: boolean; chosen: boolean }[] = [];
+  vi.spyOn(worker, "resumeOpenClaim").mockImplementation(async ctx => {
+    let gated = false;
+    try { ctx.assertNewClaimsOpen?.(); } catch (error) { gated = String(error).includes("earning change is pending"); }
+    checks.push({ gated, chosen: typeof ctx.withChosenRoom === "function" });
+    const state = worker.loadState(dir);
+    state.openClaim = null;
+    worker.saveState(dir, state);
+    return null;
+  });
+  seed();
+  const wallet = await AgencWallet.open(config);
+  wallets.push(wallet);
+  await expect.poll(() => checks).toEqual([{ gated: true, chosen: true }]);
+  seed();
+  await wallet.tick();
+  await expect.poll(() => checks.length).toBe(2);
+  expect(checks[1]).toEqual(checks[0]);
+  expect(StateStore.open(join(config.dataDir, "state.json"), now()).state.agents[id]!.earn.pendingEnable?.approval?.quote).toEqual(quote);
 });

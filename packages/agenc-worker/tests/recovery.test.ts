@@ -3269,6 +3269,37 @@ describe("selling preflight", () => {
     expect(sent).toBe(false);
   });
 
+  it("carries the automatic claim checkpoint from dispatch through submission after parent loss", async () => {
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    let parentGone = false;
+    let active = false;
+    let saved = false;
+    const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() },
+      async () => {}, ctx => {
+        const original = ctx.readAccount;
+        ctx.readAccount = key => parentGone && key === claim ? Promise.resolve(claimData(claim)) : original(key);
+        ctx.beginPaidExecution = () => {
+          if (parentGone) throw new Error("Parent closed.");
+          active = true;
+          return () => { saved = loadState(ctx.stateDir).submissions.some(row => row.task === TASK); active = false; };
+        };
+        ctx.client = {
+          claimTaskWithJobSpec: async () => {
+            parentGone = true;
+            if (!active) throw new Error("Missing claim checkpoint");
+            return { signature: "fixture-claim" };
+          },
+          submitTaskResult: async () => {
+            expect(active).toBe(true);
+            return { signature: "fixture-submit" };
+          },
+        } as unknown as MarketplaceClient;
+      });
+    expect(result.outcome).toMatchObject({ status: "submitted" });
+    expect(saved).toBe(true);
+    expect(active).toBe(false);
+  });
+
   it.each([false, true])("keeps the automatic signature reservation only after dispatch (%s)", async dispatched => {
     let veto = false;
     const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() },

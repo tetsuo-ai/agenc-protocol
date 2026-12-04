@@ -43,6 +43,7 @@ export function applySellerDecision(agent: AgentRecord, decision: SellerDecision
   const ids = Object.keys(receipts);
   if (ids.length > 128) delete receipts[ids[0]!];
   if (!landed) return;
+  const current = !agent.earn.preferenceId || agent.earn.preferenceId === decision.quoteId;
   if ("offer" in decision.effect) {
     // The same journal write both spends the quote and limits the first sweep.
     agent.earn.chooseOpenJobs ??= true;
@@ -53,12 +54,12 @@ export function applySellerDecision(agent: AgentRecord, decision: SellerDecision
       };
     }
     saveSellerOffer(agent, { ...decision.effect.offer, fundingConfirmed: true });
-    if (decision.effect.enableEarns && agent.earn.retiredAt == null) {
+    if (current && decision.effect.enableEarns && agent.earn.retiredAt == null) {
       agent.earn.enabled = true;
       agent.earn.lastError = null;
     }
   }
-  else {
+  else if (current) {
     for (const offer of agentOffers(agent)) {
       if (offer.wanted) offer.fundingConfirmed = true;
     }
