@@ -7,6 +7,11 @@ import { reviewBlockhash } from "../src/review-blockhash.js";
 import { createHostedServices } from "../src/services.js";
 import { abortableTransport, inTransportScope, type PendingListingSend } from "../src/transport-scope.js";
 
+function budgetResponse(id: string, method: string) {
+  if (method === "simulateTransaction") return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: { err: null, unitsConsumed: 1_000 } } };
+  if (method === "getRecentPrioritizationFees") return { jsonrpc: "2.0", id, result: [] };
+}
+
 function scope(timeoutMs = 30_000) {
   const controller = new AbortController();
   const pending: PendingListingSend[] = [];
@@ -67,6 +72,8 @@ it("journals a wire signature before a stalled RPC send, aborts HTTP and blocks 
     transport: (async (config) => {
       const { id, method } = config.payload as { id: string; method: string };
       methods.push(method);
+      const budget = budgetResponse(id, method);
+      if (budget) return budget;
       if (method === "getLatestBlockhash") return { jsonrpc: "2.0", id, result: {
         context: { slot: 1 }, value: { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 100 },
       } };
@@ -87,7 +94,7 @@ it("journals a wire signature before a stalled RPC send, aborts HTTP and blocks 
   expect(active.pending).toEqual([{ signature: expect.any(String), signedTransaction:expect.any(String), lastValidBlockHeight: "100" }]);
   release({ jsonrpc: "2.0", id: "late", result: active.pending[0]!.signature });
   await new Promise((resolve) => setImmediate(resolve));
-  expect(methods).toEqual(["getLatestBlockhash", "sendTransaction"]);
+  expect(methods).toEqual(["simulateTransaction", "getRecentPrioritizationFees", "getLatestBlockhash", "sendTransaction"]);
   expect(active.pending).toHaveLength(1);
 });
 
@@ -96,6 +103,8 @@ it("checks admission after RPC pacing and before a signed claim leaves the walle
   const chain=createRpcChain({network:"localnet",rpcUrl:"http://localhost:8899",minRequestGapMs:120,
     transport:(async c=>{
       const {id,method}=c.payload as {id:string;method:string};
+      const budget = budgetResponse(id, method);
+      if (budget) return budget;
       if (method==="getLatestBlockhash") return {jsonrpc:"2.0",id,result:{context:{slot:1},value:{blockhash:"11111111111111111111111111111111",lastValidBlockHeight:100}}};
       if (method==="sendTransaction") sends++;
       throw new Error("Unexpected transmission.");
@@ -166,6 +175,8 @@ it("gives a successful RPC send and its confirmation separate deadlines", async 
   const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899",
     transport: (async ({ payload }) => {
       const { id, method } = payload as { id: string; method: string };
+      const budget = budgetResponse(id, method);
+      if (budget) return budget;
       if (method === "getLatestBlockhash") return { jsonrpc: "2.0", id, result: {
         context: { slot: 1 }, value: { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 100 },
       } };
@@ -192,6 +203,8 @@ it("gives a review the newest confirmed hash's whole lifetime and dispatches it 
     transport: (async ({ payload }) => {
       const { method, id, params } = payload as { id: string; method: string; params: unknown[] };
       methods.push(method);
+      const budget = budgetResponse(id, method);
+      if (budget) return budget;
       let result: unknown;
       switch (method) {
         case "getLatestBlockhash":

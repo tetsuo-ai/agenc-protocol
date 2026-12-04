@@ -45,7 +45,7 @@ export async function contestStake(chain: Chain, store: StateStore, authority: A
   if (!obligations.length) {
     const ix = await facade.deregisterAgent({ agent: registration, authority: createNoopSigner(authority) });
     const sim = await chain.simulateWork?.(authority, ix);
-    if (!sim || sim.fee !== String(fee) || !sim.changes.some(c => c.address === authority && BigInt(c.delta) === gross - fee))
+    if (!sim || BigInt(sim.fee) > fee || !sim.changes.some(c => c.address === authority && BigInt(c.delta) === gross - BigInt(sim.fee)))
       obligations.push("The chain could not confirm the retirement figures or eligibility.");
   }
   const id = operationFingerprint([chain.network, jobId, registration, authority, sharedJobs, obligations,

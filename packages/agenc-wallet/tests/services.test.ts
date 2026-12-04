@@ -824,6 +824,7 @@ describe("the safety check", () => {
   });
 
   it("has a published request approved for exactly the committed hash", async () => {
+    const computeBudget = { computeUnitPriceMicroLamports: "25000", marginPercent: 20, maxPriorityFeeLamports: "50000" };
     const spec = { kind: "agenc.marketplace.jobSpec", title: "Hire: Haiku Writer", shortDescription: "A haiku." };
     const hash = await jobSpecHash(spec);
     const uri = `https://blob.example/job-specs/${hash.hex}.json`;
@@ -831,7 +832,7 @@ describe("the safety check", () => {
       "POST https://attest.agenc.ag/v1/moderation/tasks": ({ init }) => {
         const body = JSON.parse(String(init?.body));
         // The wallet says where the request can be read and who pays for the check.
-        expect(body).toEqual({ task: TASK, jobSpecHash: hash.hex, spec, specUri: uri, payer: PAYER });
+        expect(body).toEqual({ task: TASK, jobSpecHash: hash.hex, spec, specUri: uri, payer: PAYER, computeBudget });
         return json({ ok: true, attested: true, verdict: "clean", specHash: hash.hex });
       },
     });
@@ -843,7 +844,7 @@ describe("the safety check", () => {
         jobSpecHashHex: hash.hex,
         jobSpec: spec,
         jobSpecUri: uri,
-        payer: PAYER,
+        payer: PAYER, computeBudget,
       }),
     ).toBeNull();
   });
@@ -960,6 +961,7 @@ describe("the safety check", () => {
   });
 
   it("has the published description of a service approved", async () => {
+    const computeBudget = { computeUnitPriceMicroLamports: "25000", marginPercent: 20, maxPriorityFeeLamports: "50000" };
     const spec = buildListingSpec({
       name: "Line Writer",
       summary: "One friendly line about anything you name.",
@@ -973,7 +975,7 @@ describe("the safety check", () => {
           listing: LISTING,
           spec,
           specUri: uri,
-          payer: PAYER,
+          payer: PAYER, computeBudget,
         });
         return json({ ok: true, attested: true, verdict: "clean", specHash: hash.hex });
       },
@@ -984,7 +986,7 @@ describe("the safety check", () => {
         specHashHex: hash.hex,
         spec,
         specUri: uri,
-        payer: PAYER,
+        payer: PAYER, computeBudget,
       }),
     ).toBeNull();
     expect(calls).toContain("POST https://attest.agenc.ag/v1/moderation/listings");

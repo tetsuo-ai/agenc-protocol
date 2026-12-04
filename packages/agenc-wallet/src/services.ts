@@ -69,7 +69,16 @@ export interface CatalogRow {
   specHashHex: string | null;
 }
 
+/** Apply the requested margin to the simulation, then cap the supplied unit
+ * price against that limit before the moderator signs the payment. */
+export interface ModerationBudgetRequest {
+  computeUnitPriceMicroLamports: string;
+  marginPercent: number;
+  maxPriorityFeeLamports: string;
+}
+
 export interface AttestTaskInput {
+  computeBudget?: ModerationBudgetRequest;
   task: Address;
   jobSpecHashHex: string;
   jobSpec: Record<string, unknown>;
@@ -80,6 +89,7 @@ export interface AttestTaskInput {
 }
 
 export interface AttestListingInput {
+  computeBudget?: ModerationBudgetRequest;
   listing: Address;
   /** The canonical hash of `spec`, as committed in the listing on-chain. */
   specHashHex: string;
@@ -645,6 +655,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
             spec: input.spec,
             specUri: input.specUri,
             payer: input.payer,
+            ...(input.computeBudget && { computeBudget: input.computeBudget }),
           },
         },
         { timeoutMs: 120_000, maxBytes: 64 * 1024 },
@@ -692,6 +703,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
             spec: input.jobSpec,
             specUri: input.jobSpecUri,
             payer: input.payer,
+            ...(input.computeBudget && { computeBudget: input.computeBudget }),
           },
         },
         { timeoutMs: 120_000, maxBytes: 64 * 1024 },

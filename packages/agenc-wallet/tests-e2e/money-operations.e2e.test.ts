@@ -58,6 +58,31 @@ it("rechecks all, keeps separate intentional partial transfers, and quotes the e
   expect(await w.balance(a.address)).toBe(BigInt(q.retained.lamports));
 });
 
+it("drains the spendable balance with the sampled fee and records the fee on the wire", async () => {
+  w = await startWorld({ chain: base => ({
+    ...base,
+    transferFeeLamports: 55_000n,
+    quoteFee: async () => 7_400n,
+    clientFor(signer, options) {
+      const client = base.clientFor(signer, options);
+      return { ...client, send: (instructions, sendOptions) => client.send(instructions, {
+        ...sendOptions, computeUnitLimit: 96_000, computeUnitPrice: 25_000n,
+      }) };
+    },
+  }) });
+  const agent = await w.wallet.createAgent("Writer");
+  w.sandbox.fund(agent.address as Address, SOL);
+  const before = await w.balance(w.wallet.mainAddress);
+  const quote = await w.wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" });
+  expect(quote.fee.lamports).toBe("7400");
+  expect(quote.credit.lamports).toBe(String(SOL - 7_400n));
+  expect(quote.retained.lamports).toBe("0");
+  const receipt = await w.wallet.confirmTransfer(quote.id);
+  expect(receipt).toMatchObject({ state: "confirmed", fee: "7400" });
+  expect(await w.balance(agent.address)).toBe(0n);
+  expect(await w.balance(w.wallet.mainAddress) - before).toBe(SOL - 7_400n);
+});
+
 it("keeps concurrent external deposits during escrow and links refund and rent to their signature", async () => {
   w = await startWorld();
   const { wallet, sandbox } = w;

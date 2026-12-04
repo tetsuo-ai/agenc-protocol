@@ -39,7 +39,7 @@ function busyNode(options: { blocksPerCall: number; dropFirst?: boolean; msPerBl
   const lifetimes = new Map<string, number>();
   const landed = new Set<string>();
   const methods: string[] = [];
-  const copies: Array<{ signature: string; config: Record<string, unknown> }> = [];
+  const copies: Array<{ wire: string; signature: string; config: Record<string, unknown> }> = [];
   let hashes = 0;
   const transport = (async ({ payload }) => {
     const { method, id, params } = payload as { id: string; method: string; params: unknown[] };
@@ -65,7 +65,7 @@ function busyNode(options: { blocksPerCall: number; dropFirst?: boolean; msPerBl
         const signature = getSignatureFromTransaction(tx);
         const blockhash = getCompiledTransactionMessageDecoder().decode(tx.messageBytes).lifetimeToken;
         const config = (params[1] ?? {}) as Record<string, unknown>;
-        copies.push({ signature, config });
+        copies.push({ wire: String(params[0]), signature, config });
         const lastValid = lifetimes.get(blockhash) ?? 0;
         if (!config.skipPreflight && lastValid - height <= PREFLIGHT_MARGIN) {
           return { jsonrpc: "2.0", id, error: { code: -32002, message: "Transaction simulation failed: Blockhash not found",
@@ -74,12 +74,17 @@ function busyNode(options: { blocksPerCall: number; dropFirst?: boolean; msPerBl
         if (height <= lastValid && !(options.dropFirst && copies.length === 1)) landed.add(signature);
         return answer(signature);
       }
+      case "getRecentPrioritizationFees": return answer([]);
       case "simulateTransaction": {
         // The payer pays the fee and nothing else moves.
         const message = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(Buffer.from(String(params[0]), "base64")).messageBytes);
+        if (message.version !== 0) throw new Error("Expected a v0 simulation.");
+        const limit = Buffer.from(message.instructions[0]!.data!).readUInt32LE(1);
+        const price = Buffer.from(message.instructions[1]!.data!).readBigUInt64LE(1);
+        const fee = 5_000 + Number((BigInt(limit) * price + 999_999n) / 1_000_000n);
         const pre = message.staticAccounts.map(() => 1_000_000_000);
         return answer({ context: { slot: height }, value: { err: null, logs: [], accounts: null, unitsConsumed: 1_000, returnData: null,
-          preBalances: pre, postBalances: pre.map((lamports, i) => i === 0 ? lamports - 5_000 : lamports), fee: 5_000 } });
+          preBalances: pre, postBalances: pre.map((lamports, i) => i === 0 ? lamports - fee : lamports), fee } });
       }
       case "getSignatureStatuses":
         return answer({ context: { slot: height }, value: (params[0] as string[]).map(signature =>
@@ -121,13 +126,13 @@ it("reads a step's blockhash after its checks, so the checks' calls on a busy co
   expect(checks).toBe(1);
   // The checks first, then the blockhash, then the send: no call between the blockhash and the dispatch.
   const at = node.methods.indexOf("getLatestBlockhash");
-  expect(node.methods.slice(0, at)).toEqual(Array(20).fill("getBalance"));
+  expect(node.methods.slice(0, at)).toEqual(["simulateTransaction", "getRecentPrioritizationFees", ...Array(20).fill("getBalance")]);
   expect(node.methods[at + 1]).toBe("sendTransaction");
   expect(active.pending).toHaveLength(1);
   expect(node.copies.map(copy => copy.signature)).toEqual([result.signature]);
 });
 
-it("reads a simulation's blockhash without running a send's checks", async () => {
+it("previews the priced transaction without reading a blockhash or running send checks", async () => {
   // A chosen step simulates its instruction (the job's quote and its checks do) before its yes is authorized, and
   // its checks refuse until then: only a send's own blockhash may run them.
   const node = busyNode({ blocksPerCall: 1 });
@@ -139,9 +144,9 @@ it("reads a simulation's blockhash without running a send's checks", async () =>
     throw new Error("Review a new job quote.");
   });
   const simulated = await active.run(() => chain.simulateWork!(signer.address, transferInstruction(signer, signer.address, 1n)));
-  expect(simulated).toEqual({ changes: [{ address: signer.address, delta: "-5000" }], fee: "5000" });
+  expect(simulated).toEqual({ changes: [{ address: signer.address, delta: "-5002" }], fee: "5002" });
   expect(checks).toBe(0);
-  expect(node.methods).toEqual(["getLatestBlockhash", "simulateTransaction"]);
+  expect(node.methods).toEqual(["simulateTransaction", "getRecentPrioritizationFees", "simulateTransaction"]);
 });
 
 it("still checks bytes signed elsewhere before their dispatch, and a failed check sends nothing", async () => {
@@ -173,6 +178,8 @@ it("hands a dropped first copy on again while its blockhash is valid, the same s
     // One signature: the first copy with its preflight, then the same bytes without one.
     expect(new Set(node.copies.map(copy => copy.signature))).toEqual(new Set([result.signature]));
     expect(node.copies.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(node.copies.map(copy => copy.wire)).size).toBe(1);
+    expect(node.methods.filter(method => method === "simulateTransaction")).toHaveLength(1);
     expect(node.copies[0]!.config).toMatchObject({ encoding: "base64", preflightCommitment: "confirmed" });
     // A buyer decision no longer tells the node never to pass it on (maxRetries 0).
     expect(node.copies[0]!.config.maxRetries).toBeUndefined();
@@ -187,13 +194,26 @@ it("logs what the node's simulation said when it refused a send in its preflight
   const chain = createRpcChain({ network: "localnet", rpcUrl: "http://localhost:8899", transport: node.transport });
   const signer = await generateKeyPairSigner();
   // 200 blocks a call: the blockhash has run out by the time the send arrives.
-  const failure = await scope().run(() => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)], { maxRetries: 0 }))
+  const failure = await scope().run(() => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)]))
     .catch((error: unknown) => error);
+  expect(node.copies).toHaveLength(1);
+  expect(node.methods.filter(method => method === "getLatestBlockhash")).toHaveLength(1);
   expect(describeSendFailure(failure)).toContain("SolanaError #-32002 (preflight refused) unitsConsumed 0 <- SolanaError #7050008 (blockhash not found)");
   const logged = describeSendFailure(Object.assign(new Error("Transaction failed"), {
     logs: ["Program log: Instruction: SubmitTaskResult", `Program log: ${"x".repeat(500)}`],
   }));
   expect(logged).toBe("Error; program logs: Instruction: SubmitTaskResult (and 1 other line)");
+});
+
+it("keeps one signature when a caller asks the wallet to retry an expired blockhash", async () => {
+  const node = busyNode({ blocksPerCall: 200 });
+  const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport: node.transport });
+  const signer = await generateKeyPairSigner();
+  await expect(scope().run(() => chain.clientFor(signer).send(
+    [transferInstruction(signer, signer.address, 1n)], { maxRetries: 3 },
+  ))).rejects.toThrow();
+  expect(node.copies).toHaveLength(1);
+  expect(node.methods.filter(method => method === "getLatestBlockhash")).toHaveLength(1);
 });
 
 it("keeps a step's blockhash fresh when the connection pauses while its checks read the chain", async () => {

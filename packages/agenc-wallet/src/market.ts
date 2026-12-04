@@ -1,3 +1,4 @@
+import { approvalFeeLimit } from "./approval.js";
 import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // Chain-facing marketplace steps for the buyer side: read a listing, resolve
 // the moderation gate, hire, activate, review, cancel, tidy up.
@@ -499,8 +500,8 @@ async function jobDeposits(
     firstRecordRent = once;
   }
   const cancellationRent = await creatorRecordCost(chain, payer, rent);
-  const networkFees = jobNetworkFees(chain.transferFeeLamports);
-  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, ...(firstRecordRent > 0n && { firstRecordRent }) };
+  const networkFees = jobNetworkFees(chain);
+  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
 }
 
 /**

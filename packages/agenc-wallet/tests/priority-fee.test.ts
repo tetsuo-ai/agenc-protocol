@@ -1,0 +1,136 @@
+import { expect, it, vi } from "vitest";
+import {
+  AccountRole, createNoopSigner, getAddressDecoder, getCompiledTransactionMessageDecoder, getTransactionDecoder,
+  type Instruction, type RpcTransport, type TransactionPartialSigner,
+} from "@solana/kit";
+import { COMPUTE_BUDGET_PROGRAM_ADDRESS } from "@tetsuo-ai/marketplace-sdk";
+import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { quoteTransfers } from "../src/worker-jobs.js";
+import type { OpenWork } from "@tetsuo-ai/agenc-worker";
+import { feeQuote } from "../src/priority-fee.js";
+
+const key = (n: number) => getAddressDecoder().decode(new Uint8Array(32).fill(n));
+const payer = key(1), recipient = key(2), guardAccount = key(3);
+const ix: Instruction = { programAddress: SYSTEM_PROGRAM_ADDRESS, accounts: [
+  { address: recipient, role: AccountRole.WRITABLE }, { address: guardAccount, role: AccountRole.READONLY },
+] };
+const guard: Instruction = { programAddress: SYSTEM_PROGRAM_ADDRESS, accounts: [
+  { address: recipient, role: AccountRole.READONLY }, { address: payer, role: AccountRole.WRITABLE_SIGNER },
+] };
+
+function fixture(history: unknown, units: number | null = 80_001, error: unknown = null, configuredFloor?: bigint) {
+  const calls: string[] = [];
+  const pricesFor: unknown[] = [];
+  const budgets: { limit: number; price: bigint }[] = [];
+  const transport: RpcTransport = async ({ payload }) => {
+    const { method, params, id } = payload as { method: string; params: unknown[]; id: string };
+    calls.push(method);
+    let result: unknown;
+    if (method === "simulateTransaction") {
+      expect(params[1]).toMatchObject({ replaceRecentBlockhash: true, sigVerify: false });
+      const tx = getTransactionDecoder().decode(Buffer.from(String(params[0]), "base64"));
+      expect(Object.values(tx.signatures).every(s => s === null)).toBe(true);
+      const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+      if (msg.version !== 0) throw new Error("Expected a v0 simulation.");
+      const [limitIx, priceIx] = msg.instructions;
+      expect([limitIx, priceIx].map(i => msg.staticAccounts[i!.programAddressIndex])).toEqual(
+        [COMPUTE_BUDGET_PROGRAM_ADDRESS, COMPUTE_BUDGET_PROGRAM_ADDRESS]);
+      expect([limitIx!.data![0], priceIx!.data![0]]).toEqual([2, 3]);
+      const limit = Buffer.from(limitIx!.data!).readUInt32LE(1);
+      const price = Buffer.from(priceIx!.data!).readBigUInt64LE(1);
+      budgets.push({ limit, price });
+      const fee = 5_000 + Math.ceil(limit * Number(price) / 1e6);
+      const preBalances = msg.staticAccounts.map(() => 1_000_000);
+      result = { context: { slot: 1 }, value: { unitsConsumed: units, err: error, fee,
+        preBalances, postBalances: preBalances.map((n, i) => i === 0 ? n - fee : n) } };
+    } else if (method === "getRecentPrioritizationFees") {
+      pricesFor.push(params);
+      if (history instanceof Error) throw history;
+      result = history;
+    } else if (method === "getLatestBlockhash") {
+      result = { context: { slot: 1 }, value: { blockhash: key(4), lastValidBlockHeight: 100 } };
+    } else {
+      throw new Error("Unexpected RPC call " + method);
+    }
+    return { jsonrpc: "2.0", id, result } as never;
+  };
+  return { calls, budgets, pricesFor, chain: createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport,
+    ...(configuredFloor !== undefined && { computeUnitPrice: configuredFloor }) }) };
+}
+
+const samples = (...prices: number[]) => prices.map((prioritizationFee, slot) => ({ slot, prioritizationFee }));
+
+it.each([
+  { name: "low", history: samples(0, 0, 5, 600), price: 1_000n, fee: 5_097 },
+  { name: "normal", history: samples(50_000, 10_000, 25_000, 20_000), price: 25_000n, fee: 7_401 },
+  { name: "spiking", history: samples(1e9, 1e9, 1e9), price: 520_822n, fee: 55_000 },
+  { name: "empty", history: [], price: 1_000n, fee: 5_097 },
+  { name: "missing method", history: Error("Method unavailable"), price: 1_000n, fee: 5_097 },
+  { name: "missing fields", history: [null, { slot: 1 }, { slot: 2, prioritizationFee: -1 }], price: 1_000n, fee: 5_097 },
+])("includes the $name fee in the work quote and its payer debit", async ({ history, price, fee }) => {
+  const { chain, pricesFor, budgets } = fixture(history);
+  const simulation = await chain.simulateWork!(payer, ix, [guard]);
+  expect(simulation).toEqual({ fee: String(fee), changes: [{ address: payer, delta: String(-fee) }] });
+  const job = { simulation, worker: payer, claimAccount: recipient, deposit: "0" } as OpenWork;
+  const quote = quoteTransfers(job, "claim", 100);
+  expect(quote.flows.map(row => [row.label, row.amount.lamports])).toEqual([
+    ["Network fee", "5000"], ["Priority fee", String(fee - 5_000)],
+  ]);
+  expect(quote.charge.lamports).toBe(String(fee));
+  expect(budgets).toEqual([{ limit: 1_400_000, price: 0n }, { limit: 96_002, price }]);
+  expect(pricesFor).toEqual([[[payer, recipient].sort()]]);
+  expect(chain.transferFeeLamports).toBe(55_000n);
+});
+
+it("caps a configured price floor during a quiet slot", async () => {
+  const { chain } = fixture(samples(0), 80_001, null, 1_000_000_000n);
+  expect(await chain.quoteFee!(payer, [ix])).toBe(55_000n);
+});
+
+it("uses the latest 20 slots and clamps the compute limit at the cluster maximum", async () => {
+  const history = samples(...Array(40).fill(1e9), ...Array(20).fill(12_000)).reverse();
+  const { chain, budgets } = fixture(history, 1_300_000);
+  expect((await chain.simulateWork!(payer, ix))?.fee).toBe("21800");
+  expect(budgets[1]).toEqual({ limit: 1_400_000, price: 12_000n });
+});
+
+it.each([{ units: null, err: null }, { units: 0, err: null }, { units: 1_400_001, err: null },
+  { units: 80_001, err: { InsufficientFundsForRent: { account_index: 1 } } },
+  { units: 80_001, err: { InstructionError: [2, "InvalidArgument"] } }])(
+  "withholds a send when compute use is unavailable or execution failed (%j)", async ({ units, err }) => {
+    const { chain, calls } = fixture([], units, err);
+    await expect(chain.clientFor(createNoopSigner(payer)).send([guard, ix])).rejects.toThrow(/size this transaction/);
+    expect(calls).toEqual(["simulateTransaction"]);
+  });
+
+it("sizes an all-balance transfer when only the zero-price probe leaves dust", async () => {
+  const { chain } = fixture(samples(25_000), 80_001, { InsufficientFundsForRent: { account_index: 0 } });
+  expect(await chain.quoteFee!(payer, [ix])).toBe(7_401n);
+});
+
+it("builds the quoted wire budget before the blockhash and refuses a changed fee before signing", async () => {
+  const history = samples(25_000);
+  const { chain, calls, pricesFor } = fixture(history);
+  const prices = new Map<string, bigint>();
+  const quote = await feeQuote.run({ prices }, () => chain.simulateWork!(payer, ix, [guard]));
+  const expectedFee = BigInt(quote!.fee);
+  history[0]!.prioritizationFee = 1e9;
+  const inspect = vi.fn<TransactionPartialSigner["signTransactions"]>(async ([tx]) => {
+    const msg = getCompiledTransactionMessageDecoder().decode(tx!.messageBytes);
+    if (msg.version !== 0) throw new Error("Expected v0.");
+    expect(msg.instructions).toHaveLength(4);
+    expect(Buffer.from(msg.instructions[0]!.data!).readUInt32LE(1)).toBe(96_002);
+    expect(Buffer.from(msg.instructions[1]!.data!).readBigUInt64LE(1)).toBe(25_000n);
+    expect(msg.lifetimeToken).toBe(key(4));
+    // Stop at the signing boundary. No private key or broadcast is needed.
+    throw new Error("Wire inspected");
+  });
+  const signer = { address: payer, signTransactions: inspect };
+  await expect(feeQuote.run({ prices, expectedFee }, () => chain.clientFor(signer).send([guard, ix])))
+    .rejects.toThrow("Wire inspected");
+  expect(pricesFor).toHaveLength(1);
+  expect(calls.slice(-2)).toEqual(["simulateTransaction", "getLatestBlockhash"]);
+  await expect(chain.clientFor(signer, { expectedFee }).send([guard, ix])).rejects.toThrow(/network fee changed/);
+  expect(inspect).toHaveBeenCalledTimes(1);
+  expect(calls.filter(method => method === "getLatestBlockhash")).toHaveLength(1);
+});

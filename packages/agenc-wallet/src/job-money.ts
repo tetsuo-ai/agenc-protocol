@@ -1,17 +1,21 @@
 // Use the decimal values that crossed the RPC boundary. Binary floating point
 // can buy an extra lamport at a ceiling, even when both inputs look integral.
-import { APPROVAL_FEE_LAMPORTS } from "./approval.js";
+import type { Chain } from "./chain.js";
+import { APPROVAL_FEE_LAMPORTS, BASE_FEE_LAMPORTS } from "./network-fee.js";
+import { approvalFeeLimit } from "./approval.js";
 import { WalletError } from "./errors.js";
 import { childHolds } from "./child-hire-store.js";
 import type { AgentRecord } from "./store.js";
 
 export type JobDeposits = { total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
-  firstRecordRent?: bigint };
-export function jobNetworkFees(transactionFee: bigint): bigint {
+  firstRecordRent?: bigint; moderationFee?: bigint };
+const SINGLE_SIGNATURE_STEPS = 4n;
+export const JOB_BASE_FEES = SINGLE_SIGNATURE_STEPS * BASE_FEE_LAMPORTS + APPROVAL_FEE_LAMPORTS;
+export function jobNetworkFees(chain: Chain): bigint {
   // Create, pin, pay or cancel, then tidy. Moderation supplies a separate
-  // fixed two-signature transaction whose instructions the wallet validates.
-  return 4n * transactionFee + APPROVAL_FEE_LAMPORTS;
+  // two-signature transaction whose instructions the wallet validates.
+  return SINGLE_SIGNATURE_STEPS * chain.transferFeeLamports + approvalFeeLimit(chain);
 }
 
 function ratio(value: number): [bigint, bigint] {

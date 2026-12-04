@@ -1,7 +1,7 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
 import { contestPage } from "./contest-page.js";
-import { fractionalQuoteUsd } from "./job-money.js";
+import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
 import { formatMoney, formatUsd, formatWait } from "./client/format.js";
 import type {
@@ -470,7 +470,11 @@ export function approvalView(
       amount: quotedMoney(BigInt(approval.priceLamports) * BigInt(approval.protocolFeeBps) / 10_000n),
     } }),
     ...(approval.maxPriceCents !== undefined && { maxPriceCents: approval.maxPriceCents }),
+    ...(approval.moderationFee !== undefined && { moderationFee: quotedMoney(approval.moderationFee) }),
     ...(approval.networkFees !== undefined && { networkFees: quotedMoney(approval.networkFees) }),
+    ...(approval.networkFees !== undefined && BigInt(approval.networkFees) > JOB_BASE_FEES && {
+      maximumPriorityFees: quotedMoney(BigInt(approval.networkFees) - JOB_BASE_FEES),
+    }),
     ...(approval.retainedRent !== undefined && { retainedRent: quotedMoney(approval.retainedRent) }),
     ...(approval.cancellationRent !== undefined && { cancellationRent: quotedMoney(approval.cancellationRent) }),
     ...(approval.firstRecordRent !== undefined && { firstRecordRent: quotedMoney(approval.firstRecordRent) }),

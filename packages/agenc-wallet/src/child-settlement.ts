@@ -18,10 +18,11 @@ export interface ChildSettlementAttempt extends PendingListingSend {
 }
 export function remainingChildFees(child: ChildHireRecord) {
   const fees = BigInt(child.view.quote.networkFees?.lamports ?? "0");
+  const moderation = BigInt(child.view.quote.moderationFee?.lamports ?? APPROVAL_FEE_LAMPORTS);
   // Earlier quotes reserved three ordinary review fees, alongside record rent.
   const cap = BigInt(
     child.maximumReviewFees ??
-      (fees > APPROVAL_FEE_LAMPORTS ? ((fees - APPROVAL_FEE_LAMPORTS) / 4n) * 3n : 0n),
+      (fees > moderation ? ((fees - moderation) / 4n) * 3n : 0n),
   );
   return cap - BigInt(child.reviewFeesSpent ?? child.reviewSpent ?? "0");
 }
