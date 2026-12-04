@@ -314,6 +314,7 @@ export type WorkerContext = {
    */
   checkTextRevision?: (delivery:{previous:{proofHashHex:string;resultData:Uint8Array}} | {output:Buffer}) => Promise<void>;
   chosenRoomCurrent?: () => boolean;
+  assertNewClaimsOpen?: () => void;
   admissionGeneration?: () => string;
   executorIdentity?: () => string;
   localExecutorReady?: () => boolean;
@@ -2598,6 +2599,7 @@ export async function processCandidate(
     // The budget was priced at this rate: signing at another one is a different offer.
     const pricedGeneration = budget !== undefined ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) : undefined;
     assertAdmission = () => {
+      ctx.assertNewClaimsOpen?.();
       options.signal?.throwIfAborted();
       ctx.signal?.throwIfAborted();
       if ((ctx.admissionGeneration?.() ?? "configured") !== generation ||

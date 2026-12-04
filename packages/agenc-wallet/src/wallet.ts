@@ -1,3 +1,4 @@
+import { assertNewClaimsOpen, watchPaidClaims } from "./update-handover.js";
 import { fileCorrectionAllowed } from "./service-usage.js";
 import { publishTaskReview } from "./task-review-publication.js";
 import { reviewBytes, type SignedTaskReview, type TaskReview } from "./client/task-review.js";
@@ -913,6 +914,7 @@ export class AgencWallet {
       services: config.services,
       // The wallet's own RoomWork gives a private job's room B's scoped session and the durable resume.
       options: { ...(config.earn ?? { executor: null }),
+        ...(config.chain.network === "mainnet" && { assertNewClaimsOpen: () => assertNewClaimsOpen(config.dataDir) }),
         roomWork: config.earn?.roomWork ?? (agentId => walletRoomWork({
           session: task => this.#roomSession(agentId, task), clusterTime:()=>this.#chain.clusterTime(),
           stateDir: path.join(config.dataDir, "earn", "room-work", agentId),
@@ -940,6 +942,7 @@ export class AgencWallet {
       secret: config.unlockSecret,
     });
     const releaseLock = acquireServiceLock(config.dataDir);
+    let unwatch: (() => void) | undefined;
     try {
       if (!vault.has(MAIN_KEY)) await vault.create(MAIN_KEY);
       const store = StateStore.open(path.join(config.dataDir, "state.json"), (config.now ?? Date.now)());
@@ -953,12 +956,15 @@ export class AgencWallet {
           }
         });
       }
-      const wallet = new AgencWallet(config, vault, store, releaseLock);
+      unwatch = config.chain.network === "mainnet"
+        ? watchPaidClaims(config.dataDir, Object.keys(store.state.agents)) : undefined;
+      const wallet = new AgencWallet(config, vault, store, () => { unwatch?.(); releaseLock(); });
       for (const agent of Object.values(store.state.agents)) {
         wallet.#backgroundWork(wallet.#resumeEarning(agent.id));
       }
       return wallet;
     } catch (error) {
+      unwatch?.();
       releaseLock();
       throw error;
     }

@@ -3223,6 +3223,27 @@ describe("selling preflight", () => {
     expect(loadState(result.stateDir).openClaim).toBeNull();
   });
 
+  it.each(["sign", "send"])("checks an update hold at the final %s boundary", async stage => {
+    let closed = false;
+    let reached = false;
+    let sent = false;
+    await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() },
+      async () => {}, ctx => {
+        ctx.assertNewClaimsOpen = () => { if (closed) throw new Error("Market is stopping for the update."); };
+        ctx.client = { claimTaskWithJobSpec: async (_input: unknown, opts: {assertAuthorized: (stage: string, sig?: string) => void}) => {
+          expect(loadState(ctx.stateDir).openClaim?.phase).toBe("claiming");
+          reached = true;
+          closed = stage === "sign";
+          opts.assertAuthorized("sign");
+          closed = true;
+          opts.assertAuthorized("send", "fixture-signature");
+          sent = true;
+        } } as unknown as MarketplaceClient;
+      });
+    expect(reached).toBe(true);
+    expect(sent).toBe(false);
+  });
+
   it("rechecks the verified admission after funding and before the claim journal", async () => {
     const check = vi.fn(() => { throw new Error("The selected room changed."); });
     const ready = vi.fn(async (_input: Parameters<NonNullable<WorkerContext["checkExecutionReady"]>>[0]) => check);

@@ -50,6 +50,7 @@ import { listenForUnlock } from "./unlock-server.js";
 import { withAgentExecutors } from "./agent-executors.js";
 import { unlockServerKeyFile } from "./client/unlock.js";
 import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
+import { savedClaimStatus } from "./update-handover.js";
 import { AgencWallet } from "./wallet.js";
 
 const USAGE = `agenc-wallet — a wallet an agent can use but cannot drain
@@ -58,6 +59,7 @@ USAGE
   agenc-wallet init   [--data-dir <dir>]
   agenc-wallet serve  [--data-dir <dir>] [--socket <path>] [--network <name>] [--rpc-url <url>]
                       [--unlock-socket <path>]
+  agenc-wallet update-status --data-dir <dir>
   agenc-wallet status [--data-dir <dir>] [--socket <path>]
   agenc-wallet restore --file <backup> [--data-dir <dir>] [--network <name>]
 
@@ -525,6 +527,11 @@ async function main(): Promise<number> {
   if (values.help === true || command === undefined) {
     process.stdout.write(USAGE);
     return values.help === true ? 0 : 2;
+  }
+  if (command === "update-status") {
+    if (!values["data-dir"]) return 2;
+    process.stdout.write(savedClaimStatus(path.resolve(values["data-dir"], "mainnet")) + "\n");
+    return 0;
   }
   if (command === "init") return init(values);
   if (command === "public-discovery") return (await import("./public-discovery.js")).servePublicCatalog();

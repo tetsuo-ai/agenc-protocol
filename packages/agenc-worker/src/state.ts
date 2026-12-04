@@ -1193,6 +1193,16 @@ function archiveJobEvidence(stateDir: string, state: WorkerState): void {
   }
 }
 
+/** A wallet can fence the first claim write and publish completion only after fsync. */
+type BeforeWorkerSave = (agent: string, next: WorkerState) => () => void;
+const observers = new Map<string, BeforeWorkerSave>();
+
+export function observeWorkerSaves(root: string, before: BeforeWorkerSave): () => void {
+  if (observers.has(root)) throw new Error("Worker journals are already observed.");
+  observers.set(root, before);
+  return () => { observers.delete(root); };
+}
+
 /** Persist validated state atomically and durably. */
 export function saveState(stateDir: string, state: WorkerState): void {
   const validated = currentState(state);
@@ -1232,8 +1242,10 @@ export function saveState(stateDir: string, state: WorkerState): void {
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
+    const committed = observers.get(path.dirname(stateDir))?.(path.basename(stateDir), validated);
     renameSync(tmp, target);
     fsyncSync(directoryFd);
+    committed?.();
   } catch (error) {
     if (fd !== null) closeSync(fd);
     try {

@@ -140,6 +140,7 @@ export {
   FAILED_JOB_RETENTION,
   hexToBytes,
   loadState,
+  observeWorkerSaves,
   pendingOwnerClaim,
   readJobEvidence,
   MAX_FAILURE_REASON_CHARS,
