@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
-import { assertTaskClaimGeneration } from "./claim-generation.js";
+import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
 import { parseJobBrief } from "./job-brief.js";
@@ -209,7 +209,8 @@ export type WorkerContext = {
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
-  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
+  /** A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24). */
+  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
   roomWork?: RoomWork;
   /** Chain facts that let a saved signed operation be resent while valid, or replaced once it can never land. */
   operationLifetime?: {
@@ -1619,6 +1620,21 @@ export function clearWorkerPause(stateDir: string): boolean {
   }
 }
 
+/**
+ * A chosen Submit's delivery on chain (0.1.24): pending, accepted, or already
+ * sent back for changes after it landed. The count rules out an earlier round.
+ */
+function isMatchingDeliveredSubmission(
+  submission: TaskSubmission,
+  intent: SubmissionIntent,
+  priorRevisionSubmissionCount?: number,
+): boolean {
+  return (
+    submission.status !== SubmissionStatus.Idle &&
+    submissionMatchesIntent(submission, intent, priorRevisionSubmissionCount)
+  );
+}
+
 /** Pending/accepted means the submission transaction definitively landed. */
 function isLandedSubmission(submission: TaskSubmission): boolean {
   return (
@@ -2850,12 +2866,40 @@ export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
 }
 
 /**
+ * Whether the buyer already accepted this Submit's delivery (review of 0.1.24).
+ * Acceptance closes the claim and the delivery's accounts, and a status read
+ * past the blockhash can say nothing of the send. A single-worker job still
+ * tells it: completed on this claim (its claim generation) with this
+ * delivery's result. A contest or a collaborative job never says whose
+ * delivery it took, so nothing is inferred there. Null when the job cannot be
+ * read: no evidence.
+ */
+async function acceptedDelivery(
+  ctx: WorkerContext,
+  task: Address,
+  receipt: NonNullable<OpenClaim["chosenAttempt"]>,
+): Promise<boolean | null> {
+  if (receipt.delivery === undefined || receipt.claimGeneration === undefined) return false;
+  try {
+    const read = await readTaskAccount(ctx, task);
+    return read.kind === "task" && read.task.taskType === TaskType.Exclusive && read.task.maxWorkers === 1 &&
+      read.task.status === TaskStatus.Completed && taskClaimGeneration(read.task) === receipt.claimGeneration &&
+      Buffer.from(read.task.result).equals(Buffer.from(resultDataFromHashHex(receipt.delivery.resultHashHex)));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * A chosen Submit or Give back's one signed attempt, settled from what the
  * network says of it, as reconciliation always has: landed is recorded as a
  * confirmed send is (the delivery, or the job given back), failed or expired
  * clears the attempt so the step can be offered again, and pending keeps it.
- * A delivery whose submission the chain holds landed, whatever a status read
- * missed. Never signs.
+ * A delivery the chain holds landed, whatever a status read missed or could
+ * not read. A Give back is settled from its status only: a claim that is not
+ * seen can be one a lagging read misses (review of 0.1.24). `confirmed`: the
+ * signature the network just confirmed for this send, landed with no second
+ * read (review of 0.1.24). Never signs.
  */
 async function settleChosenAttempt(
   ctx: WorkerContext,
@@ -2863,12 +2907,24 @@ async function settleChosenAttempt(
   marker: OpenClaim,
   decodedTask: Task | null,
   submission: OnChainSubmission | null,
+  confirmed?: string,
 ): Promise<{ outcome: ChosenSendOutcome; result: ProcessOutcome | null }> {
   const task = marker.task as Address;
   const receipt = marker.chosenAttempt!;
-  let outcome = await ctx.chosenOutcome?.(receipt);
-  if (outcome === "expired" && receipt.delivery && submission !== null &&
-      isMatchingLandedSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  // A status that cannot be read (a 429) is no answer, and what the step changed on chain still is (review of 0.1.24).
+  let outcome: Awaited<ReturnType<NonNullable<WorkerContext["chosenOutcome"]>>> | undefined;
+  if (confirmed === receipt.signature) outcome = "landed";
+  else try { outcome = await ctx.chosenOutcome?.(receipt); } catch { outcome = undefined; }
+  // Also while its status still says pending or cannot be read, and for a delivery the buyer already sent back for
+  // changes (review of 0.1.24).
+  if (outcome !== "landed" && outcome !== "failed" && receipt.delivery && submission !== null &&
+      isMatchingDeliveredSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  // Before an expiry clears a Submit and its delivery: one the buyer already accepted landed, and its payout is
+  // tracked; a read that fails keeps it pending (review of 0.1.24).
+  if (outcome === "expired" && receipt.delivery) {
+    const accepted = await acceptedDelivery(ctx, task, receipt);
+    if (accepted !== false) outcome = accepted ? "landed" : "pending";
+  }
   if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
   if (outcome === "landed") {
     if (receipt.delivery) {
@@ -2953,7 +3009,9 @@ export async function settleChosenSend(
   if (send.action === "claim") {
     return { ...step, outcome: await settleChosenClaim(ctx, agent, state, marker, await readClaim(ctx, agent, task)) };
   }
-  const [decodedTask, submission] = await Promise.all([readTask(ctx, task), readSubmission(ctx, agent, task)]);
+  // A read that fails is no evidence, and the status is still read (review of 0.1.24: a 429 here ended the check).
+  const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
+    readSubmission(ctx, agent, task).catch(() => null)]);
   return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).outcome };
 }
 
@@ -2965,6 +3023,8 @@ export async function settleChosenSend(
 export async function resumeOpenClaim(
   ctx: WorkerContext,
   agent: WorkerAgent,
+  /** The signature of a chosen step the network just confirmed (see `settleChosenAttempt`). */
+  confirmed?: string,
 ): Promise<ProcessOutcome | null> {
   const state = loadState(ctx.stateDir);
   if (state.openClaim === null) {
@@ -2986,16 +3046,18 @@ export async function resumeOpenClaim(
   }
   let marker = state.openClaim;
   const task = marker.task as Address;
+  // A chosen action gets exactly one signed attempt. Reconciliation never signs. A read that fails is no evidence,
+  // and its status is still read (review of 0.1.24: restart's reads could end it first).
+  if (marker.chosen && marker.chosenAttempt) {
+    const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
+      readSubmission(ctx, agent, task).catch(() => null)]);
+    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
+  }
   const [claim, decodedTask, submission] = await Promise.all([
     readClaim(ctx, agent, task),
     readTask(ctx, task),
     readSubmission(ctx, agent, task),
   ]);
-
-  // A chosen action gets exactly one signed attempt. Reconciliation never signs.
-  if (marker.chosen && marker.chosenAttempt) {
-    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).result;
-  }
 
   if (marker.chosen && marker.releaseRequestedAt && !ctx.dryRun) {
     if (!claim && !submission) {

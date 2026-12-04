@@ -8,10 +8,10 @@ import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // intent before and outcome after, which is what makes the whole purchase
 // resumable after a crash without ever paying twice: a task address is fixed
 // by (buyer, random task id), and the program creates it at most once.
-import { claimGeneration, decisionAssertions, hireCostAssertions, laterRentWithinApproval, recordCostGuards, type BoundDelivery } from "./money-assertions.js";
+import { claimGeneration, decisionAssertions, hireCostAssertions, laterRentWithinApproval, readHireRent, recordCostGuards, type BoundDelivery } from "./money-assertions.js";
 import { reviewMemo } from "./review-memo.js";
 import { withListingOperation } from "./transport-scope.js";
-import { address, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionPartialSigner, type TransactionSigner } from "@solana/kit";
+import { address, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgentStatus,
@@ -1069,32 +1069,20 @@ async function sendBuyerDecision(
 ) {
   const [claim] = await findClaimPda({ task, bidder: provider });
   const [submission] = await findTaskSubmissionPda({ claim });
-  const account = await readTask(chain, task);
+  // The delivery is read again here, after uploads and quotes, and before the decision's blockhash is read: no
+  // longer in the signer (0.1.24), where these reads aged the blockhash (a turn-down on mainnet, 2026-12-03, never
+  // landed). A scope's own last checks (an automatic change request's) run after these reads, then the blockhash.
+  // The signed guards still refuse, on chain, a delivery that changes after this read.
+  const [current, account] = await Promise.all([readSubmission(chain, task, provider).then(found => found?.account), readTask(chain, task)]);
   if (!account) throw new WalletError("NOT_FOUND", "That job no longer exists.");
+  if (!current || claimGeneration(account) !== expected.claimGeneration || current.claim !== claim || current.worker !== provider || current.status !== SubmissionStatus.Submitted ||
+      current.submissionCount !== expected.submissionCount || values.bytesToHex(Uint8Array.from(current.proofHash)) !== expected.deliveryHash) {
+    throw new WalletError("NOT_ALLOWED", "The delivery changed before signing. Open the new delivery and review it again.");
+  }
   // Cost checks come first. The receipt reader expects the three decision
   // guards immediately before the memo.
   const guards = [...costGuards, ...decisionAssertions(task, account, submission, expected)];
-  let refusal: WalletError | undefined;
-  // The SDK obtains a fresh lifetime and assembles the message before calling
-  // this signer. Keep the claim read here, after uploads, quotes and RPC setup.
-  const signer: TransactionPartialSigner = {
-    address: payer.address,
-    async signTransactions(transactions, config) {
-      const [current, now] = await Promise.all([readSubmission(chain, task, provider).then(found => found?.account), readTask(chain, task)]);
-      if (!current || !now || claimGeneration(now) !== expected.claimGeneration || current.claim !== claim || current.worker !== provider || current.status !== SubmissionStatus.Submitted ||
-          current.submissionCount !== expected.submissionCount || values.bytesToHex(Uint8Array.from(current.proofHash)) !== expected.deliveryHash) {
-        refusal = new WalletError("NOT_ALLOWED", "The delivery changed before signing. Open the new delivery and review it again.");
-        throw refusal;
-      }
-      return payer.signTransactions(transactions, config);
-    },
-  };
-  try {
-    return await chain.clientFor(signer, { review: true }).send([...guards, reviewMemo(action, claim, expected), ix], { maxRetries: 0 });
-  } catch (error) {
-    // The SDK wraps errors raised by a signer.
-    throw refusal ?? error;
-  }
+  return chain.clientFor(payer, { review: true }).send([...guards, reviewMemo(action, claim, expected), ix], { maxRetries: 0 });
 }
 
 /** Accept the delivery: releases the held price to the provider. */
@@ -1290,6 +1278,22 @@ export async function sendFrozenExpiry(
   return { signature: result.signature, paidProvider: turnDown.expiryDue === "pays_provider" };
 }
 
+/**
+ * What the dispute's bond account costs at send time, priced from the Rent bytes the transaction then asserts
+ * (0.1.24, as a turn-down's records are): a Rent change before it lands fails the transaction instead of costing
+ * more than was read. Lamports already sitting at the bond's address are asserted too, as they lower the cost.
+ */
+export async function disputeCost(chain: Chain, task: Address): Promise<{ lamports: bigint; guards: Instruction[] }> {
+  const [rent, bond] = await Promise.all([readHireRent(chain), facade.findRejectionDisputeBondPda(task)]);
+  const account = await chain.readRawAccount(bond);
+  const minimum = rent.minimumBalance(getDisputeBondSize());
+  const guards: Instruction[] = [lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(rent.hex, "hex"))];
+  if (account && (account.data.length || account.owner !== "11111111111111111111111111111111")) return { lamports: minimum, guards };
+  const held = account?.lamports ?? 0n;
+  if (held > 0n) guards.push(lighthouse.assertLamportsAtLeast(bond, held));
+  return { lamports: minimum > held ? minimum - held : 0n, guards };
+}
+
 export async function disputeDeposit(chain: Chain, task: Address): Promise<bigint> {
   const [rent, account] = await Promise.all([
     chain.getMinimumBalanceForRentExemption(getDisputeBondSize()),
@@ -1315,6 +1319,8 @@ export async function sendDisputeTurnDown(
   providerAgent: Address,
   words: AmountWords = SOL_AMOUNT_WORDS,
   evidence?: { hash: Uint8Array; uri: string },
+  /** The total the person approved (the quote's bond, deposit and fee). A higher current cost is refused. */
+  approvedLamports?: bigint,
 ): Promise<{ signature: string; bondLamports: bigint; depositLamports: bigint }> {
   await chain.assertSigningRevision?.();
   const account = await readTask(chain, task);
@@ -1339,8 +1345,14 @@ export async function sendDisputeTurnDown(
   if (submission === null) {
     throw new WalletError("NOT_FOUND", "The turned-down delivery could not be found.");
   }
-  const bondRent = await disputeDeposit(chain, task);
+  const cost = await disputeCost(chain, task);
+  const bondRent = cost.lamports;
   const needed = turnDown.bondLamports + bondRent + chain.transferFeeLamports;
+  // Never more than the approved quote (0.1.24): the deposit is read again here, and the Rent it was priced at is
+  // asserted in the transaction.
+  if (approvedLamports !== undefined && needed > approvedLamports) {
+    throw new WalletError("PRICE_CHANGED", "This now costs more than you approved. Open the job and review it again.");
+  }
   const balance = await chain.getBalance(provider.address);
   if (balance < needed) {
     throw new WalletError(
@@ -1350,6 +1362,7 @@ export async function sendDisputeTurnDown(
   }
   const client = chain.clientFor(provider);
   const result = await client.send([
+    ...cost.guards,
     await facade.disputeRejection({
       task,
       worker: providerAgent,

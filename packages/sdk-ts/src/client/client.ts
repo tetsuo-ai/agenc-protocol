@@ -34,7 +34,11 @@ import {
   type TransactionSigner,
 } from "@solana/kit";
 import * as facade from "../facade/index.js";
-import { admittedSigners } from "./admitted-signers.js";
+import {
+  admittedSigners,
+  signerChecksBeforeBlockhash,
+  type BlockhashFreeChecks,
+} from "./admitted-signers.js";
 import {
   getSetComputeUnitLimitInstruction,
   getSetComputeUnitPriceInstruction,
@@ -48,6 +52,7 @@ import {
 import {
   createRpcTransport,
   isRetrySafePreBroadcastFailure,
+  type LatestBlockhash,
   type RpcTransportRpc,
   type RpcTransportSubscriptions,
   type SignedTransaction,
@@ -76,6 +81,15 @@ export const DEFAULT_COMMITMENT: Commitment = "confirmed";
 
 const MAX_ADDRESS_LOOKUP_TABLES_PER_SEND = 16;
 const MAX_ADDRESSES_PER_LOOKUP_TABLE = 256;
+
+/**
+ * The lifetime of the message a signer checks before the blockhash is read
+ * (see `signerChecksBeforeBlockhash`). That message is never signed or sent.
+ */
+const PLACEHOLDER_LIFETIME: LatestBlockhash = Object.freeze({
+  blockhash: "11111111111111111111111111111111" as LatestBlockhash["blockhash"],
+  lastValidBlockHeight: 0n,
+});
 
 function snapshotLookupTableAddresses(
   value: readonly Address[],
@@ -851,21 +865,38 @@ export function createMarketplaceClient(
       // these hydrate with `signature: null`.
       let signedTransaction: SignedTransaction;
       try {
-        const latestBlockhash = await transport.getLatestBlockhash();
-        const uncompressedMessage = pipe(
-          createTransactionMessage({ version: 0 }),
-          (m) => setTransactionMessageFeePayerSigner(signer, m),
-          (m) =>
-            setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
-          (m) => appendTransactionMessageInstructions(allInstructions, m),
-        );
-        const message =
-          lookupTables === undefined
-            ? uncompressedMessage
+        const build = (lifetime: LatestBlockhash) => {
+          const uncompressed = pipe(
+            createTransactionMessage({ version: 0 }),
+            (m) => setTransactionMessageFeePayerSigner(signer, m),
+            (m) => setTransactionMessageLifetimeUsingBlockhash(lifetime, m),
+            (m) => appendTransactionMessageInstructions(allInstructions, m),
+          );
+          return lookupTables === undefined
+            ? uncompressed
             : compressTransactionMessageUsingAddressLookupTables(
-                uncompressedMessage,
+                uncompressed,
                 lookupTables,
               );
+        };
+        // Checks a signer makes against the chain run on the same message with
+        // a placeholder lifetime, before the blockhash is read, so their reads
+        // never age it (see `signerChecksBeforeBlockhash`).
+        const placeholder = build(PLACEHOLDER_LIFETIME);
+        const checking = getSignersFromTransactionMessage(placeholder).filter(
+          (candidate) =>
+            typeof (candidate as Partial<BlockhashFreeChecks>)[
+              signerChecksBeforeBlockhash
+            ] === "function",
+        ) as unknown as BlockhashFreeChecks[];
+        if (checking.length > 0) {
+          const provisional = compileTransaction(placeholder);
+          for (const candidate of checking) {
+            await candidate[signerChecksBeforeBlockhash](provisional);
+          }
+        }
+        const latestBlockhash = await transport.getLatestBlockhash();
+        const message = build(latestBlockhash);
         // Reject an impossible wire before invoking any wallet capability. The
         // v0 compiler accounts for signatures, compact lengths, and lookup-table
         // references exactly; legacy/v0 transactions are capped at 1,232 bytes.

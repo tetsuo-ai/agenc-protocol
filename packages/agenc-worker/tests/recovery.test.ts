@@ -3679,3 +3679,50 @@ it("requires a successful room probe in a picker dry run",async()=>{
   expect(check).toHaveBeenCalled();
   expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
 });
+
+// Review of 0.1.24: a Submit whose reply was lost and whose status is gone past its blockhash, settled after the
+// buyer took a delivery. Only a single-worker job says it was this claim's (its claim generation) and this delivery.
+describe("a chosen Submit with no status left once the job is completed", () => {
+  const resultBytes = Buffer.from("identical output");
+  const resultHashHex = sha256Hex(resultBytes);
+  const generation = (value: bigint) => {
+    const reserved = new Uint8Array(16);
+    Buffer.from(reserved.buffer).writeBigUInt64LE(value, 3);
+    return reserved;
+  };
+  async function settle(overrides: Partial<TaskArgs>) {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-accepted-chosen-"));
+    const state = emptyState();
+    state.openClaim = {
+      task: TASK, claimedAt: "2000-01-01T00:00:00.000Z", phase: "executed", chosen: true,
+      execution: { resultBytesBase64: resultBytes.toString("base64"), resultHashHex, rewardAmount: REWARD.toString(), executedAt: "2026-12-03T00:00:00.000Z" },
+      chosenAttempt: { signature: "5".repeat(88), lastValidBlockHeight: "100", claimGeneration: "7",
+        delivery: { resultUri: `agenc://result/sha256/${resultHashHex}`, resultHashHex, rewardAmount: REWARD.toString(), preparedAt: "2026-12-03T00:00:00.000Z" } },
+    };
+    saveState(stateDir, state);
+    // The claim and the delivery's accounts are closed: neither is read any more.
+    const accounts = new Map<Address, Uint8Array>([[TASK, taskData(TaskStatus.Completed, {
+      completions: 1, result: resultDataFromHashHex(resultHashHex), reserved: generation(7n), ...overrides })]]);
+    const ctx: WorkerContext = { ...context(stateDir, accounts, {}, []), chosenOutcome: async () => "expired" };
+    await resumeOpenClaim(ctx, agent);
+    return loadState(stateDir);
+  }
+
+  it("counts a single-worker job completed on this claim with this delivery as landed", async () => {
+    const after = await settle({});
+    expect(after.submissions.map(row => row.resultHashHex)).toEqual([resultHashHex]);
+    expect(after.openClaim).toBeNull();
+  });
+
+  it("never counts a contest another entrant won with identical output as landed", async () => {
+    const after = await settle({ taskType: TaskType.Competitive, maxWorkers: 3 });
+    expect(after.submissions).toEqual([]);
+    expect(after.openClaim?.chosenAttempt).toBeUndefined();
+  });
+
+  it("never counts a single-worker job completed on a later claim as landed", async () => {
+    const after = await settle({ reserved: generation(8n) });
+    expect(after.submissions).toEqual([]);
+    expect(after.openClaim?.chosenAttempt).toBeUndefined();
+  });
+});

@@ -173,6 +173,22 @@ export interface RpcTransportConfig {
   pollIntervalMs?: number;
   /** Maximum time (ms) to wait for confirmation on the polling path. Defaults to 60_000. */
   timeoutMs?: number;
+  /**
+   * Polling path only. While the cluster has not seen the signature and its
+   * blockhash is still valid, hand the same signed bytes to the RPC again
+   * this often (ms), without a preflight. They carry the same signature, so
+   * the transaction still lands at most once, and a copy that a node or a
+   * leader dropped gets another chance before its blockhash runs out. Each
+   * copy passes the same `beforeSend` admission as the first; once that
+   * refuses, no more copies are sent. Copies are best effort: one at a time,
+   * never awaited by the confirmation polls, each sent halfway between two
+   * polls (a rate-limited connection has a free turn again by then), each
+   * request abandoned after the interval or the confirmation deadline,
+   * whichever comes first, and a copy that fails is not an error (the first
+   * one is already out). Unset: never (the RPC node's own retry policy
+   * applies).
+   */
+  rebroadcastIntervalMs?: number;
 }
 
 const COMMITMENT_RANK: Record<string, number> = {
@@ -447,7 +463,8 @@ function guardSendTransactionConstruction(
  * commitment is reached, the blockhash expires (detected via `getEpochInfo`
  * block height vs the transaction's `lastValidBlockHeight` — surfaced as a
  * kit `SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED` so the client retry path engages),
- * or the timeout elapses.
+ * or the timeout elapses. With `rebroadcastIntervalMs` it also hands the same
+ * signed bytes to the RPC again while they are unseen and still valid.
  *
  * Expiry-vs-landed race: before reporting `BLOCK_HEIGHT_EXCEEDED`, the polling
  * path re-polls the signature status a couple more times — the transaction may
@@ -482,6 +499,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
     commitment = "confirmed",
     pollIntervalMs = 1_000,
     timeoutMs = 60_000,
+    rebroadcastIntervalMs,
   } = config;
 
   async function getLatestBlockhash(): Promise<LatestBlockhash> {
@@ -636,6 +654,45 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
 
       const { lastValidBlockHeight } = signedTx.lifetimeConstraint;
       const deadline = Date.now() + timeoutMs;
+      // The same bytes again while they are unseen and still valid (see
+      // `rebroadcastIntervalMs`). Never a new signature: at most one lands.
+      const copyEveryMs = rebroadcastIntervalMs ?? 0;
+      let copies = copyEveryMs > 0;
+      let copiedAt = Date.now();
+      let copying = false;
+      // A copy is due: it goes halfway through the wait before the next poll,
+      // not right after the height read, so a limited connection whose one
+      // free turn that read just took has given one back by then.
+      let copyDue = false;
+      // Best effort: never awaited by the polls, one at a time, and given up
+      // after the interval or the confirmation deadline, whichever is sooner.
+      const sendCopy = () => {
+        const wait = Math.min(copyEveryMs, deadline - Date.now());
+        if (copying || wait <= 0) return;
+        try {
+          beforeSend?.();
+        } catch {
+          copies = false;
+          return;
+        }
+        copying = true;
+        let request: Promise<unknown>;
+        try {
+          request = rpc
+            .sendTransaction(wireTransaction, {
+              encoding: "base64",
+              skipPreflight: true,
+            })
+            .send({ abortSignal: AbortSignal.timeout(wait) });
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        // The first copy is already out; confirmation goes on regardless.
+        void request.then(
+          () => { copying = false; },
+          () => { copying = false; },
+        );
+      };
       try {
         for (;;) {
           let status = await pollStatus();
@@ -643,6 +700,13 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
             // Not seen by the cluster yet — check whether the blockhash
             // lifetime is over.
             const epochInfo = await rpc.getEpochInfo({ commitment }).send();
+            if (
+              copies &&
+              epochInfo.blockHeight <= lastValidBlockHeight &&
+              Date.now() - copiedAt >= copyEveryMs
+            ) {
+              copyDue = true;
+            }
             if (epochInfo.blockHeight > lastValidBlockHeight) {
               // The height view says expired, but the status view may simply
               // lag it: the transaction can have landed in a block
@@ -678,7 +742,16 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
               `Transaction ${signature} was not confirmed to "${commitment}" within ${timeoutMs}ms`,
             );
           }
-          await sleep(pollIntervalMs);
+          if (copyDue) {
+            copyDue = false;
+            const half = Math.floor(pollIntervalMs / 2);
+            await sleep(half);
+            copiedAt = Date.now();
+            sendCopy();
+            await sleep(pollIntervalMs - half);
+          } else {
+            await sleep(pollIntervalMs);
+          }
         }
       } catch (error) {
         // Anything thrown after submission (real on-chain failure, expiry,

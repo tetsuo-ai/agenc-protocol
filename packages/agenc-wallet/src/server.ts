@@ -23,7 +23,8 @@ import {
   type WalletMethod,
 } from "./client/protocol.js";
 import { createLineReader, WalletClientError, type WalletClient } from "./client/socket-client.js";
-import { describeError, toWalletErrorShape, WalletError } from "./errors.js";
+import { toWalletErrorShape, WalletError } from "./errors.js";
+import { describeSendFailure } from "./send-refusal.js";
 import type { AgencWallet } from "./wallet.js";
 
 import { AssignedRooms } from "./assigned-room.js";
@@ -640,8 +641,9 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             ) => Promise<unknown>;
             respond({ id: request.id, ok: true, result: await handler(params, activeSession) });
           } catch (error) {
-            if (!(error instanceof WalletError)) log(`${method}: ${describeError(error)}`);
-            else if (error.cause !== undefined) log(`${method}: ${describeError(error)}`);
+            // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
+            // buyer decision or worker step says why. Never an error's own words, which can carry a credential.
+            if (!(error instanceof WalletError) || error.cause !== undefined) log(`${method}: ${describeSendFailure(error)}`);
             respond({ id: request.id, ok: false, error: toWalletErrorShape(error) });
           } finally {
             inFlight -= 1;

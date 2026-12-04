@@ -83,7 +83,12 @@ export type OpenClaim = {
   /** An owner release was sent or may have been sent. Hold work until reconciled. */
   releaseRequestedAt?: string;
   ownerDecision?: true;
-  chosenAttempt?: { signature: string; lastValidBlockHeight: string; cleanup?: true; delivery?: SubmissionIntent };
+  /**
+   * A chosen Submit or Give back's signed attempt. `signedTransaction` (0.1.24): its exact bytes, saved before
+   * dispatch. `claimGeneration` (0.1.24): a Submit's claim, by the job's claim generation when it was quoted.
+   */
+  chosenAttempt?: { signature: string; lastValidBlockHeight: string; cleanup?: true; delivery?: SubmissionIntent; signedTransaction?: string;
+    claimGeneration?: string };
   /** A selected claim holds the room output for owner approval. */
   chosen?: true;
   jobEvidence?: JobEvidence;
@@ -298,6 +303,14 @@ function decimal(value: unknown, label: string): string {
   return parsed;
 }
 
+/** A signed wire transaction, canonical base64 of at most a transaction's 1,232 bytes. */
+function signedWire(value: unknown, label: string): string {
+  const parsed = nonempty(value, label);
+  const bytes = Buffer.from(parsed, "base64");
+  if (bytes.length > 1_232 || bytes.toString("base64") !== parsed) fail(`${label} must be a signed transaction in canonical base64`);
+  return parsed;
+}
+
 function hash(value: unknown, label: string): string {
   const parsed = string(value, label);
   if (!HASH_HEX.test(parsed))
@@ -475,10 +488,12 @@ function openClaim(value: unknown, label: string): OpenClaim {
   let chosenAttempt: OpenClaim["chosenAttempt"];
   if (parsed.chosenAttempt !== undefined) {
     const attempt = record(parsed.chosenAttempt, label);
-    exactKeys(attempt, label, ["signature", "lastValidBlockHeight"], ["delivery", "cleanup"]);
+    exactKeys(attempt, label, ["signature", "lastValidBlockHeight"], ["delivery", "cleanup", "signedTransaction", "claimGeneration"]);
     chosenAttempt = { signature: nonempty(attempt.signature, label), lastValidBlockHeight: decimal(attempt.lastValidBlockHeight, label),
       ...(attempt.cleanup !== undefined && { cleanup: onlyTrue(attempt.cleanup, label) }),
-      ...(attempt.delivery !== undefined && { delivery: submissionIntent(attempt.delivery, label) }) };
+      ...(attempt.delivery !== undefined && { delivery: submissionIntent(attempt.delivery, label) }),
+      ...(attempt.signedTransaction !== undefined && { signedTransaction: signedWire(attempt.signedTransaction, `${label}.signedTransaction`) }),
+      ...(attempt.claimGeneration !== undefined && { claimGeneration: decimal(attempt.claimGeneration, `${label}.claimGeneration`) }) };
   }
   const phase = parsed.phase;
   if (

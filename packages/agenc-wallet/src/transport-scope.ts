@@ -42,7 +42,27 @@ interface TransportScope {
   timeoutMs?: number;
   operation?: ListingOperation;
   startConfirmation?: () => void;
+  /**
+   * The send's last checks against the chain. They run before the send's
+   * blockhash is read (see `scopedSendTransport`), never between its
+   * signature and its dispatch.
+   */
   beforeSend?: () => Promise<void>;
+  /**
+   * A last look at the chain's clock only, after the transaction is signed
+   * and right before its dispatch: a step whose time ran out while its
+   * blockhash was read and it was signed is not sent. One read, so the
+   * blockhash keeps nearly all of its life.
+   */
+  finalCheck?: () => Promise<void>;
+  /**
+   * The last moment this scope's send may be handed to the connection (an
+   * automatic change request's landing time, 0.1.24). It is looked at as the
+   * send is handed over, after any wait for its turn, and never once it is
+   * out: a send that went out in time keeps its confirmation (review of
+   * 0.1.24). `signal` still ends everything, confirmation included.
+   */
+  admission?: AbortSignal;
   sending: (receipt: PendingListingSend) => void;
   confirmed: (signature: string, operation?: ListingOperation) => void;
 }
@@ -127,9 +147,24 @@ export function scopeAdapterRequests<T extends object>(adapter: T, methods: read
 }
 
 /** Forward cancellation all the way to Kit's HTTP fetch, including queued RPCs. */
-const claimAdmission = new AsyncLocalStorage<() => void>();
+const claimAdmission = new AsyncLocalStorage<{ admit: (copy: boolean) => void; until?: AbortSignal }>();
+/** A send's own first copy, not a copy of one already out (those go without a preflight, see `REBROADCAST_MS`). */
+function firstSend(config: Parameters<RpcTransport>[0]): boolean | null {
+  const payload = config.payload as { method?: string; params?: [unknown, { skipPreflight?: unknown }?] };
+  return payload.method === "sendTransaction" ? payload.params?.[1]?.skipPreflight !== true : null;
+}
 export function assertRpcAdmission(config: Parameters<RpcTransport>[0]) {
-  if ((config.payload as {method?:string}).method === "sendTransaction") claimAdmission.getStore()?.();
+  const first = firstSend(config);
+  if (first !== null) claimAdmission.getStore()?.admit(!first);
+}
+/**
+ * The scope's last moment for a send's first copy (`admission`), for its wait
+ * for a turn at the connection's limit (0.1.24): a send that can no longer go
+ * in time stops waiting then, and its payer is free at once (review of
+ * 0.1.24). Not passed on with the call itself: once handed over, it is out.
+ */
+export function sendAdmissionSignal(config: Parameters<RpcTransport>[0]): AbortSignal | undefined {
+  return firstSend(config) === true ? claimAdmission.getStore()?.until : undefined;
 }
 export function scopedRpcTransport(base: RpcTransport): RpcTransport {
   return ((config: Parameters<RpcTransport>[0]) => listingRequest(async () => {
@@ -147,14 +182,64 @@ export function scopedRpcTransport(base: RpcTransport): RpcTransport {
 }
 
 /**
+ * Blockhashes read right after a scope's checks passed, by check. A
+ * transaction on one of them was signed after its own checks, so it is not
+ * checked again between its signature and its dispatch. Each authorizes one
+ * dispatch.
+ */
+const checkedBlockhashes = new WeakMap<() => Promise<void>, Set<string>>();
+
+/**
+ * A scope's checks hold for a blockhash read within this long after them. A
+ * longer wait for the read (a paused connection) ran their freshness out: they
+ * run again, and a new blockhash is read after them (review of 0.1.24: a file
+ * could arrive meanwhile). At most {@link CHECK_ROUNDS} rounds; the signed
+ * guards still hold after that.
+ */
+export const CHECKS_FRESH_MS = 3_000;
+const CHECK_ROUNDS = 3;
+
+/**
  * The signed transport has no local store writes. Cancelling its wait is safe:
  * all later RPC continuations inherit the aborted scope and cannot dispatch.
  * A broadcast already accepted by the cluster remains in the journal.
+ *
+ * A scope's `beforeSend` runs before the send's blockhash is read (0.1.24).
+ * It used to run after signing: a chosen Submit re-read the job (about twenty
+ * calls, two of them simulations) through a connection that allows 1.5 calls a
+ * second and pauses 15 s after a refusal, while the signed transaction's
+ * blockhash, about 30 s of life on mainnet, aged. On 2026-12-03 a first Submit
+ * failed its preflight (nothing more was logged; a blockhash past its life
+ * reads so) and another expired unlanded; each one sent again landed. Now the
+ * checks run first, the blockhash is read after them and the transaction goes
+ * out right after it is signed, with only a scope's `finalCheck` (one clock
+ * read) in between. A transaction whose blockhash was not read here (bytes
+ * signed elsewhere) is still checked before its dispatch, as before. So this
+ * `getLatestBlockhash` is a send's own: read a blockhash for anything else (a
+ * simulation) from the transport underneath.
  */
 export function scopedSendTransport(base: Transport): Transport {
   return {
     ...base,
-    getLatestBlockhash: () => listingRequest(() => base.getLatestBlockhash()),
+    async getLatestBlockhash() {
+      const context = scope.getStore();
+      const check = context?.beforeSend;
+      if (context === undefined || check === undefined) return listingRequest(() => base.getLatestBlockhash());
+      // The checks' own reads (simulations included) run without the checks, so they never start them again.
+      const { beforeSend: _checks, ...reads } = context;
+      for (let round = 1; ; round += 1) {
+        context.signal.throwIfAborted();
+        await scope.run(reads, check);
+        context.signal.throwIfAborted();
+        const checkedAt = Date.now();
+        const latest = await listingRequest(() => base.getLatestBlockhash());
+        if (Date.now() - checkedAt > CHECKS_FRESH_MS && round < CHECK_ROUNDS) continue;
+        let checked = checkedBlockhashes.get(check);
+        if (checked === undefined) checkedBlockhashes.set(check, checked = new Set());
+        checked.add(latest.blockhash);
+        return latest;
+      }
+    },
     ...(base.getSignatureStatus && {
       getSignatureStatus: (signature: string) => listingRequest(() => base.getSignatureStatus!(signature)),
     }),
@@ -163,19 +248,34 @@ export function scopedSendTransport(base: Transport): Transport {
         listingRequest(() => base.resolveAddressLookupTables!(addresses)),
     }),
     async sendAndConfirm(transaction, beforeSend) {
+      const context = scope.getStore();
+      const admission = context?.admission;
+      // Looked at as each copy is handed to the connection; a scope's last moment only for the first one.
+      const admit = (copy: boolean) => {
+        if (!copy) admission?.throwIfAborted();
+        beforeSend?.();
+      };
       const send = () => {
         beforeSend?.();
         const dispatch = () => base.sendAndConfirm(transaction, beforeSend);
-        return beforeSend ? claimAdmission.run(beforeSend, dispatch) : dispatch();
+        return beforeSend || admission ? claimAdmission.run({ admit, ...(admission && { until: admission }) }, dispatch) : dispatch();
       };
-      const context = scope.getStore();
       if (context === undefined) return send();
       context.signal.throwIfAborted();
       const signature = getSignatureFromTransaction(transaction);
-      if (context.beforeSend) {
+      // Checked just before its blockhash was read (`getLatestBlockhash`): it goes out now, on a fresh blockhash.
+      const checkedFirst = context.beforeSend !== undefined &&
+        checkedBlockhashes.get(context.beforeSend)?.delete(transaction.lifetimeConstraint.blockhash) === true;
+      if (context.beforeSend && !checkedFirst) {
         await context.beforeSend();
         context.signal.throwIfAborted();
       }
+      if (context.finalCheck) {
+        await context.finalCheck();
+        context.signal.throwIfAborted();
+      }
+      // Too late to hand it over: nothing is written for it, and nothing is sent.
+      admission?.throwIfAborted();
       beforeSend?.();
       context.sending({
         signature,

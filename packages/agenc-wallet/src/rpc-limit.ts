@@ -115,10 +115,15 @@ export class RpcLimit {
    * Wait for a turn, then run `call` once. `wait: "always"` is for calls that
    * must not give up because of the limit (a send and its confirmation);
    * any other call fails at once with {@link RpcBusyError} while a pause has
-   * longer than the longest wait to go.
+   * longer than the longest wait to go. `wait: "idle"` is for calls that may
+   * simply be skipped (another copy of a send already out, 0.1.24): one runs
+   * only on a turn free right now, never waits behind other calls or a
+   * pause, and a refusal of it starts no pause.
    */
-  async run<T>(call: () => Promise<T>, options: { signal?: AbortSignal; wait?: "always" | "bounded" } = {}): Promise<T> {
-    await this.#turn(options.signal, options.wait === "always");
+  async run<T>(call: () => Promise<T>, options: { signal?: AbortSignal; wait?: "always" | "bounded" | "idle" } = {}): Promise<T> {
+    const idle = options.wait === "idle";
+    if (idle) this.#idleTurn();
+    else await this.#turn(options.signal, options.wait === "always");
     const sequence = ++this.counts.sent;
     try {
       const value = await call();
@@ -128,7 +133,7 @@ export class RpcLimit {
       const refused = refusedStatus(error);
       if (refused !== null && (refused.status === 429 || refused.status === 503)) {
         this.counts.refused += 1;
-        this.#refused(sequence, refused.retryAfterMs);
+        if (!idle) this.#refused(sequence, refused.retryAfterMs);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
         this.#nextPauseMs = this.#pauseMs;
@@ -148,6 +153,17 @@ export class RpcLimit {
     this.counts.pauses += 1;
     // The connection's own bucket is empty now: start again at the steady pace, not a burst.
     this.#tat = this.#pausedUntil + this.#tolerance;
+  }
+
+  /** Take a turn only if one is free right now; otherwise give up at once, unsent, and reserve nothing. */
+  #idleTurn(): void {
+    const now = this.#now();
+    const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
+    if (start > now) {
+      this.counts.heldBack += 1;
+      throw new RpcBusyError(start);
+    }
+    this.#tat = Math.max(this.#tat, start) + this.#interval;
   }
 
   /** Reserve the next turn (first come, first served) and wait for it. */

@@ -428,9 +428,11 @@ it("refunds a provably unused submission reservation and requires a new approval
   const original = await wallet.quoteWork(id, task, "submit");
   refuse = true;
   await expect(wallet.decideWork(original.id, true)).rejects.toThrow();
+  // Its blockhash still valid, the dropped send is not known not to land (0.1.24): no second signature, and the
+  // Submit comes back once its blockhash runs out and the chain proves it.
+  world!.sandbox.market.expireBlockhash();
   await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
   await expect(wallet.decideWork(original.id, true)).rejects.toThrow();
-  world!.sandbox.market.expireBlockhash();
   const retry = await wallet.quoteWork(id, task, "submit");
   expect(retry.dailyRemaining).toEqual(original.dailyRemaining);
   expect(retry.id).not.toBe(original.id);

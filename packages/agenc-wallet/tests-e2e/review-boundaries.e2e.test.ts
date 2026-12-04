@@ -203,7 +203,10 @@ it("filters contest, multi-worker and token actions using the submitted job's ch
   expect((await world.wallet.reviewRecord(job.id)).resubmitBy).toBe(Number(held.expiresAt) * 1000);
 });
 
-it.each((["before signing", "after signing"] as const).flatMap(stage =>
+// 0.1.24 (review): a decision reads the delivery before its blockhash is read, no longer in its signer, where those
+// reads aged the blockhash. A delivery changed before that read is refused with nothing sent; one changed after it,
+// while the blockhash is read or once signed, is refused on chain by the decision's signed guards.
+it.each((["before its read", "while its blockhash is read", "after signing"] as const).flatMap(stage =>
   (["approve", "reject", "change"] as const).map(action => ({ action, stage }))
 ))("refuses a changed delivery $stage for $action", async ({ action, stage }) => {
   let replace: (() => void) | undefined;
@@ -211,7 +214,7 @@ it.each((["before signing", "after signing"] as const).flatMap(stage =>
   world = await startWorld({ transport: base => ({ ...base,
     async getLatestBlockhash() {
       const latest = await base.getLatestBlockhash();
-      if (stage === "before signing") replace?.();
+      if (stage === "while its blockhash is read") replace?.();
       return latest;
     },
     async sendAndConfirm(tx) { sends++; if (stage === "after signing") replace?.(); return base.sendAndConfirm(tx); },
@@ -234,9 +237,11 @@ it.each((["before signing", "after signing"] as const).flatMap(stage =>
     svm.setAccount({ ...original, data: getTaskSubmissionEncoder().encode({ ...account, ...change }) } as never);
   };
   const before = sends;
+  if (stage === "before its read") replace();
   await expect(draft ? world.wallet.confirmReview(job.id, draft, true) : world.wallet.approveJob(job.id, undefined, true, undefined, quote.id))
-    .rejects.toThrow(/delivery changed/i);
-  expect(sends - before).toBe(stage === "before signing" ? 0 : 1);
-  if (stage === "before signing") expect(state().reviewIntents?.[job.id]?.receipt).toBeUndefined();
+    // A change before the decision is sent is caught by its quote check or its own read, in their words.
+    .rejects.toThrow(/delivery.{0,40}changed/i);
+  expect(sends - before).toBe(stage === "before its read" ? 0 : 1);
+  if (stage === "before its read") expect(state().reviewIntents?.[job.id]?.receipt).toBeUndefined();
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
 });
