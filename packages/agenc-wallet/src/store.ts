@@ -22,7 +22,7 @@ import { WalletError } from "./errors.js";
 import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
 
 export const STATE_VERSION = 1;
-const MAX_STATE_BYTES = 32 * 1024 * 1024;
+export const MAX_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_ACTIVITY = 1_000;
 const MAX_FINISHED_JOBS = 500;
 export const MAX_WORK_RECORD_CACHE_BYTES = 4 * 1024 * 1024;
@@ -121,7 +121,13 @@ export interface AgentRecord {
   /** Set by a restore: until then the ledger may miss spends made after the backup. */
   allowanceUnknownUntil?: number;
   earn: {
-    pendingEnable?: { minPayCents?: number; fundingQuoteId?: string; approval?: NonNullable<WalletState["setupQuotes"]>[string] };
+    pendingEnable?: {
+      minPayCents?: number;
+      fundingQuoteId?: string;
+      approval?: NonNullable<WalletState["setupQuotes"]>[string];
+      manual?: true;
+      offer?: { input: import("./client/protocol.js").SellerOfferInput; offerId?: string };
+    };
     chooseOpenJobs?: boolean;
     enabled: boolean;
     minPayCents: number;

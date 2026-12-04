@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, lstatSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { join } from "node:path";
+import { MAX_STATE_BYTES, type WalletState } from "./store.js";
+import { readPrivateFile } from "./vault.js";
 import { loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
 
 // Only a status word crosses the process boundary. Names, results and receipts stay in the journal.
@@ -63,17 +65,58 @@ function savedAgents(root: string): string[] {
   }
 }
 
+/** A disconnected legacy request can finish after its Desktop exits. A recorded
+ * funding decision proves the exact quote reached a terminal outcome. */
+function legacyPreference(data: string): "preference" | "lostPreference" | null {
+  const stat = lstatSync(join(data, "service.lock"), { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  const dir = join(data, "update-handover");
+  const prefix = `preference-${stat.dev}-${stat.ino}-`;
+  let names: string[];
+  try { names = readdirSync(dir).filter(name => name.startsWith(prefix)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  let outcomes: Set<string> | undefined;
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+  for (const name of names) {
+    const [pid, evidence] = name.slice(prefix.length).split("-");
+    let lost = false;
+    try { process.kill(Number(pid), 0); }
+    catch (error) { lost = (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    // A reply still in flight belongs to its sender. On parent loss the
+    // old store can prove a spent quote or a completed preference change.
+    if (!lost) return "preference";
+    if (evidence && /^s?[0-9a-f]{64}$/.test(evidence)) {
+      if (!outcomes) {
+        const state = JSON.parse(readPrivateFile(join(data, "state.json"), MAX_STATE_BYTES)) as WalletState;
+        outcomes = new Set<string>();
+        for (const [id, { earn }] of Object.entries(state.agents)) {
+          for (const quote of Object.keys(earn.sellerDecisions ?? {})) outcomes.add(digest(quote));
+          if (earn.pendingListingSends?.some(send => send.operation?.kind === "funding")) continue;
+          for (const minPay of [null, earn.minPayCents])
+            outcomes.add("s" + digest(JSON.stringify([id, earn.enabled, minPay])));
+        }
+      }
+      if (outcomes.has(evidence)) continue;
+    }
+    return "lostPreference";
+  }
+  return null;
+}
+
 /** Offline migration check. Never opens the vault, connects to a service or changes a journal. */
-export function savedClaimStatus(data: string): Status | "idle" {
+export function savedClaimStatus(data: string, legacy = false): Status | "idle" | "preference" | "lostPreference" | "check" {
   const root = join(data, "earn");
   try {
-    let found: Status | null = null;
+    let found: Status | "check" | null = null;
     for (const agent of savedAgents(root)) {
-      const current = status(loadState(join(root, agent)));
+      const state = loadState(join(root, agent));
+      const current = status(state);
+      if (legacy && state.openClaim?.chosen && !pendingChosenSend(state.openClaim) &&
+          (current === "working" || current === "sending")) found = "check";
       if (current === "decision") return current;
       found ??= current;
     }
-    return found ?? "idle";
+    return found ?? (legacy ? legacyPreference(data) : null) ?? "idle";
   } catch { return "unknown"; }
 }
 

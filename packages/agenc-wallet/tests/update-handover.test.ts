@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { getBase58Decoder } from "@solana/kit";
 import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -204,4 +206,60 @@ it("closes admissions when the parent pipe was already destroyed during startup"
   const stopped = waitForParentLoss(pipe, gate);
   expect(() => gate.begin()).toThrow("closing");
   await stopped;
+});
+
+it("checks an ambiguous chosen claim on a legacy wallet even when another agent is working", () => {
+  const f = profile();
+  f.mark({ ...base, phase: "claimed" }, "agent_a");
+  f.mark({ ...base, phase: "claimed", chosen: true }, "agent_b");
+  expect(savedClaimStatus(f.data, true)).toBe("check");
+  expect(savedClaimStatus(f.data)).toBe("working");
+});
+
+it("keeps a legacy approval pending after parent loss until its exact receipt is saved", () => {
+  const f = profile();
+  mkdirSync(f.dir, { recursive: true });
+  const stat = statSync(join(f.data, "service.lock"), { bigint: true });
+  const id = "fund_test";
+  const hash = createHash("sha256").update(id).digest("hex");
+  linkSync(join(f.data, "service.lock"), join(f.dir, `preference-${stat.dev}-${stat.ino}-2147483647-${hash}-test`));
+  const save = (decisions: Record<string, unknown>) => writeFileSync(join(f.data, "state.json"),
+    JSON.stringify({ agents: { seller: { earn: { sellerDecisions: decisions } } } }), { mode: 0o600 });
+  save({ other: { landed: true } });
+  expect(savedClaimStatus(f.data, true)).toBe("lostPreference");
+  save({ [id]: { landed: false } });
+  expect(savedClaimStatus(f.data, true)).toBe("idle");
+});
+
+it("recognizes the earning setting a legacy wallet saved after losing its requester", () => {
+  const f = profile();
+  mkdirSync(f.dir, { recursive: true });
+  const stat = statSync(join(f.data, "service.lock"), { bigint: true });
+  const digest = createHash("sha256").update(JSON.stringify(["seller", true, 75])).digest("hex");
+  linkSync(join(f.data, "service.lock"), join(f.dir, `preference-${stat.dev}-${stat.ino}-2147483647-s${digest}-test`));
+  const save = (minPayCents: number) => writeFileSync(join(f.data, "state.json"),
+    JSON.stringify({ agents: { seller: { earn: { enabled: true, minPayCents } } } }), { mode: 0o600 });
+  save(50);
+  expect(savedClaimStatus(f.data, true)).toBe("lostPreference");
+  save(75);
+  expect(savedClaimStatus(f.data, true)).toBe("idle");
+});
+
+it("reads each journal snapshot on request after the CLI has loaded", async () => {
+  const f = profile();
+  const data = join(f.data, "mainnet");
+  const journal = join(data, "earn", "agent_first");
+  const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "update-status", "--stdio", "--data-dir", f.data],
+    { stdio: ["pipe", "pipe", "ignore"] });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const exit = once(child, "close");
+  try {
+    child.stdin.write("read\n");
+    expect((await lines.next()).value).toBe("idle");
+    const state = emptyState();
+    state.openClaim = { ...base, chosen: true, phase: "claimed" };
+    saveState(journal, state);
+    child.stdin.write("read\n");
+    expect((await lines.next()).value).toBe("check");
+  } finally { child.stdin.end(); await exit; }
 });

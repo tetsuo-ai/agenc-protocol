@@ -63,7 +63,8 @@ export function applySellerDecision(agent: AgentRecord, decision: SellerDecision
       if (offer.wanted) offer.fundingConfirmed = true;
     }
     agent.earn.enabled = agent.earn.retiredAt == null;
-    if (agentOffers(agent).length === 0) agent.earn.chooseOpenJobs ??= false;
+    if (decision.action === "start-manual") agent.earn.chooseOpenJobs = true;
+    else if (agentOffers(agent).length === 0) agent.earn.chooseOpenJobs ??= false;
     agent.earn.minPayCents = decision.effect.minPayCents;
     agent.earn.lastError = null;
   }

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions } from "./update-handover.js";
 import { fileCorrectionAllowed } from "./service-usage.js";
 import { publishTaskReview } from "./task-review-publication.js";
@@ -1049,10 +1050,14 @@ export class AgencWallet {
       // A receipt written before the crash owns its outcome. Never send a second transfer.
       await this.#checkMoneyPending(this.#agentRecord(agentId).address);
       const agent = this.#agentRecord(agentId);
-      const replay = intent.fundingQuoteId && agent.earn.sellerDecisions?.[intent.fundingQuoteId]?.landed;
-      await this.#setEarn(agentId, true, intent.minPayCents, intent.fundingQuoteId);
-      // A settled quote already applied the preference. Its replay skips normal worker startup.
-      if (replay && this.#agentRecord(agentId).earn.enabled) await this.#startEarning(this.#agentRecord(agentId));
+      const id = intent.fundingQuoteId;
+      const receipt = id && agent.earn.sellerDecisions?.[id];
+      if (receipt) {
+        this.#clearEnableIntent(agentId, receipt.landed ? undefined : "The earlier transfer did not land. Review a new quote.");
+        if (receipt.landed && agent.earn.enabled) await this.#startEarning(agent);
+        return;
+      }
+      await this.#applyEnableIntent(agentId, intent);
     });
   }
 
@@ -6816,24 +6821,26 @@ export class AgencWallet {
   async startManualWork(agentId: string, fundingQuoteId: string) {
     if (!fundingQuoteId || !this.#earn.chosenRoomFor(agentId)) throw new WalletError("NOT_AVAILABLE", "Review the job room and its exact funding quote.");
     this.#checkBusinessConsent();
-    return this.#lock(`seller-confirm:${agentId}`, async () => {
-      const saved = this.#store.state.setupQuotes?.[fundingQuoteId];
-      if (!saved && this.#agentRecord(agentId).earn.sellerDecisions?.[fundingQuoteId]?.landed)
-        return this.#setEarn(agentId,true,undefined,fundingQuoteId,true);
-      if (!saved?.chainExpires || saved.action !== "start-manual" || saved.quote.agentId !== agentId)
-        throw new WalletError("PRICE_CHANGED","Review a new funding quote for this worker.");
-      const started = monotonicMs();
-      const now = await this.#chain.clusterTime();
-      if (!Number.isSafeInteger(now) || now <= 0) throw new WalletError("NETWORK","The marketplace clock is unavailable.");
-      const end = started + (saved.chainExpires - now) * 1000 - 999;
-      const current = await checkBusinessRoom(this.#config.earn,agentId,()=>this.#earn.executorFor(agentId));
-      const admitted = () => {
-        current();
-        if (monotonicMs() >= end || this.#now() >= saved.quote.expiresAt) throw new WalletError("PRICE_CHANGED","The funding quote expired.");
-      };
-      admitted();
-      return this.#setEarn(agentId,true,undefined,fundingQuoteId,true,admitted);
-    });
+    return this.#lock(`seller-confirm:${agentId}`, () => this.#applyEnableIntent(agentId, { manual: true, fundingQuoteId }));
+  }
+
+  async #startManual(agentId: string, fundingQuoteId: string) {
+    const saved = this.#agentRecord(agentId).earn.pendingEnable?.approval;
+    if (!saved && this.#agentRecord(agentId).earn.sellerDecisions?.[fundingQuoteId]?.landed)
+      return this.#setEarn(agentId,true,undefined,fundingQuoteId,true);
+    if (!saved?.chainExpires || saved.action !== "start-manual" || saved.quote.agentId !== agentId)
+      throw new WalletError("PRICE_CHANGED","Review a new funding quote for this worker.");
+    const started = monotonicMs();
+    const now = await this.#chain.clusterTime();
+    if (!Number.isSafeInteger(now) || now <= 0) throw new WalletError("NETWORK","The marketplace clock is unavailable.");
+    const end = started + (saved.chainExpires - now) * 1000 - 999;
+    const current = await checkBusinessRoom(this.#config.earn,agentId,()=>this.#earn.executorFor(agentId));
+    const admitted = () => {
+      current();
+      if (monotonicMs() >= end || this.#now() >= saved.quote.expiresAt) throw new WalletError("PRICE_CHANGED","The funding quote expired.");
+    };
+    admitted();
+    return this.#setEarn(agentId,true,undefined,fundingQuoteId,true,admitted);
   }
 
   pendingWork() {
@@ -6991,6 +6998,7 @@ export class AgencWallet {
     let landedLate = false;
     /** A take that ended before its claim was handed to the network: its card comes back once this lane is free. */
     let takeAgain = false;
+    const checkpoint = action === "claim" ? undefined : this.#config.parentExecutions?.begin();
     try { await dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       const read = await observeAccounts(this.#chain, [task, entry.claim]);
@@ -7161,7 +7169,7 @@ export class AgencWallet {
     })); } catch (error) {
       if (takeAgain) this.#offerTakeAgain(agentId, task);
       throw error;
-    }
+    } finally { checkpoint?.(); }
     // A claim the check found landed is held as a confirmed one is: its parties are read as after any claim.
     if (landedLate && action === "claim") await this.#sellerParties(agentId, task, true).catch(() => null);
     this.#emit({ type: "overview" });
@@ -7723,8 +7731,6 @@ export class AgencWallet {
       if (amount > 0n && amount + this.#chain.transferFeeLamports > BigInt(entry.quote.totalFromMain.lamports)) {
         throw new WalletError("PRICE_CHANGED", "The funding fee changed. Review a new quote.");
       }
-      // Persist manual selection after quote validation and before signing or starting discovery.
-      if (confirm?.action === "start-manual") this.chooseWork(agent.id, true);
       // One decision: A needs the signing network for the receipt, C the funded amount for the setup record.
       const expiry = await this.#quoteGuard(entry.quote.expiresAt, entry.chainExpires);
       const admitted = () => { expiry(); confirm?.admitted?.(); };
@@ -7917,8 +7923,49 @@ export class AgencWallet {
 
   async setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string): Promise<AgentView> {
     if (enabled) this.#checkBusinessConsent();
-    const apply = () => this.#setEarn(agentId, enabled, minPayCents, fundingQuoteId);
+    const apply = () => enabled ? this.#applyEnableIntent(agentId, {
+      ...(minPayCents !== undefined && { minPayCents }), ...(fundingQuoteId !== undefined && { fundingQuoteId }),
+    }) : this.#setEarn(agentId, false, minPayCents, fundingQuoteId);
     return this.#lock(`seller-confirm:${agentId}`, apply);
+  }
+
+  /** Keep the owner's exact request until a receipt or a definitive outcome exists. */
+  async #applyEnableIntent(agentId: string, intent: NonNullable<AgentRecord["earn"]["pendingEnable"]>): Promise<AgentView> {
+    const previous = this.#agentRecord(agentId).earn.pendingEnable;
+    const { approval: carried, ...request } = intent;
+    const id = request.fundingQuoteId;
+    if (previous) {
+      const { approval: priorApproval, ...priorRequest } = previous;
+      if (!isDeepStrictEqual(request, priorRequest))
+        throw new WalletError("BUSY", "An earlier earning change is still pending.");
+    }
+    const saved = id && (this.#store.state.setupQuotes?.[id] ?? this.#fundingQuotes.get(id));
+    const approval = previous?.approval ?? carried ?? (saved ? {
+      quote: saved.quote, action: saved.action, before: saved.before, offers: saved.offers,
+      ...(saved.chainExpires !== undefined && { chainExpires: saved.chainExpires }),
+    } : undefined);
+    if (approval && approval.quote.agentId !== agentId) throw new WalletError("NOT_ALLOWED", "This quote belongs to another agent.");
+    if (!previous) this.#store.update(draft => {
+      draft.agents[agentId]!.earn.pendingEnable = { ...request, ...(approval && { approval }) };
+    });
+    try {
+      if (approval && approval.quote.expiresAt <= this.#now() &&
+          !this.#agentRecord(agentId).earn.sellerDecisions?.[approval.quote.quoteId])
+        throw new WalletError("PRICE_CHANGED", "The funding quote expired.");
+      let result: AgentView;
+      if (intent.manual && id) result = await this.#startManual(agentId, id);
+      else if (intent.offer && id) result = await this.#setOffer(agentId, intent.offer.input, intent.offer.offerId, id);
+      else result = await this.#setEarn(agentId, true, intent.minPayCents, id);
+      this.#clearEnableIntent(agentId);
+      return result;
+    } catch (error) {
+      // Transport failures before a receipt are retryable. After a signature the
+      // receipt checker alone decides whether the approval has been spent.
+      if (error instanceof WalletError && !["NETWORK", "BUSY", "INTERNAL"].includes(error.code) &&
+          !error.retryable && !this.#agentRecord(agentId).earn.pendingListingSends?.some(send => send.operation?.kind === "funding"))
+        this.#clearEnableIntent(agentId, describeError(error));
+      throw error;
+    }
   }
 
   async #setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string, manual = false, admitted?:()=>void): Promise<AgentView> {
@@ -7937,35 +7984,16 @@ export class AgencWallet {
           "This computer is not set up to do jobs yet.",
         );
       }
-      if (!manual) {
-        const live = fundingQuoteId ? this.#fundingQuotes.get(fundingQuoteId) : undefined;
-        const previous = agent.earn.pendingEnable?.approval;
-        const approval = live ? { quote: live.quote, chainExpires: live.chainExpires, action: live.action, before: live.before, offers: live.offers }
-          : previous && previous.quote.quoteId === fundingQuoteId ? previous : undefined;
-        this.#store.update(draft => {
-          draft.agents[agentId]!.earn.pendingEnable = {
-            ...(minPayCents !== undefined && { minPayCents }), ...(fundingQuoteId !== undefined && { fundingQuoteId }),
-            ...(approval && { approval }),
-          };
+      if (fundingQuoteId !== undefined) {
+        const decision = await this.#consumeFunding(fundingQuoteId, {
+          ...(admitted && { admitted }), agentId, action: manual ? "start-manual" : JSON.stringify(["enable", minPayCents ?? null]),
+          effect: { minPayCents: minPayCents ?? agent.earn.minPayCents },
         });
-      }
-      try {
-        if (fundingQuoteId !== undefined) {
-          const decision = await this.#consumeFunding(fundingQuoteId, {
-            ...(admitted && { admitted }), agentId, action: manual ? "start-manual" : JSON.stringify(["enable", minPayCents ?? null]),
-            effect: { minPayCents: minPayCents ?? agent.earn.minPayCents },
-          });
-          if (decision.replayed) {
-            this.#clearEnableIntent(agentId);
-            return this.#oneAgentView(agentId);
-          }
-        } else await this.#fundEarning(agent);
-      } catch (error) {
-        if (!this.#closed && !this.#agentRecord(agentId).earn.pendingListingSends?.some(send => send.operation?.kind === "funding")) {
-          this.#clearEnableIntent(agentId, describeError(error));
+        if (decision.replayed) {
+          this.#clearEnableIntent(agentId);
+          return this.#oneAgentView(agentId);
         }
-        throw error;
-      }
+      } else await this.#fundEarning(agent);
     }
     // Setting money aside takes a moment; the agent may have been stopped for good meanwhile.
     if (enabled) this.#refuseIfRetired(this.#agentRecord(agentId));
@@ -8241,7 +8269,9 @@ export class AgencWallet {
     fundingQuoteId?: string,
   ): Promise<AgentView> {
     if (input) this.#checkBusinessConsent();
-    const apply = () => this.#setOffer(agentId, input, offerId, fundingQuoteId);
+    const apply = () => input?.enableEarns && fundingQuoteId ? this.#applyEnableIntent(agentId, {
+      fundingQuoteId, offer: { input, ...(offerId !== undefined && { offerId }) },
+    }) : this.#setOffer(agentId, input, offerId, fundingQuoteId);
     return this.#lock(`seller-confirm:${agentId}`, apply);
   }
 
