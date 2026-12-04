@@ -268,6 +268,16 @@ describe("a job whose work keeps failing", () => {
     expect(again).toMatchObject({ status: "skipped", reason: "already-given-up" });
   });
 
+  it("returns an expired chosen claim to its owner in the journal", async () => {
+    const { stateDir, ctx, runs } = await heldJob({ task: taskData(TaskStatus.InProgress, { deadline: 1000n }) });
+    const state = loadState(stateDir);
+    state.openClaim!.chosen = true;
+    saveState(stateDir, state);
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+    expect(loadState(stateDir).openClaim?.ownerDecision).toBe(true);
+    expect(runs()).toBe(0);
+  });
+
   it("is given up at once when the time to deliver has run out", async () => {
     const { stateDir, ctx, runs } = await heldJob({
       task: taskData(TaskStatus.InProgress, { deadline: 1_000n }),

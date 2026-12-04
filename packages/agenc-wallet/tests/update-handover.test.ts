@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { once } from "node:events";
 import { afterEach, expect, it } from "vitest";
 import { emptyState, loadState, saveState, type OpenClaim } from "@tetsuo-ai/agenc-worker";
-import { assertNewClaimsOpen, savedClaimStatus, watchPaidClaims } from "../src/update-handover.js";
+import { PaidExecutions, assertNewClaimsOpen, savedClaimStatus, waitForParentLoss, watchPaidClaims } from "../src/update-handover.js";
 
 const at = "2026-12-01T10:00:00.000Z";
 const task = "11111111111111111111111111111111";
@@ -157,4 +159,49 @@ it("retains a dispatched stop after the updater exits and admits work in the nex
   writeFileSync(lock, String(process.pid));
   f.start();
   expect(() => f.mark({ ...base, phase: "claiming" })).not.toThrow();
+});
+
+it("reports a signed chosen Take waiting for its receipt", () => {
+  const f = profile();
+  f.mark({ ...base, chosen: true, phase: "claiming", claimTransactionSignature: "receipt", claimLastValidBlockHeight: "11" }, "agent_1");
+  f.start();
+  expect(f.words()).toEqual(["sending"]);
+  expect(savedClaimStatus(f.data)).toBe("sending");
+});
+
+it("reports an expired chosen submission as an owner decision after its receipt clears", () => {
+  const f = profile();
+  const submission = { resultUri: "https://example.test/result", resultHashHex: execution.resultHashHex, rewardAmount: "1", preparedAt: at };
+  f.mark({ ...base, chosen: true, phase: "submitting", submission, ownerDecision: true }, "agent_1");
+  f.start();
+  expect(f.words()).toEqual(["decision"]);
+  expect(savedClaimStatus(f.data)).toBe("decision");
+});
+
+it("closes admissions on parent loss and joins every active execution checkpoint", async () => {
+  const gate = new PaidExecutions();
+  const first = gate.begin(), second = gate.begin();
+  let closed = false;
+  const pipe = new PassThrough();
+  const closing = waitForParentLoss(pipe, gate).then(() => { closed = true; });
+  const end = once(pipe, "end");
+  pipe.end();
+  await end;
+  expect(() => gate.assertOpen()).toThrow("closing");
+  expect(() => gate.begin()).toThrow("closing");
+  first();
+  await Promise.resolve();
+  expect(closed).toBe(false);
+  second();
+  await closing;
+  expect(closed).toBe(true);
+});
+
+it("closes admissions when the parent pipe was already destroyed during startup", async () => {
+  const pipe = new PassThrough();
+  pipe.destroy();
+  const gate = new PaidExecutions();
+  const stopped = waitForParentLoss(pipe, gate);
+  expect(() => gate.begin()).toThrow("closing");
+  await stopped;
 });

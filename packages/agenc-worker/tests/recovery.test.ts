@@ -55,7 +55,7 @@ import {
   type WorkerLogEvent,
 } from "../src/runtime.js";
 import { resultDataFromHashHex, sha256Hex } from "../src/result.js";
-import { bytesToHex, emptyState, loadState, readJobEvidence, saveState } from "../src/state.js";
+import { bytesToHex, emptyState, loadState, observeWorkerSaves, readJobEvidence, saveState } from "../src/state.js";
 
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const CREATOR = address("7Y9dRMi8ZtyDjLdSpzUCsxDgHooZTfp3RyYs2eZWmL39");
@@ -1766,7 +1766,7 @@ describe("transaction-boundary recovery", () => {
     expect(submitTaskResult).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["available", "exhausted", "unsupported", "attached", "claim counters"])("restores a revision with its reserved budget (%s)", async mode => {
+  it.each(["available", "exhausted", "unsupported", "attached", "claim counters", "refund hold", "hold during save"])("restores a revision with its reserved budget (%s)", async mode => {
     const budgeted = mode !== "available";
     const file = Buffer.from(mode === "attached" ? "a,b\n1,2\n" : "not a picture");
     const fileHash = sha256Hex(file);
@@ -1869,6 +1869,31 @@ describe("transaction-boundary recovery", () => {
       "{prompt}",
     ];
 
+    if (mode === "refund hold" || mode === "hold during save") {
+      const owed = loadState(stateDir);
+      owed.failedJobs.push({ task: PARENT, claimedAt: owed.submissions[0]!.submittedAt, failedAt: owed.submissions[0]!.submittedAt,
+        cause: "attempts", chosen: false, attempts: 2, reason: "Retry limit.", claimReleased: false });
+      saveState(stateDir, owed);
+      let closed = mode === "refund hold";
+      ctx.assertNewClaimsOpen = () => { if (closed) throw new Error("Update pending."); };
+      const unwatch = observeWorkerSaves(path.dirname(stateDir), (_agent, state) => {
+        if (state.openClaim?.revisionSubmissionCount) {
+          closed = true;
+          ctx.assertNewClaimsOpen!();
+        }
+        return () => {};
+      });
+      try { expect(await checkSettlements(ctx, agent)).toEqual([]); }
+      finally { unwatch(); }
+      expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [{ task: TASK }] });
+      const { runUpkeep } = await import("../src/upkeep.js");
+      expect((await runUpkeep(ctx, agent)).released).toEqual([{ task: PARENT, how: "closed" }]);
+      expect(loadState(stateDir).failedJobs[0]?.claimReleased).toBe(true);
+      delete ctx.assertNewClaimsOpen;
+      await checkSettlements(ctx, agent);
+      expect(loadState(stateDir).openClaim?.revisionSubmissionCount).toBe(1);
+      return;
+    }
     expect(await checkSettlements(ctx, agent)).toEqual([]);
     expect(loadState(stateDir)).toMatchObject({
       openClaim: {
@@ -3242,6 +3267,30 @@ describe("selling preflight", () => {
       });
     expect(reached).toBe(true);
     expect(sent).toBe(false);
+  });
+
+  it.each([false, true])("keeps the automatic signature reservation only after dispatch (%s)", async dispatched => {
+    let veto = false;
+    const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() },
+      async () => {}, ctx => {
+        ctx.assertNewClaimsOpen = () => { if (veto) throw new Error("Update pending."); };
+        ctx.claimDispatched = () => dispatched;
+        ctx.client = { claimTaskWithJobSpec: async (_input: unknown, opts: { assertAuthorized(stage: string, sig?: string): void }) => {
+          opts.assertAuthorized("sign");
+          opts.assertAuthorized("send", "fixture-signature");
+          veto = true;
+          opts.assertAuthorized("send", "fixture-signature");
+        } } as unknown as MarketplaceClient;
+      });
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    expect(existsSync(path.join(result.stateDir, WALLET + "-" + claim, "signature-attempt"))).toBe(dispatched);
+    expect(loadState(result.stateDir).openClaim !== null).toBe(dispatched);
+    if (!dispatched) {
+      veto = false;
+      result.ctx.client = { claimTaskWithJobSpec: result.claimTaskWithJobSpec } as unknown as MarketplaceClient;
+      await processCandidate(result.ctx, agent, { task: TASK, creator: CREATOR, rewardAmount: REWARD, rewardMint: null, requiredCapabilities: 1n });
+      expect(result.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+    }
   });
 
   it("rechecks the verified admission after funding and before the claim journal", async () => {

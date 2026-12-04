@@ -5,14 +5,15 @@ import { describe, expect, it } from "vitest";
 import {
   appendTransactionMessageInstruction,
   createTransactionMessage,
-  generateKeyPairSigner,
+  compileTransaction,
+  address,
+  type SignatureBytes,
   getAddressDecoder,
   getBase64EncodedWireTransaction,
   getSignatureFromTransaction,
   pipe,
-  setTransactionMessageFeePayerSigner,
+  setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
-  signTransactionMessageWithSigners,
   SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
   SolanaError,
   type RpcTransport,
@@ -302,15 +303,16 @@ describe("reading many accounts", () => {
 // W2 (0.1.20): a listing send cancelled while it waited for its turn at the limit never
 // left the wallet. Its outcome is known at once, not unknown until its blockhash expires.
 describe("a send that never left the wallet", () => {
-  async function signedTransfer() {
-    const signer = await generateKeyPairSigner();
+  function fixtureTransfer() {
+    const payer = address("11111111111111111111111111111111");
     const message = pipe(
       createTransactionMessage({ version: 0 }),
-      (m) => setTransactionMessageFeePayerSigner(signer, m),
+      (m) => setTransactionMessageFeePayer(payer, m),
       (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: "11111111111111111111111111111111" as never, lastValidBlockHeight: 100n }, m),
       (m) => appendTransactionMessageInstruction({ programAddress: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", data: new Uint8Array([1]) } as never, m),
     );
-    const tx = await signTransactionMessageWithSigners(message);
+    // The transport identifies copies by their wire signature. It never authenticates the fixture.
+    const tx = { ...compileTransaction(message), signatures: { [payer]: new Uint8Array(64).fill(7) as SignatureBytes } };
     return { wire: getBase64EncodedWireTransaction(tx), signature: getSignatureFromTransaction(tx) };
   }
 
@@ -335,7 +337,7 @@ describe("a send that never left the wallet", () => {
     });
     // A refusal: the connection pauses for a minute.
     await expect(rpc.getBalance("11111111111111111111111111111111").send()).rejects.toBeTruthy();
-    const { wire, signature } = await signedTransfer();
+    const { wire, signature } = fixtureTransfer();
     const cancel = new AbortController();
     const sending = rpc.sendTransaction(wire, { encoding: "base64" }).send({ abortSignal: cancel.signal });
     setTimeout(() => cancel.abort(new DOMException("Listing transport timed out", "TimeoutError")), 20);
@@ -359,7 +361,7 @@ describe("a send that never left the wallet", () => {
       return method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] }
         : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1, transactionCount: 1 };
     }, 300);
-    const { wire, signature } = await signedTransfer();
+    const { wire, signature } = fixtureTransfer();
     // Handed to the connection: its outcome is unknown.
     await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({})).rejects.toBeTruthy();
     // A refusal pauses the connection; the resend of the same bytes is cancelled while it waits.
@@ -383,8 +385,10 @@ describe("a send that never left the wallet", () => {
     unsent.handed("S");
     unsent.gaveUp("S");
     expect(unsent.neverSent("S")).toBe(false);
+    expect(unsent.dispatched("S")).toBe(true);
     unsent.gaveUp("T");
     expect(unsent.neverSent("T")).toBe(true);
+    expect(unsent.dispatched("T")).toBe(false);
     unsent.handed("T");
     unsent.gaveUp("T");
     expect(unsent.neverSent("T")).toBe(false);
@@ -394,7 +398,7 @@ describe("a send that never left the wallet", () => {
     const { chain, methods, rpc } = chainWith((method) => method === "sendTransaction" ? new Error("socket hang up")
       : method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] }
       : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1, transactionCount: 1 });
-    const { wire, signature } = await signedTransfer();
+    const { wire, signature } = fixtureTransfer();
     await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({})).rejects.toBeTruthy();
     expect(await chain.listingSendOutcome!({ signature, lastValidBlockHeight: "100" })).toBe("pending");
     expect(methods).toEqual(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);

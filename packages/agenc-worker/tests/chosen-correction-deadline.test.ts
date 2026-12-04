@@ -38,7 +38,14 @@ it.each(["clock","launch","active","handover"])("keeps the correction and its de
     (args[10] as ()=>void)();
     return ["room"];
   });
-  const ctx={stateDir:root,modelSpendDir:root,signer:{address:"seller"},
+  let checkpointHash: string | undefined;
+  let releaseCheckpoint!: () => void;
+  const checkpoint = new Promise<void>(resolve => { releaseCheckpoint = resolve; });
+  const parent = new AbortController();
+  const ctx={beginPaidExecution: () => () => {
+    checkpointHash = loadState(root).openClaim?.execution?.resultHashHex;
+    releaseCheckpoint();
+  }, stateDir:root,modelSpendDir:root,signer:{address:"seller"},
     config:{executorMode:"sandboxed",executorTimeoutMs:600000,executorEnvAllowlist:[]},
     withChosenRoom:(fn:(s:AbortSignal)=>unknown)=>fn(new AbortController().signal),checkChosenRoom:async()=>{},
     executorForTask:launch,reviewRoom:{execute},clusterTime:async()=>{if(delay==="clock")clock.ms+=110000;return 1000;}};
@@ -49,14 +56,21 @@ it.each(["clock","launch","active","handover"])("keeps the correction and its de
       unwatch = observeWorkerSaves(dirname(root), (_agent, state) => () => {
         commits.push(state.openClaim?.execution?.resultHashHex ?? "idle");
       });
-      const result = await correctChosenWork(ctx as never, {} as never, new AbortController().signal, task as never,
+      let closing: Promise<void> | undefined;
+      const result = await correctChosenWork(ctx as never, {} as never, parent.signal, task as never,
         hash, "One edit", async () => [], async () => {
           // The executor returned and the correction budget was charged. The old result
           // must still hold the updater while output validation and the final chain read run.
           expect(loadState(root).openClaim?.modelBudget?.correctionCents).toBeUndefined();
           expect(loadState(root).openClaim?.execution?.resultHashHex).toBe(hash);
           expect(commits).toEqual([hash]);
+          closing = checkpoint.then(() => parent.abort());
+          await Promise.resolve();
+          expect(parent.signal.aborted).toBe(false);
         });
+      await closing;
+      expect(parent.signal.aborted).toBe(true);
+      expect(checkpointHash).toBe(result.hash);
       expect(commits).toEqual([hash, result.hash]);
       expect(loadState(root).openClaim?.execution?.resultHashHex).toBe(result.hash);
     } else {

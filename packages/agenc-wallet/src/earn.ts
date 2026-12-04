@@ -139,6 +139,7 @@ export interface JobAdmission {
 
 export interface EarnOptions {
   assertNewClaimsOpen?: () => void;
+  beginPaidExecution?: () => () => void;
   /** Trusted capability and pricing checks for additional in-room model adapters. */
   connectedPublicJobs?:Readonly<Record<string,{sampleFile?:string; canDeliver:(name:string)=>boolean; firstTurnFits:(cents:number,promptBytes:number,calls?:number)=>boolean}>>;
   liveRoomState?: () => RoomSelection;
@@ -1559,6 +1560,8 @@ export class EarnHost {
       readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,
       stateDir,
+      ...(this.#chain.claimDispatched && { claimDispatched: signature => this.#chain.claimDispatched!(signature) }),
+      ...(this.#options.beginPaidExecution && { beginPaidExecution: this.#options.beginPaidExecution }),
       ...(this.#options.assertNewClaimsOpen && { assertNewClaimsOpen: this.#options.assertNewClaimsOpen }),
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),
       // As 0.1.23 read it: nothing is signed again without the person, so a blockhash run out with no status for the

@@ -1,4 +1,4 @@
-import { assertNewClaimsOpen, watchPaidClaims } from "./update-handover.js";
+import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions } from "./update-handover.js";
 import { fileCorrectionAllowed } from "./service-usage.js";
 import { publishTaskReview } from "./task-review-publication.js";
 import { reviewBytes, type SignedTaskReview, type TaskReview } from "./client/task-review.js";
@@ -564,6 +564,7 @@ function registrationFacts(account: AgentRegistration): RegistrationFacts {
 }
 
 export interface WalletConfig {
+  parentExecutions?: PaidExecutions;
   /** Local site relay for isolated practice profiles. */
   reviewRelay?: typeof fetch;
   /** Absolute folder for the vault, the journal and the earn ledgers. */
@@ -914,7 +915,11 @@ export class AgencWallet {
       services: config.services,
       // The wallet's own RoomWork gives a private job's room B's scoped session and the durable resume.
       options: { ...(config.earn ?? { executor: null }),
-        ...(config.chain.network === "mainnet" && { assertNewClaimsOpen: () => assertNewClaimsOpen(config.dataDir) }),
+        ...(config.chain.network === "mainnet" && { assertNewClaimsOpen: () => {
+          config.parentExecutions?.assertOpen();
+          assertNewClaimsOpen(config.dataDir);
+        } }),
+        ...(config.parentExecutions && { beginPaidExecution: () => config.parentExecutions!.begin() }),
         roomWork: config.earn?.roomWork ?? (agentId => walletRoomWork({
           session: task => this.#roomSession(agentId, task), clusterTime:()=>this.#chain.clusterTime(),
           stateDir: path.join(config.dataDir, "earn", "room-work", agentId),
@@ -1028,11 +1033,27 @@ export class AgencWallet {
   async #resumeEarning(agentId: string): Promise<void> {
     if (this.#closed || this.#store.state.businessRecovery?.requiresConsent) return;
     const agent = this.#agentRecord(agentId);
-    if (agent.earn.enabled) await this.#startEarning(agent);
+    if (agent.earn.pendingEnable) {
+      await this.#recoverEnable(agentId);
+    } else if (agent.earn.enabled) await this.#startEarning(agent);
     else {
       await this.#lock(`earn-start:${agent.id}`, () => this.#startDrain(agent));
       await this.#advanceOffer(agentId);
     }
+  }
+
+  async #recoverEnable(agentId: string): Promise<void> {
+    await this.#lock(`seller-confirm:${agentId}`, async () => {
+      const intent = this.#agentRecord(agentId).earn.pendingEnable;
+      if (!intent || this.#closed || this.#store.state.businessRecovery?.requiresConsent) return;
+      // A receipt written before the crash owns its outcome. Never send a second transfer.
+      await this.#checkMoneyPending(this.#agentRecord(agentId).address);
+      const agent = this.#agentRecord(agentId);
+      const replay = intent.fundingQuoteId && agent.earn.sellerDecisions?.[intent.fundingQuoteId]?.landed;
+      await this.#setEarn(agentId, true, intent.minPayCents, intent.fundingQuoteId);
+      // A settled quote already applied the preference. Its replay skips normal worker startup.
+      if (replay && this.#agentRecord(agentId).earn.enabled) await this.#startEarning(this.#agentRecord(agentId));
+    });
   }
 
   async #startDrain(agent: AgentRecord): Promise<void> {
@@ -7652,7 +7673,9 @@ export class AgencWallet {
     if (setup?.action === "start-manual" && (confirm?.action !== setup.action || confirm.agentId !== setup.quote.agentId))
       throw new WalletError("NOT_ALLOWED", "Use this quote for the selected worker setup.");
     if (setup && !confirm) throw new WalletError("NOT_ALLOWED", "Use this quote to confirm the service setup.");
-    const entry = setup ? { ...setup, target: BigInt(setup.quote.requiredBalance.lamports) } : this.#fundingQuotes.get(quoteId);
+    const requested = confirm && this.#agentRecord(confirm.agentId).earn.pendingEnable?.approval;
+    const saved = setup ?? (requested?.quote.quoteId === quoteId ? requested : undefined);
+    const entry = saved ? { ...saved, target: BigInt(saved.quote.requiredBalance.lamports) } : this.#fundingQuotes.get(quoteId);
     if (setup) this.#store.update(state => { delete state.setupQuotes![quoteId]; });
     this.#fundingQuotes.delete(quoteId);
     if (entry === undefined || entry.quote.expiresAt <= this.#now())
@@ -7914,24 +7937,48 @@ export class AgencWallet {
           "This computer is not set up to do jobs yet.",
         );
       }
-      if (fundingQuoteId !== undefined) {
-        const decision = await this.#consumeFunding(fundingQuoteId, {
-          ...(admitted && {admitted}), agentId, action: manual ? "start-manual" : JSON.stringify(["enable", minPayCents ?? null]),
-          effect: { minPayCents: minPayCents ?? agent.earn.minPayCents },
+      if (!manual) {
+        const live = fundingQuoteId ? this.#fundingQuotes.get(fundingQuoteId) : undefined;
+        const previous = agent.earn.pendingEnable?.approval;
+        const approval = live ? { quote: live.quote, chainExpires: live.chainExpires, action: live.action, before: live.before, offers: live.offers }
+          : previous && previous.quote.quoteId === fundingQuoteId ? previous : undefined;
+        this.#store.update(draft => {
+          draft.agents[agentId]!.earn.pendingEnable = {
+            ...(minPayCents !== undefined && { minPayCents }), ...(fundingQuoteId !== undefined && { fundingQuoteId }),
+            ...(approval && { approval }),
+          };
         });
-        if (decision.replayed) return this.#oneAgentView(agentId);
-      } else await this.#fundEarning(agent);
+      }
+      try {
+        if (fundingQuoteId !== undefined) {
+          const decision = await this.#consumeFunding(fundingQuoteId, {
+            ...(admitted && { admitted }), agentId, action: manual ? "start-manual" : JSON.stringify(["enable", minPayCents ?? null]),
+            effect: { minPayCents: minPayCents ?? agent.earn.minPayCents },
+          });
+          if (decision.replayed) {
+            this.#clearEnableIntent(agentId);
+            return this.#oneAgentView(agentId);
+          }
+        } else await this.#fundEarning(agent);
+      } catch (error) {
+        if (!this.#closed && !this.#agentRecord(agentId).earn.pendingListingSends?.some(send => send.operation?.kind === "funding")) {
+          this.#clearEnableIntent(agentId, describeError(error));
+        }
+        throw error;
+      }
     }
     // Setting money aside takes a moment; the agent may have been stopped for good meanwhile.
     if (enabled) this.#refuseIfRetired(this.#agentRecord(agentId));
     if (!(enabled && fundingQuoteId)) this.#store.update((draft) => {
       const entry = draft.agents[agentId]!;
+      delete entry.earn.pendingEnable;
       if (entry.earn.enabled !== enabled) agentOffers(entry).forEach(clearOfferFundingWait);
       entry.earn.enabled = enabled && entry.earn.retiredAt == null;
       if (enabled && agentOffers(entry).length === 0) entry.earn.chooseOpenJobs ??= false;
       entry.earn.lastError = null;
       if (minPayCents !== undefined) entry.earn.minPayCents = Math.round(minPayCents);
     });
+    this.#clearEnableIntent(agentId);
     if (enabled) {
       // Switching on is the person's go to try again after the agent
       // stopped because several jobs in a row failed.
@@ -7951,6 +7998,15 @@ export class AgencWallet {
     }));
     this.#emit({ type: "overview" });
     return this.#oneAgentView(agentId);
+  }
+
+  #clearEnableIntent(agentId: string, error?: string): void {
+    if (!this.#agentRecord(agentId).earn.pendingEnable) return;
+    this.#store.update(draft => {
+      const earn = draft.agents[agentId]!.earn;
+      delete earn.pendingEnable;
+      if (error) earn.lastError = error;
+    });
   }
 
   /** A stopped agent takes no jobs and offers nothing, ever. */
@@ -9062,7 +9118,9 @@ export class AgencWallet {
     });
     if (this.#store.state.businessRecovery?.requiresConsent) return;
     for (const agent of Object.values(this.#store.state.agents)) {
-      if (agent.earn.enabled && this.#earn.state(agent.id).state === "off") await this.#startEarning(agent);
+      if (agent.earn.pendingEnable) {
+        await this.#recoverEnable(agent.id).catch(error => this.#log(`earning preference: ${describeError(error)}`));
+      } else if (agent.earn.enabled && this.#earn.state(agent.id).state === "off") await this.#startEarning(agent);
       else if (agentOffers(agent).length > 0 || agent.earn.pendingListingSends?.length) await this.#advanceOffer(agent.id);
     }
   }

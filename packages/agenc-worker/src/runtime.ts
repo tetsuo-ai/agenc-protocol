@@ -315,6 +315,8 @@ export type WorkerContext = {
   checkTextRevision?: (delivery:{previous:{proofHashHex:string;resultData:Uint8Array}} | {output:Buffer}) => Promise<void>;
   chosenRoomCurrent?: () => boolean;
   assertNewClaimsOpen?: () => void;
+  beginPaidExecution?: () => () => void;
+  claimDispatched?: (signature: string) => boolean;
   admissionGeneration?: () => string;
   executorIdentity?: () => string;
   localExecutorReady?: () => boolean;
@@ -2061,7 +2063,13 @@ function revisionAdmission(ctx: WorkerContext, marker: NonNullable<ReturnType<ty
 }
 
 /** Execute once, persist stdout immediately, then upload/submit from the WAL. */
-async function executeAndSubmit(
+async function executeAndSubmit(...args: Parameters<typeof runAndSaveResult>): Promise<ProcessOutcome> {
+  const checkpoint = args[0].beginPaidExecution?.();
+  try { return await runAndSaveResult(...args); }
+  finally { checkpoint?.(); }
+}
+
+async function runAndSaveResult(
   ctx: WorkerContext,
   agent: WorkerAgent,
   task: Address,
@@ -2536,6 +2544,7 @@ export async function processCandidate(
   // landed claim, but cannot begin another lifecycle it cannot fund through
   // submission.
   let assertAdmission: () => void;
+  let admissionsClosed = false;
   let budget: number | undefined;
   let expires: number | undefined;
   let priced = false;
@@ -2599,7 +2608,8 @@ export async function processCandidate(
     // The budget was priced at this rate: signing at another one is a different offer.
     const pricedGeneration = budget !== undefined ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) : undefined;
     assertAdmission = () => {
-      ctx.assertNewClaimsOpen?.();
+      try { ctx.assertNewClaimsOpen?.(); }
+      catch (error) { admissionsClosed = true; throw error; }
       options.signal?.throwIfAborted();
       ctx.signal?.throwIfAborted();
       if ((ctx.admissionGeneration?.() ?? "configured") !== generation ||
@@ -2698,12 +2708,21 @@ export async function processCandidate(
 
   const parentTask = reboundCandidate.parentTask ?? null;
   let reservedSignature = false, recordedSignature = false, createdPin = false;
+  let passedSendGuard = false;
+  let vetoBeforeDispatch = false;
   const authorize = (boundary: "sign" | "send", signature?: string) => {
     if (boundary === "send" && signature && reservedSignature && !recordedSignature) {
       journal.signed(signature);
       recordedSignature = true;
     }
-    assertAdmission();
+    try { assertAdmission(); }
+    catch (error) {
+      // A guard can run several times, including on a rebroadcast. Only the
+      // first veto or the transport's own dispatch record proves nothing left.
+      vetoBeforeDispatch = admissionsClosed && (!passedSendGuard || (!!signature && ctx.claimDispatched?.(signature) === false));
+      throw error;
+    }
+    if (boundary === "send") passedSendGuard = true;
     if (boundary === "sign" && !reservedSignature) {
       journal.reserve();
       reservedSignature = true;
@@ -2750,7 +2769,7 @@ export async function processCandidate(
     );
     // The chosen wallet records its receipt before handing the transaction to
     // the network. A veto before that point must never adopt an unrelated claim.
-    if (options.reachedChosenTransport?.() === false) {
+    if (vetoBeforeDispatch || options.reachedChosenTransport?.() === false) {
       if (reservedSignature) journal.clearUnsigned(createdPin);
       const state = loadState(ctx.stateDir);
       if (state.openClaim?.task === task) {
@@ -3301,7 +3320,14 @@ export async function resumeOpenClaim(
       (marker.phase !== "submitting" && deliverBy > 0 && now > deliverBy) ||
       (claimEnds > 0 && now > claimEnds)
     ) {
-      if (marker.chosen) return { status: "held", task };
+      if (marker.chosen) {
+        if (!marker.ownerDecision) {
+          const state = loadState(ctx.stateDir);
+          state.openClaim = { ...marker, ownerDecision: true, lastFailure: "The time to deliver ran out." };
+          saveState(ctx.stateDir, state);
+        }
+        return { status: "held", task };
+      }
       giveUpJob(ctx, loadState(ctx.stateDir), marker, {
         cause: "expired",
         reason: "the time to deliver ran out",
@@ -3702,9 +3728,9 @@ export async function checkSettlements(
         submission.account.submissionCount > (record.modelBudget?.revisionRound ?? 0) &&
         hashHex(submission.account.proofHash) === record.resultHashHex
       ) {
-        state.submissions = state.submissions.filter(
-          (candidate) => candidate !== record,
-        );
+        try { ctx.assertNewClaimsOpen?.(); } catch { continue; }
+        const previousSubmissions = state.submissions;
+        state.submissions = state.submissions.filter(candidate => candidate !== record);
         const revisionBudget = budgetForRevision(record.modelBudget, submission.account.submissionCount);
         state.openClaim = {
           task: record.task,
@@ -3717,8 +3743,15 @@ export async function checkSettlements(
           ...(record.title !== undefined ? { title: record.title } : {}),
           ...(record.listing !== undefined ? { listing: record.listing } : {}),
         };
+        // The wallet checks the hold again inside this synchronous journal write.
+        try { saveState(ctx.stateDir, state); }
+        catch (error) {
+          state.openClaim = null;
+          state.submissions = previousSubmissions;
+          try { ctx.assertNewClaimsOpen?.(); } catch { continue; }
+          throw error;
+        }
         revisionRestored = true;
-        stateChanged = true;
         ctx.log({
           event: "task.revision-requested",
           task,

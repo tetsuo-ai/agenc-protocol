@@ -121,6 +121,7 @@ export interface AgentRecord {
   /** Set by a restore: until then the ledger may miss spends made after the backup. */
   allowanceUnknownUntil?: number;
   earn: {
+    pendingEnable?: { minPayCents?: number; fundingQuoteId?: string; approval?: NonNullable<WalletState["setupQuotes"]>[string] };
     chooseOpenJobs?: boolean;
     enabled: boolean;
     minPayCents: number;

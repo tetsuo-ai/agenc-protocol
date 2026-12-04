@@ -68,6 +68,7 @@ export interface Chain {
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
   contestHistory?(task: Address, since: string | null, checkpoint?: import("./contest-history.js").ContestCheckpoint): Promise<import("./contest-history.js").ContestHistory>;
   readonly network: WalletNetwork;
+  claimDispatched?: (signature: string) => boolean;
   balanceAfter?(tx: Transaction, payer: Address): Promise<bigint | null>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
   workOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
@@ -312,6 +313,7 @@ export class UnsentSends {
     this.#handed.add(signature);
     this.#unsent.delete(signature);
   }
+  dispatched(signature: string): boolean { return this.#handed.has(signature); }
   neverSent(signature: string): boolean {
     return this.#unsent.has(signature) && !this.#handed.has(signature);
   }
@@ -450,6 +452,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     accountChanges: (account, before, until) => readChangePage(rpc, account, before, until),
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,
+    claimDispatched: signature => unsent.dispatched(signature),
     sendNeverLands: async receipt => unsent.neverSent(receipt.signature) || provenNeverLanded(rpc, receipt),
     async reviewDebit(signature, payer) {
       const tx = await rpc.getTransaction(signature as Signature, {

@@ -1,18 +1,58 @@
 import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, lstatSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { join } from "node:path";
-import { loadState, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
+import { loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
 
 // Only a status word crosses the process boundary. Names, results and receipts stay in the journal.
 type Status = "working" | "decision" | "sending" | "refund" | "unknown";
 
 function status(state: WorkerState): Status | null {
   const claim = state.openClaim;
-  if (claim?.chosenAttempt || claim?.releaseRequestedAt || claim?.phase === "submitting") return "sending";
+  if (pendingChosenSend(claim) || claim?.releaseRequestedAt) return "sending";
   if (claim?.chosen && (claim.phase === "executed" || claim.ownerDecision)) return "decision";
+  if (claim?.phase === "submitting") return "sending";
   if (claim) return "working";
   if (pendingOwnerClaim(state)) return "decision";
   return state.failedJobs.some(job => !job.claimReleased) ? "refund" : null;
+}
+
+/** A parent may disappear between reserving a paid round and saving its output. */
+export class PaidExecutions {
+  #closing = false;
+  #active = new Set<Promise<void>>();
+
+  assertOpen(): void {
+    if (this.#closing) throw new Error("Market is closing.");
+  }
+
+  begin(): () => void {
+    this.assertOpen();
+    let done!: () => void;
+    const checkpoint = new Promise<void>(resolve => { done = resolve; });
+    this.#active.add(checkpoint);
+    return () => { this.#active.delete(checkpoint); done(); };
+  }
+
+  async drain(): Promise<void> {
+    this.#closing = true;
+    await Promise.all(this.#active);
+  }
+}
+
+/** Install before opening the wallet. A pipe can close during asynchronous startup. */
+export function waitForParentLoss(input: Readable, executions?: PaidExecutions): Promise<void> {
+  return new Promise<void>(resolve => {
+    const lost = () => {
+      input.off("end", lost);
+      input.off("close", lost);
+      resolve(executions?.drain());
+    };
+    input.once("end", lost);
+    input.once("close", lost);
+    if (input.readableEnded || input.destroyed) lost();
+    else input.resume();
+  });
 }
 
 function savedAgents(root: string): string[] {
