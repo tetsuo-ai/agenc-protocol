@@ -288,9 +288,10 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * epoch, within the next two hours) or `admissions.open`: no claim, revision, service hire, chosen take or
    * correction, or manual start, whatever the agents' Earns say, an Earns On waiting on its funding included.
    * Runs under way go on. Nothing is written: the next wallet takes jobs as the Earns say. Answers as
-   * `admissions.status` does, read after the close.
+   * `admissions.status` does, read after the close. `stop`: the host decided to stop the wallet, so not even an
+   * owner's Submit or Give back may start until the next close without it, or `admissions.open`.
    */
-  "admissions.close": { params: { untilMs: number }; result: import("./types.js").AdmissionsView };
+  "admissions.close": { params: { untilMs: number; stop?: boolean }; result: import("./types.js").AdmissionsView };
   /** Owner only. Let job programs start again. */
   "admissions.open": { params: Record<string, never>; result: import("./types.js").AdmissionsView };
   /**

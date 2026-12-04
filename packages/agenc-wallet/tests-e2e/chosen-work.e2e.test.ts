@@ -261,6 +261,19 @@ it.each(["submit", "release"] as const)("counts an approved %s as work under way
   expect(wallet.admissions().running).toEqual([]);
 });
 
+it.each(["submit", "release"] as const)("refuses an approved %s while admissions are closed for a stop, and takes it while they are only closed (review of 0.1.24, P1)", async (action) => {
+  const { wallet, id, task } = await setup();
+  await completedRoom(id, task);
+  const quote = await wallet.quoteWork(id, task, action);
+  wallet.closeAdmissions(Date.now() + 60_000, true);
+  // The host decided to stop this wallet: a send now could be cut off before it reaches the network.
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow("The update is installing. Submit or give back the job after AgenC restarts.");
+  expect(wallet.admissions().running).toEqual([]);
+  // A hand-over that only waits closes them without it: the person settles the job first.
+  wallet.closeAdmissions(Date.now() + 60_000);
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+});
+
 it("refuses an approved release that crosses the boundary while signing, before reserving or sending", async () => {
   let delay = false, broadcasts = 0;
   const { wallet, id, task } = await setup(undefined, undefined, undefined, {

@@ -389,7 +389,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       ),
     }),
     "activity.list": async (params) => ({ activity: await wallet.listActivity(params.limit) }),
-    "admissions.close": async (params) => wallet.closeAdmissions(params.untilMs),
+    "admissions.close": async (params) => wallet.closeAdmissions(params.untilMs, params.stop),
     "admissions.open": async () => wallet.openAdmissions(),
     "admissions.status": async () => wallet.admissions(),
     "earn.set": (params) =>

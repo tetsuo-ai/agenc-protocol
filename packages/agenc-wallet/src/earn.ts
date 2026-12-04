@@ -350,6 +350,8 @@ export class EarnHost {
   readonly #shutdown = new AbortController();
   /** Until when no job program may start (`closeAdmissions`), in ms; in the past while admissions are open. */
   #admissionsClosedUntil = 0;
+  /** The last close was for a stop its host decided on (`closedForStop`). */
+  #closedForStop = false;
   /** Job programs the worker counted (`jobProgram`), from the start it was let through until it was over. */
   readonly #programs = new Map<number, EarnProgram>();
   #programSeq = 0;
@@ -398,14 +400,24 @@ export class EarnHost {
    * under way goes on, and so does a claim already being sent, whose job then waits for the next start. Nothing is
    * written: the Earns stay as the person left them, and the next wallet takes jobs at once.
    */
-  closeAdmissions(until: number): void {
+  closeAdmissions(until: number, forStop = false): void {
     this.#admissionsClosedUntil = until;
+    this.#closedForStop = forStop;
     for (const agentId of this.#running.keys()) this.#notify(agentId, { type: "state" });
+  }
+
+  /**
+   * Whether admissions are closed for a stop its host decided on (`closeAdmissions`'s `forStop`): then not even an
+   * owner's Submit or Give back may start, since the stop could cut it off before it reaches the network.
+   */
+  get closedForStop(): boolean {
+    return this.admissionsClosed && this.#closedForStop;
   }
 
   /** Let job programs start again (`closeAdmissions`). */
   openAdmissions(): void {
     this.#admissionsClosedUntil = 0;
+    this.#closedForStop = false;
     for (const agentId of this.#running.keys()) this.#notify(agentId, { type: "state" });
   }
 

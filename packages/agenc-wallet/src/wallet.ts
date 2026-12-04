@@ -6919,6 +6919,10 @@ export class AgencWallet {
     }
     const { agentId, action, job } = entry.quote;
     const task = workAddress(job.task);
+    // Closed for a stop its host decided on: a Submit or Give back sent now could be cut off before it reaches the
+    // network, so it waits for the next start (review of 0.1.24, P1). The quote stays until it runs out.
+    if (action !== "claim" && this.#earn.closedForStop)
+      throw new WalletError("NOT_AVAILABLE", "The update is installing. Submit or give back the job after AgenC restarts.", { retryable: true });
     // An approved Submit or Give back counts as work under way until its send's outcome is known, or kept to be looked
     // at again: an update waits for it rather than stop the wallet while it prepares (review of 0.1.24, P1).
     const counted = action === "claim" ? null : this.#earn.countStep(agentId, task);
@@ -7841,11 +7845,12 @@ export class AgencWallet {
    * Runs under way go on. Its host stops this wallet for an update once none runs (`admissions`). Nothing is
    * written: the Earns stay as the person left them, and the next wallet takes jobs as they say.
    */
-  closeAdmissions(untilMs: unknown): AdmissionsView {
+  closeAdmissions(untilMs: unknown, stop?: unknown): AdmissionsView {
     const now = Date.now();
     if (typeof untilMs !== "number" || !Number.isSafeInteger(untilMs) || untilMs <= now || untilMs > now + ADMISSIONS_LONGEST_CLOSE_MS)
       throw new WalletError("BAD_REQUEST", "Say until when no new job may start, within the next two hours.");
-    this.#earn.closeAdmissions(untilMs);
+    if (stop !== undefined && typeof stop !== "boolean") throw new WalletError("BAD_REQUEST", "Say whether this close is for a stop.");
+    this.#earn.closeAdmissions(untilMs, stop === true);
     this.#log(`admissions: closed until ${new Date(untilMs).toISOString()}`);
     this.#emit({ type: "overview" });
     return this.admissions();
