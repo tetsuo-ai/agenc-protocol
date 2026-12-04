@@ -6917,6 +6917,20 @@ export class AgencWallet {
       if (entry.deadline <= monotonicMs()) throw unavailable();
       return { approved: false };
     }
+    const { agentId, action, job } = entry.quote;
+    const task = workAddress(job.task);
+    // An approved Submit or Give back counts as work under way until its send's outcome is known, or kept to be looked
+    // at again: an update waits for it rather than stop the wallet while it prepares (review of 0.1.24, P1).
+    const counted = action === "claim" ? null : this.#earn.countStep(agentId, task);
+    try {
+      return await this.#decideApproved(id, entry, unavailable);
+    } finally {
+      counted?.();
+    }
+  }
+
+  /** `decideWork`'s yes: the approved step, sent in the agent's worker lane. */
+  async #decideApproved(id: string, entry: WorkQuoteEntry, unavailable: () => WalletError) {
     const { agentId, action, job, charge } = entry.quote;
     const task = workAddress(job.task);
     const dispatch = this.#workLane(agentId, action === "release");

@@ -431,6 +431,14 @@ export class EarnHost {
     return this.#countWork(agentId, task);
   }
 
+  /**
+   * Count an owner's approved step for `task` (a Submit, a Give back) as work under way until the function it returns
+   * is called: an update waits for it rather than stop the wallet while it prepares and sends (`programs`).
+   */
+  countStep(agentId: string, task: string): () => void {
+    return this.#countWork(agentId, task);
+  }
+
   /** Count work under way on `task` until the function it returns is called (`programs`). */
   #countWork(agentId: string, task: string): () => void {
     const id = ++this.#programSeq;

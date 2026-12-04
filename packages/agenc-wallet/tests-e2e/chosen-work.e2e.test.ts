@@ -236,6 +236,31 @@ it.each([3600, 3601])("discloses both recipients and reconciles a release landin
   }
 });
 
+it.each(["submit", "release"] as const)("counts an approved %s as work under way, for an update to wait for, until its send ended (review of 0.1.24, P1)", async (action) => {
+  let hold: Promise<void> | null = null;
+  let reach: () => void = () => {};
+  const { wallet, id, task } = await setup(undefined, undefined, undefined, {
+    transport: base => ({ ...base, async getLatestBlockhash() {
+      if (hold !== null) { reach(); await hold; }
+      return base.getLatestBlockhash();
+    } }),
+  });
+  await completedRoom(id, task);
+  const quote = await wallet.quoteWork(id, task, action);
+  expect(wallet.admissions().running).toEqual([]);
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { reach = resolve; });
+  hold = new Promise<void>((resolve) => { release = resolve; });
+  const deciding = wallet.decideWork(quote.id, true);
+  // Approved, and its transaction still being prepared: stopping the wallet now would cut it off.
+  await reached;
+  expect(wallet.admissions().running).toEqual([expect.objectContaining({ agentId: id, task })]);
+  hold = null;
+  release();
+  expect(await deciding).toEqual({ approved: true });
+  expect(wallet.admissions().running).toEqual([]);
+});
+
 it("refuses an approved release that crosses the boundary while signing, before reserving or sending", async () => {
   let delay = false, broadcasts = 0;
   const { wallet, id, task } = await setup(undefined, undefined, undefined, {
