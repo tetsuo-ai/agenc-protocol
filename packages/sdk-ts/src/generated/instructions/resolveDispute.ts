@@ -277,26 +277,13 @@ export type ResolveDisputeAsyncInput<
   escrow?: Address<TAccountEscrow>;
   protocolConfig?: Address<TAccountProtocolConfig>;
   /**
-   * The resolver: EITHER the protocol authority with configured M-of-N approval in
-   * remaining accounts OR a wallet on the dispute-resolver roster. The OR is enforced
-   * in the handler against `resolver_assignment` below — a plain account constraint
-   * cannot express "this key OR that account exists".
-   * `mut` so it can pay rent for the optional `agent_stats` init (P6.6).
+   * Assigned resolver or proposer of a ruling signed by the configured owners.
+   * Pays any rent shortfall for new records and the threshold signer list.
    */
   authority: TransactionSigner<TAccountAuthority>;
   /**
-   * Optional roster entry proving `authority` is an assigned dispute resolver. A plain
-   * optional account (NOT seeds-derived) so the client can pass `None` when resolving as
-   * the protocol authority; when present it must be a program-owned `DisputeResolver`
-   * whose `resolver` equals the signer (enforced in the handler). Only an
-   * authority-proposed, configured M-of-N-approved `assign_dispute_resolver` can mint
-   * one, and the handler binds it to this signer, so the canonical
-   * ["dispute_resolver", signer] PDA is enforced transitively.
-   *
-   * `mut` (P6.4): when an assigned resolver decides the dispute, their case counters
-   * (`resolved_count`, `last_resolved_at`) are bumped on this account. The protocol
-   * authority resolving directly passes `None` plus M-of-N owner signers in remaining
-   * accounts (no per-resolver counter to bump).
+   * Optional program-owned roster entry. A matching resolver signs and receives
+   * the case-counter update. Direct owner rulings normally pass None.
    */
   resolverAssignment?: Address<TAccountResolverAssignment>;
   creator: Address<TAccountCreator>;
@@ -696,26 +683,13 @@ export type ResolveDisputeInput<
   escrow: Address<TAccountEscrow>;
   protocolConfig: Address<TAccountProtocolConfig>;
   /**
-   * The resolver: EITHER the protocol authority with configured M-of-N approval in
-   * remaining accounts OR a wallet on the dispute-resolver roster. The OR is enforced
-   * in the handler against `resolver_assignment` below — a plain account constraint
-   * cannot express "this key OR that account exists".
-   * `mut` so it can pay rent for the optional `agent_stats` init (P6.6).
+   * Assigned resolver or proposer of a ruling signed by the configured owners.
+   * Pays any rent shortfall for new records and the threshold signer list.
    */
   authority: TransactionSigner<TAccountAuthority>;
   /**
-   * Optional roster entry proving `authority` is an assigned dispute resolver. A plain
-   * optional account (NOT seeds-derived) so the client can pass `None` when resolving as
-   * the protocol authority; when present it must be a program-owned `DisputeResolver`
-   * whose `resolver` equals the signer (enforced in the handler). Only an
-   * authority-proposed, configured M-of-N-approved `assign_dispute_resolver` can mint
-   * one, and the handler binds it to this signer, so the canonical
-   * ["dispute_resolver", signer] PDA is enforced transitively.
-   *
-   * `mut` (P6.4): when an assigned resolver decides the dispute, their case counters
-   * (`resolved_count`, `last_resolved_at`) are bumped on this account. The protocol
-   * authority resolving directly passes `None` plus M-of-N owner signers in remaining
-   * accounts (no per-resolver counter to bump).
+   * Optional program-owned roster entry. A matching resolver signs and receives
+   * the case-counter update. Direct owner rulings normally pass None.
    */
   resolverAssignment?: Address<TAccountResolverAssignment>;
   creator: Address<TAccountCreator>;
@@ -1046,26 +1020,13 @@ export type ParsedResolveDisputeInstruction<
     escrow: TAccountMetas[2];
     protocolConfig: TAccountMetas[3];
     /**
-     * The resolver: EITHER the protocol authority with configured M-of-N approval in
-     * remaining accounts OR a wallet on the dispute-resolver roster. The OR is enforced
-     * in the handler against `resolver_assignment` below — a plain account constraint
-     * cannot express "this key OR that account exists".
-     * `mut` so it can pay rent for the optional `agent_stats` init (P6.6).
+     * Assigned resolver or proposer of a ruling signed by the configured owners.
+     * Pays any rent shortfall for new records and the threshold signer list.
      */
     authority: TAccountMetas[4];
     /**
-     * Optional roster entry proving `authority` is an assigned dispute resolver. A plain
-     * optional account (NOT seeds-derived) so the client can pass `None` when resolving as
-     * the protocol authority; when present it must be a program-owned `DisputeResolver`
-     * whose `resolver` equals the signer (enforced in the handler). Only an
-     * authority-proposed, configured M-of-N-approved `assign_dispute_resolver` can mint
-     * one, and the handler binds it to this signer, so the canonical
-     * ["dispute_resolver", signer] PDA is enforced transitively.
-     *
-     * `mut` (P6.4): when an assigned resolver decides the dispute, their case counters
-     * (`resolved_count`, `last_resolved_at`) are bumped on this account. The protocol
-     * authority resolving directly passes `None` plus M-of-N owner signers in remaining
-     * accounts (no per-resolver counter to bump).
+     * Optional program-owned roster entry. A matching resolver signs and receives
+     * the case-counter update. Direct owner rulings normally pass None.
      */
     resolverAssignment?: TAccountMetas[5] | undefined;
     creator: TAccountMetas[6];

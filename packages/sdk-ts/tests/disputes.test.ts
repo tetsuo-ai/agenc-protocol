@@ -521,7 +521,7 @@ describe("disputes facade (structural)", () => {
     ).not.toThrow();
   });
 
-  it("resolveRejectFrozen: derives bonds and appends a nonzero-threshold multisig suffix", async () => {
+  it("resolveRejectFrozen: derives bonds and includes operator and referrer owners in the approval suffix", async () => {
     const rationaleHash = new Uint8Array(32).fill(44);
     const ix = await facade.resolveRejectFrozen({
       task: TASK,
@@ -534,8 +534,8 @@ describe("disputes facade (structural)", () => {
       approveCompletion: true,
       rationaleHash,
       rationaleUri: "agenc://ruling/turn-down",
-      operator: AGENT,
-      referrer: DISPUTE,
+      operator: MULTISIG_APPROVER_A.address,
+      referrer: MULTISIG_APPROVER_B.address,
       multisigSigners: [MULTISIG_APPROVER_A, MULTISIG_APPROVER_B],
     });
 
@@ -547,8 +547,8 @@ describe("disputes facade (structural)", () => {
     expect(accs[1]).toBe(CLAIM);
     const [hireRecord] = await findHireRecordPda({ task: TASK });
     expect(accs[9]).toBe(hireRecord);
-    expect(accs[10]).toBe(AGENT);
-    expect(accs[11]).toBe(DISPUTE);
+    expect(accs[10]).toBe(MULTISIG_APPROVER_A.address);
+    expect(accs[11]).toBe(MULTISIG_APPROVER_B.address);
     expect(accs[12]).toBe(AUTHORITY_ADDR);
     expect(ix.accounts[12]?.role).toBe(AccountRole.WRITABLE_SIGNER);
 
@@ -877,6 +877,25 @@ describe("resolveDispute direct ruling approvals (revision 9, review R4-8)", () 
     workerWallet: WORKER_WALLET,
     bondTreasury: TREASURY,
   };
+
+  it("checks the program's rationale hash and 256-byte UTF-8 limit", async () => {
+    const input = {
+      ...base,
+      authority: AUTHORITY,
+      multisigSigners: [MULTISIG_APPROVER_A, MULTISIG_APPROVER_B],
+      multisigOwners: OWNERS,
+    };
+    await expect(
+      facade.resolveDispute({ ...input, rationaleHash: new Uint8Array(32) }),
+    ).rejects.toThrow(/must not be all zeroes/);
+    const uri = "é".repeat(128);
+    await expect(
+      facade.resolveDispute({ ...input, rationaleUri: uri }),
+    ).resolves.toBeDefined();
+    await expect(
+      facade.resolveDispute({ ...input, rationaleUri: uri + "a" }),
+    ).rejects.toThrow(/256 UTF-8 bytes/);
+  });
 
   it("a non-owner proposer with two owners leaves only the two owners in remaining accounts", async () => {
     // AUTHORITY proposes and pays; it is not an owner, so even when a caller

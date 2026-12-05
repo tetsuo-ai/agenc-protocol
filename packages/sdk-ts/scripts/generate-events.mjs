@@ -11,10 +11,9 @@
 // emitting wrong codecs):
 //   - every `idl.events[]` name has a matching struct entry in `idl.types[]`
 //   - event struct fields use ONLY primitives (u8..u128, i8..i128, bool), pubkey,
-//     string, fixed arrays { array: [inner, N] }, { option: inner }, and
+//     string, fixed arrays { array: [inner, N] }, { vec: "pubkey" }, { option: inner }, and
 //     { defined: { name } } references to FIELDLESS (C-style) enums, which reuse
-//     the Codama-generated getXDecoder() from ../types (NO data-carrying variants,
-//     NO vecs)
+//     the Codama-generated getXDecoder() from ../types (no data-carrying variants)
 //
 // Output is deterministic (events sorted by name, fixed formatting, no timestamps),
 // so `npm run sdk:drift` (regenerate + `git diff src/generated`) covers event codecs.
@@ -146,6 +145,15 @@ function mapType(idlType, imports, context, typesByName, definedImports) {
       return {
         tsType: `Array<${innerMapped.tsType}>`,
         decoderExpr: `getArrayDecoder(${innerMapped.decoderExpr}, { size: ${size} })`,
+      };
+    }
+    if (idlType.vec === "pubkey") {
+      imports.values.add("getArrayDecoder");
+      imports.values.add("getAddressDecoder");
+      imports.types.add("Address");
+      return {
+        tsType: "Array<Address>",
+        decoderExpr: "getArrayDecoder(getAddressDecoder())",
       };
     }
     if (idlType.option !== undefined) {

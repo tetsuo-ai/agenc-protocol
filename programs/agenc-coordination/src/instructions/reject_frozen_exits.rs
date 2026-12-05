@@ -25,6 +25,7 @@
 use crate::errors::CoordinationError;
 use crate::events::{
     rejection_dispute_outcome, RejectFrozenExpired, RejectFrozenResolved, RejectionDisputeSettled,
+    RulingAttribution,
 };
 use crate::instructions::bond_helpers::{settle_completion_bond, BondDisposition};
 use crate::instructions::completion_helpers::{
@@ -207,7 +208,7 @@ pub fn resolve_handler(
         ctx.accounts.worker_authority.key(),
     );
     let unique_signers = unique_account_infos(ctx.remaining_accounts);
-    require_unconflicted_multisig_threshold(
+    let resolvers = require_unconflicted_multisig_threshold(
         &ctx.accounts.protocol_config,
         &unique_signers,
         &conflicted,
@@ -408,11 +409,18 @@ pub fn resolve_handler(
             },
             bond_amount: bond.amount,
             bond_recipient: bond.principal_recipient,
-            resolved_by: ctx.accounts.authority.key(),
+            resolved_by: resolvers[0],
             rationale_hash,
             timestamp: clock.unix_timestamp,
         });
     }
+
+    emit!(RulingAttribution {
+        subject: task_key,
+        proposer: ctx.accounts.authority.key(),
+        owner_threshold: ctx.accounts.protocol_config.multisig_threshold,
+        resolvers,
+    });
 
     // Revision 9 (E): a ruling on a freeze is recorded on both sides: approving
     // the completion is a worker win and a creator loss, upholding the rejection

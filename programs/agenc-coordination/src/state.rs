@@ -1726,9 +1726,10 @@ pub struct Dispute {
     /// Empty string = no URI (the hash may still carry the rationale).
     #[max_len(256)]
     pub rationale_uri: String,
-    /// The wallet that decided this dispute: either the threshold-approved protocol
-    /// authority or a threshold-seated assigned resolver who signed
-    /// `resolve_dispute`. Default pubkey until resolved.
+    /// Assigned resolver or first counted owner in configuration order. On new
+    /// threshold rulings the other counted keys follow the fixed 590-byte account
+    /// allocation in that order. Older direct rulings stored the proposer here.
+    /// Default pubkey until resolved.
     pub resolved_by: Pubkey,
     /// Chunked settlement — APPENDED fields. A ruling on a collaborative task
     /// records the peer count and defers each peer's sweep to the
@@ -3757,6 +3758,26 @@ mod tests {
             256,
             "rationale_uri reserve must match its #[max_len(256)]"
         );
+    }
+
+    #[test]
+    fn dispute_owner_tail_survives_maximum_uri_and_later_prefix_writes() {
+        let first = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        assert_eq!(Dispute::SIZE, 590);
+        let mut bytes = vec![0; Dispute::SIZE + 32];
+        bytes[Dispute::SIZE..].copy_from_slice(other.as_ref());
+        let d = Dispute {
+            resolved_by: first,
+            rationale_uri: "é".repeat(Dispute::MAX_RATIONALE_URI_LEN / 2),
+            ..Dispute::default()
+        };
+        d.try_serialize(&mut &mut bytes[..]).unwrap();
+        let mut read = Dispute::try_deserialize(&mut &bytes[..]).unwrap();
+        assert_eq!(read.resolved_by, first);
+        read.peer_workers_settled = 1;
+        read.try_serialize(&mut &mut bytes[..]).unwrap();
+        assert_eq!(&bytes[Dispute::SIZE..], other.as_ref());
     }
 
     #[test]

@@ -2050,20 +2050,17 @@ the claim open for an in-place resubmit; bounded by MAX_REVISION_ROUNDS.
 
 ## resolve_dispute
 
-Resolve a dispute. A direct protocol-authority ruling requires configured
-M-of-N owner approval; an assigned resolver must have been seated through
-that same threshold-controlled roster. `approve` upholds the initiator's
-requested resolution_type; `!approve` refunds the creator. No per-case
-arbiter vote tally or quorum is consulted.
+Resolve a dispute. On a direct ruling the configured owner threshold decides.
+An assigned resolver may decide alone. Approval upholds the proposed
+resolution. Rejection refunds the creator.
 
-P6.4 accountable rulings: a reasoned ruling is REQUIRED — `rationale_hash` (a
-32-byte content hash of the off-chain rationale) and a bounded `rationale_uri`.
-Both are persisted on the dispute alongside the deciding resolver, and the hash
-+ resolver are emitted in `DisputeResolved`.
+The Dispute records the rationale hash, bounded URI and deciding keys.
+DisputeResolved carries the hash and first resolver. RulingAttribution
+identifies the proposer and every counted resolver.
 
-Revision 9: the bond goes back to the filer on an approval (a Split
-included) and its principal to the respondent on a rejection; owners with a
-stake in the ruling do not count toward the direct M-of-N threshold.
+The bond returns to the filer on approval, including a split. Its principal
+goes to the respondent on rejection. The creator and worker wallet are
+excluded from the direct owner threshold.
 
 ### Accounts (28)
 
@@ -2073,8 +2070,8 @@ stake in the ruling do not count toward the direct M-of-N threshold.
 | 2 | `task` | yes |  |  | PDA ["task", account:task.creator (Task), account:task.task_id (Task)] |  |
 | 3 | `escrow` | yes |  |  | PDA ["escrow", account:task] |  |
 | 4 | `protocol_config` | yes |  |  | PDA ["protocol"] |  |
-| 5 | `authority` | yes | yes |  |  | The resolver: EITHER the protocol authority with configured M-of-N approval in remaining accounts OR a wallet on the dispute-resolver roster. The OR is enforced in the handler against `resolver_assignment` below — a plain account constraint cannot express "this key OR that account exists". `mut` so it can pay rent for the optional `agent_stats` init (P6.6). |
-| 6 | `resolver_assignment` | yes |  | yes |  | Optional roster entry proving `authority` is an assigned dispute resolver. A plain optional account (NOT seeds-derived) so the client can pass `None` when resolving as the protocol authority; when present it must be a program-owned `DisputeResolver` whose `resolver` equals the signer (enforced in the handler). Only an authority-proposed, configured M-of-N-approved `assign_dispute_resolver` can mint one, and the handler binds it to this signer, so the canonical ["dispute_resolver", signer] PDA is enforced transitively.  `mut` (P6.4): when an assigned resolver decides the dispute, their case counters (`resolved_count`, `last_resolved_at`) are bumped on this account. The protocol authority resolving directly passes `None` plus M-of-N owner signers in remaining accounts (no per-resolver counter to bump). |
+| 5 | `authority` | yes | yes |  |  | Assigned resolver or proposer of a ruling signed by the configured owners. Pays any rent shortfall for new records and the threshold signer list. |
+| 6 | `resolver_assignment` | yes |  | yes |  | Optional program-owned roster entry. A matching resolver signs and receives the case-counter update. Direct owner rulings normally pass None. |
 | 7 | `creator` | yes |  |  |  |  |
 | 8 | `worker_claim` | yes |  | yes | PDA ["claim", account:task, account:worker_claim.worker (TaskClaim)] | Worker's claim proving they worked on task (fix #59) Required for Complete/Split resolutions that pay a worker Made mutable to allow closing after dispute resolution (fix #439) |
 | 9 | `worker` | yes |  | yes |  | Worker agent account for the dispute defendant. |

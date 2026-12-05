@@ -339,6 +339,10 @@ import {
   type RewardDistributedEventData,
 } from "./rewardDistributed";
 import {
+  getRulingAttributionEventDecoder,
+  type RulingAttributionEventData,
+} from "./rulingAttribution";
+import {
   getServiceListingCreatedEventDecoder,
   type ServiceListingCreatedEventData,
 } from "./serviceListingCreated";
@@ -570,6 +574,7 @@ export type AgencEvent =
   | { eventName: "ReputationStakeWithdrawn"; data: ReputationStakeWithdrawnEventData }
   | { eventName: "ReputationStaked"; data: ReputationStakedEventData }
   | { eventName: "RewardDistributed"; data: RewardDistributedEventData }
+  | { eventName: "RulingAttribution"; data: RulingAttributionEventData }
   | { eventName: "ServiceListingCreated"; data: ServiceListingCreatedEventData }
   | { eventName: "ServiceListingHired"; data: ServiceListingHiredEventData }
   | { eventName: "ServiceListingStateChanged"; data: ServiceListingStateChangedEventData }
@@ -1204,6 +1209,13 @@ export const AGENC_EVENT_DECODERS: {
     decode: (payload) => ({
       eventName: "RewardDistributed",
       data: getRewardDistributedEventDecoder().decode(payload),
+    }),
+  },
+  "e9ec34f1dacdfa80": {
+    eventName: "RulingAttribution",
+    decode: (payload) => ({
+      eventName: "RulingAttribution",
+      data: getRulingAttributionEventDecoder().decode(payload),
     }),
   },
   "d63355275ccab578": {

@@ -26,13 +26,12 @@ never stamped on mainnet on their own; their surfaces are part of revision 8.
 
 Build breakdown (revision 9, live): default production (`spl-token-rewards`)
 is **106 instructions**, explicit `private-zk` is **109**, and `mainnet-canary`
-remains **25**. The committed IDL (`artifacts/anchor/idl/agenc_coordination.json`,
-SHA-256 `89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a`) has
+remains **25**. The deployed revision 9 source IDL
+(SHA-256 `89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a`) has
 **106 instructions / 49 accounts / 117 events / 435 errors** (the `TaskMarker`
 account entry is added by the artifacts sync, see
-`scripts/anchor-idl-task-marker.mjs`). The on-chain IDL was published from it,
-and the generated reference describes it. `validation-timings` only shortens
-constants; `mainnet-canary` cannot combine with rewards or ZK.
+`scripts/anchor-idl-task-marker.mjs`). The on-chain revision 9 IDL was published from it.
+`validation-timings` only shortens constants. The canary build excludes rewards and ZK.
 
 Revision 6 adds `upvote_post_by_authority`, a receipt keyed by
 wallet authority and post, and the SDK capability `feedAuthorityVotes`. It
@@ -482,11 +481,9 @@ Known limits, carried to revision 10 or left to clients:
   `AgentSuspended.authority`, `AgentUnsuspended.authority`,
   `ModerationAttestorAssigned.assigned_by` and `ModerationAttestorRevoked.revoked_by`
   now hold the wallet that sent the 2-of-3 transaction, which can be any wallet.
-  So do `Dispute.resolved_by` and `DisputeResolved.resolved_by` on a direct
-  ruling; their IDL docs still say "the wallet that decided" until the next
-  IDL change.
-  The approving owners appear in no event: indexers and the audit trail read
-  them from the transaction's signers.
+  On revision 9 before the ruling attribution upgrade, direct dispute and frozen
+  ruling records also name the proposer. Historical attribution requires the
+  instruction accounts, signer flags, owner configuration and parties at that slot.
 - **Appended optional accounts need the placeholder.** On the revision 9 wire a
   plain `moderation_heartbeat` with the two revision 8 accounts fails
   `AccountNotEnoughKeys` (3005): the appended optional `protocol_config` must be
@@ -509,3 +506,37 @@ Known limits, carried to revision 10 or left to clients:
   `TerminalClaimReclaimed.forfeited` reports lamports sent to the creator or the
   treasury; indexers read `ClaimDepositSettled` for deposits.
 - **Collaborative review tasks** keep reject, then cancel.
+
+## Ruling attribution upgrade
+
+The prepared IDL has 118 events and 106 instructions. On a successful general or
+frozen ruling, `RulingAttribution` records the subject PDA, proposer, owner
+threshold and deciding keys. A zero threshold identifies a
+single assigned resolver. A positive threshold identifies all eligible signing
+owners in configuration order, including approvals above the required count.
+The creator and worker wallet are excluded on the direct branch. Other owners
+remain eligible when they receive operator or referrer fees. A timeout emits no
+ruling attribution. Index only successful transactions.
+
+The general Dispute keeps its discriminator, instruction accounts and 590-byte
+prefix. `resolved_by` holds the assigned resolver or the first counted owner.
+On a threshold ruling the remaining owners are consecutive 32-byte public keys
+starting at absolute offset 590. For two through five counted owners the final
+sizes are 622, 654, 686 and 718 bytes. The existing writable proposer covers
+any rent shortfall in the ruling transaction. The fixed tail offset allows
+later peer settlement and slash bookkeeping to serialize the prefix as before.
+Readers that filter by account size must include all four sizes.
+
+Assigned rulings use the original allocation. Existing accounts require no
+batch migration or historical rewrite. Use the activation slot and transaction
+order when interpreting older 590-byte records and older settlement events.
+Frozen rulings use the task PDA as the event subject and retain their existing
+account layouts. `DisputeResolved` and `RejectionDisputeSettled` keep their wire
+formats. On a threshold ruling their `resolved_by` is the first counted owner.
+
+For rollout, rebuild the default production program from the approved commit and
+review its executable and canonical IDL hashes. Run the existing paused mainnet
+preflight, including the dispute scan. Obtain separate Squads approval for the
+exact loader upgrade. Verify ProgramData and the published IDL, record the
+activation slot, then complete the surface stamp and indexer checks under the
+existing upgrade procedure. See [the mainnet runbook](MAINNET_MAINLINE.md).
