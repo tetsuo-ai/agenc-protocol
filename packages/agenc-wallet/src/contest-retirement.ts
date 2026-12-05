@@ -5,9 +5,9 @@ import { isRetiredAgent, listingsOf, readAgent } from "./market.js";
 import type { StateStore } from "./store.js";
 import { WalletError } from "./errors.js";
 import { money } from "./views.js";
-import { operationFingerprint } from "./operation-receipts.js";
+import { operationFingerprint, operationId, operationMemo } from "./operation-receipts.js";
 
-export async function contestStake(chain: Chain, store: StateStore, authority: Address, jobId: string, rate: number | null, expiresAt: number) {
+export async function contestStake(chain: Chain, store: StateStore, authority: Address, jobId: string, rate: number | null, expiresAt: number, id = operationId()) {
   const state = store.state;
   const job = state.jobs[jobId];
   const reg = job ? (job.role === "buying" && job.payer === "main" && job.terms?.contest ? job.contestRegistration : undefined)
@@ -39,18 +39,19 @@ export async function contestStake(chain: Chain, store: StateStore, authority: A
   if (listings.some(x => Number(x.listing.state) !== facade.ListingState.Retired)) obligations.push("Service listing");
   if (isRetiredAgent(agent)) obligations.push("Permanently retired");
   const floor = await chain.getMinimumBalanceForRentExemption(raw.data.length);
-  const fee = chain.transferFeeLamports;
+  let fee = chain.transferFeeLamports;
   const gross = raw.lamports - floor;
   if (gross < agent.stake || gross <= 0n) obligations.push("No recoverable stake");
   if (!obligations.length) {
     const ix = await facade.deregisterAgent({ agent: registration, authority: createNoopSigner(authority) });
-    const sim = await chain.simulateWork?.(authority, ix);
+    const sim = await chain.simulateWork?.(authority, operationMemo(id), [ix]);
     if (!sim || BigInt(sim.fee) > fee || !sim.changes.some(c => c.address === authority && BigInt(c.delta) === gross - BigInt(sim.fee)))
       obligations.push("The chain could not confirm the retirement figures or eligibility.");
+    else fee = BigInt(sim.fee);
   }
-  const id = operationFingerprint([chain.network, jobId, registration, authority, sharedJobs, obligations,
+  const terms = operationFingerprint([chain.network, jobId, registration, authority, sharedJobs, obligations,
     String(agent.stake), String(floor), String(gross), String(fee), expiresAt]);
-  return { id, jobId, registration, authority, expiresAt, sharedJobs, reusedRegistration: reg.stake === "0",
+  return { id, terms, jobId, registration, authority, expiresAt, sharedJobs, reusedRegistration: reg.stake === "0",
     obligations, stake: money(agent.stake, rate), retainedRent: money(floor, rate), fee: money(fee, rate), credit: money(gross > 0n ? gross : 0n, rate),
     netCredit: money(gross - fee, rate) };
 }

@@ -186,7 +186,16 @@ it("still holds an owner-confirmed agent-paid rating to the agent's daily cap", 
 });
 
 it("refuses retirement until the main-funded contest ends, then verifies the landed credit", async () => {
-  w = await startWorld();
+  const simulatedMemos: string[] = [];
+  w = await startWorld({ chain: base => ({
+    ...base,
+    transferFeeLamports: 55_000n,
+    simulateWork: async (payer, ix, guards) => {
+      if (ix.programAddress === "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+        simulatedMemos.push(Buffer.from(ix.data!).toString());
+      return base.simulateWork!(payer, ix, guards);
+    },
+  }) });
   const { wallet, sandbox } = w;
   const q = await wallet.quotePost({ request: "A poem.", reward: { lamports: "90000001" }, contestEntries: 2,
     reviewWindowSecs: 60, deadline: await sandbox.chain.clusterTime() + 900 });
@@ -200,6 +209,8 @@ it("refuses retirement until the main-funded contest ends, then verifies the lan
   await wallet.tick();
   const eligible = await wallet.quoteContestRetirement(job.id);
   expect(eligible.obligations).toEqual([]);
+  expect(eligible.fee.lamports).toBe("5000");
+  expect(simulatedMemos).toEqual(["agenc.operation.v1 " + eligible.id]);
   const before = await w.balance(wallet.mainAddress);
   const outcome = await wallet.retireContestRegistration(eligible.id);
   expect(outcome).toMatchObject({ state: "confirmed", actualCreditLamports: eligible.credit.lamports });

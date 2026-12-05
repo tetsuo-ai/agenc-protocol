@@ -2095,14 +2095,14 @@ export class AgencWallet {
       if (!q) throw new WalletError("NOT_FOUND", "Review the registration in Market.");
       if (!this.#store.operation(id)) {
         await this.#checkMoneyPending(this.mainAddress);
-        const current = await contestStake(this.#chain, this.#store, this.mainAddress, q.jobId, null, q.expiresAt);
-        if (q.expiresAt <= this.#now() || q.id !== current.id || current.obligations.length)
+        const current = await contestStake(this.#chain, this.#store, this.mainAddress, q.jobId, null, q.expiresAt, q.id);
+        if (q.expiresAt <= this.#now() || q.terms !== current.terms || current.obligations.length)
           throw new WalletError("NOT_ALLOWED", "The registration has obligations or its quote changed.");
       }
       await this.#chain.assertSigningRevision?.();
       const payer = await this.#vault.signer(MAIN_KEY);
       const op = await sendOperation({ chain: this.#chain, store: this.#store, id, fingerprint: q.id,
-        kind: "retirement", signer: payer, recipient: payer.address, jobId: q.jobId, amount: BigInt(q.credit.lamports),
+        kind: "retirement", expectedFee: BigInt(q.fee.lamports), signer: payer, recipient: payer.address, jobId: q.jobId, amount: BigInt(q.credit.lamports),
         checkExpiry: () => this.#checkQuoteExpiry(q.expiresAt),
         instructions: [await facade.deregisterAgent({ agent: q.registration, authority: payer })] });
       const evidence = op.state === "confirmed" ? await this.#chain.accountChange?.(payer.address, op.receipt.signature) : null;
