@@ -3007,16 +3007,14 @@ export async function checkSettlements(
     const task = record.task as Address;
     const taskRead = await readTaskAccount(ctx, task);
     const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
-    if (decodedTask === null) {
-      // A marker has no terms. Older journals may only have the gross reward.
-      wouldPay.set(record, BigInt(record.expectedPayoutLamports ?? record.rewardAmount));
-    } else if (unwrapOption(decodedTask.rewardMint) === null) {
-      const payout = expectedWorkerPayout(decodedTask);
-      wouldPay.set(record, payout);
-      if (record.expectedPayoutLamports !== payout.toString()) {
-        record.expectedPayoutLamports = payout.toString();
+    if (decodedTask === null || unwrapOption(decodedTask.rewardMint) === null) {
+      // Only backfill older journals. Later completions can have a different share.
+      if (record.expectedPayoutLamports === undefined && decodedTask !== null) {
+        record.expectedPayoutLamports = expectedWorkerPayout(decodedTask).toString();
         stateChanged = true;
       }
+      // If the task was already compacted, only the journal has its terms.
+      wouldPay.set(record, BigInt(record.expectedPayoutLamports ?? record.rewardAmount));
     }
     const submittedAt = Date.parse(record.submittedAt);
     const insideReconciliationGrace =
