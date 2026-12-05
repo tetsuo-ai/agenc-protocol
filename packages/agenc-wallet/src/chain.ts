@@ -2,7 +2,8 @@ import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { balanceChanges, workSimulationMessage } from "./work-simulation.js";
+import { estimateBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, simulationTransaction, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
+import { balanceChanges } from "./work-simulation.js";
 // The one seam between the wallet and a Solana cluster. Everything above this
 // file asks for bytes, balances and a signing client; nothing above it knows
 // whether the cluster is mainnet over RPC or the in-process sandbox.
@@ -12,7 +13,7 @@ import {
   createDefaultRpcTransport,
   createSolanaRpcFromTransport,
   getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction, getTransactionDecoder,
-  type Address,
+  type Address, type AddressesByLookupTableAddress,
   type Blockhash,
   type Instruction,
   type RpcTransport,
@@ -69,6 +70,11 @@ export interface Chain {
   contestHistory?(task: Address, since: string | null, checkpoint?: import("./contest-history.js").ContestCheckpoint): Promise<import("./contest-history.js").ContestHistory>;
   readonly network: WalletNetwork;
   balanceAfter?(tx: Transaction, payer: Address): Promise<bigint | null>;
+  unitPriceFor?(writable: readonly Address[]): Promise<bigint>;
+  /** Price the instructions a hosted moderator has already built. */
+  computeBudgetFor?(payer: Address, instructions: readonly Instruction[]): Promise<ComputeBudget>;
+  /** Total network fee for a transaction whose instructions are known. */
+  quoteFee?(payer: Address, instructions: readonly Instruction[]): Promise<bigint>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
   workOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
   /**
@@ -77,7 +83,7 @@ export interface Chain {
    * program unless the program is on the revision this service signs for
    * (`assertSigningRevision`).
    */
-  clientFor(signer: TransactionSigner, options?: { review: boolean }): MarketplaceClient;
+  clientFor(signer: TransactionSigner, options?: { review?: boolean; expectedFee?: bigint }): MarketplaceClient;
   /**
    * Send a transaction that was built somewhere else, once it carries every
    * signature it needs. Returns its signature when it is confirmed. The
@@ -122,8 +128,8 @@ export interface Chain {
   /** Program-account scans (task discovery for the earn side). */
   readonly gpa: ProgramAccountsSource;
   /**
-   * The most one plain transfer costs in fees on this chain. A wallet that
-   * sends "everything" keeps this much back so the transfer itself can pay.
+   * Maximum network fee for a single-signature transaction. Multi-step
+   * quotes reserve this amount for a step whose instructions are not yet known.
    */
   readonly transferFeeLamports: bigint;
   /** Most recent verified settlement transaction for a task, when known. */
@@ -333,8 +339,8 @@ export interface RpcChainOptions {
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
-   * Priority fee in micro-lamports per compute unit. Unset sends without one.
-   * When set, transactions also carry an explicit compute-unit limit.
+   * Optional higher floor for the sampled price in micro-lamports per unit.
+   * The per-transaction priority fee cap still applies.
    */
   computeUnitPrice?: bigint;
 }
@@ -355,9 +361,6 @@ const CONFIRM_POLL_MS = 2_000;
  * confirmation stays under the connection's pace of 1.5 calls a second.
  */
 export const REBROADCAST_MS = 4_000;
-
-/** Compute-unit ceiling used whenever a priority fee is configured. */
-const PRICED_COMPUTE_UNIT_LIMIT = 250_000;
 
 /** Wrap any RPC failure as a plain "cannot reach the network" refusal. */
 async function network<T>(work: () => Promise<T>): Promise<T> {
@@ -414,10 +417,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         : { data: new Uint8Array(Buffer.from(value.data[0], "base64")), owner: value.owner };
     });
 
-  const priorityFee =
-    options.computeUnitPrice === undefined
-      ? 0n
-      : (options.computeUnitPrice * BigInt(PRICED_COMPUTE_UNIT_LIMIT) + 999_999n) / 1_000_000n;
+  const budgetFor = (payer: Address, instructions: readonly Instruction[], tables?: AddressesByLookupTableAddress) =>
+    estimateBudget(rpc, payer, instructions, options.computeUnitPrice, tables);
   async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
     const status = async () => (await rpc.getSignatureStatuses([receipt.signature as Signature], {
       searchTransactionHistory: true,
@@ -468,31 +469,45 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       }).send();
       return value.err === null ? value.accounts?.[0]?.lamports ?? null : null;
     },
-    async simulateWork(payer, ix, guards) {
-      // Not the send transport's blockhash: there, reading one is a send's, and runs that send's checks first.
-      const { blockhash } = await sends.getLatestBlockhash();
-      const { tx, accounts } = workSimulationMessage(payer, ix, blockhash, options.computeUnitPrice === undefined ? undefined : PRICED_COMPUTE_UNIT_LIMIT, options.computeUnitPrice, guards);
+    unitPriceFor: writable => localUnitPrice(rpc, writable, options.computeUnitPrice),
+    computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions)).budget,
+    quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
+    async simulateWork(payer, ix, guards = []) {
+      const instructions = [...guards, ix];
+      let estimate: Awaited<ReturnType<typeof budgetFor>>;
+      try {
+        estimate = await budgetFor(payer, instructions);
+      } catch (error) {
+        if (error instanceof WalletError) return null;
+        throw error;
+      }
+      const tx = simulationTransaction(payer, instructions, estimate.budget);
       const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
         encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
       }).send();
-      if (value.err !== null || !value.preBalances || !value.postBalances || value.fee == null) return null;
-      return balanceChanges(accounts, value.preBalances, value.postBalances, value.fee);
+      const { fee } = estimate;
+      if (value.err !== null || !value.preBalances || !value.postBalances || value.fee !== fee) return null;
+      const accounts = getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts;
+      return balanceChanges(accounts, value.preBalances, value.postBalances, fee);
     },
     listingSendOutcome,
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
     network: options.network,
-    transferFeeLamports: BASE_FEE_LAMPORTS + priorityFee,
+    // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
+    transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
     clientFor(signer, sendOptions) {
       return revisionGatedClient(
         createMarketplaceClient({
           transport: sendOptions?.review ? reviewTransport : transport,
           signer,
-          ...(options.computeUnitPrice !== undefined
-            ? {
-                computeUnitPrice: options.computeUnitPrice,
-                computeUnitLimit: PRICED_COMPUTE_UNIT_LIMIT,
-              }
-            : {}),
+          allowResign: false,
+          async estimateComputeBudget(instructions, tables) {
+            const { budget, fee } = await budgetFor(signer.address, instructions, tables);
+            const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
+            if (expected !== undefined && fee !== expected)
+              throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
+            return budget;
+          },
         }),
         signingRevision,
       );
@@ -500,6 +515,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     async sendSigned(transaction) {
       // Only a marketplace call reaches here (a job's safety check).
       await signingRevision();
+      const budget = wireBudget(transaction);
+      if (!budget || budget.computeUnitLimit === 0 || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS)
+        throw new WalletError("NOT_AVAILABLE", "The moderator payment needs a capped priority fee.");
       return sendThroughTransport(transport, transaction, sends);
     },
     assertSigningRevision: signingRevision,

@@ -5,7 +5,7 @@ import { finishChildReserve } from "./child-publication.js";
 import { APPROVAL_FEE_LAMPORTS } from "./approval.js";
 import { childForJob, childHolds, type ChildHireRecord } from "./child-hire-store.js";
 import { WalletError } from "./errors.js";
-import { microcents, remainingJobMicrocents } from "./job-money.js";
+import { microcents, purchaseStepFee, remainingJobMicrocents } from "./job-money.js";
 import { inTransportScope, type PendingListingSend } from "./transport-scope.js";
 import type { JobRecord, StateStore } from "./store.js";
 
@@ -18,10 +18,11 @@ export interface ChildSettlementAttempt extends PendingListingSend {
 }
 export function remainingChildFees(child: ChildHireRecord) {
   const fees = BigInt(child.view.quote.networkFees?.lamports ?? "0");
+  const moderation = BigInt(child.view.quote.moderationFee?.lamports ?? APPROVAL_FEE_LAMPORTS);
   // Earlier quotes reserved three ordinary review fees, alongside record rent.
   const cap = BigInt(
     child.maximumReviewFees ??
-      (fees > APPROVAL_FEE_LAMPORTS ? ((fees - APPROVAL_FEE_LAMPORTS) / 4n) * 3n : 0n),
+      (fees > moderation ? ((fees - moderation) / 4n) * 3n : 0n),
   );
   return cap - BigInt(child.reviewFeesSpent ?? child.reviewSpent ?? "0");
 }
@@ -73,7 +74,7 @@ export async function withChildSettlement<T>(
   send: () => Promise<T>,
 ) {
   await reconcileChildSettlement(store, chain, job, now());
-  const fee = chain.transferFeeLamports;
+  const fee = purchaseStepFee(chain, job.approvedCosts);
   const cost = rent + fee;
   const check = () => {
     const r = childForJob(store.state, job)!;

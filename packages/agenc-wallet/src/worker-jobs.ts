@@ -2,6 +2,7 @@ import { address } from "@solana/kit";
 import { chosenReleaseWindow, type HeldWork, type OpenWork } from "@tetsuo-ai/agenc-worker";
 import type { WorkerJobView, WorkAction } from "./client/types.js";
 import { WalletError } from "./errors.js";
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { money } from "./views.js";
 
 export function workAddress(task: string) {
@@ -72,7 +73,9 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
     changes.set(to, change(to) - amount);
   };
   const fee = BigInt(sim.fee);
-  transfer("Network fee", job.worker, "Network", fee);
+  const priority = fee > BASE_FEE_LAMPORTS ? fee - BASE_FEE_LAMPORTS : 0n;
+  transfer("Network fee", job.worker, "Network", fee - priority);
+  transfer("Priority fee", job.worker, "Network", priority);
   if (action === "claim") {
     transfer("Claim deposit", job.worker, job.claimAccount, BigInt(job.deposit));
     transfer("Claim rent", job.worker, job.claimAccount, change(job.claimAccount));

@@ -282,6 +282,16 @@ export type MarketplaceClientConfig = MarketplaceClientConnectionConfig & {
    * a single facade instruction actually consumes.
    */
   computeUnitPrice?: bigint | number;
+  /**
+   * Size and price each send from its complete instruction list before reading
+   * its blockhash. When configured, this policy owns both budget instructions.
+   */
+  estimateComputeBudget?: (
+    instructions: readonly Instruction[],
+    lookupTables?: AddressesByLookupTableAddress,
+  ) => Promise<{ computeUnitLimit: number; computeUnitPrice: bigint }>;
+  /** Set to false to prevent fresh signatures on retries, including per-call retry overrides. */
+  allowResign?: boolean;
   /** Proven-pre-broadcast blockhash-expiry retry bound. Defaults to 3. */
   maxRetries?: number;
   /**
@@ -331,9 +341,9 @@ export interface MarketplaceClient {
   /**
    * Assemble, sign, submit, and confirm a transaction from instructions.
    *
-   * Compute-budget instructions are prepended per the client config (override
-   * or disable per call via `options`). On a proven pre-broadcast blockhash
-   * expiry the client re-fetches the blockhash, RE-SIGNS, and resends, up to
+   * A configured estimator sets both compute-budget instructions. Otherwise
+   * per-call options override the client's budget defaults. With automatic
+   * re-signing enabled, a proven pre-broadcast blockhash expiry retries up to
    * `maxRetries` times. Any other failure — including blockhash fetch/signing
    * errors and outcome-ambiguous post-broadcast expiry — rejects with an
    * {@link AgencError} (the original error is preserved as `cause`).
@@ -624,6 +634,8 @@ export function createMarketplaceClient(
   const defaultComputeUnitLimit =
     config.computeUnitLimit ?? DEFAULT_COMPUTE_UNIT_LIMIT;
   const defaultComputeUnitPrice = config.computeUnitPrice;
+  const estimateComputeBudget = config.estimateComputeBudget;
+  const allowResign = config.allowResign !== false;
   const defaultMaxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
   const defaultReferrer =
     config.referrer === undefined
@@ -828,13 +840,13 @@ export function createMarketplaceClient(
     let allInstructions: readonly Instruction[];
     try {
       allInstructions = canonicalizeInstructionSigners(
-        [...computeBudgetInstructions(options), ...instructions],
+        estimateComputeBudget ? instructions : [...computeBudgetInstructions(options), ...instructions],
         signer,
       );
     } catch (error) {
       throw toAgencError(error);
     }
-    const maxRetries = options?.maxRetries ?? defaultMaxRetries;
+    const maxRetries = allowResign ? options?.maxRetries ?? defaultMaxRetries : 0;
     const lookupTableAddresses = snapshotLookupTableAddresses(
       options?.addressLookupTableAddresses ?? [],
       "MarketplaceClient.send: addressLookupTableAddresses",
@@ -853,6 +865,18 @@ export function createMarketplaceClient(
           lookupTableAddresses,
           await transport.resolveAddressLookupTables(lookupTableAddresses),
         );
+      } catch (error) {
+        throw toAgencError(error);
+      }
+    }
+    if (estimateComputeBudget) {
+      try {
+        const budget = await estimateComputeBudget(allInstructions, lookupTables);
+        allInstructions = [
+          getSetComputeUnitLimitInstruction(budget.computeUnitLimit),
+          getSetComputeUnitPriceInstruction(budget.computeUnitPrice),
+          ...allInstructions,
+        ];
       } catch (error) {
         throw toAgencError(error);
       }

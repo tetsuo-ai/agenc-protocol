@@ -14,7 +14,9 @@ export interface ReviewConfirmation extends ReviewDraft {
 export interface ReviewQuote {
   id: string;
   actions: ReviewAction[];
+  /** Per-action network fee ceiling, including the priority fee. */
   fee: Money;
+  maximumPriorityFee?: Money;
   rejectionTotal: Money;
   disputeTotal: Money;
   rejectionRent: Money;

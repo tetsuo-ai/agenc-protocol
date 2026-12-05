@@ -9,6 +9,7 @@ import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewQuote } 
 import { WalletError } from "./errors.js";
 import { disputeDeposit, readProgramAccount, readSubmission, readTask, readTurnDownOnChain, snapshotReader } from "./market.js";
 import { publishReviewBytes, type MarketServices } from "./services.js";
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { money } from "./views.js";
 
 export function reviewNote(input: unknown): string {
@@ -141,6 +142,7 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   const id = createHash("sha256").update(JSON.stringify([jobId, task, provider, funding, actions, deliveryHash, submission.account.submissionCount, claimGeneration,
     reviewEndsAt, reviewWindowSeconds, String(held?.expiresAt), String(account.deadline), String(record.lamports), String(disputeRent), String(bond), String(chain.transferFeeLamports)])).digest("hex");
   quote = { ...funding, ...(buying && { submissionBound: true }), id, actions, deliveryHash, submissionCount: submission.account.submissionCount, claimGeneration, canPay, reviewEndsAt, reviewWindowSeconds, bond: money(bond, rate), fee: money(chain.transferFeeLamports, rate),
+    ...(chain.transferFeeLamports > BASE_FEE_LAMPORTS && { maximumPriorityFee: money(chain.transferFeeLamports - BASE_FEE_LAMPORTS, rate) }),
     estimatedResubmitBy: due === null || now === null ? null : Math.max(due, now + Math.max(86400, reviewWindowSeconds)) * 1000,
     rejectionTotal: money(chain.transferFeeLamports + record.lamports, rate),
     disputeTotal: money(chain.transferFeeLamports + bond + disputeRent, rate),

@@ -93,7 +93,7 @@ export function buildJobQuote(record: JobRecord, input: {
     ...record, payer, approvalId,
     ...(hire && record.terms && { terms: { ...record.terms, hire } }),
     ...(rate !== null && { maxPriceCents: record.maxPriceCents ?? Number(microcents(BigInt(record.priceLamports), rate)) / 1_000_000 }),
-    approvedCosts: { ...(input.rentTerms && { rentTerms: input.rentTerms }), networkFees: deposits.networkFees.toString(), cancellationRent: deposits.cancellationRent.toString(), total: deposits.total.toString(), kept: deposits.kept.toString(), protocolFeeBps, expiresAt },
+    approvedCosts: { ...(deposits.moderationFee !== undefined && { moderationFee: deposits.moderationFee.toString() }), ...(input.rentTerms && { rentTerms: input.rentTerms }), networkFees: deposits.networkFees.toString(), cancellationRent: deposits.cancellationRent.toString(), total: deposits.total.toString(), kept: deposits.kept.toString(), protocolFeeBps, expiresAt },
   };
   const approval: ApprovalRecord = {
     id: approvalId,
@@ -117,6 +117,7 @@ export function buildJobQuote(record: JobRecord, input: {
     fromMainLamports: payer === "main" ? (BigInt(job.priceLamports) + cost.extra).toString() : "0",
     protocolFeeBps,
     networkFees: deposits.networkFees.toString(),
+    ...(deposits.moderationFee !== undefined && { moderationFee: deposits.moderationFee.toString() }),
     retainedRent: (deposits.kept - deposits.cancellationRent - BigInt(record.contestRegistration?.rent ?? "0") - BigInt(record.contestRegistration?.stake ?? "0")).toString(),
     cancellationRent: deposits.cancellationRent.toString(),
     ...(deposits.firstRecordRent !== undefined && deposits.firstRecordRent > 0n && { firstRecordRent: deposits.firstRecordRent.toString() }),

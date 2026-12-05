@@ -35,12 +35,9 @@ live; no mainnet hire has been made with this package yet.
   jobs. It cannot move money between wallets, change its limit, approve its
   own request, turn down a delivery, post from the main balance, or
   withdraw. Those belong to the owner.
-- One kind of transaction is **built by someone else**: the approval of a
-  job's request, or of a service's description, comes from the marketplace's
-  safety check already signed by its approver, for the wallet that asked to
-  pay for and send. The wallet reads it back byte for byte before signing and
-  refuses anything but a transfer to that approver of no more than the
-  approval record's deposit, followed by exactly the approval it asked for.
+- The marketplace moderator builds and signs task and listing safety-check payments.
+  The wallet verifies the target, deposit, compute limit and priority fee before adding
+  the payer's signature. A hosted moderator must include the requested budget.
 
 ## What a job costs
 
@@ -51,13 +48,10 @@ mainnet:
   The marketplace keeps its fee out of it (5% on mainnet): `market.find`
   gives each service's share and amount as `marketFee`. It is part of the
   price, not added to it.
-- **A network fee that is not returned**, even when the job is cancelled: the
-  deposit of the small marker that stays where the job's record was once the
-  finished job is tidied (revision 9), and six transaction fees. At mainnet's
-  rent on 2026-11-14 that is 934,720 + 30,000 = 964,720 lamports (about $0.07
-  with SOL at $69). The rest of the job record's deposit, and the deposit
-  behind the record of the safety check of your request (whoever asks for a
-  check pays for it), come back when the job is tidied.
+- **Network fees and marker rent.** A job quote reserves fees for five transactions
+  and six signatures. On an RPC chain that is up to 280,000 lamports in network fees,
+  plus the rent for the marker that stays after cleanup. The job and safety-check
+  record deposits come back when the job is tidied.
 - **A one-time record** per paying wallet on its first hire (990,600 lamports
   on mainnet at the documented rent rate).
 - **Deposits that come back** when the finished job is tidied. The wallet
@@ -101,6 +95,38 @@ mainnet:
   pay: no open job it pays for, and for an agent, no earning. Otherwise it
   keeps the minimum and the fee room each open job was set up with, so those
   jobs can still finish.
+
+RPC transactions request 120% of their simulated compute use, rounded up to a
+maximum of 1,400,000 units. The wallet samples the latest 20 fee slots for the
+transaction's writable accounts, including its payer. It uses the 75th percentile
+and a floor of 1,000 micro-lamports per unit. Missing fee history uses the floor.
+An optional higher floor still obeys the 50,000-lamport priority fee cap.
+
+The priority fee is the requested units times the unit price, divided by one
+million and rounded up to whole lamports. For example, 80,000 simulated units at
+25,000 micro-lamports per unit cost 2,400 lamports in priority fees. With one
+signature the network fee is 7,400 lamports, or 0.0000074 SOL. Work quotes show
+the priority fee as a separate transfer. Quotes covering future steps include the
+maximum network fees.
+
+In the local worker fixture, a rate of 25,000 micro-lamports per unit gave
+these single-signature network fees. Account state can change the compute used.
+
+| Action | Simulated units | Total network fee in lamports |
+| --- | ---: | ---: |
+| Take | 45,345 to 51,588 | 6,361 to 6,548 |
+| Submit | 39,960 | 6,199 |
+| Give Back | 43,740 to 45,240 | 6,313 to 6,358 |
+
+Task and listing moderation requests include a `computeBudget` object with
+`computeUnitPriceMicroLamports`, `marginPercent` and `maxPriorityFeeLamports`.
+The moderator simulates its payment with both budget instructions, applies the
+margin and caps the unit price at `floor(50,000 × 1,000,000 / requested units)`.
+It signs the resulting limit and price in that order. The wallet checks both
+against the original price sample and its own simulation before co-signing.
+A funded job keeps its approved fee limits after an upgrade. If the approval
+covered only the two signature fees, the moderator signs a zero unit price
+and the wallet verifies that the network fee is exactly 10,000 lamports.
 
 `market.find` returns the network fee, and an approval lists price, fee and
 returnable deposit separately.

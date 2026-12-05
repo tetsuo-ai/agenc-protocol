@@ -176,11 +176,6 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     refund = balance(selected.claim) + balance(submission);
     transfer("Entry deposit and rent", recipient, refund);
   }
-  const quote: ContestQuote = { id, entryId: input.entryId, action: input.action, reason, recipient, payer: creator.address, treasury,
-    stateHash: Buffer.from(digest).toString("hex"), chainExpiry, rate, transfers, ...(entry && { proof: entry.hash }),
-    claimGeneration: account ? Buffer.from(account.reserved).readBigUInt64LE(3).toString() : "0",
-    gross: amounts(gross), grossLimit: amounts(gross), feeLimit: amounts(fee), prize: amounts(gross - fee), marketFee: amounts(fee),
-    entryRefund: amounts(refund), networkFee: amounts(chain.transferFeeLamports), recordCost: amounts(recordCost), expiresAt };
   // Revision 9 validates PDA seeds and authorities itself. Bind the mutable values
   // it reads for this decision in the same transaction, including unsolicited rent top-ups.
   const guardedData = new Set<Address>([task, lighthouse.RENT]);
@@ -213,5 +208,11 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     if (!claims.some(c => c.workerAgent === key)) instructions.push(lighthouse.assertLamports(key, item?.lamports ?? 0n));
   }
   instructions.push(ix);
+  const networkFee = await chain.quoteFee?.(creator.address, instructions) ?? chain.transferFeeLamports;
+  const quote: ContestQuote = { id, entryId: input.entryId, action: input.action, reason, recipient, payer: creator.address, treasury,
+    stateHash: Buffer.from(digest).toString("hex"), chainExpiry, rate, transfers, ...(entry && { proof: entry.hash }),
+    claimGeneration: account ? Buffer.from(account.reserved).readBigUInt64LE(3).toString() : "0",
+    gross: amounts(gross), grossLimit: amounts(gross), feeLimit: amounts(fee), prize: amounts(gross - fee), marketFee: amounts(fee),
+    entryRefund: amounts(refund), networkFee: amounts(networkFee), recordCost: amounts(recordCost), expiresAt };
   return { quote, instructions };
 }

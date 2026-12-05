@@ -63,7 +63,7 @@ export function createPublicCatalog(chain: Chain, services: MarketServices, pric
     if (params.offset && !params.cursor) throw new Error("Start the search again for a new cursor.");
     const { page, rate } = await discovery.search(params);
     const rent = await markerRent();
-    return { ...page, discovery: DISCOVERY_CAPABILITY, networkFee: money(rent + jobNetworkFees(chain.transferFeeLamports), rate) };
+    return { ...page, discovery: DISCOVERY_CAPABILITY, networkFee: money(rent + jobNetworkFees(chain), rate) };
   };
 }
 

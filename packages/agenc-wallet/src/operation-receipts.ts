@@ -1,3 +1,4 @@
+import { operationFee } from "./priority-fee.js";
 import { signedOperation, recordsSignedOperations } from "./operation-transport.js";
 import { createHash, randomUUID } from "node:crypto";
 import { address, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type Blockhash, type Instruction, type KeyPairSigner } from "@solana/kit";
@@ -29,6 +30,11 @@ export function operationFingerprint(fields: readonly unknown[]) {
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 export const operationId = () => randomUUID();
+
+/** Give identical transfers in the same block distinct operation signatures. */
+export function operationMemo(id: string): Instruction {
+  return { programAddress: address("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"), data: Buffer.from("agenc.operation.v1 " + id) };
+}
 
 function savedTransaction(op: MoneyOperation) {
   if (!op.receipt.signedTransaction) return null;
@@ -106,15 +112,16 @@ export async function reconcileOperation(chain: Chain, store: StateStore, id: st
 export async function sendOperation(options: {
   chain: Chain; store: StateStore; signer: KeyPairSigner; id: string; fingerprint: string;
   kind: string; recipient: Address; amount: bigint; instructions: Instruction[]; jobId?: string;
+  expectedFee?: bigint;
   allowance?: MoneyOperation["allowance"];
   checkExpiry?: () => void;
   refused?: (draft: WalletState, receipt: PendingListingSend) => void;
-  reserve?: (draft: WalletState, receipt: PendingListingSend) => void;
+  reserve?: (draft: WalletState, receipt: PendingListingSend, fee: bigint) => void;
 }): Promise<MoneyOperation> {
   const { chain, store, signer, id, fingerprint } = options;
   const released: OperationRelease = (draft, row) => options.refused?.(draft, row.receipt);
   const prior = await reconcileOperation(chain, store, id, released);
-  const client = chain.clientFor(signer);
+  const client = chain.clientFor(signer, options.expectedFee === undefined ? undefined : { expectedFee: options.expectedFee });
   const transport = client.transport;
   if (prior) {
     if (prior.fingerprint !== fingerprint || prior.payer !== signer.address)
@@ -139,19 +146,18 @@ export async function sendOperation(options: {
         if (store.operation(id)) throw new WalletError("NOT_ALLOWED", "This operation is already signed.");
         const receipt = { signature, lastValidBlockHeight: String(tx.lifetimeConstraint.lastValidBlockHeight),
           signedTransaction: getBase64EncodedWireTransaction(tx) };
-        options.reserve?.(draft, receipt);
+        const fee = operationFee(tx);
+        options.reserve?.(draft, receipt, fee);
         (draft.moneyOperations ??= {})[id] = {
           id, network: chain.network, fingerprint, kind: options.kind, payer: signer.address, recipient: options.recipient,
-          state: "pending", amount: String(options.amount), fee: String(chain.transferFeeLamports),
+          state: "pending", amount: String(options.amount), fee: String(fee),
           ...(options.jobId && { jobId: options.jobId }),
           ...(options.allowance && { allowance: options.allowance }), receipt,
         };
       });
   }
-  // Even two intentional identical sends in the same block have distinct signatures.
-  const memo = { programAddress: address("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"), data: Buffer.from("agenc.operation.v1 " + id) };
   try {
-    const result = await signedOperation.run(record, () => client.send([...options.instructions, memo], { maxRetries: 0, ...(options.checkExpiry && {assertAuthorized:options.checkExpiry}) }));
+    const result = await signedOperation.run(record, () => client.send([...options.instructions, operationMemo(id)], { maxRetries: 0, ...(options.checkExpiry && {assertAuthorized:options.checkExpiry}) }));
     if (store.operation(id)?.receipt.signature !== result.signature) throw new WalletError("NETWORK", "The signature did not match.");
     settleOperation(store, id, "confirmed");
   } catch (error) {
