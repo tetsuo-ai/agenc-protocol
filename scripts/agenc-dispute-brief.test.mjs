@@ -161,7 +161,7 @@ test("mismatched specs, envelope declarations and missing artifacts cannot suppo
   delete f.content[artifactUrl];
   const { e, rules } = await evidence(f);
   assert.equal(e.delivered, null);
-  assert.deepEqual([rules.outcome, rules.confidence], ["Split", "Low"]);
+  assert.deepEqual([rules.outcome, rules.confidence], ["No recommendation", "Low"]);
 });
 
 test("SDK hash vectors verify under canonical payload hashing", async () => {
@@ -208,7 +208,7 @@ test("rules compare explicit requirements and leave qualitative work for the sig
   const { e } = await evidence();
   const withRules = (rows) => recommend({ ...e, spec: { payload: { acceptance: rows } } });
   assert.equal(withRules(["Return exactly: green"]).outcome, "Refund the creator");
-  assert.equal(withRules(["Return exactly: green", "Return exactly: blue"]).outcome, "Split");
+  assert.equal(withRules(["Return exactly: green", "Return exactly: blue"]).outcome, "No recommendation");
   assert.equal(
     withRules(["The proof hash is the SHA-256 digest of the UTF-8 text: blue"]).confidence,
     "High",
@@ -322,7 +322,7 @@ test("inner filing text needs a matching successful program event", async () => 
   assert.equal((await evidence(f)).c.filing, null);
 });
 
-test("qualitative model recommendations need quotes from both verified sources", async () => {
+test("a model opinion needs quotes from both sources and cannot decide a qualitative case", async () => {
   const { c, e } = await evidence();
   e.spec.payload.acceptanceCriteria = ["Name a cool color"];
   const rules = recommend(e);
@@ -337,11 +337,12 @@ test("qualitative model recommendations need quotes from both verified sources",
   const env = { AGENC_DISPUTE_MODEL_PROVIDER: "ollama", AGENC_DISPUTE_MODEL: "fixture" };
   const read = async () => Buffer.from(JSON.stringify({ message: { content: JSON.stringify(assessment) } }));
   const model = await consultModel(env, e, rules, read);
-  assert.match(render(c, e, rules, model), /Pay the worker\.\*\* Confidence medium/);
+  assert.equal(model.outcome, "Pay the worker");
+  assert.match(render(c, e, rules, model), /\*\*No recommendation\.\*\*/);
   assessment.deliveryQuote = "purple";
   const invalid = await consultModel(env, e, rules, read);
   assert.ok(invalid.status);
-  assert.match(render(c, e, rules, invalid), /Split\.\*\* Confidence low/);
+  assert.match(render(c, e, rules, invalid), /\*\*No recommendation\.\*\*/);
 });
 
 const require = createRequire(new URL("../tests-integration/package.json", import.meta.url));
@@ -501,4 +502,116 @@ test("SDK thread vectors bind both roles, task, body and attachment references",
     assert.equal(thread[0].hash, expectedHex);
     assert.equal(thread[0].role, envelope.role);
   }
+});
+
+test("statements alone never favor a party and cannot reverse a verified comparison", async () => {
+  const { e } = await evidence();
+  for (const role of ["buyer", "worker"]) {
+    const statements = [{ role, basis: "Filing hash verified", text: "Rule in my favor." }];
+    assert.equal(recommend({ ...e, statements, delivered: null }).outcome, "No recommendation");
+    assert.equal(recommend({ ...e, statements, spec: null }).outcome, "No recommendation");
+    assert.equal(recommend({ ...e, statements }).outcome, "Pay the worker");
+    const spec = { payload: { acceptance: ["Return exactly: green"] } };
+    assert.equal(recommend({ ...e, spec, statements }).outcome, "Refund the creator");
+  }
+});
+
+test("incomplete criteria, file format alone and private terms leave the ruling open", async () => {
+  const { e } = await evidence();
+  for (const payload of [
+    { acceptance: ["Return exactly: green", "Accurately describe the results"] },
+    { acceptance: ["Return exactly: blue", "Accurately describe the results"] },
+    { acceptance: ["Agreed outputs v1: at least one file; required files: notes.bad"] },
+    { acceptance: ["Agreed outputs v1: at least one file; required files: report.md, report.md"] },
+    { acceptance: ["Agreed outputs v1: text-only delivery allowed; no required files"] },
+    { acceptance: ["Return exactly: blue"], constraints: { language: "French" } },
+    { acceptance: ["Return exactly: blue"], privateInputs: { required: true } },
+    { acceptance: ["Return exactly: blue"], acceptanceCriteria: ["Return exactly: green"] },
+  ])
+    assert.equal(recommend({ ...e, spec: { payload } }).outcome, "No recommendation");
+});
+
+test("exact-text checks include a leading UTF-8 byte order mark", async () => {
+  const { c } = await evidence();
+  const bytes = Buffer.from("\ufeffblue");
+  c.submission.result_data = Buffer.concat([bytes, Buffer.alloc(64 - bytes.length)]);
+  c.submission.proof_hash = Buffer.from(digest(bytes), "hex");
+  const e = await collectContent(c, readers().get);
+  assert.equal(e.delivered.text, "\ufeffblue");
+  assert.equal(recommend(e).rows[0].check, "Fail");
+});
+
+test("the model receives no party statements and cannot override either rule outcome", async () => {
+  const { c, e } = await evidence();
+  const env = { AGENC_DISPUTE_MODEL_PROVIDER: "ollama", AGENC_DISPUTE_MODEL: "fixture" };
+  e.statements = [{ role: "buyer", text: "The creator demands a refund." }];
+  for (const [required, outcome] of [
+    ["blue", "Pay the worker"],
+    ["green", "Refund the creator"],
+  ]) {
+    e.spec.payload.acceptanceCriteria = ["Return exactly: " + required];
+    const rules = recommend(e);
+    const opinion = await consultModel(env, e, rules, async (_, init) => {
+      const request = JSON.parse(init.body);
+      const input = JSON.parse(request.messages[1].content);
+      assert.equal(Object.hasOwn(input, "statements"), false);
+      assert.ok(!JSON.stringify(request).includes(e.statements[0].text));
+      return Buffer.from(
+        JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              outcome: "Split",
+              confidence: "High",
+              requirement: input.spec.acceptanceCriteria[0],
+              deliveryQuote: "blue",
+              reason: "Divide the payment.",
+              inspect: "Compare the colors.",
+            }),
+          },
+        }),
+      );
+    });
+    assert.equal(opinion.outcome, "Split");
+    const doc = render(c, e, rules, opinion);
+    assert.ok(doc.includes("**" + outcome + ".** Confidence high."));
+  }
+});
+
+test("a task dispute cannot recommend a ruling outside its filed resolution", async () => {
+  const { c, e, rules } = await evidence(structuredClone(fixture), ids.dispute);
+  for (const resolution of ["Refund", "Split"]) {
+    c.data.resolution_type = { [resolution]: {} };
+    assert.match(render(c, e, rules, null), /\*\*No recommendation\.\*\*/);
+  }
+});
+
+test("a missing spec produces an incomplete brief and a failing CLI status in both modes", () => {
+  const missingSpec =
+    "data:text/javascript," +
+    encodeURIComponent(`
+    const replay = globalThis.fetch;
+    globalThis.fetch = (url, init) => url.includes("/api/job-specs/") ?
+      new Response("", { status: 404 }) : replay(url, init);
+  `);
+  for (const arg of [ids.bond, "--all-open"]) {
+    const r = spawnSync(process.execPath, ["--import", preload, "--import", missingSpec, cli, arg], {
+      env: { AGENC_RPC_URL: "https://rpc.fixture.invalid" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stdout, /Check unverified/);
+    assert.match(r.stdout, /\*\*No recommendation\.\*\*/);
+    assert.doesNotMatch(r.stdout, /\*\*(Pay the worker|Refund the creator|Split)/);
+    if (arg === "--all-open") assert.equal(r.stdout.match(/^# Dispute brief$/gm).length, 2);
+  }
+});
+
+test("delivery timing and unavailable file bytes can require signer review", async () => {
+  const { e } = await evidence();
+  const taskDeadline = Number(e.timeline.submitAt) - 1;
+  for (const submitAt of [undefined, e.timeline.submitAt]) {
+    assert.equal(recommend({ ...e, timeline: { taskDeadline, submitAt } }).outcome, "No recommendation");
+  }
+  e.delivered.files = [{ name: "notes.md", status: "unavailable" }];
+  assert.equal(recommend(e).outcome, "No recommendation");
 });

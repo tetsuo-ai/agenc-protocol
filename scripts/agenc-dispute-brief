@@ -22,6 +22,7 @@ async function main(args) {
       const rules = recommend(evidence);
       const model = await consultModel(process.env, evidence, rules);
       process.stdout.write(render(chain, evidence, rules, model) + "\n");
+      if (!evidence.spec || !evidence.delivered) process.exitCode = 1;
     } catch (e) {
       if (!all) throw e;
       console.log(`# Dispute ${c.address}\n\nEvidence pack incomplete. Check stderr.\n`);
