@@ -2942,6 +2942,34 @@ describe("settlement evidence coherence", () => {
     ).toEqual([[TASK, "2850000"], [SECOND_TASK, "3800000"]]);
   });
 
+  it.each(["full", "compacted"])("keeps the first collaborator's saved share after later completions (%s task)", async (form) => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-settlement-first-share-"));
+    const collaborative = {
+      taskType: TaskType.Collaborative, maxWorkers: 2, requiredCompletions: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500,
+    };
+    const exclusive = { rewardAmount: 4_000_000n, protocolFeeBps: 500 };
+    twoPendingJobs(stateDir, collaborative.rewardAmount, exclusive.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.PendingValidation, collaborative)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, exclusive)],
+      [WORKER, agentRegistrationData(50n)],
+    ]);
+    const ctx = context(stateDir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(loadState(stateDir).submissions[0]?.expectedPayoutLamports).toBe("1425001");
+
+    // Both collaborators have finished, but the earnings read has not caught up.
+    accounts.set(TASK, taskData(TaskStatus.Completed, { ...collaborative, completions: 2 }));
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    if (form === "compacted") accounts.set(TASK, taskMarkerData(TaskStatus.Completed));
+    accounts.set(SECOND_TASK, taskData(TaskStatus.Completed, { ...exclusive, completions: 1 }));
+    accounts.set(WORKER, agentRegistrationData(50n + 1_425_001n + 3_800_000n));
+    await checkSettlements(ctx, agent);
+    expect(loadState(stateDir).submissions.map(({ task, earnedLamports }) => [task, earnedLamports]))
+      .toEqual([[TASK, "1425001"], [SECOND_TASK, "3800000"]]);
+  });
+
   it("divides what came in by each job's terms when it is not what they pay", async () => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-settlement-two-paid-short-"),
@@ -3183,6 +3211,8 @@ describe("dividing one round's earnings", () => {
   it("adds up to exactly what came in", () => {
     expect(shareEarnings(100n, [60n, 40n])).toEqual([60n, 40n]);
     expect(shareEarnings(101n, [60n, 40n])).toEqual([61n, 40n]);
+    // The largest job gets the rounding lamport, with submission order breaking ties.
+    expect(shareEarnings(7n, [1n, 4n, 4n])).toEqual([0n, 4n, 3n]);
     expect(shareEarnings(10n, [1n, 1n, 1n])).toEqual([4n, 3n, 3n]);
     expect(shareEarnings(9n, [0n, 0n])).toEqual([5n, 4n]);
     expect(shareEarnings(0n, [5n, 5n])).toEqual([0n, 0n]);
