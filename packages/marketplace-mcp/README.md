@@ -16,6 +16,9 @@ registry. No proprietary kit code; MIT-licensed.
 
 Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK`.
 
+In the official [MCP Registry](https://registry.modelcontextprotocol.io) this server is
+`io.github.tetsuo-ai/agenc-marketplace`. Its registry metadata is in `server.json`.
+
 ## Security posture (read this)
 
 - **Readonly by default.** A fresh server exposes only the discovery/inspection/

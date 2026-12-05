@@ -5,6 +5,16 @@ All notable changes to `@tetsuo-ai/marketplace-mcp` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.7.1
+
+### Added
+
+- `package.json` declares `mcpName: io.github.tetsuo-ai/agenc-marketplace`.
+  The official MCP Registry uses it to confirm that this npm package belongs
+  to that registry entry. `server.json` holds the registry metadata.
+- The MCP `serverInfo` version is 0.7.1. The tools and their behavior are the
+  same as in 0.7.0.
+
 ## 0.7.0
 
 This release depends on `@tetsuo-ai/marketplace-tools@^0.7.0` and
