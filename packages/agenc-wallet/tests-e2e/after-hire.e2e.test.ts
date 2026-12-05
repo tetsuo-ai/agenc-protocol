@@ -1,5 +1,5 @@
 import { chmodSync, cpSync, mkdtempSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { address } from "@solana/kit";
 import type { WalletState } from "../src/store.js";
@@ -86,7 +86,8 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   expect(sellerJob.task).toBe(delivery.task);
   // A second owner session holds a signed decision for the first submission.
   const peerDir = mkdtempSync(join(tmpdir(), "review-peer-"));
-  cpSync(world.dataDir, peerDir, { recursive: true });
+  // The other device gets wallet data. Process locks belong to the source device.
+  cpSync(world.dataDir, peerDir, { recursive: true, filter: file => !["service.lock", "service-lock.sqlite"].includes(basename(file)) });
   chmodSync(join(peerDir, "earn", seller.id), 0o700);
   const lateDir = mkdtempSync(join(tmpdir(), "review-late-"));
   cpSync(peerDir, lateDir, { recursive: true });

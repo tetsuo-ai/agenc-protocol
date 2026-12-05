@@ -6,7 +6,7 @@
 // practice money.
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -56,6 +56,15 @@ async function startLocked(dir = mkdtempSync(path.join(tmpdir(), "agenc-wallet-b
   return { child, dir, unlockSocket, walletSocket, stderr: () => stderr };
 }
 
+/** First run is a child operation over inherited stdin, outside the unlock protocol. */
+async function provision(dir: string, secret: Buffer) {
+  const child = spawn(process.execPath, ["--import", "tsx", cli, "provision", "--data-dir", dir, "--network", "sandbox"],
+    { stdio: ["pipe", "ignore", "ignore"] });
+  const result = exited(child);
+  child.stdin!.end(JSON.stringify({ unlockSecret: secret.toString("base64") }) + "\n");
+  return result;
+}
+
 function startup(secret: Buffer, ownerToken = randomBytes(32).toString("hex")) {
   return { unlockSecret: secret.toString("base64"), ownerToken };
 }
@@ -96,6 +105,12 @@ describe("the wallet under a service manager", () => {
     await expect(connectWallet({ socketPath: service.walletSocket, token: "x".repeat(64), connectTimeoutMs: 1_000 })).rejects.toThrow();
 
     const secret = randomBytes(32);
+    const other = randomBytes(32);
+    await expect(openBackgroundWallet({ socketPath: service.unlockSocket, unlockSecret: other,
+      startup: () => startup(other) })).rejects.toThrow(/No wallet has been created/);
+    expect(existsSync(path.join(service.dir, "practice", "vault.json"))).toBe(false);
+    expect(await provision(service.dir, secret)).toBe(0);
+    expect(await provision(service.dir, other)).toBe(1);
     const line = startup(secret);
     const opened = await openBackgroundWallet({ socketPath: service.unlockSocket, unlockSecret: secret, startup: () => line });
     expect(opened).toEqual({ socket: service.walletSocket, ownerToken: line.ownerToken, unlocked: true });
@@ -139,6 +154,7 @@ describe("the wallet under a service manager", () => {
   it("gives nothing to a host that does not hold the secret", async () => {
     const service = await startLocked();
     const secret = randomBytes(32);
+    expect(await provision(service.dir, secret)).toBe(0);
     await openBackgroundWallet({ socketPath: service.unlockSocket, unlockSecret: secret, startup: () => startup(secret) });
 
     await expect(
@@ -159,6 +175,7 @@ describe("the wallet under a service manager", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "agenc-wallet-bg-"));
     const first = await startLocked(dir);
     const secret = randomBytes(32);
+    expect(await provision(dir, secret)).toBe(0);
     await openBackgroundWallet({ socketPath: first.unlockSocket, unlockSecret: secret, startup: () => startup(secret) });
     const gone = exited(first.child);
     first.child.kill("SIGTERM");

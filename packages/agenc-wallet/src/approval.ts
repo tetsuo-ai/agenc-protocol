@@ -21,6 +21,8 @@ import {
   getCompiledTransactionMessageDecoder,
   getCompiledTransactionMessageEncoder,
   getTransactionDecoder,
+  getPublicKeyFromAddress,
+  verifySignature,
   partiallySignTransaction,
   type Address,
   type KeyPairSigner,
@@ -165,6 +167,11 @@ export async function checkApprovalTransaction(
     transaction.signatures[expected.moderator] == null
   ) {
     refuse("the approver has not signed it");
+  }
+
+  const moderatorKey = await getPublicKeyFromAddress(expected.moderator);
+  if (!(await verifySignature(moderatorKey, transaction.signatures[expected.moderator]!, transaction.messageBytes))) {
+    refuse("the approver signature is invalid");
   }
 
   const instructions = message.instructions;

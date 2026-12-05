@@ -7,7 +7,6 @@ import {
   MAX_FRAME_BYTES,
   type MethodParams,
   type MethodResult,
-  type RpcHello,
   type RpcHelloReply,
   type RpcResponse,
   type WalletEvent,
@@ -42,11 +41,7 @@ export interface WalletClientOptions {
   onClose?: (reason: string) => void;
   /** Give up connecting after this long. Default 5 seconds. */
   connectTimeoutMs?: number;
-  /**
-   * Send no credential: prove it, after the service proved it holds it
-   * (`hello-proof.ts`). Always on Windows, where a program of the same user
-   * could have taken the pipe's name first; this turns it on elsewhere.
-   */
+  /** @deprecated Mutual authentication is always required. */
   proveServer?: boolean;
 }
 
@@ -123,10 +118,8 @@ const NOT_PROVED = "The wallet service did not prove it is your wallet, so no cr
 export function connectWallet(options: WalletClientOptions): Promise<WalletClient> {
   return new Promise<WalletClient>((resolve, reject) => {
     const socket: Socket = connect(options.socketPath);
-    const proveServer = options.proveServer ?? process.platform === "win32";
     let proving: HelloProofContext | null = null;
-    // With `proveServer`, nothing counts as the service's yes before it proved itself.
-    let serverProved = !proveServer;
+    let serverProved = false;
     const waiting = new Map<
       number,
       { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -275,24 +268,14 @@ export function connectWallet(options: WalletClientOptions): Promise<WalletClien
     );
 
     socket.on("connect", () => {
-      if (proveServer) {
-        proving = {
-          clientNonce: helloNonce(),
-          serverNonce: "",
-          ...(options.actAs !== undefined ? { actAs: options.actAs } : {}),
-          ...(options.onEvent ? { events: true } : {}),
-        };
-        send({ hello: 2, nonce: proving.clientNonce, ...(proving.events ? { events: true } : {}),
-          ...(proving.actAs !== undefined ? { actAs: proving.actAs } : {}) });
-        return;
-      }
-      const hello: RpcHello = {
-        hello: 1,
-        token: options.token,
-        ...(options.onEvent ? { events: true } : {}),
+      proving = {
+        clientNonce: helloNonce(),
+        serverNonce: "",
         ...(options.actAs !== undefined ? { actAs: options.actAs } : {}),
+        ...(options.onEvent ? { events: true } : {}),
       };
-      send(hello);
+      send({ hello: 2, nonce: proving.clientNonce, ...(proving.events ? { events: true } : {}),
+        ...(proving.actAs !== undefined ? { actAs: proving.actAs } : {}) });
     });
     socket.on("data", read);
     socket.on("error", (error) => {

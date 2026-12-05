@@ -932,15 +932,25 @@ export class AgencWallet {
 
   /** Open (or create) the wallet in `config.dataDir`. */
   static async open(config: WalletConfig): Promise<AgencWallet> {
-    if (!path.isAbsolute(config.dataDir)) {
+    return AgencWallet.openConfigured(config, () => config);
+  }
+
+  /** Authenticate the vault under lock before initializing any network-specific state. */
+  static async openConfigured(
+    location: Pick<WalletConfig, "dataDir" | "unlockSecret"> & { create?: boolean },
+    configure: () => Omit<WalletConfig, "dataDir" | "unlockSecret"> | Promise<Omit<WalletConfig, "dataDir" | "unlockSecret">>,
+  ): Promise<AgencWallet> {
+    if (!path.isAbsolute(location.dataDir)) {
       throw new WalletError("INTERNAL", "The wallet needs an absolute folder to keep its files in.");
     }
-    const vault = KeyVault.open({
-      file: path.join(config.dataDir, "vault.json"),
-      secret: config.unlockSecret,
-    });
-    const releaseLock = acquireServiceLock(config.dataDir);
+    const releaseLock = acquireServiceLock(location.dataDir);
     try {
+      const vault = KeyVault.open({
+        file: path.join(location.dataDir, "vault.json"),
+        secret: location.unlockSecret,
+        create: location.create ?? true,
+      });
+      const config = { ...(await configure()), dataDir: location.dataDir, unlockSecret: location.unlockSecret };
       if (!vault.has(MAIN_KEY)) await vault.create(MAIN_KEY);
       const store = StateStore.open(path.join(config.dataDir, "state.json"), (config.now ?? Date.now)());
       if (Object.values(store.state.jobs).some((job) => job.outcome === "paid" && !job.finalDeliveryChecked && (job.result !== null || job.deliveryPointer !== undefined))) {

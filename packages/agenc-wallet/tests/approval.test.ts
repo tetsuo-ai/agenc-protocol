@@ -443,6 +443,17 @@ describe("an approval this wallet refuses to sign", () => {
     );
   });
 
+  it("checks the moderator signature before using the payer key", async () => {
+    const wire = await honest();
+    // Two 64-byte signature slots follow the compact signature count.
+    wire[65] = wire[65]! ^ 1;
+    expect(await refused(wire)).toMatch(/approver signature is invalid/);
+    const unusedPayer: KeyPairSigner = { ...payer, get keyPair(): never { throw new Error("payer used"); } };
+    const chain = { getMinimumBalanceForRentExemption: async () => DEPOSIT } as unknown as Chain;
+    await expect(signApproval(chain, unusedPayer,
+      { transaction: wire, moderator: approver.address }, TARGET)).rejects.toMatchObject({ code: "NETWORK" });
+  });
+
   it("was not signed by the approver", async () => {
     const unsigned = await build([await taskApproval({ moderator: createNoopSigner(approver.address) })]);
     expect(await refused(unsigned)).toMatch(/has not signed/);
