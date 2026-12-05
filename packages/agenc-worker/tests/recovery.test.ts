@@ -2970,6 +2970,67 @@ describe("settlement evidence coherence", () => {
       .toEqual([[TASK, "1425001"], [SECOND_TASK, "3800000"]]);
   });
 
+  it.each(["full", "compacted"])("credits the later collaborator the base share (%s task)", async form => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-late-share-"));
+    const terms = { taskType: TaskType.Collaborative, requiredCompletions: 2, maxWorkers: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500 };
+    const exclusive = { rewardAmount: 1_000_000n, protocolFeeBps: 500 };
+    twoPendingJobs(dir, terms.rewardAmount, exclusive.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.PendingValidation, terms)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, exclusive)],
+    ]);
+    const ctx = context(dir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    accounts.set(TASK, form === "compacted" ? taskMarkerData(TaskStatus.Completed)
+      : taskData(TaskStatus.Completed, { ...terms, completions: 2 }));
+    accounts.set(SECOND_TASK, taskData(TaskStatus.Completed, exclusive));
+    accounts.set(WORKER, agentRegistrationData(50n + 1_425_000n + 950_000n));
+    expect((await checkSettlements(ctx, agent)).map(row => row.earnedLamports)).toEqual([1_425_000n, 950_000n]);
+  });
+
+  it("holds the rounding lamport when it could be the whole pay of a waiting job", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-small-share-"));
+    const terms = { taskType: TaskType.Collaborative, requiredCompletions: 2, maxWorkers: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500 };
+    const tiny = { ...terms, rewardAmount: 3n };
+    twoPendingJobs(dir, terms.rewardAmount, tiny.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.PendingValidation, terms)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, tiny)],
+    ]);
+    const ctx = context(dir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    accounts.set(TASK, taskMarkerData(TaskStatus.Completed));
+    accounts.set(WORKER, agentRegistrationData(50n + 1_425_000n + 1n));
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(loadState(dir).totalEarnedBaseline).toBe("50");
+    accounts.set(SECOND_TASK, taskMarkerData(TaskStatus.Completed));
+    expect((await checkSettlements(ctx, agent)).map(row => row.earnedLamports)).toEqual([1_425_000n, 1n]);
+  });
+
+  it("waits for a worker-specific receipt when either compacted task could own the extra lamport", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-ambiguous-share-"));
+    const terms = { taskType: TaskType.Collaborative, requiredCompletions: 2, maxWorkers: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500 };
+    twoPendingJobs(dir, terms.rewardAmount, terms.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([TASK, SECOND_TASK].map(task =>
+      [task, taskData(TaskStatus.PendingValidation, terms)]));
+    const ctx = context(dir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    for (const task of [TASK, SECOND_TASK]) accounts.set(task, taskMarkerData(TaskStatus.Completed));
+    accounts.set(WORKER, agentRegistrationData(50n + 2_850_001n));
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(loadState(dir).totalEarnedBaseline).toBe("50");
+    ctx.findWorkerPayout = async (task, creator, worker) => {
+      expect([creator, worker]).toEqual([CREATOR, WORKER]);
+      return task === TASK ? { amount: 1_425_000n, signature: "6".repeat(88) } : null;
+    };
+    expect((await checkSettlements(ctx, agent)).map(row => row.earnedLamports)).toEqual([1_425_000n, 1_425_001n]);
+    expect(loadState(dir).totalEarnedBaseline).toBe("2850051");
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+  });
+
   it("divides what came in by each job's terms when it is not what they pay", async () => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-settlement-two-paid-short-"),

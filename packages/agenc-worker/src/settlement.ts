@@ -1,3 +1,4 @@
+import { findTaskPda, parseAgencCoordinationEvents } from "@tetsuo-ai/marketplace-sdk";
 import { getBase58Encoder, type Address } from "@solana/kit";
 
 export const AGENC_PROGRAM_ID =
@@ -105,6 +106,36 @@ export async function findVerifiedSettlementSignature(
   task: Address,
   limit = DEFAULT_SETTLEMENT_SIGNATURE_SCAN_LIMIT,
 ): Promise<string | null> {
+  for await (const receipt of verifiedSettlements(rpc, task, limit)) return receipt.signature;
+  return null;
+}
+
+/** Find the payment to this worker, even if a different collaborator settled later. */
+export async function findVerifiedWorkerPayout(
+  rpc: SettlementRpc, task: Address, creator: Address, worker: Address,
+): Promise<{ amount: bigint; signature: string } | null> {
+  for await (const { transaction, signature } of verifiedSettlements(rpc, task, DEFAULT_SETTLEMENT_SIGNATURE_SCAN_LIMIT)) {
+    const logs = (transaction as { meta?: { logMessages?: unknown } }).meta?.logMessages;
+    if (!Array.isArray(logs) || !logs.every(line => typeof line === "string")) continue;
+    const amount = await workerPayoutFromLogs(logs, task, creator, worker);
+    if (amount !== null) return { amount, signature };
+  }
+  return null;
+}
+
+/** The program's payment event identifies both its task PDA and recipient. */
+export async function workerPayoutFromLogs(
+  logs: readonly string[], task: Address, creator: Address, worker: Address,
+): Promise<bigint | null> {
+  for (const event of parseAgencCoordinationEvents(logs)) {
+    if (event.eventName !== "RewardDistributed" || event.data.recipient !== worker) continue;
+    const [address] = await findTaskPda({ creator, taskId: event.data.taskId });
+    if (address === task) return event.data.amount;
+  }
+  return null;
+}
+
+async function* verifiedSettlements(rpc: SettlementRpc, task: Address, limit: number) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("settlement signature scan limit must be in 1..100");
   }
@@ -132,8 +163,7 @@ export async function findVerifiedSettlementSignature(
         signature: candidate.signature,
       })
     ) {
-      return candidate.signature;
+      yield { transaction, signature: candidate.signature };
     }
   }
-  return null;
 }

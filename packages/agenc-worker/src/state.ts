@@ -108,6 +108,8 @@ export type OpenClaim = {
   revisionSubmissionCount?: number;
   /** Net SOL payout weight saved with the work, before the task can be compacted. */
   expectedPayoutLamports?: string;
+  /** Net pay after the early collaborators have taken the remainder. */
+  laterPayoutLamports?: string;
   /** Required exactly for `executed` and `uploading`. */
   execution?: ExecutionIntent;
   /** Required exactly for `submitting`. */
@@ -205,10 +207,14 @@ export type SubmissionRecord = {
   rewardAmount: string;
   /** Net SOL payout weight. Older records may only have the gross reward. */
   expectedPayoutLamports?: string;
+  /** Net pay after the early collaborators have taken the remainder. */
+  laterPayoutLamports?: string;
   /** ISO timestamp of the submission. */
   submittedAt: string;
   /** True once a settlement (or terminal outcome) was observed. */
   settled: boolean;
+  /** This worker's payment, witnessed in its claim or in the settlement log. */
+  confirmedPayoutLamports?: string;
   /** Terminal outcome once settled. */
   outcome?: "accepted" | "rejected" | "cancelled" | "closed" | "straggler";
   /** Durable evidence observed before terminal child-account reclamation. */
@@ -475,7 +481,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
-      "expectedPayoutLamports",
+      "expectedPayoutLamports", "laterPayoutLamports",
       "claimTransactionSignature", "claimLastValidBlockHeight", "claimSignedTransaction",
       "revisionSubmissionCount",
       "execution",
@@ -559,6 +565,9 @@ function openClaim(value: unknown, label: string): OpenClaim {
     ...(execution !== undefined ? { execution } : {}),
     ...(submission !== undefined ? { submission } : {}),
     ...jobLabels(parsed, label),
+    ...(parsed.laterPayoutLamports !== undefined
+      ? { laterPayoutLamports: decimal(parsed.laterPayoutLamports, `${label}.laterPayoutLamports`) }
+      : {}),
     ...(parsed.expectedPayoutLamports !== undefined
       ? { expectedPayoutLamports: decimal(parsed.expectedPayoutLamports, `${label}.expectedPayoutLamports`) }
       : {}),
@@ -679,10 +688,11 @@ function submissionRecord(value: unknown, label: string): SubmissionRecord {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
-      "expectedPayoutLamports",
+      "expectedPayoutLamports", "laterPayoutLamports",
       "settlementEventPending",
       "outcome",
       "terminalEvidence",
+      "confirmedPayoutLamports",
       "earnedLamports",
       "settlementSignature",
       "settledAt",
@@ -787,6 +797,12 @@ function submissionRecord(value: unknown, label: string): SubmissionRecord {
       ? { settledAt: iso(parsed.settledAt, `${label}.settledAt`) }
       : {}),
     ...jobLabels(parsed, label),
+    ...(parsed.confirmedPayoutLamports !== undefined
+      ? { confirmedPayoutLamports: decimal(parsed.confirmedPayoutLamports, `${label}.confirmedPayoutLamports`) }
+      : {}),
+    ...(parsed.laterPayoutLamports !== undefined
+      ? { laterPayoutLamports: decimal(parsed.laterPayoutLamports, `${label}.laterPayoutLamports`) }
+      : {}),
     ...(parsed.expectedPayoutLamports !== undefined
       ? { expectedPayoutLamports: decimal(parsed.expectedPayoutLamports, `${label}.expectedPayoutLamports`) }
       : {}),

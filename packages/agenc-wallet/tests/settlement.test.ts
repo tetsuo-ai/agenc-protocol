@@ -37,6 +37,7 @@ import {
   type SettlementHistoryRpc,
 } from "../src/settlement.js";
 
+import { findVerifiedWorkerPayout } from "@tetsuo-ai/agenc-worker";
 import { readSettledDelivery, settledDeliveryFromLogs } from "../src/delivery-history.js";
 
 const PROGRAM = AGENC_COORDINATION_PROGRAM_ADDRESS;
@@ -238,6 +239,22 @@ function paidAnswer(logs: string[], signature = "settled", task: Address = PAID_
 }
 
 describe("what a settlement paid (revision 9)", () => {
+  it("finds the worker's payment behind later peer and unrelated job events", async () => {
+    const reward = (id: Uint8Array, worker: Address, amount: bigint) =>
+      eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(id, worker, amount, 0n));
+    const transactions = new Map([
+      ["peer", paidAnswer(byProgram(reward(TASK_ID, at(7), 99n)), "peer")],
+      ["other", paidAnswer(byProgram(reward(new Uint8Array(32).fill(8), WORKER, 98n)), "other")],
+      ["ours", paidAnswer(byProgram(reward(TASK_ID, WORKER, 1_425_000n)), "ours")],
+    ]);
+    const rpc = {
+      getSignaturesForAddress: () => ({ send: async () => [...transactions.keys()].map(signature =>
+        ({ signature, err: null, confirmationStatus: "finalized" })) }),
+      getTransaction: (signature: string) => ({ send: async () => transactions.get(signature) }),
+    };
+    expect(await findVerifiedWorkerPayout(rpc, PAID_TASK, BUYER, WORKER)).toEqual({ amount: 1_425_000n, signature: "ours" });
+  });
+
   it("is the agent's share, the fee and any operator share, from the program's own events", async () => {
     const logs = byProgram(
       eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_850_000n, 100_000n)),

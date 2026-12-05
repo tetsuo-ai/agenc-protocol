@@ -32,6 +32,7 @@ import {
 import {
   createSolanaAccountReaders,
   findVerifiedSettlementSignature,
+  findVerifiedWorkerPayout,
   type AccountInfoReader, type WorkSimulation, type WorkerContext,
 } from "@tetsuo-ai/agenc-worker";
 import type { WalletNetwork } from "./client/types.js";
@@ -137,6 +138,7 @@ export interface Chain {
   /** Most recent verified settlement transaction for a task, when known. */
   escrowReceipt?(task: Address, creator?: Address): Promise<EscrowReceipt | null>;
   findSettlementSignature?(task: Address): Promise<string | null>;
+  findWorkerPayout?: WorkerContext["findWorkerPayout"];
   /** Confirmed review instructions and costs from the claim history. */
   reviewHistory?(task: Address, claim: Address, before?: string): Promise<ReviewHistory>;
   /** Delivery commitment from a settled task's authenticated transaction history. */
@@ -612,6 +614,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     gpa: rpc,
     contestHistory: (task, since, checkpoint) => network(() => readContestHistory(rpc, task, since, checkpoint)),
     escrowReceipt: (task, creator) => network(() => readEscrowReceipt(rpc, task, creator)),
+    findWorkerPayout: (task, creator, worker) => network(() => findVerifiedWorkerPayout(rpc, task, creator, worker)),
     findSettlementSignature: (task) => findVerifiedSettlementSignature(rpc, task),
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),

@@ -1,3 +1,4 @@
+import { workerPayoutFromLogs } from "@tetsuo-ai/agenc-worker";
 import { operationTransport } from "./operation-transport.js";
 import type { AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
@@ -676,6 +677,13 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       for (const row of escrowHistory.get(task) ?? []) {
         const status = await escrowEvent(row.logs, task, creator);
         if (status) return {status, signature: row.signature};
+      }
+      return null;
+    },
+    async findWorkerPayout(task, creator, worker) {
+      for (const row of escrowHistory.get(task) ?? []) {
+        const amount = await workerPayoutFromLogs(row.logs, task, creator, worker);
+        if (amount !== null) return { amount, signature: row.signature };
       }
       return null;
     },
