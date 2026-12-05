@@ -29,12 +29,41 @@ it("takes the OS lock before first creation and before checking an existing secr
   } finally { release(); }
 });
 
-it("leaves an incomplete legacy PID in place", () => {
+it.each([
+  ["dead PID", "2147483647"],
+  ["empty file", ""],
+  ["whitespace", "  \n"],
+  ["malformed PID", "unfinished"],
+  ["unheld PID of this process", String(process.pid)],
+])("retires a legacy %s only under the SQLite lock", (_state, contents) => {
   const dir = directory();
-  const pid = path.join(dir, "service.lock");
-  writeFileSync(pid, "");
-  expect(() => acquireServiceLock(dir)).toThrowError(expect.objectContaining({ code: "BUSY" }));
-  expect(readFileSync(pid, "utf8")).toBe("");
+  const lock = path.join(dir, "service.lock");
+  writeFileSync(lock, contents);
+  const unlock = acquireDirectoryLock(dir, "service-lock.sqlite");
+  try {
+    expect(() => acquireServiceLock(dir)).toThrowError(expect.objectContaining({ code: "BUSY" }));
+    expect(readFileSync(lock, "utf8")).toBe(contents);
+  } finally { unlock(); }
+  const release = acquireServiceLock(dir);
+  try { expect(readFileSync(path.join(lock, "pid"), "utf8")).toBe(String(process.pid)); }
+  finally { release(); }
+  expect(existsSync(lock)).toBe(false);
+});
+
+it.each(["live", "permission denied"])("preserves a %s legacy PID and returns the shipped refusal", state => {
+  const dir = directory();
+  const lock = path.join(dir, "service.lock");
+  const contents = ` ${process.ppid}\n`;
+  writeFileSync(lock, contents);
+  const kill = vi.spyOn(process, "kill");
+  if (state === "permission denied") kill.mockImplementation(() => { throw Object.assign(new Error(), {code: "EPERM"}); });
+  try {
+    expect(() => acquireServiceLock(dir)).toThrowError(expect.objectContaining({
+      code: "BUSY", message: "The wallet is already open in another program on this computer.",
+    }));
+    expect(kill).toHaveBeenCalledWith(process.ppid, 0);
+    expect(readFileSync(lock, "utf8")).toBe(contents);
+  } finally { kill.mockRestore(); }
 });
 
 it("recovers a new owner after a crash without removing a legacy PID file", async () => {
@@ -57,44 +86,18 @@ it("recovers a new owner after a crash without removing a legacy PID file", asyn
   acquireServiceLock(dir)();
 });
 
-
-it("leaves stale-PID cleanup to the 0.1.24b starter that already read the file", async () => {
+it("fences a delayed legacy stale-file cleanup and preserves a replacement directory PID", () => {
   const dir = directory();
   const file = path.join(dir, "service.lock");
   writeFileSync(file, "2147483647");
-  // The shipped two-attempt wx protocol pauses here after deciding the PID is stale.
-  const child = spawn(process.execPath, ["--input-type=module", "-e", `
-    import { readFileSync, writeFileSync, unlinkSync } from "node:fs";
-    const file = process.argv[1];
-    if (readFileSync(file, "utf8") !== "2147483647") process.exit(1);
-    process.stdout.write("read");
-    process.stdin.once("data", () => {
-      unlinkSync(file);
-      writeFileSync(file, String(process.pid), { flag: "wx" });
-      process.stdout.write("owned");
-      process.stdin.once("end", () => unlinkSync(file));
-    });
-  `, file], { stdio: ["pipe", "pipe", "inherit"] });
-  const gone = once(child, "exit");
-  const next = () => Promise.race([once(child.stdout, "data"), gone.then(() => { throw Error("legacy starter exited early"); })]);
-  try {
-    await next();
-    expect(() => acquireServiceLock(dir)).toThrowError(expect.objectContaining({ code: "BUSY" }));
-    expect(readFileSync(file, "utf8")).toBe("2147483647");
-    const owns = next();
-    child.stdin.write("continue");
-    await owns;
-    expect(() => acquireServiceLock(dir)).toThrowError(expect.objectContaining({ code: "BUSY" }));
-    expect(readFileSync(file, "utf8")).toBe(String(child.pid));
-  } finally { child.stdin.end(); await gone; }
+  // A legacy starter has read the stale PID and will attempt unlink followed by wx.
   const release = acquireServiceLock(dir);
-  // A legacy starter resuming a delayed stale-lock cleanup cannot remove this generation.
-  expect(() => unlinkSync(file)).toThrow();
-  expect(() => writeFileSync(file, "1", { flag: "wx" })).toThrow();
-  const pid = path.join(file, "pid");
-  // A replaced PID can even have the same value. Its inode belongs to another start.
-  unlinkSync(pid);
-  writeFileSync(pid, String(process.pid));
-  release();
-  expect(readFileSync(pid, "utf8")).toBe(String(process.pid));
+  try {
+    expect(() => unlinkSync(file)).toThrow();
+    expect(() => writeFileSync(file, "1", { flag: "wx" })).toThrow();
+    const pid = path.join(file, "pid");
+    unlinkSync(pid);
+    writeFileSync(pid, String(process.pid));
+  } finally { release(); }
+  expect(readFileSync(path.join(file, "pid"), "utf8")).toBe(String(process.pid));
 });

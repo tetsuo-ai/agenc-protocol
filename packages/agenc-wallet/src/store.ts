@@ -613,6 +613,42 @@ export function acquireDirectoryLock(directory: string, name: string): () => voi
   return () => db.close();
 }
 
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Called under the SQLite lock. Old wallets use wx and publish their PID in a separate write. */
+function prepareServiceLockDirectory(lock: string): void {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const observed = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!observed) continue;
+    if (observed.isDirectory()) return;
+    if (!observed.isFile() || attempt !== 0) throw busy();
+
+    // Match the shipped 0.1.25 PID check, including empty and unreadable files.
+    let owner = Number.NaN;
+    try { owner = Number(readFileSync(lock, "utf8").trim()); } catch { /* stale */ }
+    if (Number.isSafeInteger(owner) && owner > 0 && owner !== process.pid && processIsAlive(owner)) throw busy();
+    const current = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!current) continue;
+    if (current.dev !== observed.dev || current.ino !== observed.ino || current.ctimeNs !== observed.ctimeNs) throw busy();
+    try { unlinkSync(lock); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw busy(); }
+  }
+  throw busy();
+}
+
 /** Legacy processes only unlink regular PID files. A directory fences even a delayed legacy unlink. */
 export function acquireServiceLock(directory: string): () => void {
   const lock = path.join(directory, "service.lock");
@@ -620,13 +656,7 @@ export function acquireServiceLock(directory: string): () => void {
   const release = acquireDirectoryLock(directory, "service-lock.sqlite");
   let fd: number;
   try {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      // Never retire a regular legacy PID here. Another old starter may already be replacing it.
-      if (!lstatSync(lock, { throwIfNoEntry: false })?.isDirectory()) throw busy();
-    }
+    prepareServiceLockDirectory(lock);
     // Only the SQLite owner can write inside this directory, including after a crash.
     writePrivateFileAtomic(file, String(process.pid));
     fd = openSync(file, "r");

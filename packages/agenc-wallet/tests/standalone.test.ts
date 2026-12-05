@@ -63,8 +63,8 @@ describe("standalone wallet credentials", () => {
     // Both shipped services hold plain decimal PID files and share one bootstrap.
     const mainLock = path.join(dataDir, "service.lock");
     const otherLock = path.join(other, "service.lock");
-    writeFileSync(mainLock, String(process.pid));
-    writeFileSync(otherLock, String(process.pid));
+    writeFileSync(mainLock, String(process.ppid));
+    writeFileSync(otherLock, String(process.ppid));
     const session = standaloneSession(dir, socket, previous.unlockSecret, true);
     expect(() => acquireServiceLock(dataDir)).toThrowError(expect.objectContaining({ code: "BUSY" }));
     expect(await standaloneStatusTokens(dir, socket)).toEqual(["x".repeat(64)]);
