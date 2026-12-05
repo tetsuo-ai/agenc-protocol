@@ -8,7 +8,8 @@ const registry = "https://marketplace.agenc.tech";
 const blob = "https://hppmdbethfb8gze5.public.blob.vercel-storage.com";
 const publicHosts = new Set([site, api, registry, blob]);
 export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-export const hash = (bytes) => (bytes?.some((b) => b !== 0) ? Buffer.from(bytes).toString("hex") : null);
+export const hash = (bytes) =>
+  bytes?.length === 32 && bytes.some((b) => b !== 0) ? Buffer.from(bytes).toString("hex") : null;
 export const utf8 = (bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 
 function canonical(value) {
@@ -32,7 +33,8 @@ export function publicRead(url) {
 
 function showBytes(bytes) {
   try {
-    const text = utf8(bytes);
+    // Preserve a leading BOM in evidence. It is part of the committed bytes.
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) return { encoding: "UTF-8", text };
   } catch {
     /* Binary data is reproduced as base64. */
@@ -66,7 +68,7 @@ async function jobSpec(pointer, get) {
       ) {
         throw new Error("Job spec URI hash mismatch");
       }
-      url = uri;
+      url = pinned.href;
     }
     // For an external host, look for a registry copy by its on-chain digest.
   }
@@ -97,13 +99,18 @@ export function decodeSlot(bytes) {
 }
 
 async function delivery(chain, get) {
-  const record = chain.submission ?? chain.claim;
+  const record = chain.submission ?? chain.completedClaim;
   if (!record) throw new Error("No bound submission or claim");
   const proof = hash(record.proof_hash);
   if (!proof) throw new Error("No delivery proof hash");
   const raw = slotBytes(record.result_data);
   const slot = showBytes(raw);
   const compact = /^ag:\/\/a\/([\w-]{43})$/.exec(slot.text);
+  if (
+    slot.text.startsWith("ag://a/") &&
+    (!compact || Buffer.from(compact[1], "base64url").toString("base64url") !== compact[1])
+  )
+    throw new Error("Malformed compact result pointer");
   const pointer = compact
     ? Buffer.from(compact[1], "base64url").toString("hex")
     : /^[a-f0-9]{64}$/.test(slot.text)
@@ -152,12 +159,51 @@ async function optional(action, notes, label) {
   }
 }
 
+// Validate the v1 envelope before attributing any thread text. Hash the whole
+// envelope, including its role, parent, task, and attachment references.
+function threadMessage(m, task) {
+  const hex32 = /^[0-9a-f]{64}$/;
+  if (
+    !m ||
+    Object.keys(m).length !== 7 ||
+    m.v !== 1 ||
+    m.taskPda !== task ||
+    !["buyer", "worker"].includes(m.role) ||
+    typeof m.body !== "string" ||
+    m.body.length > 16384 ||
+    !Number.isSafeInteger(m.ts) ||
+    m.ts < 0 ||
+    !(m.parentHash === null || (typeof m.parentHash === "string" && hex32.test(m.parentHash))) ||
+    !Array.isArray(m.attachments) ||
+    m.attachments.length > 32
+  )
+    return false;
+  return m.attachments.every((a) => {
+    if (
+      !a ||
+      Object.keys(a).length !== 2 ||
+      typeof a.hash !== "string" ||
+      !hex32.test(a.hash) ||
+      typeof a.uri !== "string" ||
+      a.uri.length > 2048
+    )
+      return false;
+    const url = URL.parse(a.uri);
+    return url && ["https:", "agenc:"].includes(url.protocol) && !url.username && !url.password;
+  });
+}
+
 export async function collectContent(chain, get = publicRead) {
   const notes = [...chain.notes];
   const spec = await optional(
     async () => {
-      if (Number(chain.pointer?.updated_at) > Number(chain.data.created_at ?? chain.data.filed_at))
-        throw new Error("Spec pointer changed after filing");
+      const cutoff =
+        chain.claim?.claimed_at ??
+        chain.submission?.submitted_at ??
+        chain.data.created_at ??
+        chain.data.filed_at;
+      if (Number(chain.pointer?.updated_at) > Number(cutoff))
+        throw new Error("Spec pointer changed after the claim, delivery or filing");
       return jobSpec(chain.pointer, get);
     },
     notes,
@@ -165,10 +211,16 @@ export async function collectContent(chain, get = publicRead) {
   );
   const delivered = await optional(() => delivery(chain, get), notes, "Delivery");
   const filerRole = chain.rejection || !chain.data.initiated_by_creator ? "worker" : "buyer";
-  const evidenceHash = chain.filing?.hash ?? hash(chain.data.evidence_hash);
-  const rejectionHash =
-    hash(chain.submission?.rejection_hash) ??
-    hash(chain.history.findLast((e) => e.data.rejection_hash)?.data.rejection_hash);
+  const evidenceHash = hash(chain.data.evidence_hash) ?? chain.filing?.hash ?? null;
+  const sub = chain.submission;
+  const opened = Number(chain.data.created_at ?? chain.data.filed_at);
+  // An account's zero hash is authoritative for its round. Reconstruct the
+  // commitment from events only when reconstructing the submission itself.
+  const rejectionHash = sub?.status
+    ? Number(sub.rejected_at) >= Number(sub.submitted_at) && Number(sub.rejected_at) <= opened
+      ? hash(sub.rejection_hash)
+      : null
+    : hash(chain.rejectionEvent?.data.rejection_hash);
   const statements = [];
   const sources = [];
   for (const [label, role, h] of [
@@ -182,6 +234,7 @@ export async function collectContent(chain, get = publicRead) {
         role,
         source: source.url,
         basis: label + " hash verified",
+        hash: h,
         ...showBytes(source.bytes),
       });
   }
@@ -189,7 +242,10 @@ export async function collectContent(chain, get = publicRead) {
     statements.push({
       role: filerRole,
       source: chain.filing.signature,
-      basis: "Filing instruction text or URI",
+      basis:
+        digest(chain.filing.reason) === evidenceHash
+          ? "Filing text hash verified"
+          : "Recorded filing text or URI. Referenced content is separate.",
       text: chain.filing.reason,
     });
   const threadUrl = `${registry}/api/task-threads/${chain.task}`;
@@ -198,11 +254,7 @@ export async function collectContent(chain, get = publicRead) {
       const { messages } = JSON.parse(utf8(await get(threadUrl)));
       if (!Array.isArray(messages) || messages.length > 256) throw new Error("Unexpected thread format");
       for (const m of messages) {
-        if (
-          m?.taskPda !== chain.task ||
-          !["buyer", "worker"].includes(m.role) ||
-          typeof m.body !== "string"
-        ) {
+        if (!threadMessage(m, chain.task)) {
           notes.push("Ignored a malformed or unrelated thread message.");
           continue;
         }

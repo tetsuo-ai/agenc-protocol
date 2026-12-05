@@ -66,9 +66,16 @@ export function rpcReader(url) {
       const status = /^HTTP [0-9]{3}$/.test(error.message) ? " (" + error.message + ")" : "";
       throw new Error(`${method} could not read the RPC response${status}`);
     }
-    const reply = JSON.parse(bytes);
-    if (reply.error || !Object.hasOwn(reply, "result"))
-      throw new Error(`${method} failed (RPC ${reply.error?.code ?? "invalid response"})`);
+    let reply;
+    try {
+      reply = JSON.parse(bytes);
+    } catch {
+      throw new Error(`${method} returned invalid JSON`);
+    }
+    if (reply?.jsonrpc !== "2.0" || reply.id !== 1 || reply.error || !Object.hasOwn(reply, "result"))
+      throw new Error(
+        `${method} failed (RPC ${Number.isInteger(reply?.error?.code) ? reply.error.code : "invalid response"})`,
+      );
     return reply.result;
   };
 }
@@ -77,19 +84,35 @@ function discriminator(name) {
   return idl.accounts.find((a) => a.name === name).discriminator;
 }
 
+function accountBytes(account) {
+  if (
+    account?.owner !== program ||
+    account.executable !== false ||
+    !Array.isArray(account.data) ||
+    account.data.length !== 2 ||
+    account.data[1] !== "base64" ||
+    typeof account.data[0] !== "string"
+  )
+    throw new Error("Invalid owner or account encoding");
+  const bytes = Buffer.from(account.data[0], "base64");
+  if (bytes.toString("base64") !== account.data[0]) throw new Error("Invalid base64 account data");
+  return bytes;
+}
+
 function decode(account, name) {
-  if (account.owner !== program || account.executable || account.data?.[1] !== "base64")
-    throw new Error(`Invalid owner or encoding for ${name}`);
-  return coder.accounts.decode(name, Buffer.from(account.data[0], "base64"));
+  return coder.accounts.decode(name, accountBytes(account));
 }
 
 async function accountInfo(rpc, address) {
-  return (await rpc("getAccountInfo", [address, { encoding: "base64", commitment }])).value;
+  const result = await rpc("getAccountInfo", [address, { encoding: "base64", commitment }]);
+  if (!result || !Object.hasOwn(result, "value") || result.value === undefined)
+    throw new Error("Invalid account response");
+  return result.value;
 }
 
 async function read(rpc, address, name, bindings = {}) {
   const info = await accountInfo(rpc, address);
-  if (!info) return null;
+  if (info === null) return null;
   const account = decode(info, name);
   for (const [field, expected] of Object.entries(bindings)) {
     if (String(account[field]) !== expected) throw new Error(`${name} has a different ${field}`);
@@ -102,15 +125,43 @@ async function scan(rpc, name, more = []) {
   return rpc("getProgramAccounts", [program, { encoding: "base64", commitment, filters }]);
 }
 
+async function signatures(rpc, address) {
+  const entries = await rpc("getSignaturesForAddress", [address, { commitment, limit: 32 }]);
+  if (
+    !Array.isArray(entries) ||
+    entries.length > 32 ||
+    entries.some(
+      (entry) =>
+        typeof entry?.signature !== "string" ||
+        !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(entry.signature) ||
+        bs58.decode(entry.signature).length !== 64 ||
+        !Object.hasOwn(entry, "err"),
+    )
+  )
+    throw new Error("Invalid signature history");
+  return entries;
+}
+
+async function transaction(rpc, signature) {
+  const tx = await rpc("getTransaction", [
+    signature,
+    { encoding: "json", commitment, maxSupportedTransactionVersion: 0 },
+  ]);
+  if (tx !== null && tx?.transaction?.signatures?.[0] !== signature)
+    throw new Error("Transaction signature mismatch");
+  return tx;
+}
+
 function caseAccount(address, info) {
-  const bytes = Buffer.from(info.data[0], "base64");
+  const bytes = accountBytes(info);
   for (const name of ["Dispute", "DisputeBond"]) {
     if (!bytes.subarray(0, 8).equals(Buffer.from(discriminator(name)))) continue;
-    const data = decode(info, name);
+    const data = coder.accounts.decode(name, bytes);
     const task = String(data.task);
     const derived =
       name === "Dispute" ? pda("dispute", data.dispute_id) : pda("dispute_bond", String(data.subject));
     if (derived !== address) throw new Error("Invalid dispute PDA binding");
+    if (name === "DisputeBond" && ![0, 1].includes(data.kind)) throw new Error("Unknown bond kind");
     if (name === "DisputeBond" && data.kind === 0 && String(data.subject) !== task)
       throw new Error("Rejection bond names a different subject");
     return { name, address, data, task };
@@ -123,6 +174,7 @@ export async function openCases(rpc) {
   for (const name of ["Dispute", "DisputeBond"]) {
     for (const { pubkey, account } of await scan(rpc, name)) {
       const row = caseAccount(pubkey, account);
+      if (row.name !== name) throw new Error("Unexpected account type in dispute scan");
       if (
         name === "Dispute"
           ? ["Active", "SettlementPending"].includes(variant(row.data.status))
@@ -136,33 +188,34 @@ export async function openCases(rpc) {
 
 export async function oneCase(rpc, address) {
   const info = await accountInfo(rpc, address);
-  if (!info) return archivedRejection(rpc, address);
+  if (info === null) return archivedRejection(rpc, address);
   const row = caseAccount(address, info);
   if (row.name === "DisputeBond" && row.data.kind === 1) {
     const parent = await accountInfo(rpc, String(row.data.subject));
     if (!parent) throw new Error("Task dispute named by the bond was not found");
     const dispute = caseAccount(String(row.data.subject), parent);
-    if (dispute.name !== "Dispute" || dispute.task !== row.task)
+    if (
+      dispute.name !== "Dispute" ||
+      dispute.task !== row.task ||
+      String(dispute.data.initiator_authority) !== String(row.data.filer) ||
+      !dispute.data.created_at.eq(row.data.filed_at)
+    )
       throw new Error("Task dispute bond binding mismatch");
     return dispute;
   }
-  if (row.name === "DisputeBond" && row.data.kind !== 0) throw new Error("Unknown bond kind");
   return row;
 }
 
 // Static message keys precede lookup-table writable and readonly addresses.
-async function filingInstruction(rpc, row, notes) {
+async function filingInstruction(rpc, row, creator, notes) {
   const name = row.name === "Dispute" ? "initiate_dispute" : "dispute_rejection";
   const layout = idl.instructions.find((i) => i.name === name);
   const target = row.name === "Dispute" ? "dispute" : "dispute_bond";
-  const history = await rpc("getSignaturesForAddress", [row.address, { commitment, limit: 32 }]);
+  const history = await signatures(rpc, row.address);
   for (const entry of history) {
-    if (entry.err) continue;
-    const tx = await rpc("getTransaction", [
-      entry.signature,
-      { encoding: "json", commitment, maxSupportedTransactionVersion: 0 },
-    ]);
-    if (!tx?.meta || tx.meta.err) continue;
+    if (entry.err !== null) continue;
+    const tx = await transaction(rpc, entry.signature);
+    if (tx?.meta?.err !== null) continue;
     const msg = tx.transaction.message;
     const loaded = tx.meta.loadedAddresses;
     const keys = [...msg.accountKeys, ...(loaded?.writable ?? []), ...(loaded?.readonly ?? [])];
@@ -174,7 +227,15 @@ async function filingInstruction(rpc, row, notes) {
       if (accounts[target] !== row.address || accounts.task !== row.task) continue;
       const decoded = coder.instruction.decode(ix.data, "base58");
       if (decoded?.name !== name) continue;
-      if (name === "initiate_dispute" && hex(decoded.data.evidence_hash) !== hex(row.data.evidence_hash))
+      if (
+        name === "initiate_dispute" &&
+        (hex(decoded.data.evidence_hash) !== hex(row.data.evidence_hash) ||
+          hex(decoded.data.dispute_id) !== hex(row.data.dispute_id) ||
+          pda("task", creator, decoded.data.task_id) !== row.task ||
+          accounts.agent !== String(row.data.initiator) ||
+          accounts.authority !== String(row.data.initiator_authority) ||
+          (row.data.initiated_by_creator && accounts.worker_agent !== String(row.data.defendant)))
+      )
         continue;
       if (
         name === "dispute_rejection" &&
@@ -190,11 +251,11 @@ async function filingInstruction(rpc, row, notes) {
         reason: decoded.data.evidence ?? decoded.data.evidence_uri,
         signature: entry.signature,
       };
-      if (msg.instructions.includes(ix)) return filing;
+      if (name === "initiate_dispute" && msg.instructions.includes(ix)) return filing;
       matches.push(filing);
     }
-    // A caller can catch a failed inner invocation. Attribute its argument text
-    // only if there is a unique matching instruction and a committed filing event.
+    // A caller can catch a failed inner invocation. Also, a live rejection
+    // bond has no evidence hash. Bind its instruction to the committed event.
     if (matches.length === 1) {
       const [m] = matches;
       const confirmed = committedEvents(tx.meta.logMessages).some(({ name: event, data }) => {
@@ -204,6 +265,9 @@ async function filingInstruction(rpc, row, notes) {
             String(data.claim) === m.accounts.claim &&
             String(data.worker_agent) === m.accounts.worker &&
             String(data.filer) === String(row.data.filer) &&
+            data.timestamp.eq(row.data.filed_at) &&
+            data.ruling_deadline.eq(row.data.ruling_deadline) &&
+            data.bond_amount.eq(row.data.amount) &&
             hex(data.evidence_hash) === m.hash
           );
         }
@@ -229,14 +293,14 @@ function committedEvents(logs) {
   for (const line of logs ?? []) {
     const start = /^Program (\w+) invoke \[(\d+)\]$/.exec(line);
     if (start) {
-      if (Number(start[2]) !== stack.length + 1) return [];
+      if (Number(start[2]) !== stack.length + 1) throw new Error("Incomplete invocation logs");
       stack.push({ program: start[1], events: [] });
       continue;
     }
     const end = /^Program (\w+) (success|failed:.*)$/.exec(line);
     if (end) {
       const frame = stack.pop();
-      if (frame?.program !== end[1]) return [];
+      if (frame?.program !== end[1]) throw new Error("Incomplete invocation logs");
       if (end[2] === "success") (stack.at(-1)?.events ?? events).push(...frame.events);
       continue;
     }
@@ -245,21 +309,19 @@ function committedEvents(logs) {
       if (event) stack.at(-1).events.push(event);
     }
   }
+  if (stack.length || logs?.includes("Log truncated")) throw new Error("Incomplete invocation logs");
   return events;
 }
 
 // A settled rejection bond is closed. Recover its case only from an emitted
 // filing whose task derives the supplied PDA. A missing account alone proves nothing.
 async function archivedRejection(rpc, address) {
-  const entries = await rpc("getSignaturesForAddress", [address, { commitment, limit: 32 }]);
+  const entries = await signatures(rpc, address);
   const settlements = [];
   for (const entry of entries) {
-    if (entry.err) continue;
-    const tx = await rpc("getTransaction", [
-      entry.signature,
-      { encoding: "json", commitment, maxSupportedTransactionVersion: 0 },
-    ]);
-    if (!tx?.meta || tx.meta.err) continue;
+    if (entry.err !== null) continue;
+    const tx = await transaction(rpc, entry.signature);
+    if (tx?.meta?.err !== null) continue;
     for (const { name, data: ev } of committedEvents(tx.meta.logMessages).toReversed()) {
       if (!["RejectionDisputed", "RejectionDisputeSettled"].includes(name)) continue;
       const task = String(ev.task);
@@ -275,7 +337,12 @@ async function archivedRejection(rpc, address) {
         task,
         archived: true,
         worker: String(ev.worker_agent),
-        settlement: settlements.find((s) => String(s.data.task) === task),
+        settlement: settlements.find(
+          (s) =>
+            String(s.data.task) === task &&
+            s.data.bond_amount.eq(ev.bond_amount) &&
+            s.data.timestamp.gte(ev.timestamp),
+        ),
         data: {
           filer: ev.filer,
           evidence_hash: ev.evidence_hash,
@@ -291,21 +358,18 @@ async function archivedRejection(rpc, address) {
 
 async function claimHistory(rpc, claim, task, worker, opened, job, notes) {
   const events = [];
+  let complete = true;
   try {
-    const entries = await rpc("getSignaturesForAddress", [claim, { commitment, limit: 32 }]);
+    const entries = await signatures(rpc, claim);
     if (entries.length === 32) notes.push("Claim history is limited to the latest 32 signatures.");
-    let unavailable = false;
     for (const entry of entries.toReversed()) {
-      if (entry.err || entry.blockTime > opened) continue;
-      const tx = await rpc("getTransaction", [
-        entry.signature,
-        { encoding: "json", commitment, maxSupportedTransactionVersion: 0 },
-      ]);
-      if (!tx?.meta?.logMessages) {
-        unavailable = true;
+      if (entry.err !== null || entry.blockTime > opened) continue;
+      const tx = await transaction(rpc, entry.signature);
+      if (!tx?.meta?.logMessages?.length || tx.meta.logMessages.includes("Log truncated")) {
+        complete = false;
         continue;
       }
-      if (tx.meta.err) continue;
+      if (tx.meta.err !== null) continue;
       for (const event of committedEvents(tx.meta.logMessages)) {
         const d = event.data;
         if (String(d.worker) !== worker) continue;
@@ -323,11 +387,12 @@ async function claimHistory(rpc, claim, task, worker, opened, job, notes) {
           events.push({ ...event, signature: entry.signature });
       }
     }
-    if (unavailable) notes.push("Some claim transaction logs were unavailable.");
+    if (!complete) notes.push("Some claim transaction logs were unavailable.");
   } catch {
+    complete = false;
     notes.push("Claim history unavailable or incomplete.");
   }
-  return events;
+  return { events, complete };
 }
 
 export async function chainEvidence(rpc, row) {
@@ -335,36 +400,50 @@ export async function chainEvidence(rpc, row) {
   const rejection = row.name === "DisputeBond";
   const notes = [];
   const taskInfo = await accountInfo(rpc, task);
-  const marker =
-    taskInfo &&
-    Buffer.from(taskInfo.data[0], "base64")
-      .subarray(0, 8)
-      .equals(Buffer.from(discriminator("TaskMarker")))
-      ? decode(taskInfo, "TaskMarker")
-      : null;
-  if (marker) notes.push("Task compacted. The marker contains only terminal state.");
-  const job = taskInfo && !marker ? decode(taskInfo, "Task") : null;
+  if (taskInfo === null) throw new Error("Task account missing");
+  const bytes = accountBytes(taskInfo);
+  const marker = bytes.subarray(0, 8).equals(Buffer.from(discriminator("TaskMarker")))
+    ? coder.accounts.decode("TaskMarker", bytes)
+    : null;
+  if (marker) {
+    if (
+      bytes.length !== coder.accounts.size("TaskMarker") ||
+      ![3, 4].includes(marker.status) ||
+      (marker.flags & ~3) !== 0 ||
+      marker._reserved.some((n) => n !== 0)
+    )
+      throw new Error("Invalid compacted task marker");
+    notes.push("Task compacted. The marker contains only terminal state.");
+  }
+  const job = marker ? null : coder.accounts.decode("Task", bytes);
   if (job && task !== pda("task", String(job.creator), job.task_id))
     throw new Error("Task PDA binding mismatch");
-  const creator = job || marker ? String((job ?? marker).creator) : null;
+  const creator = String((job ?? marker).creator);
+  if (!rejection && variant(data.status) === "Active" && (!job || variant(job.status) !== "Disputed"))
+    throw new Error("Active dispute and task disagree");
+  if (
+    !rejection &&
+    (data.initiated_by_creator !== (creator === String(data.initiator_authority)) ||
+      (!data.initiated_by_creator && String(data.initiator) !== String(data.defendant)))
+  )
+    throw new Error("Task dispute party binding mismatch");
   if (
     rejection &&
     !row.archived &&
-    job &&
-    (variant(job.status) !== "RejectFrozen" || String(data.respondent) !== creator)
+    (!job || variant(job.status) !== "RejectFrozen" || String(data.respondent) !== creator)
   )
     throw new Error("Rejection bond and task disagree");
-  const filing = await filingInstruction(rpc, row, notes).catch(() => {
+  const filing = await filingInstruction(rpc, row, creator, notes).catch(() => {
     notes.push("Filing transaction history could not be read.");
     return null;
   });
   const pointer = await read(rpc, pda("task_job_spec", task), "TaskJobSpec", {
     task,
-    ...(creator && { creator }),
+    creator,
   });
   const config = await read(rpc, pda("task_validation", task), "TaskValidationConfig", {
     task,
-    ...(creator && { creator }),
+    creator,
   });
   let worker = rejection ? (row.worker ?? filing?.accounts.worker) : String(data.defendant);
   if (rejection && !worker) {
@@ -381,11 +460,18 @@ export async function chainEvidence(rpc, row) {
         String(s.task) !== task ||
         String(s.claim) !== claim ||
         pubkey !== pda("task_submission", claim) ||
-        variant(s.status) !== "Rejected"
+        variant(s.status) !== "Rejected" ||
+        s._reserved[2] !== 1 ||
+        Number(s.rejected_at) > Number(data.filed_at)
       )
         continue;
       const registration = await read(rpc, agent, "AgentRegistration");
-      if (String(registration?.authority) === String(data.filer)) candidates.push(agent);
+      if (
+        registration &&
+        agent === pda("agent", registration.agent_id) &&
+        String(registration.authority) === String(data.filer)
+      )
+        candidates.push(agent);
     }
     if (candidates.length === 1) worker = candidates[0];
     else notes.push("No unique rejected submission could be bound to the filer.");
@@ -402,21 +488,60 @@ export async function chainEvidence(rpc, row) {
   let submission =
     worker && (await read(rpc, submissionPda, "TaskSubmission", { task, worker, claim: claimPda }));
   const opened = Number(data.created_at ?? data.filed_at);
-  if (Number(claim?.claimed_at) > opened || Number(submission?.submitted_at) > opened) {
-    notes.push("The claim or submission was reused after filing. Its current delivery was excluded.");
+  if (claim && Number(claim.claimed_at) > opened) {
+    notes.push("Claim reused after filing. Its current delivery was excluded.");
     claim = null;
+  }
+  if (
+    submission &&
+    (Number(submission.submitted_at) > opened ||
+      Number(submission.submitted_at) < Number(claim?.claimed_at ?? 0))
+  ) {
+    notes.push("Submission belongs to a different claim round. Its current delivery was excluded.");
     submission = null;
   }
-  const history = claimPda ? await claimHistory(rpc, claimPda, task, worker, opened, job, notes) : [];
-  const submitEvent = history.findLast((e) => e.name === "TaskResultSubmitted");
-  const claimed = history.findLast((e) => e.name === "TaskClaimed");
+  if (
+    rejection &&
+    !row.archived &&
+    submission &&
+    (variant(submission.status) !== "Rejected" ||
+      submission._reserved[2] !== 1 ||
+      Number(submission.rejected_at) < Number(submission.submitted_at) ||
+      Number(submission.rejected_at) > opened)
+  )
+    throw new Error("Submission does not match the disputed rejection");
+  const { events: history, complete } = claimPda
+    ? await claimHistory(rpc, claimPda, task, worker, opened, job, notes)
+    : { events: [], complete: false };
+  const roundStart = history.findLastIndex((e) => ["TaskClaimed", "TaskResultSubmitted"].includes(e.name));
+  const start = history[roundStart];
   if (
     !submission &&
-    submitEvent &&
-    Number(submitEvent.data.submitted_at) >=
-      Math.max(Number(claimed?.data.timestamp ?? 0), Number(claim?.claimed_at ?? 0))
+    complete &&
+    start?.name === "TaskResultSubmitted" &&
+    Number(start.data.submitted_at) >= Number(claim?.claimed_at ?? 0)
   )
-    submission = submitEvent.data;
+    submission = start.data;
+  // A claim mirrors mutable delivery bytes and has no separate submission timestamp.
+  // Use it alone only for a completion dated on or before this filing.
+  const completedClaim =
+    claim?.is_completed &&
+    Number(claim.completed_at) >= Number(claim.claimed_at) &&
+    Number(claim.completed_at) > 0 &&
+    Number(claim.completed_at) <= opened
+      ? claim
+      : null;
+  const rejectionEvent =
+    complete &&
+    start?.name === "TaskResultSubmitted" &&
+    submission &&
+    start.data.submitted_at.eq(submission.submitted_at) &&
+    start.data.submission_count === submission.submission_count &&
+    hex(start.data.proof_hash) === hex(submission.proof_hash)
+      ? history
+          .slice(roundStart + 1)
+          .findLast((e) => ["TaskResultRejected", "TaskRejectFrozen"].includes(e.name))
+      : null;
   return {
     address,
     task,
@@ -434,6 +559,8 @@ export async function chainEvidence(rpc, row) {
     filing,
     claim,
     submission,
+    completedClaim,
+    rejectionEvent,
     claimPda,
     submissionPda,
     history,

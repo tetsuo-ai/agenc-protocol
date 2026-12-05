@@ -190,7 +190,7 @@ export async function consultModel(env, evidence, rules, read = boundedRead) {
 
 export function render(chain, e, rules, model) {
   const { address, task, data, rejection, job, claim, submission: sub, config, filing } = chain;
-  const source = sub ?? claim;
+  const source = sub ?? chain.completedClaim;
   const history = chain.history;
   const submitted = history.findLast(
     (e) =>
@@ -198,8 +198,12 @@ export function render(chain, e, rules, model) {
       String(e.data.submitted_at) === String(sub?.submitted_at) &&
       hash(e.data.proof_hash) === hash(sub?.proof_hash),
   );
-  const rejected = history.findLast((e) => ["TaskResultRejected", "TaskRejectFrozen"].includes(e.name));
+  const rejected = chain.rejectionEvent;
   const frozen = rejected?.name === "TaskRejectFrozen" || rejection;
+  const rejectedAt =
+    Number(sub?.rejected_at) > 0 && Number(sub.rejected_at) <= Number(data.created_at ?? data.filed_at)
+      ? sub.rejected_at
+      : (rejected?.data.rejected_at ?? rejected?.data.timestamp);
   const reviewEnd =
     submitted?.data.review_deadline_at ??
     (frozen
@@ -217,7 +221,7 @@ export function render(chain, e, rules, model) {
     `- Claim recorded at ${when(claimedAt)}`,
     `- Submit recorded at ${when(sub?.submitted_at)}`,
     `- Review window ${seconds ?? missing} seconds. End ${when(reviewEnd)}${frozen && !submitted && reviewEnd ? " (derived from Submit and config)" : ""}`,
-    `- Rejection recorded at ${when(sub?.rejected_at ?? rejected?.data.rejected_at ?? rejected?.data.timestamp)}`,
+    `- Rejection recorded at ${when(rejectedAt)}`,
   ];
   if (rejection)
     timeline.push(

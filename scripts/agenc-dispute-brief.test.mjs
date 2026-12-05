@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -87,7 +88,7 @@ test("genesis guard runs before account reads and RPC has no write method", asyn
   const wrongGenesis =
     "data:text/javascript," +
     encodeURIComponent(
-      'globalThis.fetch = async (_, init) => { if (JSON.parse(init.body).method !== "getGenesisHash") throw Error("unexpected read"); return Response.json({result:"other"}); }',
+      'globalThis.fetch = async (_, init) => { if (JSON.parse(init.body).method !== "getGenesisHash") throw Error("unexpected read"); return Response.json({jsonrpc:"2.0",id:1,result:"other"}); }',
     );
   const r = spawnSync(process.execPath, ["--import", wrongGenesis, cli, "--all-open"], { encoding: "utf8" });
   assert.equal(r.status, 1);
@@ -341,4 +342,163 @@ test("qualitative model recommendations need quotes from both verified sources",
   const invalid = await consultModel(env, e, rules, read);
   assert.ok(invalid.status);
   assert.match(render(c, e, rules, invalid), /Split\.\*\* Confidence low/);
+});
+
+const require = createRequire(new URL("../tests-integration/package.json", import.meta.url));
+const idl = JSON.parse(
+  readFileSync(new URL("../artifacts/anchor/idl/agenc_coordination.json", import.meta.url)),
+);
+const coder = new (require("@coral-xyz/anchor").BorshCoder)(idl);
+
+async function editAccount(f, address, name, edit) {
+  const account = f.accounts[address];
+  const value = coder.accounts.decode(name, Buffer.from(account.data[0], "base64"));
+  edit(value);
+  account.data[0] = (await coder.accounts.encode(name, value)).toString("base64");
+}
+
+test("missing and extra arguments and unknown PDAs exit without a brief", () => {
+  for (const args of [[], ["--unknown"], [ids.bond, ids.task], ["1".repeat(32)]]) {
+    const result = invoke(...args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.trim());
+  }
+});
+
+test("incomplete account responses, invalid base64 and missing task accounts fail closed", async () => {
+  const f = structuredClone(fixture);
+  await assert.rejects(
+    oneCase(async () => ({}), ids.bond),
+    /Invalid account response/,
+  );
+  f.accounts[ids.bond].data[0] += "!";
+  await assert.rejects(evidence(f), /Invalid base64/);
+  f.accounts[ids.bond] = structuredClone(fixture.accounts[ids.bond]);
+  delete f.accounts[ids.bond].executable;
+  await assert.rejects(evidence(f), /Invalid owner/);
+  f.accounts[ids.bond] = fixture.accounts[ids.bond];
+  delete f.accounts[ids.task];
+  await assert.rejects(evidence(f), /Task account missing/);
+});
+
+test("IDL bond kinds, filer identity and the disputed submission bind the case", async () => {
+  const f = structuredClone(fixture);
+  await editAccount(f, ids.bond, "DisputeBond", (b) => {
+    b.kind = 2;
+  });
+  await assert.rejects(openCases(readers(f).rpc), /Unknown bond kind/);
+  await editAccount(f, ids.parentBond, "DisputeBond", (b) => {
+    b.filer = b.subject;
+  });
+  await assert.rejects(oneCase(readers(f).rpc, ids.parentBond), /bond binding mismatch/);
+  f.accounts[ids.bond] = fixture.accounts[ids.bond];
+  await editAccount(f, ids.submission, "TaskSubmission", (s) => {
+    s._reserved[2] = 0;
+  });
+  await assert.rejects(evidence(f), /does not match the disputed rejection/);
+});
+
+test("a terminal marker is decoded from the program IDL and cannot stand in for a live task", async () => {
+  const f = structuredClone(fixture);
+  const c = (await evidence(f, ids.closed)).c;
+  const bytes = await coder.accounts.encode("TaskMarker", {
+    creator: c.job.creator,
+    status: 3,
+    flags: 1,
+    closed_at: c.data.created_at,
+    _reserved: Array(6).fill(0),
+  });
+  f.accounts[c.task].data[0] = bytes.toString("base64");
+  assert.equal((await evidence(f, ids.closed)).c.marker.status, 3);
+  await assert.rejects(evidence(f, ids.dispute), /Active dispute and task disagree/);
+  bytes[bytes.length - 1] = 1;
+  f.accounts[c.task].data[0] = bytes.toString("base64");
+  await assert.rejects(evidence(f, ids.closed), /Invalid compacted task marker/);
+});
+
+test("rejection filing hashes require a matching successful event for this bond", async () => {
+  const f = structuredClone(fixture);
+  await editAccount(f, ids.bond, "DisputeBond", (b) => {
+    b.filed_at.iaddn(1);
+  });
+  const result = await evidence(f);
+  assert.equal(result.e.evidenceHash, null);
+  assert.ok(!result.e.statements.some((s) => s.basis === "Filing hash verified"));
+  const tx = f.transactions[f.signatures[ids.bond][0].signature];
+  tx.transaction.signatures = [f.signatures[ids.dispute][0].signature];
+  f.accounts[ids.bond] = fixture.accounts[ids.bond];
+  assert.equal((await evidence(f)).c.filing, null);
+});
+
+test("late specs and undated claim bytes cannot replace terms or delivery at filing", async () => {
+  const f = structuredClone(fixture);
+  const { c } = await evidence(f);
+  c.pointer.updated_at = c.submission.submitted_at;
+  assert.equal((await collectContent(c, readers(f).get)).spec, null);
+  delete f.accounts[ids.submission];
+  f.signatures[ids.claim] = [];
+  assert.equal((await evidence(f)).e.delivered, null);
+});
+
+test("incomplete claim history cannot supply a swept submission", async () => {
+  const f = structuredClone(fixture);
+  delete f.accounts[ids.submission];
+  f.signatures[ids.claim].unshift({ ...f.signatures[ids.claim][0], signature: "1".repeat(64) });
+  const { e } = await evidence(f);
+  assert.equal(e.delivered, null);
+  assert.match(e.notes.join(), /logs were unavailable/);
+});
+
+test("a new submission cannot inherit the prior round's rejection statement", async () => {
+  const { c } = await evidence();
+  c.submission.rejection_hash.fill(0);
+  c.submission.rejected_at = c.submission.rejected_at.subn(1);
+  c.history.push({
+    name: "TaskRejectFrozen",
+    data: {
+      rejection_hash: Buffer.from(digest("I expected green."), "hex"),
+      timestamp: c.submission.submitted_at.subn(1),
+    },
+  });
+  const e = await collectContent(c, readers().get);
+  assert.equal(e.rejectionHash, null);
+  assert.ok(!e.statements.some((s) => s.role === "buyer" && s.basis.includes("verified")));
+});
+
+test("tampered artifacts cannot appear as verified statements for either party", async () => {
+  const f = structuredClone(fixture);
+  for (const url of Object.keys(f.content)) {
+    if (["I expected green.", "The spec asks for blue."].includes(f.content[url])) f.content[url] = "changed";
+  }
+  const { e } = await evidence(f);
+  assert.ok(!e.statements.some((s) => s.basis.endsWith("hash verified")));
+  assert.match(e.notes.join(), /Rejection artifact: Artifact SHA-256 mismatch/);
+  assert.match(e.notes.join(), /Filing artifact: Artifact SHA-256 mismatch/);
+});
+
+test("SDK thread vectors bind both roles, task, body and attachment references", async () => {
+  const { vectors } = JSON.parse(
+    readFileSync(new URL("../packages/sdk-ts/tests/fixtures/task-thread-vectors.json", import.meta.url)),
+  );
+  const { c } = await evidence();
+  for (const { envelope, expectedHex } of vectors) {
+    c.task = envelope.taskPda;
+    c.filing.hash = envelope.role === "worker" ? expectedHex : digest("other filing");
+    c.submission.rejection_hash = Buffer.from(
+      envelope.role === "buyer" ? expectedHex : digest("other rejection"),
+      "hex",
+    );
+    const messages = [envelope, { ...envelope, body: "edited" }, { ...envelope, ts: -1 }];
+    const e = await collectContent(c, (url) =>
+      url.includes("/task-threads/") ? Buffer.from(JSON.stringify({ messages })) : readers().get(url),
+    );
+    const thread = e.statements.filter((s) => s.source.includes("/task-threads/"));
+    assert.deepEqual(
+      thread.map((s) => s.basis),
+      ["Thread hash verified on chain", "Public thread, claimed role only"],
+    );
+    assert.equal(thread[0].hash, expectedHex);
+    assert.equal(thread[0].role, envelope.role);
+  }
 });
