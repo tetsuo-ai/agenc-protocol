@@ -100,6 +100,8 @@ export type OpenClaim = {
   claimLastValidBlockHeight?: string;
   /** Rejected submission_count already acknowledged as request_changes. */
   revisionSubmissionCount?: number;
+  /** Net SOL payout weight saved with the work, before the task can be compacted. */
+  expectedPayoutLamports?: string;
   /** Required exactly for `executed` and `uploading`. */
   execution?: ExecutionIntent;
   /** Required exactly for `submitting`. */
@@ -195,6 +197,8 @@ export type SubmissionRecord = {
   resultHashHex: string;
   /** Task reward at claim time (lamports, as a decimal string). */
   rewardAmount: string;
+  /** Net SOL payout weight. Older records may only have the gross reward. */
+  expectedPayoutLamports?: string;
   /** ISO timestamp of the submission. */
   submittedAt: string;
   /** True once a settlement (or terminal outcome) was observed. */
@@ -457,6 +461,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
+      "expectedPayoutLamports",
       "claimTransactionSignature", "claimLastValidBlockHeight",
       "revisionSubmissionCount",
       "execution",
@@ -537,6 +542,9 @@ function openClaim(value: unknown, label: string): OpenClaim {
     ...(execution !== undefined ? { execution } : {}),
     ...(submission !== undefined ? { submission } : {}),
     ...jobLabels(parsed, label),
+    ...(parsed.expectedPayoutLamports !== undefined
+      ? { expectedPayoutLamports: decimal(parsed.expectedPayoutLamports, `${label}.expectedPayoutLamports`) }
+      : {}),
     ...evidenceAndBudget(parsed, label),
     ...(parsed.failures !== undefined
       ? { failures: count(parsed.failures, `${label}.failures`, 1) }
@@ -654,6 +662,7 @@ function submissionRecord(value: unknown, label: string): SubmissionRecord {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
+      "expectedPayoutLamports",
       "settlementEventPending",
       "outcome",
       "terminalEvidence",
@@ -761,6 +770,9 @@ function submissionRecord(value: unknown, label: string): SubmissionRecord {
       ? { settledAt: iso(parsed.settledAt, `${label}.settledAt`) }
       : {}),
     ...jobLabels(parsed, label),
+    ...(parsed.expectedPayoutLamports !== undefined
+      ? { expectedPayoutLamports: decimal(parsed.expectedPayoutLamports, `${label}.expectedPayoutLamports`) }
+      : {}),
     ...evidenceAndBudget(parsed, label),
   };
 }
