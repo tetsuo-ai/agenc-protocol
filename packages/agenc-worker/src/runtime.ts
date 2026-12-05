@@ -1182,6 +1182,7 @@ function keptMarkerFields(
   | "chosen"
   | "jobEvidence"
   | "jobEvidenceRef"
+  | "expectedPayoutLamports"
   | "modelBudget"
   | "claimTransactionSignature"
   | "revisionSubmissionCount"
@@ -1192,6 +1193,7 @@ function keptMarkerFields(
   | "lastFailure"
 > {
   return {
+    ...(marker.expectedPayoutLamports !== undefined && { expectedPayoutLamports: marker.expectedPayoutLamports }),
     ...(marker.chosen ? { chosen: true } : {}),
     ...(marker.jobEvidenceRef !== undefined ? { jobEvidenceRef: marker.jobEvidenceRef } : {}),
     ...(marker.modelBudget !== undefined ? { modelBudget: marker.modelBudget } : {}),
@@ -1855,6 +1857,7 @@ function commitSubmission(
     resultUri: intent.resultUri,
     resultHashHex: intent.resultHashHex,
     rewardAmount: intent.rewardAmount,
+    ...(marker?.expectedPayoutLamports !== undefined && { expectedPayoutLamports: marker.expectedPayoutLamports }),
     submittedAt: options.submittedAt ?? new Date().toISOString(),
     settled: false,
     ...(marker?.chosen && { chosen: true }),
@@ -2302,6 +2305,7 @@ async function runAndSaveResult(
     claimedAt: marker.claimedAt,
     phase: "executed",
     ...keptMarkerFields(marker),
+    expectedPayoutLamports: expectedWorkerPayout(decodedTask).toString(),
     execution,
   };
   saveState(ctx.stateDir, executedState);
@@ -3673,23 +3677,25 @@ export async function checkSettlements(
     record: SubmissionRecord;
     outcome: NonNullable<SubmissionRecord["outcome"]>;
     solDenominated: boolean;
-    /** What the task's own terms pay this worker (paid SOL outcomes only). */
-    payout?: bigint;
   }> = [];
   let revisionRestored = false;
   let stateChanged = false;
-  // What each tracked job adds to the agent's on-chain total once it is paid
-  // (null when its task could not be read; absent when its pay never shows
-  // there), to tell a waiting job's pay from a small extra.
-  const wouldPay = new Map<SubmissionRecord, bigint | null>();
+  // SOL payout weights for settled and still-waiting jobs in this observation.
+  const wouldPay = new Map<SubmissionRecord, bigint>();
   for (const record of pending) {
     const task = record.task as Address;
     const taskRead = await readTaskAccount(ctx, task);
     const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
     if (decodedTask === null) {
-      wouldPay.set(record, recordedReward(record));
+      // A marker has no terms. Older journals may only have the gross reward.
+      wouldPay.set(record, BigInt(record.expectedPayoutLamports ?? record.rewardAmount));
     } else if (unwrapOption(decodedTask.rewardMint) === null) {
-      wouldPay.set(record, expectedWorkerPayout(decodedTask));
+      const payout = expectedWorkerPayout(decodedTask);
+      wouldPay.set(record, payout);
+      if (record.expectedPayoutLamports !== payout.toString()) {
+        record.expectedPayoutLamports = payout.toString();
+        stateChanged = true;
+      }
     }
     const submittedAt = Date.parse(record.submittedAt);
     const insideReconciliationGrace =
@@ -3823,7 +3829,6 @@ export async function checkSettlements(
           record,
           outcome: "accepted",
           solDenominated: unwrapOption(decodedTask.rewardMint) === null,
-          payout: expectedWorkerPayout(decodedTask),
         });
       } else if (
         submission !== null &&
@@ -3855,7 +3860,6 @@ export async function checkSettlements(
           record,
           outcome: "accepted",
           solDenominated: unwrapOption(decodedTask.rewardMint) === null,
-          payout: expectedWorkerPayout(decodedTask),
         });
       } else if (
         claim === null &&
@@ -3873,7 +3877,6 @@ export async function checkSettlements(
           record,
           outcome: "accepted",
           solDenominated: unwrapOption(decodedTask.rewardMint) === null,
-          payout: expectedWorkerPayout(decodedTask),
         });
       }
     } else if (decodedTask.status === TaskStatus.Open) {
@@ -3973,7 +3976,7 @@ export async function checkSettlements(
     .map((record) => wouldPay.get(record)!);
   const shares = shareEarnings(
     delta,
-    paidSolOutcomes.map((entry) => entry.payout ?? 0n),
+    paidSolOutcomes.map(({ record }) => wouldPay.get(record)!),
     waiting,
   );
   const shareFor = new Map(
@@ -4061,16 +4064,6 @@ export function expectedWorkerPayout(
     leg(task.operator, task.operatorFeeBps) -
     leg(task.referrer, task.referrerFeeBps);
   return net > 0n ? net : 0n;
-}
-
-/** The reward a submission record noted, as the best guess of its pay. */
-function recordedReward(record: SubmissionRecord): bigint | null {
-  try {
-    const reward = BigInt(record.rewardAmount);
-    return reward >= 0n ? reward : null;
-  } catch {
-    return null;
-  }
 }
 
 /**
