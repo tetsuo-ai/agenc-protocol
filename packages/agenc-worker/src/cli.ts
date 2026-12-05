@@ -37,7 +37,7 @@ import {
 import { createPublicUriFetcher } from "./job-spec.js";
 import { createSolanaAccountReaders } from "./account-reader.js";
 import { formatDiagnosticError } from "./redact.js";
-import { findVerifiedSettlementSignature } from "./settlement.js";
+import { findVerifiedSettlementSignature, findVerifiedWorkerPayout } from "./settlement.js";
 import { loadSolanaKeypairFile } from "./wallet.js";
 import {
   lamportsToSol,
@@ -210,6 +210,7 @@ async function buildContext(
     taskThreadTransport: taskThread.createContentTransport({
       baseUrl: config.taskThreadBaseUrl,
     }),
+    findWorkerPayout: (task, creator, worker) => findVerifiedWorkerPayout(rpc, task, creator, worker),
     findSettlementSignature: (task) =>
       findVerifiedSettlementSignature(rpc, task),
     // Live funding gates: registration checks the complete first-task budget;

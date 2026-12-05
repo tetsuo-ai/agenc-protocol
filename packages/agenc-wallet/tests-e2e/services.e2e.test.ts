@@ -86,14 +86,12 @@ describe("several services for one agent", () => {
     ).rejects.toMatchObject({ code: "NOT_ALLOWED" });
     const first = await wallet.hire({ agentId: buyer.id, listing: lines.listing!, request: "A line about tea." });
     const second = await wallet.hire({ agentId: buyer.id, listing: haiku.listing!, request: "A haiku about rain." });
-    for (const { job } of [first, second]) {
+    for (const [index, { job }] of [first, second].entries()) {
       await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered", 60_000);
       await confirmPayout(wallet, job.id);
+      await eventually(async () => (await agentView(world!, worker.id)).earn.jobsDone === index + 1, 30_000);
     }
-    const paid = await eventually(async () => {
-      const view = await agentView(world!, worker.id);
-      return view.earn.jobsDone === 2 ? view : null;
-    }, 30_000);
+    const paid = await agentView(world, worker.id);
     expect(paid.earned.lamports).toBe((((30n + 40n) * CENT * 95n) / 100n).toString());
     const working = await wallet.listJobs({ role: "working", agentId: worker.id }, true);
     expect(working.map((job) => [job.title, job.status]).sort()).toEqual([

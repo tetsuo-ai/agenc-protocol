@@ -109,6 +109,16 @@ function taskData(
   return new Uint8Array(getTaskEncoder().encode(taskArgs(status, overrides)));
 }
 
+function taskMarkerData(status: TaskStatus): Uint8Array {
+  return new Uint8Array(getTaskMarkerEncoder().encode({
+    creator: CREATOR,
+    status,
+    flags: 0b11,
+    closedAt: 1_800_000_000n,
+    reserved: new Uint8Array(6),
+  }));
+}
+
 function claimData(claimPda: Address, worker: Address = WORKER): Uint8Array {
   void claimPda;
   return new Uint8Array(
@@ -1299,6 +1309,7 @@ describe("transaction-boundary recovery", () => {
     const state = loadState(stateDir);
     expect(state.openClaim).toBeNull();
     expect(state.submissions).toHaveLength(1);
+    expect(state.submissions[0]?.expectedPayoutLamports).toBe((REWARD * 99n / 100n).toString());
     expect(state.submissions[0]?.submissionSignature).toBe(
       "submit-ambiguous-signature",
     );
@@ -2434,16 +2445,6 @@ describe("settlement evidence coherence", () => {
   });
 
   it("reads a compacted task (revision 9 TaskMarker) instead of failing to decode it", async () => {
-    const marker = (status: TaskStatus) =>
-      new Uint8Array(
-        getTaskMarkerEncoder().encode({
-          creator: CREATOR,
-          status,
-          flags: 0b11,
-          closedAt: 1_800_000_000n,
-          reserved: new Uint8Array(6),
-        }),
-      );
     // A paid job the buyer tidied: the accept closed the claim and the
     // submission, close_task left a Completed marker, and the agent's total
     // moved. The job counts as paid.
@@ -2454,7 +2455,7 @@ describe("settlement evidence coherence", () => {
     const paid = context(
       paidDir,
       new Map<Address, Uint8Array>([
-        [TASK, marker(TaskStatus.Completed)],
+        [TASK, taskMarkerData(TaskStatus.Completed)],
         [WORKER, agentRegistrationData(150n)],
       ]),
       {},
@@ -2474,7 +2475,7 @@ describe("settlement evidence coherence", () => {
     const waiting = context(
       waitingDir,
       new Map<Address, Uint8Array>([
-        [TASK, marker(TaskStatus.Completed)],
+        [TASK, taskMarkerData(TaskStatus.Completed)],
         [WORKER, agentRegistrationData(50n)],
       ]),
       {},
@@ -2490,7 +2491,7 @@ describe("settlement evidence coherence", () => {
     pendingState(cancelledDir, "2000-01-01T00:00:00.000Z");
     const cancelled = context(
       cancelledDir,
-      new Map<Address, Uint8Array>([[TASK, marker(TaskStatus.Cancelled)]]),
+      new Map<Address, Uint8Array>([[TASK, taskMarkerData(TaskStatus.Cancelled)]]),
       {},
       [],
     );
@@ -2686,15 +2687,16 @@ describe("settlement evidence coherence", () => {
   const FIRST_PAY = REWARD - REWARD / 100n;
   const SECOND_PAY = SECOND_REWARD - SECOND_REWARD / 100n;
 
-  function twoPendingJobs(stateDir: string): void {
+  function twoPendingJobs(stateDir: string, firstReward = REWARD, secondReward = SECOND_REWARD): void {
     pendingState(stateDir, "2000-01-01T00:00:00.000Z");
     const state = loadState(stateDir);
+    state.submissions[0]!.rewardAmount = firstReward.toString();
     state.submissions.push({
       task: SECOND_TASK,
       submissionSignature: "second-signature",
       resultUri: "agenc://result/sha256/second",
       resultHashHex: sha256Hex(new TextEncoder().encode("second result")),
-      rewardAmount: SECOND_REWARD.toString(),
+      rewardAmount: secondReward.toString(),
       submittedAt: "2000-01-01T00:00:00.000Z",
       settled: false,
     });
@@ -2729,21 +2731,27 @@ describe("settlement evidence coherence", () => {
     expect(events.filter((event) => event.event === "settlement.observed")).toHaveLength(2);
   });
 
-  it("counts two jobs paid in one round, each with what it paid", async () => {
-    const stateDir = mkdtempSync(
-      path.join(tmpdir(), "agenc-worker-settlement-two-paid-"),
-    );
-    twoPendingJobs(stateDir);
+  it.each([
+    { first: "compacted", second: "full" },
+    { first: "full", second: "full" },
+    { first: "compacted", second: "compacted" },
+  ])("credits both paid jobs in one observation ($first, $second)", async ({ first, second }) => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-settlement-two-paid-"));
+    const lines = { rewardAmount: 3_000_000n, protocolFeeBps: 500 };
+    const haiku = { rewardAmount: 4_000_000n, protocolFeeBps: 500 };
+    twoPendingJobs(stateDir, lines.rewardAmount, haiku.rewardAmount);
     const accounts = new Map<Address, Uint8Array>([
-      [TASK, taskData(TaskStatus.Completed)],
-      [
-        SECOND_TASK,
-        taskData(TaskStatus.Completed, { rewardAmount: SECOND_REWARD }),
-      ],
-      [WORKER, agentRegistrationData(50n + FIRST_PAY + SECOND_PAY)],
+      [TASK, taskData(TaskStatus.PendingValidation, lines)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, haiku)],
     ]);
     const events: WorkerLogEvent[] = [];
     const ctx = context(stateDir, accounts, {}, events);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+
+    const marker = taskMarkerData(TaskStatus.Completed);
+    accounts.set(TASK, first === "compacted" ? marker : taskData(TaskStatus.Completed, lines));
+    accounts.set(SECOND_TASK, second === "compacted" ? marker : taskData(TaskStatus.Completed, haiku));
+    accounts.set(WORKER, agentRegistrationData(50n + 6_650_000n));
     // Whoever hears of a paid job and reads the ledger finds it settled.
     const settledWhenTold: boolean[] = [];
     const log = ctx.log;
@@ -2766,23 +2774,110 @@ describe("settlement evidence coherence", () => {
         earnedLamports,
       })),
     ).toEqual([
-      { task: TASK, outcome: "accepted", earnedLamports: FIRST_PAY },
-      { task: SECOND_TASK, outcome: "accepted", earnedLamports: SECOND_PAY },
+      { task: TASK, outcome: "accepted", earnedLamports: 2_850_000n },
+      { task: SECOND_TASK, outcome: "accepted", earnedLamports: 3_800_000n },
     ]);
     const state = loadState(stateDir);
     expect(state.submissions.map((record) => record.earnedLamports)).toEqual([
-      FIRST_PAY.toString(),
-      SECOND_PAY.toString(),
+      "2850000",
+      "3800000",
     ]);
-    expect(state.totalEarnedBaseline).toBe(
-      (50n + FIRST_PAY + SECOND_PAY).toString(),
-    );
+    expect(state.totalEarnedBaseline).toBe("6650050");
     // Each paid job says what it earned, so a host can tell the person.
     expect(
       events
         .filter(({ event }) => event === "settlement.observed")
-        .map(({ earnedLamports }) => earnedLamports),
-    ).toEqual([FIRST_PAY.toString(), SECOND_PAY.toString()]);
+        .map(({ task, earnedLamports }) => [task, earnedLamports]),
+    ).toEqual([[TASK, "2850000"], [SECOND_TASK, "3800000"]]);
+  });
+
+  it.each(["full", "compacted"])("keeps the first collaborator's saved share after later completions (%s task)", async (form) => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-settlement-first-share-"));
+    const collaborative = {
+      taskType: TaskType.Collaborative, maxWorkers: 2, requiredCompletions: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500,
+    };
+    const exclusive = { rewardAmount: 4_000_000n, protocolFeeBps: 500 };
+    twoPendingJobs(stateDir, collaborative.rewardAmount, exclusive.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.PendingValidation, collaborative)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, exclusive)],
+      [WORKER, agentRegistrationData(50n)],
+    ]);
+    const ctx = context(stateDir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(loadState(stateDir).submissions[0]?.expectedPayoutLamports).toBe("1425001");
+
+    // Both collaborators have finished, but the earnings read has not caught up.
+    accounts.set(TASK, taskData(TaskStatus.Completed, { ...collaborative, completions: 2 }));
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    if (form === "compacted") accounts.set(TASK, taskMarkerData(TaskStatus.Completed));
+    accounts.set(SECOND_TASK, taskData(TaskStatus.Completed, { ...exclusive, completions: 1 }));
+    accounts.set(WORKER, agentRegistrationData(50n + 1_425_001n + 3_800_000n));
+    await checkSettlements(ctx, agent);
+    expect(loadState(stateDir).submissions.map(({ task, earnedLamports }) => [task, earnedLamports]))
+      .toEqual([[TASK, "1425001"], [SECOND_TASK, "3800000"]]);
+  });
+
+  it.each(["full", "compacted"])("credits the later collaborator the base share (%s task)", async form => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-late-share-"));
+    const terms = { taskType: TaskType.Collaborative, requiredCompletions: 2, maxWorkers: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500 };
+    const exclusive = { rewardAmount: 1_000_000n, protocolFeeBps: 500 };
+    twoPendingJobs(dir, terms.rewardAmount, exclusive.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.PendingValidation, terms)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, exclusive)],
+    ]);
+    const ctx = context(dir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    accounts.set(TASK, form === "compacted" ? taskMarkerData(TaskStatus.Completed)
+      : taskData(TaskStatus.Completed, { ...terms, completions: 2 }));
+    accounts.set(SECOND_TASK, taskData(TaskStatus.Completed, exclusive));
+    accounts.set(WORKER, agentRegistrationData(50n + 1_425_000n + 950_000n));
+    expect((await checkSettlements(ctx, agent)).map(row => row.earnedLamports)).toEqual([1_425_000n, 950_000n]);
+  });
+
+  it("holds the rounding lamport when it could be the whole pay of a waiting job", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-small-share-"));
+    const terms = { taskType: TaskType.Collaborative, requiredCompletions: 2, maxWorkers: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500 };
+    const tiny = { ...terms, rewardAmount: 3n };
+    twoPendingJobs(dir, terms.rewardAmount, tiny.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.PendingValidation, terms)],
+      [SECOND_TASK, taskData(TaskStatus.PendingValidation, tiny)],
+    ]);
+    const ctx = context(dir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    accounts.set(TASK, taskMarkerData(TaskStatus.Completed));
+    accounts.set(WORKER, agentRegistrationData(50n + 1_425_000n + 1n));
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(loadState(dir).totalEarnedBaseline).toBe("50");
+    accounts.set(SECOND_TASK, taskMarkerData(TaskStatus.Completed));
+    expect((await checkSettlements(ctx, agent)).map(row => row.earnedLamports)).toEqual([1_425_000n, 1n]);
+  });
+
+  it("waits for a worker-specific receipt when either compacted task could own the extra lamport", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-ambiguous-share-"));
+    const terms = { taskType: TaskType.Collaborative, requiredCompletions: 2, maxWorkers: 2,
+      rewardAmount: 3_000_001n, protocolFeeBps: 500 };
+    twoPendingJobs(dir, terms.rewardAmount, terms.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([TASK, SECOND_TASK].map(task =>
+      [task, taskData(TaskStatus.PendingValidation, terms)]));
+    const ctx = context(dir, accounts, {}, []);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    for (const task of [TASK, SECOND_TASK]) accounts.set(task, taskMarkerData(TaskStatus.Completed));
+    accounts.set(WORKER, agentRegistrationData(50n + 2_850_001n));
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(loadState(dir).totalEarnedBaseline).toBe("50");
+    ctx.findWorkerPayout = async (task, creator, worker) => {
+      expect([creator, worker]).toEqual([CREATOR, WORKER]);
+      return task === TASK ? { amount: 1_425_000n, signature: "6".repeat(88) } : null;
+    };
+    expect((await checkSettlements(ctx, agent)).map(row => row.earnedLamports)).toEqual([1_425_000n, 1_425_001n]);
+    expect(loadState(dir).totalEarnedBaseline).toBe("2850051");
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
   });
 
   it("divides what came in by each job's terms when it is not what they pay", async () => {
@@ -2989,6 +3084,8 @@ describe("dividing one round's earnings", () => {
   it("adds up to exactly what came in", () => {
     expect(shareEarnings(100n, [60n, 40n])).toEqual([60n, 40n]);
     expect(shareEarnings(101n, [60n, 40n])).toEqual([61n, 40n]);
+    // The largest job gets the rounding lamport, with submission order breaking ties.
+    expect(shareEarnings(7n, [1n, 4n, 4n])).toEqual([0n, 4n, 3n]);
     expect(shareEarnings(10n, [1n, 1n, 1n])).toEqual([4n, 3n, 3n]);
     expect(shareEarnings(9n, [0n, 0n])).toEqual([5n, 4n]);
     expect(shareEarnings(0n, [5n, 5n])).toEqual([0n, 0n]);
