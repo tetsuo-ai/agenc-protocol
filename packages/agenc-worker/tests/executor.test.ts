@@ -143,8 +143,10 @@ describe("runExecutor", () => {
     process.env.AGENC_WORKER_RPC_URL = "https://rpc-with-secret.example/key";
     process.env.TEST_EXECUTOR_API_KEY = "explicit-key";
     try {
+      // Resolve both paths in the child while its temporary directory still exists.
       const script =
-        "console.log(JSON.stringify({cwd:process.cwd(),home:process.env.HOME," +
+        "const {realpathSync} = require('node:fs');" +
+        "console.log(JSON.stringify({cwd:realpathSync('.'),home:process.env.HOME,resolvedHome:realpathSync(process.env.HOME)," +
         "wallet:process.env.AGENC_WORKER_WALLET,rpc:process.env.AGENC_WORKER_RPC_URL," +
         "key:process.env.TEST_EXECUTOR_API_KEY,safe:process.env.CLAUDE_CODE_SAFE_MODE}))";
       const { stdout } = await runExecutor({
@@ -155,7 +157,8 @@ describe("runExecutor", () => {
       });
       const observed = JSON.parse(stdout.toString("utf8")) as Record<string, string>;
       expect(observed.cwd).toContain("agenc-worker-executor-");
-      expect(observed.home).toBe(observed.cwd);
+      expect(path.isAbsolute(observed.home!)).toBe(true);
+      expect(observed.resolvedHome).toBe(observed.cwd);
       expect(observed.wallet).toBeUndefined();
       expect(observed.rpc).toBeUndefined();
       expect(observed.key).toBe("explicit-key");
