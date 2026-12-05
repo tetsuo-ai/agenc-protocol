@@ -216,7 +216,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2"] as const);
 
 export interface WalletOverview {
   /**
@@ -622,6 +622,8 @@ export interface ApprovalView {
   networkFees?: Money;
   retainedRent?: Money;
   cancellationRent?: Money;
+  /** Part of `retainedRent`: the payer's marketplace record, paid on its first job only. */
+  firstRecordRent?: Money;
   /** Maximum marketplace share at settlement, included in the price. */
   marketFee?: { bps: number; amount: Money };
   refundableDeposit?: Money;

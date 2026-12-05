@@ -21,7 +21,7 @@ import { address, unwrapOption, type Address } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgencError,
-  facade,
+  facade, lighthouse,
   findClaimPda,
   findProtocolConfigPda,
   findTaskSubmissionPda,
@@ -39,11 +39,30 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
+import { sendClaimOperation } from "./claim-operation.js";
+import { chainDeadline, monotonicMs } from "./claim-admission.js";
 import { formatDiagnosticError, redactSensitiveText } from "./redact.js";
 import type { WorkerAgent, WorkerContext } from "./runtime.js";
 import { loadState, saveState, type FailedJob } from "./state.js";
 
 const CLOCK_SYSVAR = address("SysvarC1ock11111111111111111111111111111111");
+
+/** A paid action requires a verified chain clock. */
+export async function claimChainTime(read: WorkerContext["readAccount"]): Promise<number> {
+  const data = await read(CLOCK_SYSVAR);
+  if (!data || data.byteLength < 40) throw new Error("The claim clock is unavailable.");
+  const seconds = Number(new DataView(data.buffer, data.byteOffset, data.byteLength).getBigInt64(32, true));
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new Error("The claim clock is unavailable.");
+  return seconds;
+}
+
+async function releaseClock(ctx:WorkerContext): Promise<number> {
+  try {
+    const now=await ctx.clusterTime?.();
+    if (typeof now === "number" && Number.isSafeInteger(now) && now > 0) return now;
+  } catch {}
+  return claimChainTime(ctx.readAccount);
+}
 
 /** The cluster's clock in unix seconds, as well as this worker can tell. */
 export async function clusterNowSeconds(ctx: WorkerContext): Promise<number> {
@@ -299,9 +318,11 @@ export async function sendReleaseClaim(
   agent: WorkerAgent,
   task: Address,
   decoded: Task,
+  refundBefore?: bigint,
 ): Promise<string> {
-  const { signature } = await ctx.client.send(
-    [
+  const end = refundBefore === undefined ? undefined : await chainDeadline(()=>releaseClock(ctx),Number.MAX_SAFE_INTEGER,refundBefore);
+  const check = () => { if (end !== undefined && monotonicMs() >= end) throw new Error("The claim refund window closed."); };
+  const instructions = [
       await facade.releaseClaim({
         task,
         worker: agent.agentPda,
@@ -309,10 +330,10 @@ export async function sendReleaseClaim(
         authority: ctx.signer,
         taskValidationConfig: await validationConfigOrNull(ctx, task),
       }),
-    ],
-    { maxRetries: 0 },
-  );
-  return signature;
+      ...(refundBefore === undefined ? [] : [lighthouse.assertClockBefore(Number(refundBefore))]),
+    ];
+  return sendClaimOperation(ctx, agent.agentPda, task, "release", "release",
+    options => ctx.client.send(instructions, options), check);
 }
 
 function markReleased(ctx: WorkerContext, task: Address): void {
@@ -371,7 +392,7 @@ export async function releaseOwnClaims(
     if (job.chosen) continue; // Only the owner may spend to close this claim.
     const decoded = await readTask(ctx, task);
     if (decoded === null) continue;
-    now ??= await clusterNowSeconds(ctx);
+    try { now ??= await releaseClock(ctx); } catch { continue; }
     const ended =
       decoded.status === TaskStatus.Completed || decoded.status === TaskStatus.Cancelled;
     const live =
@@ -391,7 +412,9 @@ export async function releaseOwnClaims(
     memory.set(key, now);
     try {
       if (releasable) {
-        const signature = await sendReleaseClaim(ctx, agent, task, decoded);
+        const lastRefundSecond = claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS);
+        const early = now <= Number(lastRefundSecond);
+        const signature = await sendReleaseClaim(ctx, agent, task, decoded, early ? lastRefundSecond + 1n : undefined);
         markReleased(ctx, task);
         released.push({ task, how: "released" });
         ctx.log({
@@ -406,7 +429,8 @@ export async function releaseOwnClaims(
       }
       treasury ??= await readTreasury(ctx);
       const instruction = await cleanupClaimInstruction(ctx, agent, task, decoded, treasury, ended);
-      const { signature } = await ctx.client.send([instruction], { maxRetries: 0 });
+      const signature = await sendClaimOperation(ctx, agent.agentPda, task, ended ? "reclaim" : "expire", ended ? "reclaim" : "expire",
+        options => ctx.client.send([instruction], options));
       markReleased(ctx, task);
       const how = ended ? "reclaimed" : "expired";
       released.push({ task, how });

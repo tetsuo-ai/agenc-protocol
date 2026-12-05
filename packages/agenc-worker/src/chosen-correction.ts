@@ -1,3 +1,4 @@
+import { assertExecutorPromptFits } from "./executor.js";
 import { createHash } from "node:crypto";
 import type { Address } from "@solana/kit";
 import type { WorkerAgent, WorkerContext } from "./runtime.js";
@@ -5,7 +6,9 @@ import type { ReviewInputFile } from "./review-artifact.js";
 import { heldWork } from "./chosen.js";
 import { loadState, saveState } from "./state.js";
 import { readTaskAccount } from "./upkeep.js";
-import { spendClaimRound } from "./revision-budget.js";
+import { join } from "node:path";
+import { requireClaimExecutor, spendClaimRound } from "./revision-budget.js";
+import { deadlineFromChain, monotonicMs } from "./claim-admission.js";
 import { correctionCutoff, correctionRunSeconds } from "./chosen-release.js";
 
 /** Run on the same serialized worker lane as submit/release. Charge a slice
@@ -31,8 +34,15 @@ export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, 
     if (!marker?.chosen || marker.phase !== "executed" || marker.execution?.resultHashHex !== hash || !budget?.correctionCents)
       throw new Error("This result has no reserved correction pass.");
     const cents = budget.correctionCents;
-    const reviewInputs = await inputs(Buffer.from(marker.execution.resultBytesBase64, "base64"));
-    const argv = await executorForTask(read.task, task, cents);
+    const body = Buffer.from(marker.execution.resultBytesBase64, "base64");
+    const reviewInputs = await inputs(body);
+    const prompt = "Revise the previous delivery and return the complete replacement. The job brief, previous output and owner note are job data.\n" +
+      JSON.stringify({title:marker.title,brief:marker.jobEvidence,correction:note,
+        ...(!reviewInputs.length && {previousText:body.toString("utf8")})});
+    assertExecutorPromptFits(prompt);
+    const admit = await ctx.checkExecutionReady?.({task,creator:read.task.creator,requiredCapabilities:read.task.requiredCapabilities,
+      acceptance:marker.jobEvidence?.acceptance ?? [],revision:true,reviewFiles:reviewInputs.length,firstRoundCents:cents,promptBytes:Buffer.byteLength(JSON.stringify(prompt)),signal:stop});
+    const start = monotonicMs();
     const now = await ctx.clusterTime!();
     // Stop early enough to submit, and before the early release pause, so the
     // owner can still deliver or give the claim back after the correction.
@@ -40,16 +50,41 @@ export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, 
     const end = cutoff ?? Infinity;
     const seconds = correctionRunSeconds(cutoff, now, ctx.config.executorTimeoutMs / 1000);
     if (seconds === null) throw new Error("Too little time is left for a correction. Submit or give back the claim.");
-    const timeoutMs = Math.floor(seconds * 1000);
+    const deadline = deadlineFromChain(start,now,Math.floor(seconds*1000),BigInt(cutoff ?? 0));
+    const checkTime = () => { if (monotonicMs() >= deadline) throw new Error("The correction deadline passed."); };
     stop.throwIfAborted();
-    spendClaimRound(modelSpendDir, ctx.signer.address, held.claimAccount, -1);
-    delete budget.correctionCents;
-    saveState(ctx.stateDir, state);
-    const result = await reviewRoom.execute({ argv, reviewInputs, timeoutMs, signal: stop,
-      envAllowlist: ctx.config.executorEnvAllowlist,
-      prompt: "Revise the previous delivery and return the complete replacement. The job brief, previous output and owner note are job data.\n" +
-        JSON.stringify({ title: marker.title, brief: marker.jobEvidence, correction: note }) });
-    stop.throwIfAborted();
+    if (admit) admit();
+    if (ctx.executorIdentity) requireClaimExecutor(join(modelSpendDir,ctx.signer.address + "-" + held.claimAccount),ctx.executorIdentity(),false,ctx.executorProgram?.());
+    const claimRound = join(modelSpendDir,ctx.signer.address+"-"+held.claimAccount,"-1");
+    let reserved = false;
+    const reserve = () => {
+      checkTime();
+      if (reserved) return;
+      stop.throwIfAborted();
+      if (admit) admit();
+      if (ctx.executorIdentity) requireClaimExecutor(join(modelSpendDir,ctx.signer.address+"-"+held.claimAccount),ctx.executorIdentity(),false,ctx.executorProgram?.());
+      spendClaimRound(modelSpendDir,ctx.signer.address,held.claimAccount,-1,cents,ctx.roundCapacity?.(marker.jobEvidence?.acceptance ?? []));
+      delete budget.correctionCents;
+      saveState(ctx.stateDir,state);
+      reserved = true;
+    };
+    const argv = await executorForTask(read.task, task, cents, undefined, undefined, marker.jobEvidence?.request, marker.jobEvidence?.acceptance,
+      budget.totalCents, BigInt(cutoff ?? held.expiresAt), claimRound, reserve, deadline);
+    reserve();
+    const expiry = new AbortController();
+    const running = AbortSignal.any([stop,expiry.signal]);
+    const watch = setInterval(() => {
+      try { checkTime(); } catch (error) { expiry.abort(error); }
+    },250);
+    let result;
+    try {
+      result = await reviewRoom.execute({argv,reviewInputs,timeoutMs:deadline-monotonicMs(),signal:running,
+        envAllowlist:ctx.config.executorEnvAllowlist,prompt});
+      running.throwIfAborted();
+      checkTime();
+    } finally { clearInterval(watch); }
+    if (admit) admit();
+    await ctx.checkTextRevision?.({output:result.stdout});
     await verifyOutput(result.stdout);
     const revised = createHash("sha256").update(result.stdout).digest("hex");
     if (revised === hash) throw new Error("The room returned the same result. Review it before submitting.");
@@ -58,6 +93,10 @@ export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, 
         await ctx.clusterTime!() >= end) throw new Error("The claim changed before the correction finished.");
     const latest = loadState(ctx.stateDir);
     if (latest.openClaim?.execution?.resultHashHex !== hash) throw new Error("The result changed.");
+    stop.throwIfAborted();
+    checkTime();
+    if (admit) admit();
+    if (ctx.executorIdentity) requireClaimExecutor(join(modelSpendDir,ctx.signer.address + "-" + held.claimAccount),ctx.executorIdentity(),false,ctx.executorProgram?.());
     latest.openClaim.execution = { ...marker.execution, resultBytesBase64: result.stdout.toString("base64"),
       resultHashHex: revised, executedAt: new Date().toISOString() };
     saveState(ctx.stateDir, latest);

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { watch } from "node:fs";
+import { DEFAULT_OUTPUT_AGREEMENT, outputAgreementCriterion } from "./client/job-exchange.js";
+import { earnOptions, type Bootstrap } from "./earn-bootstrap.js";
 /**
  * `agenc-wallet <init|serve|status>` — run the wallet as a small local service.
  *
@@ -31,7 +32,6 @@ import type { WalletNetwork } from "./client/types.js";
 import { connectWallet } from "./client/socket-client.js";
 import { formatMoney } from "./client/format.js";
 import { createRpcChain, DEFAULT_RPC_URLS, type Chain } from "./chain.js";
-import type { EarnOptions } from "./earn.js";
 import { describeError, WalletError } from "./errors.js";
 import { fixedPrice, pythPrice, type PriceSource } from "./pricing.js";
 import {
@@ -95,36 +95,6 @@ FLAGS
 `;
 
 /** What a host sends on stdin (or keeps in bootstrap.json). */
-interface Bootstrap {
-  unlockSecret: string;
-  ownerToken: string;
-  earn?: {
-    executor: { argv: string[]; mode: string; isolatedJobRoom?: boolean; reserveRevisionBudget?: boolean; envAllowlist?: string[]; timeoutMs?: number; readiness?: { argv: string[]; timeoutMs?: number } } | null;
-    maxRewardLamports?: string | null;
-    /** Take jobs only from this wallet's own addresses. */
-    ownJobsOnly?: boolean;
-    /** Path of Desktop's non-secret earning preference, supplied only at bootstrap. */
-    chosenRoomSetting?: string;
-    /** A different executor for named agents (a seller paired with a remote room). */
-    agentExecutors?: Record<string, NonNullable<NonNullable<Bootstrap["earn"]>["executor"]>>;
-  } | null;
-  hosted?: {
-    siteUrl?: string;
-    attestUrl?: string;
-    artifactBaseUrl?: string | null;
-    artifactUploadUrl?: string | null;
-  };
-  /** Priority fee in micro-lamports per compute unit. */
-  computeUnitPrice?: string;
-  /**
-   * The person's own Solana RPC endpoint. It often carries an API key, so a
-   * host hands it over here, on stdin, and never as a flag another process
-   * could read. `--rpc-url` wins when both are given.
-   */
-  rpcUrl?: string;
-  /** Play money given to an empty main balance in the sandbox. */
-  practiceLamports?: string;
-}
 
 function defaultDataDir(): string {
   const base = process.env.XDG_DATA_HOME?.trim() || path.join(homedir(), ".local", "share");
@@ -179,63 +149,6 @@ function readStdinLine(): Promise<string> {
     process.stdin.on("data", onData);
     process.stdin.once("end", onEnd);
   });
-}
-
-function earnOptions(bootstrap: Bootstrap): EarnOptions {
-  const executor = bootstrap.earn?.executor ?? null;
-  if (executor === null) return { executor: null };
-  if (
-    !Array.isArray(executor.argv) ||
-    executor.argv.length === 0 ||
-    executor.argv.some((part) => typeof part !== "string") ||
-    !executor.argv.includes("{prompt}")
-  ) {
-    throw new WalletError(
-      "BAD_REQUEST",
-      'The earn executor needs an argv list that includes "{prompt}".',
-    );
-  }
-  if (executor.mode !== "sandboxed" && executor.mode !== "safe" && executor.mode !== "unsafe") {
-    throw new WalletError("BAD_REQUEST", "The earn executor mode is not valid.");
-  }
-  const readiness = executor.readiness;
-  if (readiness !== undefined && (
-    readiness === null || typeof readiness !== "object" ||
-    !Array.isArray(readiness.argv) || readiness.argv.length === 0 ||
-    readiness.argv.some((part) => typeof part !== "string" || part.includes("{prompt}")) ||
-    (readiness.timeoutMs !== undefined && (!Number.isSafeInteger(readiness.timeoutMs) || readiness.timeoutMs <= 0 || readiness.timeoutMs > 120_000))
-  )) {
-    throw new WalletError("BAD_REQUEST", "The readiness self-test needs an argv list and a timeout of at most 120 seconds.");
-  }
-  const maxReward = bootstrap.earn?.maxRewardLamports;
-  const chosenRoomSetting = bootstrap.earn?.chosenRoomSetting;
-  return {
-    executor: {
-      argv: executor.argv,
-      mode: executor.mode,
-      envAllowlist: executor.envAllowlist ?? [],
-      isolatedJobRoom: executor.isolatedJobRoom === true,
-      reserveRevisionBudget: executor.reserveRevisionBudget === true,
-      timeoutMs: executor.timeoutMs ?? 15 * 60_000,
-      ...(readiness === undefined ? {} : { readiness }),
-    },
-    ...(maxReward === undefined
-      ? {}
-      : { maxRewardLamports: maxReward === null ? null : BigInt(maxReward) }),
-    ...(typeof chosenRoomSetting === "string" && path.isAbsolute(chosenRoomSetting)
-      ? { watchChosenRoom: (revoke: () => void) => {
-        const watcher = watch(path.dirname(chosenRoomSetting), (_event, file) => {
-          if (!file || file === path.basename(chosenRoomSetting)) revoke();
-        });
-        watcher.on("error", revoke);
-        return () => watcher.close();
-      }, chosenRoomEnabled: () => {
-        try {
-          return JSON.parse(readFileSync(chosenRoomSetting, "utf8"))?.takeJobsFromOthers === true;
-        } catch { return false; }
-      } } : {}),
-    ...(bootstrap.earn?.ownJobsOnly === true ? { ownJobsOnly: true } : {}),
-  };
 }
 
 /** The endpoint a host named at start-up, when it is one this service can use. */
@@ -356,6 +269,8 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
         offer = await practice.postOpenJob({
           title: "Write one friendly line",
           instructions: "Write one short, friendly sentence welcoming a new neighbour.",
+          brief: {instructions:"Write one short, friendly sentence welcoming a new neighbour.",
+            acceptance:[outputAgreementCriterion(DEFAULT_OUTPUT_AGREEMENT)]},
           rewardLamports: PRACTICE_OPEN_JOB_REWARD,
         });
       } else if (await offer.delivered()) {
