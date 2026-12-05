@@ -83,11 +83,28 @@ it("journals a wire signature before a stalled RPC send, aborts HTTP and blocks 
   active.controller.abort();
   await rejected;
   expect(signal?.aborted).toBe(true);
-  expect(active.pending).toEqual([{ signature: expect.any(String), lastValidBlockHeight: "100" }]);
+  expect(active.pending).toEqual([{ signature: expect.any(String), signedTransaction:expect.any(String), lastValidBlockHeight: "100" }]);
   release({ jsonrpc: "2.0", id: "late", result: active.pending[0]!.signature });
   await new Promise((resolve) => setImmediate(resolve));
   expect(methods).toEqual(["getLatestBlockhash", "sendTransaction"]);
   expect(active.pending).toHaveLength(1);
+});
+
+it("checks admission after RPC pacing and before a signed claim leaves the wallet", async () => {
+  let current=true, sends=0;
+  const chain=createRpcChain({network:"localnet",rpcUrl:"http://localhost:8899",minRequestGapMs:120,
+    transport:(async c=>{
+      const {id,method}=c.payload as {id:string;method:string};
+      if (method==="getLatestBlockhash") return {jsonrpc:"2.0",id,result:{context:{slot:1},value:{blockhash:"11111111111111111111111111111111",lastValidBlockHeight:100}}};
+      if (method==="sendTransaction") sends++;
+      throw new Error("Unexpected transmission.");
+    }) as RpcTransport});
+  const signer=await generateKeyPairSigner();
+  const sending=inTransportScope({signal:new AbortController().signal,sending:()=>{setTimeout(()=>{current=false;},5);},confirmed:()=>{}},
+    ()=>chain.clientFor(signer).send([transferInstruction(signer,signer.address,1n)],{maxRetries:0,
+      assertAuthorized:()=>{if(!current) throw new Error("Admission changed.");}}));
+  await expect(sending).rejects.toMatchObject({signature:expect.any(String)});
+  expect(sends).toBe(0);
 });
 
 it.each(["request", "body"])("cancels a stalled marketplace HTTP %s", async (where) => {
