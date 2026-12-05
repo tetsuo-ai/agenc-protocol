@@ -316,11 +316,11 @@ describe("a send that never left the wallet", () => {
     return { wire: getBase64EncodedWireTransaction(tx), signature: getSignatureFromTransaction(tx) };
   }
 
-  function chainWith(answers: (method: string) => unknown, pauseMs = 60_000) {
+  function chainWith(answers: (method: string, params: unknown[]) => unknown, pauseMs = 60_000) {
     const methods: string[] = [];
-    const transport = (async (config: { payload: { id: unknown; method: string } }) => {
+    const transport = (async (config: { payload: { id: unknown; method: string; params: unknown[] } }) => {
       methods.push(config.payload.method);
-      const result = answers(config.payload.method);
+      const result = answers(config.payload.method, config.payload.params);
       if (result instanceof Error) throw result;
       return { jsonrpc: "2.0", id: config.payload.id, result };
     }) as unknown as RpcTransport;
@@ -328,6 +328,29 @@ describe("a send that never left the wallet", () => {
     const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport, limit });
     return { chain, methods, rpc: chain.gpa as unknown as { sendTransaction(wire: string, config: object): { send(o: object): Promise<unknown> }; getBalance(a: string): { send(): Promise<unknown> } } };
   }
+
+  it("retains a missing automatic claim past confirmed expiry until finalized history proves absence", async () => {
+    const { signature, wire } = fixtureTransfer();
+    let height = 100;
+    const { chain } = chainWith((method, params) => {
+      if (method === "getSignatureStatuses") return { context: { slot: 200 }, value: [null] };
+      if (method === "getEpochInfo") {
+        // The SDK omits the default finalized commitment on the wire.
+        const commitment = (params[0] as { commitment?: string } | undefined)?.commitment ?? "finalized";
+        return { absoluteSlot: 200, blockHeight: commitment === "finalized" ? height : 250 };
+      }
+      if (method === "isBlockhashValid") return { context: { slot: 200 }, value: false };
+      if (method === "getSignaturesForAddress") return [{ slot: 1, signature: "older" }];
+      if (method === "getBlock") return { blockHeight: 1 };
+      throw new Error(method);
+    });
+    const receipt = { signature, lastValidBlockHeight: "200", signedTransaction: wire };
+    expect(await chain.automaticClaimOutcome!(receipt)).toBe("pending");
+    height = 210;
+    expect(await chain.automaticClaimOutcome!({ signature })).toBe("pending");
+    expect(await chain.automaticClaimOutcome!({ signature, lastValidBlockHeight: "200" })).toBe("pending");
+    expect(await chain.automaticClaimOutcome!(receipt)).toBe("expired");
+  });
 
   it("is known never to have landed when it was cancelled before its turn", async () => {
     let refuse = true;

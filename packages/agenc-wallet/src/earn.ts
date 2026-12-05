@@ -1568,6 +1568,7 @@ export class EarnHost {
       ...(this.#chain.simulateWork && { simulateWork: (ix, guards) => this.#chain.simulateWork!(agent.signer.address, ix, guards) }),
       // As 0.1.23 read it: nothing is signed again without the person, so a blockhash run out with no status for the
       // signature brings the step's card back, and the person decides (lead decision after review of 0.1.24).
+      ...(this.#chain.automaticClaimOutcome && { automaticClaimOutcome: receipt => this.#chain.automaticClaimOutcome!(receipt) }),
       ...(this.#chain.workOutcome && { chosenOutcome: receipt => this.#chain.workOutcome!(receipt) }),
       ...(this.#chain.operationBlockhashValid && this.#chain.sendNeverLands && { operationLifetime: {
         blockhashValid: (hash: string) => this.#chain.operationBlockhashValid!(hash as import("@solana/kit").Blockhash),

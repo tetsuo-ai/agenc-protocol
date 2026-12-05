@@ -270,7 +270,7 @@ export function pauseRestoredBusiness(
   delete state.setupQuotes;
   const agents = Object.values(state.agents);
   for (const agent of agents) {
-    delete agent.earn.pendingEnable;
+    if (agent.earn) delete agent.earn.pendingEnable;
     if (agent.scope) agent.scope = null;
   }
   if (

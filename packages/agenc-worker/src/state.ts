@@ -103,6 +103,7 @@ export type OpenClaim = {
   /** Ambiguous claim transaction signature, when the SDK surfaced one. */
   claimTransactionSignature?: string;
   claimLastValidBlockHeight?: string;
+  claimSignedTransaction?: string;
   /** Rejected submission_count already acknowledged as request_changes. */
   revisionSubmissionCount?: number;
   /** Required exactly for `executed` and `uploading`. */
@@ -470,7 +471,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
-      "claimTransactionSignature", "claimLastValidBlockHeight",
+      "claimTransactionSignature", "claimLastValidBlockHeight", "claimSignedTransaction",
       "revisionSubmissionCount",
       "execution",
       "submission",
@@ -542,6 +543,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
     ...(parsed.releaseRequestedAt !== undefined ? { releaseRequestedAt: iso(parsed.releaseRequestedAt, `${label}.releaseRequestedAt`) } : {}),
     ...(parsed.chosen !== undefined ? { chosen: onlyTrue(parsed.chosen, `${label}.chosen`) } : {}),
     phase,
+    ...(parsed.claimSignedTransaction !== undefined && { claimSignedTransaction: signedWire(parsed.claimSignedTransaction, label) }),
     ...(parsed.claimLastValidBlockHeight !== undefined && { claimLastValidBlockHeight: decimal(parsed.claimLastValidBlockHeight, label) }),
     ...(claimTransactionSignature !== undefined
       ? { claimTransactionSignature }

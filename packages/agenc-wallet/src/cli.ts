@@ -27,7 +27,6 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import type { WalletNetwork } from "./client/types.js";
 import { connectWallet } from "./client/socket-client.js";
@@ -522,7 +521,6 @@ async function main(): Promise<number> {
     allowPositionals: true,
     options: {
       "data-dir": { type: "string" },
-      stdio: { type: "boolean" },
       socket: { type: "string" },
       network: { type: "string" },
       "rpc-url": { type: "string" },
@@ -539,12 +537,7 @@ async function main(): Promise<number> {
   if (command === "update-status") {
     if (!values["data-dir"]) return 2;
     const data = path.resolve(values["data-dir"], "mainnet");
-    if (values.stdio) {
-      for await (const request of createInterface({ input: process.stdin })) {
-        if (request !== "read") return 2;
-        process.stdout.write(savedClaimStatus(data, true) + "\n");
-      }
-    } else process.stdout.write(savedClaimStatus(data) + "\n");
+    process.stdout.write(savedClaimStatus(data) + "\n");
     return 0;
   }
   if (command === "init") return init(values);

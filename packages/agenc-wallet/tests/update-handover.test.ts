@@ -1,5 +1,3 @@
-import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 import { getBase58Decoder } from "@solana/kit";
 import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -163,9 +161,9 @@ it("retains a dispatched stop after the updater exits and admits work in the nex
   expect(() => f.mark({ ...base, phase: "claiming" })).not.toThrow();
 });
 
-it("reports a signed chosen Take waiting for its receipt", () => {
+it.each([false, true])("reports a signed Take waiting for its receipt (chosen %s)", chosen => {
   const f = profile();
-  f.mark({ ...base, chosen: true, phase: "claiming", claimTransactionSignature: "receipt", claimLastValidBlockHeight: "11" }, "agent_1");
+  f.mark({ ...base, ...(chosen && { chosen: true }), phase: "claiming", claimTransactionSignature: "receipt", claimLastValidBlockHeight: "11" }, "agent_1");
   f.start();
   expect(f.words()).toEqual(["sending"]);
   expect(savedClaimStatus(f.data)).toBe("sending");
@@ -239,57 +237,6 @@ it("closes admissions when the parent pipe was already destroyed during startup"
   await stopped;
 });
 
-it("checks an ambiguous chosen claim on a legacy wallet even when another agent is working", () => {
-  const f = profile();
-  f.mark({ ...base, phase: "claimed" }, "agent_a");
-  f.mark({ ...base, phase: "claimed", chosen: true }, "agent_b");
-  expect(savedClaimStatus(f.data, true)).toBe("check");
-  expect(savedClaimStatus(f.data)).toBe("working");
-});
-
-it("keeps a legacy approval pending after parent loss until its exact receipt is saved", () => {
-  const f = profile();
-  mkdirSync(f.dir, { recursive: true });
-  const stat = statSync(join(f.data, "service.lock"), { bigint: true });
-  const id = "fund_test";
-  const hash = createHash("sha256").update(id).digest("hex");
-  linkSync(join(f.data, "service.lock"), join(f.dir, `preference-${stat.dev}-${stat.ino}-2147483647-${hash}-test`));
-  const save = (decisions: Record<string, unknown>) => writeFileSync(join(f.data, "state.json"),
-    JSON.stringify({ agents: { seller: { earn: { sellerDecisions: decisions } } } }), { mode: 0o600 });
-  save({ other: { landed: true } });
-  expect(savedClaimStatus(f.data, true)).toBe("lostPreference");
-  save({ [id]: { landed: false } });
-  expect(savedClaimStatus(f.data, true)).toBe("idle");
-});
-
-it("recognizes the earning setting a legacy wallet saved after losing its requester", () => {
-  const f = profile();
-  mkdirSync(f.dir, { recursive: true });
-  const stat = statSync(join(f.data, "service.lock"), { bigint: true });
-  const digest = createHash("sha256").update(JSON.stringify(["seller", true, 75])).digest("hex");
-  linkSync(join(f.data, "service.lock"), join(f.dir, `preference-${stat.dev}-${stat.ino}-2147483647-s${digest}-test`));
-  const save = (minPayCents: number) => writeFileSync(join(f.data, "state.json"),
-    JSON.stringify({ agents: { seller: { earn: { enabled: true, minPayCents } } } }), { mode: 0o600 });
-  save(50);
-  expect(savedClaimStatus(f.data, true)).toBe("lostPreference");
-  save(75);
-  expect(savedClaimStatus(f.data, true)).toBe("idle");
-});
-
-it("recognizes a legacy setting saved after disconnect while the sending Desktop still runs", () => {
-  const f = profile();
-  mkdirSync(f.dir, { recursive: true });
-  const stat = statSync(join(f.data, "service.lock"), { bigint: true });
-  const digest = createHash("sha256").update(JSON.stringify(["seller", true, 75])).digest("hex");
-  linkSync(join(f.data, "service.lock"), join(f.dir, `preference-${stat.dev}-${stat.ino}-${process.pid}-s${digest}-test-disconnected-`));
-  const save = (minPayCents: number) => writeFileSync(join(f.data, "state.json"),
-    JSON.stringify({ agents: { seller: { earn: { enabled: true, minPayCents } } } }), { mode: 0o600 });
-  save(50);
-  expect(savedClaimStatus(f.data, true)).toBe("lostPreference");
-  save(75);
-  expect(savedClaimStatus(f.data, true)).toBe("idle");
-});
-
 it.each(["submitting", "releasing", "correcting"] as const)("shows %s until the active owner action reaches its next checkpoint", phase => {
   const f = profile();
   f.mark({ ...base, chosen: true, phase: "executed", execution });
@@ -304,21 +251,39 @@ it.each(["submitting", "releasing", "correcting"] as const)("shows %s until the 
   expect(f.words()).toEqual(["decision"]);
 });
 
-it("reads each journal snapshot on request after the CLI has loaded", async () => {
+it("continues a chosen claim after parent loss between its Take and the next room poll", async () => {
   const f = profile();
-  const data = join(f.data, "mainnet");
-  const journal = join(data, "earn", "agent_first");
-  const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "update-status", "--stdio", "--data-dir", f.data],
-    { cwd: new URL("../", import.meta.url), stdio: ["pipe", "pipe", "ignore"] });
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const exit = once(child, "close");
-  try {
-    child.stdin.write("read\n");
-    expect((await lines.next()).value).toBe("idle");
-    const state = emptyState();
-    state.openClaim = { ...base, chosen: true, phase: "claimed" };
-    saveState(journal, state);
-    child.stdin.write("read\n");
-    expect((await lines.next()).value).toBe("check");
-  } finally { child.stdin.end(); await exit; }
+  const gate = new PaidExecutions();
+  clean.push(watchPaidClaims(f.data, ["worker"], gate));
+  f.mark({ ...base, phase: "claiming", chosen: true });
+  f.mark({ ...base, phase: "claimed", chosen: true });
+  const drained = gate.drain();
+  expect(() => gate.begin()).toThrow(ClaimAdmissionPaused);
+  const finish = gate.beginWorker("worker", task);
+  f.mark({ ...base, phase: "executed", chosen: true, execution });
+  finish();
+  await drained;
+  expect(f.words()).toEqual(["decision"]);
+  expect(() => gate.beginWorker("worker", task)).toThrow(ClaimAdmissionPaused);
+});
+
+it.each([false, true])("reports a restored claim and takes its checkpoint only after consent (%s)", async consent => {
+  const f = profile();
+  f.mark({ ...base, phase: "claimed" }, "agent_restored");
+  writeFileSync(join(f.data, "state.json"), JSON.stringify({ businessRecovery: { requiresConsent: true } }), { mode: 0o600 });
+  const gate = new PaidExecutions();
+  const watch = watchPaidClaims(f.data, [], gate, true);
+  clean.push(watch);
+  expect(f.words()).toEqual(["restoreConsent"]);
+  expect(savedClaimStatus(f.data)).toBe("restoreConsent");
+  if (consent) watch.consentGranted();
+  const drained = gate.drain();
+  if (consent) {
+    expect(f.words()).toEqual(["working"]);
+    const done = gate.beginWorker("agent_restored", task);
+    f.mark(null, "agent_restored");
+    done();
+  }
+  await drained;
+  if (!consent) expect(loadState(f.journal("agent_restored")).openClaim?.task).toBe(task);
 });

@@ -271,3 +271,29 @@ it("drains paid work at startup and during upkeep while a preference receipt rem
   expect(checks[1]).toEqual(checks[0]);
   expect(StateStore.open(join(config.dataDir, "state.json"), now()).state.agents[id]!.earn.pendingEnable?.approval?.quote).toEqual(quote);
 });
+
+it("keeps a newer pending On through a replay of a spent quote and invalid approvals", async () => {
+  const { config, getBalance, now, setNow } = seller();
+  const wallet = await AgencWallet.open(config);
+  wallets.push(wallet);
+  const { id } = await wallet.createAgent("Seller");
+  const spent = await wallet.quoteEarn(id);
+  await wallet.setEarn(id, true, undefined, spent.quoteId);
+  await wallet.setEarn(id, false);
+  const expired = await wallet.quoteEarn(id);
+  setNow(expired.expiresAt + 1);
+  const newer = await wallet.quoteEarn(id, undefined, undefined, 75);
+  getBalance.mockRejectedValueOnce(new WalletError("NETWORK", "Retry."));
+  await expect(wallet.setEarn(id, true, 75, newer.quoteId)).rejects.toMatchObject({ code: "NETWORK" });
+  await wallet.setEarn(id, true, undefined, spent.quoteId);
+  for (const quote of [expired.quoteId, "missing", newer.quoteId])
+    await expect(wallet.setEarn(id, true, undefined, quote)).rejects.toBeDefined();
+  await expect(wallet.setOffer(id, { name: "Other", summary: "Other terms", price: { lamports: "5000000" }, enableEarns: true },
+    undefined, newer.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const earn = () => StateStore.open(join(config.dataDir, "state.json"), now()).state.agents[id]!.earn;
+  expect(earn().pendingEnable?.approval?.quote).toEqual(newer);
+  await wallet.close();
+  wallets.push(await AgencWallet.open(config));
+  await expect.poll(() => earn().enabled).toBe(true);
+  expect(earn().minPayCents).toBe(75);
+});

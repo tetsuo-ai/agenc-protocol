@@ -1328,11 +1328,11 @@ describe("transaction-boundary recovery", () => {
   it.each(["landed", "expired"] as const)("reconciles an automatic claim with a delayed receipt (%s)", async outcome => {
     const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() },
       async () => {}, ctx => {
-        ctx.chosenOutcome = vi.fn(async () => "pending" as const);
+        ctx.automaticClaimOutcome = vi.fn(async () => "pending" as const);
         ctx.client = {
           claimTaskWithJobSpec: async (_: unknown, opts: { assertAuthorized(stage: string, sig?: string): void; onSigned(tx: unknown): void }) => {
             opts.assertAuthorized("sign");
-            opts.onSigned({ lifetimeConstraint: { lastValidBlockHeight: 50n } });
+            opts.onSigned({ messageBytes: new Uint8Array([0]), signatures: { [WALLET]: new Uint8Array(64) }, lifetimeConstraint: { lastValidBlockHeight: 50n } });
             opts.assertAuthorized("send", "delayed");
             throw new AgencError("Timeout", { signature: "delayed" });
           },
@@ -1345,7 +1345,7 @@ describe("transaction-boundary recovery", () => {
     saved.openClaim!.claimedAt = "2020-01-01T00:00:00.000Z";
     saveState(stateDir, saved);
     expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
-    expect(ctx.chosenOutcome).toHaveBeenCalledWith({ signature: "delayed", lastValidBlockHeight: "50" });
+    expect(ctx.automaticClaimOutcome).toHaveBeenCalledWith({ signature: "delayed", lastValidBlockHeight: "50", signedTransaction: expect.any(String) });
     if (outcome === "landed") {
       const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
       const read = ctx.readAccount;
@@ -1356,7 +1356,7 @@ describe("transaction-boundary recovery", () => {
       expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
       expect(resume).toHaveBeenCalledWith(TASK);
     } else {
-      ctx.chosenOutcome = async () => "expired";
+      ctx.automaticClaimOutcome = async () => "expired";
       expect(await resumeOpenClaim(ctx, agent)).toBeNull();
     }
     expect(loadState(stateDir).openClaim).toBeNull();
@@ -1529,6 +1529,13 @@ describe("transaction-boundary recovery", () => {
     saveState(stateDir, expired);
     expect(await resumeOpenClaim(ctx, agent)).toBeNull();
     expect(loadState(stateDir).openClaim).toBeNull();
+    expired.openClaim!.claimTransactionSignature = "from-an-older-wallet";
+    saveState(stateDir, expired);
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+    expect(loadState(stateDir).openClaim?.claimTransactionSignature).toBe("from-an-older-wallet");
+    ctx.automaticClaimOutcome = vi.fn(async () => "failed" as const);
+    expect(await resumeOpenClaim(ctx, agent)).toBeNull();
+    expect(ctx.automaticClaimOutcome).toHaveBeenCalledWith({ signature: "from-an-older-wallet" });
   });
 
   it("retains every pre-submission WAL phase when claim=null conflicts with an InProgress task", async () => {

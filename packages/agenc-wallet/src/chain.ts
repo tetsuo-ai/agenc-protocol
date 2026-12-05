@@ -31,7 +31,7 @@ import {
 import {
   createSolanaAccountReaders,
   findVerifiedSettlementSignature,
-  type AccountInfoReader, type WorkSimulation,
+  type AccountInfoReader, type WorkSimulation, type WorkerContext,
 } from "@tetsuo-ai/agenc-worker";
 import type { WalletNetwork } from "./client/types.js";
 import { WalletError } from "./errors.js";
@@ -71,6 +71,7 @@ export interface Chain {
   claimDispatched?: (signature: string) => boolean;
   balanceAfter?(tx: Transaction, payer: Address): Promise<bigint | null>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
+  automaticClaimOutcome?: WorkerContext["automaticClaimOutcome"];
   workOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
   /**
    * A client that signs and pays fees with `signer`. On a real network it
@@ -464,6 +465,14 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       return { fee: tx.meta.fee, debit: debit > 0n ? debit : 0n };
     },
     workOutcome: reviewSendOutcome,
+    async automaticClaimOutcome(receipt) {
+      if (unsent.neverSent(receipt.signature)) return "failed";
+      const [status] = (await rpc.getSignatureStatuses([receipt.signature as Signature], { searchTransactionHistory: true }).send()).value;
+      if (status) return status.confirmationStatus !== "finalized" ? "pending" : status.err === null ? "landed" : "failed";
+      if (!receipt.lastValidBlockHeight) return "pending";
+      const dated = { ...receipt, lastValidBlockHeight: receipt.lastValidBlockHeight };
+      return await provenNeverLanded(rpc, dated).catch(() => false) ? "expired" : "pending";
+    },
     async balanceAfter(tx, payer) {
       const {value} = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
         encoding:"base64", commitment:"confirmed", sigVerify:false, replaceRecentBlockhash:true,

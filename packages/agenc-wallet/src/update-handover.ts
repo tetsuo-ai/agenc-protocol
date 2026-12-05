@@ -8,10 +8,11 @@ import { ClaimAdmissionPaused, loadState, pendingChosenSend, pendingOwnerClaim, 
 
 // Only a status word crosses the process boundary. Names, results and receipts stay in the journal.
 export type ClaimActivity = (agent: string, phase: "submitting" | "releasing" | "correcting") => () => void;
-type Status = "submitting" | "releasing" | "correcting" | "working" | "decision" | "sending" | "refund" | "unknown";
+type Status = "restoreConsent" | "submitting" | "releasing" | "correcting" | "working" | "decision" | "sending" | "refund" | "unknown";
 
 function status(state: WorkerState): Status | null {
   const claim = state.openClaim;
+  if (claim?.phase === "claiming" && claim.claimTransactionSignature) return "sending";
   if (pendingChosenSend(claim) || claim?.releaseRequestedAt) return "sending";
   if (claim?.chosen && (claim.phase === "executed" || claim.ownerDecision)) return "decision";
   if (claim?.phase === "submitting") return "sending";
@@ -29,11 +30,13 @@ export class PaidExecutions {
 
   saved(agent: string, state: WorkerState): void {
     const claim = state.openClaim;
-    const automatic = claim && !claim.chosen ? claim.task : undefined;
+    const needsRoom = claim && !claim.ownerDecision && !claim.releaseRequestedAt && !claim.chosenAttempt &&
+      (claim.phase === "claiming" || claim.phase === "claimed");
+    const continuing = claim && (!claim.chosen || needsRoom) ? claim.task : undefined;
     const owesRefund = state.failedJobs.some(job => !job.chosen && !job.claimReleased);
     const previous = this.#journals.get(agent);
-    if (automatic || owesRefund) {
-      this.#journals.set(agent, { task: automatic, done: previous?.done ?? this.#checkpoint() });
+    if (continuing || owesRefund) {
+      this.#journals.set(agent, { task: continuing, done: previous?.done ?? this.#checkpoint() });
     } else if (previous) {
       this.#journals.delete(agent);
       previous.done();
@@ -91,56 +94,23 @@ function savedAgents(root: string): string[] {
   }
 }
 
-/** A disconnected legacy request can finish after its Desktop exits. A recorded
- * funding decision proves the exact quote reached a terminal outcome. */
-function legacyPreference(data: string): "preference" | "lostPreference" | null {
-  const stat = lstatSync(join(data, "service.lock"), { bigint: true, throwIfNoEntry: false });
-  if (!stat) return null;
-  const dir = join(data, "update-handover");
-  const prefix = `preference-${stat.dev}-${stat.ino}-`;
-  let names: string[];
-  try { names = readdirSync(dir).filter(name => name.startsWith(prefix)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-  let outcomes: Set<string> | undefined;
-  const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-  for (const name of names) {
-    const [pid, evidence] = name.slice(prefix.length).split("-");
-    let lost = false;
-    try { process.kill(Number(pid), 0); }
-    catch (error) { lost = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-    // A spent quote or saved change can outlive the connection and its sender.
-    if (evidence && /^s?[0-9a-f]{64}$/.test(evidence)) {
-      if (!outcomes) {
-        const state = JSON.parse(readPrivateFile(join(data, "state.json"), MAX_STATE_BYTES)) as WalletState;
-        outcomes = new Set<string>();
-        for (const [id, { earn }] of Object.entries(state.agents)) {
-          for (const quote of Object.keys(earn.sellerDecisions ?? {})) outcomes.add(digest(quote));
-          if (earn.pendingListingSends?.some(send => send.operation?.kind === "funding")) continue;
-          for (const minPay of [null, earn.minPayCents])
-            outcomes.add("s" + digest(JSON.stringify([id, earn.enabled, minPay])));
-        }
-      }
-      if (outcomes.has(evidence)) continue;
-    }
-    return lost || name.includes("-disconnected-") ? "lostPreference" : "preference";
-  }
-  return null;
-}
-
 /** Offline migration check. Never opens the vault, connects to a service or changes a journal. */
-export function savedClaimStatus(data: string, legacy = false): Status | "idle" | "preference" | "lostPreference" | "check" {
+export function savedClaimStatus(data: string): Status | "idle" {
   const root = join(data, "earn");
   try {
-    let found: Status | "check" | null = null;
+    let found: Status | null = null;
     for (const agent of savedAgents(root)) {
       const state = loadState(join(root, agent));
       const current = status(state);
-      if (legacy && state.openClaim?.chosen && !pendingChosenSend(state.openClaim) &&
-          (current === "working" || current === "sending")) found = "check";
-      if (current === "decision") return current;
+      if (current === "decision") found = current;
       found ??= current;
     }
-    return found ?? (legacy ? legacyPreference(data) : null) ?? "idle";
+    if (!found) return "idle";
+    if (lstatSync(join(data, "state.json"), { throwIfNoEntry: false })) {
+      const state = JSON.parse(readPrivateFile(join(data, "state.json"), MAX_STATE_BYTES)) as WalletState;
+      if (state.businessRecovery?.requiresConsent) return "restoreConsent";
+    }
+    return found;
   } catch { return "unknown"; }
 }
 
@@ -163,7 +133,7 @@ export function assertNewClaimsOpen(data: string): void {
 }
 
 /** Called under service.lock, before starting any worker. Desktop pins this exact lock inode. */
-export function watchPaidClaims(data: string, agents: readonly string[], executions?: PaidExecutions) {
+export function watchPaidClaims(data: string, agents: readonly string[], executions?: PaidExecutions, consentNeeded = false) {
   const root = join(data, "earn");
   const dir = join(data, "update-handover");
   const jobs = join(dir, "jobs");
@@ -195,14 +165,21 @@ export function watchPaidClaims(data: string, agents: readonly string[], executi
     if (state.openClaim) tasks.add(state.openClaim.task);
     return tasks;
   };
-  for (const agent of new Set([...agents, ...savedAgents(root)])) {
-    try {
-      const state = loadState(join(root, agent));
-      executions?.saved(agent, state);
-      held.set(agent, tracked(state));
-      publish(agent, status(state));
-    } catch { publish(agent, "unknown"); }
-  }
+  const record = (agent: string, state: WorkerState) => {
+    if (!consentNeeded) executions?.saved(agent, state);
+    const word = status(state);
+    publish(agent, consentNeeded && word ? "restoreConsent" : word);
+  };
+  const seed = () => {
+    for (const agent of new Set([...agents, ...savedAgents(root)])) {
+      try {
+        const state = loadState(join(root, agent));
+        held.set(agent, tracked(state));
+        record(agent, state);
+      } catch { publish(agent, "unknown"); }
+    }
+  };
+  seed();
 
   // Once the new generation owns the lock, no stop issued to its predecessor can reopen that predecessor.
   for (const name of readdirSync(dir)) {
@@ -215,17 +192,16 @@ export function watchPaidClaims(data: string, agents: readonly string[], executi
     // Publish before checking for a hold. Desktop publishes its hold before reading these
     // files. Even if both processes race, at least one sees the other. The signed claim,
     // a reopened revision and the executor all follow the durable worker write.
-    if (next !== null) publish(agent, next);
+    if (next !== null) publish(agent, consentNeeded ? "restoreConsent" : next);
     const tasks = tracked(state);
     if (Array.from(tasks).some(task => !held.get(agent)?.has(task))) {
       try { executions?.assertOpen(); assertNewClaimsOpen(data); }
       catch (error) { publish(agent, previous); throw error; }
     }
     return () => {
-      executions?.saved(agent, state);
       held.set(agent, tasks);
       // A failed journal write leaves a conservative blocker until the next save or restart.
-      publish(agent, next);
+      record(agent, state);
     };
   });
   try { linkSync(join(data, "service.lock"), join(dir, "owner")); }
@@ -242,5 +218,5 @@ export function watchPaidClaims(data: string, agents: readonly string[], executi
       publish(agent, journal.get(agent) ?? null);
     };
   };
-  return Object.assign(unwatch, { activity });
+  return Object.assign(unwatch, { activity, consentGranted() { consentNeeded = false; seed(); } });
 }

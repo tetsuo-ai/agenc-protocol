@@ -19,6 +19,7 @@ import { parseJobBrief } from "./job-brief.js";
 import {
   address,
   unwrapOption,
+  getBase64EncodedWireTransaction,
   type Address,
   type TransactionSigner,
 } from "@solana/kit";
@@ -210,6 +211,8 @@ export type WorkerContext = {
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
+  /** Older automatic claim receipts may contain only a signature. Absence needs finalized proof. */
+  automaticClaimOutcome?: (receipt: { signature: string; lastValidBlockHeight?: string; signedTransaction?: string }) => Promise<ChosenSendOutcome>;
   /** A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24). */
   chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
   roomWork?: RoomWork;
@@ -2722,17 +2725,17 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
 
   const parentTask = reboundCandidate.parentTask ?? null;
   let reservedSignature = false, recordedSignature = false, createdPin = false;
-  let claimHeight: string | undefined;
+  let claimReceipt: { claimLastValidBlockHeight: string; claimSignedTransaction: string } | undefined;
   let passedSendGuard = false;
   let vetoBeforeDispatch = false;
   const authorize = (boundary: "sign" | "send", signature?: string) => {
     if (boundary === "send" && signature && reservedSignature && !recordedSignature) {
       journal.signed(signature);
-      if (claimHeight !== undefined) {
+      if (claimReceipt) {
         const pending = loadState(ctx.stateDir);
         if (pending.openClaim?.task !== task) throw new Error("The claim changed before dispatch.");
         pending.openClaim.claimTransactionSignature = signature;
-        pending.openClaim.claimLastValidBlockHeight = claimHeight;
+        Object.assign(pending.openClaim, claimReceipt);
         saveState(ctx.stateDir, pending);
       }
       recordedSignature = true;
@@ -2766,8 +2769,11 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       ...(hireBinding.legacyListing !== null ? { legacyListing: hireBinding.legacyListing } : {}),
     };
     const sendOptions = { maxRetries: 0, assertAuthorized: authorize,
-      ...(!options.authorizeChosen && ctx.chosenOutcome && {
-        onSigned: (tx: SignedTransaction) => { claimHeight = String(tx.lifetimeConstraint.lastValidBlockHeight); },
+      ...(!options.authorizeChosen && (ctx.automaticClaimOutcome || ctx.chosenOutcome) && {
+        onSigned: (tx: SignedTransaction) => {
+          claimReceipt = { claimLastValidBlockHeight: String(tx.lifetimeConstraint.lastValidBlockHeight),
+            claimSignedTransaction: getBase64EncodedWireTransaction(tx) };
+        },
       }),
     };
     const { signature } = options.authorizeChosen
@@ -3017,7 +3023,12 @@ async function settleClaimAttempt(
       ...(marker.title !== undefined && { title: marker.title }), ...(marker.listing !== undefined && { listing: marker.listing }) });
     return "landed";
   }
-  const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature!, lastValidBlockHeight: marker.claimLastValidBlockHeight! });
+  const signature = marker.claimTransactionSignature!;
+  const height = marker.claimLastValidBlockHeight;
+  const outcome = marker.chosen
+    ? height && await ctx.chosenOutcome?.({ signature, lastValidBlockHeight: height })
+    : await ctx.automaticClaimOutcome?.({ signature, ...(height && { lastValidBlockHeight: height }),
+        ...(marker.claimSignedTransaction && { signedTransaction: marker.claimSignedTransaction }) });
   if (!outcome || outcome === "pending" || outcome === "landed") return "pending";
   // It can never land, so the job may be taken again: its signature reservation goes (0.1.23). A journal that cannot
   // be read keeps it, as before: the marker is cleared all the same.
@@ -3252,7 +3263,7 @@ export async function resumeOpenClaim(
   }
 
   if (claim === null && marker.phase === "claiming") {
-    if (marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
+    if (marker.claimTransactionSignature && (!marker.chosen || marker.claimLastValidBlockHeight)) {
       return await settleClaimAttempt(ctx, agent, state, marker, null) === "pending" ? { status: "held", task } : null;
     }
     const startedAt = Date.parse(marker.claimedAt);
