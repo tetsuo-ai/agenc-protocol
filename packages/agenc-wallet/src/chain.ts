@@ -73,7 +73,7 @@ export interface Chain {
   unitPriceFor?(writable: readonly Address[]): Promise<bigint>;
   /** Price the instructions a hosted moderator has already built. */
   computeBudgetFor?(payer: Address, instructions: readonly Instruction[]): Promise<ComputeBudget>;
-  /** Total network fee for a single-signer transaction whose instructions are known. */
+  /** Total network fee for a transaction whose instructions are known. */
   quoteFee?(payer: Address, instructions: readonly Instruction[]): Promise<bigint>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
   workOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
@@ -470,22 +470,22 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       return value.err === null ? value.accounts?.[0]?.lamports ?? null : null;
     },
     unitPriceFor: writable => localUnitPrice(rpc, writable, options.computeUnitPrice),
-    computeBudgetFor: budgetFor,
-    quoteFee: async (payer, instructions) => BASE_FEE_LAMPORTS + priorityFee(await budgetFor(payer, instructions)),
+    computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions)).budget,
+    quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
     async simulateWork(payer, ix, guards = []) {
       const instructions = [...guards, ix];
-      let budget: ComputeBudget;
+      let estimate: Awaited<ReturnType<typeof budgetFor>>;
       try {
-        budget = await budgetFor(payer, instructions);
+        estimate = await budgetFor(payer, instructions);
       } catch (error) {
         if (error instanceof WalletError) return null;
         throw error;
       }
-      const tx = simulationTransaction(payer, instructions, budget);
+      const tx = simulationTransaction(payer, instructions, estimate.budget);
       const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
         encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
       }).send();
-      const fee = BASE_FEE_LAMPORTS * BigInt(Object.keys(tx.signatures).length) + priorityFee(budget);
+      const { fee } = estimate;
       if (value.err !== null || !value.preBalances || !value.postBalances || value.fee !== fee) return null;
       const accounts = getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts;
       return balanceChanges(accounts, value.preBalances, value.postBalances, fee);
@@ -502,9 +502,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           signer,
           allowResign: false,
           async estimateComputeBudget(instructions, tables) {
-            const budget = await budgetFor(signer.address, instructions, tables);
+            const { budget, fee } = await budgetFor(signer.address, instructions, tables);
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
-            if (expected !== undefined && BASE_FEE_LAMPORTS + priorityFee(budget) !== expected)
+            if (expected !== undefined && fee !== expected)
               throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
             return budget;
           },
@@ -516,7 +516,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       // Only a marketplace call reaches here (a job's safety check).
       await signingRevision();
       const budget = wireBudget(transaction);
-      if (!budget || budget.computeUnitLimit === 0 || budget.computeUnitPrice === 0n || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS)
+      if (!budget || budget.computeUnitLimit === 0 || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS)
         throw new WalletError("NOT_AVAILABLE", "The moderator payment needs a capped priority fee.");
       return sendThroughTransport(transport, transaction, sends);
     },

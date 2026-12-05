@@ -94,7 +94,24 @@ export function operationFee(tx: Transaction) {
 export const feeQuote = new AsyncLocalStorage<{
   prices: Map<string, bigint>;
   expectedFee?: bigint;
+  maximumPriorityFee?: bigint;
 }>();
+
+export function priorityAllowance(maximumFee: bigint, baseFee: bigint) {
+  const room = maximumFee - baseFee;
+  if (room < 0n) throw new WalletError("PRICE_CHANGED", "The approved fee does not cover the signatures.");
+  return room < MAX_PRIORITY_FEE_LAMPORTS ? room : MAX_PRIORITY_FEE_LAMPORTS;
+}
+
+export function withFeeLimit<T>(maximumFee: bigint, baseFee: bigint, work: () => T) {
+  const previous = feeQuote.getStore();
+  const allowance = priorityAllowance(maximumFee, baseFee);
+  return feeQuote.run({
+    prices: previous?.prices ?? new Map(), ...previous,
+    maximumPriorityFee: previous?.maximumPriorityFee !== undefined && previous.maximumPriorityFee < allowance
+      ? previous.maximumPriorityFee : allowance,
+  }, work);
+}
 
 type FeeRpc = Rpc<GetRecentPrioritizationFeesApi & SimulateTransactionApi>;
 
@@ -177,28 +194,27 @@ export async function estimateBudget(
   instructions: readonly Instruction[],
   configuredFloor = 0n,
   lookupTables?: AddressesByLookupTableAddress,
-): Promise<ComputeBudget> {
-  const probe = simulationTransaction(
-    payer,
-    instructions,
-    { computeUnitLimit: MAX_UNITS, computeUnitPrice: 0n },
-    lookupTables,
-  );
-  const { value } = await rpc
-    .simulateTransaction(getBase64EncodedWireTransaction(probe), {
-      encoding: "base64",
-      commitment: "confirmed",
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-    })
-    .send();
+) {
+  async function simulate(budget: ComputeBudget) {
+    const transaction = simulationTransaction(payer, instructions, budget, lookupTables);
+    const { value } = await rpc
+      .simulateTransaction(getBase64EncodedWireTransaction(transaction), {
+        encoding: "base64",
+        commitment: "confirmed",
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+      })
+      .send();
+    return { transaction, value };
+  }
+  const { transaction, value } = await simulate({ computeUnitLimit: MAX_UNITS, computeUnitPrice: 0n });
   // A transfer of the entire balance leaves just its priority fee in the
   // zero-price probe. Rent is checked after execution, so its CU count is complete.
   const payerRent =
     value.err &&
     typeof value.err === "object" &&
     "InsufficientFundsForRent" in value.err &&
-    Number(value.err.InsufficientFundsForRent?.account_index) === 0;
+    [0, 0n].includes(value.err.InsufficientFundsForRent?.account_index);
   const used = value.unitsConsumed;
   if (
     (value.err !== null && !payerRent) ||
@@ -226,9 +242,14 @@ export async function estimateBudget(
     configuredFloor,
   );
   const maxPrice =
-    (MAX_PRIORITY_FEE_LAMPORTS * MICRO_LAMPORTS) / BigInt(computeUnitLimit);
-  return {
-    computeUnitLimit,
-    computeUnitPrice: price < maxPrice ? price : maxPrice,
-  };
+    ((feeQuote.getStore()?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS) * MICRO_LAMPORTS) / BigInt(computeUnitLimit);
+  const budget = { computeUnitLimit, computeUnitPrice: price < maxPrice ? price : maxPrice };
+  if (payerRent) {
+    // Only the final price can distinguish an empty account from one left below rent.
+    const priced = await simulate(budget);
+    if (priced.value.err !== null)
+      throw new WalletError("NOT_AVAILABLE", "The transaction cannot pay the quoted network fee.");
+  }
+  const baseFee = BASE_FEE_LAMPORTS * BigInt(Object.keys(transaction.signatures).length);
+  return { budget, fee: baseFee + priorityFee(budget) };
 }

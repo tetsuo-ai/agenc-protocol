@@ -1,4 +1,4 @@
-import { feeQuote, operationFee } from "./priority-fee.js";
+import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { fileCorrectionAllowed } from "./service-usage.js";
 import { publishTaskReview } from "./task-review-publication.js";
@@ -95,7 +95,7 @@ import { contestPage, contestReceipts } from "./contest-page.js";
 import { contestPlan } from "./contest-decision.js";
 import { beforeContestExpiry, contestSigner } from "./contest-deadline.js";
 import type { ContestAction, ContestQuote } from "./client/types.js";
-import { ceilingLamports, jobNetworkFees, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
+import { ceilingLamports, jobNetworkFees, purchaseStepFee, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
 import { allowanceUnknown, RESTORED_ALLOWANCE_TEXT } from "./job-money.js";
 import { jobIdentity, publishedAcceptance, resolveJobTerms, type TermsInput } from "./job-terms.js";
 import { legacyRefreshLimit, buildJobQuote, checkPriceLimit, jobCosts, buyerPriceLimit, allowanceRate } from "./job-quote.js";
@@ -4032,7 +4032,8 @@ export class AgencWallet {
       if (sentAt !== null && this.#now() - sentAt < APPROVAL_SETTLE_MS) return;
       try {
         const target = { kind: "task" as const, task, hash };
-        const budget = await quoteModerationBudget(this.#chain, this.#services, payer.address, target);
+        const maximumFee = BigInt(job.approvedCosts?.moderationFee ?? APPROVAL_FEE_LAMPORTS);
+        const budget = await quoteModerationBudget(this.#chain, this.#services, payer.address, target, maximumFee);
         const payment = await this.#services.attestTask({
           ...(budget && { computeBudget: budget.request }),
           task,
@@ -4049,7 +4050,6 @@ export class AgencWallet {
             return;
           }
           // The buyer pays for the check of its own request.
-          const maximumFee = BigInt(job.approvedCosts?.moderationFee ?? APPROVAL_FEE_LAMPORTS);
           const signature = await withPurchaseStep(this.#store, this.#chain, job, "attest", maximumFee, () => this.#payApproval(
             payer,
             payment,
@@ -4106,7 +4106,7 @@ export class AgencWallet {
       const activationGate = gate;
       const uri = jobSpecUri;
       const rentTerms = request ? undefined : job.approvedCosts?.rentTerms;
-      signature = await withPurchaseStep(this.#store, this.#chain, job, "activate", this.#chain.transferFeeLamports,
+      signature = await withPurchaseStep(this.#store, this.#chain, job, "activate", purchaseStepFee(this.#chain, job.approvedCosts),
         () => sendActivation(this.#chain, payer, { task, jobSpecHash: hash, jobSpecUri: uri }, activationGate, rentTerms));
     } catch (error) {
       if (error instanceof LaterRentRose) {
@@ -4132,11 +4132,13 @@ export class AgencWallet {
   }
 
   async #settleChild<T>(job: JobRecord, action: "cancel" | "expiry", send: () => Promise<T>) {
-    if (!childForJob(this.#store.state, job)) return send();
+    const fee = purchaseStepFee(this.#chain, job.approvedCosts);
+    const dispatch = () => withFeeLimit(fee, BASE_FEE_LAMPORTS, send);
+    if (!childForJob(this.#store.state, job)) return dispatch();
     return this.#lock(this.#payerLock(job), () => this.#spendingJob.run(job.id, async () => {
       await this.#reconcileReview(job.id);
       const rent = action === "cancel" ? await creatorRecordCost(this.#chain, this.#agentRecord(job.agentId).address as Address) : 0n;
-      return withChildSettlement(this.#store, this.#chain, job, action, rent, this.#now, (await this.#freshRate(true))!, send);
+      return withChildSettlement(this.#store, this.#chain, job, action, rent, this.#now, (await this.#freshRate(true))!, dispatch);
     }));
   }
 
@@ -4170,7 +4172,7 @@ export class AgencWallet {
     const quote = job.approvedCosts;
     const approvedRent = quote?.cancellationRent;
     if (quote?.networkFees && approvedRent && (await creatorRecordCost(this.#chain, payer) > BigInt(approvedRent) ||
-        jobNetworkFees(this.#chain) > BigInt(quote.networkFees))) {
+        (!this.#chain.computeBudgetFor && jobNetworkFees(this.#chain) > BigInt(quote.networkFees)))) {
       const message = "Refund costs changed. Review the new cost before cancelling.";
       if (job.error !== message) this.#patchJob(job.id, entry => { entry.error = message; });
       return true;
@@ -5110,7 +5112,7 @@ export class AgencWallet {
     let tidiedBack: bigint | null = null;
     const tidy = async (): Promise<string | null> => {
       const confirmedTidy = childForJob(this.#store.state, job)?.purchaseSends?.find(a => a.step === "tidy" && a.outcome === "landed");
-      const sent = confirmedTidy?.signature ?? await withPurchaseStep(this.#store, this.#chain, job, "tidy", this.#chain.transferFeeLamports,
+      const sent = confirmedTidy?.signature ?? await withPurchaseStep(this.#store, this.#chain, job, "tidy", purchaseStepFee(this.#chain, job.approvedCosts),
         () => sendTidy(this.#chain, payer, job.task as Address, this.#provider(job)));
       // What came back, for the activity line (rt10: "Collected the deposits" named no amount), read from
       // this tidy's own transaction: housekeeping tidies jobs of one payer in parallel, so the payer's

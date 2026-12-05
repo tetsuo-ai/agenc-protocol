@@ -5,7 +5,7 @@ import { APPROVAL_FEE_LAMPORTS, BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { approvalFeeLimit } from "./approval.js";
 import { WalletError } from "./errors.js";
 import { childHolds } from "./child-hire-store.js";
-import type { AgentRecord } from "./store.js";
+import type { AgentRecord, JobRecord } from "./store.js";
 
 export type JobDeposits = { total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
@@ -16,6 +16,15 @@ export function jobNetworkFees(chain: Chain): bigint {
   // Create, pin, pay or cancel, then tidy. Moderation supplies a separate
   // two-signature transaction whose instructions the wallet validates.
   return SINGLE_SIGNATURE_STEPS * chain.transferFeeLamports + approvalFeeLimit(chain);
+}
+
+/** Older funded jobs reserved four ordinary fees and a separate moderator payment. */
+export function purchaseStepFee(chain: Chain, costs: JobRecord["approvedCosts"]): bigint {
+  if (!chain.computeBudgetFor) return chain.transferFeeLamports;
+  if (costs?.networkFees === undefined) return BASE_FEE_LAMPORTS;
+  const ordinary = (BigInt(costs.networkFees) - BigInt(costs.moderationFee ?? APPROVAL_FEE_LAMPORTS)) / SINGLE_SIGNATURE_STEPS;
+  if (ordinary < BASE_FEE_LAMPORTS) throw new WalletError("PRICE_CHANGED", "The approved purchase fee is too low.");
+  return ordinary < chain.transferFeeLamports ? ordinary : chain.transferFeeLamports;
 }
 
 function ratio(value: number): [bigint, bigint] {

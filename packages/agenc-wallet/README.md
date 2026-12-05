@@ -124,6 +124,9 @@ The moderator simulates its payment with both budget instructions, applies the
 margin and caps the unit price at `floor(50,000 × 1,000,000 / requested units)`.
 It signs the resulting limit and price in that order. The wallet checks both
 against the original price sample and its own simulation before co-signing.
+A funded job keeps its approved fee limits after an upgrade. If the approval
+covered only the two signature fees, the moderator signs a zero unit price
+and the wallet verifies that the network fee is exactly 10,000 lamports.
 
 `market.find` returns the network fee, and an approval lists price, fee and
 returnable deposit separately.

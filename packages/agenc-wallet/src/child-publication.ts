@@ -1,3 +1,5 @@
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
+import { withFeeLimit } from "./priority-fee.js";
 import type { Address } from "@solana/kit";
 import { APPROVAL_FEE_LAMPORTS } from "./approval.js";
 import type { Chain } from "./chain.js";
@@ -79,7 +81,8 @@ export async function withPurchaseStep<T>(
   maximumFee: bigint,
   send: () => Promise<T>,
 ) {
-  if (!childForJob(store.state, job)) return send();
+  const dispatch = () => withFeeLimit(maximumFee, step === "attest" ? APPROVAL_FEE_LAMPORTS : BASE_FEE_LAMPORTS, send);
+  if (!childForJob(store.state, job)) return dispatch();
   await reconcilePurchaseSends(store, chain, job);
   const check = () => {
     const r = childForJob(store.state, job)!;
@@ -109,7 +112,7 @@ export async function withPurchaseStep<T>(
         },
         confirmed() {},
       },
-      send,
+      dispatch,
     );
   } finally {
     await reconcilePurchaseSends(store, chain, job);

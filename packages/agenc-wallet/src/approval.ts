@@ -16,12 +16,14 @@
 // one of this wallet's keys, so nothing in it is taken on trust. It is read
 // back byte for byte and compared with what this wallet asked for, and
 // anything else is refused. What a key can lose by signing a transaction that
-// passes is the record's deposit plus the fee of two signatures.
+// passes is the record's deposit, two signature fees and the verified priority fee.
 import {
   decompileTransactionMessage,
   getCompiledTransactionMessageDecoder,
   getCompiledTransactionMessageEncoder,
   getTransactionDecoder,
+  getPublicKeyFromAddress,
+  verifySignature,
   partiallySignTransaction,
   type Address,
   type KeyPairSigner,
@@ -40,7 +42,7 @@ import {
   getRecordTaskModerationInstructionDataDecoder,
   getTaskModerationSize,
 } from "@tetsuo-ai/marketplace-sdk";
-import { COMPUTE_MARGIN_PERCENT, MAX_PRIORITY_FEE_LAMPORTS, feeQuote, priorityFee, wireBudget } from "./priority-fee.js";
+import { COMPUTE_MARGIN_PERCENT, MAX_PRIORITY_FEE_LAMPORTS, feeQuote, priorityAllowance, priorityFee, withFeeLimit, wireBudget } from "./priority-fee.js";
 import { APPROVAL_FEE_LAMPORTS } from "./network-fee.js";
 import { SYSTEM_PROGRAM_ADDRESS, type Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
@@ -59,15 +61,17 @@ function moderationRecord(target: ApprovalTarget, moderator: Address) {
 
 /** Pin the sample before the moderator builds and signs. The wallet verifies
  * its response against the same sample and its own simulation of the body. */
-export async function quoteModerationBudget(chain: Chain, services: MarketServices, payer: Address, target: ApprovalTarget) {
+export async function quoteModerationBudget(chain: Chain, services: MarketServices, payer: Address, target: ApprovalTarget, maximumFee = approvalFeeLimit(chain)) {
   if (!chain.unitPriceFor) return undefined;
   const [moderator] = await services.trustedModerators();
   if (!moderator) return undefined;
   const [record] = await moderationRecord(target, moderator);
   const prices = new Map<string, bigint>();
   const price = await feeQuote.run({ prices }, () => chain.unitPriceFor!([payer, moderator, record]));
-  const request: ModerationBudgetRequest = { computeUnitPriceMicroLamports: String(price),
-    marginPercent: COMPUTE_MARGIN_PERCENT, maxPriorityFeeLamports: String(MAX_PRIORITY_FEE_LAMPORTS) };
+  // Even a single requested unit cannot spend more than the wallet cap.
+  const largestBid = MAX_PRIORITY_FEE_LAMPORTS * 1_000_000n;
+  const request: ModerationBudgetRequest = { computeUnitPriceMicroLamports: String(price < largestBid ? price : largestBid),
+    marginPercent: COMPUTE_MARGIN_PERCENT, maxPriorityFeeLamports: String(priorityAllowance(maximumFee, APPROVAL_FEE_LAMPORTS)) };
   return { request, prices };
 }
 
@@ -149,6 +153,7 @@ export async function checkApprovalTransaction(
     moderator: Address;
     target: ApprovalTarget;
     maxDepositLamports: bigint;
+    maximumFee?: bigint;
     computeBudgetFor?: NonNullable<Chain["computeBudgetFor"]>;
   },
 ): Promise<CheckedApproval> {
@@ -186,10 +191,12 @@ export async function checkApprovalTransaction(
   if (accounts[0] !== expected.payer) refuse("somebody else pays the fee");
   if (accounts[1] !== expected.moderator) refuse("somebody else signs the approval");
   const signers = Object.keys(transaction.signatures);
+  const moderatorSignature = transaction.signatures[expected.moderator];
   if (
     signers.length !== 2 ||
-    !(expected.payer in transaction.signatures) ||
-    transaction.signatures[expected.moderator] == null
+    transaction.signatures[expected.payer] !== null ||
+    moderatorSignature == null ||
+    !await verifySignature(await getPublicKeyFromAddress(expected.moderator), moderatorSignature, transaction.messageBytes)
   ) {
     refuse("the approver has not signed it");
   }
@@ -197,7 +204,7 @@ export async function checkApprovalTransaction(
   const budget = expected.computeBudgetFor ? wireBudget(transaction) : null;
   if (expected.computeBudgetFor && !budget)
     throw new WalletError("NOT_AVAILABLE", "The moderator must include a compute limit and priority fee in its payment.");
-  if (budget && (!budget.computeUnitLimit || !budget.computeUnitPrice || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS))
+  if (budget && (!budget.computeUnitLimit || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS))
     refuse("the compute budget exceeds the approved terms");
   const instructions = budget ? message.instructions.slice(2) : message.instructions;
   if (instructions.length !== 1 && instructions.length !== 2) refuse("the wrong number of steps");
@@ -272,15 +279,15 @@ export async function checkApprovalTransaction(
   if (fields.status !== STATUS_CLEAN) refuse("the approval does not pass the words");
 
   if (expected.computeBudgetFor && budget) {
-    // All write locks must belong to the checked instructions. Neither lookup
-    // tables nor extra writable accounts can change the fee sample.
-    const referenced = new Set(instructions.flatMap(ix => [...(ix.accountIndices ?? [])]));
+    // The sample requested before signing covered just the payer, moderator and record.
     const writableEnd = accounts.length - message.header.numReadonlyNonSignerAccounts;
-    for (let i = message.header.numSignerAccounts; i < writableEnd; i++) {
-      if (!referenced.has(i)) refuse("the payment has an unused writable account");
-    }
+    if (writableEnd !== 3 || accounts[2] !== record)
+      refuse("the payment has different writable accounts from the fee quote");
     const body = decompileTransactionMessage(message, { lastValidBlockHeight: 0n }).instructions.slice(2);
-    const wanted = await expected.computeBudgetFor(expected.payer, body);
+    const maximumFee = expected.maximumFee ?? APPROVAL_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS;
+    if (APPROVAL_FEE_LAMPORTS + priorityFee(budget) > maximumFee)
+      throw new WalletError("PRICE_CHANGED", "The moderator payment exceeds the approved fee.");
+    const wanted = await withFeeLimit(maximumFee, APPROVAL_FEE_LAMPORTS, () => expected.computeBudgetFor!(expected.payer, body));
     if (budget.computeUnitLimit !== wanted.computeUnitLimit || budget.computeUnitPrice !== wanted.computeUnitPrice)
       throw new WalletError("PRICE_CHANGED", "The moderator payment has a different network fee. Request a fresh payment.");
   }
@@ -303,6 +310,7 @@ export async function signApproval(
     moderator: payment.moderator,
     target,
     maxDepositLamports: await approvalDeposit(chain, target.kind),
+    maximumFee,
     ...(chain.computeBudgetFor && { computeBudgetFor: chain.computeBudgetFor }),
   });
   if (checked.feeLamports > maximumFee)

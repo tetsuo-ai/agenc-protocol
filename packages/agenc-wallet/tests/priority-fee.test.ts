@@ -7,7 +7,8 @@ import { COMPUTE_BUDGET_PROGRAM_ADDRESS } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
 import { quoteTransfers } from "../src/worker-jobs.js";
 import type { OpenWork } from "@tetsuo-ai/agenc-worker";
-import { feeQuote } from "../src/priority-fee.js";
+import { purchaseStepFee } from "../src/job-money.js";
+import { feeQuote, withFeeLimit } from "../src/priority-fee.js";
 
 const key = (n: number) => getAddressDecoder().decode(new Uint8Array(32).fill(n));
 const payer = key(1), recipient = key(2), guardAccount = key(3);
@@ -18,7 +19,7 @@ const guard: Instruction = { programAddress: SYSTEM_PROGRAM_ADDRESS, accounts: [
   { address: recipient, role: AccountRole.READONLY }, { address: payer, role: AccountRole.WRITABLE_SIGNER },
 ] };
 
-function fixture(history: unknown, units: number | null = 80_001, error: unknown = null, configuredFloor?: bigint) {
+function fixture(history: unknown, units: number | null = 80_001, error: unknown = null, configuredFloor?: bigint, pricedError = error) {
   const calls: string[] = [];
   const pricesFor: unknown[] = [];
   const budgets: { limit: number; price: bigint }[] = [];
@@ -39,9 +40,9 @@ function fixture(history: unknown, units: number | null = 80_001, error: unknown
       const limit = Buffer.from(limitIx!.data!).readUInt32LE(1);
       const price = Buffer.from(priceIx!.data!).readBigUInt64LE(1);
       budgets.push({ limit, price });
-      const fee = 5_000 + Math.ceil(limit * Number(price) / 1e6);
+      const fee = 5_000 * msg.header.numSignerAccounts + Number((BigInt(limit) * price + 999_999n) / 1_000_000n);
       const preBalances = msg.staticAccounts.map(() => 1_000_000);
-      result = { context: { slot: 1 }, value: { unitsConsumed: units, err: error, fee,
+      result = { context: { slot: 1 }, value: { unitsConsumed: units, err: price === 0n ? error : pricedError, fee,
         preBalances, postBalances: preBalances.map((n, i) => i === 0 ? n - fee : n) } };
     } else if (method === "getRecentPrioritizationFees") {
       pricesFor.push(params);
@@ -104,8 +105,37 @@ it.each([{ units: null, err: null }, { units: 0, err: null }, { units: 1_400_001
   });
 
 it("sizes an all-balance transfer when only the zero-price probe leaves dust", async () => {
-  const { chain } = fixture(samples(25_000), 80_001, { InsufficientFundsForRent: { account_index: 0 } });
+  const { chain, budgets } = fixture(samples(25_000), 80_001, { InsufficientFundsForRent: { account_index: 0 } }, undefined, null);
   expect(await chain.quoteFee!(payer, [ix])).toBe(7_401n);
+  expect(budgets.map(b => b.price)).toEqual([0n, 25_000n]);
+});
+
+it("rejects a payer still below rent with the final budget before reading the blockhash", async () => {
+  const { chain, calls } = fixture([], 80_001, { InsufficientFundsForRent: { account_index: 0 } });
+  await expect(chain.clientFor(createNoopSigner(payer)).send([guard, ix])).rejects.toThrow(/cannot pay/);
+  expect(calls).toEqual(["simulateTransaction", "getRecentPrioritizationFees", "simulateTransaction"]);
+});
+
+it("keeps a funded job's saved single-signature fee limit through a fee spike", async () => {
+  const { chain } = fixture(samples(1e9));
+  const oldCosts = { networkFees: "30000", total: "30000", kept: "0", protocolFeeBps: 0, expiresAt: 0 };
+  for (const [costs, expected] of [[oldCosts, 5_000n], [{ ...oldCosts, networkFees: "34000" }, 6_000n]] as const) {
+    const cap = purchaseStepFee(chain, costs);
+    expect(await withFeeLimit(cap, 5_000n, () => chain.quoteFee!(payer, [ix]))).toBe(expected);
+  }
+  expect(await chain.quoteFee!(payer, [ix])).toBe(55_000n);
+});
+
+it("quotes each required signature once and checks that total before signing", async () => {
+  const { chain, calls } = fixture(samples(25_000));
+  const twoSigners = { ...ix, accounts: [
+    { address: payer, role: AccountRole.WRITABLE_SIGNER },
+    { address: recipient, role: AccountRole.READONLY_SIGNER, signer: createNoopSigner(recipient) },
+  ] };
+  expect(await chain.quoteFee!(payer, [twoSigners, twoSigners])).toBe(12_401n);
+  await expect(chain.clientFor(createNoopSigner(payer), { expectedFee: 7_401n }).send([twoSigners]))
+    .rejects.toThrow(/fee changed/);
+  expect(calls).not.toContain("getLatestBlockhash");
 });
 
 it("builds the quoted wire budget before the blockhash and refuses a changed fee before signing", async () => {

@@ -289,7 +289,10 @@ describe("priced moderator payments", () => {
     expect(getTransactionEncoder().encode(checked.transaction)).toEqual(wire);
   });
 
-  it("keeps the sampled price through moderator review and simulates its returned payment before co-signing", async () => {
+  it.each([
+    { maximumFee: 60_000n, price: 25_000n, expectedFee: 12_401n },
+    { maximumFee: 10_000n, price: 0n, expectedFee: 10_000n },
+  ])("holds the moderator to the funded job fee of $maximumFee lamports", async row => {
     const calls: string[] = [];
     const transport: RpcTransport = async ({ payload }) => {
       const { method, id } = payload as { method: string; id: string };
@@ -299,12 +302,31 @@ describe("priced moderator payments", () => {
       throw new Error("Unexpected RPC " + method);
     };
     const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport });
-    const budget = await quoteModerationBudget(chain, { trustedModerators: async () => [approver.address] } as MarketServices, payer.address, TARGET);
-    const wire = await build([limit, price, await taskApproval()]);
+    const budget = await quoteModerationBudget(chain, { trustedModerators: async () => [approver.address] } as MarketServices, payer.address, TARGET, row.maximumFee);
+    expect(budget!.request.maxPriorityFeeLamports).toBe(String(row.maximumFee - APPROVAL_FEE_LAMPORTS));
+    const wire = await build([limit, getSetComputeUnitPriceInstruction(row.price), await taskApproval()]);
     const result = await feeQuote.run({ prices: budget!.prices }, () =>
-      checkApprovalTransaction(wire, { ...EXPECTED, computeBudgetFor: chain.computeBudgetFor! }));
-    expect(result.feeLamports).toBe(12_401n);
+      checkApprovalTransaction(wire, { ...EXPECTED, maximumFee: row.maximumFee, computeBudgetFor: chain.computeBudgetFor! }));
+    expect(result.feeLamports).toBe(row.expectedFee);
     expect(calls).toEqual(["getRecentPrioritizationFees", "simulateTransaction"]);
+  });
+
+  it("checks the moderator signature on the final message before sizing it", async () => {
+    const wire = await build([limit, price, await taskApproval()]);
+    // The shortvec and the empty payer signature precede the moderator signature.
+    wire[1 + 64] = wire[1 + 64]! ^ 1;
+    const measure = vi.fn();
+    expect(await refused(wire, { ...EXPECTED, computeBudgetFor: measure })).toMatch(/has not signed/);
+    expect(measure).not.toHaveBeenCalled();
+  });
+
+  it("requires the same write locks as the moderation fee sample", async () => {
+    const body = await taskApproval();
+    const accounts = body.accounts!.map((meta, index) => index === 1 ? { ...meta, role: AccountRole.WRITABLE } : meta);
+    const wire = await build([limit, price, { ...body, accounts }]);
+    const measure = vi.fn();
+    expect(await refused(wire, { ...EXPECTED, computeBudgetFor: measure })).toMatch(/different writable accounts/);
+    expect(measure).not.toHaveBeenCalled();
   });
 
   it("withholds unpriced, changed and over-cap payments before the payer signs", async () => {
