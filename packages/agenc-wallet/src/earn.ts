@@ -1,3 +1,4 @@
+import { allowsWirePriorityFee } from "./priority-fee.js";
 import { CODEX_CAP, CODEX_PRICE, codexMinimum } from "./client/codex-allowance.js";
 import { hasDeliveryFiles } from "./work-inspection.js";
 import { createHash } from "node:crypto";
@@ -1571,6 +1572,7 @@ export class EarnHost {
       ...(this.#chain.automaticClaimOutcome && { automaticClaimOutcome: receipt => this.#chain.automaticClaimOutcome!(receipt) }),
       ...(this.#chain.workOutcome && { chosenOutcome: receipt => this.#chain.workOutcome!(receipt) }),
       ...(this.#chain.operationBlockhashValid && this.#chain.sendNeverLands && { operationLifetime: {
+        allowsSavedMessage: allowsWirePriorityFee,
         blockhashValid: (hash: string) => this.#chain.operationBlockhashValid!(hash as import("@solana/kit").Blockhash),
         neverLanded: (receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }) => this.#chain.sendNeverLands!(receipt),
       } }),

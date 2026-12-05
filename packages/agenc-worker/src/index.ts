@@ -142,6 +142,7 @@ export {
   loadState,
   observeWorkerSaves,
   pendingOwnerClaim,
+  isSignatureOnlyAutomaticClaim,
   readJobEvidence,
   MAX_FAILURE_REASON_CHARS,
   MAX_JOB_TITLE_CHARS,

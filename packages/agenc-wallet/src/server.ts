@@ -8,7 +8,8 @@ import { runMarketTool, MARKET_TOOLS } from "./client/tools.js";
 // The binding comes from the credential, never from a request argument.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { tmpdir } from "node:os";
-import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { clearStoppedSocket } from "./socket-path.js";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
 import {
@@ -405,7 +406,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
   return table;
 }
 
-function prepareSocketPath(socketPath: string): void {
+async function prepareSocketPath(socketPath: string): Promise<void> {
   if (process.platform === "win32") return;
   if (!path.isAbsolute(socketPath)) {
     throw new WalletError("INTERNAL", "The wallet's socket needs an absolute path.");
@@ -430,12 +431,7 @@ function prepareSocketPath(socketPath: string): void {
       "The wallet's socket folder must be private to you. Fix its permissions first.",
     );
   }
-  if (existsSync(socketPath)) {
-    if (!lstatSync(socketPath).isSocket()) {
-      throw new WalletError("INTERNAL", "Something else is in the way of the wallet's socket.");
-    }
-    unlinkSync(socketPath);
-  }
+  await clearStoppedSocket(socketPath);
 }
 
 /** Start serving `wallet` on `socketPath`. */
@@ -449,7 +445,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
   const table = handlers(options.wallet, grants, options);
   const agentMethods = new Set<string>(AGENT_METHODS);
   const sockets = new Set<Socket>();
-  prepareSocketPath(options.socketPath);
+  await prepareSocketPath(options.socketPath);
 
   function authenticate(hello: RpcHello): Session | string {
     if (typeof hello.token !== "string") return "The wallet did not accept that credential.";
@@ -672,7 +668,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     if (grants) {
       // The broker's client checks the broker's signature before it proves
       // anything (`ConnectionGrants.challenge`), on Windows too.
-      prepareSocketPath(brokerPath);
+      await prepareSocketPath(brokerPath);
       const broker = createServer(socket => accept(socket,true));
       await listenLocal(broker, brokerPath);
       closeBroker = () => { broker.close(); };
@@ -689,16 +685,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
       closeBroker?.();
       return new Promise<void>((resolve) => {
         for (const socket of sockets) socket.destroy();
-        server.close(() => {
-          if (process.platform !== "win32") {
-            try {
-              unlinkSync(options.socketPath);
-            } catch {
-              // Already gone.
-            }
-          }
-          resolve();
-        });
+        server.close(() => resolve());
       });
     },
   };

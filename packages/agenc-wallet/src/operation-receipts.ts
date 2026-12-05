@@ -1,4 +1,4 @@
-import { operationFee } from "./priority-fee.js";
+import { allowsWirePriorityFee, operationFee } from "./priority-fee.js";
 import { signedOperation, recordsSignedOperations } from "./operation-transport.js";
 import { createHash, randomUUID } from "node:crypto";
 import { address, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type Blockhash, type Instruction, type KeyPairSigner } from "@solana/kit";
@@ -46,7 +46,7 @@ function savedTransaction(op: MoneyOperation) {
 
 export async function canRetryOperation(chain: Chain, op: MoneyOperation) {
   const tx = savedTransaction(op);
-  return !!(tx && await chain.operationBlockhashValid?.(tx.lifetimeConstraint.blockhash).catch(() => false));
+  return !!(tx && allowsWirePriorityFee(tx) && await chain.operationBlockhashValid?.(tx.lifetimeConstraint.blockhash).catch(() => false));
 }
 
 function settleOperation(store: StateStore, id: string, state: "confirmed" | "failed") {

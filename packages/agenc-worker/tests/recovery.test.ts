@@ -1538,6 +1538,22 @@ describe("transaction-boundary recovery", () => {
     expect(ctx.automaticClaimOutcome).toHaveBeenCalledWith({ signature: "from-an-older-wallet" });
   });
 
+  it("reconciles the shipped automatic claim after restart without a second attempt", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "legacy-claim-"));
+    writeFileSync(path.join(dir, "state.json"), readFileSync(new URL("./fixtures/automatic-claim-0.1.24b.json", import.meta.url)), { mode: 0o600 });
+    const marker = loadState(dir).openClaim!;
+    const accounts = new Map<Address, Uint8Array>();
+    const ctx = context(dir, accounts, {}, []);
+    ctx.automaticClaimOutcome = vi.fn(async () => "pending" as const);
+    await expect(resumeOpenClaim(ctx, agent)).resolves.toEqual({ status: "held", task: TASK });
+    expect(ctx.automaticClaimOutcome).toHaveBeenCalledWith({ signature: marker.claimTransactionSignature });
+    expect(loadState(dir).openClaim).toEqual(marker);
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claim, claimData(claim));
+    await expect(resumeOpenClaim(context(dir, accounts, {}, []), agent)).resolves.toEqual({ status: "held", task: TASK });
+    expect(loadState(dir).openClaim).toEqual({ ...marker, phase: "claimed" });
+  });
+
   it("retains every pre-submission WAL phase when claim=null conflicts with an InProgress task", async () => {
     const resultBytes = new TextEncoder().encode("durable output");
     const resultHashHex = sha256Hex(resultBytes);

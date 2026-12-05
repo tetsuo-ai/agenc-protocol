@@ -1,8 +1,8 @@
 // A wallet waiting to be unlocked opens for one start-up line at a time, even
 // when several hosts send theirs together and the first one is refused.
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, renameSync, statSync } from "node:fs";
 import { once } from "node:events";
-import { connect } from "node:net";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -38,6 +38,24 @@ describe.skipIf(process.platform === "win32")("a wallet waiting to be unlocked",
     const options = { socketPath, unlock: async () => {}, opened: () => null, log: () => {} };
     servers.push(await listenForUnlock(options));
     await expect(listenForUnlock(options)).rejects.toMatchObject({ code: "BUSY" });
+    await expect(ask(socketPath, { type: "hello" })).resolves.toEqual({ state: "locked" });
+  });
+
+  it("preserves a 0.1.24b Unix listener without a SQLite lock and reclaims its stopped socket", async () => {
+    const socketPath = path.join(mkdtempSync(path.join(tmpdir(), "legacy-unlock-")), "u.sock");
+    const legacy = createServer(socket => socket.on("data", () => socket.end('{"state":"locked"}\n')));
+    legacy.listen(socketPath);
+    await once(legacy, "listening");
+    const inode = statSync(socketPath).ino;
+    const options = { socketPath, unlock: async () => {}, opened: () => null, log: () => {} };
+    try {
+      await expect(listenForUnlock(options)).rejects.toMatchObject({ code: "BUSY" });
+      expect(statSync(socketPath).ino).toBe(inode);
+      await expect(ask(socketPath, { type: "hello" })).resolves.toEqual({ state: "locked" });
+      renameSync(socketPath, socketPath + ".stale");
+    } finally { await new Promise<void>(resolve => legacy.close(() => resolve())); }
+    renameSync(socketPath + ".stale", socketPath);
+    servers.push(await listenForUnlock(options));
     await expect(ask(socketPath, { type: "hello" })).resolves.toEqual({ state: "locked" });
   });
 

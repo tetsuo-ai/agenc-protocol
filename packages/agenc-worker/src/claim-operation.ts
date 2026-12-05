@@ -47,12 +47,16 @@ export async function sendClaimOperation(
       if (existsSync(dir)) syncDir(dir);
     };
     if (record?.messageBytes && record.signatures && record.blockhash && record.lastValidBlockHeight && lifetime) {
+      // Preserve a receipt outside the host's current fee policy, even if a fresh signature would otherwise be allowed.
+      const messageBytes = Buffer.from(record.messageBytes, "base64") as unknown as SignedTransaction["messageBytes"];
+      if (lifetime.allowsSavedMessage && !lifetime.allowsSavedMessage({ messageBytes }))
+        throw new Error("The previous signature requires chain confirmation under the current fee policy.");
       // The bytes never reached the network: nothing can land, so one fresh signature is safe.
       if (record.dispatched !== true) forget();
       // The saved bytes are still valid: send those same bytes again under the same check.
       else if (await lifetime.blockhashValid(record.blockhash).catch(() => true)) {
         const resend: SignedTransaction = {
-          messageBytes: Buffer.from(record.messageBytes, "base64"),
+          messageBytes,
           signatures: Object.fromEntries(Object.entries(record.signatures).map(([a, b]) => [a, b === null ? null : Buffer.from(b, "base64")])),
           lifetimeConstraint: { blockhash: record.blockhash as Blockhash, lastValidBlockHeight: BigInt(record.lastValidBlockHeight) },
         } as unknown as SignedTransaction;

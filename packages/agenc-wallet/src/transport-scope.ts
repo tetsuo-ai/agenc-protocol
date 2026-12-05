@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { allowsWirePriorityFee } from "./priority-fee.js";
+import { WalletError } from "./errors.js";
 import type { SellerDecision } from "./seller-decision.js";
 import { getBase64EncodedWireTransaction, getSignatureFromTransaction, type RpcTransport } from "@solana/kit";
 import type { Transport } from "@tetsuo-ai/marketplace-sdk";
@@ -248,6 +250,8 @@ export function scopedSendTransport(base: Transport): Transport {
         listingRequest(() => base.resolveAddressLookupTables!(addresses)),
     }),
     async sendAndConfirm(transaction, beforeSend) {
+      if (!allowsWirePriorityFee(transaction))
+        throw new WalletError("NOT_ALLOWED", "The signed transaction exceeds the wallet fee policy.");
       const context = scope.getStore();
       const admission = context?.admission;
       // Looked at as each copy is handed to the connection; a scope's last moment only for the first one.

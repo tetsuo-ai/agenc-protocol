@@ -9,7 +9,7 @@ import type { JobTerms } from "./client/types.js";
 // service, which task address, what price) is written BEFORE any transaction
 // is sent, so after a restart the service can look at the chain and finish or
 // fail the job instead of guessing.
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import type {
@@ -595,15 +595,6 @@ function prune(state: WalletState): void {
   }
 }
 
-function processIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
 function busy(): WalletError {
   return new WalletError("BUSY", "The wallet is already open in another program on this computer.");
 }
@@ -622,24 +613,25 @@ export function acquireDirectoryLock(directory: string, name: string): () => voi
   return () => db.close();
 }
 
-/** Also publish a complete PID for older services that only know service.lock. */
+/** Legacy processes only unlink regular PID files. A directory fences even a delayed legacy unlink. */
 export function acquireServiceLock(directory: string): () => void {
-  const file = path.join(directory, "service.lock");
-  const checkOwner = (): void => {
-    const text = readFileSync(file, "utf8").trim();
-    const pid = Number(text);
-    if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(pid) || processIsAlive(pid)) throw busy();
-  };
+  const lock = path.join(directory, "service.lock");
+  const file = path.join(lock, "pid");
   const release = acquireDirectoryLock(directory, "service-lock.sqlite");
+  let fd: number;
   try {
-    if (existsSync(file)) {
-      checkOwner();
-      unlinkSync(file);
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // Never retire a regular legacy PID here. Another old starter may already be replacing it.
+      if (!lstatSync(lock, { throwIfNoEntry: false })?.isDirectory()) throw busy();
     }
-    writePrivateFileAtomic(file, String(process.pid), "create");
+    // Only the SQLite owner can write inside this directory, including after a crash.
+    writePrivateFileAtomic(file, String(process.pid));
+    fd = openSync(file, "r");
   } catch (error) {
     release();
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw busy();
     throw error;
   }
   let released = false;
@@ -647,8 +639,16 @@ export function acquireServiceLock(directory: string): () => void {
     if (released) return;
     released = true;
     try {
-      unlinkSync(file);
+      const owned = fstatSync(fd, { bigint: true });
+      const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (current?.dev === owned.dev && current.ino === owned.ino && readFileSync(fd, "utf8") === String(process.pid)) {
+        unlinkSync(file);
+        // A crash mid-publication can leave a temporary file. The directory remains safe to reuse.
+        try { rmdirSync(lock); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error; }
+      }
     } finally {
+      closeSync(fd);
       release();
     }
   };

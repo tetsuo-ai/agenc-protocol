@@ -81,6 +81,28 @@ export function wireBudget(tx: Transaction): ComputeBudget | null {
   };
 }
 
+/** Check the signed message, including the limit-only form saved by 0.1.24b. */
+export function allowsWirePriorityFee(tx: Pick<Transaction, "messageBytes">): boolean {
+  const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+  if (message.version !== 0 && message.version !== "legacy") return false;
+  let units: number | undefined;
+  let price: bigint | undefined;
+  for (const ix of message.instructions) {
+    const program = message.staticAccounts[ix.programAddressIndex];
+    if (!program) return false;
+    if (program !== COMPUTE_BUDGET_PROGRAM_ADDRESS) continue;
+    const data = ix.data;
+    if (ix.accountIndices?.length || !data) return false;
+    if (data[0] === 2 && data.length === 5 && units === undefined)
+      units = Buffer.from(data).readUInt32LE(1);
+    else if (data[0] === 3 && data.length === 9 && price === undefined)
+      price = Buffer.from(data).readBigUInt64LE(1);
+    else return false;
+  }
+  if (!price) return true;
+  return units !== undefined && priorityFee({ computeUnitLimit: units, computeUnitPrice: price }) <= MAX_PRIORITY_FEE_LAMPORTS;
+}
+
 export function operationFee(tx: Transaction) {
   const budget = wireBudget(tx);
   return (

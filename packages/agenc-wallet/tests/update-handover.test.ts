@@ -202,7 +202,7 @@ it.each(["absent", "submitted", "refunded"])("keeps an ambiguous automatic dispa
   const gate = new PaidExecutions();
   clean.push(watchPaidClaims(f.data, ["worker"], gate));
   const dispatch = gate.begin();
-  f.mark({ ...base, phase: "claiming", claimTransactionSignature: "delayed" });
+  f.mark({ ...base, phase: "claiming", claimTransactionSignature: "delayed", claimLastValidBlockHeight: "11" });
   let closed = false;
   const drain = gate.drain().then(() => { closed = true; });
   dispatch(); // The first account read missed the claim and the tick returned.
@@ -286,4 +286,26 @@ it.each([false, true])("reports a restored claim and takes its checkpoint only a
   }
   await drained;
   if (!consent) expect(loadState(f.journal("agent_restored")).openClaim?.task).toBe(task);
+});
+
+
+it("hands over the 0.1.24b signature-only journal and fences its recovery during the update", async () => {
+  const f = profile();
+  const agent = "agent_legacy";
+  const dir = f.journal(agent);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, "state.json");
+  writeFileSync(file, readFileSync(new URL("../../agenc-worker/tests/fixtures/automatic-claim-0.1.24b.json", import.meta.url)), { mode: 0o600 });
+  const original = readFileSync(file, "utf8");
+  for (let generation = 0; generation < 2; generation++) {
+    const gate = new PaidExecutions();
+    const unwatch = watchPaidClaims(f.data, [agent], gate);
+    try {
+      expect(f.words()).toEqual([]);
+      expect(savedClaimStatus(f.data)).toBe("idle");
+      await gate.drain();
+      expect(() => f.mark({ ...loadState(dir).openClaim!, phase: "claimed" }, agent)).toThrow(ClaimAdmissionPaused);
+      expect(readFileSync(file, "utf8")).toBe(original);
+    } finally { unwatch(); }
+  }
 });

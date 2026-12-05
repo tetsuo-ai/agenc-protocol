@@ -1,11 +1,11 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { Entry } from "@napi-rs/keyring";
 import type { Bootstrap } from "./earn-bootstrap.js";
 import { WalletError } from "./errors.js";
-import { acquireDirectoryLock } from "./store.js";
+import { acquireDirectoryLock, acquireServiceLock } from "./store.js";
 import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
 
 export function parseBootstrap(raw: string): Bootstrap {
@@ -94,29 +94,67 @@ export async function standaloneSettings(
     } catch {
       throw new WalletError("NOT_AVAILABLE", "The OS credential store could not save and verify the wallet credential.");
     }
-    if (existsSync(legacy)) unlinkSync(legacy);
     return settings;
   } finally {
     release();
   }
 }
 
-/** Status can still authenticate a running pre-migration service. */
-export async function standaloneStatusToken(baseDir: string, socket: string): Promise<string> {
+const sessionFile = (baseDir: string, socket: string) =>
+  path.join(baseDir, "sessions", createHash("sha256").update(socket).digest("hex"));
+
+/** Different networks and sockets can still have a mix of old and new sessions. */
+export async function standaloneStatusTokens(baseDir: string, socket: string): Promise<[string, string?]> {
   const legacy = path.join(baseDir, "bootstrap.json");
-  if (existsSync(legacy)) return parseBootstrap(readPrivateFile(legacy, 64 * 1024)).ownerToken;
+  try {
+    const bootstrap = parseBootstrap(readPrivateFile(legacy, 64 * 1024));
+    if (!existsSync(sessionFile(baseDir, socket))) return [bootstrap.ownerToken];
+    return [standaloneSession(baseDir, socket, bootstrap.unlockSecret).ownerToken, bootstrap.ownerToken];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const settings = await standaloneSettings(baseDir);
-  return standaloneSession(baseDir, socket, settings.unlockSecret).ownerToken;
+  return [standaloneSession(baseDir, socket, settings.unlockSecret).ownerToken];
+}
+
+/** Called after publishing the replacement session, while its service lock is held. */
+function retireLegacyBootstrap(baseDir: string, dataDir: string): void {
+  const legacy = path.join(baseDir, "bootstrap.json");
+  if (!existsSync(legacy)) return;
+  const releases: (() => void)[] = [];
+  try {
+    releases.push(acquireDirectoryLock(baseDir, "standalone-lock.sqlite"));
+    for (const network of ["mainnet", "devnet", "localnet", "practice"]) {
+      const other = path.join(baseDir, network);
+      if (other === dataDir || !existsSync(other)) continue;
+      try {
+        releases.push(acquireServiceLock(other));
+      } catch (error) {
+        // A live directory lock fences the old service on this network too.
+        if (!(error instanceof WalletError && error.code === "BUSY" &&
+            lstatSync(path.join(other, "service.lock"), { throwIfNoEntry: false })?.isDirectory())) throw error;
+      }
+    }
+    if (existsSync(legacy)) unlinkSync(legacy);
+  } catch (error) {
+    // An older session can still need the token. A later startup will finish migration.
+    if (!(error instanceof WalletError && error.code === "BUSY")) throw error;
+  } finally {
+    for (const release of releases.reverse()) release();
+  }
 }
 
 /** A fresh startup nonce lets status derive this process's token without storing it. */
 export function standaloneSession(baseDir: string, socket: string, secret: string, start = false) {
   const socketId = createHash("sha256").update(socket).digest("hex");
-  const file = path.join(baseDir, "sessions", socketId);
+  const file = sessionFile(baseDir, socket);
   if (!start && !existsSync(file)) throw new WalletError("NOT_FOUND", "Start the standalone wallet to read its status.");
   const nonce = start ? randomBytes(32).toString("hex") : readPrivateFile(file, 64);
   if (!/^[a-f0-9]{64}$/.test(nonce)) throw new WalletError("BAD_REQUEST", "The wallet session is damaged.");
   const ownerToken = createHmac("sha256", Buffer.from(secret, "base64"))
     .update(`agenc-wallet standalone session v1\n${socketId}\n${nonce}`).digest("hex");
-  return { ownerToken, publish: () => writePrivateFileAtomic(file, nonce) };
+  return { ownerToken, publish(dataDir: string) {
+    writePrivateFileAtomic(file, nonce);
+    retireLegacyBootstrap(baseDir, dataDir);
+  } };
 }

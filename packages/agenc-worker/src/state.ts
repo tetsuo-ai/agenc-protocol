@@ -889,6 +889,12 @@ function migrateLegacyState(value: unknown): WorkerState {
   });
 }
 
+/** The 0.1.24b timeout journal. It fences the task across restarts without a live send to drain. */
+export function isSignatureOnlyAutomaticClaim(claim: OpenClaim | null): boolean {
+  return claim?.phase === "claiming" && !claim.chosen && !!claim.claimTransactionSignature &&
+    claim.claimLastValidBlockHeight === undefined && claim.claimSignedTransaction === undefined;
+}
+
 /** Fresh empty state. */
 export function emptyState(): WorkerState {
   return {

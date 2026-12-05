@@ -2,9 +2,10 @@
 // person's service manager waits here, locked, until its host hands it the
 // start-up line; afterwards a host proves it holds the unlock secret to be
 // told the owner credential. One JSON line each way.
+import { clearStoppedSocket } from "./socket-path.js";
 import { listenLocal } from "./client/windows-pipe.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import path from "node:path";
 import { MAX_UNLOCK_LINE_BYTES, unlockOpenProof, unlockProof, unlockServerProof } from "./client/unlock.js";
@@ -29,7 +30,7 @@ export interface UnlockServer {
 }
 
 /** Refuse a socket folder anyone else could reach into. */
-function preparePrivateSocket(socketPath: string): () => void {
+async function preparePrivateSocket(socketPath: string): Promise<() => void> {
   if (!path.isAbsolute(socketPath)) {
     throw new WalletError("INTERNAL", "The unlock socket needs an absolute path.");
   }
@@ -50,12 +51,7 @@ function preparePrivateSocket(socketPath: string): () => void {
   // Keep another locked service from unlinking a listener that is still in use.
   const release = acquireDirectoryLock(directory, path.basename(socketPath) + ".lock.sqlite");
   try {
-    if (existsSync(socketPath)) {
-      if (!lstatSync(socketPath).isSocket()) {
-        throw new WalletError("INTERNAL", "Something else is in the way of the unlock socket.");
-      }
-      unlinkSync(socketPath);
-    }
+    await clearStoppedSocket(socketPath);
     return release;
   } catch (error) {
     release();
@@ -261,7 +257,7 @@ export async function listenForUnlock(options: {
   // On Windows this is Node's own named pipe (`client/windows-pipe.ts`).
   const server = createServer(serveConnection);
   server.maxConnections = MAX_UNLOCK_CONNECTIONS;
-  const release = process.platform === "win32" ? undefined : preparePrivateSocket(options.socketPath);
+  const release = process.platform === "win32" ? undefined : await preparePrivateSocket(options.socketPath);
   try {
     if (options.serverKeyFile !== undefined) serverKey = loadUnlockServerKey(options.serverKeyFile);
     await listenLocal(server, options.socketPath);

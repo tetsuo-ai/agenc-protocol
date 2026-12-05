@@ -95,6 +95,7 @@ import {
   hexToBytes,
   loadState,
   pendingOwnerClaim,
+  isSignatureOnlyAutomaticClaim,
   MAX_JOB_TITLE_CHARS,
   MAX_UNSETTLED_SUBMISSIONS,
   newAgentId,
@@ -218,6 +219,7 @@ export type WorkerContext = {
   roomWork?: RoomWork;
   /** Chain facts that let a saved signed operation be resent while valid, or replaced once it can never land. */
   operationLifetime?: {
+    allowsSavedMessage?(tx: Pick<SignedTransaction, "messageBytes">): boolean;
     blockhashValid(blockhash: string): Promise<boolean>;
     neverLanded(receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }): Promise<boolean>;
   };
@@ -3104,6 +3106,12 @@ export async function resumeOpenClaim(
   }
   let marker = state.openClaim;
   const task = marker.task as Address;
+  // The shipped signature-only journal is already durable. Promote it before doing any work,
+  // so a wallet handing over can fence this transition just like a newly discovered job.
+  if (isSignatureOnlyAutomaticClaim(marker)) {
+    const outcome = await settleClaimAttempt(ctx, agent, state, marker, await readClaim(ctx, agent, task));
+    return outcome === "failed" || outcome === "expired" ? null : { status: "held", task };
+  }
   // A chosen action gets exactly one signed attempt. Reconciliation never signs. A read that fails is no evidence,
   // and its status is still read (review of 0.1.24: restart's reads could end it first).
   if (marker.chosen && marker.chosenAttempt) {

@@ -49,7 +49,7 @@ import { withAgentExecutors } from "./agent-executors.js";
 import { unlockServerKeyFile } from "./client/unlock.js";
 import { KeyVault } from "./vault.js";
 import { acquireServiceLock } from "./store.js";
-import { parseBootstrap, standaloneSession, standaloneSettings, standaloneStatusToken } from "./standalone.js";
+import { parseBootstrap, standaloneSession, standaloneSettings, standaloneStatusTokens } from "./standalone.js";
 import { PaidExecutions, savedClaimStatus, waitForParentLoss } from "./update-handover.js";
 import { AgencWallet } from "./wallet.js";
 
@@ -334,7 +334,7 @@ async function serve(values: Record<string, string | boolean | undefined>): Prom
   }
   const open = await openService({ ...target, ...(executions && { parentExecutions: executions }) }, bootstrap);
   try {
-    session?.publish();
+    session?.publish(target.dataDir);
   } catch (error) {
     await open.stop();
     throw error;
@@ -446,8 +446,11 @@ async function status(values: Record<string, string | boolean | undefined>): Pro
     values.socket === undefined
       ? defaultSocketPath(baseDir)
       : path.resolve(values.socket as string);
-  const token = await standaloneStatusToken(baseDir, socketPath);
-  const client = await connectWallet({ socketPath, token });
+  const [token, legacy] = await standaloneStatusTokens(baseDir, socketPath);
+  const client = await connectWallet({ socketPath, token }).catch(error => {
+    if (!legacy || error.code !== "NOT_ALLOWED") throw error;
+    return connectWallet({ socketPath, token: legacy });
+  });
   try {
     const overview = await client.call("overview", {});
     const lines = [

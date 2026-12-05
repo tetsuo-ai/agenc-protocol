@@ -1,17 +1,22 @@
+import { servicePidFile } from "./client/service-lock.js";
 import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, lstatSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { join } from "node:path";
 import { MAX_STATE_BYTES, type WalletState } from "./store.js";
 import { readPrivateFile } from "./vault.js";
-import { ClaimAdmissionPaused, loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
+import { ClaimAdmissionPaused, isSignatureOnlyAutomaticClaim, loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
 
 // Only a status word crosses the process boundary. Names, results and receipts stay in the journal.
 export type ClaimActivity = (agent: string, phase: "submitting" | "releasing" | "correcting") => () => void;
 type Status = "restoreConsent" | "submitting" | "releasing" | "correcting" | "working" | "decision" | "sending" | "refund" | "unknown";
 
+function activeClaim(state: WorkerState) {
+  return isSignatureOnlyAutomaticClaim(state.openClaim) ? null : state.openClaim;
+}
+
 function status(state: WorkerState): Status | null {
-  const claim = state.openClaim;
+  const claim = activeClaim(state);
   if (claim?.phase === "claiming" && claim.claimTransactionSignature) return "sending";
   if (pendingChosenSend(claim) || claim?.releaseRequestedAt) return "sending";
   if (claim?.chosen && (claim.phase === "executed" || claim.ownerDecision)) return "decision";
@@ -29,7 +34,7 @@ export class PaidExecutions {
   readonly #journals = new Map<string, { task: string | undefined; done: () => void }>();
 
   saved(agent: string, state: WorkerState): void {
-    const claim = state.openClaim;
+    const claim = activeClaim(state);
     const needsRoom = claim && !claim.ownerDecision && !claim.releaseRequestedAt && !claim.chosenAttempt &&
       (claim.phase === "claiming" || claim.phase === "claimed");
     const continuing = claim && (!claim.chosen || needsRoom) ? claim.task : undefined;
@@ -162,7 +167,8 @@ export function watchPaidClaims(data: string, agents: readonly string[], executi
   };
   const tracked = (state: WorkerState) => {
     const tasks = new Set(state.failedJobs.filter(job => !job.claimReleased).map(job => job.task));
-    if (state.openClaim) tasks.add(state.openClaim.task);
+    const claim = activeClaim(state);
+    if (claim) tasks.add(claim.task);
     return tasks;
   };
   const record = (agent: string, state: WorkerState) => {
@@ -204,7 +210,7 @@ export function watchPaidClaims(data: string, agents: readonly string[], executi
       record(agent, state);
     };
   });
-  try { linkSync(join(data, "service.lock"), join(dir, "owner")); }
+  try { linkSync(servicePidFile(data), join(dir, "owner")); }
   catch (error) { unwatch(); throw error; }
   const activity: ClaimActivity = (agent, phase) => {
     const operations = active.get(agent) ?? new Set();
