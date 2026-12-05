@@ -162,7 +162,7 @@ describe.skipIf(process.platform === "win32")("the owner pipe's mutual hello", (
     agent.close();
   });
 
-  it("still takes the legacy hello with the credential", async () => {
+  it("connects callers using the legacy option", async () => {
     const dir = folder();
     const socketPath = path.join(dir, "w.sock");
     await wallet(socketPath);
@@ -218,7 +218,7 @@ describe.skipIf(process.platform === "win32")("the owner pipe's mutual hello", (
       line.hello === 2 && typeof line.nonce === "string"
         ? { hello: 2, nonce: randomBytes(32).toString("base64url"), proofs: [randomBytes(32).toString("base64url")] }
         : { hello: 1, ok: true, role: "owner", agentId: null });
-    await expect(connectWallet({ socketPath, token: OWNER, proveServer: true })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    await expect(connectWallet({ socketPath, token: OWNER })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
     const all = received.join("");
     expect(all).not.toContain(OWNER);
     expect(all).not.toContain('"proof"');
@@ -228,7 +228,7 @@ describe.skipIf(process.platform === "win32")("the owner pipe's mutual hello", (
     const dir = folder();
     const socketPath = path.join(dir, "w.sock");
     const received = await impostor(socketPath, () => ({ hello: 1, ok: true, role: "owner", agentId: null }));
-    await expect(connectWallet({ socketPath, token: OWNER, proveServer: true })).rejects.toMatchObject({
+    await expect(connectWallet({ socketPath, token: OWNER, proveServer: false })).rejects.toMatchObject({
       message: "The wallet service did not prove it is your wallet, so no credential was sent.",
     });
     expect(received.join("")).not.toContain(OWNER);

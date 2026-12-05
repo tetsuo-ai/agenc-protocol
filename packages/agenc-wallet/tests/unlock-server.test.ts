@@ -1,10 +1,11 @@
 // A wallet waiting to be unlocked opens for one start-up line at a time, even
 // when several hosts send theirs together and the first one is refused.
 import { mkdtempSync } from "node:fs";
+import { once } from "node:events";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WalletError } from "../src/errors.js";
 import { listenForUnlock, type OpenWallet, type UnlockServer } from "../src/unlock-server.js";
 
@@ -32,6 +33,50 @@ function ask(socketPath: string, message: unknown): Promise<Record<string, unkno
 }
 
 describe.skipIf(process.platform === "win32")("a wallet waiting to be unlocked", () => {
+  it("preserves the first listener when a second service starts on its path", async () => {
+    const socketPath = path.join(mkdtempSync(path.join(tmpdir(), "unlock-owner-")), "u.sock");
+    const options = { socketPath, unlock: async () => {}, opened: () => null, log: () => {} };
+    servers.push(await listenForUnlock(options));
+    await expect(listenForUnlock(options)).rejects.toMatchObject({ code: "BUSY" });
+    await expect(ask(socketPath, { type: "hello" })).resolves.toEqual({ state: "locked" });
+  });
+
+  it("bounds admitted connections and closes idle clients at the handshake deadline", async () => {
+    const socketPath = path.join(mkdtempSync(path.join(tmpdir(), "unlock-limit-")), "u.sock");
+    const server = await listenForUnlock({ socketPath, unlock: async () => {}, opened: () => null, log: () => {} });
+    servers.push(server);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const admitted = [];
+    try {
+      for (let i = 0; i < 16; i++) {
+        const socket = connect(socketPath);
+        admitted.push(socket);
+        await once(socket, "connect");
+      }
+      const extra = connect(socketPath);
+      await once(extra, "close");
+      const closed = Promise.all(admitted.map(socket => once(socket, "close")));
+      await vi.advanceTimersByTimeAsync(30_000);
+      await closed;
+    } finally {
+      vi.useRealTimers();
+      for (const socket of admitted) socket.destroy();
+    }
+    await expect(ask(socketPath, { type: "hello" })).resolves.toEqual({ state: "locked" });
+  });
+
+  it("discards excess complete requests before scheduling more work", async () => {
+    const socketPath = path.join(mkdtempSync(path.join(tmpdir(), "unlock-queue-")), "u.sock");
+    const unlock = vi.fn(async () => {});
+    servers.push(await listenForUnlock({ socketPath, unlock, opened: () => null, log: () => {} }));
+    const socket = connect(socketPath);
+    const closed = once(socket, "close");
+    socket.end('{"type":"unlock"}\n'.repeat(3));
+    await closed;
+    expect(unlock).not.toHaveBeenCalled();
+    await expect(ask(socketPath, { type: "hello" })).resolves.toEqual({ state: "locked" });
+  });
+
   it("never unlocks twice at once, even after a refused first try", async () => {
     const socketPath = path.join(mkdtempSync(path.join(tmpdir(), "agenc-unlock-server-")), "unlock.sock");
     let open: OpenWallet | null = null;
