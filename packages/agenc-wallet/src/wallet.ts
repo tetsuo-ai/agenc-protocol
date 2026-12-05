@@ -2213,13 +2213,12 @@ export class AgencWallet {
 
   async #quoteGuard(expiresAt: number, chainExpires?: number) {
     const start = monotonicMs();
-    this.#checkQuoteExpiry(expiresAt);
     const now = await this.#chain.clusterTime().catch(() => 0);
-    if (!Number.isSafeInteger(now) || now <= 0) throw new WalletError("NETWORK", "The marketplace clock is unavailable.");
     const end = chainExpires && Number.isSafeInteger(chainExpires)
       ? start + (chainExpires - now) * 1000 - 999 : start;
     return () => {
       this.#checkQuoteExpiry(expiresAt);
+      if (!Number.isSafeInteger(now) || now <= 0) throw new WalletError("NETWORK", "The marketplace clock is unavailable.");
       if (monotonicMs() >= end) throw new WalletError("PRICE_CHANGED", "Review a new funding quote.");
     };
   }
@@ -2245,11 +2244,14 @@ export class AgencWallet {
               quote[k as "credit"].lamports !== fresh[k as "credit"].lamports))
           throw new WalletError("PRICE_CHANGED", "The transfer figures changed or expired. Review a new quote.");
       }
+      // Existing receipts can be reconciled after expiry. Only a dispatch needs a live quote.
+      const checkExpiry = await this.#quoteGuard(quote.expiresAt, entry.chainExpires);
+      if (!earlier) checkExpiry();
       const signer = await this.#vault.signer(key);
       const to = toAddress(quote.recipient, "recipient");
       const amount = BigInt(quote.credit.lamports);
       const result = await sendOperation({ chain: this.#chain, store: this.#store, signer, id, kind: quote.kind,
-        checkExpiry: await this.#quoteGuard(quote.expiresAt, entry.chainExpires),
+        checkExpiry,
         recipient: to, amount, expectedFee: BigInt(quote.fee.lamports), fingerprint: operationFingerprint([quote]), instructions: [transferInstruction(signer, to, amount)] });
       if (result.state === "confirmed") {
         this.#store.update(draft => {
@@ -7835,6 +7837,7 @@ export class AgencWallet {
         throw new WalletError("APPROVAL_REQUIRED", "The action needs more funding. Review a new quote.");
       if (amount > 0n) {
         const expiry = await this.#quoteGuard(quote.expiresAt, chainExpires);
+        expiry();
         await this.#mainToAgent(agent, amount, `Set money aside so ${agent.name} can earn.`,
           { admitted: () => { current?.(); expiry(); } });
       }
