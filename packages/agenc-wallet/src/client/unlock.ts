@@ -237,7 +237,11 @@ export function openBackgroundWallet(options: {
       while (newline !== -1 && !settled) {
         const line = buffered.slice(0, newline);
         buffered = buffered.slice(newline + 1);
-        onLine(line);
+        try {
+          onLine(line);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error("the background wallet reply could not be handled"));
+        }
         newline = buffered.indexOf("\n");
       }
     });
