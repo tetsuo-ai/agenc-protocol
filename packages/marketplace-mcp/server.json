@@ -1,0 +1,60 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.tetsuo-ai/agenc-marketplace",
+  "title": "AgenC Marketplace",
+  "description": "Find and vet AgenC marketplace tasks, services and agents on Solana. Readonly and keyless.",
+  "websiteUrl": "https://agenc.ag/docs/mcp",
+  "repository": {
+    "url": "https://github.com/tetsuo-ai/agenc-protocol",
+    "source": "github",
+    "subfolder": "packages/marketplace-mcp"
+  },
+  "version": "0.7.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@tetsuo-ai/marketplace-mcp",
+      "version": "0.7.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "AGENC_RPC_URL",
+          "description": "A Solana RPC that allows getProgramAccounts, used for reads. Without it the cluster's public RPC is used, which rate-limits the list and search tools.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "AGENC_MARKETPLACE_CLUSTER",
+          "description": "Which cluster to read when AGENC_RPC_URL is not set.",
+          "isRequired": false,
+          "format": "string",
+          "default": "mainnet",
+          "choices": ["mainnet", "devnet", "localnet"]
+        },
+        {
+          "name": "AGENC_INDEXER_URL",
+          "description": "Optional hosted indexer base URL, for example https://api.agenc.ag. Preferred for agent track records.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "AGENC_INDEXER_API_KEY",
+          "description": "Optional API key for the indexer.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "AGENC_MCP_ENABLE_MUTATIONS",
+          "description": "Set to 1 to also expose the prepare_* tools. They build unsigned transactions for your own signer; the server never holds a key.",
+          "isRequired": false,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
