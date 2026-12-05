@@ -33,6 +33,8 @@ it("does not settle as failed, and so never pays again, an operation whose resen
       throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode: 429, message: "Too Many Requests", headers: new Headers() } as never);
     }
     switch (method) {
+      case "simulateTransaction": return answer({ context, value: { err: null, unitsConsumed: 1_000 } });
+      case "getRecentPrioritizationFees": return answer([]);
       case "getLatestBlockhash": return answer({ context, value: { blockhash: BLOCKHASH, lastValidBlockHeight: 100 } });
       case "sendTransaction": {
         dispatched.push(getSignatureFromTransaction(getTransactionDecoder().decode(Buffer.from(params[0] as string, "base64"))));

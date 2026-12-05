@@ -658,6 +658,10 @@ export interface ApprovalView {
   contestOverBudget?: boolean;
   contestOverage?: string;
   contestCosts?: { entryDeposit: Money; entryRent: Money; firstWorkerRecord: Money; registrationRent: Money; registrationStake: Money };
+  /** Maximum two-signature moderation fee included in networkFees. */
+  moderationFee?: Money;
+  /** Priority portion of the five reserved network fees. */
+  maximumPriorityFees?: Money;
   networkFees?: Money;
   retainedRent?: Money;
   cancellationRent?: Money;

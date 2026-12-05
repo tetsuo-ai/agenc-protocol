@@ -1,3 +1,5 @@
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
+import { withFeeLimit } from "./priority-fee.js";
 import type { Address } from "@solana/kit";
 import { APPROVAL_FEE_LAMPORTS } from "./approval.js";
 import type { Chain } from "./chain.js";
@@ -36,7 +38,8 @@ export function finishChildReserve(state: WalletState, job: JobRecord) {
   else {
     hold.review = "0";
     const fees = BigInt(r.view.quote.networkFees?.lamports ?? "0");
-    hold.futurePurchase = String(fees > APPROVAL_FEE_LAMPORTS ? (fees - APPROVAL_FEE_LAMPORTS) / 4n : 0n);
+    const moderation = BigInt(r.view.quote.moderationFee?.lamports ?? APPROVAL_FEE_LAMPORTS);
+    hold.futurePurchase = String(fees > moderation ? (fees - moderation) / 4n : 0n);
   }
 }
 
@@ -78,7 +81,8 @@ export async function withPurchaseStep<T>(
   maximumFee: bigint,
   send: () => Promise<T>,
 ) {
-  if (!childForJob(store.state, job)) return send();
+  const dispatch = () => withFeeLimit(maximumFee, step === "attest" ? APPROVAL_FEE_LAMPORTS : BASE_FEE_LAMPORTS, send);
+  if (!childForJob(store.state, job)) return dispatch();
   await reconcilePurchaseSends(store, chain, job);
   const check = () => {
     const r = childForJob(store.state, job)!;
@@ -86,7 +90,8 @@ export async function withPurchaseStep<T>(
     if (attempts.some((a) => !a.outcome || a.outcome === "landed"))
       throw new WalletError("NETWORK", "The supplier purchase is awaiting its original receipt.");
     const fees = BigInt(r.view.quote.networkFees?.lamports ?? "0");
-    const approved = step === "attest" ? APPROVAL_FEE_LAMPORTS : (fees - APPROVAL_FEE_LAMPORTS) / 4n;
+    const moderation = BigInt(r.view.quote.moderationFee?.lamports ?? APPROVAL_FEE_LAMPORTS);
+    const approved = step === "attest" ? moderation : (fees - moderation) / 4n;
     if (maximumFee > approved || attempts.some((a) => BigInt(a.fee ?? "0") > 0n))
       throw new WalletError(
         "NOT_ALLOWED",
@@ -107,7 +112,7 @@ export async function withPurchaseStep<T>(
         },
         confirmed() {},
       },
-      send,
+      dispatch,
     );
   } finally {
     await reconcilePurchaseSends(store, chain, job);

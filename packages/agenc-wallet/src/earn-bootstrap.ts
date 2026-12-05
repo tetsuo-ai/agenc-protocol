@@ -43,7 +43,7 @@ export interface Bootstrap {
     artifactBaseUrl?: string | null;
     artifactUploadUrl?: string | null;
   };
-  /** Priority fee in micro-lamports per compute unit. */
+  /** Optional minimum price in micro-lamports per compute unit, subject to the transaction cap. */
   computeUnitPrice?: string;
   /**
    * The person's own Solana RPC endpoint. It often carries an API key, so a

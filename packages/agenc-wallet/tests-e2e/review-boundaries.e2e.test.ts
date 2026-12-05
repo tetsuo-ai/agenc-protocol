@@ -44,6 +44,16 @@ it("refuses a cancel clicked after delivery and reads current terms while histor
   expect(await world.wallet.reviewRecord(job.id)).toMatchObject({ termsAvailable: true, historyAvailable: false });
 }, 15000);
 
+it("shows the maximum priority fee inside a buyer decision quote", async () => {
+  let maximum = 5_000n;
+  world = await startWorld({ chain: base => ({ ...base, get transferFeeLamports() { return maximum; } }) });
+  const job = await hire((await buyer()).id);
+  await world.sandbox.workOnce();
+  maximum = 55_000n;
+  const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  expect(quote).toMatchObject({ canPay: true, fee: { lamports: "55000" }, maximumPriorityFee: { lamports: "50000" } });
+});
+
 it("reports public evidence and an unsent rejection after the balance drops", async () => {
   world = await startWorld({ services: (services, sandbox) => ({ ...services,
     async postChangeRequest(envelope, signer) {

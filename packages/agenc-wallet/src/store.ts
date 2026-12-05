@@ -230,7 +230,7 @@ export interface JobRecord {
   /** Costs and expiry of the exact quote authorized for this job. */
   ownerApproved?: boolean;
   approvalId?: string;
-  approvedCosts?: { rentTerms?: string; networkFees?: string; cancellationRent?: string; total: string; kept: string; protocolFeeBps: number; expiresAt: number };
+  approvedCosts?: { moderationFee?: string; rentTerms?: string; networkFees?: string; cancellationRent?: string; total: string; kept: string; protocolFeeBps: number; expiresAt: number };
   revisionDeadlines?: Record<string, number>;
   reviewDraft?: import("./client/reviews.js").ReviewDraft;
   id: string;
@@ -411,6 +411,7 @@ export interface ApprovalRecord {
   entryRentLamports?: string;
   workerRecordLamports?: string;
   contestRegistration?: ContestRegistration;
+  moderationFee?: string;
   networkFees?: string;
   retainedRent?: string;
   cancellationRent?: string;

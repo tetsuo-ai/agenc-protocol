@@ -16,11 +16,14 @@
 // one of this wallet's keys, so nothing in it is taken on trust. It is read
 // back byte for byte and compared with what this wallet asked for, and
 // anything else is refused. What a key can lose by signing a transaction that
-// passes is the record's deposit plus the fee of two signatures.
+// passes is the record's deposit, two signature fees and the verified priority fee.
 import {
+  decompileTransactionMessage,
   getCompiledTransactionMessageDecoder,
   getCompiledTransactionMessageEncoder,
   getTransactionDecoder,
+  getPublicKeyFromAddress,
+  verifySignature,
   partiallySignTransaction,
   type Address,
   type KeyPairSigner,
@@ -39,18 +42,44 @@ import {
   getRecordTaskModerationInstructionDataDecoder,
   getTaskModerationSize,
 } from "@tetsuo-ai/marketplace-sdk";
-import { BASE_FEE_LAMPORTS } from "./network-fee.js";
+import { COMPUTE_MARGIN_PERCENT, MAX_PRIORITY_FEE_LAMPORTS, feeQuote, priorityAllowance, priorityFee, withFeeLimit, wireBudget } from "./priority-fee.js";
+import { APPROVAL_FEE_LAMPORTS } from "./network-fee.js";
 import { SYSTEM_PROGRAM_ADDRESS, type Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
-import type { ApprovalPayment } from "./services.js";
+import type { ApprovalPayment, MarketServices, ModerationBudgetRequest } from "./services.js";
 
 /** What an approval is for: a job's request, or a service's description. */
 export type ApprovalTarget =
   | { kind: "task"; task: Address; hash: Uint8Array }
   | { kind: "listing"; listing: Address; hash: Uint8Array };
 
-/** The fee of the approval's transaction: the payer's signature and the approver's. */
-export const APPROVAL_FEE_LAMPORTS = 2n * BASE_FEE_LAMPORTS;
+function moderationRecord(target: ApprovalTarget, moderator: Address) {
+  return target.kind === "task"
+    ? findTaskModerationPda({ task: target.task, jobSpecHash: target.hash, moderator })
+    : findListingModerationPda({ listing: target.listing, jobSpecHash: target.hash, moderator });
+}
+
+/** Pin the sample before the moderator builds and signs. The wallet verifies
+ * its response against the same sample and its own simulation of the body. */
+export async function quoteModerationBudget(chain: Chain, services: MarketServices, payer: Address, target: ApprovalTarget, maximumFee = approvalFeeLimit(chain)) {
+  if (!chain.unitPriceFor) return undefined;
+  const [moderator] = await services.trustedModerators();
+  if (!moderator) return undefined;
+  const [record] = await moderationRecord(target, moderator);
+  const prices = new Map<string, bigint>();
+  const price = await feeQuote.run({ prices }, () => chain.unitPriceFor!([payer, moderator, record]));
+  // Even a single requested unit cannot spend more than the wallet cap.
+  const largestBid = MAX_PRIORITY_FEE_LAMPORTS * 1_000_000n;
+  const request: ModerationBudgetRequest = { computeUnitPriceMicroLamports: String(price < largestBid ? price : largestBid),
+    marginPercent: COMPUTE_MARGIN_PERCENT, maxPriorityFeeLamports: String(priorityAllowance(maximumFee, APPROVAL_FEE_LAMPORTS)) };
+  return { request, prices };
+}
+
+export { APPROVAL_FEE_LAMPORTS } from "./network-fee.js";
+
+export function approvalFeeLimit(chain: Chain): bigint {
+  return APPROVAL_FEE_LAMPORTS + (chain.computeBudgetFor ? MAX_PRIORITY_FEE_LAMPORTS : 0n);
+}
 
 /** The largest transaction the network carries. */
 const MAX_TRANSACTION_BYTES = 1232;
@@ -70,7 +99,7 @@ export function approvalDeposit(chain: Chain, kind: ApprovalTarget["kind"]): Pro
 
 /** Everything one approval costs the wallet that asks for it. */
 export async function approvalCost(chain: Chain, kind: ApprovalTarget["kind"]): Promise<bigint> {
-  return (await approvalDeposit(chain, kind)) + APPROVAL_FEE_LAMPORTS;
+  return (await approvalDeposit(chain, kind)) + approvalFeeLimit(chain);
 }
 
 function refuse(why: string): never {
@@ -98,6 +127,7 @@ export interface CheckedApproval {
    * itself and gets the deposit back when the job is tidied.
    */
   depositLamports: bigint;
+  feeLamports: bigint;
 }
 
 /**
@@ -113,8 +143,8 @@ export interface CheckedApproval {
  *    for this target and this hash, in which `payer` is named once, as the
  *    record's rent payer.
  *
- * Nothing else may be in it: no other program, no fee bidding, no second
- * transfer. Pure: no network, nothing signed.
+ * On RPC chains the moderator must prefix the exact compute limit and price
+ * the wallet verifies before adding its signature. No other steps are admitted.
  */
 export async function checkApprovalTransaction(
   wire: Uint8Array,
@@ -123,6 +153,8 @@ export async function checkApprovalTransaction(
     moderator: Address;
     target: ApprovalTarget;
     maxDepositLamports: bigint;
+    maximumFee?: bigint;
+    computeBudgetFor?: NonNullable<Chain["computeBudgetFor"]>;
   },
 ): Promise<CheckedApproval> {
   if (wire.length === 0 || wire.length > MAX_TRANSACTION_BYTES) refuse("not the size of a transaction");
@@ -159,15 +191,22 @@ export async function checkApprovalTransaction(
   if (accounts[0] !== expected.payer) refuse("somebody else pays the fee");
   if (accounts[1] !== expected.moderator) refuse("somebody else signs the approval");
   const signers = Object.keys(transaction.signatures);
+  const moderatorSignature = transaction.signatures[expected.moderator];
   if (
     signers.length !== 2 ||
-    !(expected.payer in transaction.signatures) ||
-    transaction.signatures[expected.moderator] == null
+    transaction.signatures[expected.payer] !== null ||
+    moderatorSignature == null ||
+    !await verifySignature(await getPublicKeyFromAddress(expected.moderator), moderatorSignature, transaction.messageBytes)
   ) {
     refuse("the approver has not signed it");
   }
 
-  const instructions = message.instructions;
+  const budget = expected.computeBudgetFor ? wireBudget(transaction) : null;
+  if (expected.computeBudgetFor && !budget)
+    throw new WalletError("NOT_AVAILABLE", "The moderator must include a compute limit and priority fee in its payment.");
+  if (budget && (!budget.computeUnitLimit || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS))
+    refuse("the compute budget exceeds the approved terms");
+  const instructions = budget ? message.instructions.slice(2) : message.instructions;
   if (instructions.length !== 1 && instructions.length !== 2) refuse("the wrong number of steps");
   // A job's record is paid by its rent payer, never by a transfer.
   if (expected.target.kind === "task" && instructions.length !== 1) {
@@ -201,14 +240,7 @@ export async function checkApprovalTransaction(
   const { target, moderator } = expected;
   const [config] = await findModerationConfigPda();
   const [roster] = await findModerationAttestorPda({ attestor: moderator });
-  const [record] =
-    target.kind === "task"
-      ? await findTaskModerationPda({ task: target.task, jobSpecHash: target.hash, moderator })
-      : await findListingModerationPda({
-          listing: target.listing,
-          jobSpecHash: target.hash,
-          moderator,
-        });
+  const [record] = await moderationRecord(target, moderator);
   const subject = target.kind === "task" ? target.task : target.listing;
   const named = (approval.accountIndices ?? []).map((index) => accounts[index]);
   // The fifth place holds the approver's roster entry, or the program's own
@@ -246,7 +278,20 @@ export async function checkApprovalTransaction(
   if (!sameBytes(fields.jobSpecHash, target.hash)) refuse("the approval is for other words");
   if (fields.status !== STATUS_CLEAN) refuse("the approval does not pass the words");
 
-  return { transaction, depositLamports };
+  if (expected.computeBudgetFor && budget) {
+    // The sample requested before signing covered just the payer, moderator and record.
+    const writableEnd = accounts.length - message.header.numReadonlyNonSignerAccounts;
+    if (writableEnd !== 3 || accounts[2] !== record)
+      refuse("the payment has different writable accounts from the fee quote");
+    const body = decompileTransactionMessage(message, { lastValidBlockHeight: 0n }).instructions.slice(2);
+    const maximumFee = expected.maximumFee ?? APPROVAL_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS;
+    if (APPROVAL_FEE_LAMPORTS + priorityFee(budget) > maximumFee)
+      throw new WalletError("PRICE_CHANGED", "The moderator payment exceeds the approved fee.");
+    const wanted = await withFeeLimit(maximumFee, APPROVAL_FEE_LAMPORTS, () => expected.computeBudgetFor!(expected.payer, body));
+    if (budget.computeUnitLimit !== wanted.computeUnitLimit || budget.computeUnitPrice !== wanted.computeUnitPrice)
+      throw new WalletError("PRICE_CHANGED", "The moderator payment has a different network fee. Request a fresh payment.");
+  }
+  return { transaction, depositLamports, feeLamports: APPROVAL_FEE_LAMPORTS + (budget ? priorityFee(budget) : 0n) };
 }
 
 /**
@@ -258,18 +303,23 @@ export async function signApproval(
   payer: KeyPairSigner,
   payment: ApprovalPayment,
   target: ApprovalTarget,
+  maximumFee = approvalFeeLimit(chain),
 ): Promise<CheckedApproval> {
   const checked = await checkApprovalTransaction(payment.transaction, {
     payer: payer.address,
     moderator: payment.moderator,
     target,
     maxDepositLamports: await approvalDeposit(chain, target.kind),
+    maximumFee,
+    ...(chain.computeBudgetFor && { computeBudgetFor: chain.computeBudgetFor }),
   });
+  if (checked.feeLamports > maximumFee)
+    throw new WalletError("PRICE_CHANGED", "The moderator payment exceeds the approved fee.");
   // The record is a marketplace call: never sign one for another revision.
   await chain.assertSigningRevision?.();
   const transaction = await partiallySignTransaction([payer.keyPair], checked.transaction);
   if (Object.values(transaction.signatures).some((signature) => signature == null)) {
     refuse("it is not fully signed");
   }
-  return { transaction, depositLamports: checked.depositLamports };
+  return { ...checked, transaction };
 }

@@ -1,7 +1,7 @@
 // The check a wallet key runs before it signs an approval somebody else
 // built. Every transaction here is a real one, signed by a real approver key,
 // so each refusal below is of something the network itself would have run.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AccountRole,
   address,
@@ -19,7 +19,7 @@ import {
   verifySignature,
   type Address,
   type Blockhash,
-  type Instruction,
+  type Instruction, type RpcTransport,
   type KeyPairSigner,
   type TransactionSigner,
 } from "@solana/kit";
@@ -28,15 +28,19 @@ import {
   findModerationAttestorPda,
   getListingModerationSize,
   getTaskModerationSize,
+  getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, findTaskModerationPda,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   APPROVAL_FEE_LAMPORTS,
-  approvalCost,
+  approvalCost, approvalFeeLimit, quoteModerationBudget,
   checkApprovalTransaction,
   signApproval,
   type ApprovalTarget,
 } from "../src/approval.js";
-import { SYSTEM_PROGRAM_ADDRESS, transferInstruction, type Chain } from "../src/chain.js";
+import { createRpcChain, SYSTEM_PROGRAM_ADDRESS, transferInstruction, type Chain } from "../src/chain.js";
+import { feeQuote } from "../src/priority-fee.js";
+import { jobNetworkFees } from "../src/job-money.js";
+import type { MarketServices } from "../src/services.js";
 import { revisionRefusal } from "../src/revision.js";
 
 const fill = (byte: number): Address => getAddressDecoder().decode(new Uint8Array(32).fill(byte));
@@ -254,6 +258,90 @@ describe("an approval this wallet will sign", () => {
     expect(await approvalCost(chain, "task")).toBe(DEPOSIT + 10_000n);
     expect(await approvalCost(chain, "listing")).toBe(DEPOSIT + 10_000n);
     expect(asked).toEqual([getTaskModerationSize(), getListingModerationSize()]);
+  });
+});
+
+describe("priced moderator payments", () => {
+  const sized = { computeUnitLimit: 96_002, computeUnitPrice: 25_000n };
+  const limit = getSetComputeUnitLimitInstruction(sized.computeUnitLimit);
+  const price = getSetComputeUnitPriceInstruction(sized.computeUnitPrice);
+  const measure = vi.fn(async () => sized);
+  const priced = { ...EXPECTED, computeBudgetFor: measure };
+
+  it("requests a sample for the payer, moderator and record and reserves one priority fee per transaction", async () => {
+    const unitPriceFor = vi.fn(async () => 25_000n);
+    const chain = { unitPriceFor, computeBudgetFor: measure, transferFeeLamports: 55_000n } as unknown as Chain;
+    const services = { trustedModerators: async () => [approver.address] } as MarketServices;
+    const [record] = await findTaskModerationPda({ task: TASK, jobSpecHash: HASH, moderator: approver.address });
+    const budget = await quoteModerationBudget(chain, services, payer.address, TARGET);
+    expect(unitPriceFor).toHaveBeenCalledWith([payer.address, approver.address, record]);
+    expect(budget?.request).toEqual({ computeUnitPriceMicroLamports: "25000", maxPriorityFeeLamports: "50000", marginPercent: 20 });
+    expect(approvalFeeLimit(chain)).toBe(60_000n);
+    expect(jobNetworkFees(chain)).toBe(280_000n);
+  });
+
+  it.each(["task", "listing"] as const)("checks the %s body and both signed budget instructions", async kind => {
+    const body = kind === "task" ? [await taskApproval()] : [pay(DEPOSIT), await listingApproval()];
+    const wire = await build([limit, price, ...body]);
+    const checked = await checkApprovalTransaction(wire, { ...(kind === "task" ? EXPECTED : LISTING_EXPECTED), computeBudgetFor: measure });
+    expect(checked.feeLamports).toBe(12_401n);
+    expect(measure).toHaveBeenLastCalledWith(payer.address, body.map(ix => expect.objectContaining({ data: ix.data })));
+    expect(getTransactionEncoder().encode(checked.transaction)).toEqual(wire);
+  });
+
+  it.each([
+    { maximumFee: 60_000n, price: 25_000n, expectedFee: 12_401n },
+    { maximumFee: 10_000n, price: 0n, expectedFee: 10_000n },
+  ])("holds the moderator to the funded job fee of $maximumFee lamports", async row => {
+    const calls: string[] = [];
+    const transport: RpcTransport = async ({ payload }) => {
+      const { method, id } = payload as { method: string; id: string };
+      calls.push(method);
+      if (method === "getRecentPrioritizationFees") return { jsonrpc: "2.0", id, result: [{ slot: 1, prioritizationFee: 25_000 }] } as never;
+      if (method === "simulateTransaction") return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: { err: null, unitsConsumed: 80_001 } } } as never;
+      throw new Error("Unexpected RPC " + method);
+    };
+    const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport });
+    const budget = await quoteModerationBudget(chain, { trustedModerators: async () => [approver.address] } as MarketServices, payer.address, TARGET, row.maximumFee);
+    expect(budget!.request.maxPriorityFeeLamports).toBe(String(row.maximumFee - APPROVAL_FEE_LAMPORTS));
+    const wire = await build([limit, getSetComputeUnitPriceInstruction(row.price), await taskApproval()]);
+    const result = await feeQuote.run({ prices: budget!.prices }, () =>
+      checkApprovalTransaction(wire, { ...EXPECTED, maximumFee: row.maximumFee, computeBudgetFor: chain.computeBudgetFor! }));
+    expect(result.feeLamports).toBe(row.expectedFee);
+    expect(calls).toEqual(["getRecentPrioritizationFees", "simulateTransaction"]);
+  });
+
+  it("checks the moderator signature on the final message before sizing it", async () => {
+    const wire = await build([limit, price, await taskApproval()]);
+    // The shortvec and the empty payer signature precede the moderator signature.
+    wire[1 + 64] = wire[1 + 64]! ^ 1;
+    const measure = vi.fn();
+    expect(await refused(wire, { ...EXPECTED, computeBudgetFor: measure })).toMatch(/has not signed/);
+    expect(measure).not.toHaveBeenCalled();
+  });
+
+  it("requires the same write locks as the moderation fee sample", async () => {
+    const body = await taskApproval();
+    const accounts = body.accounts!.map((meta, index) => index === 1 ? { ...meta, role: AccountRole.WRITABLE } : meta);
+    const wire = await build([limit, price, { ...body, accounts }]);
+    const measure = vi.fn();
+    expect(await refused(wire, { ...EXPECTED, computeBudgetFor: measure })).toMatch(/different writable accounts/);
+    expect(measure).not.toHaveBeenCalled();
+  });
+
+  it("withholds unpriced, changed and over-cap payments before the payer signs", async () => {
+    const body = await taskApproval();
+    await expect(checkApprovalTransaction(await build([body]), priced)).rejects.toThrow(/must include/);
+    await expect(checkApprovalTransaction(await build([limit, getSetComputeUnitPriceInstruction(24_999n), body]), priced))
+      .rejects.toThrow(/different network fee/);
+    await expect(checkApprovalTransaction(await build([getSetComputeUnitLimitInstruction(97_000), price, body]), priced))
+      .rejects.toThrow(/different network fee/);
+    await expect(checkApprovalTransaction(await build([limit, getSetComputeUnitPriceInstruction(999_999n), body]), priced))
+      .rejects.toThrow(/cannot be trusted/);
+    await expect(checkApprovalTransaction(await build([limit, price, price, body]), priced)).rejects.toThrow(/cannot be trusted/);
+    const chain = { computeBudgetFor: measure, getMinimumBalanceForRentExemption: async () => DEPOSIT } as unknown as Chain;
+    await expect(signApproval(chain, payer, { transaction: await build([limit, price, body]), moderator: approver.address },
+      TARGET, APPROVAL_FEE_LAMPORTS)).rejects.toThrow(/exceeds the approved fee/);
   });
 });
 
