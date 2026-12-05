@@ -1,0 +1,37 @@
+{
+  "advisory": "RUSTSEC-2025-0141",
+  "source": "https://rustsec.org/advisories/RUSTSEC-2025-0141.html",
+  "previousReview": "supply-chain/reviews/2026-11-20-bincode.json",
+  "reviewedOn": "2026-12-04",
+  "expiresOn": "2027-01-03",
+  "tracking": "CARGO-MAINT-001",
+  "owners": [
+    "@7etsuo",
+    "@signerless"
+  ],
+  "package": {
+    "name": "bincode",
+    "version": "1.3.3",
+    "checksum": "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+  },
+  "lockfile": "programs/agenc-coordination/Cargo.lock",
+  "lockSha256": "1f0d76696fcb2f1fed3e8c89683f87ff925cbfcdd9ea56ee8802618325b71fcc",
+  "advisoryDbCommit": "8dd68b7c17215d78c6e099d5b13e1443128276df",
+  "finding": "RustSec still classifies bincode as unmaintained. It lists no patched version.",
+  "assessment": [
+    "The downloaded bincode 1.3.3 archive matches the program lock checksum. The default reverse dependency tree contains anchor-lang 0.32.1, solana-instruction 2.3.3 and solana-sysvar 2.3.0. The all-feature tree also contains solana-zk-sdk 2.3.13.",
+    "The program has no direct bincode dependency or API call. Its source mentions bincode in a comment on the upgradeable loader discriminant. Replacing the serializer requires compatible changes in the Anchor and Solana graph and verification of the wire format."
+  ],
+  "verificationCommands": [
+    "cargo tree --manifest-path programs/agenc-coordination/Cargo.toml --locked -i bincode@1.3.3 --depth 1",
+    "cargo tree --manifest-path programs/agenc-coordination/Cargo.toml --locked --all-features --target all -i bincode@1.3.3 --depth 1"
+  ],
+  "removalCondition": "Remove when the supported Anchor and Solana graph drops bincode 1.3.3. Recheck the locked archive and upstream migration before expiry.",
+  "auditResult": "cargo-audit 0.22.2 with no ignores found this advisory only in the program lock. With the two exact program exceptions, the program passed cargo-audit and cargo-deny 0.20.2. The fuzz and zkvm locks have no exception for this advisory.",
+  "independentLockChecks": {
+    "tools": "Official Linux x86_64 cargo-audit 0.22.2 and cargo-deny 0.20.2 archives matched the SHA-256 digests on their GitHub releases and in supply-chain/rust-policy.json.",
+    "program": "With both reviewed exceptions, cargo-audit and cargo-deny passed.",
+    "fuzz": "Both tools rejected yanked pin-project-lite 0.2.17 via the tokio dev dependency. cargo-audit reported no RustSec advisory for the yank. cargo-deny passed licenses and sources.",
+    "zkvm": "Both tools passed."
+  }
+}

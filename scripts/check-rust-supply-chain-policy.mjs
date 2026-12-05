@@ -26,16 +26,54 @@ const EXPECTED_LOCKS = [
   },
 ];
 
-const EXPECTED_EXCEPTION = {
-  id: "RUSTSEC-2025-0141",
-  kind: "unmaintained",
-  name: "bincode",
-  version: "1.3.3",
-  checksum: "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad",
-  lockfile: "programs/agenc-coordination/Cargo.lock",
-  owners: ["@7etsuo", "@signerless"],
-  tracking: "CARGO-MAINT-001",
-};
+// Every reviewed advisory exception, in policy order. Each one is bound to one
+// exact locked package. Adding, removing, reordering or redirecting one is a
+// reviewed change to this list, never a JSON-only edit.
+const EXPECTED_EXCEPTIONS = [
+  {
+    id: "RUSTSEC-2025-0141",
+    kind: "unmaintained",
+    name: "bincode",
+    version: "1.3.3",
+    checksum:
+      "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad",
+    lockfile: "programs/agenc-coordination/Cargo.lock",
+    owners: ["@7etsuo", "@signerless"],
+    tracking: "CARGO-MAINT-001",
+    maxWindowDays: 92,
+    requiresStableRust: false,
+  },
+  {
+    // The policy links the current AVX-512 review. Its host-build assessment
+    // holds only while validateStableRustBuilds passes.
+    id: "RUSTSEC-2026-0620",
+    kind: "vulnerability",
+    name: "curve25519-dalek",
+    version: "4.1.3",
+    checksum:
+      "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+    lockfile: "programs/agenc-coordination/Cargo.lock",
+    owners: ["@7etsuo", "@signerless"],
+    tracking: "CARGO-VULN-001",
+    maxWindowDays: 30,
+    requiresStableRust: true,
+  },
+];
+
+// curve25519-dalek 4.1.3 compiles its AVX-512 backend only when build.rs sees a
+// nightly rustc, and a backend cfg, AVX-512 target feature or native CPU target
+// can select vector code paths. Any of these voids the RUSTSEC-2026-0620 review.
+const UNREVIEWED_RUST_BUILD_SETTINGS = [
+  [/\+nightly\b/, "a +nightly toolchain override"],
+  [/\btoolchain:\s*["']?nightly/, "a nightly toolchain"],
+  [/\brustup\b[^\n]*\bnightly\b/, "a rustup nightly toolchain"],
+  [/\bRUSTUP_TOOLCHAIN\b[^\n]*\bnightly\b/, "RUSTUP_TOOLCHAIN set to nightly"],
+  [/curve25519_dalek_backend/, "a curve25519_dalek_backend override"],
+  [/avx512/i, "an AVX-512 target feature"],
+  [/target-cpu\s*=\s*["']?native/, "target-cpu=native"],
+];
+
+const RUST_TOOLCHAIN_FILES = new Set(["rust-toolchain", "rust-toolchain.toml"]);
 
 const EXPECTED_TOOLS = {
   cargoAudit: {
@@ -173,7 +211,7 @@ function parseIsoDay(value, label) {
   return milliseconds / 86_400_000;
 }
 
-function findCargoLocks(root) {
+function findRepositoryFiles(root, matches) {
   const found = [];
   const visit = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -181,15 +219,72 @@ function findCargoLocks(root) {
         if (!SKIPPED_DIRECTORIES.has(entry.name)) {
           visit(resolve(directory, entry.name));
         }
-      } else if (entry.isFile() && entry.name === "Cargo.lock") {
-        found.push(
-          normalizePath(relative(root, resolve(directory, entry.name))),
+      } else if (entry.isFile()) {
+        const path = normalizePath(
+          relative(root, resolve(directory, entry.name)),
         );
+        if (matches(path, entry.name)) found.push(path);
       }
     }
   };
   visit(root);
   return found.sort();
+}
+
+function findCargoLocks(root) {
+  return findRepositoryFiles(root, (_path, name) => name === "Cargo.lock");
+}
+
+// Gathers every file that can choose the Rust toolchain, rustc flags or the
+// curve25519-dalek backend for a build in this repository.
+export function readRustBuildInputs(root = DEFAULT_ROOT) {
+  root = resolve(root);
+  const toolchainFiles = findRepositoryFiles(root, (_path, name) =>
+    RUST_TOOLCHAIN_FILES.has(name),
+  );
+  const cargoConfigFiles = findRepositoryFiles(root, (path) =>
+    /(^|\/)\.cargo\/config(\.toml)?$/.test(path),
+  );
+  const workflowFiles = findRepositoryFiles(root, (path) =>
+    /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path),
+  );
+  const read = (path) => readDocument(root, path, undefined);
+  return {
+    toolchainTexts: Object.fromEntries(
+      toolchainFiles.map((path) => [path, read(path)]),
+    ),
+    buildTexts: Object.fromEntries(
+      [...cargoConfigFiles, ...workflowFiles, "package.json"].map((path) => [
+        path,
+        read(path),
+      ]),
+    ),
+  };
+}
+
+export function validateStableRustBuilds({ toolchainTexts, buildTexts }) {
+  invariant(
+    typeof toolchainTexts?.["rust-toolchain.toml"] === "string",
+    "rust-toolchain.toml must pin the repository Rust toolchain",
+  );
+  for (const [path, text] of Object.entries(toolchainTexts)) {
+    const channel = /^\s*\[toolchain\]/m.test(text)
+      ? text.match(/^\s*channel\s*=\s*"([^"]*)"\s*$/m)?.[1]
+      : text.trim();
+    invariant(
+      /^\d+\.\d+\.\d+$/.test(channel ?? ""),
+      `${path} must pin an exact stable Rust release; found ${JSON.stringify(channel)}`,
+    );
+  }
+  for (const [path, text] of Object.entries(buildTexts)) {
+    invariant(typeof text === "string", `${path} must be text`);
+    for (const [pattern, label] of UNREVIEWED_RUST_BUILD_SETTINGS) {
+      invariant(
+        !pattern.test(text),
+        `${path} selects ${label}; the RUSTSEC-2026-0620 exception covers only stable builds without curve25519-dalek backend or AVX-512 settings`,
+      );
+    }
+  }
 }
 
 export function parseCargoLock(text, label = "Cargo.lock") {
@@ -283,7 +378,7 @@ function tomlArrayBody(sectionText, key, label) {
   invariant(false, `${label}.${key} has an unterminated array`);
 }
 
-function validateDenyConfig(denyText, exception) {
+function validateDenyConfig(denyText, exceptions) {
   invariant(typeof denyText === "string", "deny.toml must be text");
 
   const sectionInventory = [
@@ -326,39 +421,52 @@ function validateDenyConfig(denyText, exception) {
   );
   const advisoryObjects = [...advisoryIgnoreBody.matchAll(/\{([^{}]*)\}/g)];
   invariant(
-    advisoryObjects.length === 1,
-    "deny.toml must contain exactly one structured advisory ignore",
+    advisoryObjects.length === exceptions.length,
+    `deny.toml must contain exactly ${exceptions.length} structured advisory ignores, one per reviewed exception`,
   );
   invariant(
-    advisoryIgnoreBody
-      .replace(advisoryObjects[0][0], "")
+    advisoryObjects
+      .reduce((body, object) => body.replace(object[0], ""), advisoryIgnoreBody)
       .replace(/[\s,]/g, "") === "",
     "deny.toml advisory ignore array contains an unreviewed entry",
   );
-  const advisoryFields = [
-    ...advisoryObjects[0][1].matchAll(/\b([A-Za-z][\w-]*)\s*=/g),
-  ].map((match) => match[1]);
   exactArray(
-    advisoryFields.sort(),
-    ["id", "reason"],
-    "deny.toml advisory ignore fields",
+    advisoryObjects.flatMap((object) =>
+      [...object[1].matchAll(/\bid\s*=\s*"([^"]+)"/g)].map((match) => match[1]),
+    ),
+    exceptions.map((exception) => exception.id),
+    "deny.toml advisory ignores",
   );
-  const advisoryIds = [
-    ...advisoryObjects[0][1].matchAll(/\bid\s*=\s*"([^"]+)"/g),
-  ].map((match) => match[1]);
-  exactArray(advisoryIds, [exception.id], "deny.toml advisory ignores");
-  for (const token of [
-    exception.tracking,
-    `${exception.package.name} ${exception.package.version}`,
-    ...exception.owners,
-    exception.reviewedOn,
-    exception.expiresOn,
-  ]) {
-    invariant(
-      advisories.includes(token),
-      `deny.toml exception reason must include ${token}`,
+  advisoryObjects.forEach((object, index) => {
+    const exception = exceptions[index];
+    const advisoryFields = [
+      ...object[1].matchAll(/\b([A-Za-z][\w-]*)\s*=/g),
+    ].map((match) => match[1]);
+    exactArray(
+      advisoryFields.sort(),
+      ["id", "reason"],
+      "deny.toml advisory ignore fields",
     );
-  }
+    // Each entry must carry its own review scope, so one exception's owners or
+    // dates can never stand in for another's.
+    const reason = object[1].match(/\breason\s*=\s*"((?:[^"\\]|\\.)*)"/)?.[1];
+    invariant(
+      typeof reason === "string",
+      `deny.toml ${exception.id} ignore must have a reason`,
+    );
+    for (const token of [
+      exception.tracking,
+      `${exception.package.name} ${exception.package.version}`,
+      ...exception.owners,
+      exception.reviewedOn,
+      exception.expiresOn,
+    ]) {
+      invariant(
+        reason.includes(token),
+        `deny.toml ${exception.id} exception reason must include ${token}`,
+      );
+    }
+  });
 
   const licenses = section(denyText, "licenses");
   exactArray(
@@ -587,6 +695,7 @@ export function validateRustSupplyChainPolicy({
   denyText: denyOverride,
   workflowText: workflowOverride,
   lockTexts = {},
+  rustBuildInputs,
 } = {}) {
   root = resolve(root);
   invariant(
@@ -657,81 +766,94 @@ export function validateRustSupplyChainPolicy({
     "advisoryExceptions must be an array",
   );
   invariant(
-    policy.advisoryExceptions.length === 1,
-    "exactly one advisory exception is permitted; broadening requires a new reviewed policy design",
+    policy.advisoryExceptions.length === EXPECTED_EXCEPTIONS.length,
+    `policy must list exactly the ${EXPECTED_EXCEPTIONS.length} reviewed advisory exceptions (${EXPECTED_EXCEPTIONS.map((item) => item.id).join(", ")}); adding, removing or broadening one requires a new reviewed policy design`,
   );
-  const exception = policy.advisoryExceptions[0];
-  exactKeys(
-    exception,
-    [
-      "id",
-      "kind",
-      "package",
-      "lockfile",
-      "owners",
-      "tracking",
-      "reviewedOn",
-      "expiresOn",
-      "reason",
-      "remediation",
-    ],
-    "advisoryExceptions[0]",
-  );
-  exactKeys(
-    exception.package,
-    ["name", "version", "checksum"],
-    "advisoryExceptions[0].package",
-  );
-  for (const key of ["id", "kind", "lockfile", "tracking"]) {
-    invariant(
-      exception[key] === EXPECTED_EXCEPTION[key],
-      `${key} cannot be broadened or redirected`,
-    );
-  }
-  for (const key of ["name", "version", "checksum"]) {
-    invariant(
-      exception.package[key] === EXPECTED_EXCEPTION[key],
-      `exception package ${key} must remain exact`,
-    );
-  }
-  exactArray(exception.owners, EXPECTED_EXCEPTION.owners, "exception owners");
   const codeowners = readDocument(root, ".github/CODEOWNERS", undefined);
-  for (const owner of exception.owners) {
-    invariant(
-      codeowners.split(/\r?\n/).some((line) => line.includes(owner)),
-      `exception owner ${owner} must remain assigned in .github/CODEOWNERS`,
-    );
-  }
-  invariant(
-    typeof exception.reason === "string" && exception.reason.length >= 60,
-    "exception reason is incomplete",
-  );
-  invariant(
-    typeof exception.remediation === "string" &&
-      exception.remediation.includes("Remove this exception"),
-    "exception remediation must require removal",
-  );
-
-  const reviewedDay = parseIsoDay(exception.reviewedOn, "exception reviewedOn");
-  const expiresDay = parseIsoDay(exception.expiresOn, "exception expiresOn");
   const today =
     Date.parse(`${now.toISOString().slice(0, 10)}T00:00:00Z`) / 86_400_000;
-  invariant(
-    reviewedDay <= today,
-    "exception review date cannot be in the future",
-  );
-  invariant(
-    expiresDay > reviewedDay,
-    "exception expiry must follow its review date",
-  );
-  invariant(
-    expiresDay - reviewedDay <= 92,
-    "exception review window cannot exceed 92 days",
-  );
-  invariant(
-    today < expiresDay,
-    `exception expired on ${exception.expiresOn}; remove it or complete and record a new review`,
-  );
+  policy.advisoryExceptions.forEach((exception, index) => {
+    const expected = EXPECTED_EXCEPTIONS[index];
+    const label = `advisoryExceptions[${index}]`;
+    exactKeys(
+      exception,
+      [
+        "id",
+        "kind",
+        "package",
+        "lockfile",
+        "owners",
+        "tracking",
+        "reviewedOn",
+        "expiresOn",
+        "reason",
+        "remediation",
+      ],
+      label,
+    );
+    exactKeys(
+      exception.package,
+      ["name", "version", "checksum"],
+      `${label}.package`,
+    );
+    for (const key of ["id", "kind", "lockfile", "tracking"]) {
+      invariant(
+        exception[key] === expected[key],
+        `${label}.${key} cannot be broadened or redirected`,
+      );
+    }
+    for (const key of ["name", "version", "checksum"]) {
+      invariant(
+        exception.package[key] === expected[key],
+        `${expected.id} exception package ${key} must remain exact`,
+      );
+    }
+    exactArray(
+      exception.owners,
+      expected.owners,
+      `${expected.id} exception owners`,
+    );
+    for (const owner of exception.owners) {
+      invariant(
+        codeowners.split(/\r?\n/).some((line) => line.includes(owner)),
+        `exception owner ${owner} must remain assigned in .github/CODEOWNERS`,
+      );
+    }
+    invariant(
+      typeof exception.reason === "string" && exception.reason.length >= 60,
+      `${expected.id} exception reason is incomplete`,
+    );
+    invariant(
+      typeof exception.remediation === "string" &&
+        exception.remediation.includes("Remove this exception"),
+      `${expected.id} exception remediation must require removal`,
+    );
+
+    const reviewedDay = parseIsoDay(
+      exception.reviewedOn,
+      `${expected.id} exception reviewedOn`,
+    );
+    const expiresDay = parseIsoDay(
+      exception.expiresOn,
+      `${expected.id} exception expiresOn`,
+    );
+    invariant(
+      reviewedDay <= today,
+      `${expected.id} exception review date cannot be in the future`,
+    );
+    invariant(
+      expiresDay > reviewedDay,
+      `${expected.id} exception expiry must follow its review date`,
+    );
+    invariant(
+      expiresDay - reviewedDay <= expected.maxWindowDays,
+      `${expected.id} exception review window cannot exceed ${expected.maxWindowDays} days`,
+    );
+    invariant(
+      today < expiresDay,
+      `${expected.id} exception expired on ${exception.expiresOn}; remove it or complete and record a new review`,
+    );
+  });
 
   for (const entry of policy.locks) {
     const expectedIgnores = policy.advisoryExceptions
@@ -768,42 +890,49 @@ export function validateRustSupplyChainPolicy({
     }
   }
 
-  const bincodeOccurrences = [];
-  for (const [lockfile, packages] of packagesByLock) {
-    for (const item of packages.filter(
-      (candidate) => candidate.name === EXPECTED_EXCEPTION.name,
-    )) {
-      bincodeOccurrences.push({ lockfile, ...item });
+  for (const exception of policy.advisoryExceptions) {
+    const { name, version, checksum } = exception.package;
+    const occurrences = [];
+    for (const [lockfile, packages] of packagesByLock) {
+      for (const item of packages.filter(
+        (candidate) => candidate.name === name,
+      )) {
+        occurrences.push({ lockfile, ...item });
+      }
     }
+    invariant(
+      occurrences.length > 0,
+      `${name} no longer appears in any covered lockfile; remove ${exception.id} instead of retaining a stale exception`,
+    );
+    invariant(
+      occurrences.length === 1,
+      `${name} exception scope broadened to more than one locked package`,
+    );
+    const [locked] = occurrences;
+    invariant(
+      locked.lockfile === exception.lockfile,
+      `${name} moved outside the reviewed lockfile scope`,
+    );
+    invariant(
+      locked.version === version,
+      `locked ${name} version differs from the reviewed exact version`,
+    );
+    invariant(
+      locked.checksum === checksum,
+      `locked ${name} checksum differs from the reviewed artifact`,
+    );
+    invariant(
+      locked.source === ALLOWED_REGISTRY,
+      `locked ${name} source differs from the reviewed registry`,
+    );
   }
-  invariant(
-    bincodeOccurrences.length > 0,
-    "bincode no longer appears in any covered lockfile; remove RUSTSEC-2025-0141 instead of retaining a stale exception",
-  );
-  invariant(
-    bincodeOccurrences.length === 1,
-    "bincode exception scope broadened to more than one locked package",
-  );
-  const lockedBincode = bincodeOccurrences[0];
-  invariant(
-    lockedBincode.lockfile === exception.lockfile,
-    "bincode moved outside the reviewed lockfile scope",
-  );
-  invariant(
-    lockedBincode.version === exception.package.version,
-    "locked bincode version differs from the reviewed exact version",
-  );
-  invariant(
-    lockedBincode.checksum === exception.package.checksum,
-    "locked bincode checksum differs from the reviewed artifact",
-  );
-  invariant(
-    lockedBincode.source === ALLOWED_REGISTRY,
-    "locked bincode source differs from the reviewed registry",
-  );
+
+  if (EXPECTED_EXCEPTIONS.some((item) => item.requiresStableRust)) {
+    validateStableRustBuilds(rustBuildInputs ?? readRustBuildInputs(root));
+  }
 
   const denyText = readDocument(root, policy.denyConfig, denyOverride);
-  validateDenyConfig(denyText, exception);
+  validateDenyConfig(denyText, policy.advisoryExceptions);
   const workflowText = readDocument(root, policy.workflow, workflowOverride);
   validateWorkflow(workflowText, policy);
 
@@ -877,7 +1006,7 @@ export function runPinnedTools(policy, { root = DEFAULT_ROOT } = {}) {
         "--deny",
         "warnings",
         // A shared allowlist spans three independent graphs, so some licenses
-        // and the one scoped advisory are intentionally absent in a given run.
+        // and the scoped advisories are intentionally absent in a given run.
         // The metadata validator independently rejects stale/broadened entries.
         "--allow",
         "license-not-encountered",
