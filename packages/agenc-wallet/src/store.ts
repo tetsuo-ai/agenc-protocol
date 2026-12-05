@@ -9,7 +9,8 @@ import type { JobTerms } from "./client/types.js";
 // service, which task address, what price) is written BEFORE any transaction
 // is sent, so after a restart the service can look at the chain and finish or
 // fail the job instead of guessing.
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import type {
   ActivityKind,
@@ -599,61 +600,58 @@ function processIsAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
-/** Folders this process already has open (a pid check cannot see those). */
-const heldHere = new Set<string>();
+function busy(): WalletError {
+  return new WalletError("BUSY", "The wallet is already open in another program on this computer.");
+}
 
-/** Take the one-service-per-folder lock. Returns the release function. */
+/** Keep SQLite's OS file lock until close. Never unlink the database inode. */
+export function acquireDirectoryLock(directory: string, name: string): () => void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(path.join(directory, name));
+  try {
+    db.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+  } catch (error) {
+    db.close();
+    if ((error as { errcode?: number }).errcode === 5) throw busy();
+    throw error;
+  }
+  return () => db.close();
+}
+
+/** Also publish a complete PID for older services that only know service.lock. */
 export function acquireServiceLock(directory: string): () => void {
   const file = path.join(directory, "service.lock");
-  if (heldHere.has(file)) {
-    throw new WalletError(
-      "BUSY",
-      "The wallet is already open in another program on this computer.",
-    );
-  }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(file, "wx", 0o600);
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      let released = false;
-      heldHere.add(file);
-      return () => {
-        if (released) return;
-        released = true;
-        heldHere.delete(file);
-        try {
-          unlinkSync(file);
-        } catch {
-          // Already removed.
-        }
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let owner = Number.NaN;
-      try {
-        owner = Number(readFileSync(file, "utf8").trim());
-      } catch {
-        // Unreadable lock: treat as stale below.
-      }
-      if (Number.isSafeInteger(owner) && owner > 0 && owner !== process.pid && processIsAlive(owner)) {
-        throw new WalletError(
-          "BUSY",
-          "The wallet is already open in another program on this computer.",
-        );
-      }
-      try {
-        unlinkSync(file);
-      } catch {
-        // Lost a race with another starter; the retry settles it.
-      }
+  const checkOwner = (): void => {
+    const text = readFileSync(file, "utf8").trim();
+    const pid = Number(text);
+    if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(pid) || processIsAlive(pid)) throw busy();
+  };
+  const release = acquireDirectoryLock(directory, "service-lock.sqlite");
+  try {
+    if (existsSync(file)) {
+      checkOwner();
+      unlinkSync(file);
     }
+    writePrivateFileAtomic(file, String(process.pid), "create");
+  } catch (error) {
+    release();
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw busy();
+    throw error;
   }
-  throw new WalletError("BUSY", "The wallet is already open in another program on this computer.");
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      unlinkSync(file);
+    } finally {
+      release();
+    }
+  };
 }
 
 export class StateStore {

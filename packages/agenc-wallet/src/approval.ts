@@ -195,10 +195,14 @@ export async function checkApprovalTransaction(
   if (
     signers.length !== 2 ||
     transaction.signatures[expected.payer] !== null ||
-    moderatorSignature == null ||
-    !await verifySignature(await getPublicKeyFromAddress(expected.moderator), moderatorSignature, transaction.messageBytes)
+    moderatorSignature == null
   ) {
     refuse("the approver has not signed it");
+  }
+
+  const moderatorKey = await getPublicKeyFromAddress(expected.moderator);
+  if (!(await verifySignature(moderatorKey, moderatorSignature!, transaction.messageBytes))) {
+    refuse("the approver signature is invalid");
   }
 
   const budget = expected.computeBudgetFor ? wireBudget(transaction) : null;

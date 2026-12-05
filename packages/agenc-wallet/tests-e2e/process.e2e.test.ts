@@ -67,6 +67,46 @@ describe("the wallet service process", () => {
     child = null;
   }, 60_000);
 
+  it("keeps the winning receiving address after simultaneous first starts", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wallet-starts-"));
+    const start = (secret: string) => {
+      const service = spawn(process.execPath, ["--import", "tsx", cli, "serve", "--data-dir", dir, "--network", "sandbox"],
+        { stdio: ["pipe", "pipe", "pipe"] });
+      const stopped = exited(service);
+      service.stderr.resume();
+      const ready = new Promise<string | null>((resolve, reject) => {
+        let buffered = "";
+        service.stdout.on("data", (chunk: Buffer) => {
+          buffered += chunk.toString();
+          if (buffered.includes("\n")) resolve(JSON.parse(buffered.split("\n")[0]!).mainAddress);
+        });
+        service.once("error", reject);
+        void stopped.then(() => resolve(null));
+      });
+      service.stdin.write(JSON.stringify({ unlockSecret: secret, ownerToken: randomBytes(32).toString("hex") }) + "\n");
+      return { secret, ready, stopped, service };
+    };
+    const close = async (runs: ReturnType<typeof start>[]) => {
+      for (const { service } of runs) service.stdin.end();
+      await Promise.all(runs.map(run => run.stopped));
+    };
+    const runs = [start(randomBytes(32).toString("base64")), start(randomBytes(32).toString("base64"))];
+    let addresses;
+    try {
+      addresses = await Promise.all(runs.map(run => run.ready));
+      expect(addresses.filter(Boolean)).toHaveLength(1);
+    } finally {
+      await close(runs);
+    }
+    const winner = addresses.findIndex(value => value !== null);
+    const reopened = start(runs[winner]!.secret);
+    try {
+      expect(await reopened.ready).toEqual(addresses[winner]);
+    } finally {
+      await close([reopened]);
+    }
+  }, 60_000);
+
   it("refuses to start without a wallet when nothing arrives on stdin", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "agenc-wallet-proc-"));
     const started = spawn(

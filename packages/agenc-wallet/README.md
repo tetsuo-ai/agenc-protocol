@@ -261,11 +261,18 @@ turns away anyone who asks too fast, so the wallet paces itself on it (about
 four requests a second) and waits out a "too many requests" instead of
 failing. A dedicated RPC is not paced and is noticeably quicker.
 
-`init` writes `bootstrap.json` with a fresh unlock secret and owner
-credential. Whoever holds that file and the wallet folder holds the money.
-A desktop host should not use it: start `serve` as a child process, keep the
-unlock secret in the OS keychain, and write one JSON line to the child's
-stdin:
+`init` saves the standalone unlock secret in the OS credential store. On Linux it
+requires a persistent Secret Service. Each start generates a new owner credential.
+The first standalone `init`, `serve`, or `restore` after an upgrade migrates a private
+`bootstrap.json`. It removes the file after it reads back the saved credential.
+Earlier copies of that file still contain the old unlock secret.
+
+A Desktop host keeps its unlock secret in its own credential store. For a new
+background wallet it first spawns `provision --data-dir <dir> --network <name>`
+and sends one JSON line containing `unlockSecret` on the child's private stdin.
+After a successful exit it can start `serve --unlock-socket`. The unlock socket
+only opens an existing vault. A foreground host starts `serve` directly and
+writes this line to its child’s stdin:
 
 ```json
 {"unlockSecret":"<base64, 32+ random bytes>","ownerToken":"<32+ characters>"}

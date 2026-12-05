@@ -18,17 +18,18 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   existsSync,
+  fchmodSync,
   fsyncSync,
   lstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   unlinkSync,
-  writeSync,
+  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import {
@@ -102,7 +103,7 @@ function assertKeyId(id: string): void {
 }
 
 /** Write a private file so a crash never leaves a half-written vault. */
-export function writePrivateFileAtomic(file: string, body: string): void {
+export function writePrivateFileAtomic(file: string, body: string, mode: "replace" | "create" = "replace"): void {
   const directory = path.dirname(file);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(
@@ -111,22 +112,27 @@ export function writePrivateFileAtomic(file: string, body: string): void {
   );
   const fd = openSync(temporary, "wx", 0o600);
   try {
-    writeSync(fd, body);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(temporary, file);
-  } catch (error) {
     try {
-      unlinkSync(temporary);
-    } catch {
-      // The temporary file is already gone.
+      if (process.platform !== "win32") fchmodSync(fd, 0o600);
+      writeFileSync(fd, body);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    throw error;
+    // A hard link publishes the complete inode only if the name is free.
+    if (mode === "create") linkSync(temporary, file);
+    else renameSync(temporary, file);
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
   }
-  if (process.platform !== "win32") chmodSync(file, 0o600);
+  if (mode === "create" && process.platform !== "win32") {
+    const dir = openSync(directory, "r");
+    try {
+      fsyncSync(dir);
+    } finally {
+      closeSync(dir);
+    }
+  }
 }
 
 /** Read a private file, refusing symlinks and files other users can read. */
@@ -205,7 +211,7 @@ export class KeyVault {
         keys: {},
       };
       const vault = new KeyVault(options.file, key, data);
-      vault.#save();
+      vault.#save("create");
       return vault;
     }
 
@@ -247,8 +253,8 @@ export class KeyVault {
     return new KeyVault(options.file, key, parsed);
   }
 
-  #save(): void {
-    writePrivateFileAtomic(this.#file, `${JSON.stringify(this.#data, null, 2)}\n`);
+  #save(mode: "create" | "replace" = "replace"): void {
+    writePrivateFileAtomic(this.#file, `${JSON.stringify(this.#data, null, 2)}\n`, mode);
   }
 
   has(id: string): boolean {

@@ -316,7 +316,7 @@ describe("priced moderator payments", () => {
     // The shortvec and the empty payer signature precede the moderator signature.
     wire[1 + 64] = wire[1 + 64]! ^ 1;
     const measure = vi.fn();
-    expect(await refused(wire, { ...EXPECTED, computeBudgetFor: measure })).toMatch(/has not signed/);
+    expect(await refused(wire, { ...EXPECTED, computeBudgetFor: measure })).toMatch(/approver signature is invalid/);
     expect(measure).not.toHaveBeenCalled();
   });
 
@@ -529,6 +529,17 @@ describe("an approval this wallet refuses to sign", () => {
     expect(await refused(await honest(), { ...EXPECTED, payer: approver.address })).toMatch(
       /the payer is the approver/,
     );
+  });
+
+  it("checks the moderator signature before using the payer key", async () => {
+    const wire = await honest();
+    // Two 64-byte signature slots follow the compact signature count.
+    wire[65] = wire[65]! ^ 1;
+    expect(await refused(wire)).toMatch(/approver signature is invalid/);
+    const unusedPayer: KeyPairSigner = { ...payer, get keyPair(): never { throw new Error("payer used"); } };
+    const chain = { getMinimumBalanceForRentExemption: async () => DEPOSIT } as unknown as Chain;
+    await expect(signApproval(chain, unusedPayer,
+      { transaction: wire, moderator: approver.address }, TARGET)).rejects.toMatchObject({ code: "NETWORK" });
   });
 
   it("was not signed by the approver", async () => {

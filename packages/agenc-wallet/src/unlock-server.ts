@@ -8,7 +8,13 @@ import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readF
 import { createServer, type Socket } from "node:net";
 import path from "node:path";
 import { MAX_UNLOCK_LINE_BYTES, unlockOpenProof, unlockProof, unlockServerProof } from "./client/unlock.js";
+import { acquireDirectoryLock } from "./store.js";
 import { WalletError } from "./errors.js";
+
+const MAX_UNLOCK_CONNECTIONS = 16;
+const MAX_REQUESTS_PER_CONNECTION = 2;
+const MAX_PENDING_REQUESTS = MAX_UNLOCK_CONNECTIONS * MAX_REQUESTS_PER_CONNECTION;
+const UNLOCK_DEADLINE_MS = 30_000;
 
 /** What an open service tells a host that proved it holds the secret. */
 export interface OpenWallet {
@@ -23,7 +29,7 @@ export interface UnlockServer {
 }
 
 /** Refuse a socket folder anyone else could reach into. */
-function preparePrivateSocket(socketPath: string): void {
+function preparePrivateSocket(socketPath: string): () => void {
   if (!path.isAbsolute(socketPath)) {
     throw new WalletError("INTERNAL", "The unlock socket needs an absolute path.");
   }
@@ -41,11 +47,19 @@ function preparePrivateSocket(socketPath: string): void {
       "The unlock socket's folder must be private to you. Fix its permissions first.",
     );
   }
-  if (existsSync(socketPath)) {
-    if (!lstatSync(socketPath).isSocket()) {
-      throw new WalletError("INTERNAL", "Something else is in the way of the unlock socket.");
+  // Keep another locked service from unlinking a listener that is still in use.
+  const release = acquireDirectoryLock(directory, path.basename(socketPath) + ".lock.sqlite");
+  try {
+    if (existsSync(socketPath)) {
+      if (!lstatSync(socketPath).isSocket()) {
+        throw new WalletError("INTERNAL", "Something else is in the way of the unlock socket.");
+      }
+      unlinkSync(socketPath);
     }
-    unlinkSync(socketPath);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
   }
 }
 
@@ -100,28 +114,37 @@ export async function listenForUnlock(options: {
   /** Prove this key file (`loadUnlockServerKey`) to every host that asks. Needed on Windows. */
   serverKeyFile?: string;
 }): Promise<UnlockServer> {
-  if (process.platform !== "win32") preparePrivateSocket(options.socketPath);
-  const serverKey = options.serverKeyFile === undefined ? null : loadUnlockServerKey(options.serverKeyFile);
+  let serverKey: Buffer | null = null;
   let unlocking: Promise<void> | null = null;
   const sockets = new Set<Socket>();
+  let pending = 0;
+  let closing = false;
 
   const serveConnection = (socket: Socket): void => {
     sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
+    const deadline = setTimeout(() => socket.destroy(), UNLOCK_DEADLINE_MS);
+    socket.on("close", () => {
+      clearTimeout(deadline);
+      sockets.delete(socket);
+    });
     socket.on("error", () => socket.destroy());
     socket.setEncoding("utf8");
     // One value per connection, and it answers one proof only.
     let nonce: string | null = null;
     let clientNonce: string | null = null;
     let buffered = "";
+    let received = 0;
+    let finished = false;
     const reply = (message: unknown): void => {
       socket.write(`${JSON.stringify(message)}\n`);
     };
     const refuse = (error: string): void => {
+      finished = true;
       reply({ ok: false, error });
       socket.end();
     };
     const onLine = async (line: string): Promise<void> => {
+      if (finished || closing || socket.destroyed) return;
       let message: { type?: unknown; startup?: unknown; mac?: unknown; nonce?: unknown };
       try {
         message = JSON.parse(line) as typeof message;
@@ -142,6 +165,7 @@ export async function listenForUnlock(options: {
         }
         return;
       }
+      finished = true;
       if (message.type === "unlock") {
         if (options.opened() !== null) {
           refuse("This wallet is already open. Prove the secret instead.");
@@ -149,7 +173,10 @@ export async function listenForUnlock(options: {
         }
         // Several hosts can be waiting here: each looks again after every
         // attempt it waited for, so only one of them goes next.
-        while (unlocking !== null) await unlocking.catch(() => undefined);
+        while (unlocking !== null) {
+          await unlocking.catch(() => undefined);
+          if (closing || socket.destroyed) return;
+        }
         if (options.opened() !== null) {
           refuse("This wallet is already open. Prove the secret instead.");
           return;
@@ -204,19 +231,28 @@ export async function listenForUnlock(options: {
     let queue: Promise<void> = Promise.resolve();
     socket.on("data", (chunk: string) => {
       buffered += chunk;
-      if (buffered.length > MAX_UNLOCK_LINE_BYTES) {
+      if (Buffer.byteLength(buffered) > MAX_UNLOCK_LINE_BYTES) {
         socket.destroy();
         return;
       }
       let newline = buffered.indexOf("\n");
       while (newline !== -1) {
+        // One hello and one terminal request. Count work until it settles,
+        // including requests from callers that have already disconnected.
+        received += 1;
+        if (received > MAX_REQUESTS_PER_CONNECTION || pending >= MAX_PENDING_REQUESTS) {
+          socket.destroy();
+          return;
+        }
+        pending += 1;
         const line = buffered.slice(0, newline);
         buffered = buffered.slice(newline + 1);
         queue = queue
           .then(() => onLine(line))
           .catch(() => {
             socket.destroy();
-          });
+          })
+          .finally(() => { pending -= 1; });
         newline = buffered.indexOf("\n");
       }
     });
@@ -224,13 +260,23 @@ export async function listenForUnlock(options: {
 
   // On Windows this is Node's own named pipe (`client/windows-pipe.ts`).
   const server = createServer(serveConnection);
-  await listenLocal(server, options.socketPath);
-  return {
-    socketPath: options.socketPath,
-    close: () =>
-      new Promise<void>((done) => {
-        for (const socket of sockets) socket.destroy();
-        server.close(() => done());
-      }),
+  server.maxConnections = MAX_UNLOCK_CONNECTIONS;
+  const release = process.platform === "win32" ? undefined : preparePrivateSocket(options.socketPath);
+  try {
+    if (options.serverKeyFile !== undefined) serverKey = loadUnlockServerKey(options.serverKeyFile);
+    await listenLocal(server, options.socketPath);
+  } catch (error) {
+    release?.();
+    throw error;
+  }
+  let stopped: Promise<void> | undefined;
+  const stop = async () => {
+    closing = true;
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((done) => server.close(() => done()));
+    await unlocking?.catch(() => undefined);
+    serverKey?.fill(0);
+    release?.();
   };
+  return { socketPath: options.socketPath, close: () => (stopped ??= stop()) };
 }
