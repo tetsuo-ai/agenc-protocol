@@ -37,6 +37,7 @@ import {
   validateVerifierExport,
   RELEASE_NORMALIZED_SHA256,
 } from "./explorer-metadata.mjs";
+import { PINS } from "./fetch-explorer-drill-programs.mjs";
 const require = createRequire(
   new URL("../tests-integration/package.json", import.meta.url),
 );
@@ -223,7 +224,7 @@ test("OtterSec acceptance requires matching current commit, repository, both has
   ])
     assert.equal(validateOsecStatus({ ...s, ...change }), false);
 });
-function verifierTransaction() {
+function verifierTransaction(commit = RELEASE_COMMIT) {
   const string = (s) => {
     const bytes = Buffer.from(s),
       size = Buffer.alloc(4);
@@ -238,7 +239,7 @@ function verifierTransaction() {
     Buffer.from([219, 200, 88, 176, 158, 63, 253, 127]),
     string("0.5.2"),
     string(REPO_URL),
-    string(RELEASE_COMMIT),
+    string(commit),
     count,
     ...[
       "--mount-path",
@@ -284,6 +285,18 @@ const encode = (tx) =>
   tx
     .serialize({ requireAllSignatures: false, verifySignatures: false })
     .toString("base64");
+test("the drill verifies its own source commit and the production ceremony keeps its pin", () => {
+  const { commit } = PINS.agenc;
+  const args = buildVerifyPdaExportArgs({ commit });
+  assert.equal(args[args.indexOf("--commit-hash") + 1], commit);
+  const drillPacket = encode(verifierTransaction(commit));
+  validateVerifierExport(drillPacket, { commit });
+  assert.throws(() => validateVerifierExport(drillPacket), /commit/);
+  assert.throws(
+    () => validateVerifierExport(encode(verifierTransaction()), { commit }),
+    /commit/,
+  );
+});
 test("verifier export is decoded completely; wrong wire arguments, extra instructions and surplus data fail", () => {
   assert.equal(
     validateVerifierExport(encode(verifierTransaction())).verificationPda,
