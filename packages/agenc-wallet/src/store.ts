@@ -1,3 +1,4 @@
+import { prepareServiceLock } from "./legacy-service-lock.js";
 import { recordListingCreation } from "./seller-operation.js";
 import { ARCHIVE_FILE, MoneyArchive } from "./money-archive.js";
 import type { ChildHireState } from "./child-hire-store.js";
@@ -620,13 +621,7 @@ export function acquireServiceLock(directory: string): () => void {
   const release = acquireDirectoryLock(directory, "service-lock.sqlite");
   let fd: number;
   try {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      // Never retire a regular legacy PID here. Another old starter may already be replacing it.
-      if (!lstatSync(lock, { throwIfNoEntry: false })?.isDirectory()) throw busy();
-    }
+    prepareServiceLock(lock);
     // Only the SQLite owner can write inside this directory, including after a crash.
     writePrivateFileAtomic(file, String(process.pid));
     fd = openSync(file, "r");
