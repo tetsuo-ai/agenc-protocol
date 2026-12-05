@@ -161,7 +161,17 @@ export function normalizedHash(bytes) {
   while (end > 0 && bytes[end - 1] === 0) end--;
   return sha256(bytes.subarray(0, end));
 }
-export function assertDeployedRevision(snapshot, artifact) {
+const ceremonyRelease = Object.freeze({
+  deployedSlot: RELEASE_SLOT,
+  sha256: RELEASE_PAYLOAD_SHA256,
+  normalizedSha256: RELEASE_NORMALIZED_SHA256,
+  artifactSha256: RELEASE_ARTIFACT_SHA256,
+});
+export function assertDeployedRevision(
+  snapshot,
+  artifact,
+  release = ceremonyRelease,
+) {
   ensure(
     snapshot.programId === PROGRAM_ID && snapshot.programData === PROGRAM_DATA,
     "wrong program/ProgramData",
@@ -171,22 +181,22 @@ export function assertDeployedRevision(snapshot, artifact) {
     "upgrade authority changed",
   );
   ensure(
-    String(snapshot.programDataSlot) === RELEASE_SLOT,
+    String(snapshot.programDataSlot) === release.deployedSlot,
     "deployment slot changed; re-review the ceremony",
   );
   ensure(
-    sha256(snapshot.payload) === RELEASE_PAYLOAD_SHA256 &&
-      normalizedHash(snapshot.payload) === RELEASE_NORMALIZED_SHA256,
-    "live executable differs from the reviewed revision-8 build",
+    sha256(snapshot.payload) === release.sha256 &&
+      normalizedHash(snapshot.payload) === release.normalizedSha256,
+    "live executable differs from the reviewed build",
   );
   if (artifact !== undefined)
     ensure(
-      sha256(artifact) === RELEASE_ARTIFACT_SHA256 &&
+      sha256(artifact) === release.artifactSha256 &&
         Buffer.from(artifact).equals(
           snapshot.payload.subarray(0, artifact.length),
         ) &&
         snapshot.payload.subarray(artifact.length).every((b) => b === 0),
-      "rebuilt artifact does not match deployed revision 8 byte-for-byte",
+      "rebuilt artifact does not match deployed release byte-for-byte",
     );
 }
 export function canonicalSecurityAddress(program = PROGRAM_ID) {
@@ -464,6 +474,7 @@ export async function buildCanonicalSecurityTransaction(
 export function buildVerifyPdaExportArgs({
   rpc = DEFAULT_RPC,
   authority = UPGRADE_AUTHORITY_VAULT,
+  commit = RELEASE_COMMIT,
 } = {}) {
   return [
     "export-pda-tx",
@@ -473,7 +484,7 @@ export function buildVerifyPdaExportArgs({
     "--uploader",
     authority,
     "--commit-hash",
-    RELEASE_COMMIT,
+    commit,
     "--library-name",
     LIBRARY_NAME,
     "--mount-path",
@@ -508,7 +519,11 @@ export function validateOsecStatus(status) {
 }
 export function validateVerifierExport(
   stdout,
-  { authority = UPGRADE_AUTHORITY_VAULT, deployedSlot = RELEASE_SLOT } = {},
+  {
+    authority = UPGRADE_AUTHORITY_VAULT,
+    deployedSlot = RELEASE_SLOT,
+    commit = RELEASE_COMMIT,
+  } = {},
 ) {
   const candidates = stdout
     .split(/\r?\n/)
@@ -571,9 +586,7 @@ export function validateVerifierExport(
     return value;
   };
   ensure(
-    string() === "0.5.2" &&
-      string() === REPO_URL &&
-      string() === RELEASE_COMMIT,
+    string() === "0.5.2" && string() === REPO_URL && string() === commit,
     "wrong verifier version, repository or commit",
   );
   ensure(

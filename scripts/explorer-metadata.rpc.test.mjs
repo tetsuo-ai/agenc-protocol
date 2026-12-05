@@ -34,9 +34,6 @@ import {
   PROGRAM_DATA,
   PROGRAM_ID,
   OTTER_ID,
-  RELEASE_ARTIFACT_SHA256,
-  RELEASE_COMMIT,
-  RELEASE_SLOT,
   sha256,
   UPGRADE_AUTHORITY_VAULT,
   toWeb3Instruction,
@@ -70,22 +67,26 @@ test(
   async () => {
     const programs = path.join(root, ".localnet/explorer-programs");
     await verifyDrillFiles(programs);
-    // The live revision-8 ProgramData payload is the 2,075,896-byte release ELF
+    // The reviewed ProgramData payload is the revision-9 release ELF
     // followed only by zero padding. The rebuilt-artifact guard must accept
     // that exact prefix and reject anything shorter.
     const livePayload = await readFile(path.join(programs, "agenc.so"));
-    const releaseElf = livePayload.subarray(0, 2_075_896);
-    assert.equal(sha256(releaseElf), RELEASE_ARTIFACT_SHA256);
+    const releaseElf = livePayload.subarray(0, PINS.agenc.artifactBytes);
+    assert.equal(sha256(releaseElf), PINS.agenc.artifactSha256);
     const liveSnapshot = {
       programId: PROGRAM_ID,
       programData: PROGRAM_DATA,
       authority: UPGRADE_AUTHORITY_VAULT,
-      programDataSlot: RELEASE_SLOT,
+      programDataSlot: PINS.agenc.deployedSlot,
       payload: livePayload,
     };
-    assertDeployedRevision(liveSnapshot, releaseElf);
+    assertDeployedRevision(liveSnapshot, releaseElf, PINS.agenc);
     assert.throws(() =>
-      assertDeployedRevision(liveSnapshot, releaseElf.subarray(0, -1)),
+      assertDeployedRevision(
+        liveSnapshot,
+        releaseElf.subarray(0, -1),
+        PINS.agenc,
+      ),
     );
     const verifier = process.env.SOLANA_VERIFY_BIN;
     assert.ok(verifier, "SOLANA_VERIFY_BIN is required");
@@ -522,18 +523,25 @@ test(
       evidence.securityPacket = built.packet;
       // The same pinned verifier creates the real Otter PDA instructions for this
       // disposable vault. No job is submitted to OtterSec's external service.
-      const { stdout } = await run(
-        verifier,
-        buildVerifyPdaExportArgs({ rpc, authority: vault.toBase58() }),
-        { cwd: dir, maxBuffer: 2 * 1024 * 1024, timeout: 120000 },
-      );
+      const verifierArgs = buildVerifyPdaExportArgs({
+        rpc,
+        authority: vault.toBase58(),
+        commit: PINS.agenc.commit,
+      });
+      const { stdout } = await run(verifier, verifierArgs, {
+        cwd: dir,
+        maxBuffer: 2 * 1024 * 1024,
+        timeout: 120000,
+      });
       const slot = (await connection.getAccountInfo(pd)).data.readBigUInt64LE(
         4,
       );
-      const verifyPacket = validateVerifierExport(stdout, {
+      const expectedRecord = {
         authority: vault.toBase58(),
         deployedSlot: slot,
-      });
+        commit: PINS.agenc.commit,
+      };
+      const verifyPacket = validateVerifierExport(stdout, expectedRecord);
       const verifyTx = Transaction.from(
         Buffer.from(
           getBase58Encoder().encode(verifyPacket.unsignedTransaction),
@@ -549,7 +557,7 @@ test(
         }),
       );
       const commitOffset = oldTx.instructions[0].data.indexOf(
-        Buffer.from(RELEASE_COMMIT),
+        Buffer.from(PINS.agenc.commit),
       );
       assert.ok(commitOffset >= 0);
       Buffer.from(priorCommit).copy(oldTx.instructions[0].data, commitOffset);
@@ -562,7 +570,7 @@ test(
                 verifySignatures: false,
               })
               .toString("base64"),
-            { authority: vault.toBase58(), deployedSlot: slot },
+            expectedRecord,
           ),
         /commit/,
       );
@@ -573,7 +581,7 @@ test(
       const verifyAddress = new PublicKey(verifyPacket.verificationPda);
       const stale = await connection.getAccountInfo(verifyAddress);
       assert.ok(stale.data.includes(Buffer.from(priorCommit)));
-      assert.equal(stale.data.includes(Buffer.from(RELEASE_COMMIT)), false);
+      assert.equal(stale.data.includes(Buffer.from(PINS.agenc.commit)), false);
       // solana-verify reads finalized state. Wait for the real local root
       // before asking it to choose update rather than initialize.
       let rooted = false;
@@ -589,15 +597,15 @@ test(
         await delay(200);
       }
       assert.ok(rooted, "prior attestation must finalize before export");
-      const refreshed = await run(
-        verifier,
-        buildVerifyPdaExportArgs({ rpc, authority: vault.toBase58() }),
-        { cwd: dir, maxBuffer: 2 * 1024 * 1024, timeout: 120000 },
-      );
-      const updatePacket = validateVerifierExport(refreshed.stdout, {
-        authority: vault.toBase58(),
-        deployedSlot: slot,
+      const refreshed = await run(verifier, verifierArgs, {
+        cwd: dir,
+        maxBuffer: 2 * 1024 * 1024,
+        timeout: 120000,
       });
+      const updatePacket = validateVerifierExport(
+        refreshed.stdout,
+        expectedRecord,
+      );
       const updateTx = Transaction.from(
         Buffer.from(
           getBase58Encoder().encode(updatePacket.unsignedTransaction),
@@ -629,7 +637,7 @@ test(
         new PublicKey(verifyAccount.data.subarray(40, 72)).toBase58(),
         vault.toBase58(),
       );
-      assert.ok(verifyAccount.data.includes(Buffer.from(RELEASE_COMMIT)));
+      assert.ok(verifyAccount.data.includes(Buffer.from(PINS.agenc.commit)));
       assert.equal(
         verifyAccount.data.includes(Buffer.from(priorCommit)),
         false,
