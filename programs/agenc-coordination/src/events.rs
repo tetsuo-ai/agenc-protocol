@@ -464,11 +464,23 @@ pub struct DisputeResolved {
     /// DEPRECATED (P6.3): ruling bit, not a vote tally — 1 when rejected else 0.
     pub votes_against: u64,
     pub timestamp: i64,
-    /// P6.4 accountable rulings: the wallet that decided this dispute (the protocol
-    /// authority with M-of-N approval OR the threshold-seated assigned resolver).
+    /// Assigned resolver or first counted owner in configuration order. Older
+    /// direct rulings recorded the proposer. See RulingAttribution for all deciders.
     pub resolved_by: Pubkey,
     /// P6.4: 32-byte content hash of the off-chain ruling rationale.
     pub rationale_hash: [u8; 32],
+}
+
+/// Attribution for a successful general dispute or frozen rejection ruling.
+#[event]
+pub struct RulingAttribution {
+    /// Dispute PDA for a general ruling, task PDA for a frozen rejection.
+    pub subject: Pubkey,
+    pub proposer: Pubkey,
+    /// Zero for an assigned resolver, otherwise the configured owner threshold.
+    pub owner_threshold: u8,
+    /// Assigned resolver alone, or all counted owners in configuration order.
+    pub resolvers: Vec<Pubkey>,
 }
 
 /// Emitted after an authority-proposed resolver assignment receives configured M-of-N
@@ -1442,7 +1454,8 @@ pub struct RejectionDisputeSettled {
     pub bond_amount: u64,
     /// Who received the bond principal (default pubkey when there was no bond).
     pub bond_recipient: Pubkey,
-    /// Proposer of the ruling (default pubkey when no ruling was made).
+    /// First counted owner in configuration order, or default on expiry. Older
+    /// rulings recorded the proposer. See RulingAttribution for all deciders.
     pub resolved_by: Pubkey,
     /// Ruling rationale hash (zero when no ruling was made).
     pub rationale_hash: [u8; 32],

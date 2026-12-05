@@ -45,8 +45,8 @@ export type DisputeResolvedEventData = {
   votesAgainst: bigint;
   timestamp: bigint;
   /**
-   * P6.4 accountable rulings: the wallet that decided this dispute (the protocol
-   * authority with M-of-N approval OR the threshold-seated assigned resolver).
+   * Assigned resolver or first counted owner in configuration order. Older
+   * direct rulings recorded the proposer. See RulingAttribution for all deciders.
    */
   resolvedBy: Address;
   /** P6.4: 32-byte content hash of the off-chain ruling rationale. */

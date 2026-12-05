@@ -1,7 +1,7 @@
 //! Resolve a dispute and execute the outcome
 
 use crate::errors::CoordinationError;
-use crate::events::{dispute_outcome, DisputeResolved};
+use crate::events::{dispute_outcome, DisputeResolved, RulingAttribution};
 use crate::instructions::bid_settlement_helpers::{
     load_accepted_bid_contract_price, settle_accepted_bid, AcceptedBidBondDisposition,
     AcceptedBidBookDisposition,
@@ -38,8 +38,50 @@ use crate::utils::multisig::{
     require_multisig_threshold, require_unconflicted_multisig_threshold, unique_account_infos,
 };
 use crate::utils::version::check_version_compatible_for_exit;
-use anchor_lang::prelude::*;
+use anchor_lang::{prelude::*, system_program};
 use anchor_spl::token::{Mint, Token, TokenAccount};
+
+/// Anchor writes the variable-length Dispute prefix on exit. Put the additional
+/// owner keys after its maximum allocation so later peer/slash updates preserve them.
+fn append_ruling_owners<'info>(
+    dispute: AccountInfo<'info>,
+    payer: AccountInfo<'info>,
+    system: AccountInfo<'info>,
+    additional_owners: &[Pubkey],
+) -> Result<()> {
+    // Only the prefix can exist on an active dispute. Preserve unknown extensions.
+    require!(
+        dispute.data_len() <= Dispute::SIZE,
+        CoordinationError::CorruptedData
+    );
+    // The first owner is stored in Dispute.resolved_by. The threshold check bounds
+    // this slice to at most MAX_MULTISIG_OWNERS minus one.
+    let size = Dispute::SIZE + 32 * additional_owners.len();
+    let top_up = Rent::get()?
+        .minimum_balance(size)
+        .saturating_sub(dispute.lamports());
+    if top_up > 0 {
+        system_program::transfer(
+            CpiContext::new(
+                system,
+                system_program::Transfer {
+                    from: payer,
+                    to: dispute.clone(),
+                },
+            ),
+            top_up,
+        )?;
+    }
+    dispute.resize(size)?;
+    let mut data = dispute.try_borrow_mut_data()?;
+    for (slot, owner) in data[Dispute::SIZE..]
+        .chunks_exact_mut(32)
+        .zip(additional_owners)
+    {
+        slot.copy_from_slice(owner.as_ref());
+    }
+    Ok(())
+}
 
 /// Pure bound check on the ruling `rationale_uri` (P6.4). Empty is allowed (the
 /// 32-byte `rationale_hash` may carry the rationale on its own); anything longer than
@@ -196,26 +238,13 @@ pub struct ResolveDispute<'info> {
     )]
     pub protocol_config: Box<Account<'info, ProtocolConfig>>,
 
-    /// The resolver: EITHER the protocol authority with configured M-of-N approval in
-    /// remaining accounts OR a wallet on the dispute-resolver roster. The OR is enforced
-    /// in the handler against `resolver_assignment` below — a plain account constraint
-    /// cannot express "this key OR that account exists".
-    /// `mut` so it can pay rent for the optional `agent_stats` init (P6.6).
+    /// Assigned resolver or proposer of a ruling signed by the configured owners.
+    /// Pays any rent shortfall for new records and the threshold signer list.
     #[account(mut)]
     pub authority: Signer<'info>,
 
-    /// Optional roster entry proving `authority` is an assigned dispute resolver. A plain
-    /// optional account (NOT seeds-derived) so the client can pass `None` when resolving as
-    /// the protocol authority; when present it must be a program-owned `DisputeResolver`
-    /// whose `resolver` equals the signer (enforced in the handler). Only an
-    /// authority-proposed, configured M-of-N-approved `assign_dispute_resolver` can mint
-    /// one, and the handler binds it to this signer, so the canonical
-    /// ["dispute_resolver", signer] PDA is enforced transitively.
-    ///
-    /// `mut` (P6.4): when an assigned resolver decides the dispute, their case counters
-    /// (`resolved_count`, `last_resolved_at`) are bumped on this account. The protocol
-    /// authority resolving directly passes `None` plus M-of-N owner signers in remaining
-    /// accounts (no per-resolver counter to bump).
+    /// Optional program-owned roster entry. A matching resolver signs and receives
+    /// the case-counter update. Direct owner rulings normally pass None.
     #[account(mut)]
     pub resolver_assignment: Option<Box<Account<'info, DisputeResolver>>>,
 
@@ -513,23 +542,28 @@ pub fn handler<'info>(
         .as_ref()
         .ok_or(CoordinationError::IncompleteWorkerAccounts)?
         .key();
-    if is_assigned_resolver {
+    let resolvers = if is_assigned_resolver {
         require!(
             !resolver_has_conflict(&signer, &task.creator, &worker_wallet_key, &dispute_terms,),
             CoordinationError::ResolverConflictOfInterest
         );
-    }
-    // Revision 9 (B): on the direct branch, owners with a stake in the ruling (the
-    // creator and the worker wallet) do not count toward the multisig threshold;
-    // review R2-1: fee payees do. Duplicates count once.
-    if uses_direct_branch {
+        vec![signer]
+    } else {
         let unique_signers = unique_account_infos(ctx.remaining_accounts);
-        require_unconflicted_multisig_threshold(
+        let owners = require_unconflicted_multisig_threshold(
             config,
             &unique_signers,
             &ruling_conflicts(task.creator, worker_wallet_key),
         )?;
-    }
+        // Do the rent CPI before settlement moves lamports between accounts.
+        append_ruling_owners(
+            dispute.to_account_info(),
+            ctx.accounts.authority.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+            &owners[1..],
+        )?;
+        owners
+    };
 
     let (dispute_remaining_accounts, accepted_bid_accounts) =
         if task.task_type == TaskType::BidExclusive {
@@ -1217,7 +1251,7 @@ pub fn handler<'info>(
     // the dispute itself (an immutable, on-chain audit trail of who ruled and why).
     dispute.rationale_hash = rationale_hash;
     dispute.rationale_uri = rationale_uri;
-    dispute.resolved_by = signer;
+    dispute.resolved_by = resolvers[0];
     let distributed_now = remaining_funds
         .checked_sub(token_slash_reserve)
         .ok_or(CoordinationError::ArithmeticOverflow)?;
@@ -1451,8 +1485,18 @@ pub fn handler<'info>(
         votes_for: dispute.votes_for,
         votes_against: dispute.votes_against,
         timestamp: clock.unix_timestamp,
-        resolved_by: signer,
+        resolved_by: dispute.resolved_by,
         rationale_hash,
+    });
+    emit!(RulingAttribution {
+        subject: dispute.key(),
+        proposer: signer,
+        owner_threshold: if is_assigned_resolver {
+            0
+        } else {
+            ctx.accounts.protocol_config.multisig_threshold
+        },
+        resolvers,
     });
 
     Ok(())

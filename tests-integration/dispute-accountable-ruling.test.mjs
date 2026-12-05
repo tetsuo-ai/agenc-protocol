@@ -23,8 +23,6 @@
 //   - delete the `validate_rationale_uri(&rationale_uri)?` guard -> the over-length
 //     case stops reverting and (3)'s expectFail(RationaleUriTooLong) goes red, and the
 //     follow-on "dispute still Active / counter still 0" assertions also go red.
-//   - emit without `resolved_by` / `rationale_hash` -> not asserted here (events are
-//     not decoded in this harness); the on-account fields above are the durable proof.
 //
 // NOTE: requires the rebuilt .so + regenerated IDL (the integrator runs anchor build +
 // artifacts:refresh before this test). It references the to-be-regenerated Dispute /
@@ -40,7 +38,7 @@ import { Buffer } from "node:buffer";
 import {
   enc, arr, pda, id32,
   makeProgram, send, expectOk, expectFail, decode, isClosed,
-  freshWorld, hireIx,
+  freshWorld, hireIx, findEvents,
   setMultisig,
   taskModV2Pda, listingModV2Pda, moderationBlockPda,
   BN, Keypair, PublicKey, SystemProgram, agentStatsPda,
@@ -235,7 +233,7 @@ test("accountable ruling: resolve_dispute persists rationale + resolver and bump
   const rationaleUri = "agenc://ruling/sha256/refund-justified";
   const clockNow = BigInt(w.svm.getClock().unixTimestamp.toString());
 
-  expectOk(send(w.svm,
+  const result = expectOk(send(w.svm,
     await resolveIx(w, r, { resolver, resolverEntry, approve: true, rationaleHash, rationaleUri }),
     [resolver]), "p64:resolve with rationale by assigned resolver");
 
@@ -245,6 +243,13 @@ test("accountable ruling: resolve_dispute persists rationale + resolver and bump
   assert.deepEqual(Buffer.from(d.rationale_hash), rationaleHash, "rationale_hash persisted on the dispute");
   assert.equal(d.rationale_uri, rationaleUri, "rationale_uri persisted on the dispute");
   assert.equal(d.resolved_by.toBase58(), resolver.publicKey.toBase58(), "resolved_by == the deciding resolver");
+
+  assert.equal(w.svm.getAccount(r.dispute).data.length, 590);
+  assert.deepEqual(findEvents(result, "RulingAttribution"), [{
+    subject: r.dispute, proposer: resolver.publicKey, owner_threshold: 0,
+    resolvers: [resolver.publicKey],
+  }]);
+  assert.deepEqual(findEvents(result, "DisputeResolved")[0].resolved_by, resolver.publicKey);
 
   // (2) The resolver's case counters moved by exactly one.
   const after = readResolver(w.svm, resolverEntry);
