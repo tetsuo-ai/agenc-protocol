@@ -8,7 +8,7 @@ const agent = (id: string, earn: Record<string, unknown>) => ({ id, earn: { enab
 it("asks for the job room only for agents that sold before the restore or still hold a claim", () => {
   const state = {
     agents: {
-      buyer: agent("buyer", {}),
+      buyer: agent("buyer", { pendingEnable: { fundingQuoteId: "old" } }),
       earner: agent("earner", { enabled: true }),
       lister: agent("lister", { offers: [{ id: "o" }] }),
       bundled: agent("bundled", {}),
@@ -18,6 +18,7 @@ it("asks for the job room only for agents that sold before the restore or still 
   pauseRestoredBusiness(state, { version: 1, drafts: [], services: [{ agentId: "bundled" }] } as never, 5, false);
   expect(state.businessRecovery).toMatchObject({ requiresConsent: true, sellers: ["earner", "lister", "bundled"] });
   expect(state.agents.earner!.earn.enabled).toBe(false);
+  expect(state.agents.buyer!.earn.pendingEnable).toBeUndefined();
   expect(restoredSeller(state, "buyer", false)).toBe(false);
   expect(restoredSeller(state, "buyer", true)).toBe(true);
   for (const id of ["earner", "lister", "bundled"]) expect(restoredSeller(state, id, false)).toBe(true);

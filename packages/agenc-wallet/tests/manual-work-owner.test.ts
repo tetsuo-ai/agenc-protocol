@@ -18,6 +18,14 @@ describe("manual work setup belongs to track F", () => {
     expect(source.match(/^  (?:async )?startManualWork\(/gm)).toHaveLength(1);
   });
 
+  it("records an earlier funded approval without overriding a later Off", () => {
+    const agent = { earn: { preferenceId: "later-off", enabled: false, minPayCents: 83, offers: [] } } as unknown as AgentRecord;
+    applySellerDecision(agent, { quoteId: "earlier-on", action: "start-manual", effect: { minPayCents: 75 }, expiresAt: 0 }, true, "receipt");
+    expect(agent.earn.sellerDecisions?.["earlier-on"]).toEqual({ action: "start-manual", landed: true, signature: "receipt" });
+    expect(agent.earn).toMatchObject({ enabled: false, minPayCents: 83 });
+    expect(agent.earn.chooseOpenJobs).toBeUndefined();
+  });
+
   it("does not switch on chosen open work from a funding decision", () => {
     const agent = { earn: { enabled: false, minPayCents: 0, offers: [] } } as unknown as AgentRecord;
     const effect = { minPayCents: 25, manual: true } as unknown as SellerEffect;

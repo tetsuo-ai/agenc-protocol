@@ -1,5 +1,5 @@
 export { requireClaimExecutor, claimBudget, admissionRounds } from "./revision-budget.js";
-export { chainDeadline, deadlineFromChain, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "./claim-admission.js";
+export { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "./claim-admission.js";
 // @tetsuo-ai/agenc-worker — programmatic surface.
 //
 // Everything the CLI composes is exported here so the worker loop can be
@@ -140,6 +140,7 @@ export {
   FAILED_JOB_RETENTION,
   hexToBytes,
   loadState,
+  observeWorkerSaves,
   pendingOwnerClaim,
   readJobEvidence,
   MAX_FAILURE_REASON_CHARS,

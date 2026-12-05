@@ -50,6 +50,7 @@ import { listenForUnlock } from "./unlock-server.js";
 import { withAgentExecutors } from "./agent-executors.js";
 import { unlockServerKeyFile } from "./client/unlock.js";
 import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
+import { PaidExecutions, savedClaimStatus, waitForParentLoss } from "./update-handover.js";
 import { AgencWallet } from "./wallet.js";
 
 const USAGE = `agenc-wallet — a wallet an agent can use but cannot drain
@@ -58,6 +59,7 @@ USAGE
   agenc-wallet init   [--data-dir <dir>]
   agenc-wallet serve  [--data-dir <dir>] [--socket <path>] [--network <name>] [--rpc-url <url>]
                       [--unlock-socket <path>]
+  agenc-wallet update-status --data-dir <dir>
   agenc-wallet status [--data-dir <dir>] [--socket <path>]
   agenc-wallet restore --file <backup> [--data-dir <dir>] [--network <name>]
 
@@ -182,6 +184,7 @@ interface OpenService {
 
 interface ServeTarget {
   background?: boolean;
+  parentExecutions?: PaidExecutions;
   network: WalletNetwork;
   dataDir: string;
   socketPath: string;
@@ -227,6 +230,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const wallet = await AgencWallet.open({
     dataDir,
+    ...(target.parentExecutions && { parentExecutions: target.parentExecutions }),
     unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"),
     chain,
     services,
@@ -336,7 +340,15 @@ async function serve(values: Record<string, string | boolean | undefined>): Prom
   const bootstrap = parseBootstrap(
     hostManaged ? piped : readPrivateFile(bootstrapFile, 64 * 1024),
   );
-  const open = await openService(target, bootstrap);
+  const executions = hostManaged && network === "mainnet" ? new PaidExecutions() : undefined;
+  const parentGone = hostManaged ? waitForParentLoss(process.stdin, executions) : undefined;
+  if (hostManaged) {
+    // A vanished Desktop may also have closed both log pipes during startup.
+    for (const stream of [process.stdout, process.stderr]) stream.on("error", error => {
+      if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
+    });
+  }
+  const open = await openService({ ...target, ...(executions && { parentExecutions: executions }) }, bootstrap);
 
   process.stdout.write(
     `${JSON.stringify({ ready: true, socket: open.socketPath, network, mainAddress: open.wallet.mainAddress })}\n`,
@@ -347,17 +359,13 @@ async function serve(values: Record<string, string | boolean | undefined>): Prom
     if (stopping) return;
     stopping = true;
     log(`stopping (${reason})`);
+    await executions?.drain();
     await open.stop();
     process.exit(0);
   };
   process.once("SIGINT", () => void stop("SIGINT"));
   process.once("SIGTERM", () => void stop("SIGTERM"));
-  if (hostManaged) {
-    // The host keeps stdin open for as long as it wants the service alive.
-    process.stdin.on("end", () => void stop("the host went away"));
-    process.stdin.on("close", () => void stop("the host went away"));
-    process.stdin.resume();
-  }
+  void parentGone?.then(() => stop("the host went away"));
   return new Promise<number>(() => {});
 }
 
@@ -525,6 +533,12 @@ async function main(): Promise<number> {
   if (values.help === true || command === undefined) {
     process.stdout.write(USAGE);
     return values.help === true ? 0 : 2;
+  }
+  if (command === "update-status") {
+    if (!values["data-dir"]) return 2;
+    const data = path.resolve(values["data-dir"], "mainnet");
+    process.stdout.write(savedClaimStatus(data) + "\n");
+    return 0;
   }
   if (command === "init") return init(values);
   if (command === "public-discovery") return (await import("./public-discovery.js")).servePublicCatalog();

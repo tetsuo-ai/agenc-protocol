@@ -103,6 +103,7 @@ export type OpenClaim = {
   /** Ambiguous claim transaction signature, when the SDK surfaced one. */
   claimTransactionSignature?: string;
   claimLastValidBlockHeight?: string;
+  claimSignedTransaction?: string;
   /** Rejected submission_count already acknowledged as request_changes. */
   revisionSubmissionCount?: number;
   /** Required exactly for `executed` and `uploading`. */
@@ -470,7 +471,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
-      "claimTransactionSignature", "claimLastValidBlockHeight",
+      "claimTransactionSignature", "claimLastValidBlockHeight", "claimSignedTransaction",
       "revisionSubmissionCount",
       "execution",
       "submission",
@@ -542,6 +543,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
     ...(parsed.releaseRequestedAt !== undefined ? { releaseRequestedAt: iso(parsed.releaseRequestedAt, `${label}.releaseRequestedAt`) } : {}),
     ...(parsed.chosen !== undefined ? { chosen: onlyTrue(parsed.chosen, `${label}.chosen`) } : {}),
     phase,
+    ...(parsed.claimSignedTransaction !== undefined && { claimSignedTransaction: signedWire(parsed.claimSignedTransaction, label) }),
     ...(parsed.claimLastValidBlockHeight !== undefined && { claimLastValidBlockHeight: decimal(parsed.claimLastValidBlockHeight, label) }),
     ...(claimTransactionSignature !== undefined
       ? { claimTransactionSignature }
@@ -1193,6 +1195,16 @@ function archiveJobEvidence(stateDir: string, state: WorkerState): void {
   }
 }
 
+/** A wallet can fence the first claim write and publish completion only after fsync. */
+type BeforeWorkerSave = (agent: string, next: WorkerState) => () => void;
+const observers = new Map<string, BeforeWorkerSave>();
+
+export function observeWorkerSaves(root: string, before: BeforeWorkerSave): () => void {
+  if (observers.has(root)) throw new Error("Worker journals are already observed.");
+  observers.set(root, before);
+  return () => { observers.delete(root); };
+}
+
 /** Persist validated state atomically and durably. */
 export function saveState(stateDir: string, state: WorkerState): void {
   const validated = currentState(state);
@@ -1232,8 +1244,10 @@ export function saveState(stateDir: string, state: WorkerState): void {
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
+    const committed = observers.get(path.dirname(stateDir))?.(path.basename(stateDir), validated);
     renameSync(tmp, target);
     fsyncSync(directoryFd);
+    committed?.();
   } catch (error) {
     if (fd !== null) closeSync(fd);
     try {
