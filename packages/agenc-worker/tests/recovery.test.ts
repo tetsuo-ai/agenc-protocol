@@ -1,3 +1,4 @@
+import { ClaimAdmissionPaused } from "../src/claim-admission.js";
 import { findWorkerStatsPda } from "@tetsuo-ai/marketplace-sdk";
 import { mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1324,6 +1325,43 @@ describe("transaction-boundary recovery", () => {
     expect(events.every((event) => !("resultUri" in event))).toBe(true);
   });
 
+  it.each(["landed", "expired"] as const)("reconciles an automatic claim with a delayed receipt (%s)", async outcome => {
+    const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() },
+      async () => {}, ctx => {
+        ctx.chosenOutcome = vi.fn(async () => "pending" as const);
+        ctx.client = {
+          claimTaskWithJobSpec: async (_: unknown, opts: { assertAuthorized(stage: string, sig?: string): void; onSigned(tx: unknown): void }) => {
+            opts.assertAuthorized("sign");
+            opts.onSigned({ lifetimeConstraint: { lastValidBlockHeight: 50n } });
+            opts.assertAuthorized("send", "delayed");
+            throw new AgencError("Timeout", { signature: "delayed" });
+          },
+          submitTaskResult: async () => ({ signature: "submitted" }),
+        } as unknown as MarketplaceClient;
+      });
+    const { ctx, stateDir } = result;
+    const saved = loadState(stateDir);
+    expect(saved.openClaim).toMatchObject({ phase: "claiming", claimLastValidBlockHeight: "50" });
+    saved.openClaim!.claimedAt = "2020-01-01T00:00:00.000Z";
+    saveState(stateDir, saved);
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+    expect(ctx.chosenOutcome).toHaveBeenCalledWith({ signature: "delayed", lastValidBlockHeight: "50" });
+    if (outcome === "landed") {
+      const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+      const read = ctx.readAccount;
+      ctx.readAccount = key => key === claim ? Promise.resolve(claimData(claim)) :
+        key === TASK ? Promise.resolve(taskData(TaskStatus.InProgress)) : read(key);
+      const resume = vi.fn(() => () => {});
+      ctx.beginPaidExecution = resume;
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+      expect(resume).toHaveBeenCalledWith(TASK);
+    } else {
+      ctx.chosenOutcome = async () => "expired";
+      expect(await resumeOpenClaim(ctx, agent)).toBeNull();
+    }
+    expect(loadState(stateDir).openClaim).toBeNull();
+  });
+
   it("clears only proven pre-send/custom claim failures and retains signature-bearing ambiguity", async () => {
     const payload = { title: "claim errors", summary: "classify safely" };
     const digest = await values.canonicalJobSpecHash(payload);
@@ -1766,7 +1804,7 @@ describe("transaction-boundary recovery", () => {
     expect(submitTaskResult).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["available", "exhausted", "unsupported", "attached", "claim counters", "refund hold", "hold during save"])("restores a revision with its reserved budget (%s)", async mode => {
+  it.each(["available", "exhausted", "unsupported", "attached", "claim counters", "refund hold", "hold during save", "hold lifted during save"])("restores a revision with its reserved budget (%s)", async mode => {
     const budgeted = mode !== "available";
     const file = Buffer.from(mode === "attached" ? "a,b\n1,2\n" : "not a picture");
     const fileHash = sha256Hex(file);
@@ -1869,17 +1907,22 @@ describe("transaction-boundary recovery", () => {
       "{prompt}",
     ];
 
-    if (mode === "refund hold" || mode === "hold during save") {
+    if (mode === "refund hold" || mode === "hold during save" || mode === "hold lifted during save") {
       const owed = loadState(stateDir);
       owed.failedJobs.push({ task: PARENT, claimedAt: owed.submissions[0]!.submittedAt, failedAt: owed.submissions[0]!.submittedAt,
         cause: "attempts", chosen: false, attempts: 2, reason: "Retry limit.", claimReleased: false });
       saveState(stateDir, owed);
       let closed = mode === "refund hold";
-      ctx.assertNewClaimsOpen = () => { if (closed) throw new Error("Update pending."); };
+      ctx.assertNewClaimsOpen = () => {
+        if (!closed) return;
+        if (mode === "hold lifted during save") throw new ClaimAdmissionPaused("Update pending.");
+        throw new Error("Update pending.");
+      };
       const unwatch = observeWorkerSaves(path.dirname(stateDir), (_agent, state) => {
         if (state.openClaim?.revisionSubmissionCount) {
           closed = true;
-          ctx.assertNewClaimsOpen!();
+          try { ctx.assertNewClaimsOpen!(); }
+          finally { if (mode === "hold lifted during save") closed = false; }
         }
         return () => {};
       });

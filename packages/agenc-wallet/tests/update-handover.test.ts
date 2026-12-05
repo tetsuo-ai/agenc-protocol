@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { once } from "node:events";
 import { afterEach, expect, it } from "vitest";
-import { emptyState, loadState, saveState, type OpenClaim } from "@tetsuo-ai/agenc-worker";
+import { ClaimAdmissionPaused, emptyState, loadState, saveState, type OpenClaim } from "@tetsuo-ai/agenc-worker";
 import { PaidExecutions, assertNewClaimsOpen, savedClaimStatus, waitForParentLoss, watchPaidClaims } from "../src/update-handover.js";
 
 const at = "2026-12-01T10:00:00.000Z";
@@ -107,7 +107,7 @@ it("ignores an abandoned Desktop hold and honors a live one without renewal", ()
   expect(() => f.mark({ ...base, phase: "claiming" })).not.toThrow();
   f.mark(null);
   f.hold();
-  expect(() => f.mark({ ...base, phase: "claiming" })).toThrow("update");
+  expect(() => f.mark({ ...base, phase: "claiming" })).toThrow(ClaimAdmissionPaused);
   rmSync(join(f.dir, "hold-" + process.pid + "-test"));
   expect(() => f.mark({ ...base, phase: "claiming" })).not.toThrow();
 });
@@ -196,6 +196,37 @@ it("closes admissions on parent loss and joins every active execution checkpoint
   expect(closed).toBe(false);
   second();
   await closing;
+  expect(closed).toBe(true);
+});
+
+it.each(["absent", "submitted", "refunded"])("keeps an ambiguous automatic dispatch alive until %s", async outcome => {
+  const f = profile();
+  const gate = new PaidExecutions();
+  clean.push(watchPaidClaims(f.data, ["worker"], gate));
+  const dispatch = gate.begin();
+  f.mark({ ...base, phase: "claiming", claimTransactionSignature: "delayed" });
+  let closed = false;
+  const drain = gate.drain().then(() => { closed = true; });
+  dispatch(); // The first account read missed the claim and the tick returned.
+  await new Promise(resolve => setImmediate(resolve));
+  expect(closed).toBe(false);
+  expect(() => f.mark({ ...base, phase: "claiming" }, "other")).toThrow(ClaimAdmissionPaused);
+  if (outcome !== "absent") {
+    f.mark({ ...base, phase: "claimed" });
+    const finish = gate.beginWorker("worker", task);
+    expect(() => gate.beginWorker("other", task)).toThrow(ClaimAdmissionPaused);
+    finish();
+  }
+  if (outcome === "refunded") {
+    const state = emptyState();
+    state.failedJobs.push({ ...base, chosen: false, failedAt: at, cause: "attempts", attempts: 2, reason: "test", claimReleased: false });
+    saveState(f.journal("worker"), state);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(closed).toBe(false);
+    state.failedJobs[0]!.claimReleased = true;
+    saveState(f.journal("worker"), state);
+  } else f.mark(null);
+  await drain;
   expect(closed).toBe(true);
 });
 

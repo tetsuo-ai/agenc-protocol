@@ -925,7 +925,7 @@ export class AgencWallet {
           config.parentExecutions?.assertOpen();
           assertNewClaimsOpen(config.dataDir);
         },
-        ...(config.parentExecutions && { beginPaidExecution: () => config.parentExecutions!.begin() }),
+        ...(config.parentExecutions && { beginPaidExecution: (agent: string, recovering?: string) => config.parentExecutions!.beginWorker(agent, recovering) }),
         roomWork: config.earn?.roomWork ?? (agentId => walletRoomWork({
           session: task => this.#roomSession(agentId, task), clusterTime:()=>this.#chain.clusterTime(),
           stateDir: path.join(config.dataDir, "earn", "room-work", agentId),
@@ -968,7 +968,7 @@ export class AgencWallet {
         });
       }
       unwatch = config.chain.network === "mainnet"
-        ? watchPaidClaims(config.dataDir, Object.keys(store.state.agents)) : undefined;
+        ? watchPaidClaims(config.dataDir, Object.keys(store.state.agents), config.parentExecutions) : undefined;
       const wallet = new AgencWallet(config, vault, store, () => { unwatch?.(); releaseLock(); }, unwatch?.activity);
       for (const agent of Object.values(store.state.agents)) {
         wallet.#backgroundWork(wallet.#resumeEarning(agent.id));
@@ -2259,14 +2259,14 @@ export class AgencWallet {
           // operation's own proof that it can never land.
           const sent = Object.values(this.#store.state.moneyOperations ?? {}).find(row => row.receipt.signature === receipt.signature);
           if (sent && (await this.operationOutcome(sent.id))?.state === "failed") continue;
-          throw new WalletError("NOT_AVAILABLE", `Funding is awaiting confirmation. Check receipt ${receipt.signature}.`);
+          throw new WalletError("NOT_AVAILABLE", `Funding is awaiting confirmation. Check receipt ${receipt.signature}.`, { retryable: true });
         }
         this.#finishListingSend(agent.id, receipt.signature, outcome === "landed");
       }
     }
     for (const op of Object.values(this.#store.state.moneyOperations ?? {})) {
       if (op.payer === payer && op.state === "pending" && (await this.operationOutcome(op.id))?.state === "pending")
-        throw new WalletError("NOT_AVAILABLE", `Operation ${op.id} is awaiting confirmation. Check signature ${op.receipt.signature}.`);
+        throw new WalletError("NOT_AVAILABLE", `Operation ${op.id} is awaiting confirmation. Check signature ${op.receipt.signature}.`, { retryable: true });
     }
   }
 
@@ -7020,7 +7020,7 @@ export class AgencWallet {
     let takeAgain = false;
     const checkpoint = action === "claim" ? undefined : this.#config.parentExecutions?.begin();
     let finish: (() => void) | undefined;
-    try { await dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
+    const runApprovedWork = () => dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       const read = await observeAccounts(this.#chain, [task, entry.claim]);
       const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime(), read);
@@ -7029,7 +7029,6 @@ export class AgencWallet {
         this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
         throw unavailable();
       }
-      if (action !== "claim") finish = this.#claimActivity?.(agentId, action === "submit" ? "submitting" : "releasing");
       this.#workQuotes.delete(id);
       this.#emit({ type: "overview" });
       let rate: number | undefined;
@@ -7188,7 +7187,11 @@ export class AgencWallet {
         if (sent) await this.#reconcileWorkAllowance(agentId).catch((error: unknown) =>
           this.#log(`earn ${agentId}: checking the ${action}'s charge: ${describeSendFailure(error)}`));
       }
-    })); } catch (error) {
+    }));
+    try {
+      if (action !== "claim") finish = this.#claimActivity?.(agentId, action === "submit" ? "submitting" : "releasing");
+      await runApprovedWork();
+    } catch (error) {
       if (takeAgain) this.#offerTakeAgain(agentId, task);
       throw error;
     } finally { try { finish?.(); } finally { checkpoint?.(); } }

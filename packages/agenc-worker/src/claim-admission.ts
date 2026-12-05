@@ -34,6 +34,11 @@ export function deadlineFromChain(start:number,chainNow:number,timeoutMs:number,
   return end;
 }
 
+/** Admission was refused at the journal boundary. Settlement and upkeep can continue. */
+export class ClaimAdmissionPaused extends Error {
+  override name = "ClaimAdmissionPaused";
+}
+
 export class ExecutorBudgetError extends Error {
   override name = "ExecutorBudgetError";
   constructor(message: string, readonly minimumCents?: number) { super(message); }

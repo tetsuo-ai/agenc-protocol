@@ -126,6 +126,34 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
 });
 
 
+it("retains another seller's approval across restart while a main-wallet transfer is pending", async () => {
+  const { config, getBalance, now } = seller();
+  // Make the agent need a transfer. The earlier payer receipt blocks it before signing.
+  getBalance.mockResolvedValue(1_000_000n);
+  const old = await AgencWallet.open(config);
+  const { id } = await old.createAgent("Seller B");
+  await old.close();
+  const file = join(config.dataDir, "state.json");
+  const store = StateStore.open(file, now());
+  store.update(state => {
+    state.moneyOperations = { first: { id: "first", network: "sandbox", fingerprint: "fixture", payer: address,
+      recipient: address, kind: "withdraw", amount: "1", fee: "0", state: "pending",
+      receipt: { signature: "pending", lastValidBlockHeight: "42" } } };
+  });
+  store.close();
+  const wallet = await AgencWallet.open(config);
+  wallets.push(wallet);
+  const quote = await wallet.quoteEarn(id);
+  expect(BigInt(quote.fromMain.lamports)).toBeGreaterThan(0n);
+  await expect(wallet.setEarn(id, true, undefined, quote.quoteId)).rejects.toMatchObject({ retryable: true });
+  await wallet.close();
+  const checking = vi.fn(async () => "pending" as const);
+  config.chain.reviewSendOutcome = checking;
+  wallets.push(await AgencWallet.open(config));
+  await expect.poll(() => checking.mock.calls.length).toBeGreaterThan(0);
+  expect(StateStore.open(file, now()).state.agents[id]!.earn.pendingEnable?.approval?.quote).toEqual(quote);
+});
+
 function pending<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });

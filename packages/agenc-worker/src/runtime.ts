@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { existsSync } from "node:fs";
-import { chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
+import { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
 import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
@@ -52,6 +52,7 @@ import {
   TaskType,
   watchClaimableTasks,
   type MarketplaceClient,
+  type SignedTransaction,
   type ProgramAccountsSource,
   type Task,
   type TaskClaim,
@@ -315,7 +316,7 @@ export type WorkerContext = {
   checkTextRevision?: (delivery:{previous:{proofHashHex:string;resultData:Uint8Array}} | {output:Buffer}) => Promise<void>;
   chosenRoomCurrent?: () => boolean;
   assertNewClaimsOpen?: () => void;
-  beginPaidExecution?: () => () => void;
+  beginPaidExecution?: (recovering?: string) => () => void;
   claimDispatched?: (signature: string) => boolean;
   admissionGeneration?: () => string;
   executorIdentity?: () => string;
@@ -2064,7 +2065,7 @@ function revisionAdmission(ctx: WorkerContext, marker: NonNullable<ReturnType<ty
 
 /** Execute once, persist stdout immediately, then upload/submit from the WAL. */
 async function executeAndSubmit(...args: Parameters<typeof runAndSaveResult>): Promise<ProcessOutcome> {
-  const checkpoint = args[0].beginPaidExecution?.();
+  const checkpoint = args[0].beginPaidExecution?.(args[2]);
   try { return await runAndSaveResult(...args); }
   finally { checkpoint?.(); }
 }
@@ -2721,11 +2722,19 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
 
   const parentTask = reboundCandidate.parentTask ?? null;
   let reservedSignature = false, recordedSignature = false, createdPin = false;
+  let claimHeight: string | undefined;
   let passedSendGuard = false;
   let vetoBeforeDispatch = false;
   const authorize = (boundary: "sign" | "send", signature?: string) => {
     if (boundary === "send" && signature && reservedSignature && !recordedSignature) {
       journal.signed(signature);
+      if (claimHeight !== undefined) {
+        const pending = loadState(ctx.stateDir);
+        if (pending.openClaim?.task !== task) throw new Error("The claim changed before dispatch.");
+        pending.openClaim.claimTransactionSignature = signature;
+        pending.openClaim.claimLastValidBlockHeight = claimHeight;
+        saveState(ctx.stateDir, pending);
+      }
       recordedSignature = true;
     }
     try { assertAdmission(); }
@@ -2756,7 +2765,11 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       ...(parentTask !== null ? { parentTask } : {}),
       ...(hireBinding.legacyListing !== null ? { legacyListing: hireBinding.legacyListing } : {}),
     };
-    const sendOptions = { maxRetries: 0, assertAuthorized: authorize };
+    const sendOptions = { maxRetries: 0, assertAuthorized: authorize,
+      ...(!options.authorizeChosen && ctx.chosenOutcome && {
+        onSigned: (tx: SignedTransaction) => { claimHeight = String(tx.lifetimeConstraint.lastValidBlockHeight); },
+      }),
+    };
     const { signature } = options.authorizeChosen
       ? await ctx.client.send([assertTaskClaimGeneration(task, decodedTask), await facade.claimTaskWithJobSpec(input)], sendOptions)
       : await ctx.client.claimTaskWithJobSpec(input, sendOptions);
@@ -2829,7 +2842,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
           parentTask,
         });
       } else if (loadState(ctx.stateDir).openClaim?.claimLastValidBlockHeight) {
-        // A chosen claim reached the signed send boundary. Only its receipt
+        // The claim reached the signed send boundary. Only its receipt
         // can distinguish a rejection from a delayed broadcast.
         return { status: "execution-failed", task, reason };
       } else if (
@@ -2979,13 +2992,13 @@ async function settleChosenAttempt(
 }
 
 /**
- * A chosen Take job whose claim was signed and handed over, settled the same
+ * A claim signed and handed over with its block height, settled the same
  * way. Its claim on chain is a landed claim: the job is held as a confirmed
  * claim leaves it, for the room to start. Failed or expired with no claim on
  * chain clears the marker: the job was never taken. Otherwise it waits.
  * Never signs and never starts the room.
  */
-async function settleChosenClaim(
+async function settleClaimAttempt(
   ctx: WorkerContext,
   agent: WorkerAgent,
   state: WorkerState,
@@ -3016,7 +3029,7 @@ async function settleChosenClaim(
   }
   state.openClaim = null;
   saveState(ctx.stateDir, state);
-  ctx.log({ event: "chosen.attempt-ended", task, action: "claim", outcome, signature: marker.claimTransactionSignature });
+  ctx.log({ event: marker.chosen ? "chosen.attempt-ended" : "task.claim-failed", task, action: "claim", outcome, signature: marker.claimTransactionSignature });
   return outcome;
 }
 
@@ -3041,7 +3054,7 @@ export async function settleChosenSend(
   const task = marker.task as Address;
   const step = { action: send.action, ...(send.cleanup && { cleanup: true as const }) };
   if (send.action === "claim") {
-    return { ...step, outcome: await settleChosenClaim(ctx, agent, state, marker, await readClaim(ctx, agent, task)) };
+    return { ...step, outcome: await settleClaimAttempt(ctx, agent, state, marker, await readClaim(ctx, agent, task)) };
   }
   // A read that fails is no evidence, and the status is still read (review of 0.1.24: a 429 here ended the check).
   const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
@@ -3239,8 +3252,8 @@ export async function resumeOpenClaim(
   }
 
   if (claim === null && marker.phase === "claiming") {
-    if (marker.chosen && marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
-      return await settleChosenClaim(ctx, agent, state, marker, null) === "pending" ? { status: "held", task } : null;
+    if (marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
+      return await settleClaimAttempt(ctx, agent, state, marker, null) === "pending" ? { status: "held", task } : null;
     }
     const startedAt = Date.parse(marker.claimedAt);
     if (
@@ -3761,6 +3774,8 @@ export async function checkSettlements(
         catch (error) {
           state.openClaim = null;
           state.submissions = previousSubmissions;
+          if (error instanceof ClaimAdmissionPaused) continue;
+          // Older hosts report admission through the callback alone.
           try { ctx.assertNewClaimsOpen?.(); } catch { continue; }
           throw error;
         }

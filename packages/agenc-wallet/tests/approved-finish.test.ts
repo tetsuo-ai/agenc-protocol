@@ -90,6 +90,16 @@ it.each(["submit", "release"] as const)("drains an approved %s after the quote i
       saved.openClaim!.chosenAttempt = { signature: "fixture-receipt", lastValidBlockHeight: "42" };
       worker.saveState(ctx.stateDir, saved);
     });
+    // A stalled account read still belongs to the approval. A validation
+    // failure returns the decision to the owner without consuming the quote.
+    const read = vi.spyOn(chain, "clusterTime");
+    const refused = barrier();
+    read.mockImplementationOnce(async () => { await refused.promise; throw new Error("offline"); });
+    const first = wallet.decideWork(quote.id, true);
+    expect(status()).toBe(action === "submit" ? "submitting" : "releasing");
+    refused.resolve();
+    await expect(first).rejects.toThrow();
+    expect(status()).toBe("decision");
     const approved = wallet.decideWork(quote.id, true);
     await Promise.race([entered.promise, approved.then(() => { throw new Error("Missing finish"); })]);
     const closing = gate.drain();

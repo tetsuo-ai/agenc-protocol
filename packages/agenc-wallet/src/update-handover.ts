@@ -4,7 +4,7 @@ import type { Readable } from "node:stream";
 import { join } from "node:path";
 import { MAX_STATE_BYTES, type WalletState } from "./store.js";
 import { readPrivateFile } from "./vault.js";
-import { loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
+import { ClaimAdmissionPaused, loadState, pendingChosenSend, pendingOwnerClaim, observeWorkerSaves, type WorkerState } from "@tetsuo-ai/agenc-worker";
 
 // Only a status word crosses the process boundary. Names, results and receipts stay in the journal.
 export type ClaimActivity = (agent: string, phase: "submitting" | "releasing" | "correcting") => () => void;
@@ -25,12 +25,37 @@ export class PaidExecutions {
   #closing = false;
   #active = new Set<Promise<void>>();
 
+  readonly #journals = new Map<string, { task: string | undefined; done: () => void }>();
+
+  saved(agent: string, state: WorkerState): void {
+    const claim = state.openClaim;
+    const automatic = claim && !claim.chosen ? claim.task : undefined;
+    const owesRefund = state.failedJobs.some(job => !job.chosen && !job.claimReleased);
+    const previous = this.#journals.get(agent);
+    if (automatic || owesRefund) {
+      this.#journals.set(agent, { task: automatic, done: previous?.done ?? this.#checkpoint() });
+    } else if (previous) {
+      this.#journals.delete(agent);
+      previous.done();
+    }
+  }
+
+  beginWorker(agent: string, recovering?: string): () => void {
+    // The existing journal keeps this continuation alive after admissions close.
+    if (recovering && this.#journals.get(agent)?.task === recovering) return this.#checkpoint();
+    return this.begin();
+  }
+
   assertOpen(): void {
-    if (this.#closing) throw new Error("Market is closing.");
+    if (this.#closing) throw new ClaimAdmissionPaused("Market is closing.");
   }
 
   begin(): () => void {
     this.assertOpen();
+    return this.#checkpoint();
+  }
+
+  #checkpoint(): () => void {
     let done!: () => void;
     const checkpoint = new Promise<void>(resolve => { done = resolve; });
     this.#active.add(checkpoint);
@@ -39,7 +64,7 @@ export class PaidExecutions {
 
   async drain(): Promise<void> {
     this.#closing = true;
-    await Promise.all(this.#active);
+    while (this.#active.size) await Promise.all(this.#active);
   }
 }
 
@@ -123,7 +148,7 @@ export function assertNewClaimsOpen(data: string): void {
   const dir = join(data, "update-handover");
   const owner = lstatSync(join(dir, "owner"), { bigint: true });
   for (const name of readdirSync(dir)) {
-    if (name === `retiring-${owner.dev}-${owner.ino}`) throw new Error("Market is stopping for the update.");
+    if (name === `retiring-${owner.dev}-${owner.ino}`) throw new ClaimAdmissionPaused("Market is stopping for the update.");
     const pid = /^hold-([1-9]\d*)-[a-zA-Z0-9-]+$/.exec(name);
     if (!pid) continue;
     try { process.kill(Number(pid[1]), 0); }
@@ -133,12 +158,12 @@ export function assertNewClaimsOpen(data: string): void {
         continue;
       }
     }
-    throw new Error("Market is waiting to install an update.");
+    throw new ClaimAdmissionPaused("Market is waiting to install an update.");
   }
 }
 
 /** Called under service.lock, before starting any worker. Desktop pins this exact lock inode. */
-export function watchPaidClaims(data: string, agents: readonly string[]) {
+export function watchPaidClaims(data: string, agents: readonly string[], executions?: PaidExecutions) {
   const root = join(data, "earn");
   const dir = join(data, "update-handover");
   const jobs = join(dir, "jobs");
@@ -149,10 +174,10 @@ export function watchPaidClaims(data: string, agents: readonly string[]) {
   const held = new Map<string, Set<string>>();
   const words = new Map<string, Status>();
   const journal = new Map<string, Status | null>();
-  const active = new Map<string, "submitting" | "releasing" | "correcting">();
+  const active = new Map<string, Set<{ phase: Parameters<ClaimActivity>[1] }>>();
   const publish = (agent: string, word: Status | null) => {
     journal.set(agent, word);
-    if (word === "decision" || word === "working") word = active.get(agent) ?? word;
+    if (word === "decision" || word === "working") word = active.get(agent)?.values().next().value?.phase ?? word;
     if ((words.get(agent) ?? null) === word) return;
     const file = join(jobs, createHash("sha256").update(agent).digest("hex"));
     if (word === null) {
@@ -173,6 +198,7 @@ export function watchPaidClaims(data: string, agents: readonly string[]) {
   for (const agent of new Set([...agents, ...savedAgents(root)])) {
     try {
       const state = loadState(join(root, agent));
+      executions?.saved(agent, state);
       held.set(agent, tracked(state));
       publish(agent, status(state));
     } catch { publish(agent, "unknown"); }
@@ -192,10 +218,11 @@ export function watchPaidClaims(data: string, agents: readonly string[]) {
     if (next !== null) publish(agent, next);
     const tasks = tracked(state);
     if (Array.from(tasks).some(task => !held.get(agent)?.has(task))) {
-      try { assertNewClaimsOpen(data); }
+      try { executions?.assertOpen(); assertNewClaimsOpen(data); }
       catch (error) { publish(agent, previous); throw error; }
     }
     return () => {
+      executions?.saved(agent, state);
       held.set(agent, tasks);
       // A failed journal write leaves a conservative blocker until the next save or restart.
       publish(agent, next);
@@ -204,10 +231,14 @@ export function watchPaidClaims(data: string, agents: readonly string[]) {
   try { linkSync(join(data, "service.lock"), join(dir, "owner")); }
   catch (error) { unwatch(); throw error; }
   const activity: ClaimActivity = (agent, phase) => {
-    active.set(agent, phase);
+    const operations = active.get(agent) ?? new Set();
+    const operation = { phase };
+    operations.add(operation);
+    active.set(agent, operations);
     publish(agent, journal.get(agent) ?? null);
     return () => {
-      active.delete(agent);
+      operations.delete(operation);
+      if (!operations.size) active.delete(agent);
       publish(agent, journal.get(agent) ?? null);
     };
   };
