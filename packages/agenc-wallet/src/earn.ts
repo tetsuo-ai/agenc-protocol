@@ -1179,6 +1179,7 @@ export class EarnHost {
       // Review windows and claim times run on the chain's clock.
       clusterTime: () => this.#chain.clusterTime(),
       signal: this.#shutdown.signal,
+      ...(this.#chain.findWorkerPayout && { findWorkerPayout: this.#chain.findWorkerPayout }),
       ...(this.#chain.findSettlementSignature !== undefined
         ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }
         : {}),

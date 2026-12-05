@@ -234,6 +234,7 @@ export type WorkerContext = {
    * when absent the report falls back to earnings + task PDA.
    */
   findSettlementSignature?: (task: Address) => Promise<string | null>;
+  findWorkerPayout?: (task: Address, creator: Address, worker: Address) => Promise<{ amount: bigint; signature: string } | null>;
   /**
    * Live wallet balance lookup. The CLI always wires this. Readonly, dry-run,
    * and recovery-only embedders may omit it, but every path that starts a new
@@ -1117,6 +1118,7 @@ function keptMarkerFields(
   | "chosen"
   | "jobEvidence"
   | "jobEvidenceRef"
+  | "laterPayoutLamports"
   | "expectedPayoutLamports"
   | "modelBudget"
   | "claimTransactionSignature"
@@ -1129,6 +1131,7 @@ function keptMarkerFields(
 > {
   return {
     ...(marker.expectedPayoutLamports !== undefined && { expectedPayoutLamports: marker.expectedPayoutLamports }),
+    ...(marker.laterPayoutLamports !== undefined && { laterPayoutLamports: marker.laterPayoutLamports }),
     ...(marker.chosen ? { chosen: true } : {}),
     ...(marker.jobEvidenceRef !== undefined ? { jobEvidenceRef: marker.jobEvidenceRef } : {}),
     ...(marker.modelBudget !== undefined ? { modelBudget: marker.modelBudget } : {}),
@@ -1743,6 +1746,7 @@ function commitSubmission(
     resultHashHex: intent.resultHashHex,
     rewardAmount: intent.rewardAmount,
     ...(marker?.expectedPayoutLamports !== undefined && { expectedPayoutLamports: marker.expectedPayoutLamports }),
+    ...(marker?.laterPayoutLamports !== undefined && { laterPayoutLamports: marker.laterPayoutLamports }),
     submittedAt: options.submittedAt ?? new Date().toISOString(),
     settled: false,
     ...(marker?.chosen && { chosen: true }),
@@ -2049,7 +2053,7 @@ async function executeAndSubmit(
     claimedAt: marker.claimedAt,
     phase: "executed",
     ...keptMarkerFields(marker),
-    expectedPayoutLamports: expectedWorkerPayout(decodedTask).toString(),
+    ...payoutTerms(decodedTask),
     execution,
   };
   saveState(ctx.stateDir, executedState);
@@ -3003,14 +3007,17 @@ export async function checkSettlements(
   let stateChanged = false;
   // SOL payout weights for settled and still-waiting jobs in this observation.
   const wouldPay = new Map<SubmissionRecord, bigint>();
+  const creators = new Map<SubmissionRecord, Address>();
   for (const record of pending) {
     const task = record.task as Address;
     const taskRead = await readTaskAccount(ctx, task);
     const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
+    if (taskRead.kind === "task") creators.set(record, taskRead.task.creator);
+    if (taskRead.kind === "closed") creators.set(record, taskRead.marker.creator);
     if (decodedTask === null || unwrapOption(decodedTask.rewardMint) === null) {
-      // Only backfill older journals. Later completions can have a different share.
-      if (record.expectedPayoutLamports === undefined && decodedTask !== null) {
-        record.expectedPayoutLamports = expectedWorkerPayout(decodedTask).toString();
+      // Upgrade a single old estimate while the full terms are still available.
+      if (record.laterPayoutLamports === undefined && decodedTask !== null) {
+        Object.assign(record, payoutTerms(decodedTask));
         stateChanged = true;
       }
       // If the task was already compacted, only the journal has its terms.
@@ -3032,6 +3039,10 @@ export async function checkSettlements(
         readClaim(ctx, agent, task),
         readSubmission(ctx, agent, task),
       ]);
+      if (claim?.isCompleted && claim.isValidated && claim.rewardPaid > 0n) {
+        record.confirmedPayoutLamports = claim.rewardPaid.toString();
+        stateChanged = true;
+      }
       if (
         submission !== null &&
         submission.account.status === SubmissionStatus.Rejected
@@ -3130,6 +3141,10 @@ export async function checkSettlements(
         readClaim(ctx, agent, task),
         readSubmission(ctx, agent, task),
       ]);
+      if (claim?.isCompleted && claim.isValidated && claim.rewardPaid > 0n) {
+        record.confirmedPayoutLamports = claim.rewardPaid.toString();
+        stateChanged = true;
+      }
       if (
         submission !== null &&
         submission.account.status === SubmissionStatus.Accepted
@@ -3284,15 +3299,40 @@ export async function checkSettlements(
         !resolved.some((entry) => entry.record === record),
     )
     .map((record) => wouldPay.get(record)!);
-  const shares = shareEarnings(
-    delta,
-    paidSolOutcomes.map(({ record }) => wouldPay.get(record)!),
-    waiting,
-  );
-  const shareFor = new Map(
-    paidSolOutcomes.map((entry, index) => [entry.record, shares[index]!]),
-  );
-  const attributed = shares.reduce((sum, share) => sum + share, 0n);
+  const paidRecords = paidSolOutcomes.map(entry => entry.record);
+  const payoutSignatures = new Map<SubmissionRecord, string>();
+  const requiresEvidence = paidRecords.some(record =>
+    record.confirmedPayoutLamports !== undefined ||
+    record.laterPayoutLamports !== record.expectedPayoutLamports ||
+    record.expectedPayoutLamports === undefined);
+  const shareFor = new Map<SubmissionRecord, bigint>();
+  if (requiresEvidence) {
+    if (ctx.findWorkerPayout) {
+      // Prefer the worker's own receipt. A task may have several of them.
+      const needsReceipt = (record: SubmissionRecord) => record.laterPayoutLamports === undefined ||
+        record.laterPayoutLamports !== record.expectedPayoutLamports;
+      for (const record of [...paidRecords.filter(needsReceipt), ...paidRecords.filter(r => !needsReceipt(r))]) {
+        if (record.confirmedPayoutLamports !== undefined) continue;
+        if (!needsReceipt(record) && uniquePayouts(paidRecords, delta, waiting)) break;
+        const receipt = await ctx.findWorkerPayout(record.task as Address, creators.get(record)!, agent.agentPda).catch(() => null);
+        if (!receipt) continue;
+        record.confirmedPayoutLamports = receipt.amount.toString();
+        payoutSignatures.set(record, receipt.signature);
+      }
+    }
+    const shares = uniquePayouts(paidRecords, delta, waiting);
+    if (shares) {
+      paidRecords.forEach((record, index) => shareFor.set(record, shares[index]!));
+    } else {
+      // Keep the entire ambiguous window retryable. Advancing its baseline
+      // could make a stale partial delta look like the next job's full pay.
+      resolved = resolved.filter(entry => !paidRecords.includes(entry.record));
+    }
+  } else {
+    const shares = shareEarnings(delta, paidRecords.map(record => wouldPay.get(record)!), waiting);
+    paidRecords.forEach((record, index) => shareFor.set(record, shares[index]!));
+  }
+  const attributed = [...shareFor.values()].reduce((sum, share) => sum + share, 0n);
 
   const reports: SettlementReport[] = [];
   for (const { record, outcome, solDenominated } of resolved) {
@@ -3302,8 +3342,8 @@ export async function checkSettlements(
       : !solDenominated
         ? null
         : (shareFor.get(record) ?? null);
-    let settlementSignature: string | null = null;
-    if (paid && ctx.findSettlementSignature !== undefined) {
+    let settlementSignature = payoutSignatures.get(record) ?? null;
+    if (paid && !settlementSignature && record.laterPayoutLamports === record.expectedPayoutLamports && ctx.findSettlementSignature !== undefined) {
       try {
         settlementSignature = await ctx.findSettlementSignature(
           record.task as Address,
@@ -3340,6 +3380,50 @@ export async function checkSettlements(
   saveState(ctx.stateDir, state);
   replaySettlementEvents(ctx);
   return reports;
+}
+
+// An isolated payment can be read directly from the agent's total. Across
+// jobs, only the endpoints of the possible total identify every remainder.
+// A total between them cannot tell us which collaborator finished first.
+function uniquePayouts(paidRecords: SubmissionRecord[], delta: bigint, waiting: bigint[]): bigint[] | null {
+  if (paidRecords.length === 1 && waiting.length === 0 && paidRecords[0]!.laterPayoutLamports === undefined &&
+      paidRecords[0]!.confirmedPayoutLamports === undefined)
+    return [delta];
+  const low: bigint[] = [];
+  const high: bigint[] = [];
+  for (const record of paidRecords) {
+    if (record.confirmedPayoutLamports !== undefined) {
+      const amount = BigInt(record.confirmedPayoutLamports);
+      low.push(amount);
+      high.push(amount);
+    } else {
+      if (record.laterPayoutLamports === undefined || record.expectedPayoutLamports === undefined) return null;
+      const early = BigInt(record.expectedPayoutLamports);
+      const late = BigInt(record.laterPayoutLamports);
+      low.push(early < late ? early : late);
+      high.push(early > late ? early : late);
+    }
+  }
+  const sum = (values: bigint[]) => values.reduce((a, b) => a + b, 0n);
+  const minimum = sum(low);
+  const allConfirmed = paidRecords.every(record => record.confirmedPayoutLamports !== undefined);
+  if (allConfirmed) return delta >= minimum ? low : null;
+  // A pending task's account can lag its payment. Even a single extra
+  // lamport can be another collaborator's entire net share.
+  if (waiting.length !== 0) return null;
+  if (delta === minimum) return low;
+  if (delta === sum(high)) return high;
+  return null;
+}
+
+/** The program gives the first reward % requiredCompletions finishers one
+ * extra gross lamport, before rounding each fee. A snapshot of the task's
+ * current completion count does not identify this worker's finishing index. */
+function payoutTerms(task: Task) {
+  return {
+    expectedPayoutLamports: expectedWorkerPayout({ ...task, completions: 0 }).toString(),
+    laterPayoutLamports: expectedWorkerPayout({ ...task, completions: task.requiredCompletions }).toString(),
+  };
 }
 
 /**
