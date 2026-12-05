@@ -584,6 +584,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       finally { inFlight.delete(signature); }
     },
   }));
+  const workOutcome: NonNullable<Chain["automaticClaimOutcome"]> = async ({ signature }) => landedListingSends.has(signature) ? "landed" : failedWorkSends.has(signature) ? "failed" : inFlight.has(signature) ? "pending" : "expired";
   const chain: Chain = {
     network: "sandbox",
     operationBlockhashValid: async hash => hash === svm.latestBlockhash(),
@@ -612,7 +613,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         getCompiledTransactionMessageDecoder().decode(saved.messageBytes).lifetimeToken !== svm.latestBlockhash();
     },
     listingSendSettled: async () => true,
-    workOutcome: async ({ signature }) => landedListingSends.has(signature) ? "landed" : failedWorkSends.has(signature) ? "failed" : inFlight.has(signature) ? "pending" : "expired",
+    workOutcome,
+    automaticClaimOutcome: workOutcome,
     async balanceAfter(tx, payer) {
       syncClock();
       // As an RPC node does with replaceRecentBlockhash: the simulation runs on the newest blockhash, whatever the

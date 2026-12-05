@@ -14,7 +14,13 @@ import { correctionCutoff, correctionRunSeconds } from "./chosen-release.js";
 /** Run on the same serialized worker lane as submit/release. Charge a slice
  * held back from the original claim before invoking the isolated executor.
  * An interrupted/unknown run consumes its slice, even on journal rollback. */
-export async function correctChosenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal,
+export async function correctChosenWork(...args: Parameters<typeof runCorrection>) {
+  const checkpoint = args[0].beginPaidExecution?.();
+  try { return await runCorrection(...args); }
+  finally { checkpoint?.(); }
+}
+
+async function runCorrection(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal,
   task: Address, hash: string, note: string, inputs: (body: Buffer) => Promise<ReviewInputFile[]>,
   verifyOutput: (body: Buffer) => Promise<void>) {
   if (!note.trim() || note.length > 2000) throw new Error("Give the room a correction of 1 to 2000 characters.");
