@@ -69,6 +69,19 @@ describe.skipIf(process.platform === "win32")("a host opening a background walle
     expect(own.received.join("")).toContain('"type":"hello"');
   });
 
+  it("rejects a cancelled startup after the locked reply", async () => {
+    const own = await impostor(0o700);
+    const cancellation = new Error("Wallet startup was cancelled.");
+    await expect(openBackgroundWallet({
+      socketPath: own.socketPath,
+      unlockSecret: secret,
+      startup: () => { throw cancellation; },
+      timeoutMs: 2_000,
+    })).rejects.toBe(cancellation);
+    const messages = own.received.join("").trim().split("\n");
+    expect(messages.map((line) => JSON.parse(line).type)).toEqual(["hello"]);
+  });
+
   it("waits for a socket that is not there yet", async () => {
     const folder = mkdtempSync(path.join(tmpdir(), "agenc-unlock-missing-"));
     await expect(
