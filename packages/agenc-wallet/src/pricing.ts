@@ -74,24 +74,39 @@ export function pythPrice(
   const account = options.account ?? PYTH_SOL_USD_ACCOUNT;
   const now = options.now ?? Date.now;
   let cached: { at: number; value: number | null } | null = null;
+  // Callers asking together share one read (an overview, a job list and an
+  // activity list used to read the account three times at once). A fresh
+  // read (one that binds money) never joins another: it always reads.
+  let reading: Promise<number | null> | null = null;
+  const read = async (): Promise<number | null> => {
+    let value: number | null = null;
+    try {
+      const raw = await chain.readRawAccount(account);
+      if (raw !== null && raw.owner === PYTH_RECEIVER_PROGRAM) {
+        value = decodePythPrice(raw.data, {
+          feedIdHex: PYTH_SOL_USD_FEED_ID,
+          nowSecs: Math.floor(now() / 1000),
+        });
+      }
+    } catch {
+      value = null;
+    }
+    cached = { at: now(), value };
+    return value;
+  };
   return {
     remainingMs: () => cached ? Math.max(0, Math.min(PRICE_CACHE_MS, cached.at + PRICE_CACHE_MS - now())) : 0,
-    async solUsd(read) {
-      if (!read?.fresh && cached !== null && now() - cached.at < PRICE_CACHE_MS) return cached.value;
-      let value: number | null = null;
+    async solUsd(readOptions) {
+      if (!readOptions?.fresh && cached !== null && now() - cached.at < PRICE_CACHE_MS) return cached.value;
+      if (readOptions?.fresh) return read();
+      if (reading !== null) return reading;
+      const mine = read();
+      reading = mine;
       try {
-        const raw = await chain.readRawAccount(account);
-        if (raw !== null && raw.owner === PYTH_RECEIVER_PROGRAM) {
-          value = decodePythPrice(raw.data, {
-            feedIdHex: PYTH_SOL_USD_FEED_ID,
-            nowSecs: Math.floor(now() / 1000),
-          });
-        }
-      } catch {
-        value = null;
+        return await mine;
+      } finally {
+        if (reading === mine) reading = null;
       }
-      cached = { at: now(), value };
-      return value;
     },
   };
 }

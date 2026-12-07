@@ -60,7 +60,8 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * no new job; an in-progress job stays "finishing", never "off".
    * Clients may ignore capabilities they do not recognize.
    */
-  overview: { params: Record<string, never>; result: WalletOverview };
+  /** `fresh` reads balances again now; without it a read up to 60 s old may be shown. */
+  overview: { params: { fresh?: boolean }; result: WalletOverview };
 
   /**
    * Make an agent, with its own wallet. Without a name it is called

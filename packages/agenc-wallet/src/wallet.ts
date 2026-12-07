@@ -368,7 +368,21 @@ function isDrawing(text: string): boolean {
   return /^<svg[\s>]/i.test(rest);
 }
 
-const BALANCE_CACHE_MS = 4_000;
+/** Balances shown by an overview are kept this long; a wallet event or a fresh read drops them sooner. */
+const BALANCE_CACHE_MS = 60_000;
+/** A read that failed (the figures shown are old ones) is tried again soon, as before. */
+const OFFLINE_BALANCE_CACHE_MS = 4_000;
+/** The dollar figure beside amounts the panel shows is kept this long. Amounts that bind money never use it. */
+const DISPLAY_RATE_TTL_MS = 5 * 60_000;
+/** An agent's marketplace record, as the overview shows it, is kept this long. */
+const REGISTRATION_CACHE_MS = 5 * 60_000;
+/** Housekeeping reads the history again at least this often even when no balance changed. */
+const HISTORY_RECHECK_MS = 30 * 60_000;
+/** The fast check of an open job slows down while nothing changes: first gap, last gap. */
+const FAST_CHECK_IDLE_MIN_MS = 5_000;
+const FAST_CHECK_IDLE_MAX_MS = 30_000;
+/** Within this time of a review deadline the check keeps its 5 s pace. */
+const FAST_CHECK_DEADLINE_MS = 15 * 60_000;
 /**
  * How long after a job gives money back to the main balance a read of that
  * balance may still be from before: a connection can lag a little. Only a
@@ -1164,6 +1178,22 @@ export class AgencWallet {
     return last !== null && this.#now() - last.ts < STALE_PRICE_MS ? last.value : null;
   }
 
+  #displayRateKept: { at: number; value: number | null } | null = null;
+
+  /**
+   * The rate for figures the panel only shows beside amounts (overview, job and
+   * activity lists): kept for DISPLAY_RATE_TTL_MS, one read for callers asking
+   * together. It never feeds a quote, a limit or a signed amount: those use
+   * #displayRate or #freshRate, which are unchanged.
+   */
+  async #panelRate(): Promise<number | null> {
+    const kept = this.#displayRateKept;
+    if (kept !== null && kept.value !== null && this.#now() - kept.at >= 0 && this.#now() - kept.at < DISPLAY_RATE_TTL_MS) return kept.value;
+    const value = await this.#displayRate();
+    this.#displayRateKept = { at: this.#now(), value };
+    return value;
+  }
+
   /** How a refusal for lack of money says its amounts: the person's money. */
   async #amountWords(): Promise<AmountWords> {
     return amountWords(await this.#displayRate());
@@ -1202,7 +1232,8 @@ export class AgencWallet {
   }
 
   async #readBalances(force = false): Promise<BalanceSnapshot> {
-    if (!force && this.#balances !== null && this.#now() - this.#balances.at < BALANCE_CACHE_MS) {
+    if (!force && this.#balances !== null &&
+        this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
       return this.#balances;
     }
     const wallets = this.#walletIds();
@@ -1320,6 +1351,7 @@ export class AgencWallet {
   }
 
   #dropBalances(): void {
+    this.#registrations.clear();
     if (this.#balances !== null) this.#balances = { ...this.#balances, at: 0 };
   }
 
@@ -1510,7 +1542,7 @@ export class AgencWallet {
   }
 
   async #oneAgentView(agentId: string): Promise<AgentView> {
-    const [balances, rate] = await Promise.all([this.#readBalances(true), this.#displayRate()]);
+    const [balances, rate] = await Promise.all([this.#readBalances(true), this.#panelRate()]);
     const agent = this.#agentRecord(agentId);
     if (agentOffers(agent).length) await this.#marketFeeBps();
     return this.#agentView(
@@ -1552,9 +1584,16 @@ export class AgencWallet {
    */
   /** The agent's record on the marketplace, or null when it never registered (or cannot be read). */
   async #registrationFacts(agent: AgentRecord): Promise<RegistrationFacts | null> {
+    const kept = this.#registrations.get(agent.id);
+    if (kept !== undefined && this.#now() - kept.at >= 0 && this.#now() - kept.at < REGISTRATION_CACHE_MS) return kept.facts;
     const found = await this.#earn.registration(agent.id).catch(() => null);
-    return found === null ? null : registrationFacts(found.account);
+    if (found === null) return null;
+    const facts = registrationFacts(found.account);
+    // Shown by the overview only. A retirement reads the record itself.
+    this.#registrations.set(agent.id, { at: this.#now(), facts });
+    return facts;
   }
+  readonly #registrations = new Map<string, { at: number; facts: RegistrationFacts }>();
 
   #ratingCostLamports: bigint | null = null;
 
@@ -1605,7 +1644,7 @@ export class AgencWallet {
   }
 
   async #jobView(job: JobRecord, isOwner: boolean): Promise<JobView> {
-    const rate = await this.#displayRate();
+    const rate = await this.#panelRate();
     const view = jobView(job, {
       usdPerSol: rate,
       now: this.#now(),
@@ -1699,8 +1738,15 @@ export class AgencWallet {
     return read;
   }
 
-  async overview(): Promise<WalletOverview> {
-    const [balances, rate] = await Promise.all([this.#readBalances(), this.#displayRate()]);
+  /**
+   * `fresh` reads the balances and each agent's marketplace record again now:
+   * for a view just opened, a focused window, Refresh, and after the person's
+   * own action. Without it a recent read is shown (balances 60 s).
+   */
+  async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
+    const fresh = options.fresh === true;
+    if (fresh) this.#registrations.clear();
+    const [balances, rate] = await Promise.all([this.#readBalances(fresh), this.#panelRate()]);
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
     const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
@@ -4754,10 +4800,25 @@ export class AgencWallet {
     }
   }
 
+  /** Per open job: what was seen last time, how many reads in a row saw the same, and when to read next. */
+  readonly #deliveryWatch = new Map<string, { local: string; seen: string; same: number; nextAt: number }>();
+
+  /** What the wallet itself holds of a job that this check can change or that changes what it does. */
+  #deliveryLocalKey(job: JobRecord): string {
+    return [job.phase, job.chainStatus, job.reviewDeadlineAt, job.changesRequested, job.requiredFileChange, job.providerAgent, job.task].join("|");
+  }
+
   #checkRequiredDeliveries(): void {
+    const live = new Set<string>();
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
           this.#locks.has(`job:${job.id}`)) continue;
+      live.add(job.id);
+      // Nothing changed here or on the chain at the last reads: wait longer
+      // (5 s, 10 s, 20 s, 30 s). A change of the job's own record, or of what
+      // the chain showed, brings back the 5 s check at once.
+      const watch = this.#deliveryWatch.get(job.id);
+      if (watch !== undefined && watch.local === this.#deliveryLocalKey(job) && this.#now() >= 0 && this.#now() < watch.nextAt) continue;
       this.#backgroundWork(this.#lock(`job:${job.id}`, async () => {
         const current = this.#jobRecord(job.id);
         const agreement = await this.#reviewOutputAgreement(current, privateRequirementFromSpec(current.jobSpec));
@@ -4788,9 +4849,17 @@ export class AgencWallet {
             delete record.requiredFileChange;
           });
         }
+        const seenKey = [seen?.status, submission?.status, submission?.reviewDeadlineAt, provider].join("|");
         await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen);
+        const before = this.#deliveryWatch.get(job.id);
+        const same = before !== undefined && before.seen === seenKey ? before.same + 1 : 0;
+        // A review time running out is never waited on slowly.
+        const deadlineSoon = typeof submission?.reviewDeadlineAt === "number" && submission.reviewDeadlineAt * 1000 - this.#now() < FAST_CHECK_DEADLINE_MS;
+        const gap = deadlineSoon ? FAST_CHECK_IDLE_MIN_MS : Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same);
+        this.#deliveryWatch.set(job.id, { local: this.#deliveryLocalKey(this.#jobRecord(job.id)), seen: seenKey, same, nextAt: this.#now() + gap });
       }).catch(error => this.#log(`job ${job.id} required-file check: ${describeError(error)}`)));
     }
+    for (const id of this.#deliveryWatch.keys()) if (!live.has(id)) this.#deliveryWatch.delete(id);
   }
 
   async #refreshContest(job: JobRecord) {
@@ -5520,7 +5589,7 @@ export class AgencWallet {
     }));
 
     const context = {
-      usdPerSol: await this.#displayRate(),
+      usdPerSol: await this.#panelRate(),
       now: this.#now(),
       network: this.#chain.network,
       isOwner,
@@ -6698,7 +6767,7 @@ export class AgencWallet {
   }
 
   async listActivity(limit = 50): Promise<ActivityView[]> {
-    const rate = await this.#displayRate();
+    const rate = await this.#panelRate();
     const count = Math.min(500, Math.max(1, Math.trunc(limit)));
     return this.#store.state.activity
       .slice(-count)
@@ -9272,7 +9341,7 @@ export class AgencWallet {
     await this.#watchFrozenWork().catch((error) => {
       this.#log(`turned-down work check: ${describeError(error)}`);
     });
-    await this.#noticeDeposits().catch((error) => {
+    await this.#noticeDepositsIfChanged().catch((error) => {
       this.#log(`deposit check: ${describeError(error)}`);
     });
     await this.#refill().catch((error) => {
@@ -9315,6 +9384,32 @@ export class AgencWallet {
     const page = this.moneyHistory(input);
     const accounts = this.#walletIds().map(account => String(account.address));
     return { ...page, catchingUp: !caught || historyBehind(this.#store.state, this.#store.archive, accounts, this.#now()) };
+  }
+
+  #historySeen: { key: string; at: number } | null = null;
+
+  /**
+   * The housekeeping pass reads an account's history only when a balance has
+   * changed since the last pass (one read of all the balances tells), and at
+   * least every HISTORY_RECHECK_MS. Money cannot arrive without changing a
+   * balance, so nothing is missed: only an idle wallet stops asking.
+   */
+  async #noticeDepositsIfChanged(): Promise<void> {
+    const now = this.#now();
+    const balances = await this.#readBalances(true);
+    const key = [...balances.values].map(([id, lamports]) => `${id}:${lamports}`).sort().join(",");
+    const seen = this.#historySeen;
+    if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < HISTORY_RECHECK_MS &&
+        !this.#historyUnfinished()) return;
+    await this.#noticeDeposits();
+    // A pass that failed throws before this line and is tried again next time.
+    this.#historySeen = { key, at: now };
+  }
+
+  /** A read of the history that stopped part way (a page left, a gap, a missing checkpoint) goes on at every pass. */
+  #historyUnfinished(): boolean {
+    return Object.values(this.#store.state.moneyCursors ?? {}).some(cursor =>
+      Boolean(cursor.backfill?.length || cursor.before || cursor.gap || cursor.missingCheckpoint));
   }
 
   async #noticeDeposits(): Promise<void> {

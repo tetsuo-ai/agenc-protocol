@@ -117,7 +117,8 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     expect(weightedPerHour).toBeLessThanOrEqual(IDLE_WEIGHTED_UNITS_PER_HOUR);
     expect(connection.sent.length).toBe(sentBefore);
     expect(heartbeatCount - heartbeatsBefore).toBeGreaterThanOrEqual(38);
-    expect(methods.accountChanges).toBeGreaterThanOrEqual(19 * 4);
+    // The history is read when a balance changed (or a read is unfinished); every pass reads the balances once.
+    expect(methods.getBalances).toBeGreaterThanOrEqual(19);
     expect(methods.getProgramAccounts).toBeGreaterThanOrEqual(40);
 
     const statuses = async () => {

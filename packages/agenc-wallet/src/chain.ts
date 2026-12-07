@@ -388,6 +388,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // One limit for every call on this connection, sends and their checks included.
   const limit = options.limit ?? new RpcLimit(rpcLimitFor(host, options.minRequestGapMs));
   const unsent = new UnsentSends();
+  const rentMinimums = new Map<number, Promise<bigint>>();
   const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit, unsent);
   const rpc = createSolanaRpcFromTransport(scopedRpcTransport(baseRpc));
   const fetchInfo = async (account: Address) => {
@@ -592,14 +593,25 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         }
         return out;
       }),
-    getMinimumBalanceForRentExemption: (space) =>
-      network(async () =>
+    // The rent-exempt minimum of an account size is fixed by the cluster's rent
+    // settings, which never change in a running process. Read each size once;
+    // a failed read is not kept, and callers asking together share one read.
+    getMinimumBalanceForRentExemption: (space) => {
+      const kept = rentMinimums.get(space);
+      if (kept !== undefined) return kept;
+      const read = network(async () =>
         BigInt(
           await rpc
             .getMinimumBalanceForRentExemption(BigInt(space), { commitment: "confirmed" })
             .send(),
         ),
-      ),
+      );
+      rentMinimums.set(space, read);
+      read.catch(() => {
+        if (rentMinimums.get(space) === read) rentMinimums.delete(space);
+      });
+      return read;
+    },
     async clusterTime() {
       return network(async () => {
         const value = await fetchInfo(CLOCK_SYSVAR_ADDRESS);

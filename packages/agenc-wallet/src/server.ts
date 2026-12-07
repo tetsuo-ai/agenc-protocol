@@ -251,7 +251,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       book().proposed(g.connectionId,g.jobId,g.payer);
       return {draft};
     },
-    overview: () => wallet.overview(),
+    overview: (p) => wallet.overview({ fresh: p?.fresh === true }),
     "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
     "work.pending": () => wallet.readPendingWork(),
