@@ -9819,10 +9819,13 @@ export class AgencWallet {
         // Only a delivery still waiting for review has a deadline that counts. A past deadline, a turned-down job on
         // hold (reject frozen) and a job with changes asked go at the server pace; a new delivery is seen there.
         if (job.chainStatus !== "pending_validation" || (left <= 0 && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
-        // Delivered: the 15 minutes before the review time ends, the first readability looks, and the hours in which
-        // an unreadable delivery is asked for changes or turned down by itself (one idle pass of lead, so the busy
-        // pace holds before that window opens).
-        if (left < FAST_CHECK_DEADLINE_MS || left < AUTO_TURN_DOWN_WITHIN_MS + this.#polls.idleTickMs()) return true;
+        // Delivered: the 15 minutes before the review time ends always count. The hours before that count only for a
+        // delivery that was never seen readable (or not looked at yet): only those can be asked for changes or turned
+        // down by the wallet itself, and one idle pass of lead keeps the busy pace in place before that window opens.
+        // A delivery that was readable once is never turned down, and the checks that still guard it (required
+        // files, an unpublished delivery) run on their own timer or at the idle pace, with hours to spare.
+        if (left < FAST_CHECK_DEADLINE_MS) return true;
+        if (!job.deliveryRead?.everReadable && left < AUTO_TURN_DOWN_WITHIN_MS + this.#polls.idleTickMs()) return true;
         if (job.deliveryRead && !job.deliveryRead.everReadable && job.deliveryRead.checks.length < FIRST_READ_LOOKS) return true;
       } else if (!this.#polls.idlePassAllowed() || this.#polls.idleTickMs() > this.#firstSightMs(job)) {
         // Not delivered yet: a delivery is first seen within a sixth of the review time (the idle pace when that is

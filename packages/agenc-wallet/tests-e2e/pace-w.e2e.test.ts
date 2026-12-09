@@ -6,6 +6,7 @@ import { findTaskJobSpecPda, getTaskJobSpecDecoder, findAgentPda, findClaimPda, 
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
 import { readProtocolConfig } from "../src/market.js";
+import type { MarketServices } from "../src/services.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { RpcCallLog } from "../src/rpc-limit.js";
 import type { WalletEvent } from "../src/index.js";
@@ -80,9 +81,9 @@ async function advance(ms: number) {
   }
 }
 
-async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number) {
+async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number, services?: (s: MarketServices) => MarketServices) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
-  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base) });
+  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base), ...(services && { services }) });
   await setup(world);
   await world.wallet.close();
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
@@ -355,3 +356,50 @@ it("when someone starts looking, a wait set at the idle pace is over", async () 
   }, p => p.set({ looking: false, historySeconds: 3600 }), 36_000_000);
   expect(calls).toBeGreaterThan(0);
 }, 120_000);
+
+// A delivery waiting for review with 2 hours or 10 minutes left, nobody looking, the server asking for the 20 s tick.
+// The 20 s passes show as call counts: the idle pace (300 s) is a pass or two in 10 minutes and a quiet one makes no
+// call (readable: 0 now, 61 before; unreadable: 121; no record: 60, fewer calls per pass because nothing is probed).
+async function readableIdle(kind: "readable" | "unreadable" | "norecord", windowSecs: number) {
+  let calls = 0;
+  let jobId = "";
+  let record: { state?: string } | undefined;
+  await counted(async w => {
+    jobId = kind === "unreadable" ? (await unreadableDelivery(w, windowSecs)).id : (await postedAndDelivered(w, windowSecs, true)).id;
+  }, async (w, count) => {
+    w.wallet.setPolls({ looking: false });
+    const first = count();
+    await advance(10 * 60_000);
+    calls = count() - first;
+    record = (await w.wallet.getJob(jobId, true)).deliveryRead;
+  }, p => p.set({ looking: false, walletTickSeconds: 20, historySeconds: 3600 }), undefined,
+  kind === "norecord" ? s => { const { probeDelivery: _p, ...rest } = s; return rest; } : undefined);
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  return { calls, record };
+}
+
+it("a delivery read once, 2 hours before its end and nobody looking, runs idle passes only", async () => {
+  const run = await readableIdle("readable", 2 * 3600);
+  expect(run.record?.state).toBe("readable");
+  expect(run.calls).toBeLessThanOrEqual(5);
+}, 240_000);
+
+it("the same readable delivery 10 minutes before its end is busy", async () => {
+  const run = await readableIdle("readable", 11 * 60);
+  expect(run.record?.state).toBe("readable");
+  expect(run.calls).toBeGreaterThan(150);
+}, 240_000);
+
+it("a delivery that cannot be read, 2 hours before its end, stays busy", async () => {
+  const run = await readableIdle("unreadable", 2 * 3600);
+  expect(run.record?.state).toBe("unreadable");
+  expect(run.calls).toBeGreaterThan(100);
+}, 240_000);
+
+it("a delivery with no readability record yet, 2 hours before its end, stays busy", async () => {
+  const run = await readableIdle("norecord", 2 * 3600);
+  expect(run.record).toBeUndefined();
+  expect(run.calls).toBeGreaterThan(50);
+}, 240_000);
