@@ -34,6 +34,9 @@ export const POLL_LIMITS = {
   historySeconds: [300, 3_600],
 } as const;
 
+/** A pass while nothing is time critical is never faster than this, whatever the server says. */
+export const IDLE_TICK_FLOOR_SECONDS = 120;
+
 /** The longest the wallet stays quiet after refusals, and the first quiet time when the server named none. */
 export const BACKOFF_FIRST_MS = 60_000;
 export const BACKOFF_MAX_MS = 60 * 60_000;
@@ -128,7 +131,7 @@ export class PollPolicy {
 
   /** Pace of a pass while nothing is open. Never faster than the busy pace. */
   idleTickMs(): number {
-    return Math.max(this.#settings.historySeconds, this.#settings.walletTickSeconds) * 1_000;
+    return Math.max(IDLE_TICK_FLOOR_SECONDS, this.#settings.historySeconds, this.#settings.walletTickSeconds) * 1_000;
   }
 
   /** How often the deposit history is read although no balance moved. */

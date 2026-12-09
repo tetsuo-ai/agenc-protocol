@@ -118,7 +118,9 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     expect(connection.sent.length).toBe(sentBefore);
     expect(heartbeatCount - heartbeatsBefore).toBeGreaterThanOrEqual(38);
     // The history is read when a balance changed (or a read is unfinished); every pass reads the balances once.
-    expect(methods.getBalances).toBeGreaterThanOrEqual(19);
+    // Nothing is time critical here (no review time is near), so the passes run at the idle pace: 300 s, 4 in 20 minutes.
+    expect(methods.getBalances).toBeGreaterThanOrEqual(3);
+    expect(methods.getBalances).toBeLessThanOrEqual(6);
     // The shared scan (earn-scan.ts) answers most sweeps from its last full read; the stand-in chain has no data slice, so its key probes are reads too.
     expect(methods.getProgramAccounts).toBeGreaterThanOrEqual(20);
 
@@ -129,7 +131,8 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     expect(await statuses()).toEqual(["delivered", "delivered", "waiting", "waiting", "waiting"]);
     world.sandbox.fund(world.wallet.mainAddress, 123_456n);
     expect(await world.sandbox.workOnce()).toBe(1);
-    await minute();
+    // A delivery on a job with a 24 h review time is first seen within one idle pass (5 minutes).
+    for (let i = 0; i < 6; i++) await minute();
     await new Promise<void>(resolve => realTimeout(resolve, 100));
     expect((await statuses()).filter(status => status === "delivered")).toHaveLength(3);
     expect(world.wallet.moneyHistory().rows).toContainEqual(expect.objectContaining({ kind: "deposit", delta: "123456" }));

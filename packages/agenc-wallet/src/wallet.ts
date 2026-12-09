@@ -385,6 +385,12 @@ const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const FAST_CHECK_IDLE_MAX_MS = 30_000;
 /** Within this time of a review deadline the check keeps its 5 s pace. */
 const FAST_CHECK_DEADLINE_MS = 15 * 60_000;
+/** Overview events reach listeners at most this often (a trailing one follows). */
+const OVERVIEW_EVENT_GAP_MS = 2_000;
+/** The wallet logs how many calls it made to the connection this often. */
+const RPC_SUMMARY_MS = 10 * 60_000;
+/** A delivery's first readability looks: arrival, +10 min, +1 h. While they last, the tick keeps its busy pace. */
+const FIRST_READ_LOOKS = 3;
 /**
  * How long after a job gives money back to the main balance a read of that
  * balance may still be from before: a connection can lag a little. Only a
@@ -857,6 +863,11 @@ export class AgencWallet {
   #unwatchPolls: (() => void) | null = null;
   /** Quick reads of a fresh safety check between housekeeping passes. */
   #checkTimer: ReturnType<typeof setInterval> | null = null;
+  #summaryTimer: ReturnType<typeof setInterval> | null = null;
+  #overviewAt = Number.NEGATIVE_INFINITY;
+  #overviewTrailing: ReturnType<typeof setTimeout> | null = null;
+  /** Per job: the readability state and warning last announced, so a look that finds the same says nothing. */
+  readonly #readAnnounced = new Map<string, string>();
   /** When the fast reads last read each service's check result, and any at all (wallet clock). */
   readonly #gateReadAt = new Map<string, number>();
   #lastGateReadAt = Number.NEGATIVE_INFINITY;
@@ -1046,6 +1057,22 @@ export class AgencWallet {
   }
 
   #emit(event: WalletEvent): void {
+    if (event.type === "overview") {
+      // At most one overview event per OVERVIEW_EVENT_GAP_MS: the first goes at once, the rest become one trailing event.
+      const now = Date.now();
+      const wait = this.#overviewAt + OVERVIEW_EVENT_GAP_MS - now;
+      if (wait > 0) {
+        if (this.#overviewTrailing === null && !this.#closed) {
+          this.#overviewTrailing = setTimeout(() => {
+            this.#overviewTrailing = null;
+            if (!this.#closed) this.#emit({ type: "overview" });
+          }, wait);
+          this.#overviewTrailing.unref?.();
+        }
+        return;
+      }
+      this.#overviewAt = now;
+    }
     for (const listener of this.#listeners) {
       try {
         listener(event);
@@ -3505,7 +3532,7 @@ export class AgencWallet {
     return job.payer === "main" ? MAIN_KEY : `wallet:${job.agentId}`;
   }
 
-  #patchJob(jobId: string, patch: (job: JobRecord, draft: WalletState) => void): void {
+  #patchJob(jobId: string, patch: (job: JobRecord, draft: WalletState) => void, announce = true): void {
     this.#store.update((draft) => {
       const job = draft.jobs[jobId];
       if (job === undefined) return;
@@ -3513,7 +3540,7 @@ export class AgencWallet {
       finishChildReserve(draft, job);
       job.updatedAt = this.#now();
     });
-    this.#emit({ type: "job", jobId });
+    if (announce) this.#emit({ type: "job", jobId });
   }
 
   #failJob(jobId: string, message: string): void {
@@ -4792,7 +4819,8 @@ export class AgencWallet {
     let watch = job.deliveryRead?.key === key ? job.deliveryRead : newWatch(key);
     const save = (next: ReadWatch) => {
       watch = next;
-      this.#patchJob(job.id, entry => { entry.deliveryRead = next; });
+      // The watch is bookkeeping: a look that finds nothing new tells nobody (the caller announces a change).
+      this.#patchJob(job.id, entry => { entry.deliveryRead = next; }, false);
     };
     const look = async (): Promise<ReadCheck> => {
       const at = this.#now();
@@ -4819,10 +4847,15 @@ export class AgencWallet {
       if (warn) {
         this.#patchJob(job.id, (entry, state) => {
           this.#note(state, { kind: "note", text: unreadableDeliveryWords(deadlineMs), agentId: entry.agentId || null, jobId: job.id });
-        });
-        this.#emit({ type: "activity" });
+        }, false);
       }
-      if (before !== check.state || warn) this.#emit({ type: "job", jobId: job.id });
+      // Say something only when the state or the warning changed since the last thing said about this job.
+      const announced = `${check.state}|${next.warnedAt ?? ""}`;
+      if (this.#readAnnounced.get(job.id) !== announced) {
+        this.#readAnnounced.set(job.id, announced);
+        if (warn) this.#emit({ type: "activity" });
+        this.#emit({ type: "job", jobId: job.id });
+      }
     }
 
     const last = watch.checks.at(-1);
@@ -5014,7 +5047,19 @@ export class AgencWallet {
         const same = before !== undefined && before.seen === seenKey ? before.same + 1 : 0;
         // A review time running out is never waited on slowly.
         const deadlineSoon = typeof submission?.reviewDeadlineAt === "number" && submission.reviewDeadlineAt * 1000 - this.#now() < FAST_CHECK_DEADLINE_MS;
-        const gap = deadlineSoon ? FAST_CHECK_IDLE_MIN_MS : Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same);
+        // Far from a deadline the check follows the server's pace (the housekeeping pace, the idle one while nobody
+        // looks), but never sleeps past the moment the deadline comes within FAST_CHECK_DEADLINE_MS.
+        let gap = FAST_CHECK_IDLE_MIN_MS;
+        if (!deadlineSoon) {
+          const floor = this.#polls.settings.looking ? this.#polls.busyTickMs() : this.#polls.idleTickMs();
+          gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), floor);
+          if (typeof submission?.reviewDeadlineAt === "number") {
+            gap = Math.max(FAST_CHECK_IDLE_MIN_MS, Math.min(gap, submission.reviewDeadlineAt * 1000 - FAST_CHECK_DEADLINE_MS - this.#now()));
+          } else {
+            // Not delivered yet: a delivery with a short review time must still be seen early enough to protect.
+            gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), Math.min(gap, this.#firstSightMs(current)));
+          }
+        }
         this.#deliveryWatch.set(job.id, { local: this.#deliveryLocalKey(this.#jobRecord(job.id)), seen: seenKey, same, nextAt: this.#now() + gap });
       }).catch(error => this.#log(`job ${job.id} required-file check: ${describeError(error)}`)));
     }
@@ -9667,12 +9712,7 @@ export class AgencWallet {
     if (this.#timer !== null || this.#closed) return;
     let lastTickAt = Date.now();
     void this.#tick(true);
-    const busy = (): boolean => Object.values(this.#store.state.jobs).some((job) =>
-      ["cleared", "hiring", "hired", "active"].includes(job.phase) || (job.phase === "done" && !job.tidied),
-    ) || Object.values(this.#store.state.agents).some((agent) =>
-      this.#earn.state(agent.id).state === "working" ||
-      agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
-    );
+    const busy = (): boolean => this.#timeCritical();
     const due = (): boolean => {
       if (intervalMs !== undefined) return true;
       // Open work keeps its pace in a quiet time: RpcLimit protects the connection, and a deadline must not pass unwatched.
@@ -9707,6 +9747,53 @@ export class AgencWallet {
       if (!quiet) void this.#refreshWorkQuotes();
     }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
+    this.#summaryTimer = setInterval(() => this.#logRpcSummary(), RPC_SUMMARY_MS);
+    this.#summaryTimer.unref?.();
+  }
+
+  /** The longest a delivery on this job may go unseen: a sixth of its review time, never under 5 s. */
+  #firstSightMs(job: JobRecord): number {
+    const secs = job.terms?.reviewWindowSecs ?? Number(this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS);
+    return Math.max(FAST_CHECK_IDLE_MIN_MS, secs * 1000 / 6);
+  }
+
+  /** One line in the local log: how many calls went to the connection in the last 10 minutes, by method. */
+  #logRpcSummary(): void {
+    const calls = this.#chain.rpcCalls;
+    if (calls) this.#log(calls.take(RPC_SUMMARY_MS / 60_000));
+  }
+
+  /**
+   * Something that cannot wait for the idle pace: a send in flight, a worker job running, a service being made
+   * ready or checked, a worker quote pending, a funding or settling step, a review deadline within
+   * FAST_CHECK_DEADLINE_MS, a delivery within its first readability looks. Buying jobs that only wait for a
+   * review, for hours, are not.
+   */
+  #timeCritical(): boolean {
+    const state = this.#store.state;
+    const now = this.#now();
+    if (this.#reviewSending.size > 0 || this.#workQuotes.size > 0) return true;
+    if (Object.values(state.reviewIntents ?? {}).some(intent => !intent.confirmed)) return true;
+    for (const job of Object.values(state.jobs)) {
+      if (["cleared", "hiring", "hired"].includes(job.phase) || (job.phase === "done" && !job.tidied)) return true;
+      if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest) continue;
+      if (typeof job.reviewDeadlineAt === "number") {
+        const left = job.reviewDeadlineAt * 1000 - now;
+        // Delivered: the 15 minutes before the review time ends, the first readability looks, and the hours in which
+        // an unreadable delivery is asked for changes or turned down by itself (one idle pass of lead, so the busy
+        // pace holds before that window opens).
+        if (left < FAST_CHECK_DEADLINE_MS || left < AUTO_TURN_DOWN_WITHIN_MS + this.#polls.idleTickMs()) return true;
+        if (job.deliveryRead && !job.deliveryRead.everReadable && job.deliveryRead.checks.length < FIRST_READ_LOOKS) return true;
+      } else if (!this.#polls.idlePassAllowed() || this.#polls.idleTickMs() > this.#firstSightMs(job)) {
+        // Not delivered yet: a delivery is first seen within a sixth of the review time (the idle pace when that is
+        // longer). While the server wants no idle passes, this open job keeps its pass: a delivery must not go unseen.
+        return true;
+      }
+    }
+    return Object.values(state.agents).some((agent) =>
+      this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
+      agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
+    );
   }
 
   /** Take the storefront settings the host passes (Desktop's, from AgenC's policy and the person's switch). */
@@ -9807,6 +9894,10 @@ export class AgencWallet {
     this.#chosenStepTimers.clear();
     if (this.#checkTimer !== null) clearInterval(this.#checkTimer);
     this.#checkTimer = null;
+    if (this.#summaryTimer !== null) clearInterval(this.#summaryTimer);
+    this.#summaryTimer = null;
+    if (this.#overviewTrailing !== null) clearTimeout(this.#overviewTrailing);
+    this.#overviewTrailing = null;
     await this.#earn.stopAll();
     if (this.#ticking !== null) await this.#ticking.catch(() => undefined);
     // Cancellation reaches the transports first. Join their wallet continuations

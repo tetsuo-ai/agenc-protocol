@@ -64,6 +64,8 @@ export interface RawAccount {
 }
 
 export interface Chain {
+  /** The calls this connection handed out since the last summary (the wallet logs them every 10 minutes). */
+  rpcCalls?: import("./rpc-limit.js").RpcCallLog;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
   accountChanges?(account: Address, before?: string, until?: string): Promise<ChangePage>;
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
@@ -272,6 +274,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       return await limit.run(() => {
         assertRpcAdmission(config);
         handed = true;
+        limit.calls.note(method);
         if (signature !== null) unsent!.handed(signature);
         return base(config);
       }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
@@ -511,6 +514,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     listingSendOutcome,
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
     network: options.network,
+    rpcCalls: limit.calls,
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
     clientFor(signer, sendOptions) {

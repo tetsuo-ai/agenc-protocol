@@ -79,6 +79,32 @@ export interface RpcLimitCounts {
   pauses: number;
 }
 
+/** What the marketplace's connection counts one call as: a program scan is 5 units, any other call 1. */
+export const RPC_UNITS: Readonly<Record<string, number>> = { getProgramAccounts: 5 };
+
+/**
+ * The calls handed to the connection since the last summary, by method. Only method names and counts:
+ * no addresses, keys or call contents.
+ */
+export class RpcCallLog {
+  #byMethod = new Map<string, number>();
+  note(method: string): void {
+    this.#byMethod.set(method || "unknown", (this.#byMethod.get(method || "unknown") ?? 0) + 1);
+  }
+  /** The summary line for the calls since the last one, and a fresh count. */
+  take(minutes: number): string {
+    let calls = 0;
+    let units = 0;
+    const parts = [...this.#byMethod].sort((a, b) => b[1] - a[1]).map(([method, count]) => {
+      calls += count;
+      units += count * (RPC_UNITS[method] ?? 1);
+      return `${method} ${count}`;
+    });
+    this.#byMethod = new Map();
+    return `rpc in the last ${minutes} min: ${calls} calls (${parts.join(", ") || "none"}), units ${units}`;
+  }
+}
+
 export const DEFAULT_PAUSE_MS = 15_000;
 export const DEFAULT_MAX_PAUSE_MS = 120_000;
 export const DEFAULT_MAX_WAIT_MS = 10_000;
@@ -101,6 +127,8 @@ export class RpcLimit {
   /** The next pause's length; back to the first after any answer. */
   #nextPauseMs: number;
   readonly counts: RpcLimitCounts = { sent: 0, refused: 0, heldBack: 0, pauses: 0 };
+  /** Calls handed to the connection, by method, for the wallet's periodic summary. */
+  readonly calls = new RpcCallLog();
 
   constructor(options: RpcLimitOptions) {
     this.#interval = Number.isFinite(options.ratePerSecond) && options.ratePerSecond > 0 ? 1000 / options.ratePerSecond : 0;
