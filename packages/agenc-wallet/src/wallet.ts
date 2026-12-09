@@ -4479,7 +4479,9 @@ export class AgencWallet {
     // again when a request changes hands.
     let knownRecorded = job.providerRecorded;
     let read = await tracking?.read;
-    let seen = await inspectJob(this.#chain, task, provider, read);
+    // A pass shares one clock sample for every turned-down job it reads.
+    const sharedClock = tracking && (async () => (await tracking.clock()).seconds);
+    let seen = await inspectJob(this.#chain, task, provider, read, sharedClock);
     if (seen === null) return;
 
     if (job.terms?.contest) {
