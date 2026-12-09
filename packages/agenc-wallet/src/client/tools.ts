@@ -7,6 +7,7 @@
 // service and a request, or a request and a reward; the wallet service
 // decides whether the agent's own allowance covers it or a person has to say
 // yes.
+import { jobTitle } from "./job-title.js";
 import { formatMoney, formatWait } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
@@ -171,7 +172,7 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
   {
     name: "market_review",
     description:
-      "For a contest, draft winner, reject or release for an entry_id. The owner confirms in Jobs. Use record to read the review history and costs. Use ask_changes, draft_rejection or draft_dispute with a note to prepare a decision for the owner in Market. Approve pays the provider. Refund cancels an eligible job.",
+      "For a contest, draft winner, reject or release for an entry_id. For a job with one worker, reject needs only a note and saves a draft. The owner confirms in Jobs. Use record to read the review history and costs. Use ask_changes, draft_rejection or draft_dispute with a note to prepare a decision for the owner in Market. Approve pays the provider. Refund cancels an eligible job.",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -179,7 +180,7 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
       required: ["job_id", "action"],
       properties: {
         job_id: { type: "string", minLength: 1, maxLength: MAX_MARKET_ID_LENGTH },
-        entry_id: { type: "string", maxLength: 64, description: "Contest submission ID from market_status." },
+        entry_id: { type: "string", maxLength: 64, description: "Contest submission ID from market_status. Needed only when the job has several entries. Leave it out for a job with one worker." },
         event_id: { type: "string", pattern: "^[0-9a-f]{64}$", description: "For dismiss_reminder, the exact event ID from market_status." },
         action: { type: "string", enum: ["approve", "ask_changes", "refund", "draft_rejection", "draft_dispute", "record", "winner", "reject", "release", "dismiss_reminder", "rate"] },
         note: {
@@ -260,7 +261,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.parties && {parties:job.parties}),
     ...(review && { review }),
     // A request has no service: it is the agent's own, open to anyone.
-    ...(job.kind === "request" ? { posted_request: job.title } : { service: job.title }),
+    ...(job.kind === "request" ? { posted_request: jobTitle(job.title) } : { service: jobTitle(job.title) }),
     status: job.status,
     status_text: job.statusText,
     price: formatMoney(job.price),
@@ -430,7 +431,7 @@ export async function runMarketTool(
       if (!decided) {
         return {
           ok: true,
-          message: `Waiting for the user to approve ${formatMoney(job.price)} for ${job.title} in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer.`,
+          message: `Waiting for the user to approve ${formatMoney(job.price)} for ${jobTitle(job.title)} in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer.`,
           job: describeJob(job, now()),
           ...("receipt" in started && {receipt:started.receipt}),
         };
@@ -593,6 +594,16 @@ export async function runMarketTool(
       }
       const { dismissed } = await client.call("jobs.dismiss", { id }, callOptions);
       return { ok: dismissed, message: dismissed ? "Reminder dismissed." : "The reminder changed. Check the job again." };
+    }
+    if ((action === "winner" || action === "reject" || action === "release") && args.entry_id === undefined) {
+      // Only a contest has several entries. A single-worker job has one delivery, so a turn-down is the same saved
+      // draft the Market card makes, and the owner confirms it there.
+      const { job } = await client.call("jobs.get", { jobId }, callOptions);
+      if (!job.terms?.contest) {
+        if (action !== "reject") return { ok: false, message: "This job is not a contest. Use approve to pay it or refund to cancel it." };
+        await client.call("jobs.draftReview", { jobId, note: text(args.note, "note", 2000, true)!, action: "reject" }, callOptions);
+        return { ok: true, message: "Draft saved. The owner can review it on this job in Market." };
+      }
     }
     if (action === "winner" || action === "reject" || action === "release") {
       const entryId = text(args.entry_id, "entry_id", 64, true)!;
