@@ -2,6 +2,9 @@
 // ids but are not registered on the marketplace (the live shape). Every single account read the panel set makes is
 // one getAccountInfo on the real connection (readAccount, readAccountInfo, readRawAccount, clusterTime).
 // Old source (495a9e63): 2 reads for every overview; now once per agent every 5 minutes, and after a pass or a fresh overview.
+import path from "node:path";
+import { loadState as loadWorkerState } from "@tetsuo-ai/agenc-worker";
+import { findAgentPda } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Chain } from "../src/chain.js";
 import { REVIEW_ALLOWANCE, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -40,12 +43,12 @@ async function setup() {
   await w.fundAgent(agents[0]!.id, { usdCents: 4000 });
   for (const agent of agents.slice(0, 2)) { await setEarnWithApproval(w, agent.id, true, 10); w.chooseWork(agent.id, true); }
   await eventually(async () => (await w.overview({ fresh: true })).agents[0]?.earn.setAside.lamports !== "0" ? true : null, 30_000);
-  // Find the two registration records, then stop them from existing.
-  counting = true; calls.length = 0;
-  await w.overview({ fresh: true });
-  counting = false;
-  for (const call of calls) if (call.method === "readAccountInfo" || call.method === "readRawAccount" || call.method === "readAccount") unregistered.add(call.key);
-  expect(unregistered.size).toBeGreaterThanOrEqual(2);
+  // The two registration records: their addresses come from the worker's own state, then they stop existing.
+  for (const agent of agents.slice(0, 2)) {
+    const hex = loadWorkerState(path.join(world.dataDir, "earn", agent.id)).agentIdHex;
+    expect(hex).not.toBeNull();
+    unregistered.add((await findAgentPda({ agentId: Uint8Array.from(Buffer.from(hex!, "hex")) }))[0]);
+  }
   await w.overview({ fresh: true });
   return w;
 }

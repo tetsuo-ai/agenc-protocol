@@ -5068,6 +5068,10 @@ export class AgencWallet {
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
           this.#locks.has(`job:${job.id}`)) continue;
+      // Changes asked and nothing delivered since: back in progress with no review time. There is no delivery to
+      // protect. The pass sees a new one (the first-sight rule in `#timeCritical`) and the check starts again when it
+      // has patched the job to pending validation.
+      if (job.changesRequested === true && job.chainStatus === "in_progress" && job.reviewDeadlineAt === null) continue;
       live.add(job.id);
       // Nothing changed here or on the chain at the last reads: wait longer
       // (5 s, 10 s, 20 s, 30 s). A change of the job's own record, or of what

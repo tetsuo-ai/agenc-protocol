@@ -678,3 +678,61 @@ it("finding 4: a 1.5 h review with no readability record gets its change request
   expect(minute).toBeGreaterThan(0);
   expect(minute).toBeLessThanOrEqual(11.5);
 }, 900_000);
+
+// 0.1.29 seven: a buying job with agreed outputs, delivered, then changes asked (back in progress, no review deadline).
+// Nothing is waiting for review: the required-file check has nothing to protect. A new delivery is seen by the pass
+// (first-sight rule) and by the events, not by a read of this job every 25 s while Market is on screen.
+const changesAsked = async (w: World) => {
+  const id = (await postedAndDelivered(w, 4 * 3600, true)).id;
+  await w.wallet.tick();
+  await w.wallet.confirmReview(id, await w.wallet.draftReview(id, "change", "Please add a line."), true);
+  expect((await w.wallet.getJob(id, true)).status).not.toBe("delivered");
+  return id;
+};
+
+it("a job with changes asked and no new delivery makes no reads of its own, Market on screen or closed", async () => {
+  const looking = await quietCalls(changesAsked, { looking: true }, FAST_ONLY);
+  const away = await quietCalls(changesAsked, { looking: false }, FAST_ONLY);
+  if (process.env.PACE_LOG) console.log(`changes asked, 4 h review, 10 min: looking ${looking.calls} away ${away.calls}`);
+  // Old checks: looking up to one read of the job each 25 s (about 20 in 10 minutes), closed one each idle pace.
+  expect(looking.calls).toBe(0);
+  expect(away.calls).toBe(0);
+}, 240_000);
+
+it("after changes asked, a resubmitted delivery is still seen and protected", async () => {
+  let id = "";
+  let redeliver: (() => Promise<unknown>) | undefined;
+  await counted(async w => {
+    const job = await postedAndDelivered(w, 900, true);
+    id = job.id; redeliver = job.deliver;
+    await w.wallet.tick();
+    await w.wallet.confirmReview(id, await w.wallet.draftReview(id, "change", "Please add a line."), true);
+  }, async w => {
+    w.wallet.setPolls({ looking: true });
+    await advance(60_000);
+    expect((await w.wallet.getJob(id, true)).status).not.toBe("delivered");
+    // A worker delivers again: the job is seen waiting for review again within the first-sight time (a sixth of 15 min).
+    await redeliver!().catch(() => {});
+    await advance(3 * 60_000);
+    const view = await w.wallet.getJob(id, true);
+    expect(["delivered", "in_review", "turned_down"]).toContain(view.status);
+  }, undefined, FAST_ONLY);
+}, 240_000);
+
+it("the call summary names at most 8 most-read addresses, each with its count, and nothing else", () => {
+  const calls = new RpcCallLog();
+  const key = (n: number) => "Key" + "ABCDEFGHJKLM"[n] + "1111111111111111111111111111111111111";
+  for (let n = 0; n < 12; n++) for (let i = 0; i <= n; i++) calls.note("getAccountInfo", key(n));
+  calls.note("getMultipleAccounts", [key(11), key(11), "not an address", { secret: "x" }]);
+  calls.note("getBalance", key(3));
+  calls.note("getAccountInfo", 5);
+  const line = calls.take(10);
+  const listed = line.split("most read: ")[1]!.split(", ");
+  expect(listed).toHaveLength(8);
+  expect(listed[0]).toBe(`${key(11)} 14`);
+  expect(listed[7]).toBe(`${key(4)} 5`);
+  expect(line).not.toMatch(/not an address|secret/);
+  // Counts start again; a key read once is not listed.
+  calls.note("getAccountInfo", key(1));
+  expect(calls.take(10)).toBe("rpc in the last 10 min: 1 calls (getAccountInfo 1), units 1");
+});

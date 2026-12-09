@@ -274,7 +274,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       return await limit.run(() => {
         assertRpcAdmission(config);
         handed = true;
-        limit.calls.note(method);
+        limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
         return base(config);
       }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });

@@ -83,13 +83,22 @@ export interface RpcLimitCounts {
 export const RPC_UNITS: Readonly<Record<string, number>> = { getProgramAccounts: 5 };
 
 /**
- * The calls handed to the connection since the last summary, by method. Only method names and counts:
- * no addresses, keys or call contents.
+ * The calls handed to the connection since the last summary, by method, and the (at most 8) account addresses read
+ * most often. Only method names, addresses and counts: no call contents.
  */
 export class RpcCallLog {
   #byMethod = new Map<string, number>();
-  note(method: string): void {
+  /** Reads by address, for the summary's most-read list. Capped, so a long scan cannot grow it. */
+  #byKey = new Map<string, number>();
+  note(method: string, keys?: unknown): void {
     this.#byMethod.set(method || "unknown", (this.#byMethod.get(method || "unknown") ?? 0) + 1);
+    // Account reads: the address (getAccountInfo) or each address (getMultipleAccounts). Nothing else is kept.
+    if (method !== "getAccountInfo" && method !== "getMultipleAccounts") return;
+    for (const key of Array.isArray(keys) ? keys : [keys]) {
+      if (typeof key !== "string" || !ADDRESS.test(key)) continue;
+      if (!this.#byKey.has(key) && this.#byKey.size >= KEY_LIMIT) continue;
+      this.#byKey.set(key, (this.#byKey.get(key) ?? 0) + 1);
+    }
   }
   /** The summary line for the calls since the last one, and a fresh count. */
   take(minutes: number): string {
@@ -100,10 +109,18 @@ export class RpcCallLog {
       units += count * (RPC_UNITS[method] ?? 1);
       return `${method} ${count}`;
     });
+    // Only an address read more than once says anything: a burst that repeats.
+    const top = [...this.#byKey].filter(([, count]) => count > 1).sort((a, b) => b[1] - a[1]).slice(0, 8)
+      .map(([key, count]) => `${key} ${count}`);
     this.#byMethod = new Map();
-    return `rpc in the last ${minutes} min: ${calls} calls (${parts.join(", ") || "none"}), units ${units}`;
+    this.#byKey = new Map();
+    return `rpc in the last ${minutes} min: ${calls} calls (${parts.join(", ") || "none"}), units ${units}` +
+      (top.length ? `, most read: ${top.join(", ")}` : "");
   }
 }
+
+const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const KEY_LIMIT = 500;
 
 export const DEFAULT_PAUSE_MS = 15_000;
 export const DEFAULT_MAX_PAUSE_MS = 120_000;
