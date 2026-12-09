@@ -1,11 +1,13 @@
 // 0.1.29 pace: the wallet's background reads follow the server's pace. Fake timers; calls are counted through the
 // stand-in connection. A review deadline within 15 minutes keeps the 5 s check and its protection exactly.
 import { createHash } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import type { Address } from "@solana/kit";
 import { findTaskJobSpecPda, getTaskJobSpecDecoder, findAgentPda, findClaimPda, facade, values } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
-import { readProtocolConfig } from "../src/market.js";
+import { inspectJob, readProtocolConfig } from "../src/market.js";
+import type { Chain } from "../src/chain.js";
 import type { MarketServices } from "../src/services.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { RpcCallLog } from "../src/rpc-limit.js";
@@ -14,11 +16,15 @@ import { startWorld, type World } from "./harness.js";
 import { chainThrough, refusingConnection } from "./rpc-standin.js";
 
 const realTimeout = setTimeout;
+/** With PACE_OUT set, a measured figure is appended to that file (a passing test prints nothing). */
+const note = (line: string) => { if (process.env.PACE_OUT) appendFileSync(process.env.PACE_OUT, line + "\n"); };
 const outputs = { requiredFiles: ["welcome.txt"], allowTextOnly: false };
 
 let world: World | undefined;
 afterEach(async () => {
   vi.useRealTimers();
+  chainHook = undefined;
+  wireQuiet = false;
   await world?.wallet.close();
   world = undefined;
 });
@@ -47,11 +53,16 @@ async function postedAndDelivered(w: World, reviewWindowSecs: number, attached =
   if (publishNote) await uploadResult({ uploaderUrl: uploader.url, body: Buffer.from(note), fetchImpl: uploader.fetch! });
   const submit = () => client.submitTaskResult({ task, worker, claim, authority, proofHash: proof, resultData: new Uint8Array(64).fill(1) });
   if (!later) await submit();
-  return Object.assign(job, { deliver: submit });
+  // A second delivery with another note (published, so it can be read); the note names no file.
+  const redeliver = async (text: string) => {
+    await uploadResult({ uploaderUrl: uploader.url, body: Buffer.from(text), fetchImpl: uploader.fetch! });
+    await client.submitTaskResult({ task, worker, claim, authority, proofHash: createHash("sha256").update(text).digest(), resultData: new Uint8Array(64).fill(1) });
+  };
+  return Object.assign(job, { deliver: submit, redeliver, workerAgent: worker as Address });
 }
 
 /** A request taken by an outside worker that records only its delivery's fingerprint (never published): unreadable. */
-async function unreadableDelivery(w: World, reviewWindowSecs: number) {
+async function unreadableDelivery(w: World, reviewWindowSecs: number, publish = false) {
   const { wallet, sandbox } = w;
   const { approval } = await wallet.quotePost({ request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs });
   const posted = await wallet.decideApproval(approval!.id, true);
@@ -66,11 +77,24 @@ async function unreadableDelivery(w: World, reviewWindowSecs: number) {
   const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
   await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
   const proof = createHash("sha256").update("The moon leans close to hear the sea").digest();
+  // With `publish` the note is on the uploader too: the delivery can be read, and there are no agreed files.
+  if (publish) {
+    const uploader = sandbox.services.resultUploader(sandbox.market.moderator.signer)!;
+    await uploadResult({ uploaderUrl: uploader.url, body: Buffer.from("The moon leans close to hear the sea"), fetchImpl: uploader.fetch! });
+  }
   const resultData = new Uint8Array(64);
   resultData.set(new TextEncoder().encode(proof.toString("hex")));
   sandbox.advanceClock(60);
   await client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: proof, resultData })]);
-  return posted;
+  // A second delivery that records only its fingerprint (never published): unreadable.
+  const redeliver = async (text: string) => {
+    const again = createHash("sha256").update(text).digest();
+    const data = new Uint8Array(64);
+    data.set(new TextEncoder().encode(again.toString("hex")));
+    sandbox.advanceClock(1);
+    await client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: again, resultData: data })]);
+  };
+  return Object.assign(posted, { redeliver, workerAgent });
 }
 
 /** Fake time moves in 5 s steps, with a real beat after each so the wallet's promises settle. */
@@ -82,16 +106,45 @@ async function advance(ms: number) {
   }
 }
 
+/**
+ * Tests that need the quiet time after refusals (as the wallet's own connection layer makes it): a refused call (429
+ * or 503) is passed to the polling policy, an answer ends the doubling and, when sent after the last refusal, the quiet time.
+ */
+let wiredPolls: PollPolicy | undefined;
+let wireQuiet = false;
+function quietWiring(chain: Chain): Chain {
+  if (!wireQuiet) return chain;
+  return new Proxy(chain, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function" || ["network", "transferFeeLamports", "clientFor", "sendSigned", "gpa"].includes(String(key))) return typeof value === "function" ? value.bind(target) : value;
+    return async (...args: unknown[]) => {
+      const sentAt = Date.now();
+      try {
+        const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+        wiredPolls?.noteAnswer(sentAt);
+        return result;
+      } catch (error) {
+        const status = (error as { context?: { statusCode?: number } }).context?.statusCode;
+        if (status === 429 || status === 503) wiredPolls?.noteRefusal(null);
+        throw error;
+      }
+    };
+  } });
+}
+
 let lastConnection: ReturnType<typeof refusingConnection> | undefined;
 let extraWorld: NonNullable<Parameters<typeof startWorld>[0]>["earn"] | undefined;
+/** A wrapper the test puts on the sandbox chain before the stand-in connection (to make a read fail). */
+let chainHook: ((chain: Chain) => Chain) | undefined;
 async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number, services?: (s: MarketServices) => MarketServices) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
   lastConnection = connection;
-  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base), ...(services && { services }), ...(extraWorld && { earn: extraWorld as never }) });
+  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => quietWiring(chainThrough(chainHook ? chainHook(chain) : chain, () => connection.base)), ...(services && { services }), ...(extraWorld && { earn: extraWorld as never }) });
   await setup(world);
   await world.wallet.close();
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
   const policy = new PollPolicy(() => Date.now());
+  wiredPolls = policy;
   polls?.(policy);
   world.wallet = await world.reopen({ polls: policy });
   world.wallet.start(startEvery);
@@ -272,6 +325,8 @@ async function quietCalls(setup: (w: World) => Promise<string>, opts: { looking?
   return { calls, jobId };
 }
 
+/** Calls in 10 minutes for one claimed job with nobody looking: measured on 36f2e967 and unchanged by the probe. */
+const IDLE_CALLS_BOUND = 12;
 // Housekeeping passes every 10 hours: only the 5 s required-file check reads in these tests.
 const FAST_ONLY = 36_000_000;
 const attachedJob = async (w: World, windowSecs: number) => (await postedAndDelivered(w, windowSecs, true)).id;
@@ -635,7 +690,8 @@ it("finding 1: a due pass that fails (429) is tried again at the next wake, not 
   // The look at 70 minutes opens the turn-down. The connection refuses everything from minute 69 to 72.
   const minute = await minuteOfDecision(3.5 * 3600, 90, { at: (m, _w, refuse) => { if (m >= 69 && m < 72) refuse(true); else refuse(false); } });
   expect(minute).toBeGreaterThan(0);
-  expect(minute).toBeLessThanOrEqual(74);
+  // Tried again 1, 2, 4 wakes after each failure (20, 40, 80 s): within a few minutes of the outage, not at the next idle pass.
+  expect(minute).toBeLessThanOrEqual(76);
 }, 900_000);
 
 it("finding 2: a full pass that falls due during a long pass for one job runs right after it", async () => {
@@ -701,22 +757,162 @@ it("a job with changes asked and no new delivery makes no reads of its own, Mark
 
 it("after changes asked, a resubmitted delivery is still seen and protected", async () => {
   let id = "";
-  let redeliver: (() => Promise<unknown>) | undefined;
+  let job: Awaited<ReturnType<typeof postedAndDelivered>> | undefined;
+  let decidedAfter = -1;
   await counted(async w => {
-    const job = await postedAndDelivered(w, 900, true);
-    id = job.id; redeliver = job.deliver;
+    job = await postedAndDelivered(w, 900, true);
+    id = job.id;
     await w.wallet.tick();
     await w.wallet.confirmReview(id, await w.wallet.draftReview(id, "change", "Please add a line."), true);
   }, async w => {
-    w.wallet.setPolls({ looking: true });
-    await advance(60_000);
-    expect((await w.wallet.getJob(id, true)).status).not.toBe("delivered");
-    // A worker delivers again: the job is seen waiting for review again within the first-sight time (a sixth of 15 min).
-    await redeliver!().catch(() => {});
-    await advance(3 * 60_000);
-    const view = await w.wallet.getJob(id, true);
-    expect(["delivered", "in_review", "turned_down"]).toContain(view.status);
-  }, undefined, FAST_ONLY);
+    w.wallet.setPolls({ looking: false });
+    await advanceBoth(w, 60_000);
+    // A worker delivers again without the agreed file. The wallet is not asked: the chain itself shows what it did.
+    await job!.redeliver("Here is a note with no file.");
+    expect(await waiting(w, job!.task as Address, job!.workerAgent)).toBe(true);
+    // The review is 15 minutes; the first-sight time is a sixth of it (150 s), the idle pace 5 minutes.
+    for (let t = 20; t <= 8 * 60 && decidedAfter < 0; t += 20) {
+      await advanceBoth(w, 20_000);
+      if (!(await waiting(w, job!.task as Address, job!.workerAgent))) decidedAfter = t;
+    }
+  }, p => p.set({ looking: false, walletTickSeconds: 20, historySeconds: 300 }));
+  note(`after changes asked, resubmission answered after ${decidedAfter} s`);
+  // Decided well inside the review time, and by the wallet's own passes (no 10 h interval, no read by the test).
+  expect(decidedAfter).toBeGreaterThan(0);
+  expect(decidedAfter).toBeLessThanOrEqual(8 * 60);
+}, 240_000);
+
+// ---- the money review of c76ad38e (Fable): findings 1 to 3. Each fails on 36f2e967.
+/** Whether the job's review is still waiting, read from the chain itself (the wallet is not asked, so its quiet time is not ended). */
+async function waiting(w: World, task: Address, workerAgent: Address) {
+  const seen = await inspectJob(w.sandbox.chain, task, workerAgent);
+  return seen?.status === "pending_validation";
+}
+
+/**
+ * The connection refuses until the doubling quiet time is long (at least `quietMin` minutes left), then works again.
+ * Two minutes later the worker delivers again. Returns the minutes from that delivery to the wallet's decision (change
+ * request or turn-down, seen on the chain itself) or -1 when none came in time to the review end plus 10 minutes.
+ */
+async function resubmitAfterOutage(reviewSecs: number, kind: "files" | "unreadable", quietMin: number) {
+  let decided = -1;
+  beatMs = 100;
+  wireQuiet = true;
+  let job!: Awaited<ReturnType<typeof postedAndDelivered>> | Awaited<ReturnType<typeof unreadableDelivery>>;
+  await counted(async w => {
+    job = kind === "files" ? await postedAndDelivered(w, reviewSecs, true) : await unreadableDelivery(w, reviewSecs);
+    await w.wallet.tick();
+    await w.wallet.confirmReview(job.id, await w.wallet.draftReview(job.id, "change", "Please add a line."), true);
+  }, async w => {
+    w.wallet.setPolls({ looking: false });
+    const task = job.task as Address;
+    let outageEndedAt = -1;
+    let delivered = -1;
+    for (let at = 0; at < 6 * 3600 && decided < 0; at += 20) {
+      if (outageEndedAt < 0 && wiredPolls!.backoffUntil - Date.now() >= quietMin * 60_000) outageEndedAt = at;
+      lastConnection!.refuseAll = outageEndedAt < 0;
+      if (delivered < 0 && outageEndedAt >= 0 && at >= outageEndedAt + 120) {
+        if (kind === "files") await (job as Awaited<ReturnType<typeof postedAndDelivered>>).redeliver("Here is a note with no file.");
+        else await (job as Awaited<ReturnType<typeof unreadableDelivery>>).redeliver("Another unreadable couplet");
+        delivered = at;
+      }
+      await advanceBoth(w, 20_000);
+      if (delivered >= 0 && !(await waiting(w, task, (job as { workerAgent: Address }).workerAgent))) decided = (at + 20 - delivered) / 60;
+      if (delivered >= 0 && at - delivered > (reviewSecs + 600)) break;
+    }
+  }, p => { p.set({ looking: false, walletTickSeconds: 20, historySeconds: 300 }); });
+  beatMs = 3;
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  return decided;
+}
+
+it("r1 finding 1: a 30 min review with agreed files, changes asked, after an outage with growing quiet times: the change request goes before the review ends", async () => {
+  const minutes = await resubmitAfterOutage(1800, "files", 31);
+  note(`finding 1, files: decision ${minutes} min after the resubmission`);
+  expect(minutes).toBeGreaterThan(0);
+  expect(minutes).toBeLessThan(25);
+}, 1_800_000);
+
+it("r1 finding 1: the same with no agreed files and an unreadable resubmission, 1 h review", async () => {
+  const minutes = await resubmitAfterOutage(3600, "unreadable", 59);
+  note(`finding 1, unreadable: decision ${minutes} min after the resubmission`);
+  expect(minutes).toBeGreaterThan(0);
+  expect(minutes).toBeLessThan(55);
+}, 1_800_000);
+
+it("r1 finding 2: a step that always fails is retried 1, 2, 4 wakes apart and not after the review end plus 10 minutes", async () => {
+  let failing = false;
+  const tries: number[] = [];
+  chainHook = chain => new Proxy(chain, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function") return value;
+    if (key === "readRawAccount" || key === "readRawAccounts") {
+      return (...args: unknown[]) => {
+        if (failing) { tries.push(Date.now()); throw new Error("the job state is not known"); }
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    }
+    return value.bind(target);
+  } });
+  let endMs = 0;
+  let jobId = "";
+  beatMs = 50;
+  await counted(async w => {
+    const job = await unreadableDelivery(w, 600, true);
+    jobId = job.id;
+    await w.wallet.tick();
+    const seen = await inspectJob(w.sandbox.chain, job.task as Address, job.workerAgent);
+    endMs = (seen?.submission?.reviewDeadlineAt ?? 0) * 1000;
+  }, async w => {
+    w.wallet.setPolls({ looking: false });
+    // The wallet reads the delivery (its record then has the review end) before the steps start to fail.
+    await w.wallet.tick();
+    expect((await w.wallet.getJob(jobId, false)).status).toBe("delivered");
+    // The review ends about 10 minutes after the delivery. From now on every step for the job fails.
+    // The chain's clock and the wallet's differ a little: the end is judged by the chain's.
+    endMs -= (await w.sandbox.chain.clusterTime()) * 1000 - Date.now();
+    failing = true;
+    await advanceBoth(w, 30 * 60_000);
+  }, p => p.set({ looking: false, walletTickSeconds: 20, historySeconds: 3600 }));
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  note(`finding 2: ${tries.length} tries in 30 min, ${tries.filter(at => at > endMs + 600_000).length} after end+10, last ${tries.length ? Math.round(((tries.at(-1) ?? 0) - endMs) / 60_000 * 10) / 10 : -1} min after the end`);
+  expect(tries.length).toBeGreaterThan(0);
+  expect(tries.length).toBeLessThanOrEqual(40);
+  expect(tries.filter(at => at > endMs + 600_000).length).toBe(0);
+}, 1_800_000);
+
+it("r1 finding 3: tick() during a pass for some jobs answers only after the full pass that follows", async () => {
+  let looks = 0;
+  const slow = (s: MarketServices): MarketServices => ({ ...s, probeDelivery: async function (this: unknown, ...args: Parameters<NonNullable<MarketServices["probeDelivery"]>>) {
+    looks += 1;
+    if (looks === 2) await new Promise<void>(resolve => setTimeout(resolve, 150_000));
+    return s.probeDelivery!.apply(this, args);
+  } });
+  let balanceReadsAtAnswer = -1;
+  await counted(async w => { await unreadableDelivery(w, 24 * 3600); }, async w => {
+    w.wallet.setPolls({ looking: false });
+    await advanceBoth(w, 670_000);
+    const before = lastConnection!.calls.filter(c => c.method === "getBalances").length;
+    const asked = w.wallet.tick().then(() => { balanceReadsAtAnswer = lastConnection!.calls.filter(c => c.method === "getBalances").length - before; });
+    for (let t = 0; t < 400_000 && balanceReadsAtAnswer < 0; t += 10_000) await advanceBoth(w, 10_000);
+    await asked;
+  }, p => p.set({ looking: false, walletTickSeconds: 20, historySeconds: 3600 }), undefined, slow);
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  note(`finding 3: balance reads at the answer ${balanceReadsAtAnswer}`);
+  // The full pass reads the balances: the answer comes after it.
+  expect(balanceReadsAtAnswer).toBeGreaterThan(0);
+}, 900_000);
+
+it("one claimed job, nothing delivered, Market closed, the connection working: the quiet-time probe adds no calls in 10 minutes", async () => {
+  const { calls } = await quietCalls(async w => (await postedAndDelivered(w, 1800, true, true)).id, { looking: false });
+  note(`idle cost: ${calls} calls in 10 min (one claimed job, Market closed)`);
+  expect(calls).toBeLessThanOrEqual(IDLE_CALLS_BOUND);
 }, 240_000);
 
 it("the call summary names at most 8 most-read addresses, each with its count, and nothing else", () => {

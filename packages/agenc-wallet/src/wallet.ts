@@ -452,6 +452,8 @@ const OFFER_CHECK_RETRY_MS = 60_000;
  */
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
+/** A failing step is not tried again once the review end and this much time have passed (by the chain's clock). */
+const FAILED_STEP_GRACE_MS = 10 * 60_000;
 /**
  * Time an automatic "Ask for changes" needs before the review deadline. A buyer decision carries the newest
  * confirmed blockhash with its whole life (`reviewBlockhash`: 150 blocks, about 30 s measured on mainnet in December
@@ -855,8 +857,11 @@ export class AgencWallet {
   readonly #unreadWakeAt = new Map<string, number>();
   /** When each job last had its own pass started (unix ms): a moment it must act at counts once a pass starts after it. */
   readonly #jobServed = new Map<string, number>();
-  /** When a step for a job last ended with an error (unix ms): the job is due again one wake later, as the busy pace retried it. */
-  readonly #jobFailedAt = new Map<string, number>();
+  /**
+   * When a step for a job last ended with an error (unix ms) and how many in a row: the job is due again 1, 2, 4 ...
+   * wakes later (at most the idle pace). A step that goes through clears it.
+   */
+  readonly #jobFailedAt = new Map<string, { at: number; tries: number }>();
   /** Per job: the delivery (its fingerprint) and the wallet-clock moments of its change-request check, kept without a readability record. */
   readonly #unreadMoments = new Map<string, { hash: string; wake?: number; tried?: number }>();
   readonly #panelQuotes = new Map<string, { job: JobRecord; approval: ApprovalRecord }>();
@@ -3657,6 +3662,15 @@ export class AgencWallet {
         try { await this.#adoptRestoredFunding(jobId); }
         catch (error) { this.#log(`job ${jobId} restored funding: ${describeError(error)}`); return; }
       }
+      // A step that failed before is not tried again once the chain's clock is past the review end and 10 minutes: the
+      // review counts as over, as when a step succeeds.
+      const deadline = this.#store.state.jobs[jobId]?.reviewDeadlineAt;
+      if (this.#jobFailedAt.has(jobId) && typeof deadline === "number" && this.#now() >= deadline * 1000 + FAILED_STEP_GRACE_MS &&
+          await this.#reviewIsOver(jobId, deadline + FAILED_STEP_GRACE_MS / 1000).catch(() => false)) {
+        this.#reviewEnded.set(jobId, deadline);
+        this.#jobFailedAt.delete(jobId);
+        return;
+      }
       for (let step = 0; step < 6; step += 1) {
         const before = this.#store.state.jobs[jobId];
         if (before === undefined || before.role !== "buying") return;
@@ -3713,9 +3727,11 @@ export class AgencWallet {
         } catch (error) {
           if (before.phase === "cleared" && error instanceof WalletError && error.code !== "NETWORK") this.#failJob(jobId, error.message);
           this.#log(`job ${jobId} ${before.phase}: ${describeError(error)}`);
-          this.#jobFailedAt.set(jobId, this.#now());
+          this.#jobFailedAt.set(jobId, { at: this.#now(), tries: (this.#jobFailedAt.get(jobId)?.tries ?? 0) + 1 });
           return;
         }
+        // Only a step of the pass itself (it protects the delivery) ends the retries: a read the app asked for does not.
+        if (protectFiles) this.#jobFailedAt.delete(jobId);
         const after = this.#store.state.jobs[jobId];
         if (after === undefined || after.phase === before.phase) return;
       }
@@ -9606,22 +9622,32 @@ export class AgencWallet {
   }
 
   #tickOnly = false;
-  #fullAfter = false;
+  /** A full pass asked during a pass for some jobs: it follows at once. `periodic` is false when anyone asked it explicitly. */
+  #fullAfter: { periodic: boolean; done: Promise<void>; settle: (result: Promise<void>) => void } | null = null;
 
   #tick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
     if (this.#closed) return Promise.resolve();
     if (this.#ticking !== null) {
-      // A full pass that falls due while a pass for some jobs runs follows it at once, not at the next pace.
-      if (!only && this.#tickOnly) this.#fullAfter = true;
+      // A full pass that falls due while a pass for some jobs runs follows it at once, not at the next pace, and the
+      // answer to whoever asked comes after that full pass.
+      if (!only && this.#tickOnly) {
+        if (this.#fullAfter === null) {
+          let settle!: (result: Promise<void>) => void;
+          const done = new Promise<void>((resolve, reject) => { settle = result => result.then(resolve, reject); });
+          this.#fullAfter = { periodic, done, settle };
+        } else this.#fullAfter.periodic = this.#fullAfter.periodic && periodic;
+        return this.#fullAfter.done;
+      }
       return this.#ticking;
     }
     this.#tickOnly = only !== undefined;
     this.#ticking = this.#runTick(periodic, only).finally(() => {
       this.#ticking = null;
       this.#tickOnly = false;
-      if (this.#fullAfter) {
-        this.#fullAfter = false;
-        void this.#tick(periodic);
+      const follow = this.#fullAfter;
+      if (follow !== null) {
+        this.#fullAfter = null;
+        follow.settle(this.#tick(follow.periodic));
       }
     });
     return this.#ticking;
@@ -9673,6 +9699,8 @@ export class AgencWallet {
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
         (!only || only.has(job.id)) &&
+        // A job whose last step failed waits for its retry moment in the passes nobody asked for.
+        !(periodic && !only && (this.#failedRetryAt(job) ?? 0) > this.#now()) &&
         job.role === "buying" &&
         (job.phase === "cleared" ||
           job.phase === "hiring" ||
@@ -9902,9 +9930,25 @@ export class AgencWallet {
       wasLooking = looking;
       arm(intervalMs ?? 1_000);
     });
+    let lastProbeAt = 0;
+    let probing = false;
     this.#checkTimer = setInterval(() => {
       // The required-file check guards a review deadline: it runs in a quiet time too.
       const quiet = this.#polls.backingOff();
+      // A quiet time does not hide a delivery that can still be protected: one cheap read now and then, so a connection
+      // that works again ends it and the pass that follows sees the (re)delivery in time.
+      if (quiet && !probing && !this.#closed) {
+        const gap = this.#probeGapMs();
+        if (gap !== null && this.#now() - lastProbeAt >= gap - 1_000) {
+          lastProbeAt = this.#now();
+          probing = true;
+          void this.#chain.clusterTime().then(() => {
+            if (this.#closed || this.#polls.backingOff()) return;
+            lastTickAt = Date.now();
+            void this.#tick(true);
+          }, () => undefined).finally(() => { probing = false; });
+        }
+      }
       if (!quiet) this.#readFreshChecks();
       this.#checkRequiredDeliveries();
       // The cards are read once a minute while someone looks and once per idle pace otherwise (`#quoteRefreshGapMs`).
@@ -9913,6 +9957,25 @@ export class AgencWallet {
     this.#checkTimer.unref?.();
     this.#summaryTimer = setInterval(() => this.#logRpcSummary(), RPC_SUMMARY_MS);
     this.#summaryTimer.unref?.();
+  }
+
+  /**
+   * How often a quiet time (after refusals) still sends one probe read: the shortest of min(idle pace, a sixth of the
+   * review window) over the active buying jobs that can receive a delivery or a resubmission, or have one waiting for
+   * review. Null when there is none.
+   */
+  #probeGapMs(): number | null {
+    let gap: number | null = null;
+    const now = this.#now();
+    for (const job of Object.values(this.#store.state.jobs)) {
+      if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest) continue;
+      if (job.chainStatus === "pending_validation") {
+        if (typeof job.reviewDeadlineAt === "number" && job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt) continue;
+      } else if (job.chainStatus !== "in_progress") continue;
+      const each = Math.min(this.#polls.idleTickMs(), this.#firstSightMs(job));
+      if (gap === null || each < gap) gap = each;
+    }
+    return gap;
   }
 
   /** The longest a delivery on this job may go unseen: a sixth of its review time, never under 5 s. */
@@ -9998,10 +10061,24 @@ export class AgencWallet {
     const kept = this.#unreadMomentsOf(job.id, job.deliveryPointer?.hash);
     if (kept.wake !== undefined) moments.push(kept.wake);
     if (kept.tried !== undefined) moments.push(kept.tried + UNREAD_CHANGE_RETRY_MS);
-    // A step that failed is tried again one wake later.
-    const failed = this.#jobFailedAt.get(job.id);
-    if (failed !== undefined) moments.push(failed + this.#polls.checkEveryMs());
+    // A step that failed is tried again 1, 2, 4 ... wakes later, at most one idle pace, and not after the review end plus 10 minutes.
+    const retryAt = this.#failedRetryAt(job);
+    if (retryAt !== undefined && retryAt <= end + FAILED_STEP_GRACE_MS) moments.push(retryAt);
     return moments;
+  }
+
+  /**
+   * When a job whose last step failed is tried again: 1, 2, 4 ... wakes after the failure, at most the idle pace (and
+   * at most a sixth of the review time still left, never under one wake). Undefined when the last step did not fail.
+   */
+  #failedRetryAt(job: JobRecord): number | undefined {
+    const failed = this.#jobFailedAt.get(job.id);
+    if (failed === undefined) return undefined;
+    const wake = this.#polls.checkEveryMs();
+    let cap = Math.max(this.#polls.idleTickMs(), wake);
+    const left = typeof job.reviewDeadlineAt === "number" ? job.reviewDeadlineAt * 1000 - this.#now() : 0;
+    if (left > 0) cap = Math.min(cap, Math.max(wake, left / 6));
+    return failed.at + Math.min(wake * 2 ** Math.min(failed.tries - 1, 20), cap);
   }
 
   /** The jobs with a moment that has come since their last pass started. */
