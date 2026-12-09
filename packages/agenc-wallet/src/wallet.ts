@@ -1,4 +1,5 @@
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
+import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimActivity } from "./update-handover.js";
@@ -621,6 +622,8 @@ export interface WalletConfig {
   privateSocketDir?: string;
   /** How fast housekeeping may poll, as the host passes it (`polls.set`). Default: the built-in pace. */
   polls?: PollPolicy;
+  /** Reads shared by everyone, from AgenC's storefront (shared-reads.ts). Without it every read goes to the chain. */
+  shared?: SharedReads;
 }
 
 interface BalanceSnapshot {
@@ -941,7 +944,7 @@ export class AgencWallet {
       chain: this.#chain,
       services: config.services,
       // The wallet's own RoomWork gives a private job's room B's scoped session and the durable resume.
-      options: { looking: () => this.#polls.settings.looking, ...(config.earn ?? { executor: null }),
+      options: { looking: () => this.#polls.settings.looking, ...(config.shared && { sharedProbe: () => config.shared!.enabled ? config.shared!.probe() : undefined }), ...(config.earn ?? { executor: null }),
         assertNewClaimsOpen: (agentId: string) => {
           if (this.#agentRecord(agentId).earn.pendingEnable) throw new Error("An earning change is pending.");
           config.earn?.assertNewClaimsOpen?.(agentId);
@@ -9532,6 +9535,11 @@ export class AgencWallet {
       void this.#refreshWorkQuotes();
     }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
+  }
+
+  /** Take the storefront settings the host passes (Desktop's, from AgenC's policy and the person's switch). */
+  setShared(input: { enabled?: unknown; baseUrl?: unknown }): { enabled: boolean; baseUrl: string } | null {
+    return this.#config.shared?.set(input) ?? null;
   }
 
   /** Take the polling settings the host passes (Desktop's, from AgenC's server) and say what holds now. */

@@ -201,7 +201,12 @@ const toBase64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString("bas
  * `dataSlice` length 0 (no account data travels); a plain transport (the practice chain) has no
  * slice, so its keys come from a full read.
  */
-export function scanReaderFor(source: ProgramAccountsSource, program: string = AGENC_COORDINATION_PROGRAM_ADDRESS): ScanReader {
+export function scanReaderFor(
+  source: ProgramAccountsSource,
+  program: string = AGENC_COORDINATION_PROGRAM_ADDRESS,
+  /** The storefront's index of open tasks and pins. It answers the two key probes when it can; any other read, and any probe it cannot answer, goes to the chain. */
+  probe?: { keys(kind: "open" | "pins"): Promise<string[] | null> },
+): ScanReader {
   const transport = resolveProgramAccountsTransport(source);
   const rpc = source as unknown as {
     getAccountInfo?: unknown;
@@ -211,6 +216,11 @@ export function scanReaderFor(source: ProgramAccountsSource, program: string = A
   return {
     rows: async filters => (await transport.getProgramAccounts({ filters: filters as never })) as ScanRow[],
     keys: async filters => {
+      const kind = probe ? classifyScan(filters) : null;
+      if (probe && (kind === "open" || kind === "pins")) {
+        const shared = await probe.keys(kind).catch(() => null);
+        if (shared !== null) return shared;
+      }
       if (!sliced) return (await transport.getProgramAccounts({ filters: filters as never })).map(row => String(row.address));
       const found = await rpc.getProgramAccounts!(program, {
         commitment: "confirmed",

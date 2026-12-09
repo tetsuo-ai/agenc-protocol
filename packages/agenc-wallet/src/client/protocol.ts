@@ -76,6 +76,14 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   };
 
   /**
+   * Owner only. Whether the wallet may read prices, task lists and open jobs from AgenC's storefront
+   * instead of the chain (`enabled`, the person's switch and the server's), and the storefront's origin
+   * (`baseUrl`; only AgenC's own hosts are accepted, anything else keeps the default). Every such read
+   * falls back to the chain by itself, and nothing from the storefront is signed without a chain read.
+   */
+  "shared.set": { params: { enabled?: boolean; baseUrl?: string | null }; result: { enabled: boolean; baseUrl: string } };
+
+  /**
    * Make an agent, with its own wallet. Without a name it is called
    * "Agent 2", "Agent 3" and so on. `scope` ties it to a place the host
    * knows (one agent per scope).

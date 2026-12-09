@@ -256,6 +256,10 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the polling pace.");
       return { ...wallet.setPolls(object(p ?? {})) };
     },
+    "shared.set": async (p, session) => {
+      if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the shared reads.");
+      return wallet.setShared(object(p ?? {})) ?? { enabled: false, baseUrl: "" };
+    },
     "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
     "work.pending": () => wallet.readPendingWork(),

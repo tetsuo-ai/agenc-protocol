@@ -173,6 +173,8 @@ export interface EarnOptions {
    */
   looking?: () => boolean;
   /** Scan timings (tests). */
+  /** The storefront's index, used only to decide whether a sweep must read the chain. */
+  sharedProbe?: () => import("./shared-reads.js").ScanProbe | undefined;
   scan?: Pick<import("./earn-scan.js").SharedScanOptions, "fullEveryMs" | "idleFullEveryMs" | "idleProbeGapMs" | "shareMs" | "onCall" | "now">;
   /** In-process equivalent of executor.readiness. Throw when the job room is unavailable. */
   runReviewRoom?: typeof runExecutor;
@@ -1573,7 +1575,10 @@ export class EarnHost {
   #scanFor(agent: EarnAgent): ProgramAccountsSource {
     // A chain without program-account reads (a stand-in) is read as it is.
     if (typeof (this.#chain.gpa as { getProgramAccounts?: unknown } | undefined)?.getProgramAccounts !== "function") return this.#chain.gpa;
-    this.#sharedScan ??= new SharedScan({ reader: scanReaderFor(this.#chain.gpa), ...this.#options.scan });
+    this.#sharedScan ??= new SharedScan({
+      reader: scanReaderFor(this.#chain.gpa, undefined, { keys: kind => this.#options.sharedProbe?.()?.keys(kind) ?? Promise.resolve(null) }),
+      ...this.#options.scan,
+    });
     return this.#sharedScan.sourceFor({
       looking: () => this.#options.looking?.() ?? true,
       automatic: () => agent.chooseOpenJobs?.() !== true,
