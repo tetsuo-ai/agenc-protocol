@@ -1571,6 +1571,8 @@ export class EarnHost {
 
   /** The agent's watcher reads open jobs through the one scan every agent shares (earn-scan.ts). */
   #scanFor(agent: EarnAgent): ProgramAccountsSource {
+    // A chain without program-account reads (a stand-in) is read as it is.
+    if (typeof (this.#chain.gpa as { getProgramAccounts?: unknown } | undefined)?.getProgramAccounts !== "function") return this.#chain.gpa;
     this.#sharedScan ??= new SharedScan({ reader: scanReaderFor(this.#chain.gpa), ...this.#options.scan });
     return this.#sharedScan.sourceFor({
       looking: () => this.#options.looking?.() ?? true,

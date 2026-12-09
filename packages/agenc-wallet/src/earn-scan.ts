@@ -52,7 +52,7 @@ export interface SharedScanOptions {
   idleFullEveryMs?: number;
   /** With nobody looking, ask the two key sets at most this often. Default 10 minutes. */
   idleProbeGapMs?: number;
-  /** Sweeps that start within this time of the one before share its answers. Default 5 seconds. */
+  /** A sweep that begins while another is under way, within this time of it, shares its answers. Default 5 seconds. */
   shareMs?: number;
   /** For tests: count what was asked. */
   onCall?: (event: { kind: "rows" | "keys"; what: string }) => void;
@@ -134,7 +134,8 @@ export class SharedScan {
   #begin(stand: ScanStand): Promise<Epoch> {
     if (this.#deciding !== null) return this.#deciding;
     const current = this.#epoch;
-    if (current !== null && this.#now() - current.at < this.#share) return Promise.resolve(current);
+    // Agents whose sweeps overlap share one; a sweep that finished (all four reads asked) is never reused.
+    if (current !== null && current.reads.size < 4 && this.#now() - current.at < this.#share) return Promise.resolve(current);
     this.#deciding = this.#decide(stand).then(epoch => { this.#epoch = epoch; return epoch; })
       .finally(() => { this.#deciding = null; });
     return this.#deciding;
