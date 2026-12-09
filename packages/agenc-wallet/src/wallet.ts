@@ -385,12 +385,14 @@ const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const FAST_CHECK_IDLE_MAX_MS = 30_000;
 /** Within this time of a review deadline the check keeps its 5 s pace. */
 const FAST_CHECK_DEADLINE_MS = 15 * 60_000;
+/** While someone looks, the cards waiting for the person are read from the chain at most this often. */
+const QUOTE_REFRESH_LOOKING_MS = 60_000;
+/** The clock's account: read with the cards, one call. */
+const CLOCK_SYSVAR = address("SysvarC1ock11111111111111111111111111111111");
 /** Overview events reach listeners at most this often (a trailing one follows). */
 const OVERVIEW_EVENT_GAP_MS = 2_000;
 /** The wallet logs how many calls it made to the connection this often. */
 const RPC_SUMMARY_MS = 10 * 60_000;
-/** A delivery's first readability looks: arrival, +10 min, +1 h. While they last, the tick keeps its busy pace. */
-const FIRST_READ_LOOKS = 3;
 /**
  * How long after a job gives money back to the main balance a read of that
  * balance may still be from before: a connection can lag a little. Only a
@@ -845,6 +847,10 @@ export class AgencWallet {
   readonly #unreadChangeTried = new Map<string, number>();
   /** When (chain time) this wallet first saw a delivery it could not read (its job, hash and round). */
   readonly #unreadSince = new Map<string, number>();
+  /** The wallet's own clock (unix ms) when an unread delivery's settle time ends, per attempt (set when the change-request check waits for it). */
+  readonly #unreadWakeAt = new Map<string, number>();
+  /** When each job last had its own pass started (unix ms): a moment it must act at counts once a pass starts after it. */
+  readonly #jobServed = new Map<string, number>();
   readonly #panelQuotes = new Map<string, { job: JobRecord; approval: ApprovalRecord }>();
   readonly #jobCalls = new Map<string, { fingerprint: string; run: Promise<unknown> }>();
   readonly #now: () => number;
@@ -4787,6 +4793,8 @@ export class AgencWallet {
     if (set !== undefined) {
       if (!isOwner) throw new WalletError("NOT_ALLOWED", "This setting is the owner's.");
       this.#store.update(state => { state.turnDownUnreadable = set; });
+      // A delivery that waits on this setting is looked at again by the next wake, not by the next idle pass.
+      this.#jobServed.clear();
       this.#log(`delivery readability: turning down deliveries that cannot be read is ${set ? "on" : "off"}`);
       this.#emit({ type: "overview" });
     }
@@ -4955,7 +4963,11 @@ export class AgencWallet {
     if (!this.#unreadSince.has(attempt)) this.#unreadSince.set(attempt, now);
     const left = deadline - now;
     if (left > UNREAD_CHANGE_BEFORE_SECS || left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
-    if (now - since < UNREAD_SETTLE_SECS && left > UNREAD_SETTLE_SECS + REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
+    if (now - since < UNREAD_SETTLE_SECS && left > UNREAD_SETTLE_SECS + REQUIRED_FILE_LANDING_MARGIN_SECS) {
+      // Wait out the settle time: the job is due again when it ends (on the wallet's clock, as the chain's clock measured it).
+      this.#unreadWakeAt.set(attempt, this.#now() + (UNREAD_SETTLE_SECS - (now - since)) * 1000 + 1_000);
+      return false;
+    }
     const tried = this.#unreadChangeTried.get(attempt);
     if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && left > UNREAD_LAST_TRIES_SECS) return false;
     this.#unreadChangeTried.set(attempt, this.#now());
@@ -7244,8 +7256,13 @@ export class AgencWallet {
     return [...this.#workQuotes.values()].map(({ quote }) => structuredClone(quote));
   }
 
+  /**
+   * The cards waiting for the person. The chain is read at most once a minute while someone looks and once per
+   * idle pass while nobody does; in between it answers from the last read. A person's own action (`quoteWork`,
+   * `decideWork`) reads first, and an expired card is dropped at once.
+   */
   async readPendingWork() {
-    await this.#refreshWorkQuotes();
+    await this.#refreshWorkQuotes(false);
     return this.pendingWork();
   }
 
@@ -7290,18 +7307,45 @@ export class AgencWallet {
     }
   }
 
-  #refreshWorkQuotes(): Promise<void> {
+  /** When the cards were last read from the chain (unix ms). */
+  #quoteRefreshAt = 0;
+
+  /** How long the last read of the cards stands: a minute while someone looks, the idle pace otherwise. */
+  #quoteRefreshGapMs(): number {
+    return this.#polls.settings.looking ? QUOTE_REFRESH_LOOKING_MS : this.#polls.idleTickMs();
+  }
+
+  /**
+   * Read the cards against the chain. `force` is for a person's own action (`quoteWork`); the passes, the 5 s timer and
+   * the list read only when the last read is older than `#quoteRefreshGapMs`.
+   */
+  #refreshWorkQuotes(force = true): Promise<void> {
     if (this.#closed || !this.#workQuotes.size) return Promise.resolve();
+    if (this.#workQuoteCheck === null && !force && this.#now() - this.#quoteRefreshAt < this.#quoteRefreshGapMs() - 1_000) return Promise.resolve();
+    if (this.#workQuoteCheck === null) this.#quoteRefreshAt = this.#now();
     this.#workQuoteCheck ??= this.#checkPendingWorkQuotes().finally(() => { this.#workQuoteCheck = null; });
     return this.#workQuoteCheck;
   }
 
   async #checkPendingWorkQuotes() {
     const entries = [...this.#workQuotes];
-    const [now, read] = await Promise.all([
-      this.#chain.clusterTime().catch(() => null),
-      observeAccounts(this.#chain, entries.flatMap(([, entry]) => [workAddress(entry.quote.job.task), entry.claim])),
-    ]);
+    // One read: the clock and every card's task and claim together (getMultipleAccounts). When it fails, the clock
+    // and the accounts are read apart as before.
+    const keys = [...new Set(entries.flatMap(([, entry]) => [workAddress(entry.quote.job.task), entry.claim]))];
+    let now: number | null = null;
+    let read: Chain["readRawAccount"] | undefined;
+    const batch = keys.length < 100 ? await this.#chain.readRawAccounts([CLOCK_SYSVAR, ...keys]).catch(() => null) : null;
+    const clock = batch?.length === keys.length + 1 ? batch[0] : null;
+    if (batch !== null && clock && clock.data.length >= 40) {
+      now = Number(Buffer.from(clock.data).readBigInt64LE(32));
+      const accounts = new Map(keys.map((key, index) => [key, batch[index + 1]!]));
+      read = async key => accounts.has(key) ? accounts.get(key)! : this.#chain.readRawAccount(key);
+    } else {
+      [now, read] = await Promise.all([
+        this.#chain.clusterTime().catch(() => null),
+        observeAccounts(this.#chain, keys),
+      ]);
+    }
     await Promise.all(entries.map(async ([id, entry]) => {
       const problem = now === null ? undefined : await this.#workQuoteProblem(entry, now, read).catch(() => undefined);
       if (this.#workQuotes.get(id) === entry && (problem || entry.deadline <= monotonicMs())) {
@@ -7370,6 +7414,7 @@ export class AgencWallet {
       if (this.#workQuotes.size >= 24 || pendingBytes > MAX_FRAME_BYTES - 4096) throw new WalletError("NOT_ALLOWED", "Too many job requests are waiting.");
       this.#workQuotes.set(quote.id, { quote, prices, terms, deadline, generation, taskGeneration: job.taskGeneration,
         claim: job.claimAccount, claimedAt: "claimedAt" in job ? job.claimedAt : null, quotedAtChain: chainNow });
+      this.#quoteRefreshAt = this.#now();
       this.#emit({ type: "approval", approvalId: quote.id });
       this.#emit({ type: "overview" });
       return structuredClone(quote);
@@ -9509,28 +9554,34 @@ export class AgencWallet {
     return { seconds, readAt: this.#now() };
   }
 
-  #tick(periodic: boolean): Promise<void> {
+  #tick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
     if (this.#closed) return Promise.resolve();
     if (this.#ticking !== null) return this.#ticking;
-    this.#ticking = this.#runTick(periodic).finally(() => {
+    this.#ticking = this.#runTick(periodic, only).finally(() => {
       this.#ticking = null;
     });
     return this.#ticking;
   }
 
-  async #runTick(periodic: boolean): Promise<void> {
-    await this.#refreshWorkQuotes();
+  /**
+   * One pass. With `only` (the jobs that have something due, nothing else busy) the pass advances just those jobs and
+   * leaves the earn steps, the frozen-work watch, the deposit and refill reads, recovery and offers to the next
+   * idle pass.
+   */
+  async #runTick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
+    const startedAt = this.#now();
+    if (!only) await this.#refreshWorkQuotes(!periodic);
     // A restore waiting for consent pauses only seller work: new claims,
     // Earns and offers. Buying jobs, approvals and notices keep moving.
     const sellerPaused = this.#store.state.businessRecovery?.requiresConsent === true;
     // Before a restored quote can lapse as unspent, ask the chain whether it was funded after the backup.
-    for (const job of Object.values(this.#store.state.jobs).filter(job => job.fundingUnknown)) {
+    for (const job of only ? [] : Object.values(this.#store.state.jobs).filter(job => job.fundingUnknown)) {
       const adopted = await this.#lock(`job:${job.id}`, () => this.#adoptRestoredFunding(job.id))
         .catch(error => { this.#log(`job ${job.id} restored funding: ${describeError(error)}`); return false; });
       if (adopted) await this.#advance(job.id, true);
     }
     const now = this.#now();
-    const lapsed = Object.values(this.#store.state.approvals).filter(
+    const lapsed = only ? [] : Object.values(this.#store.state.approvals).filter(
       (approval) => approval.status === "pending" && approval.expiresAt <= now && !this.#store.state.jobs[approval.jobId]?.fundingUnknown,
     );
     if (lapsed.length > 0) {
@@ -9554,6 +9605,7 @@ export class AgencWallet {
 
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
+        (!only || only.has(job.id)) &&
         job.role === "buying" &&
         (job.phase === "cleared" ||
           job.phase === "hiring" ||
@@ -9561,6 +9613,7 @@ export class AgencWallet {
           job.phase === "active" ||
           (job.phase === "done" && ((job.terms?.contest && !job.contestScanned) || !job.tidied || (!job.terms?.contest && job.outcome === "paid" && (!job.finalDeliveryChecked || !job.result?.verified))))),
     );
+    for (const job of open) this.#jobServed.set(job.id, startedAt);
     // Reserve the job lanes in this turn. Anything already advancing, or
     // reconciling a child purchase, gets its own reads inside its lane.
     const tracked = new Set(open.filter(job => periodic && job.phase === "active" && job.task !== null &&
@@ -9578,6 +9631,7 @@ export class AgencWallet {
       return clock!;
     } };
     await Promise.all(open.map(job => this.#advance(job.id, false, false, tracked.has(job) ? tracking : undefined, true)));
+    if (only) return;
 
     for (const agent of Object.values(this.#store.state.agents)) {
       if (agent.refills.some(entry => entry.work))
@@ -9760,6 +9814,11 @@ export class AgencWallet {
         if (due()) {
           lastTickAt = Date.now();
           void this.#tick(true);
+        } else {
+          // Not the pace of a full pass, but a job has a moment to act at: a pass for those jobs alone. The pace of
+          // the full passes (lastTickAt) is not touched.
+          const jobs = this.#dueJobs();
+          if (jobs.size > 0) void this.#tick(true, jobs);
         }
         arm(intervalMs ?? this.#polls.checkEveryMs());
       }, delay);
@@ -9781,7 +9840,8 @@ export class AgencWallet {
       const quiet = this.#polls.backingOff();
       if (!quiet) this.#readFreshChecks();
       this.#checkRequiredDeliveries();
-      if (!quiet) void this.#refreshWorkQuotes();
+      // The cards are read once a minute while someone looks and once per idle pace otherwise (`#quoteRefreshGapMs`).
+      if (!quiet) void this.#refreshWorkQuotes(false);
     }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
     this.#summaryTimer = setInterval(() => this.#logRpcSummary(), RPC_SUMMARY_MS);
@@ -9803,13 +9863,19 @@ export class AgencWallet {
   /**
    * Something that cannot wait for the idle pace: a send in flight, a worker job running, a service being made
    * ready or checked, a worker quote pending, a funding or settling step, a review deadline within
-   * FAST_CHECK_DEADLINE_MS, a delivery within its first readability looks. Buying jobs that only wait for a
-   * review, for hours, are not.
+   * FAST_CHECK_DEADLINE_MS. Buying jobs that only wait for a review, for hours, are not (their moments are
+   * `#dueJobs`).
    */
   #timeCritical(): boolean {
     const state = this.#store.state;
     const now = this.#now();
-    if (this.#reviewSending.size > 0 || this.#workQuotes.size > 0) return true;
+    if (this.#reviewSending.size > 0) return true;
+    // A card waits for the person: it is read again when they answer, once a minute while someone looks and at the idle
+    // pace otherwise. Only a card that runs out before the next wake keeps the busy pace.
+    if (this.#workQuotes.size > 0) {
+      const soon = monotonicMs() + this.#polls.checkEveryMs();
+      for (const { deadline } of this.#workQuotes.values()) if (deadline <= soon) return true;
+    }
     if (Object.values(state.reviewIntents ?? {}).some(intent => !intent.confirmed)) return true;
     for (const job of Object.values(state.jobs)) {
       if (["cleared", "hiring", "hired"].includes(job.phase) || (job.phase === "done" && !job.tidied)) return true;
@@ -9819,14 +9885,11 @@ export class AgencWallet {
         // Only a delivery still waiting for review has a deadline that counts. A past deadline, a turned-down job on
         // hold (reject frozen) and a job with changes asked go at the server pace; a new delivery is seen there.
         if (job.chainStatus !== "pending_validation" || (left <= 0 && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
-        // Delivered: the 15 minutes before the review time ends always count. The hours before that count only for a
-        // delivery that was never seen readable (or not looked at yet): only those can be asked for changes or turned
-        // down by the wallet itself, and one idle pass of lead keeps the busy pace in place before that window opens.
-        // A delivery that was readable once is never turned down, and the checks that still guard it (required
+        // Delivered: only the 15 minutes before the review time ends are busy. What the wallet must do before that
+        // (the readability looks, the change request, the turn-down) happens at known moments: `#dueJobs` names them
+        // and a pass for that job alone runs when one has come. The checks that guard a readable delivery (required
         // files, an unpublished delivery) run on their own timer or at the idle pace, with hours to spare.
         if (left < FAST_CHECK_DEADLINE_MS) return true;
-        if (!job.deliveryRead?.everReadable && left < AUTO_TURN_DOWN_WITHIN_MS + this.#polls.idleTickMs()) return true;
-        if (job.deliveryRead && !job.deliveryRead.everReadable && job.deliveryRead.checks.length < FIRST_READ_LOOKS) return true;
       } else if (!this.#polls.idlePassAllowed() || this.#polls.idleTickMs() > this.#firstSightMs(job)) {
         // Not delivered yet: a delivery is first seen within a sixth of the review time (the idle pace when that is
         // longer). While the server wants no idle passes, this open job keeps its pass: a delivery must not go unseen.
@@ -9837,6 +9900,49 @@ export class AgencWallet {
       this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
       agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
     );
+  }
+
+  /**
+   * The moments (unix ms) at which the wallet must act on a delivery that waits for review and has not been seen
+   * readable: the readability looks (`nextAt`), the turn-down window (3 h before the end), the change-request window
+   * (2 h before the end), the end of the settle time and the retry of a change request, the retry of a turn-down. The window
+   * edges come with two later copies (30 s, 2 min) so a chain clock a little behind the wallet's does not make the
+   * pass wait for the next idle one. A delivery seen readable once has none: it stays at the idle pace until its
+   * last 15 minutes.
+   */
+  #deliveryMoments(job: JobRecord): number[] {
+    const end = (job.reviewDeadlineAt ?? 0) * 1000;
+    const read = job.deliveryRead;
+    if (read?.everReadable) return [];
+    const moments: number[] = [];
+    for (const edge of [end - AUTO_TURN_DOWN_WITHIN_MS, end - CHANGE_REQUEST_WITHIN_MS]) moments.push(edge, edge + 30_000, edge + 120_000);
+    if (read) {
+      moments.push(read.nextAt);
+      if (read.triedAt !== undefined) moments.push(read.triedAt + UNREAD_CHANGE_RETRY_MS);
+    }
+    const attempt = read ? `${job.id}:${read.key}` : null;
+    if (attempt !== null) {
+      const wake = this.#unreadWakeAt.get(attempt);
+      if (wake !== undefined) moments.push(wake);
+      const tried = this.#unreadChangeTried.get(attempt);
+      if (tried !== undefined) moments.push(tried + UNREAD_CHANGE_RETRY_MS);
+    }
+    return moments;
+  }
+
+  /** The jobs with a moment that has come since their last pass started. */
+  #dueJobs(): Set<string> {
+    const due = new Set<string>();
+    const now = this.#now();
+    const jobs = this.#store.state.jobs;
+    for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
+    for (const job of Object.values(jobs)) {
+      if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest || typeof job.reviewDeadlineAt !== "number") continue;
+      if (job.chainStatus !== "pending_validation" || (job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
+      const served = this.#jobServed.get(job.id) ?? 0;
+      if (this.#deliveryMoments(job).some(at => at > served && at <= now)) due.add(job.id);
+    }
+    return due;
   }
 
   /** Take the storefront settings the host passes (Desktop's, from AgenC's policy and the person's switch). */

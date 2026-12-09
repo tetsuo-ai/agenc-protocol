@@ -74,16 +74,18 @@ async function unreadableDelivery(w: World, reviewWindowSecs: number) {
 }
 
 /** Fake time moves in 5 s steps, with a real beat after each so the wallet's promises settle. */
+let beatMs = 3;
 async function advance(ms: number) {
   for (let left = ms; left > 0; left -= 5_000) {
     await vi.advanceTimersByTimeAsync(Math.min(5_000, left));
-    await new Promise<void>(resolve => realTimeout(resolve, 3));
+    await new Promise<void>(resolve => realTimeout(resolve, beatMs));
   }
 }
 
+let extraWorld: NonNullable<Parameters<typeof startWorld>[0]>["earn"] | undefined;
 async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number, services?: (s: MarketServices) => MarketServices) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
-  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base), ...(services && { services }) });
+  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base), ...(services && { services }), ...(extraWorld && { earn: extraWorld as never }) });
   await setup(world);
   await world.wallet.close();
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
@@ -392,14 +394,161 @@ it("the same readable delivery 10 minutes before its end is busy", async () => {
   expect(run.calls).toBeGreaterThan(150);
 }, 240_000);
 
-it("a delivery that cannot be read, 2 hours before its end, stays busy", async () => {
+it("a delivery that cannot be read, 2 hours before its end, is not busy: only what is due runs", async () => {
   const run = await readableIdle("unreadable", 2 * 3600);
   expect(run.record?.state).toBe("unreadable");
-  expect(run.calls).toBeGreaterThan(100);
+  // The looks and the change request are due moments; the 20 s loop is gone (121 calls before).
+  expect(run.calls).toBeLessThanOrEqual(30);
 }, 240_000);
 
-it("a delivery with no readability record yet, 2 hours before its end, stays busy", async () => {
+it("a delivery with no readability record yet, 2 hours before its end, is not busy either", async () => {
   const run = await readableIdle("norecord", 2 * 3600);
   expect(run.record).toBeUndefined();
-  expect(run.calls).toBeGreaterThan(50);
+  expect(run.calls).toBeLessThanOrEqual(15);
 }, 240_000);
+
+// ---- a pass runs when a job has something due, not on a 20 s loop (busy-due)
+// Both clocks move together: the fake wallet clock and the chain's.
+async function advanceBoth(w: World, ms: number) {
+  // 1 s steps: the wallet gives a review read 3 s of fake time, and a 5 s step would end it before the read answers.
+  for (let left = ms; left > 0; left -= 1_000) {
+    w.sandbox.advanceClock(1);
+    await vi.advanceTimersByTimeAsync(Math.min(1_000, left));
+    await new Promise<void>(resolve => realTimeout(resolve, 3));
+  }
+}
+
+/**
+ * Calls from the delivery until the wallet has acted on the job (turn-down or change request) or `limitMs` passes.
+ * The test's own look at the job is not counted. `act` runs once after the first minute.
+ */
+async function untilDecision(reviewSecs: number, limitMs: number, kind: "unreadable" | "attached" = "unreadable") {
+  let calls = 0;
+  let at = -1;
+  let seen: unknown;
+  // A longer real beat per step: the review read gives up after 3 s of fake time, and a busy PC must not make it.
+  beatMs = 30;
+  await counted(async w => {
+    const job = kind === "unreadable" ? await unreadableDelivery(w, reviewSecs) : await postedAndDelivered(w, reviewSecs, false, false, false);
+    seen = job.id;
+  }, async (w, count) => {
+    const jobId = seen as string;
+    w.wallet.setPolls({ looking: false });
+    const first = count();
+    let own = 0;
+    for (let t = 0; t < limitMs && at < 0; t += 30_000) {
+      await advanceBoth(w, 30_000);
+      const before = count();
+      const view = await w.wallet.getJob(jobId, true);
+      own += count() - before;
+      seen = { status: view.status, turnDown: !!view.turnDown, changes: view.status === "changes_requested" };
+      if (view.turnDown || view.status === "changes_requested") at = t + 30_000;
+    }
+    calls = count() - first - own;
+  }, p => p.set({ looking: false, walletTickSeconds: 20 }));
+  beatMs = 3;
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  return { calls, at, seen };
+}
+
+// Old source (d7f62660), same runs: (a) 841 calls to the turn-down at 69 min, (b) the change request at 10 min after
+// 121 calls (new: 37 calls, 10.5 min), (e) every 20 s pass reads all six jobs. New source: 73 calls, the same moments, one job read.
+it("an unreadable delivery with 3.5 hours of review, nobody looking: about one call a minute, turned down at the same moment", async () => {
+  const run = await untilDecision(3.5 * 3600, 4 * 3600_000);
+  expect(run.seen).toMatchObject({ turnDown: true });
+  // The third look (70 min after the first) opens the gate; the test looks every 30 s (the old source: 4140000).
+  expect(run.at).toBeLessThanOrEqual(4_140_000 + 30_000);
+  expect(run.at).toBeGreaterThanOrEqual(3_600_000);
+  // About 2 calls a minute at most over the 69 minutes (the old source: 841).
+  expect(run.calls).toBeLessThanOrEqual(2 * 70);
+}, 900_000);
+
+it("an unreadable delivery with 1.5 hours of review: the change request still goes out on time", async () => {
+  const run = await untilDecision(1.5 * 3600, 40 * 60_000);
+  expect(run.seen).toMatchObject({ changes: true });
+  // Settle time 10 minutes after it was first seen (the old source: 10 min), then one wake (20 s) and the test's 30 s step.
+  expect(run.at).toBeLessThanOrEqual(10 * 60_000 + 60_000);
+  expect(run.calls).toBeLessThanOrEqual(2 * 12 + 20);
+}, 900_000);
+
+/** Posts `extra` more jobs nobody has taken, then the delivery that cannot be read; calls in the 3 minutes around the 10 minute look. */
+async function sixJobs(extra: number) {
+  let calls = 0;
+  let jobId = "";
+  let looked = 0;
+  await counted(async w => {
+    for (let i = 0; i < extra; i += 1) {
+      const { approval } = await w.wallet.quotePost({ request: `Write a note number ${i}.`, reward: { usdCents: 45 }, reviewWindowSecs: 24 * 3600 });
+      await w.wallet.decideApproval(approval!.id, true);
+    }
+    jobId = (await unreadableDelivery(w, 3.5 * 3600)).id;
+  }, async (w, count) => {
+    w.wallet.setPolls({ looking: false });
+    // The first look is in the start-up pass; the second is due 10 minutes after it. No idle pass runs in this time.
+    await advanceBoth(w, 8 * 60_000);
+    const first = (await w.wallet.getJob(jobId, true)).deliveryRead?.checkedAt ?? 0;
+    const before = count();
+    await advanceBoth(w, 3 * 60_000);
+    calls = count() - before;
+    looked = ((await w.wallet.getJob(jobId, true)).deliveryRead?.checkedAt ?? 0) - first;
+  }, p => p.set({ looking: false, walletTickSeconds: 20, historySeconds: 36_000 }));
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  return { calls, looked };
+}
+
+it("six open jobs and one due: the due pass reads only that job", async () => {
+  const one = await sixJobs(0);
+  const six = await sixJobs(5);
+  // The second look (10 minutes after the first) happened in both runs.
+  expect(one.looked).toBeGreaterThan(0);
+  expect(six.looked).toBeGreaterThan(0);
+  // The pass for the due job costs the same with five more jobs open; the 20 s passes of the old source read all six.
+  expect(six.calls).toBeLessThanOrEqual(one.calls + 3);
+  expect(six.calls).toBeLessThanOrEqual(15);
+}, 900_000);
+
+// The release case: one delivery that cannot be read, in its watch time, and three cards waiting for the person.
+// Nobody looks; the server asks for the 20 s tick; the app asks for the cards every 20 s. 10 minutes after the start-up.
+// Old source (d7f62660): 511 calls in the 10 minutes. New source: 16.
+it("one unreadable delivery in its watch time and three pending cards, nobody looking: a few calls a minute", async () => {
+  const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"], mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
+  extraWorld = { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 3_600_000 };
+  let calls = 0;
+  let cards = 0;
+  let tasks: string[] = [];
+  let agent = "";
+  try {
+    await counted(async w => {
+      const { wallet, sandbox } = w;
+      const { id } = await wallet.createAgent("Worker");
+      wallet.chooseWork(id, true);
+      const jobs = [];
+      for (let i = 0; i < 3; i++) jobs.push(await sandbox.postOpenJob({ title: `Job ${i}`, instructions: "Write one line.", rewardLamports: 50n * 10_000_000n, deadlineSeconds: 7200 }));
+      await wallet.fundAgent(id, { usdCents: 2000 });
+      await wallet.setPolicy(id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+      const { setEarnWithApproval, eventually } = await import("./harness.js");
+      await setEarnWithApproval(wallet, id, true);
+      await eventually(async () => (await wallet.openWork(id).catch(() => null))?.jobs.length === 3);
+      tasks = jobs.map(j => j.task); agent = id;
+      await unreadableDelivery(w, 3.5 * 3600);
+    }, async (w, count) => {
+      // The cards live in memory: made after the wallet was reopened.
+      for (const t of tasks) await w.wallet.quoteWork(agent, t, "claim");
+      w.wallet.setPolls({ looking: false });
+      const first = count();
+      for (let i = 0; i < 30; i += 1) { await advanceBoth(w, 20_000); await w.wallet.readPendingWork(); }
+      calls = count() - first;
+      cards = w.wallet.pendingWork().length;
+    }, p => p.set({ looking: false, walletTickSeconds: 20 }));
+  } finally { extraWorld = undefined; }
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  (await import("node:fs")).appendFileSync("/tmp/combo.txt", `calls=${calls} cards=${cards}\n`);
+  expect(cards).toBe(3);
+  expect(calls).toBeLessThanOrEqual(2 * 10 + 20);
+}, 600_000);
