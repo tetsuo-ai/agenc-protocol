@@ -236,12 +236,12 @@ export interface ScanProbe {
   keys(kind: "open" | "pins"): Promise<string[] | null>;
 }
 
-/** A price source that tries the storefront for display reads and the chain for every read that binds money. */
+/** A price source that tries the storefront only for reads that say `display: true` and the chain for every other read. */
 export function sharedPrice(shared: SharedReads, chainPrice: import("./pricing.js").PriceSource): import("./pricing.js").PriceSource {
   return {
     ...(chainPrice.remainingMs ? { remainingMs: () => chainPrice.remainingMs!() } : {}),
     async solUsd(options) {
-      if (options?.fresh !== true) {
+      if (options?.display === true && options.fresh !== true) {
         const shown = await shared.price();
         if (shown !== null) return shown;
       }

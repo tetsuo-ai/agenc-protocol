@@ -300,6 +300,8 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.role === "buying" && job.status === "delivered" && job.deliveryRead?.state === "unreadable" && job.autoApproveAt !== null && {
       delivery_warning: unreadableDeliveryWords(job.autoApproveAt),
       ...(job.deliveryRead.autoTurnDown && { turns_down_itself: "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read." }),
+      // A short review time: the turn-down cannot open first, so the change request comes (the delivery is not paid).
+      ...(job.deliveryRead.asksChanges && { asks_changes_itself: "Desktop asks for changes before the time is up if this delivery still cannot be read." }),
     }),
     ...(terms?.entries?.some(entry => entry.deliveryNotice) && { delivery_notices: terms.entries.flatMap(entry => entry.deliveryNotice ?? []) }),
     can: [

@@ -340,7 +340,7 @@ export interface RpcChainOptions {
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
   limit?: RpcLimit;
   /** Told of every refusal (429 or 503, with its Retry-After) and every answer: how the wallet's housekeeping learns to wait. Ignored when `limit` is given. */
-  polls?: { noteRefusal(retryAfterMs: number | null): void; noteAnswer(): void };
+  polls?: { noteRefusal(retryAfterMs: number | null): void; noteAnswer(sentAt?: number): void };
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
@@ -390,7 +390,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // One limit for every call on this connection, sends and their checks included.
   const limit = options.limit ?? new RpcLimit({
     ...rpcLimitFor(host, options.minRequestGapMs),
-    ...(options.polls ? { onRefusal: (retryAfterMs) => options.polls!.noteRefusal(retryAfterMs), onAnswer: () => options.polls!.noteAnswer() } : {}),
+    ...(options.polls ? { onRefusal: (retryAfterMs) => options.polls!.noteRefusal(retryAfterMs), onAnswer: (sentAt) => options.polls!.noteAnswer(sentAt) } : {}),
   });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();

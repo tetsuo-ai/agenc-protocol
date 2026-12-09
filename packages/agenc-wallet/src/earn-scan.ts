@@ -30,7 +30,12 @@ export type ScanRow = { address: string; data: Uint8Array };
 /** What a sweep needs from the chain: the full rows, or only the keys (a slice of length 0). */
 export interface ScanReader {
   rows(filters: readonly ScanFilter[]): Promise<ScanRow[]>;
-  keys(filters: readonly ScanFilter[]): Promise<string[]>;
+  /**
+   * The keys of the accounts the filters match. `liveOnly` marks a pin answer from the storefront's index: it lists
+   * the pins of open, in-progress and pending tasks only, while the chain keeps the pin of a finished task too
+   * (live data: 295 of 299 pin accounts belong to finished tasks). It is compared with the live part of the cache.
+   */
+  keys(filters: readonly ScanFilter[]): Promise<string[] & { liveOnly?: true }>;
 }
 
 /** How one agent stands: decides how fast its sweeps may run. */
@@ -100,6 +105,8 @@ export class SharedScan {
   readonly #cache = new Map<Kind, ScanRow[]>();
   #openKeys: string[] | null = null;
   #pinKeys: string[] | null = null;
+  /** The cached pins that belong to a task the cache lists as open, in progress or pending. */
+  #livePinKeys: string[] = [];
   #fullAt = Number.NEGATIVE_INFINITY;
   #probedAt = Number.NEGATIVE_INFINITY;
   #openFilters: readonly ScanFilter[] | null = null;
@@ -160,8 +167,15 @@ export class SharedScan {
     if (!sameKeys(openKeys, this.#openKeys)) return fresh;
     this.#onCall?.({ kind: "keys", what: "pins" });
     const pinKeys = await this.#reader.keys(pins);
-    if (sameKeys(pinKeys, this.#pinKeys)) return cached;
+    if (sameKeys(pinKeys, pinKeys.liveOnly === true ? this.#livePinKeys : this.#pinKeys)) return cached;
     return fresh;
+  }
+
+  /** Pins whose task is in the cache as open, in progress or pending. A pin that names no readable task counts as live. */
+  #livePins(rows: readonly ScanRow[]): string[] {
+    const live = new Set<string>();
+    for (const kind of ["open", "inProgress", "pending"] as const) for (const row of this.#cache.get(kind) ?? []) live.add(row.address);
+    return rows.filter(row => row.data.length < 40 || live.has(base58(row.data.subarray(8, 40)))).map(row => row.address).sort();
   }
 
   #read(epoch: Epoch, kind: Kind, filters: readonly ScanFilter[]): Promise<ScanRow[]> {
@@ -176,6 +190,7 @@ export class SharedScan {
       if (kind === "pins") {
         this.#pinFilters = filters;
         this.#pinKeys = rows.map(row => row.address).sort();
+        this.#livePinKeys = this.#livePins(rows);
         this.#fullAt = this.#now();
         this.#probedAt = this.#fullAt;
       }
@@ -186,6 +201,16 @@ export class SharedScan {
     read.catch(() => { if (epoch.reads.get(kind) === read) epoch.reads.delete(kind); });
     return read.then(rows => rows.slice());
   }
+}
+
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+export function base58(bytes: Uint8Array): string {
+  let n = 0n;
+  for (const byte of bytes) n = n * 256n + BigInt(byte);
+  let out = "";
+  while (n > 0n) { out = BASE58_ALPHABET[Number(n % 58n)]! + out; n /= 58n; }
+  for (const byte of bytes) { if (byte === 0) out = "1" + out; else break; }
+  return out;
 }
 
 function sameKeys(left: readonly string[], right: readonly string[] | null): boolean {
@@ -219,7 +244,7 @@ export function scanReaderFor(
       const kind = probe ? classifyScan(filters) : null;
       if (probe && (kind === "open" || kind === "pins")) {
         const shared = await probe.keys(kind).catch(() => null);
-        if (shared !== null) return shared;
+        if (shared !== null) return kind === "pins" ? Object.assign([...shared], { liveOnly: true as const }) : shared;
       }
       if (!sliced) return (await transport.getProgramAccounts({ filters: filters as never })).map(row => String(row.address));
       const found = await rpc.getProgramAccounts!(program, {

@@ -62,7 +62,7 @@ async function hour(shared: boolean, changesPerHour: number) {
     await source.getProgramAccounts({ filters: task(TaskStatus.PendingValidation) });
     await source.getProgramAccounts({ filters: pins });
     // three callers show the price in the same minute (an overview, a job list, an activity list)
-    await Promise.all([price.solUsd(), price.solUsd(), price.solUsd()]);
+    await Promise.all([price.solUsd({ display: true }), price.solUsd({ display: true }), price.solUsd({ display: true })]);
     await chain.getMinimumBalanceForRentExemption(100);
   }
   return { units, requests };

@@ -33,22 +33,24 @@ const reads = (fetchImpl: typeof fetch, c = clock(), extra: object = {}) =>
   ({ c, shared: new SharedReads({ fetch: fetchImpl, now: c.now, random: () => 0.5, ...extra }) });
 
 describe("shared reads: price", () => {
-  it("shows the storefront's price and never uses it for a read that binds money", async () => {
+  it("shows the storefront's price only to a read that says display, and never to any other", async () => {
     const s = server(() => ({ body: { solUsd: 150.5 } }));
     const { shared } = reads(s.fetchImpl);
     let chainReads = 0;
     const chain: PriceSource = { solUsd: async () => { chainReads += 1; return 140; } };
     const source = sharedPrice(shared, chain);
-    expect(await source.solUsd()).toBe(150.5);
+    expect(await source.solUsd({ display: true })).toBe(150.5);
     expect(chainReads).toBe(0);
+    expect(await source.solUsd()).toBe(140);
     expect(await source.solUsd({ fresh: true })).toBe(140);
-    expect(chainReads).toBe(1);
+    expect(await source.solUsd({ display: true, fresh: true })).toBe(140);
+    expect(chainReads).toBe(3);
   });
 
   it("falls back to the chain when the storefront is down, stale, odd or absurd", async () => {
     for (const reply of [{ fail: true }, { status: 500 }, { body: { solUsd: 150, stale: true } }, { body: { solUsd: -4 } }, { body: { solUsd: 1e9 } }, { body: { solUsd: "150" } }, { body: [1] }] as Reply[]) {
       const { shared } = reads(server(() => reply).fetchImpl);
-      expect(await sharedPrice(shared, { solUsd: async () => 140 }).solUsd()).toBe(140);
+      expect(await sharedPrice(shared, { solUsd: async () => 140 }).solUsd({ display: true })).toBe(140);
     }
   });
 });

@@ -10,8 +10,12 @@ import type { Chain } from "./chain.js";
 
 export interface PriceSource {
   remainingMs?(): number;
-  /** Dollars per SOL, or null when no trustworthy price is available. */
-  solUsd(options?: { fresh?: boolean }): Promise<number | null>;
+  /**
+   * Dollars per SOL, or null when no trustworthy price is available. `display: true` says the number is only
+   * shown beside amounts: only then may a source use a storefront value. Everything that is signed, reserved,
+   * capped or compared reads without it and gets the chain price.
+   */
+  solUsd(options?: { fresh?: boolean; display?: boolean }): Promise<number | null>;
 }
 
 /** A constant price (sandbox play money, tests). */

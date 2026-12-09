@@ -440,6 +440,27 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   const publicFetcher =
     options.publicFetcher ?? createPublicUriFetcher({ maxBytes: MAX_RESULT_BYTES });
 
+  // The control for "the store says not found": one object this wallet put in the delivery store, or read from it
+  // and checked against its fingerprint. A store that answers for that object has not lost its files. (A job
+  // description is not used: it lives at the job-spec address, not in the delivery store.) Kept for this process.
+  let knownInStore: string | null = null;
+  const ownStoreFetcher: UriFetcher = async (uri) => {
+    const bytes = await publicFetcher(uri);
+    const hash = artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/artifacts/`) ? uri.slice(`${artifactBaseUrl}/artifacts/`.length) : "";
+    if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;
+    return bytes;
+  };
+  const storeControl = async (): Promise<boolean> => {
+    const hash = knownInStore;
+    if (hash === null || artifactBaseUrl === null) return false;
+    try {
+      const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${hash}`);
+      return bytes.length > 0 && sha256Hex(bytes) === hash;
+    } catch {
+      return false;
+    }
+  };
+
   let info: { at: number; moderator: Address } | null = null;
 
   /**
@@ -757,8 +778,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       const nothingToAsk = artifactBaseUrl === null
         ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
         : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
-      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, publicFetcher, nothingToAsk,
-        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`));
+      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, ownStoreFetcher, nothingToAsk,
+        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`), storeControl);
     },
 
     async fetchResult({ proofHashHex, resultData, onMiss }) {
@@ -775,7 +796,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       let why: DeliveryMiss = "unpublished";
       for (const uri of candidates) {
         try {
-          const bytes = await publicFetcher(uri);
+          const bytes = await ownStoreFetcher(uri);
           if (bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === proofHashHex) {
             return { bytes, uri };
           }
@@ -796,7 +817,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     async fetchFile(sha256Hex) {
       if (artifactBaseUrl === null || !HEX64.test(sha256Hex)) return null;
       try {
-        const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
+        const bytes = await ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
         return bytes.length <= MAX_RESULT_BYTES && sha256Hex === createHash("sha256").update(bytes).digest("hex")
           ? bytes
           : null;
@@ -842,6 +863,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (stored?.sha256 !== digest) {
           return new Response(null, { status: 502 });
         }
+        knownInStore = digest;
         // The worker runtime wants exactly `{ "uri": ... }`. The delivery is
         // addressed by its fingerprint; the store keeps it at that address.
         return new Response(

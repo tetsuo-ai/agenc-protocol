@@ -87,12 +87,38 @@ describe("poll policy", () => {
     const polls = new PollPolicy(() => now);
     const limit = new RpcLimit({
       ratePerSecond: Infinity, burst: 1, now: () => now, sleep: async () => {},
-      onRefusal: ms => polls.noteRefusal(ms), onAnswer: () => polls.noteAnswer(),
+      onRefusal: ms => polls.noteRefusal(ms), onAnswer: sentAt => polls.noteAnswer(sentAt),
     });
     await expect(limit.run(async () => { throw refused("120"); }, { wait: "always" })).rejects.toBeTruthy();
     expect(polls.backoffUntil - now).toBe(120_000);
     now += 200_000;
     await expect(limit.run(async () => "ok", { wait: "always" })).resolves.toBe("ok");
+    await expect(limit.run(async () => { throw refused(); }, { wait: "always" })).rejects.toBeTruthy();
+    expect(polls.backoffUntil - now).toBe(BACKOFF_FIRST_MS);
+  });
+
+  it("ends the quiet time when a call sent after the refusal is answered, and not for a call sent before it", async () => {
+    let now = 8_000_000;
+    const polls = new PollPolicy(() => now);
+    const limit = new RpcLimit({
+      ratePerSecond: Infinity, burst: 4, now: () => now, sleep: async () => {},
+      onRefusal: ms => polls.noteRefusal(ms), onAnswer: sentAt => polls.noteAnswer(sentAt),
+    });
+    // Two calls are out together; one is refused, then the other answers: still one refusal, still quiet.
+    let finishOther!: () => void;
+    const other = limit.run(() => new Promise<string>(resolve => { finishOther = () => resolve("ok"); }), { wait: "always" });
+    await new Promise(resolve => setImmediate(resolve));
+    now += 1_000;
+    await expect(limit.run(async () => { throw refused("3600"); }, { wait: "always" })).rejects.toBeTruthy();
+    expect(polls.backingOff()).toBe(true);
+    finishOther();
+    await other;
+    expect(polls.backingOff()).toBe(true);
+    // A call sent after the refusal and answered ends the quiet time at once.
+    now += 200_000;
+    await expect(limit.run(async () => "ok", { wait: "always" })).resolves.toBe("ok");
+    expect(polls.backingOff()).toBe(false);
+    // The next refusal starts from the first quiet time again.
     await expect(limit.run(async () => { throw refused(); }, { wait: "always" })).rejects.toBeTruthy();
     expect(polls.backoffUntil - now).toBe(BACKOFF_FIRST_MS);
   });

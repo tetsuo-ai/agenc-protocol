@@ -80,8 +80,17 @@ export async function probeCandidates(
    * https pointer is the worker's: unreadable.
    */
   isOwnStore: (uri: string) => boolean = () => false,
+  /**
+   * Asked before the result "unreadable" is given on the store's "not found": does the store still hold an
+   * object it must hold (one this wallet published or read from it before)? Anything but a definite yes (no
+   * such object known, or it cannot be read) turns the result into unknown: a store that lost its files, or
+   * a wrong address, must not count against a delivery.
+   */
+  storeControl?: () => Promise<boolean>,
 ): Promise<Pick<ReadCheck, "state" | "reason">> {
   const answers: Pick<ReadCheck, "state" | "reason">[] = [];
+  const fromStore = new Set<number>();
+  let storeSaysNo = false;
   for (const uri of candidates) {
     let outcome: ReadOutcome;
     try {
@@ -95,9 +104,27 @@ export async function probeCandidates(
       answer = { state: "unknown", reason: `the store's own address gave bad content (${answer.reason})` };
     }
     if (answer.state === "readable") return answer;
+    if (isOwnStore(uri)) {
+      fromStore.add(answers.length);
+      if (outcome.kind === "http" && MISSING_STATUSES.includes(outcome.status)) storeSaysNo = true;
+    }
     answers.push(answer);
   }
-  return judgeAll(answers, nothingToAsk);
+  if (storeSaysNo) {
+    // The store itself gave a definite no. A place of the worker's own that cannot be asked cannot save the delivery:
+    // otherwise a worker could keep every look at "unknown" with a pointer to a host that never answers.
+    for (let i = 0; i < answers.length; i += 1) {
+      if (!fromStore.has(i) && answers[i]!.state === "unknown") {
+        answers[i] = { state: "unreadable", reason: `the store has nothing and the worker's own address could not be read (${answers[i]!.reason})` };
+      }
+    }
+  }
+  const result = judgeAll(answers, nothingToAsk);
+  if (storeSaysNo && result.state === "unreadable" && storeControl !== undefined) {
+    const holds = await storeControl().catch(() => false);
+    if (!holds) return { state: "unknown", reason: "the store has nothing, but it could not be confirmed that it still holds other files" };
+  }
+  return result;
 }
 
 /** Looks kept per delivery: enough to show how it went, never dropping the fact that one was readable. */
@@ -143,6 +170,20 @@ export function recordCheck(watch: ReadWatch, check: ReadCheck): ReadWatch {
 
 /** How long before its review time ends a delivery may be turned down by itself. */
 export const AUTO_TURN_DOWN_WITHIN_MS = 3 * 60 * 60_000;
+/** The 0.1.23 net asks for changes when this much or less of the review time is left. */
+export const CHANGE_REQUEST_WITHIN_MS = 2 * 60 * 60_000;
+/** The earliest the gate can open after the first look: looks at arrival, +10 min and +1 h, then a pass (about 71 min). */
+export const AUTO_TURN_DOWN_EARLIEST_MS = 71 * 60_000;
+
+/**
+ * Whether the automatic turn-down can open before the 0.1.23 net asks for changes. With a review time of about
+ * 3 h 15 min or less it cannot: the wallet asks for changes first (the delivery is still not paid). `firstLookAt` is
+ * the first look at the delivery, unix ms.
+ */
+export function turnDownCanOpenFirst(firstLookAt: number, windowEndsAt: number): boolean {
+  return windowEndsAt - firstLookAt > CHANGE_REQUEST_WITHIN_MS + AUTO_TURN_DOWN_EARLIEST_MS;
+}
+
 /** The two looks that count must be at least this far apart. */
 export const AUTO_TURN_DOWN_MIN_GAP_MS = 30 * 60_000;
 /** The words of an automatic turn-down. */

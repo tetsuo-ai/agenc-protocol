@@ -172,7 +172,8 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
   const { network, dataDir } = target;
   let sandbox: Sandbox | null = null;
   const polls = new PollPolicy();
-  const shared = new SharedReads();
+  // Off until Desktop turns it on (shared.set): a wallet service that runs alone never reads the storefront.
+  const shared = new SharedReads({ enabled: false });
   const wallet = await AgencWallet.openConfigured({
     dataDir, unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"), create: !target.background,
   }, async () => {

@@ -36,7 +36,8 @@ export interface RpcLimitOptions {
   /** A call was refused (429 or 503); `retryAfterMs` is the Retry-After the answer carried, if any. */
   onRefusal?: (retryAfterMs: number | null) => void;
   /** A call got an answer that is not a refusal. */
-  onAnswer?: () => void;
+  /** `sentAt` is when the answered call was sent. */
+  onAnswer?: (sentAt: number) => void;
 }
 
 /** The connection turned calls away and is having a pause; this call was not sent. */
@@ -91,7 +92,7 @@ export class RpcLimit {
   readonly #now: () => number;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #onRefusal: ((retryAfterMs: number | null) => void) | undefined;
-  readonly #onAnswer: (() => void) | undefined;
+  readonly #onAnswer: ((sentAt: number) => void) | undefined;
   /** Theoretical arrival time of the next call (GCRA): the bucket, as one number. */
   #tat = Number.NEGATIVE_INFINITY;
   #pausedUntil = Number.NEGATIVE_INFINITY;
@@ -133,10 +134,11 @@ export class RpcLimit {
     if (idle) this.#idleTurn();
     else await this.#turn(options.signal, options.wait === "always");
     const sequence = ++this.counts.sent;
+    const sentAt = this.#now();
     try {
       const value = await call();
       this.#nextPauseMs = this.#pauseMs;
-      this.#onAnswer?.();
+      this.#onAnswer?.(sentAt);
       return value;
     } catch (error) {
       const refused = refusedStatus(error);
@@ -147,7 +149,7 @@ export class RpcLimit {
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
         this.#nextPauseMs = this.#pauseMs;
-        this.#onAnswer?.();
+        this.#onAnswer?.(sentAt);
       }
       throw error;
     }

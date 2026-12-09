@@ -52,6 +52,7 @@ function seconds(value: unknown, range: readonly [number, number], fallback: num
 export class PollPolicy {
   #settings: PollSettings = { ...DEFAULT_POLL_SETTINGS };
   #backoffUntil = Number.NEGATIVE_INFINITY;
+  #lastRefusalAt = Number.NEGATIVE_INFINITY;
   #nextBackoffMs = BACKOFF_FIRST_MS;
   readonly #now: () => number;
   readonly #listeners = new Set<() => void>();
@@ -89,6 +90,7 @@ export class PollPolicy {
 
   /** Pass the time of a pause the connection asked for (Retry-After) or a first pause when it named none. */
   noteRefusal(retryAfterMs: number | null): void {
+    this.#lastRefusalAt = this.#now();
     const asked = retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
     // Several calls of one burst are refused together: that is one refusal, not a doubling per call.
     if (this.backingOff()) {
@@ -100,9 +102,14 @@ export class PollPolicy {
     this.#backoffUntil = Math.max(this.#backoffUntil, this.#now() + wait);
   }
 
-  /** Any answer from the connection ends the doubling; an active quiet time still runs out. */
-  noteAnswer(): void {
+  /**
+   * Any answer from the connection ends the doubling. An answer to a call that was sent after the last
+   * refusal also ends the quiet time: the connection takes calls again. An answer to a call sent before
+   * it (several calls out together) does not.
+   */
+  noteAnswer(sentAt?: number): void {
     this.#nextBackoffMs = BACKOFF_FIRST_MS;
+    if (sentAt !== undefined && sentAt > this.#lastRefusalAt && this.backingOff()) this.#backoffUntil = this.#now();
   }
 
   /** Quiet until this time (ms since epoch), for the passes nobody asked for. */

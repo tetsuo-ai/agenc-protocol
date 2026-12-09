@@ -522,6 +522,11 @@ export interface JobView {
     checkedAt: number;
     /** Whether the wallet turns an unreadable delivery down by itself near its review time (the setting). */
     autoTurnDown: boolean;
+    /**
+     * The setting is on but the review time is too short for the turn-down to open first: if the delivery still
+     * cannot be read, the wallet asks for changes before the time ends. `autoTurnDown` is false then.
+     */
+    asksChanges?: true;
     /** The wallet turned this delivery down by itself. */
     turnedDown?: boolean;
   };

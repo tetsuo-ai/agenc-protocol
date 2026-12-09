@@ -140,3 +140,15 @@ describe("the gate for turning it down by itself", () => {
     expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, undefined), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
   });
 });
+
+import { turnDownCanOpenFirst } from "../src/delivery-readability.js";
+describe("turnDownCanOpenFirst", () => {
+  it("is true only when the review time is longer than 2 h plus the 71 minutes the gate needs", () => {
+    const H = 3_600_000;
+    expect(turnDownCanOpenFirst(0, 1.5 * H)).toBe(false);
+    expect(turnDownCanOpenFirst(0, 3 * H)).toBe(false);
+    expect(turnDownCanOpenFirst(0, 3 * H + 10 * 60_000)).toBe(false);
+    expect(turnDownCanOpenFirst(0, 3 * H + 20 * 60_000)).toBe(true);
+    expect(turnDownCanOpenFirst(0, 24 * H)).toBe(true);
+  });
+});

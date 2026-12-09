@@ -89,7 +89,7 @@ import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
-import { AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
+import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
@@ -477,7 +477,7 @@ function landingWindow() {
  * idle), or one that was asleep for a while, still sends it with far more than the landing margin left, and that a
  * send that fails is tried again on later passes before the deadline.
  */
-const UNREAD_CHANGE_BEFORE_SECS = 2 * 60 * 60;
+const UNREAD_CHANGE_BEFORE_SECS = CHANGE_REQUEST_WITHIN_MS / 1000;
 /**
  * How often a send for an unreadable delivery that did not go (the money, the costs or the note host not there just
  * now) is tried again: each try reads the decision's costs, about 13 Solana calls, and housekeeping looks every minute.
@@ -1194,13 +1194,15 @@ export class AgencWallet {
   /**
    * The rate for figures the panel only shows beside amounts (overview, job and
    * activity lists): kept for DISPLAY_RATE_TTL_MS, one read for callers asking
-   * together. It never feeds a quote, a limit or a signed amount: those use
-   * #displayRate or #freshRate, which are unchanged.
+   * together. It is the only reader that may take the storefront price. It never
+   * feeds a quote, a limit or a signed amount: those use #displayRate or
+   * #freshRate, which read the chain price. A storefront value is not stored.
    */
   async #panelRate(): Promise<number | null> {
     const kept = this.#displayRateKept;
     if (kept !== null && kept.value !== null && this.#now() - kept.at >= 0 && this.#now() - kept.at < DISPLAY_RATE_TTL_MS) return kept.value;
-    const value = await this.#displayRate();
+    const shown = await listingRequest(() => this.#config.prices.solUsd({ display: true })).catch(() => null);
+    const value = shown !== null && Number.isFinite(shown) && shown > 0 ? shown : await this.#displayRate();
     this.#displayRateKept = { at: this.#now(), value };
     return value;
   }
@@ -4801,7 +4803,8 @@ export class AgencWallet {
       return { ...stamp, ...answer };
     };
     const deadlineMs = submission.reviewDeadlineAt * 1000;
-    if (this.#now() >= watch.nextAt) {
+    // A pass can start a few ms before the look time (the look time is a little after the last pass start): 5 s of slack.
+    if (this.#now() >= watch.nextAt - 5_000) {
       const check = await look();
       const before = watch.checks.at(-1)?.state;
       let next = recordCheck(watch, check);
@@ -9656,7 +9659,7 @@ export class AgencWallet {
    * Housekeeping: a pass every `walletTick` seconds (60 by default) while work is open, every
    * `history` seconds (300) while idle, as the host's polling policy says (`polls.set`). An explicit
    * interval wins. After a refusal from the connection the passes nobody asked for wait out its
-   * Retry-After. While the server wants no background polling and nobody looks, only open work goes on.
+   * Retry-After, until an answer to a later call ends it. Open work and the required-file check keep their pace. While the server wants no background polling and nobody looks, only open work goes on.
    */
   start(intervalMs?: number): void {
     if (this.#timer !== null || this.#closed) return;
@@ -9670,7 +9673,8 @@ export class AgencWallet {
     );
     const due = (): boolean => {
       if (intervalMs !== undefined) return true;
-      if (this.#polls.backingOff()) return false;
+      // Open work keeps its pace in a quiet time: RpcLimit protects the connection, and a deadline must not pass unwatched.
+      if (this.#polls.backingOff() && !busy()) return false;
       const since = Date.now() - lastTickAt;
       if (busy()) return since >= this.#polls.busyTickMs() - 1_000;
       return this.#polls.idlePassAllowed() && since >= this.#polls.idleTickMs() - 1_000;
@@ -9694,10 +9698,11 @@ export class AgencWallet {
       arm(intervalMs ?? 1_000);
     });
     this.#checkTimer = setInterval(() => {
-      if (this.#polls.backingOff()) return;
-      this.#readFreshChecks();
+      // The required-file check guards a review deadline: it runs in a quiet time too.
+      const quiet = this.#polls.backingOff();
+      if (!quiet) this.#readFreshChecks();
       this.#checkRequiredDeliveries();
-      void this.#refreshWorkQuotes();
+      if (!quiet) void this.#refreshWorkQuotes();
     }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
   }

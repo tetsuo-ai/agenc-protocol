@@ -76,6 +76,22 @@ it("warns at once when a delivery cannot be read, in the job, the activity and t
   expect((await wallet.listActivity()).filter(item => WORDS.test(item.text))).toHaveLength(1);
 }, 90_000);
 
+it("says autoTurnDown only when the turn-down can open before the change request; a short review time asks for changes", async () => {
+  w = await startWorld();
+  const { wallet } = w;
+  const { delivered } = await fingerprintOnly(w, 3 * 3600);   // 3 h: the net asks for changes at 2 h, the gate opens after 71 min
+  await wallet.tick();
+  const job = await wallet.getJob(delivered.id, true);
+  expect(job.deliveryRead).toMatchObject({ state: "unreadable", autoTurnDown: false, asksChanges: true });
+  await wallet.close();
+  w = await startWorld();
+  const long = await fingerprintOnly(w, 4 * 3600);            // 4 h: more than 2 h + 71 min
+  await w.wallet.tick();
+  const view = await w.wallet.getJob(long.delivered.id, true);
+  expect(view.deliveryRead).toMatchObject({ autoTurnDown: true });
+  expect(view.deliveryRead?.asksChanges).toBeUndefined();
+});
+
 it("turns an unreadable delivery down by itself: two looks 30 minutes apart, the review time within three hours", async () => {
   const log: string[] = [];
   w = await startWorld({ config: { log: line => log.push(line) } });
