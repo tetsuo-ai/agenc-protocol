@@ -5072,6 +5072,9 @@ export class AgencWallet {
       // protect. The pass sees a new one (the first-sight rule in `#timeCritical`) and the check starts again when it
       // has patched the job to pending validation.
       if (job.changesRequested === true && job.chainStatus === "in_progress" && job.reviewDeadlineAt === null) continue;
+      // A turned-down job on hold has no delivery left to protect: its dispute window, a dispute and the expiry settle
+      // are seen by the pass (`#stepTrack`). Reading it here as well cost seven calls after every pass.
+      if (job.chainStatus === "reject_frozen") continue;
       live.add(job.id);
       // Nothing changed here or on the chain at the last reads: wait longer
       // (5 s, 10 s, 20 s, 30 s). A change of the job's own record, or of what
