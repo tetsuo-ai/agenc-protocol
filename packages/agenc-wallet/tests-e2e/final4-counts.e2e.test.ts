@@ -10,7 +10,7 @@ import type { MarketServices } from "../src/services.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { RpcCallLog } from "../src/rpc-limit.js";
 import type { WalletEvent } from "../src/index.js";
-import { startWorld, type World } from "./harness.js";
+import { confirmDecision, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 import { chainThrough, refusingConnection } from "./rpc-standin.js";
 
 const realTimeout = setTimeout;
@@ -149,4 +149,28 @@ it("count: one unreadable delivery in its watch time, Market closed, 10 min", as
     await advanceBoth(w, 10 * 60_000);
     report("c", count());
   }, p => p.set({ looking: false, walletTickSeconds: 20 }));
+}, 600_000);
+
+// Round 2 case (d): three turned-down buying jobs on hold (two hires, one posted job with an agreed file), nothing
+// due, Market closed, 10 minutes.
+it("count: three turned-down buying jobs (one with agreed files), nothing due, Market closed, 10 min", async () => {
+  await counted(async w => {
+    const { wallet, sandbox, listing } = w;
+    const agent = await wallet.createAgent("My assistant");
+    await wallet.setPolicy(agent.id, { askAboveCents: 100, refill: REVIEW_ALLOWANCE });
+    await wallet.fundAgent(agent.id, { usdCents: 900 });
+    for (let i = 0; i < 2; i++) {
+      const { job } = await wallet.hire({ agentId: agent.id, listing, request: `A haiku ${i}.` });
+      await sandbox.workOnce();
+      await wallet.getJob(job.id, true);
+      await confirmDecision(wallet, job.id, "reject");
+    }
+    const posted = await postedAndDelivered(w, 4 * 3600, true);
+    await wallet.getJob(posted.id, true);
+    await confirmDecision(wallet, posted.id, "reject");
+  }, async (w, count) => {
+    w.wallet.setPolls({ looking: false, visible: false, backgroundPolling: true });
+    await advanceBoth(w, 10 * 60_000);
+    report("d", count());
+  }, p => p.set({ looking: false, walletTickSeconds: 300 }));
 }, 600_000);
