@@ -100,3 +100,90 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     }
   });
 });
+
+describe("a fresh wallet has fixed store objects as its control", () => {
+  const fixedBytes = [1, 2, 3].map(n => new TextEncoder().encode(`fixed store object ${n}`));
+  const fixed = fixedBytes.map(b => createHash("sha256").update(b).digest("hex"));
+  const OTHER = "https://other-store.test";
+
+  /** Fresh process: nothing was read from or put in the store. `serve` says which fixed names the store answers. */
+  function fresh(serve: (name: string, index: number) => Uint8Array | null, answer: (uri: string) => Promise<Uint8Array>, store = STORE) {
+    const asked: string[] = [];
+    const hosted = createHostedServices({
+      fetchImpl: (async () => { throw new Error("no network in this test"); }) as typeof fetch,
+      publicFetcher: async uri => {
+        const name = fixed.find(f => uri.endsWith(`/artifacts/${f}`));
+        if (name !== undefined) {
+          asked.push(`fixed:${uri}`);
+          const served = serve(name, fixed.indexOf(name));
+          if (served === null) throw statusError(404);
+          return served;
+        }
+        asked.push(uri);
+        return answer(uri);
+      },
+      artifactBaseUrl: store,
+      artifactUploadUrl: `${store}/upload`,
+      fixedStoreObjects: { [STORE]: fixed },
+    });
+    return { hosted, asked };
+  }
+  const missing = async () => { throw statusError(404); };
+  const probe = (h: ReturnType<typeof fresh>["hosted"], text = proof) => h.probeDelivery!({ proofHashHex: proof, resultData: pointer(text) });
+
+  it("is unreadable on a 404 when a fixed name is served with the right bytes", async () => {
+    const { hosted } = fresh((_, i) => fixedBytes[i]!, missing);
+    expect(await probe(hosted)).toMatchObject({ state: "unreadable" });
+  });
+  it("uses the next fixed name when the first is gone", async () => {
+    const { hosted, asked } = fresh((_, i) => (i === 2 ? fixedBytes[2]! : null), missing);
+    expect(await probe(hosted)).toMatchObject({ state: "unreadable" });
+    expect(asked.filter(a => a.startsWith("fixed:"))).toEqual(fixed.map(f => `fixed:${STORE}/artifacts/${f}`));
+  });
+  it("stops at the first fixed name that answers", async () => {
+    const { hosted, asked } = fresh((_, i) => fixedBytes[i]!, missing);
+    await probe(hosted);
+    expect(asked.filter(a => a.startsWith("fixed:"))).toEqual([`fixed:${STORE}/artifacts/${fixed[0]}`]);
+  });
+  it("is unknown when every fixed name answers 404", async () => {
+    const { hosted } = fresh(() => null, missing);
+    expect(await probe(hosted)).toMatchObject({ state: "unknown" });
+  });
+  it("is unknown when a fixed name is served with wrong bytes", async () => {
+    const { hosted } = fresh(() => new TextEncoder().encode("a placeholder page"), missing);
+    expect(await probe(hosted)).toMatchObject({ state: "unknown" });
+  });
+  it("is unknown when the store answers 503 for the fixed names", async () => {
+    const { hosted } = fresh(() => { throw statusError(503); }, missing);
+    expect(await probe(hosted)).toMatchObject({ state: "unknown" });
+  });
+  it("keeps today's rule when the wallet knows an object: gone means unknown, a served fixed name does not help", async () => {
+    let known = true;
+    // Teach the wallet one object (fixed[1]), then let the store lose it while fixed[0] and fixed[2] are still served.
+    const learned = fixedBytes[1]!;
+    const gone = createHostedServices({
+      fetchImpl: (async () => { throw new Error("no network in this test"); }) as typeof fetch,
+      publicFetcher: async uri => {
+        if (uri.endsWith(`/artifacts/${fixed[1]}`)) { if (!known) throw statusError(404); return learned; }
+        if (uri.endsWith(`/artifacts/${fixed[0]}`) || uri.endsWith(`/artifacts/${fixed[2]}`)) return uri.endsWith(fixed[0]!) ? fixedBytes[0]! : fixedBytes[2]!;
+        throw statusError(404);
+      },
+      artifactBaseUrl: STORE,
+      artifactUploadUrl: `${STORE}/upload`,
+      fixedStoreObjects: { [STORE]: fixed },
+    });
+    await gone.fetchFile!(fixed[1]!);
+    known = false;
+    expect(await probe(gone)).toMatchObject({ state: "unknown" });
+  });
+  it("has no fixed names for another store address", async () => {
+    const { hosted, asked } = fresh((_, i) => fixedBytes[i]!, missing, OTHER);
+    expect(await probe(hosted)).toMatchObject({ state: "unknown" });
+    expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
+  });
+  it("leaves an https pointer that answers readable as it is, without asking the fixed names", async () => {
+    const { hosted, asked } = fresh((_, i) => fixedBytes[i]!, async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bytes; });
+    expect(await probe(hosted, "https://files.example/out.txt")).toMatchObject({ state: "readable" });
+    expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
+  });
+});

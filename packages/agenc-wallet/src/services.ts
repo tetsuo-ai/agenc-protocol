@@ -350,6 +350,8 @@ export interface HostedServicesOptions {
    * deliveries are then shown only when the provider recorded an https link.
    */
   artifactBaseUrl?: string | null;
+  /** Control files per delivery store address; defaults to `FIXED_STORE_OBJECTS` (tests give their own). */
+  fixedStoreObjects?: Readonly<Record<string, readonly string[]>>;
   /**
    * Endpoint that stores a delivery for the earn side (signed upload).
    * Leave unset to deliver by fingerprint only.
@@ -421,6 +423,18 @@ export function artifactUploadMessage(sha256: string, wallet: string, ts: number
   return `agenc.ag artifact upload\nsha256: ${sha256}\nwallet: ${wallet}\nts: ${ts}`;
 }
 
+/**
+ * Three small deliveries that are in the production store today. A wallet that just started has no object of its
+ * own to check the store with, so it asks for these; they must stay in the store (replace a name if one is removed).
+ */
+export const FIXED_STORE_OBJECTS: Readonly<Record<string, readonly string[]>> = {
+  "https://hppmdbethfb8gze5.public.blob.vercel-storage.com": [
+    "4d0cf2451fb9354840a3f2fbff71574986aa92b46d7838128b216155d301a671",
+    "1645eb0827baa100385f5ae60b0cad8d6585a2587661302ac4d19b23ebf635b9",
+    "d67e6f5ab86006c33ab0005ec201ab9aa9b47a0f552350e989295eb18664c4c1",
+  ],
+};
+
 /** Marketplace services backed by the public AgenC endpoints. */
 export function createHostedServices(options: HostedServicesOptions = {}): MarketServices {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -451,14 +465,18 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     return bytes;
   };
   const storeControl = async (): Promise<boolean> => {
-    const hash = knownInStore;
-    if (hash === null || artifactBaseUrl === null) return false;
-    try {
-      const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${hash}`);
-      return bytes.length > 0 && sha256Hex(bytes) === hash;
-    } catch {
-      return false;
+    if (artifactBaseUrl === null) return false;
+    // An object this process knows is the only control: if it is gone, the answer is no.
+    const names = knownInStore !== null ? [knownInStore] : ((options.fixedStoreObjects ?? FIXED_STORE_OBJECTS)[artifactBaseUrl] ?? []);
+    for (const hash of names) {
+      try {
+        const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${hash}`);
+        if (bytes.length > 0 && sha256Hex(bytes) === hash) return true;
+      } catch {
+        // try the next name
+      }
     }
+    return false;
   };
 
   let info: { at: number; moderator: Address } | null = null;
