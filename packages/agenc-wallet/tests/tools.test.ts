@@ -163,6 +163,32 @@ describe("market_post", () => {
     ]);
   });
 
+  it("turns down a one-worker delivery without an entry_id, as a draft", async () => {
+    const { client, calls } = wallet({ "jobs.get": { job: job() }, "jobs.draftReview": { draft: {} } });
+    const result = await runMarketTool(client, "agent_1", "market_review", { job_id: "job_1", action: "reject", note: "Wrong language." });
+    expect(result).toMatchObject({ ok: true, message: "Draft saved. The owner can review it on this job in Market." });
+    expect(calls).toEqual([["jobs.get", { jobId: "job_1" }], ["jobs.draftReview", { jobId: "job_1", action: "reject", note: "Wrong language." }]]);
+    expect((await runMarketTool(client, "agent_1", "market_review", { job_id: "job_1", action: "reject" })).ok).toBe(false);
+    expect((await runMarketTool(client, "agent_1", "market_review", { job_id: "job_1", action: "winner" })).ok).toBe(false);
+  });
+
+  it("still needs an entry_id for a contest", async () => {
+    const contest = job({ terms: { contest: { maxEntries: 2 } } as never });
+    const { client, calls } = wallet({ "jobs.get": { job: contest }, "jobs.quoteContest": { job: contest } });
+    const result = await runMarketTool(client, "agent_1", "market_review", { job_id: "job_1", action: "reject", note: "No." });
+    expect(result).toMatchObject({ ok: false, message: "entry_id is required." });
+    expect(calls.map(([method]) => method)).toEqual(["jobs.get"]);
+  });
+
+  it("never shows a hash as a job title", async () => {
+    const { jobTitle } = await import("../src/client/job-title.js");
+    expect(jobTitle("0x4ac8e6dc2304233cadbdac24...")).toBe("Untitled job");
+    expect(jobTitle("ab".repeat(32))).toBe("Untitled job");
+    expect(jobTitle("A haiku\nabout rain")).toBe("A haiku about rain");
+    const { client } = wallet({ "jobs.get": { job: job({ title: "0x4ac8e6dc2304233cadbdac24..." }) } });
+    expect(JSON.stringify(await runMarketTool(client, "agent_1", "market_status", { job_id: "job_1" }))).not.toContain("0x4ac8");
+  });
+
   it("posts as the agent, in cents, and passes the call's key", async () => {
     const { client, calls } = wallet({ "market.post": { job: job(), approval: null } });
     const result = await runMarketTool(
