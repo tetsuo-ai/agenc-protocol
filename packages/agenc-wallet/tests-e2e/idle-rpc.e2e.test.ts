@@ -119,7 +119,8 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     expect(heartbeatCount - heartbeatsBefore).toBeGreaterThanOrEqual(38);
     // The history is read when a balance changed (or a read is unfinished); every pass reads the balances once.
     expect(methods.getBalances).toBeGreaterThanOrEqual(19);
-    expect(methods.getProgramAccounts).toBeGreaterThanOrEqual(40);
+    // The shared scan (earn-scan.ts) answers most sweeps from its last full read; the stand-in chain has no data slice, so its key probes are reads too.
+    expect(methods.getProgramAccounts).toBeGreaterThanOrEqual(20);
 
     const statuses = async () => {
       const rows = await world.wallet.listJobs({ role: "buying" }, true);

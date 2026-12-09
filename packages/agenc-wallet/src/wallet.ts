@@ -1,3 +1,5 @@
+import { PollPolicy, type PollSettings } from "./poll-policy.js";
+import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimActivity } from "./update-handover.js";
@@ -378,8 +380,6 @@ const OFFLINE_BALANCE_CACHE_MS = 4_000;
 const DISPLAY_RATE_TTL_MS = 5 * 60_000;
 /** An agent's marketplace record, as the overview shows it, is kept this long. */
 const REGISTRATION_CACHE_MS = 5 * 60_000;
-/** Housekeeping reads the history again at least this often even when no balance changed. */
-const HISTORY_RECHECK_MS = 30 * 60_000;
 /** The fast check of an open job slows down while nothing changes: first gap, last gap. */
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const FAST_CHECK_IDLE_MAX_MS = 30_000;
@@ -624,6 +624,10 @@ export interface WalletConfig {
    * made there, so whatever keeps other programs away from the wallet's socket keeps them away from these too.
    */
   privateSocketDir?: string;
+  /** How fast housekeeping may poll, as the host passes it (`polls.set`). Default: the built-in pace. */
+  polls?: PollPolicy;
+  /** Reads shared by everyone, from AgenC's storefront (shared-reads.ts). Without it every read goes to the chain. */
+  shared?: SharedReads;
 }
 
 interface BalanceSnapshot {
@@ -847,7 +851,8 @@ export class AgencWallet {
     string,
     { reviewDeadlineAt: number; attemptAt: number | null; turnDown: JobRecord["turnDown"] }
   >();
-  #timer: ReturnType<typeof setInterval> | null = null;
+  #timer: ReturnType<typeof setTimeout> | null = null;
+  #unwatchPolls: (() => void) | null = null;
   /** Quick reads of a fresh safety check between housekeeping passes. */
   #checkTimer: ReturnType<typeof setInterval> | null = null;
   /** When the fast reads last read each service's check result, and any at all (wallet clock). */
@@ -894,6 +899,7 @@ export class AgencWallet {
   /** The marketplace's fee rate in basis points, as last read (null: it could not be). */
   #currentSolUsd: number | null = null;
   #feeRate: { at: number; bps: number | null } | null = null;
+  readonly #polls: PollPolicy;
 
   private constructor(
     config: WalletConfig,
@@ -913,6 +919,7 @@ export class AgencWallet {
     this.#claimActivity = watch?.activity;
     this.#restoreClaims = watch?.consentGranted;
     this.#now = config.now ?? Date.now;
+    this.#polls = config.polls ?? new PollPolicy(this.#now);
     this.#log = config.log ?? (() => {});
     this.#discovery = new ServiceDiscovery({
       rate: () => this.#displayRate(), listServices: (filters) => this.#services.listServices(filters),
@@ -941,7 +948,7 @@ export class AgencWallet {
       chain: this.#chain,
       services: config.services,
       // The wallet's own RoomWork gives a private job's room B's scoped session and the durable resume.
-      options: { ...(config.earn ?? { executor: null }),
+      options: { looking: () => this.#polls.settings.looking, ...(config.shared && { sharedProbe: () => config.shared!.enabled ? config.shared!.probe() : undefined }), ...(config.earn ?? { executor: null }),
         assertNewClaimsOpen: (agentId: string) => {
           if (this.#agentRecord(agentId).earn.pendingEnable) throw new Error("An earning change is pending.");
           config.earn?.assertNewClaimsOpen?.(agentId);
@@ -9556,7 +9563,7 @@ export class AgencWallet {
   /**
    * The housekeeping pass reads an account's history only when a balance has
    * changed since the last pass (one read of all the balances tells), and at
-   * least every HISTORY_RECHECK_MS. Money cannot arrive without changing a
+   * least every `historyRecheckMs` (30 minutes or six history intervals). Money cannot arrive without changing a
    * balance, so nothing is missed: only an idle wallet stops asking.
    */
   async #noticeDepositsIfChanged(): Promise<void> {
@@ -9564,7 +9571,7 @@ export class AgencWallet {
     const balances = await this.#readBalances(true);
     const key = [...balances.values].map(([id, lamports]) => `${id}:${lamports}`).sort().join(",");
     const seen = this.#historySeen;
-    if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < HISTORY_RECHECK_MS &&
+    if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs() &&
         !this.#historyUnfinished()) return;
     await this.#noticeDeposits();
     // A pass that failed throws before this line and is tried again next time.
@@ -9645,29 +9652,64 @@ export class AgencWallet {
     }
   }
 
-  /** Housekeeping every minute while busy, every five while idle. An explicit interval wins. */
+  /**
+   * Housekeeping: a pass every `walletTick` seconds (60 by default) while work is open, every
+   * `history` seconds (300) while idle, as the host's polling policy says (`polls.set`). An explicit
+   * interval wins. After a refusal from the connection the passes nobody asked for wait out its
+   * Retry-After. While the server wants no background polling and nobody looks, only open work goes on.
+   */
   start(intervalMs?: number): void {
     if (this.#timer !== null || this.#closed) return;
     let lastTickAt = Date.now();
     void this.#tick(true);
-    this.#timer = setInterval(() => {
-      const busy = Object.values(this.#store.state.jobs).some((job) =>
-        ["cleared", "hiring", "hired", "active"].includes(job.phase) || (job.phase === "done" && !job.tidied),
-      ) || Object.values(this.#store.state.agents).some((agent) =>
-        this.#earn.state(agent.id).state === "working" ||
-        agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
-      );
-      if (intervalMs === undefined && !busy && Date.now() - lastTickAt < 5 * 60_000) return;
-      lastTickAt = Date.now();
-      void this.#tick(true);
-    }, intervalMs ?? 60_000);
-    this.#timer.unref?.();
+    const busy = (): boolean => Object.values(this.#store.state.jobs).some((job) =>
+      ["cleared", "hiring", "hired", "active"].includes(job.phase) || (job.phase === "done" && !job.tidied),
+    ) || Object.values(this.#store.state.agents).some((agent) =>
+      this.#earn.state(agent.id).state === "working" ||
+      agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
+    );
+    const due = (): boolean => {
+      if (intervalMs !== undefined) return true;
+      if (this.#polls.backingOff()) return false;
+      const since = Date.now() - lastTickAt;
+      if (busy()) return since >= this.#polls.busyTickMs() - 1_000;
+      return this.#polls.idlePassAllowed() && since >= this.#polls.idleTickMs() - 1_000;
+    };
+    const arm = (delay: number): void => {
+      if (this.#closed) return;
+      if (this.#timer !== null) clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => {
+        if (due()) {
+          lastTickAt = Date.now();
+          void this.#tick(true);
+        }
+        arm(intervalMs ?? this.#polls.checkEveryMs());
+      }, delay);
+      this.#timer.unref?.();
+    };
+    arm(intervalMs ?? this.#polls.checkEveryMs());
+    // New settings (the window shown again, a new pace): look again at once, and run a pass that came due meanwhile.
+    this.#unwatchPolls = this.#polls.onChange(() => {
+      if (this.#closed) return;
+      arm(intervalMs ?? 1_000);
+    });
     this.#checkTimer = setInterval(() => {
+      if (this.#polls.backingOff()) return;
       this.#readFreshChecks();
       this.#checkRequiredDeliveries();
       void this.#refreshWorkQuotes();
     }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
+  }
+
+  /** Take the storefront settings the host passes (Desktop's, from AgenC's policy and the person's switch). */
+  setShared(input: { enabled?: unknown; baseUrl?: unknown }): { enabled: boolean; baseUrl: string } | null {
+    return this.#config.shared?.set(input) ?? null;
+  }
+
+  /** Take the polling settings the host passes (Desktop's, from AgenC's server) and say what holds now. */
+  setPolls(input: Partial<Record<keyof PollSettings, unknown>>): Readonly<PollSettings> {
+    return this.#polls.set(input);
   }
 
   /**
@@ -9750,8 +9792,10 @@ export class AgencWallet {
   }
 
   async #finishClose(): Promise<void> {
-    if (this.#timer !== null) clearInterval(this.#timer);
+    if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
+    this.#unwatchPolls?.();
+    this.#unwatchPolls = null;
     for (const timer of this.#chosenStepTimers.values()) clearTimeout(timer);
     this.#chosenStepTimers.clear();
     if (this.#checkTimer !== null) clearInterval(this.#checkTimer);

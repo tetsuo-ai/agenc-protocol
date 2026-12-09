@@ -53,6 +53,16 @@ const asLocalnet = (chain: Chain): Chain =>
   Object.create(chain, { network: { value: "localnet", enumerable: true } }) as Chain;
 
 describe("the wallet service", () => {
+  it("takes the polling pace from the owner only, held to the safe range", async () => {
+    world = await startWorld({});
+    const { connect } = await serve(world);
+    const owner = await connect({});
+    expect(await owner.call("polls.set", {})).toEqual({ walletTickSeconds: 60, historySeconds: 300, backgroundPolling: true, visible: true, looking: true });
+    expect(await owner.call("polls.set", { walletTickSeconds: 5, historySeconds: 900, backgroundPolling: false, visible: false }))
+      .toEqual({ walletTickSeconds: 20, historySeconds: 900, backgroundPolling: false, visible: false, looking: true });
+    expect(await owner.call("polls.set", { visible: true })).toMatchObject({ walletTickSeconds: 20, visible: true });
+  });
+
   it("backs up a wallet far bigger than one message can carry", async () => {
     world = await startWorld({ chain: asLocalnet });
     const { connect } = await serve(world);
@@ -104,6 +114,7 @@ describe("the wallet service", () => {
       expect(agent.agentId).toBe(mine.id);
       await expect(agent.call("overview", {})).rejects.toMatchObject({ code: "NOT_ALLOWED" });
       await expect(agent.call("work.pending", {})).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+      await expect(agent.call("polls.set", { visible: false })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
       await expect(agent.call("work.choose", { agentId: other.id, manual: true })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
       await expect(agent.call("work.decide", { id: "someone-elses-quote", approve: true })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
       // A forged id is ignored. The bound agent exists and has Earns off.

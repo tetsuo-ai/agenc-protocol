@@ -1,0 +1,99 @@
+import { describe, expect, it } from "vitest";
+import { PollPolicy, DEFAULT_POLL_SETTINGS, BACKOFF_FIRST_MS, BACKOFF_MAX_MS } from "../src/poll-policy.js";
+import { RpcLimit } from "../src/rpc-limit.js";
+import { SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError } from "@solana/kit";
+
+const refused = (retryAfter?: string) =>
+  new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, {
+    message: "Too Many Requests", statusCode: 429,
+    headers: new Headers(retryAfter === undefined ? {} : { "retry-after": retryAfter }),
+  } as never);
+
+describe("poll policy", () => {
+  it("starts at the 0.1.28 pace", () => {
+    const polls = new PollPolicy();
+    expect(polls.settings).toEqual(DEFAULT_POLL_SETTINGS);
+    expect(polls.busyTickMs()).toBe(60_000);
+    expect(polls.idleTickMs()).toBe(300_000);
+    expect(polls.historyRecheckMs()).toBe(30 * 60_000);
+    expect(polls.idlePassAllowed()).toBe(true);
+    expect(polls.backingOff()).toBe(false);
+  });
+
+  it("takes the server's pace and holds it to the safe range", () => {
+    const polls = new PollPolicy();
+    polls.set({ walletTickSeconds: 200, historySeconds: 600 });
+    expect(polls.busyTickMs()).toBe(200_000);
+    expect(polls.idleTickMs()).toBe(600_000);
+    expect(polls.historyRecheckMs()).toBe(3_600_000);
+    polls.set({ walletTickSeconds: 1, historySeconds: 1_000_000 });
+    expect(polls.busyTickMs()).toBe(20_000);
+    expect(polls.idleTickMs()).toBe(3_600_000);
+  });
+
+  it("a damaged value goes back to the built-in one; a missing field keeps its value", () => {
+    const polls = new PollPolicy();
+    polls.set({ walletTickSeconds: 120, backgroundPolling: false });
+    polls.set({ historySeconds: 900 });
+    expect(polls.settings).toMatchObject({ walletTickSeconds: 120, historySeconds: 900, backgroundPolling: false });
+    polls.set({ walletTickSeconds: "soon", historySeconds: NaN, backgroundPolling: "no", visible: 3 });
+    expect(polls.settings).toEqual(DEFAULT_POLL_SETTINGS);
+  });
+
+  it("idle passes stop only when the server wants no background polling and nobody looks", () => {
+    const polls = new PollPolicy();
+    polls.set({ backgroundPolling: false, visible: true });
+    expect(polls.idlePassAllowed()).toBe(true);
+    polls.set({ visible: false });
+    expect(polls.idlePassAllowed()).toBe(false);
+    polls.set({ backgroundPolling: true });
+    expect(polls.idlePassAllowed()).toBe(true);
+  });
+
+  it("tells listeners only about a real change", () => {
+    const polls = new PollPolicy();
+    let calls = 0;
+    polls.onChange(() => { calls++; });
+    polls.set({ visible: true });
+    expect(calls).toBe(0);
+    polls.set({ visible: false });
+    expect(calls).toBe(1);
+  });
+
+  it("waits out Retry-After, doubles without an answer, resets on an answer, never more than an hour", () => {
+    let now = 1_000_000;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(null);
+    expect(polls.backoffUntil - now).toBe(BACKOFF_FIRST_MS);
+    // A burst of refusals while quiet is one refusal.
+    polls.noteRefusal(null);
+    polls.noteRefusal(null);
+    expect(polls.backoffUntil - now).toBe(BACKOFF_FIRST_MS);
+    now += BACKOFF_FIRST_MS + 1;
+    expect(polls.backingOff()).toBe(false);
+    polls.noteRefusal(null);
+    expect(polls.backoffUntil - now).toBe(2 * BACKOFF_FIRST_MS);
+    now = polls.backoffUntil + 1;
+    polls.noteAnswer();
+    polls.noteRefusal(300_000);
+    expect(polls.backoffUntil - now).toBe(300_000);
+    now = polls.backoffUntil + 1;
+    polls.noteRefusal(20 * 3_600_000);
+    expect(polls.backoffUntil - now).toBe(BACKOFF_MAX_MS);
+  });
+
+  it("learns of refusals and answers through the connection's limit", async () => {
+    let now = 5_000_000;
+    const polls = new PollPolicy(() => now);
+    const limit = new RpcLimit({
+      ratePerSecond: Infinity, burst: 1, now: () => now, sleep: async () => {},
+      onRefusal: ms => polls.noteRefusal(ms), onAnswer: () => polls.noteAnswer(),
+    });
+    await expect(limit.run(async () => { throw refused("120"); }, { wait: "always" })).rejects.toBeTruthy();
+    expect(polls.backoffUntil - now).toBe(120_000);
+    now += 200_000;
+    await expect(limit.run(async () => "ok", { wait: "always" })).resolves.toBe("ok");
+    await expect(limit.run(async () => { throw refused(); }, { wait: "always" })).rejects.toBeTruthy();
+    expect(polls.backoffUntil - now).toBe(BACKOFF_FIRST_MS);
+  });
+});

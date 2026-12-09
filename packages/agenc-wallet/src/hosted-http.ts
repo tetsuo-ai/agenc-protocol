@@ -2,9 +2,11 @@ import { address, type Address } from "@solana/kit";
 import { abortableTransport, listingTimeoutMs, transportSignal } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
 
-interface JsonResponse {
+export interface JsonResponse {
   status: number;
   body: unknown;
+  /** Response headers (a 304 carries no body, only these). */
+  headers?: Headers;
 }
 
 /** A bounded, redirect-refusing JSON request to a first-party endpoint. */
@@ -70,7 +72,7 @@ export async function requestJson(
       body = null;
     }
   }
-  return { status: response.status, body };
+  return { status: response.status, body, headers: response.headers };
 }
 
 export function record(value: unknown): Record<string, unknown> | null {

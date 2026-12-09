@@ -339,6 +339,8 @@ export interface RpcChainOptions {
   minRequestGapMs?: number;
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
   limit?: RpcLimit;
+  /** Told of every refusal (429 or 503, with its Retry-After) and every answer: how the wallet's housekeeping learns to wait. Ignored when `limit` is given. */
+  polls?: { noteRefusal(retryAfterMs: number | null): void; noteAnswer(): void };
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
@@ -386,7 +388,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     throw new WalletError("BAD_REQUEST", "The network address is not a valid URL.");
   }
   // One limit for every call on this connection, sends and their checks included.
-  const limit = options.limit ?? new RpcLimit(rpcLimitFor(host, options.minRequestGapMs));
+  const limit = options.limit ?? new RpcLimit({
+    ...rpcLimitFor(host, options.minRequestGapMs),
+    ...(options.polls ? { onRefusal: (retryAfterMs) => options.polls!.noteRefusal(retryAfterMs), onAnswer: () => options.polls!.noteAnswer() } : {}),
+  });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
   const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit, unsent);

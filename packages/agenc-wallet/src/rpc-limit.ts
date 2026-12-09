@@ -33,6 +33,10 @@ export interface RpcLimitOptions {
   maxWaitMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** A call was refused (429 or 503); `retryAfterMs` is the Retry-After the answer carried, if any. */
+  onRefusal?: (retryAfterMs: number | null) => void;
+  /** A call got an answer that is not a refusal. */
+  onAnswer?: () => void;
 }
 
 /** The connection turned calls away and is having a pause; this call was not sent. */
@@ -86,6 +90,8 @@ export class RpcLimit {
   readonly #maxWaitMs: number;
   readonly #now: () => number;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #onRefusal: ((retryAfterMs: number | null) => void) | undefined;
+  readonly #onAnswer: (() => void) | undefined;
   /** Theoretical arrival time of the next call (GCRA): the bucket, as one number. */
   #tat = Number.NEGATIVE_INFINITY;
   #pausedUntil = Number.NEGATIVE_INFINITY;
@@ -104,6 +110,8 @@ export class RpcLimit {
     this.#now = options.now ?? Date.now;
     this.#sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }));
     this.#nextPauseMs = this.#pauseMs;
+    this.#onRefusal = options.onRefusal;
+    this.#onAnswer = options.onAnswer;
   }
 
   /** Until when everything waits after a refusal; in the past when not paused. */
@@ -128,15 +136,18 @@ export class RpcLimit {
     try {
       const value = await call();
       this.#nextPauseMs = this.#pauseMs;
+      this.#onAnswer?.();
       return value;
     } catch (error) {
       const refused = refusedStatus(error);
       if (refused !== null && (refused.status === 429 || refused.status === 503)) {
         this.counts.refused += 1;
         if (!idle) this.#refused(sequence, refused.retryAfterMs);
+        this.#onRefusal?.(refused.retryAfterMs);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
         this.#nextPauseMs = this.#pauseMs;
+        this.#onAnswer?.();
       }
       throw error;
     }
