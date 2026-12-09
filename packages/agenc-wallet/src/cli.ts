@@ -29,6 +29,7 @@ import { parseArgs } from "node:util";
 import type { WalletNetwork } from "./client/types.js";
 import { connectWallet } from "./client/socket-client.js";
 import { formatMoney } from "./client/format.js";
+import { PollPolicy } from "./poll-policy.js";
 import { createRpcChain, DEFAULT_RPC_URLS, type Chain } from "./chain.js";
 import { describeError, WalletError } from "./errors.js";
 import { fixedPrice, pythPrice, type PriceSource } from "./pricing.js";
@@ -169,6 +170,7 @@ interface ServeTarget {
 async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<OpenService> {
   const { network, dataDir } = target;
   let sandbox: Sandbox | null = null;
+  const polls = new PollPolicy();
   const wallet = await AgencWallet.openConfigured({
     dataDir, unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"), create: !target.background,
   }, async () => {
@@ -188,6 +190,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
       chain = createRpcChain({
         network,
         rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
+        polls,
         ...(bootstrap.computeUnitPrice !== undefined
           ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }
           : {}),
@@ -209,6 +212,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
       chain,
       services,
       prices,
+      polls,
       earn: withAgentExecutors(earnOptions(bootstrap), bootstrap.earn?.agentExecutors,
         (executor) => earnOptions({ ...bootstrap, earn: { executor: executor as never } }).executor),
       log,

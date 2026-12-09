@@ -231,6 +231,8 @@ export type WorkerContext = {
   signer: TransactionSigner;
   /** getProgramAccounts read source (kit Rpc, indexer transport, or a test sim). */
   gpa: ProgramAccountsSource;
+  /** The read source for the watcher's sweeps only, when the host answers them from a cache (the wallet does). Default: `gpa`. */
+  watchGpa?: ProgramAccountsSource;
   /** Raw single-account reader. */
   readAccount: AccountReader;
   /** Optional confirmed snapshot of several protocol accounts, in request order. */
@@ -4309,7 +4311,7 @@ async function runUpLocked(
   const watch = watchClaimableTasks({
     // Use the read-source slot so a full RPC object cannot also enable the
     // SDK's independent signature/log polling loop behind this budget.
-    indexer: ctx.gpa,
+    indexer: ctx.watchGpa ?? ctx.gpa,
     ...(ctx.localExecutorReady && {candidateEpoch: () => ctx.localExecutorReady!() ? (ctx.admissionGeneration?.() ?? "configured") : false as const}),
     onCandidateSnapshot(open,pins) {
       observeCandidateScan(ctx,open,pins);

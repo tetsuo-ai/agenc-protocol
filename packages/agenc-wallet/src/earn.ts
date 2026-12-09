@@ -1,3 +1,4 @@
+import { SharedScan, scanReaderFor } from "./earn-scan.js";
 import { allowsWirePriorityFee } from "./priority-fee.js";
 import { CODEX_CAP, CODEX_PRICE, codexMinimum } from "./client/codex-allowance.js";
 import { hasDeliveryFiles } from "./work-inspection.js";
@@ -25,7 +26,7 @@ import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { findAgentPda, values, type AgentRegistration } from "@tetsuo-ai/marketplace-sdk";
+import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource } from "@tetsuo-ai/marketplace-sdk";
 import {
   requireClaimExecutor,
   acquireStateLock,
@@ -166,6 +167,13 @@ export interface EarnOptions {
   maxRewardLamports?: bigint | null;
   pollIntervalMs?: number;
   maxIdlePollIntervalMs?: number;
+  /**
+   * Whether the person has Market or Earns on screen (the host's polling policy). The scan for open
+   * jobs costs less while nobody looks, see earn-scan.ts. Absent: somebody does.
+   */
+  looking?: () => boolean;
+  /** Scan timings (tests). */
+  scan?: Pick<import("./earn-scan.js").SharedScanOptions, "fullEveryMs" | "idleFullEveryMs" | "idleProbeGapMs" | "shareMs" | "onCall" | "now">;
   /** In-process equivalent of executor.readiness. Throw when the job room is unavailable. */
   runReviewRoom?: typeof runExecutor;
   checkExecutionReady?: (input: { agentId: string; signal?: AbortSignal; admission?: JobAdmission }) => Promise<void | (() => void)>;
@@ -1418,8 +1426,14 @@ export class EarnHost {
       const revision = entry.capabilityRevision;
       const choosing = agent.chooseOpenJobs?.();
       if (agent.currentCapabilities) ctx.config.capabilities = await agent.currentCapabilities();
+      let wasLooking = this.#options.looking?.() ?? true;
       const refresh = setInterval(
         () => {
+          // Somebody looks now who did not: sweep at once, not after the idle wait the watcher is in.
+          const looking = this.#options.looking?.() ?? true;
+          const nowLooking = looking && !wasLooking;
+          wasLooking = looking;
+          if (nowLooking && !this.hasUnfinishedJob(agent.agentId)) run.abort();
           // An own-jobs loop also starts afresh, to learn of agents added since.
           if (choosing !== agent.chooseOpenJobs?.() || (revision !== entry.capabilityRevision && !this.hasUnfinishedJob(agent.agentId))) run.abort();
           const due = this.#serves(agent.agentId) || this.ownJobsOnly;
@@ -1553,12 +1567,25 @@ export class EarnHost {
     };
   }
 
+  #sharedScan: SharedScan | null = null;
+
+  /** The agent's watcher reads open jobs through the one scan every agent shares (earn-scan.ts). */
+  #scanFor(agent: EarnAgent): ProgramAccountsSource {
+    this.#sharedScan ??= new SharedScan({ reader: scanReaderFor(this.#chain.gpa), ...this.#options.scan });
+    return this.#sharedScan.sourceFor({
+      looking: () => this.#options.looking?.() ?? true,
+      automatic: () => agent.chooseOpenJobs?.() !== true,
+      urgent: () => this.#serves(agent.agentId) || this.ownJobsOnly || this.hasUnfinishedJob(agent.agentId),
+    }, this.#chain.gpa);
+  }
+
   /** How the worker reaches the chain as this agent. */
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
       client: this.#chain.clientFor(agent.signer),
       signer: agent.signer,
       gpa: this.#chain.gpa,
+      watchGpa: this.#scanFor(agent),
       readAccount: (account: Address) => this.#chain.readAccount(account),
       readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,

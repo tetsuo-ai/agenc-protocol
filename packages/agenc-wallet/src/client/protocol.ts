@@ -64,6 +64,18 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   overview: { params: { fresh?: boolean }; result: WalletOverview };
 
   /**
+   * Owner only. How fast housekeeping may poll, as AgenC's server asks (Desktop reads that policy with
+   * the install's id and passes it here): seconds between passes while work is open (`walletTickSeconds`,
+   * 20 to 900) and while idle (`historySeconds`, 300 to 3600), whether polling continues while nobody
+   * looks (`backgroundPolling`), and whether somebody looks now (`visible`), and whether Market or Earns is on screen (`looking`; with nobody looking the scan for open jobs is slower). A field left out keeps its
+   * value. Answers what holds now. Without this call the built-in pace (60 s and 300 s) holds.
+   */
+  "polls.set": {
+    params: { walletTickSeconds?: number; historySeconds?: number; backgroundPolling?: boolean; visible?: boolean; looking?: boolean };
+    result: { walletTickSeconds: number; historySeconds: number; backgroundPolling: boolean; visible: boolean; looking: boolean };
+  };
+
+  /**
    * Make an agent, with its own wallet. Without a name it is called
    * "Agent 2", "Agent 3" and so on. `scope` ties it to a place the host
    * knows (one agent per scope).

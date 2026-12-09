@@ -252,6 +252,10 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       return {draft};
     },
     overview: (p) => wallet.overview({ fresh: p?.fresh === true }),
+    "polls.set": async (p, session) => {
+      if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the polling pace.");
+      return { ...wallet.setPolls(object(p ?? {})) };
+    },
     "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
     "work.pending": () => wallet.readPendingWork(),
