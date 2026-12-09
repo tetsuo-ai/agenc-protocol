@@ -111,7 +111,7 @@ describe("the gate for turning it down by itself", () => {
     expect(autoTurnDownGate(base({ windowEndsAt: now + 2 * MIN })).ok).toBe(false);
     expect(autoTurnDownGate(base({ windowEndsAt: now - MIN })).ok).toBe(false);
   });
-  it("stays shut with fewer than two unreadable looks, or looks less than 30 minutes apart", () => {
+  it("stays shut with fewer than two unreadable looks in a row, or looks less than 30 minutes apart", () => {
     expect(autoTurnDownGate(base({ watch: watchOf(look(now - 10 * MIN, "unreadable")) })).ok).toBe(false);
     expect(autoTurnDownGate(base({ watch: watchOf(look(now - 40 * MIN, "unknown"), look(now - 10 * MIN, "unreadable")) })).ok).toBe(false);
     expect(autoTurnDownGate(base({ watch: watchOf(look(now - 20 * MIN, "unreadable"), look(now - 10 * MIN, "unreadable")) })).ok).toBe(false);
@@ -123,7 +123,20 @@ describe("the gate for turning it down by itself", () => {
   it("stays shut when the latest look was not a definite no", () => {
     expect(autoTurnDownGate(base({ watch: watchOf(look(now - 70 * MIN, "unreadable"), look(now - 40 * MIN, "unreadable"), look(now - 10 * MIN, "unknown")) })).ok).toBe(false);
   });
-  it("counts unreadable looks with unknown ones between them", () => {
-    expect(autoTurnDownGate(base({ watch: watchOf(look(now - 80 * MIN, "unreadable"), look(now - 40 * MIN, "unknown"), look(now - 10 * MIN, "unreadable")) })).ok).toBe(true);
+  it("is broken by an unknown look between two unreadable ones", () => {
+    expect(autoTurnDownGate(base({ watch: watchOf(look(now - 80 * MIN, "unreadable"), look(now - 40 * MIN, "unknown"), look(now - 10 * MIN, "unreadable")) })).ok).toBe(false);
+    // The run after the unknown look counts by itself.
+    expect(autoTurnDownGate(base({ watch: watchOf(look(now - 200 * MIN, "unreadable"), look(now - 100 * MIN, "unknown"), look(now - 70 * MIN, "unreadable"), look(now - 10 * MIN, "unreadable")) })).ok).toBe(true);
+  });
+  it("never lets two looks seconds apart pass, however long ago the first unreadable look was", () => {
+    expect(autoTurnDownGate(base({ watch: watchOf(look(now - 3 * HOUR, "unreadable"), look(now - 2 * HOUR, "unknown"), look(now - 20_000, "unreadable"), look(now - 10_000, "unreadable")) })).ok).toBe(false);
+  });
+  it("measures the gap on the chain's clock too, when the looks have it", () => {
+    const at = (wall: number, chain: number | undefined): ReadCheck => ({ at: now - wall, ...(chain !== undefined && { chainAt: now - chain }), state: "unreadable", reason: "r" });
+    // The wallet's clock jumped, the chain's did not.
+    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, 12 * MIN), at(10 * MIN, 10 * MIN)) })).ok).toBe(false);
+    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, 70 * MIN), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
+    // A look without the chain's clock falls back to the wallet's.
+    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, undefined), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
   });
 });

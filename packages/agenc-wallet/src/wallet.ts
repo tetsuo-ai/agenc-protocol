@@ -4751,6 +4751,10 @@ export class AgencWallet {
     return { on: this.#store.state.turnDownUnreadable !== false };
   }
 
+  #autoTurnDownOn(): boolean {
+    return this.#store.state.turnDownUnreadable !== false;
+  }
+
   readonly #readDecisionLogged = new Map<string, string>();
 
   /** One line in the local log for each decision about a delivery's readability, said once while its reason stays. */
@@ -4781,11 +4785,13 @@ export class AgencWallet {
     };
     const look = async (): Promise<ReadCheck> => {
       const at = this.#now();
+      const chainAt = await this.#chain.clusterTime().then(seconds => seconds * 1000, () => undefined);
+      const stamp = { at, ...(chainAt !== undefined && { chainAt }) };
       // A delivery this wallet already read and checked needs no second look.
-      if (job.result?.verified && job.result.hash === submission.proofHashHex) return { at, state: "readable", reason: "the delivery was read" };
+      if (job.result?.verified && job.result.hash === submission.proofHashHex) return { ...stamp, state: "readable", reason: "the delivery was read" };
       const answer = await probe.call(this.#services, { proofHashHex: submission.proofHashHex, resultData: submission.resultData })
         .catch(() => ({ state: "unknown" as const, reason: "the look failed" }));
-      return { at, ...answer };
+      return { ...stamp, ...answer };
     };
     const deadlineMs = submission.reviewDeadlineAt * 1000;
     if (this.#now() >= watch.nextAt) {
@@ -4809,11 +4815,11 @@ export class AgencWallet {
 
     const last = watch.checks.at(-1);
     if (last?.state !== "unreadable" || watch.everReadable) return false;
-    const enabled = this.#store.state.turnDownUnreadable !== false;
+    const gateEnabled = () => this.#autoTurnDownOn();
     let chainNow = 0;
     const gateAt = async () => {
       chainNow = (await this.#chain.clusterTime()) * 1000;
-      return autoTurnDownGate({ watch, enabled, windowEndsAt: deadlineMs, now: chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
+      return autoTurnDownGate({ watch, enabled: gateEnabled(), windowEndsAt: deadlineMs, now: chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
     };
     let gate = await gateAt();
     if (!gate.ok) {
@@ -4825,6 +4831,7 @@ export class AgencWallet {
     if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return false;
     // One more look right before the send: only a definite no turns it down, and a readable one never is.
     const final = await look();
+    // The gate below reads the setting again, after the look: turned off while it ran, nothing goes.
     save(recordCheck(watch, final));
     this.#log(`job ${job.id} delivery read check ${watch.checks.length} before turning down: ${final.state} (${final.reason})`);
     gate = await gateAt();
@@ -4840,11 +4847,30 @@ export class AgencWallet {
       return false;
     }
     this.#log(`job ${job.id} delivery readability: turning it down: ${gate.why}`);
+    const landing = landingWindow();
+    // Right before the transaction is handed over, after the quote, the payer's queue and the note's upload (a
+    // delivery published meanwhile is still seen): the clock first, then the setting, then the delivery. A look that
+    // is not a definite no, or a gate that no longer holds, sends nothing.
+    const checkBeforeSend = async () => {
+      const left = deadlineMs / 1000 - await this.#chain.clusterTime();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) throw new WalletError("NOT_ALLOWED", "Too little time remains to turn this down.");
+      landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
+      if (!this.#autoTurnDownOn()) throw new WalletError("NOT_ALLOWED", "Turning down deliveries that cannot be read was turned off.");
+      const again = await look();
+      save(recordCheck(watch, again));
+      this.#log(`job ${job.id} delivery read check ${watch.checks.length} at the send: ${again.state} (${again.reason})`);
+      const stillOk = autoTurnDownGate({ watch, enabled: this.#autoTurnDownOn(), windowEndsAt: deadlineMs,
+        now: again.chainAt ?? chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
+      if (!stillOk.ok) throw new WalletError("NOT_ALLOWED", `The delivery may be readable now (${stillOk.why}).`);
+    };
     try {
-      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] }, true);
+      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] }, true,
+        { beforeSend: checkBeforeSend, abandon: landing.signal });
     } catch (error) {
       this.#log(`job ${job.id} delivery readability: the turn-down was not sent: ${describeError(error)}`);
       return false;
+    } finally {
+      landing.close();
     }
     this.#patchJob(job.id, (entry, state) => {
       if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "turned_down", why: gate.why };
@@ -6399,7 +6425,9 @@ export class AgencWallet {
     work: (payer: KeyPairSigner) => Promise<void>,
     /** The person approved this exact delivery and price: that yes covers the charge above the day's amount, once. */
     ownerYes = false,
-    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
+    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal },
+    /** A last check before the transaction is handed over, and a signal that gives it up (the wallet's own turn-down). */
+    guard?: { beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
     const jobId = job.id;
     const cost = BigInt((action === "reject" ? quote.rejectionTotal : action === "dispute" ? quote.disputeTotal : quote.fee).lamports);
     const payer = await this.#payerSigner(job);
@@ -6465,8 +6493,8 @@ export class AgencWallet {
           signal: AbortSignal.timeout(60_000),
           // An automatic change request not handed to the network before its landing time runs out is given up
           // (0.1.24). One handed over in time is confirmed as any other send (review of 0.1.24).
-          ...(automaticChange?.abandon && { admission: automaticChange.abandon }),
-          ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
+          ...((guard ?? automaticChange)?.abandon && { admission: (guard ?? automaticChange)!.abandon! }),
+          ...((guard ?? automaticChange) && { beforeSend: (guard ?? automaticChange)!.beforeSend }),
           sending: receipt => {
             checkRoom();
             this.#store.update(state => {
@@ -6561,7 +6589,8 @@ export class AgencWallet {
    * The send of a reviewed decision. The person's confirmation and the wallet's own turn-down of a delivery that
    * cannot be read both come here: one code path. The caller holds the job's lock.
    */
-  async #sendReview(jobId: string, review: ReviewConfirmation & { note: string; attachments: ReviewAttachment[] }, isOwner: boolean): Promise<void> {
+  async #sendReview(jobId: string, review: ReviewConfirmation & { note: string; attachments: ReviewAttachment[] }, isOwner: boolean,
+    guard?: { beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
     try {
       await this.#reconcileReview(jobId);
       const job = this.#reviewJob(jobId);
@@ -6608,7 +6637,7 @@ export class AgencWallet {
             break;
           }
         }
-      }, isOwner);
+      }, isOwner, undefined, guard);
     } catch (cause) { throw this.#reviewError(jobId, review.quoteId, review.action, cause); }
   }
 

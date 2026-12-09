@@ -757,7 +757,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       const nothingToAsk = artifactBaseUrl === null
         ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
         : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
-      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, publicFetcher, nothingToAsk);
+      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, publicFetcher, nothingToAsk,
+        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`));
     },
 
     async fetchResult({ proofHashHex, resultData, onMiss }) {

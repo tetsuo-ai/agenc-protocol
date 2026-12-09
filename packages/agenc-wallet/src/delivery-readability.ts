@@ -19,6 +19,8 @@ export type ReadState = "readable" | "unreadable" | "unknown";
 export interface ReadCheck {
   /** Unix ms. */
   at: number;
+  /** The chain's clock at the look, unix ms, when it could be read. */
+  chainAt?: number;
   state: ReadState;
   /** Why, in a few plain words, for the local log. */
   reason: string;
@@ -72,6 +74,12 @@ export async function probeCandidates(
   proofHashHex: string | null,
   fetchBytes: (uri: string) => Promise<Uint8Array>,
   nothingToAsk: Pick<ReadCheck, "state" | "reason">,
+  /**
+   * Whether an address is the network's own delivery store. A 200 with empty or wrong bytes from there is the
+   * store's fault (a placeholder page, a broken copy), not the worker's: unknown. The same from the worker's own
+   * https pointer is the worker's: unreadable.
+   */
+  isOwnStore: (uri: string) => boolean = () => false,
 ): Promise<Pick<ReadCheck, "state" | "reason">> {
   const answers: Pick<ReadCheck, "state" | "reason">[] = [];
   for (const uri of candidates) {
@@ -82,7 +90,10 @@ export async function probeCandidates(
       const status = (error as { status?: unknown } | null)?.status;
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
     }
-    const answer = judgeOutcome(outcome, proofHashHex);
+    let answer = judgeOutcome(outcome, proofHashHex);
+    if (answer.state === "unreadable" && outcome.kind === "bytes" && isOwnStore(uri)) {
+      answer = { state: "unknown", reason: `the store's own address gave bad content (${answer.reason})` };
+    }
     if (answer.state === "readable") return answer;
     answers.push(answer);
   }
@@ -158,11 +169,17 @@ export function autoTurnDownGate(input: AutoGateInput): { ok: boolean; why: stri
   const { watch, now } = input;
   if (!input.enabled) return { ok: false, why: "the setting is off" };
   if (watch.everReadable) return { ok: false, why: "the delivery was readable once" };
-  const unreadable = watch.checks.filter(check => check.state === "unreadable");
   const last = watch.checks.at(-1);
   if (last === undefined || last.state !== "unreadable") return { ok: false, why: "the latest look did not find it unreadable" };
-  if (unreadable.length < 2) return { ok: false, why: "fewer than two looks found it unreadable" };
-  if (last.at - unreadable[0]!.at < AUTO_TURN_DOWN_MIN_GAP_MS) return { ok: false, why: "the looks are less than 30 minutes apart" };
+  // The run of unreadable looks that ends now: an unknown look in between breaks it.
+  const run: ReadCheck[] = [];
+  for (let i = watch.checks.length - 1; i >= 0 && watch.checks[i]!.state === "unreadable"; i -= 1) run.unshift(watch.checks[i]!);
+  if (run.length < 2) return { ok: false, why: "fewer than two unreadable looks in a row" };
+  const first = run[0]!;
+  // The gap on the wallet's clock and, where both looks have it, on the chain's: both must be 30 minutes or more.
+  const gaps = [last.at - first.at];
+  if (first.chainAt !== undefined && last.chainAt !== undefined) gaps.push(last.chainAt - first.chainAt);
+  if (Math.min(...gaps) < AUTO_TURN_DOWN_MIN_GAP_MS) return { ok: false, why: "the looks are less than 30 minutes apart" };
   const left = input.windowEndsAt - now;
   if (left <= input.marginMs) return { ok: false, why: "too little time is left to send it" };
   if (left > AUTO_TURN_DOWN_WITHIN_MS) return { ok: false, why: "the review time ends in more than 3 hours" };

@@ -37,9 +37,11 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     const { hosted } = services(async () => { throw statusError(status); });
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unreadable" });
   });
-  it("is unreadable on an empty body and on a body that is not the fingerprint", async () => {
-    expect((await services(async () => new Uint8Array()).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unreadable");
-    expect((await services(async () => new TextEncoder().encode("other")).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unreadable");
+  it("is unreadable on an empty body and on a body that is not the fingerprint, from the worker's own pointer", async () => {
+    for (const bad of [new Uint8Array(), new TextEncoder().encode("other")]) {
+      const { hosted } = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bad; });
+      expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unreadable");
+    }
   });
   it.each([500, 502, 503, 429, 408, 403])("is unknown on a %s", async status => {
     const { hosted } = services(async () => { throw statusError(status); });
@@ -53,5 +55,17 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
   it("is unknown without a store to ask, and unreadable when the pointer names another delivery in a store", async () => {
     expect((await services(async () => bytes, null).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
     expect((await services(async () => bytes).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("f".repeat(64)) })).state).toBe("unreadable");
+  });
+  it("counts bad content from the store's own address as unknown, but from the worker's pointer as unreadable", async () => {
+    for (const bad of [new Uint8Array(), new TextEncoder().encode("a placeholder page")]) {
+      const own = services(async () => bad);
+      expect(await own.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
+      // The worker's pointer gave bad content and the store has nothing: the worker's fault.
+      const theirs = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bad; });
+      expect(await theirs.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
+      // The worker's pointer is bad and the store's copy is bad too: the store's fault is not ruled out.
+      const both = services(async () => bad);
+      expect((await both.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unknown");
+    }
   });
 });
