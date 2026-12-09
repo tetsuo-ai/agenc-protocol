@@ -82,9 +82,11 @@ async function advance(ms: number) {
   }
 }
 
+let lastConnection: ReturnType<typeof refusingConnection> | undefined;
 let extraWorld: NonNullable<Parameters<typeof startWorld>[0]>["earn"] | undefined;
 async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number, services?: (s: MarketServices) => MarketServices) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
+  lastConnection = connection;
   world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base), ...(services && { services }), ...(extraWorld && { earn: extraWorld as never }) });
   await setup(world);
   await world.wallet.close();
@@ -427,7 +429,7 @@ async function untilDecision(reviewSecs: number, limitMs: number, kind: "unreada
   let at = -1;
   let seen: unknown;
   // A longer real beat per step: the review read gives up after 3 s of fake time, and a busy PC must not make it.
-  beatMs = 30;
+  beatMs = 100;
   await counted(async w => {
     const job = kind === "unreadable" ? await unreadableDelivery(w, reviewSecs) : await postedAndDelivered(w, reviewSecs, false, false, false);
     seen = job.id;
@@ -598,3 +600,81 @@ it("the panel's own reads cost few chain calls a minute after the first", async 
   if (process.env.PACE_LOG) console.log(`panel reads: first ${first} calls, then ${steady} a minute`);
   expect(steady).toBeLessThanOrEqual(10);
 }, 240_000);
+
+
+// ---- the money review of 495a9e63 (Fable): five findings, one test each. Each fails on 2bd69625.
+/** Runs an unreadable delivery (`reviewSecs`) in 5 s steps; `at(minutes)` runs before each step. Returns the minute of the turn-down or change request, or -1. */
+async function minuteOfDecision(reviewSecs: number, limitMin: number, opts: {
+  at?: (minute: number, w: World, refuse: (on: boolean) => void) => void | Promise<void>;
+  services?: (s: MarketServices) => MarketServices;
+  polls?: (p: PollPolicy) => void;
+}) {
+  let found = -1;
+  let jobId = "";
+  // A long real beat per step: the review read gives up after 3 s of fake time, and a loaded PC must not make it.
+  beatMs = 100;
+  await counted(async w => { jobId = (await unreadableDelivery(w, reviewSecs)).id; }, async w => {
+    w.wallet.setPolls({ looking: false });
+    const refuse = (on: boolean) => { lastConnection!.refuseAll = on; };
+    for (let m = 0; m < limitMin * 60 && found < 0; m += 20) {
+      await opts.at?.(m / 60, w, refuse);
+      await advanceBoth(w, 20_000);
+      if (lastConnection!.refuseAll) continue;
+      const view = await w.wallet.getJob(jobId, true);
+      if (view.turnDown || view.status === "changes_requested") found = (m + 20) / 60;
+    }
+  }, p => { p.set({ looking: false, walletTickSeconds: 20, historySeconds: 3600 }); opts.polls?.(p); }, undefined, opts.services);
+  beatMs = 3;
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  return found;
+}
+
+it("finding 1: a due pass that fails (429) is tried again at the next wake, not at the next idle pass", async () => {
+  // The look at 70 minutes opens the turn-down. The connection refuses everything from minute 69 to 72.
+  const minute = await minuteOfDecision(3.5 * 3600, 90, { at: (m, _w, refuse) => { if (m >= 69 && m < 72) refuse(true); else refuse(false); } });
+  expect(minute).toBeGreaterThan(0);
+  expect(minute).toBeLessThanOrEqual(74);
+}, 900_000);
+
+it("finding 2: a full pass that falls due during a long pass for one job runs right after it", async () => {
+  let looks = 0;
+  const slow = (s: MarketServices): MarketServices => ({ ...s, probeDelivery: async function (this: unknown, ...args: Parameters<NonNullable<MarketServices["probeDelivery"]>>) {
+    looks += 1;
+    // The second look (the due pass at about 10 minutes) takes 150 s.
+    if (looks === 2) await new Promise<void>(resolve => setTimeout(resolve, 150_000));
+    return s.probeDelivery!.apply(this, args);
+  } });
+  let balanceReads = -1;
+  await counted(async w => { await unreadableDelivery(w, 24 * 3600); }, async w => {
+    w.wallet.setPolls({ looking: false });
+    // 60 s warm-up, then the run: the first look was at the start, the second is due 10 minutes later; the idle full pass (360 s) falls due at 720 s, inside it.
+    await advanceBoth(w, 670_000);
+    const before = lastConnection!.calls.filter(c => c.method === "getBalances").length;
+    await advanceBoth(w, 130_000);
+    balanceReads = lastConnection!.calls.filter(c => c.method === "getBalances").length - before;
+  }, p => p.set({ looking: false, walletTickSeconds: 20, historySeconds: 360 }), undefined, slow);
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  // A full pass reads the balances; with the pass dropped (2bd69625) the next one is 6 minutes later.
+  expect(balanceReads).toBeGreaterThan(0);
+}, 900_000);
+
+it("finding 3: a clock that ran ahead and was set back does not make the turn-down edge pass unseen", async () => {
+  // 5 h 20 min review: the edge (end - 3 h) is at minute 140. At minute 133 the clock jumps 10 minutes ahead (a pass runs on it),
+  // at 134 it is set back. The edge at 140 must still act.
+  const minute = await minuteOfDecision(5 * 3600 + 20 * 60, 200, { at: (m) => {
+    if (Math.abs(m - 133) < 0.01) vi.setSystemTime(Date.now() + 600_000);
+    if (Math.abs(m - 134) < 0.01) vi.setSystemTime(Date.now() - 600_000);
+  } });
+  expect(minute).toBeGreaterThan(0);
+  expect(minute).toBeLessThanOrEqual(143);
+}, 900_000);
+
+it("finding 4: a 1.5 h review with no readability record gets its change request when the settle time ends", async () => {
+  const minute = await minuteOfDecision(1.5 * 3600, 30, { services: s => { const { probeDelivery: _p, ...rest } = s; return rest; } });
+  expect(minute).toBeGreaterThan(0);
+  expect(minute).toBeLessThanOrEqual(11.5);
+}, 900_000);
