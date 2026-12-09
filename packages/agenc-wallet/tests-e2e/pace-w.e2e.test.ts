@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 /** A job with a required file, taken by an outside worker whose delivery lacks it (or has it). */
-async function postedAndDelivered(w: World, reviewWindowSecs: number, attached = false, later = false) {
+async function postedAndDelivered(w: World, reviewWindowSecs: number, attached = false, later = false, publishNote = true) {
   const { wallet, sandbox } = w;
   const { approval } = await wallet.quotePost({ request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, reviewWindowSecs, outputs });
   const job = await wallet.decideApproval(approval!.id, true);
@@ -43,7 +43,7 @@ async function postedAndDelivered(w: World, reviewWindowSecs: number, attached =
   const fileHash = createHash("sha256").update(body).digest();
   const note = attached ? `Here it is.\n\n---\nFiles with this delivery:\n1. welcome.txt (text/plain, ${body.length} bytes)\n   agenc://artifact/sha256/${fileHash.toString("hex")}\n` : "Welcome aboard!";
   const proof = createHash("sha256").update(note).digest();
-  await uploadResult({ uploaderUrl: uploader.url, body: Buffer.from(note), fetchImpl: uploader.fetch! });
+  if (publishNote) await uploadResult({ uploaderUrl: uploader.url, body: Buffer.from(note), fetchImpl: uploader.fetch! });
   const submit = () => client.submitTaskResult({ task, worker, claim, authority, proofHash: proof, resultData: new Uint8Array(64).fill(1) });
   if (!later) await submit();
   return Object.assign(job, { deliver: submit });
@@ -80,16 +80,16 @@ async function advance(ms: number) {
   }
 }
 
-async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void) {
+async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
-  world = await startWorld({ config: { now: () => Date.now() }, chain: chain => chainThrough(chain, () => connection.base) });
+  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => chainThrough(chain, () => connection.base) });
   await setup(world);
   await world.wallet.close();
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
   const policy = new PollPolicy(() => Date.now());
   polls?.(policy);
   world.wallet = await world.reopen({ polls: policy });
-  world.wallet.start();
+  world.wallet.start(startEvery);
   await advance(60_000);
   // The start-up reads finish in real time: wait until the connection has been quiet for a moment.
   for (let seen = -1; seen !== connection.calls.length;) {
@@ -102,7 +102,7 @@ async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, ca
 
 const tenMinutes = async (reviewWindowSecs: number, polls?: (p: PollPolicy) => void) => {
   let calls = 0;
-  await counted(async w => { await postedAndDelivered(w, reviewWindowSecs); }, async (w, count) => {
+  await counted(async w => { await postedAndDelivered(w, reviewWindowSecs, true); }, async (w, count) => {
     w.sandbox.advanceClock(5);
     await advance(10 * 60_000);
     calls = count();
@@ -157,7 +157,7 @@ it("a short review time still gets its delivery seen early, whatever the pace", 
 }, 120_000);
 
 it("far from a deadline the check follows the server's pace; near one it keeps 5 s", async () => {
-  const near = await tenMinutes(600);
+  const near = await tenMinutes(900);
   const far = await tenMinutes(4 * 3600);
   const farQuiet = await tenMinutes(4 * 3600, p => p.set({ looking: false }));
   expect(near).toBeGreaterThan(far * 3);
@@ -248,3 +248,110 @@ it("the call summary counts a program scan as 5 units and starts again after eac
   expect(calls.take(10)).toBe("rpc in the last 10 min: 2 calls (getProgramAccounts 1, getBalance 1), units 6");
   expect(calls.take(10)).toBe("rpc in the last 10 min: 0 calls (none), units 0");
 });
+
+/** Calls in 10 minutes for one job, nobody looking (or looking), after `before` moved it to its state. */
+async function quietCalls(setup: (w: World) => Promise<string>, opts: { looking?: boolean; skip?: (w: World, id: string) => Promise<void> } = {}, startEvery?: number) {
+  let calls = 0;
+  let jobId = "";
+  await counted(async w => { jobId = await setup(w); }, async (w, count) => {
+    w.wallet.setPolls({ looking: opts.looking ?? false });
+    await opts.skip?.(w, jobId);
+    await advance(5_000);
+    const first = count();
+    await advance(10 * 60_000);
+    calls = count() - first;
+  }, undefined, startEvery);
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  return { calls, jobId };
+}
+
+// Housekeeping passes every 10 hours: only the 5 s required-file check reads in these tests.
+const FAST_ONLY = 36_000_000;
+const attachedJob = async (w: World, windowSecs: number) => (await postedAndDelivered(w, windowSecs, true)).id;
+const turnedDown = async (w: World) => {
+  const id = await attachedJob(w, 900);
+  await w.wallet.tick();
+  await w.wallet.confirmReview(id, await w.wallet.draftReview(id, "reject", "Not what I asked for."), true);
+  return id;
+};
+// Both clocks jump to 10 minutes before the end of the hold after a turn-down.
+const nearHoldEnd = async (w: World, id: string) => {
+  const view = await w.wallet.getJob(id, true);
+  const jump = Math.floor((view.turnDown!.disputeEndsAt! - 600_000 - Date.now()) / 1000);
+  w.sandbox.advanceClock(jump);
+  vi.setSystemTime(Date.now() + jump * 1000);
+  await advance(5_000);
+};
+const pastDeadline = async (w: World) => { w.sandbox.advanceClock(11 * 60); await advance(11 * 60_000); };
+
+it("a job turned down and on hold is not checked every 5 s", async () => {
+  const idle = await quietCalls(turnedDown, { skip: nearHoldEnd }, FAST_ONLY);
+  const looking = await quietCalls(turnedDown, { looking: true, skip: nearHoldEnd }, FAST_ONLY);
+  // 10 minutes, idle pace 5 min: a pass or two. Looking, every 60 s: at most one read per pass. The old 5 s loop is 120 reads.
+  expect(idle.calls).toBeLessThanOrEqual(20);
+  expect(looking.calls).toBeLessThanOrEqual(100);
+}, 240_000);
+
+it("a job past its review deadline is not checked every 5 s", async () => {
+  const idle = await quietCalls(w => attachedJob(w, 600), { skip: pastDeadline }, FAST_ONLY);
+  const looking = await quietCalls(w => attachedJob(w, 600), { looking: true, skip: pastDeadline }, FAST_ONLY);
+  expect(idle.calls).toBeLessThanOrEqual(20);
+  expect(looking.calls).toBeLessThanOrEqual(100);
+}, 240_000);
+
+it("a job with changes asked and no new delivery is not checked every 5 s", async () => {
+  const asked = async (w: World) => {
+    const id = await attachedJob(w, 600);
+    await w.wallet.tick();
+    await w.wallet.confirmReview(id, await w.wallet.draftReview(id, "change", "Please add a line."), true);
+    return id;
+  };
+  const idle = await quietCalls(asked, {}, FAST_ONLY);
+  expect(idle.calls).toBeLessThanOrEqual(20);
+}, 240_000);
+
+it("a review ending in 10 minutes keeps its 5 s check (call count)", async () => {
+  const near = await quietCalls(w => attachedJob(w, 900), {}, FAST_ONLY);
+  expect(near.calls).toBeGreaterThan(60);
+}, 240_000);
+
+it("a hash-only delivery gets its first readability look and warning from the fast check alone", async () => {
+  const events: WalletEvent[] = [];
+  let jobId = "";
+  let deliver: () => Promise<unknown> = async () => {};
+  await counted(async w => {
+    const job = await postedAndDelivered(w, 24 * 3600, true, true, false);
+    jobId = job.id; deliver = job.deliver;
+  }, async w => {
+    w.wallet.on(event => { events.push(event); });
+    await w.wallet.getJob(jobId, true);
+    await deliver();
+    w.sandbox.advanceClock(1);
+    let state: string | undefined;
+    // No housekeeping pass runs in this time (the interval is 10 hours): only the fast check can have looked.
+    for (let s = 0; s < 420 && state === undefined; s += 5) {
+      await advance(5_000);
+      state = (await w.wallet.getJob(jobId, true)).deliveryRead?.state;
+    }
+    expect(state).toBe("unreadable");
+    await advance(2_000);
+    expect(events.some(event => event.type === "activity")).toBe(true);
+    expect(events.some(event => event.type === "job" && event.jobId === jobId)).toBe(true);
+  }, p => p.set({ looking: false }), 36_000_000);
+}, 120_000);
+
+it("when someone starts looking, a wait set at the idle pace is over", async () => {
+  let jobId = "";
+  let calls = -1;
+  await counted(async w => { jobId = await attachedJob(w, 24 * 3600); }, async (w, count) => {
+    w.wallet.setPolls({ looking: false });
+    await advance(5 * 60_000);
+    const before = count();
+    w.wallet.setPolls({ looking: true });
+    await advance(10_000);
+    calls = count() - before;
+  }, p => p.set({ looking: false, historySeconds: 3600 }), 36_000_000);
+  expect(calls).toBeGreaterThan(0);
+}, 120_000);

@@ -4643,6 +4643,10 @@ export class AgencWallet {
             seen.submission !== null
           ? seen.submission.reviewDeadlineAt
           : null;
+    // Is a review time over by the chain's clock? The housekeeping pace relaxes only then.
+    if (seen.status === "pending_validation" && seen.submission?.status === SubmissionStatus.Submitted) {
+      await this.#reviewIsOver(job.id, seen.submission.reviewDeadlineAt, clockForTracking);
+    } else this.#reviewEnded.delete(job.id);
     const turnDown = turnDownRecord(seen.turnDown);
     const changed =
       job.chainStatus !== seen.status ||
@@ -4992,6 +4996,20 @@ export class AgencWallet {
     }
   }
 
+  /** Jobs whose review time the chain's own clock shows as over: the review deadline (seconds) that was seen to be past. */
+  readonly #reviewEnded = new Map<string, number>();
+
+  /**
+   * Whether the review time of a delivery still waiting for review is over, by the chain's clock (the wallet's own
+   * clock can be off). Asked only when the wallet's clock says it is over. Remembered for the housekeeping rule.
+   */
+  async #reviewIsOver(jobId: string, deadlineSecs: number, clock: () => Promise<TrackingClock> = () => this.#readTrackingClock()): Promise<boolean> {
+    if (deadlineSecs * 1000 > this.#now()) { this.#reviewEnded.delete(jobId); return false; }
+    const over = await clock().then(sample => sample.seconds >= deadlineSecs, () => false);
+    if (over) this.#reviewEnded.set(jobId, deadlineSecs); else this.#reviewEnded.delete(jobId);
+    return over;
+  }
+
   /** Per open job: what was seen last time, how many reads in a row saw the same, and when to read next. */
   readonly #deliveryWatch = new Map<string, { local: string; seen: string; same: number; nextAt: number }>();
 
@@ -5011,6 +5029,7 @@ export class AgencWallet {
       // the chain showed, brings back the 5 s check at once.
       const watch = this.#deliveryWatch.get(job.id);
       if (watch !== undefined && watch.local === this.#deliveryLocalKey(job) && this.#now() >= 0 && this.#now() < watch.nextAt) continue;
+      let firstLook = false;
       this.#backgroundWork(this.#lock(`job:${job.id}`, async () => {
         const current = this.#jobRecord(job.id);
         const agreement = await this.#reviewOutputAgreement(current, privateRequirementFromSpec(current.jobSpec));
@@ -5045,25 +5064,38 @@ export class AgencWallet {
         await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen);
         const before = this.#deliveryWatch.get(job.id);
         const same = before !== undefined && before.seen === seenKey ? before.same + 1 : 0;
-        // A review time running out is never waited on slowly.
-        const deadlineSoon = typeof submission?.reviewDeadlineAt === "number" && submission.reviewDeadlineAt * 1000 - this.#now() < FAST_CHECK_DEADLINE_MS;
+        // A review time running out is never waited on slowly. Only a delivery still waiting for review has one: a
+        // past deadline, a turned-down job on hold, a job with changes asked and a settled job go at the server pace.
+        const waiting = seen?.status === "pending_validation" && submission?.status === SubmissionStatus.Submitted && typeof submission.reviewDeadlineAt === "number";
+        const over = waiting && await this.#reviewIsOver(job.id, submission!.reviewDeadlineAt);
+        if (!waiting) this.#reviewEnded.delete(job.id);
+        const reviewLeft = waiting && !over ? submission!.reviewDeadlineAt * 1000 - this.#now() : null;
+        const deadlineSoon = reviewLeft !== null && reviewLeft < FAST_CHECK_DEADLINE_MS;
         // Far from a deadline the check follows the server's pace (the housekeeping pace, the idle one while nobody
         // looks), but never sleeps past the moment the deadline comes within FAST_CHECK_DEADLINE_MS.
         let gap = FAST_CHECK_IDLE_MIN_MS;
         if (!deadlineSoon) {
           const floor = this.#polls.settings.looking ? this.#polls.busyTickMs() : this.#polls.idleTickMs();
           gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), floor);
-          if (typeof submission?.reviewDeadlineAt === "number") {
-            gap = Math.max(FAST_CHECK_IDLE_MIN_MS, Math.min(gap, submission.reviewDeadlineAt * 1000 - FAST_CHECK_DEADLINE_MS - this.#now()));
-          } else {
-            // Not delivered yet: a delivery with a short review time must still be seen early enough to protect.
+          if (reviewLeft !== null) {
+            gap = Math.max(FAST_CHECK_IDLE_MIN_MS, Math.min(gap, reviewLeft - FAST_CHECK_DEADLINE_MS));
+          } else if (reviewLeft === null && (seen === null || seen.status === "open" || seen.status === "in_progress")) {
+            // Not delivered yet, or changes asked and nothing new: a delivery with a short review time must still be seen early enough to protect.
             gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), Math.min(gap, this.#firstSightMs(current)));
           }
         }
         this.#deliveryWatch.set(job.id, { local: this.#deliveryLocalKey(this.#jobRecord(job.id)), seen: seenKey, same, nextAt: this.#now() + gap });
+        // A delivery the wallet sees here for the first time gets its first readability look now, not at a later
+        // tick (which may be an idle pass away, or not allowed at all).
+        const recorded = this.#jobRecord(job.id);
+        firstLook = same === 0 && reviewLeft !== null && !!provider && !!this.#services.probeDelivery && !privateRequirementFromSpec(recorded.jobSpec) &&
+          recorded.deliveryRead?.key !== `${submission!.proofHashHex}:${submission!.submissionCount}`;
+      }).then(() => {
+        if (firstLook && !this.#closed) return this.#advance(job.id, false, false, undefined, true);
       }).catch(error => this.#log(`job ${job.id} required-file check: ${describeError(error)}`)));
     }
     for (const id of this.#deliveryWatch.keys()) if (!live.has(id)) this.#deliveryWatch.delete(id);
+    for (const id of this.#reviewEnded.keys()) if (!this.#store.state.jobs[id]) this.#reviewEnded.delete(id);
   }
 
   async #refreshContest(job: JobRecord) {
@@ -9735,8 +9767,13 @@ export class AgencWallet {
     };
     arm(intervalMs ?? this.#polls.checkEveryMs());
     // New settings (the window shown again, a new pace): look again at once, and run a pass that came due meanwhile.
+    let wasLooking = this.#polls.settings.looking;
     this.#unwatchPolls = this.#polls.onChange(() => {
       if (this.#closed) return;
+      // Someone looks now: a required-file wait set at the idle pace is over, the check re-arms at the looking pace.
+      const looking = this.#polls.settings.looking;
+      if (looking && !wasLooking) for (const watch of this.#deliveryWatch.values()) watch.nextAt = 0;
+      wasLooking = looking;
       arm(intervalMs ?? 1_000);
     });
     this.#checkTimer = setInterval(() => {
@@ -9779,6 +9816,9 @@ export class AgencWallet {
       if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest) continue;
       if (typeof job.reviewDeadlineAt === "number") {
         const left = job.reviewDeadlineAt * 1000 - now;
+        // Only a delivery still waiting for review has a deadline that counts. A past deadline, a turned-down job on
+        // hold (reject frozen) and a job with changes asked go at the server pace; a new delivery is seen there.
+        if (job.chainStatus !== "pending_validation" || (left <= 0 && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
         // Delivered: the 15 minutes before the review time ends, the first readability looks, and the hours in which
         // an unreadable delivery is asked for changes or turned down by itself (one idle pass of lead, so the busy
         // pace holds before that window opens).
