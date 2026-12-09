@@ -552,3 +552,49 @@ it("one unreadable delivery in its watch time and three pending cards, nobody lo
   expect(cards).toBe(3);
   expect(calls).toBeLessThanOrEqual(2 * 10 + 20);
 }, 600_000);
+
+// 0.1.29 mktvis: Market on screen (looking) must not read a job nobody delivered to at the busy pace.
+const undelivered = async (w: World) => (await postedAndDelivered(w, 4 * 3600, true, true)).id;
+
+it("a job nobody delivered to is checked at the idle pace while Market is on screen", async () => {
+  const away = await quietCalls(undelivered, { looking: false }, FAST_ONLY);
+  const looking = await quietCalls(undelivered, { looking: true }, FAST_ONLY);
+  if (process.env.PACE_LOG) console.log(`undelivered, 10 min: away ${away.calls} looking ${looking.calls}`);
+  expect(looking.calls).toBeLessThanOrEqual(away.calls + 2);
+  // The old looking pace was one check each 20 to 30 s: 20 or more reads in 10 minutes.
+  expect(looking.calls).toBeLessThanOrEqual(10);
+}, 240_000);
+
+it("a private-free job with no required file is never read by the required-file check", async () => {
+  const calls = await quietCalls(async w => {
+    const { approval } = await w.wallet.quotePost({ request: "Write a rhyming couplet.", reward: { usdCents: 45 }, reviewWindowSecs: 4 * 3600 });
+    return (await w.wallet.decideApproval(approval!.id, true)).id;
+  }, { looking: true }, FAST_ONLY);
+  expect(calls.calls).toBe(0);
+}, 240_000);
+
+// 0.1.29 mktvis: what the Market panel's own reads cost the chain, at the server's 20 s pace, on a wallet with 3
+// agents and 6 open buying jobs. The first read is fresh (a view just opened), the rest are the timer's.
+it("the panel's own reads cost few chain calls a minute after the first", async () => {
+  let first = 0;
+  let steady = 0;
+  await counted(async w => {
+    await w.wallet.createAgent("A"); await w.wallet.createAgent("B"); await w.wallet.createAgent("C");
+    for (let i = 0; i < 6; i++) {
+      const { approval } = await w.wallet.quotePost({ request: `Write couplet number ${i}.`, reward: { usdCents: 45 }, reviewWindowSecs: 4 * 3600 });
+      await w.wallet.decideApproval(approval!.id, true);
+    }
+  }, async (w, count) => {
+    w.wallet.setPolls({ looking: true });
+    const read = async (fresh: boolean) => {
+      await Promise.all([w.wallet.overview(fresh ? { fresh: true } : {}), w.wallet.listJobs({ role: "buying" }, true),
+        w.wallet.listJobs({ role: "working" }, true), w.wallet.listActivity(30)]);
+    };
+    await read(true);
+    first = count();
+    for (let i = 0; i < 15; i++) { await advance(20_000); await read(false); }
+    steady = (count() - first) / 5;
+  }, undefined, FAST_ONLY);
+  if (process.env.PACE_LOG) console.log(`panel reads: first ${first} calls, then ${steady} a minute`);
+  expect(steady).toBeLessThanOrEqual(10);
+}, 240_000);

@@ -97,9 +97,9 @@ it("slows the check of an open job while nothing changes, and is quick again whe
   for (let i = 0; i < 24; i++) await step(); // two more minutes with nothing changed
   const quiet = taskReads() - before;
   // 0.1.29: far from a review deadline the check keeps the server's pace (60 s here), not 5 s doubling to 30 s.
+  // A job nobody has delivered to is checked on the idle pace (300 s), so these two minutes may hold no check at all.
   expect(quiet).toBeLessThanOrEqual(3);
-  expect(quiet).toBeGreaterThan(0);
-  // Something changes on the chain: an outside worker takes the job. The next check, within one pace, sees it.
+  // Something changes on the chain: an outside worker takes the job. The next check, within one idle pace, sees it.
   const worker = await sandbox.market.fundedSigner();
   const agentId = new Uint8Array(32).fill(77);
   const { minAgentStake } = await readProtocolConfig(sandbox.chain);
@@ -110,6 +110,6 @@ it("slows the check of an open job while nothing changes, and is quick again whe
   const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
   await client.send([await facade.claimTaskWithJobSpec({ task: task as Address, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
   const seenBefore = taskReads();
-  for (let i = 0; i < 14; i++) await step();
+  for (let i = 0; i < 66; i++) await step();
   expect(taskReads()).toBeGreaterThan(seenBefore);
 });

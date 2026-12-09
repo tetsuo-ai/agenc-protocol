@@ -380,6 +380,8 @@ const OFFLINE_BALANCE_CACHE_MS = 4_000;
 const DISPLAY_RATE_TTL_MS = 5 * 60_000;
 /** An agent's marketplace record, as the overview shows it, is kept this long. */
 const REGISTRATION_CACHE_MS = 5 * 60_000;
+/** A fresh overview keeps a registration read less than this long ago (focus flicker was 4 reads each time). */
+const FRESH_REGISTRATION_MIN_MS = 30_000;
 /** The fast check of an open job slows down while nothing changes: first gap, last gap. */
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const FAST_CHECK_IDLE_MAX_MS = 30_000;
@@ -421,6 +423,8 @@ const REVIEW_HISTORY_MS = 9_000;
 const FEE_RATE_TTL_MS = 10 * 60_000;
 /** After the fee rate could not be read, how long before it is tried again. */
 const FEE_RATE_RETRY_MS = 60_000;
+/** A paying wallet that has no marketplace record yet: its first-record cost is read again after this long (was 60 s). */
+const RECORD_COST_TTL_MS = 5 * 60_000;
 /** The marketplace's catalog hides a service priced below this. */
 const MIN_OFFER_PRICE_LAMPORTS = 1_000n;
 /** How long an agent gets to deliver a job hired from its own service. */
@@ -1279,11 +1283,24 @@ export class AgencWallet {
     ];
   }
 
-  async #readBalances(force = false): Promise<BalanceSnapshot> {
+  #balancesReading: Promise<BalanceSnapshot> | null = null;
+
+  /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
+  #readBalances(force = false): Promise<BalanceSnapshot> {
     if (!force && this.#balances !== null &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
-      return this.#balances;
+      return Promise.resolve(this.#balances);
     }
+    // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
+    if (!force && this.#balancesReading !== null) return this.#balancesReading;
+    const reading = this.#readBalancesNow().finally(() => {
+      if (this.#balancesReading === reading) this.#balancesReading = null;
+    });
+    this.#balancesReading = reading;
+    return reading;
+  }
+
+  async #readBalancesNow(): Promise<BalanceSnapshot> {
     const wallets = this.#walletIds();
     try {
       const amounts = await this.#chain.getBalances(wallets.map((wallet) => wallet.address));
@@ -1400,6 +1417,8 @@ export class AgencWallet {
 
   #dropBalances(): void {
     this.#registrations.clear();
+    // A read under way may have looked before the change: the next caller reads again.
+    this.#balancesReading = null;
     if (this.#balances !== null) this.#balances = { ...this.#balances, at: 0 };
   }
 
@@ -1764,7 +1783,7 @@ export class AgencWallet {
         : (this.#store.state.agents[job.agentId]?.address as Address | undefined);
     if (payer === undefined) return null;
     const cached = this.#recordCosts.get(payer);
-    if (cached !== undefined && (cached.lamports === 0n || this.#now() - cached.at < 60_000)) {
+    if (cached !== undefined && (cached.lamports === 0n || this.#now() - cached.at < RECORD_COST_TTL_MS)) {
       return cached.lamports;
     }
     const pending = this.#recordCostReads.get(payer);
@@ -1794,7 +1813,7 @@ export class AgencWallet {
    */
   async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
     const fresh = options.fresh === true;
-    if (fresh) this.#registrations.clear();
+    if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     const [balances, rate] = await Promise.all([this.#readBalances(fresh), this.#panelRate()]);
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
@@ -5045,7 +5064,12 @@ export class AgencWallet {
       this.#backgroundWork(this.#lock(`job:${job.id}`, async () => {
         const current = this.#jobRecord(job.id);
         const agreement = await this.#reviewOutputAgreement(current, privateRequirementFromSpec(current.jobSpec));
-        if (!agreement?.requiredFiles.length) return;
+        if (!agreement?.requiredFiles.length) {
+          // Nothing to protect: look again only when the job's own record changes (not every 5 s, which opened the
+          // staging journal of each private job over and over).
+          this.#deliveryWatch.set(job.id, { local: this.#deliveryLocalKey(current), seen: "", same: 0, nextAt: this.#now() + this.#polls.idleTickMs() });
+          return;
+        }
         const task = current.task as Address;
         let provider = this.#provider(current);
         let seen = await inspectJob(this.#chain, task, provider);
@@ -5087,7 +5111,9 @@ export class AgencWallet {
         // looks), but never sleeps past the moment the deadline comes within FAST_CHECK_DEADLINE_MS.
         let gap = FAST_CHECK_IDLE_MIN_MS;
         if (!deadlineSoon) {
-          const floor = this.#polls.settings.looking ? this.#polls.busyTickMs() : this.#polls.idleTickMs();
+          // A job nobody has delivered to has nothing on screen to keep fresh: it is looked at on the idle pace, and
+          // the first-sight limit below still holds. Only a delivery waiting for review follows the looking pace.
+          const floor = this.#polls.settings.looking && reviewLeft !== null ? this.#polls.busyTickMs() : this.#polls.idleTickMs();
           gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), floor);
           if (reviewLeft !== null) {
             gap = Math.max(FAST_CHECK_IDLE_MIN_MS, Math.min(gap, reviewLeft - FAST_CHECK_DEADLINE_MS));
