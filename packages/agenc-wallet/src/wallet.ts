@@ -407,6 +407,8 @@ const RECORD_WAIT_MS = 4_000;
  * no turn-down, change request, dispute or payment could be confirmed from Market (0.1.22 K).
  */
 const REVIEW_TERMS_MS = 40_000;
+/** The record's history read: room for the pages and receipts of readReviewHistory (review-history.ts) plus the queue. */
+const REVIEW_HISTORY_MS = 9_000;
 /** How long the marketplace's fee rate is used before it is read again. */
 const FEE_RATE_TTL_MS = 10 * 60_000;
 /** After the fee rate could not be read, how long before it is tried again. */
@@ -6274,7 +6276,7 @@ export class AgencWallet {
     const termsWait = () => termsBy === null ? undefined : Math.max(1_000, termsBy - Date.now());
     const [terms, history] = await Promise.all([
       reviewRead(this.#quoteReview(job, provider, rate), termsWait()),
-      options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), 6000),
+      options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), REVIEW_HISTORY_MS),
     ]);
     const quote = terms?.quote ?? null;
     const missing = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId), termsWait()) : undefined;

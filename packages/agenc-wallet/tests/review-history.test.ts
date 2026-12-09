@@ -43,3 +43,22 @@ it("continues past eight full pages and retries pruned metadata without caching 
   }
   expect(receipt).toHaveBeenCalledTimes(2);
 });
+
+it("reads a fresh claim's history when its calls wait behind others for a turn on the connection", async () => {
+  const task = address("11111111111111111111111111111111");
+  // AgenC's connection: one turn every 667 ms. Two calls from other readers hold the next turns.
+  let nextTurn = Date.now() + 2 * 667;
+  const turn = async (work: number) => {
+    const at = nextTurn;
+    nextTurn = Math.max(nextTurn, Date.now()) + 667;
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, at - Date.now()) + work));
+  };
+  const rpc: SettlementHistoryRpc = {
+    getSignaturesForAddress: () => ({ send: async () => { await turn(300); return [{ signature: "claimed", err: null }]; } }),
+    getTransaction: signature => ({ send: async () => {
+      await turn(500);
+      return { meta: { err: null, logMessages: ["Program 11111111111111111111111111111111 success"] }, transaction: { signatures: [signature], message: { instructions: [] } } };
+    } }),
+  };
+  expect(await readReviewHistory(rpc, task, task)).toEqual({ entries: [], complete: true });
+}, 15_000);
