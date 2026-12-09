@@ -1657,14 +1657,20 @@ export class AgencWallet {
   async #registrationFacts(agent: AgentRecord): Promise<RegistrationFacts | null> {
     const kept = this.#registrations.get(agent.id);
     if (kept !== undefined && this.#now() - kept.at >= 0 && this.#now() - kept.at < REGISTRATION_CACHE_MS) return kept.facts;
-    const found = await this.#earn.registration(agent.id).catch(() => null);
-    if (found === null) return null;
+    const found = await this.#earn.registration(agent.id).catch(() => undefined);
+    // A read that failed is not kept. An agent that is not on the marketplace is kept as such until a pass starts,
+    // a fresh overview asks, or its balance changes:, where it used to be read again by every overview.
+    if (found === undefined) return null;
+    if (found === null) {
+      this.#registrations.set(agent.id, { at: this.#now(), facts: null });
+      return null;
+    }
     const facts = registrationFacts(found.account);
     // Shown by the overview only. A retirement reads the record itself.
     this.#registrations.set(agent.id, { at: this.#now(), facts });
     return facts;
   }
-  readonly #registrations = new Map<string, { at: number; facts: RegistrationFacts }>();
+  readonly #registrations = new Map<string, { at: number; facts: RegistrationFacts | null }>();
 
   #ratingCostLamports: bigint | null = null;
 
@@ -8319,6 +8325,8 @@ export class AgencWallet {
   }
 
   #onEarnNotice(agentId: string, notice: EarnNotice): void {
+    // The worker registers before it starts to watch, and says so: what an overview kept about its record ends.
+    if (notice.type === "state") this.#registrations.delete(agentId);
     if (notice.type === "attempt-ended") {
       // A chosen step that did not go through: its next quote says so, and the job is read again (0.1.23).
       this.#noteChosenTry(agentId, notice.task, notice.action, notice.outcome);
@@ -9618,6 +9626,8 @@ export class AgencWallet {
    * idle pass.
    */
   async #runTick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
+    // A pass may register an agent: what overviews kept about registrations ends here.
+    this.#registrations.clear();
     const startedAt = this.#now();
     // A card past its time is dropped here: it must not keep the busy pace until someone reads the list.
     if (!only) { this.pendingWork(); await this.#refreshWorkQuotes(!periodic); }
