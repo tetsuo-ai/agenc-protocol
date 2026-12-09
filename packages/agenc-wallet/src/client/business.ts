@@ -19,7 +19,7 @@ export interface JobLink {
 export interface JobAction extends JobLink {
   id: string;
   agentId: string;
-  event: "review" | "dispute" | "refund";
+  event: "review" | "dispute" | "refund" | "unreadable";
   title: string;
   dueAt: number | null; // Unix ms
   stage: "new" | "soon" | "due";
@@ -83,6 +83,8 @@ export interface BusinessMethods {
     result: { actions: JobAction[] };
   };
   "jobs.dismiss": { params: { id: string }; result: { dismissed: boolean } };
+  /** Settings > Market: turn down deliveries that cannot be read, by itself. Reads it, or sets it (owner only). */
+  "jobs.unreadableSetting": { params: { on?: boolean }; result: { on: boolean } };
   "work.inspect": {
     params: {
       agentId: string;

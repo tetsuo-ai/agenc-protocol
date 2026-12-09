@@ -86,6 +86,8 @@ import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
+import { unreadableDeliveryWords } from "./client/types.js";
+import { AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
@@ -502,6 +504,8 @@ const UNREAD_CHANGE_WORDS = Object.freeze({
 const requiredFileDeadline = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
 });
+
+
 const OFFER_GATE_READ_MS = 10_000;
 const OFFER_MODERATORS_TTL_MS = 60_000;
 /** Steps one housekeeping pass may take for one offer (create, update, switch, check). */
@@ -1653,6 +1657,7 @@ export class AgencWallet {
       ratingCostLamports: await this.#ratingCost(),
       changesCanBeSent: this.#services.postChangeRequest !== undefined,
       firstRecordCostLamports: await this.#firstRecordCost(job),
+      turnDownUnreadable: this.#store.state.turnDownUnreadable !== false,
     });
     if (job.role === "buying" && job.outcome === "paid" && job.task && job.listing) {
       const buyer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
@@ -4449,6 +4454,7 @@ export class AgencWallet {
     }
     if (protectFiles && await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen)) return;
     await this.#refreshDelivery(this.#jobRecord(job.id));
+    if (protectFiles && !observed && await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen)) return;
     if (protectFiles && !observed && await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
 
     if (seen.status === "completed") {
@@ -4732,6 +4738,121 @@ export class AgencWallet {
     } finally {
       landing.close();
     }
+  }
+
+  /** Turn down deliveries that cannot be read, by itself: the setting in Settings > Market (on unless turned off). */
+  turnDownUnreadableSetting(set?: boolean, isOwner = true): { on: boolean } {
+    if (set !== undefined) {
+      if (!isOwner) throw new WalletError("NOT_ALLOWED", "This setting is the owner's.");
+      this.#store.update(state => { state.turnDownUnreadable = set; });
+      this.#log(`delivery readability: turning down deliveries that cannot be read is ${set ? "on" : "off"}`);
+      this.#emit({ type: "overview" });
+    }
+    return { on: this.#store.state.turnDownUnreadable !== false };
+  }
+
+  readonly #readDecisionLogged = new Map<string, string>();
+
+  /** One line in the local log for each decision about a delivery's readability, said once while its reason stays. */
+  #logReadDecision(jobId: string, decision: string, why: string) {
+    if (this.#readDecisionLogged.get(jobId) === decision + why) return;
+    this.#readDecisionLogged.set(jobId, decision + why);
+    this.#log(`job ${jobId} delivery readability: ${decision}: ${why}`);
+  }
+
+  /**
+   * 0.1.29: tell the person at once when a delivery on a job they posted cannot be read, look again (after 10
+   * minutes, an hour, then every hour) until it can or the job is settled, and, with the setting on, turn it down
+   * by itself near the end of its review time (`autoTurnDownGate`). The turn-down is the Market card's own: the same
+   * send, with a note of its own. It runs here, in the wallet's tracking pass, so it works with the window closed.
+   * Returns true when it turned the delivery down.
+   */
+  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>): Promise<boolean> {
+    const submission = seen?.submission;
+    const probe = this.#services.probeDelivery;
+    if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
+        submission?.status !== SubmissionStatus.Submitted || !probe || privateRequirementFromSpec(job.jobSpec) ||
+        job.deliveryPointer?.hash !== submission.proofHashHex) return false;
+    const key = `${submission.proofHashHex}:${submission.submissionCount}`;
+    let watch = job.deliveryRead?.key === key ? job.deliveryRead : newWatch(key);
+    const save = (next: ReadWatch) => {
+      watch = next;
+      this.#patchJob(job.id, entry => { entry.deliveryRead = next; });
+    };
+    const look = async (): Promise<ReadCheck> => {
+      const at = this.#now();
+      // A delivery this wallet already read and checked needs no second look.
+      if (job.result?.verified && job.result.hash === submission.proofHashHex) return { at, state: "readable", reason: "the delivery was read" };
+      const answer = await probe.call(this.#services, { proofHashHex: submission.proofHashHex, resultData: submission.resultData })
+        .catch(() => ({ state: "unknown" as const, reason: "the look failed" }));
+      return { at, ...answer };
+    };
+    const deadlineMs = submission.reviewDeadlineAt * 1000;
+    if (this.#now() >= watch.nextAt) {
+      const check = await look();
+      const before = watch.checks.at(-1)?.state;
+      let next = recordCheck(watch, check);
+      // A delivery that can be read again is warned about afresh if it stops being readable.
+      if (check.state === "readable") { const { warnedAt: _warned, ...rest } = next; next = rest; }
+      const warn = check.state === "unreadable" && next.warnedAt === undefined;
+      if (warn) next = { ...next, warnedAt: check.at };
+      save(next);
+      this.#log(`job ${job.id} delivery read check ${next.checks.length}: ${check.state} (${check.reason})`);
+      if (warn) {
+        this.#patchJob(job.id, (entry, state) => {
+          this.#note(state, { kind: "note", text: unreadableDeliveryWords(deadlineMs), agentId: entry.agentId || null, jobId: job.id });
+        });
+        this.#emit({ type: "activity" });
+      }
+      if (before !== check.state || warn) this.#emit({ type: "job", jobId: job.id });
+    }
+
+    const last = watch.checks.at(-1);
+    if (last?.state !== "unreadable" || watch.everReadable) return false;
+    const enabled = this.#store.state.turnDownUnreadable !== false;
+    let chainNow = 0;
+    const gateAt = async () => {
+      chainNow = (await this.#chain.clusterTime()) * 1000;
+      return autoTurnDownGate({ watch, enabled, windowEndsAt: deadlineMs, now: chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
+    };
+    let gate = await gateAt();
+    if (!gate.ok) {
+      this.#logReadDecision(job.id, "kept", gate.why);
+      return false;
+    }
+    // Do not send twice in a row when a send did not go: try again after a while, and on every pass at the very end.
+    const tried = watch.triedAt;
+    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return false;
+    // One more look right before the send: only a definite no turns it down, and a readable one never is.
+    const final = await look();
+    save(recordCheck(watch, final));
+    this.#log(`job ${job.id} delivery read check ${watch.checks.length} before turning down: ${final.state} (${final.reason})`);
+    gate = await gateAt();
+    if (!gate.ok) {
+      this.#logReadDecision(job.id, "kept", gate.why);
+      return false;
+    }
+    save({ ...watch, triedAt: this.#now() });
+    const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
+    if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
+        quote.reviewEndsAt !== deadlineMs || !quote.actions.includes("reject")) {
+      this.#logReadDecision(job.id, "kept", "the delivery or its review time changed, or it cannot be turned down now");
+      return false;
+    }
+    this.#log(`job ${job.id} delivery readability: turning it down: ${gate.why}`);
+    try {
+      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] }, true);
+    } catch (error) {
+      this.#log(`job ${job.id} delivery readability: the turn-down was not sent: ${describeError(error)}`);
+      return false;
+    }
+    this.#patchJob(job.id, (entry, state) => {
+      if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "turned_down", why: gate.why };
+      this.#note(state, { kind: "note", text: "This delivery could not be read, so it was turned down by itself before it was paid.", agentId: entry.agentId || null, jobId: job.id });
+    });
+    this.#logReadDecision(job.id, "turned down", gate.why);
+    await this.#afterReview(job.id, job.task, "reject");
+    return true;
   }
 
   /**
@@ -5595,6 +5716,7 @@ export class AgencWallet {
       isOwner,
       ratingCostLamports: await this.#ratingCost(),
       changesCanBeSent: this.#services.postChangeRequest !== undefined,
+      turnDownUnreadable: this.#store.state.turnDownUnreadable !== false,
     };
     // A panel reads its jobs here only: each says what a first turn-down or
     // cancel costs, as one job's own view does.
@@ -6430,7 +6552,17 @@ export class AgencWallet {
     const initial = this.#reviewJob(jobId);
     if (!initial.task || !input) throw new WalletError("BAD_REQUEST", "Choose a delivery to review.");
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
-    await this.#lock(`job:${jobId}`, async () => {
+    await this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, isOwner));
+    await this.#afterReview(jobId, initial.task, review.action);
+    return this.getJob(jobId, true);
+  }
+
+  /**
+   * The send of a reviewed decision. The person's confirmation and the wallet's own turn-down of a delivery that
+   * cannot be read both come here: one code path. The caller holds the job's lock.
+   */
+  async #sendReview(jobId: string, review: ReviewConfirmation & { note: string; attachments: ReviewAttachment[] }, isOwner: boolean): Promise<void> {
+    try {
       await this.#reconcileReview(jobId);
       const job = this.#reviewJob(jobId);
       const quote = await this.#checkReview(job, review, review.action);
@@ -6477,9 +6609,12 @@ export class AgencWallet {
           }
         }
       }, isOwner);
-    }).catch(cause => { throw this.#reviewError(jobId, review.quoteId, review.action, cause); });
-    if (review.action === "reject" || review.action === "dispute") {
-      await this.#watchFrozenWork(initial.task as Address).catch(error => {
+    } catch (cause) { throw this.#reviewError(jobId, review.quoteId, review.action, cause); }
+  }
+
+  async #afterReview(jobId: string, task: string | null, action: ReviewAction): Promise<void> {
+    if (action === "reject" || action === "dispute") {
+      await this.#watchFrozenWork(task as Address).catch(error => {
         this.#log(`turned-down work check: ${describeError(error)}`);
       });
     }
@@ -6487,7 +6622,6 @@ export class AgencWallet {
     this.#emit({ type: "job", jobId });
     this.#emit({ type: "activity" });
     this.#emit({ type: "overview" });
-    return this.getJob(jobId, true);
   }
 
   /** The name of the person's own agent registered at this marketplace address, or null for someone else's. */
@@ -6521,7 +6655,9 @@ export class AgencWallet {
     if (!prior || createHash("sha256").update(prior).digest("hex") !== hex) await post.call(this.#services, envelope, payer);
     publishing(hex, true);
     await this.#checkReview(job, review, review.action);
-    return { hash, hex, uri: `agenc://artifact/sha256/${hex}` };
+    // The address a reviewer can open: where the note was just published and read back. A network with no
+    // public store keeps its own address form.
+    return { hash, hex, uri: `${this.#services.fileLinkPrefix ?? "agenc://artifact/sha256/"}${hex}` };
   }
 
   /** Send a delivery back with a note saying what to change. */

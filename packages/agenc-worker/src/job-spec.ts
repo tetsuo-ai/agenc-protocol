@@ -52,6 +52,14 @@ export type PinnedHttpRequester = (options: {
 /** Thrown on any job-spec verification failure — the task is NOT claimed. */
 export class JobSpecError extends Error {
   override name = "JobSpecError";
+  /** The HTTP status the host answered with, when the failure is an answer (not a lost connection). */
+  status?: number;
+}
+
+/** A failure that carries the HTTP status the host answered with. */
+function httpFailure<T extends JobSpecError>(error: T, status: number): T {
+  error.status = status;
+  return error;
 }
 
 /**
@@ -318,8 +326,8 @@ export function defaultPinnedRequester(options: {
           const answer = `${status} ${response.statusMessage ?? ""}`.trim();
           reject(
             isDefiniteHttpRefusal(status)
-              ? new JobSpecError(`job-spec download refused: ${answer}`)
-              : new JobSpecUnreachableError(`job-spec download failed: ${answer}`),
+              ? httpFailure(new JobSpecError(`job-spec download refused: ${answer}`), status)
+              : httpFailure(new JobSpecUnreachableError(`job-spec download failed: ${answer}`), status),
           );
           return;
         }

@@ -25,6 +25,10 @@ export function businessHandlers(wallet: AgencWallet): Handlers {
   return {
     "jobs.inbox": async (_p, s) => wallet.jobInbox(scope(s)),
     "jobs.dismiss": async (p, s) => wallet.dismissJobAction(p.id, scope(s)),
+    "jobs.unreadableSetting": async (p, s) => {
+      if (p.on !== undefined) owner(s);
+      return wallet.turnDownUnreadableSetting(p.on, s.role === "owner");
+    },
     "work.inspect": async (p, s) => {
       owner(s);
       return wallet.inspectWork(p.agentId, p.task, p.hash, p.part, p.offset);

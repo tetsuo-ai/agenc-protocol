@@ -11,6 +11,7 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
+import { probeCandidates, type ReadState } from "./delivery-readability.js";
 import { createPublicUriFetcher, JobSpecError, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
@@ -232,6 +233,12 @@ export interface MarketServices {
    */
   fetchFile(sha256Hex: string): Promise<Uint8Array | null>;
   fetchReviewEvidence?(uri: string, hash: string): Promise<Uint8Array | null>;
+  /**
+   * Whether a delivery can be read, decided on what each place answered (0.1.29): only a definite answer (404, 410,
+   * an empty body, a fingerprint that does not match) is "unreadable"; a lost connection, a timeout or a 5xx is
+   * "unknown". Absent where there is no delivery store to ask (a practice network).
+   */
+  probeDelivery?(input: { proofHashHex: string; resultData: Uint8Array }): Promise<{ state: ReadState; reason: string }>;
   /** Resolver for `agenc://` job-spec addresses the earn side may meet. */
   resolveAgencUri?: UriFetcher;
   /**
@@ -735,6 +742,22 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         "NETWORK",
         "The marketplace's safety check is busy. The job will be posted as soon as it answers.",
       );
+    },
+
+    async probeDelivery({ proofHashHex, resultData }) {
+      const pointer = decodeResultPointer(resultData);
+      const candidates: string[] = [];
+      if (/^https:\/\//.test(pointer)) candidates.push(pointer);
+      const digest = digestFromPointer(pointer);
+      if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
+        candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
+      }
+      // No place to ask: a delivery that names none, in a network with a store, was published nowhere. Without a store
+      // there is nothing to say either way.
+      const nothingToAsk = artifactBaseUrl === null
+        ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
+        : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
+      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, publicFetcher, nothingToAsk);
     },
 
     async fetchResult({ proofHashHex, resultData, onMiss }) {

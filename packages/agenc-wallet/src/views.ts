@@ -322,6 +322,8 @@ export function jobView(
      * Null when not known.
      */
     firstRecordCostLamports?: bigint | null;
+    /** Settings > Market: turn down deliveries that cannot be read, by itself (on unless false). */
+    turnDownUnreadable?: boolean;
   },
 ): JobView {
   const status = jobStatus(job);
@@ -372,6 +374,14 @@ export function jobView(
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
     ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash && { deliveryUnread: job.deliveryMiss.why }),
+    ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
+      deliveryRead: {
+        state: job.deliveryRead.checks.at(-1)!.state,
+        checkedAt: job.deliveryRead.checks.at(-1)!.at,
+        autoTurnDown: context.turnDownUnreadable !== false,
+        ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
+      },
+    }),
     autoApproveAt:
       !job.terms?.contest && !job.tokenReward && status === "delivered" && job.reviewDeadlineAt !== null ? job.reviewDeadlineAt * 1000 : null,
     autoRefundAt: !job.terms?.contest && status === "waiting" ? job.autoRefundAt : null,

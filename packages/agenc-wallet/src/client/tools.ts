@@ -10,7 +10,7 @@
 import { formatMoney, formatWait } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
-import { DELIVERY_UNREAD_WORDS, type JobView } from "./types.js";
+import { DELIVERY_UNREAD_WORDS, unreadableDeliveryWords, type JobView } from "./types.js";
 
 import { discoveryTool, findServices, type describeService } from "./discovery-tool.js";
 import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
@@ -295,6 +295,11 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       : {}),
     // A delivery the provider recorded that cannot be read: why, never an empty delivery (0.1.23).
     ...(job.result === null && job.deliveryUnread && { delivery_unreadable: DELIVERY_UNREAD_WORDS[job.deliveryUnread] }),
+    // 0.1.29: a delivery the wallet looked at and could not read, with when it is paid by itself.
+    ...(job.role === "buying" && job.status === "delivered" && job.deliveryRead?.state === "unreadable" && job.autoApproveAt !== null && {
+      delivery_warning: unreadableDeliveryWords(job.autoApproveAt),
+      ...(job.deliveryRead.autoTurnDown && { turns_down_itself: "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read." }),
+    }),
     ...(terms?.entries?.some(entry => entry.deliveryNotice) && { delivery_notices: terms.entries.flatMap(entry => entry.deliveryNotice ?? []) }),
     can: [
       ...(review ? ["approve"] : []),

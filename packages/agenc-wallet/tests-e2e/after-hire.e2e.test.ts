@@ -215,7 +215,8 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
         ["change", due], ["reject", expect.any(Number)], ["dispute", expect.any(Number)],
       ]);
       expect(late.entries.find(entry => entry.action === "reject")?.appliedDelivery).toEqual(reviewed);
-      expect(late.entries.at(-1)).toMatchObject({ evidenceUri: expect.stringMatching(/^agenc:/), note: dispute.note });
+      // 0.1.29: the evidence address is the store's own https address when the network has one, so a reviewer can open it.
+      expect(late.entries.at(-1)).toMatchObject({ evidenceUri: expect.stringMatching(/^https:\/\/read\.invalid\/artifacts\/[0-9a-f]{64}$/), note: dispute.note });
     }
     history.pruneSubmissions();
     const unavailable = await lateReader.reviewRecord(sellerJob.id);
