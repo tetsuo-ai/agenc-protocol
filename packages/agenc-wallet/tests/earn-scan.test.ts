@@ -94,17 +94,20 @@ describe("the shared scan", () => {
     expect(chain.calls).toEqual(["keys:open", "keys:pins", "rows:open", "rows:inProgress", "rows:pending", "rows:pins"]);
   });
 
-  it("reads in full at least every five minutes while somebody looks", async () => {
+  it("reads in full at least every fifteen minutes while somebody looks", async () => {
     const { chain, clock, source } = setup();
     const s = source();
     await sweep(s);
+    chain.calls.length = 0;
+    for (let minute = 5; minute < 15; minute += 5) { clock.now += 5 * MIN; await sweep(s); }
+    expect(chain.calls.every(call => call.startsWith("keys:"))).toBe(true);
     chain.calls.length = 0;
     clock.now += 5 * MIN;
     await sweep(s);
     expect(chain.calls).toEqual(["rows:open", "rows:inProgress", "rows:pending", "rows:pins"]);
   });
 
-  it("with nobody looking, an automatic agent is probed every ten minutes and read in full every fifteen", async () => {
+  it("with nobody looking, an automatic agent is probed every ten minutes and read in full every thirty", async () => {
     const { chain, clock, source } = setup({ looking: false });
     const s = source();
     await sweep(s);
@@ -115,7 +118,9 @@ describe("the shared scan", () => {
     await sweep(s);
     expect(chain.calls).toEqual(["keys:open", "keys:pins"]);
     chain.calls.length = 0;
-    clock.now += 5 * MIN;
+    clock.now += 10 * MIN; await sweep(s);
+    chain.calls.length = 0;
+    clock.now += 10 * MIN;
     await sweep(s);
     expect(chain.calls).toEqual(["rows:open", "rows:inProgress", "rows:pending", "rows:pins"]);
   });

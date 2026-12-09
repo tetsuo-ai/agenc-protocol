@@ -13,7 +13,7 @@
 //    calls): 10 units instead of 20. When either set changed, or the full read is older than
 //    `fullEveryMs`, all four reads are made as before, so a new job is found as fast as before.
 //  - While nobody looks (Market and Earns are not on screen) an agent that only takes jobs on its own
-//    is probed at most every `idleProbeGapMs`, and read in full at most every `idleFullEveryMs`.
+//    is probed at most every `idleProbeGapMs`, and read in full at most every `idleFullEveryMs` (30 minutes).
 //    An agent that must be quick (it offers a service, is limited to its own jobs, or has unfinished
 //    work) keeps the pace it had.
 //  - An agent that lets its person choose jobs by hand, with nobody looking, makes no calls at all.
@@ -46,9 +46,9 @@ export interface ScanStand {
 export interface SharedScanOptions {
   reader: ScanReader;
   now?: () => number;
-  /** A full read at least this often while somebody looks or the agent is urgent. Default 5 minutes (the watcher's own ceiling). */
+  /** A full read at least this often while somebody looks or the agent is urgent. Default 15 minutes. A new open task or a new pin is seen by the key probe of every sweep; the full read only refreshes tasks already known (a second worker, a deadline). */
   fullEveryMs?: number;
-  /** The same, with nobody looking. Default 15 minutes. */
+  /** The same, with nobody looking. Default 30 minutes. */
   idleFullEveryMs?: number;
   /** With nobody looking, ask the two key sets at most this often. Default 10 minutes. */
   idleProbeGapMs?: number;
@@ -58,8 +58,8 @@ export interface SharedScanOptions {
   onCall?: (event: { kind: "rows" | "keys"; what: string }) => void;
 }
 
-export const SCAN_FULL_EVERY_MS = 5 * 60_000;
-export const SCAN_IDLE_FULL_EVERY_MS = 15 * 60_000;
+export const SCAN_FULL_EVERY_MS = 15 * 60_000;
+export const SCAN_IDLE_FULL_EVERY_MS = 30 * 60_000;
 export const SCAN_IDLE_PROBE_GAP_MS = 10 * 60_000;
 export const SCAN_SHARE_MS = 5_000;
 
