@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { inspectJob, readProtocolConfig } from "../src/market.js";
 import type { Chain } from "../src/chain.js";
 import { RpcBusyError } from "../src/rpc-limit.js";
+import { WalletError } from "../src/errors.js";
 import type { MarketServices } from "../src/services.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { RpcCallLog } from "../src/rpc-limit.js";
@@ -77,8 +78,14 @@ async function unreadableDelivery(w: World, reviewWindowSecs: number, publish = 
   const [workerAgent] = await findAgentPda({ agentId });
   const [pointer] = await findTaskJobSpecPda({ task });
   const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+  let claimed = false;
+  const claim = async () => {
+    if (claimed) return;
+    claimed = true;
+    await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
+  };
   const deliver = async () => {
-  await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
+  await claim();
   const proof = createHash("sha256").update("The moon leans close to hear the sea").digest();
   // With `publish` the note is on the uploader too: the delivery can be read, and there are no agreed files.
   if (publish) {
@@ -100,7 +107,7 @@ async function unreadableDelivery(w: World, reviewWindowSecs: number, publish = 
     sandbox.advanceClock(1);
     await client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: again, resultData: data })]);
   };
-  return Object.assign(posted, { redeliver, workerAgent, deliver });
+  return Object.assign(posted, { redeliver, workerAgent, deliver, claim });
 }
 
 /** Fake time moves in 5 s steps, with a real beat after each so the wallet's promises settle. */
@@ -147,7 +154,7 @@ let outerHook: ((chain: Chain) => Chain) | undefined;
 async function counted(setup: (w: World) => Promise<unknown>, run: (w: World, calls: () => number) => Promise<void>, polls?: (p: PollPolicy) => void, startEvery?: number, services?: (s: MarketServices) => MarketServices) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
   lastConnection = connection;
-  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) console.log(line); } }, chain: chain => { const through = quietWiring(chainThrough(chainHook ? chainHook(chain) : chain, () => connection.base)); return outerHook ? outerHook(through) : through; }, ...(services && { services }), ...(extraWorld && { earn: extraWorld as never }) });
+  world = await startWorld({ config: { now: () => Date.now(), log: line => { if (process.env.PACE_LOG) appendFileSync(process.env.PACE_LOG, `${Date.now()} ${line}\n`); } }, chain: chain => { const through = quietWiring(chainThrough(chainHook ? chainHook(chain) : chain, () => connection.base)); return outerHook ? outerHook(through) : through; }, ...(services && { services }), ...(extraWorld && { earn: extraWorld as never }) });
   await setup(world);
   await world.wallet.close();
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
@@ -1010,4 +1017,203 @@ it("r2 finding 3: a probe the limiter's pause turned away unsent is tried again 
   note(`r2 finding 3: probe calls at ${clockCalls.map(at => at - clockCalls[0]!).join(", ")} ms`);
   expect(clockCalls.length).toBeGreaterThanOrEqual(2);
   expect(clockCalls[1]! - clockCalls[0]!).toBeLessThanOrEqual(15_000);
+}, 1_800_000);
+
+// ---- the money review of 7a3d6765 (Fable), follow-up: 0.1.30 findings F1 to F3 and the round 2 premise. Each fails on 7a3d6765 (F1 to F3).
+it("F1: the limiter's error comes up wrapped in WalletError(NETWORK), as chain.ts network() makes it: the probe is tried again at the next check", async () => {
+  const clockCalls: number[] = [];
+  let armed = false;
+  let thrown = false;
+  // The limiter throws RpcBusyError inside the chain's transport and network() turns it into WalletError("NETWORK") with
+  // the cause, so the wallet never sees the bare error (the "r2 finding 3" test above throws it bare).
+  outerHook = chain => new Proxy(chain, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function") return value;
+    if (key === "clusterTime") {
+      return () => {
+        if (armed) clockCalls.push(Date.now());
+        if (armed && !thrown) {
+          thrown = true;
+          return Promise.reject(new WalletError("NETWORK", "The network could not be reached. Try again in a moment.", { cause: new RpcBusyError(Date.now() + 10_000) }));
+        }
+        return (value as () => Promise<number>).call(target);
+      };
+    }
+    return value.bind(target);
+  } });
+  let job!: Awaited<ReturnType<typeof postedAndDelivered>>;
+  wireQuiet = true;
+  await counted(async w => { job = await postedAndDelivered(w, 1800, true, true); }, async w => {
+    w.wallet.setPolls({ looking: false });
+    for (let at = 0; at < 3 * 3600 && clockCalls.length < 2; at += 5) {
+      lastConnection!.refuseAll = true;
+      if (!armed && wiredPolls!.backoffUntil > Date.now()) armed = true;
+      await advanceBoth(w, 5_000);
+    }
+  }, p => { p.set({ looking: false, walletTickSeconds: 20, historySeconds: 300 }); });
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  note(`F1: probe calls at ${clockCalls.map(at => at - clockCalls[0]!).join(", ")} ms`);
+  expect(clockCalls.length).toBeGreaterThanOrEqual(2);
+  expect(clockCalls[1]! - clockCalls[0]!).toBeLessThanOrEqual(15_000);
+}, 1_800_000);
+
+it("F2: a step that fails after 10 s each pass for 25 min does not cost an extra idle pace: the delivery is read by the pass 3 min after it, not 8", async () => {
+  // Claimed job, 30 min review, no agreed files. The computer is offline for 25 min: every read of the job's account
+  // fails after 10 s (a timeout, no refusal, so no quiet time and no probe). Online at 26 min, delivery at 27 min.
+  let failing = false;
+  let deliveredAt = -1;
+  let firstRead = -1;
+  const reads: string[] = [];
+  chainHook = chain => new Proxy(chain, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function") return value;
+    if (key === "readRawAccount" || key === "readRawAccounts") {
+      return async (...args: unknown[]) => {
+        // Only the reads of the job's own account time out: the pass's other reads answer, so the pass reaches its job list at once.
+        const own = failing && taskAddress !== "" && JSON.stringify(args).includes(taskAddress);
+        if (own) {
+          reads.push(`${Date.now()} fail`);
+          await new Promise<void>(resolve => setTimeout(resolve, 10_000));
+          throw new Error("timed out");
+        }
+        reads.push(`${Date.now()} ok`);
+        if (deliveredAt >= 0 && firstRead < 0) firstRead = Date.now() - deliveredAt;
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    }
+    return value.bind(target);
+  } });
+  let taskAddress = "";
+  let job!: Awaited<ReturnType<typeof unreadableDelivery>>;
+  beatMs = 50;
+  await counted(async w => { job = await unreadableDelivery(w, 1800, false, true); taskAddress = job.task as string; }, async w => {
+    w.wallet.setPolls({ looking: false });
+    const start = Date.now();
+    failing = true;
+    for (let at = 0; at < 45 * 60 && firstRead < 0; at += 10) {
+      if (failing && at >= 26 * 60) failing = false;
+      if (deliveredAt < 0 && at >= 27 * 60) { await job.deliver(); deliveredAt = Date.now(); }
+      await advanceBoth(w, 10_000);
+    }
+    for (const r of reads) note(`F2 ${Math.round((Number(r.split(" ")[0]) - start) / 1000)} ${r.split(" ")[1]}`);
+  }, p => { p.set({ looking: false, walletTickSeconds: 20, historySeconds: 300 }); });
+  beatMs = 3;
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  note(`F2: first read of the job ${Math.round(firstRead / 1000)} s after the delivery`);
+  expect(firstRead).toBeGreaterThan(0);
+  // The pass 5 min after the one at 26 min or so; one idle pace later would be 8 min after the delivery.
+  expect(firstRead).toBeLessThanOrEqual(5 * 60_000);
+}, 1_800_000);
+
+it("F3: a probe answered while a full pass runs is not lost: the pass that follows reads the job that waits for its retry, at once", async () => {
+  // Two open requests with a 10 min review (busy pace, a pass every 20 s). Y's reads fail, so Y waits for its retry time
+  // and most passes skip it. A pass that skips Y is held for a minute on the other request; the quiet time starts and
+  // the probe is answered while that pass runs. The next full pass must read Y without waiting for its retry time.
+  let yTask = "";
+  let xTask = "";
+  let yFailing = true;
+  let holdNext = false;
+  let heldAt = -1;
+  let heldUntil = -1;
+  let answeredAt = -1;
+  let lastYRead = -Infinity;
+  const yReadsAfterHold: number[] = [];
+  chainHook = chain => new Proxy(chain, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function") return value;
+    if (key === "readRawAccount" || key === "readRawAccounts") {
+      return async (...args: unknown[]) => {
+        const text = JSON.stringify(args);
+        if (yTask !== "" && text.includes(yTask)) {
+          lastYRead = Date.now();
+          if (heldUntil >= 0) yReadsAfterHold.push(Date.now());
+          if (yFailing) throw new Error("the job state is not known");
+        } else if (holdNext && xTask !== "" && text.includes(xTask)) {
+          // A pass that did not read Y (Y is in its retry wait) holds here.
+          await new Promise<void>(resolve => realTimeout(resolve, 30));
+          if (Date.now() - lastYRead > 2_000) {
+            holdNext = false;
+            heldAt = Date.now();
+            await new Promise<void>(resolve => setTimeout(resolve, 60_000));
+            heldUntil = Date.now();
+          }
+        }
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    }
+    return value.bind(target);
+  } });
+  wireQuiet = true;
+  beatMs = 50;
+  await counted(async w => {
+    const y = await unreadableDelivery(w, 600, false, true);
+    const x = await postedAndDelivered(w, 600, true, true);
+    yTask = y.task as string;
+    xTask = x.task as string;
+  }, async w => {
+    w.wallet.setPolls({ looking: false });
+    for (let at = 0; at < 5 * 60; at += 1) await advanceBoth(w, 1_000);
+    holdNext = true;
+    for (let at = 0; at < 20 * 60 && answeredAt < 0; at += 1) {
+      await advanceBoth(w, 1_000);
+      // The pass is held: the connection has just refused a call (a quiet time) and then works.
+      if (heldAt >= 0 && heldUntil < 0 && answeredAt < 0) { wiredPolls!.noteRefusal(null); answeredAt = Date.now(); }
+    }
+    for (let at = 0; at < 3 * 60 && heldUntil < 0; at += 1) await advanceBoth(w, 1_000);
+    for (let at = 0; at < 5 * 60 && yReadsAfterHold.length === 0; at += 1) await advanceBoth(w, 1_000);
+  }, p => { p.set({ looking: false, walletTickSeconds: 20, historySeconds: 300 }); });
+  beatMs = 3;
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  note(`F3: held ${heldAt}..${heldUntil}, first read of Y ${yReadsAfterHold.length ? Math.round((yReadsAfterHold[0]! - heldUntil) / 100) / 10 : -1} s after the held pass ended`);
+  expect(heldUntil).toBeGreaterThan(0);
+  expect(yReadsAfterHold.length).toBeGreaterThan(0);
+  // At once: the pass that follows is queued behind the held one, not left to the next 20 s wake or the retry time.
+  expect(yReadsAfterHold[0]! - heldUntil).toBeLessThanOrEqual(5_000);
+}, 1_800_000);
+
+it("r2 finding 2, with the step failing: a 7 min review, the job in progress, every read of it failing for 421 s, the delivery at 430 s: read within 90 s of it", async () => {
+  // The same timeline as "r2 finding 2" above, but the failure is in the step itself (a read of the job's account
+  // throws, no refusal), so the job has a failed-step record. On 0cfe45e3 its retry wait is capped only at the idle
+  // pace (5 min): tries at 0, 60, 120, 240 and 420 s, then nothing until 720 s. On 7a3d6765 the cap is the first-sight time.
+  let failing = true;
+  let deliveredAt = -1;
+  let firstRead = -1;
+  let taskAddress = "";
+  chainHook = chain => new Proxy(chain, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function") return value;
+    if (key === "readRawAccount" || key === "readRawAccounts") {
+      return async (...args: unknown[]) => {
+        if (taskAddress !== "" && JSON.stringify(args).includes(taskAddress)) {
+          if (failing) throw new Error("the job state is not known");
+          if (deliveredAt >= 0 && firstRead < 0) firstRead = Date.now() - deliveredAt;
+        }
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    }
+    return value.bind(target);
+  } });
+  let job!: Awaited<ReturnType<typeof unreadableDelivery>>;
+  beatMs = 50;
+  await counted(async w => { job = await unreadableDelivery(w, 420, false, true); await job.claim(); taskAddress = job.task as string; }, async w => {
+    w.wallet.setPolls({ looking: false });
+    for (let at = 0; at < 15 * 60 && firstRead < 0; at += 10) {
+      if (at >= 421) failing = false;
+      if (deliveredAt < 0 && at >= 430) { await job.deliver(); deliveredAt = Date.now(); }
+      await advanceBoth(w, 10_000);
+    }
+  }, p => { p.set({ looking: false }); });
+  beatMs = 3;
+  await world?.wallet.close();
+  world = undefined;
+  vi.useRealTimers();
+  note(`r2 finding 2 (step failing): first read of the job ${Math.round(firstRead / 1000)} s after the delivery`);
+  expect(firstRead).toBeGreaterThan(0);
+  expect(firstRead).toBeLessThanOrEqual(90_000);
 }, 1_800_000);

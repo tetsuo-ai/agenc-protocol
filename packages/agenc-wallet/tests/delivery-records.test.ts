@@ -310,7 +310,7 @@ describe("seller records", () => {
 });
 
 describe("bounded evidence and offline upgrades", () => {
-  it.each([50, 200])("serves %s large escaped multi-byte seller previews over the socket", async (count) => {
+  const servesLargePreviews = async (count: number) => {
     const f = await fixture([]);
     seedWork(f.dataDir, f.agent.id, count);
     const stateDir = path.join(f.dataDir, "earn", f.agent.id);
@@ -342,7 +342,11 @@ describe("bounded evidence and offline upgrades", () => {
       owner.close();
       await server.close();
     }
-  }, 30_000);
+  };
+  it("serves 50 large escaped multi-byte seller previews over the socket", () => servesLargePreviews(50), 30_000);
+  // The 200 case builds, saves, serves and reopens 200 records of about 54 KB of escaped text each: 7 s alone, and
+  // more than 30 s in a full suite run on a loaded machine. The test checks sizes and truncation, not time.
+  it("serves 200 large escaped multi-byte seller previews over the socket", () => servesLargePreviews(200), 180_000);
 
   it("bounds wallet work caches by bytes and count while retaining pending review metadata", async () => {
     const f = await fixture([]);

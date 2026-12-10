@@ -14,11 +14,23 @@ afterEach(async () => {
   world = undefined;
 });
 
-async function advance(w: World, ms: number) {
+/**
+ * Fake time moves in 1 s steps. A pass reads in real time, and under load its calls can take far more than the 3 ms
+ * beat: the fake clock then ran on while the pass was still reading, so calls fell seconds after the pass began and
+ * the clock sample went older than 1 s. With `calls`, the fake clock holds after a step until the calls have been
+ * still for 3 beats of 5 ms, so a pass lives inside the fake second it began in, however slow the machine is.
+ */
+async function advance(w: World, ms: number, calls?: () => number) {
   for (let left = ms; left > 0; left -= 1_000) {
     w.sandbox.advanceClock(1);
     await vi.advanceTimersByTimeAsync(Math.min(1_000, left));
     await new Promise<void>(resolve => realTimeout(resolve, 3));
+    if (calls === undefined) continue;
+    for (let still = 0, seen = calls(); still < 3;) {
+      await new Promise<void>(resolve => realTimeout(resolve, 5));
+      const now = calls();
+      if (now === seen) still += 1; else { still = 0; seen = now; }
+    }
   }
 }
 
@@ -67,7 +79,7 @@ export async function frozenCalls(minutes: number, stacks = false, withFiles = f
   connection.calls.length = 0;
   log.length = 0;
   const t0 = Date.now();
-  await advance(world, minutes * 60_000);
+  await advance(world, minutes * 60_000, () => connection.calls.length);
   return { events, count: connection.calls.length, byMethod: connection.calls.reduce<Record<string, number>>((m, c) => (m[c.method] = (m[c.method] ?? 0) + 1, m), {}), log, t0, job };
 }
 

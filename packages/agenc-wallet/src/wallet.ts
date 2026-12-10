@@ -93,6 +93,19 @@ import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
 import { RpcBusyError } from "./rpc-limit.js";
+
+/**
+ * True when the limiter's own error is the error or sits in its cause chain. On the wallet's chain it arrives wrapped
+ * in WalletError("NETWORK") (chain.ts network()), so the top error alone is not enough.
+ */
+function isRpcBusy(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 6; depth += 1) {
+    if (current instanceof RpcBusyError || current.name === "RpcBusyError") return true;
+    current = current.cause;
+  }
+  return false;
+}
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import { formatMoney } from "./client/format.js";
 import { MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
@@ -3731,7 +3744,11 @@ export class AgencWallet {
         } catch (error) {
           if (before.phase === "cleared" && error instanceof WalletError && error.code !== "NETWORK") this.#failJob(jobId, error.message);
           this.#log(`job ${jobId} ${before.phase}: ${describeError(error)}`);
-          this.#jobFailedAt.set(jobId, { at: this.#now(), tries: (this.#jobFailedAt.get(jobId)?.tries ?? 0) + 1 });
+          // A pass counts the wait from its own start (jobServed), as the next pass does: a step that fails after a
+          // timeout must not push the retry past the pass that comes one idle pace later.
+          const served = protectFiles ? this.#jobServed.get(jobId) : undefined;
+          const failedNow = this.#now();
+          this.#jobFailedAt.set(jobId, { at: served !== undefined && served <= failedNow ? served : failedNow, tries: (this.#jobFailedAt.get(jobId)?.tries ?? 0) + 1 });
           return;
         }
         // Only a step of the pass itself (it protects the delivery) ends the retries: a read the app asked for does not.
@@ -9628,34 +9645,40 @@ export class AgencWallet {
   }
 
   #tickOnly = false;
-  /** A full pass asked during a pass for some jobs: it follows at once. `periodic` is false when anyone asked it explicitly. */
-  /** Set by an answered probe: the pass it starts does not hold jobs back for their retry wait. */
-  #ignoreRetryWait = false;
-  #fullAfter: { periodic: boolean; done: Promise<void>; settle: (result: Promise<void>) => void } | null = null;
+  /**
+   * A full pass asked during a pass follows it at once. `periodic` is false when anyone asked it explicitly.
+   * `ignoreRetryWait` is true when an answered probe asked it: that pass holds no job back for its retry wait. The
+   * choice travels with the pass (here and in #tick's argument), not in a field another pass could take.
+   */
+  #fullAfter: { periodic: boolean; ignoreRetryWait: boolean; done: Promise<void>; settle: (result: Promise<void>) => void } | null = null;
 
-  #tick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
+  #tick(periodic: boolean, only?: ReadonlySet<string>, ignoreRetryWait = false): Promise<void> {
     if (this.#closed) return Promise.resolve();
     if (this.#ticking !== null) {
       // A full pass that falls due while a pass for some jobs runs follows it at once, not at the next pace, and the
       // answer to whoever asked comes after that full pass.
-      if (!only && this.#tickOnly) {
+      // A pass already running may have skipped the job for its retry wait, so an answered probe queues its own pass too.
+      if (!only && (this.#tickOnly || ignoreRetryWait)) {
         if (this.#fullAfter === null) {
           let settle!: (result: Promise<void>) => void;
           const done = new Promise<void>((resolve, reject) => { settle = result => result.then(resolve, reject); });
-          this.#fullAfter = { periodic, done, settle };
-        } else this.#fullAfter.periodic = this.#fullAfter.periodic && periodic;
+          this.#fullAfter = { periodic, ignoreRetryWait, done, settle };
+        } else {
+          this.#fullAfter.periodic = this.#fullAfter.periodic && periodic;
+          this.#fullAfter.ignoreRetryWait = this.#fullAfter.ignoreRetryWait || ignoreRetryWait;
+        }
         return this.#fullAfter.done;
       }
       return this.#ticking;
     }
     this.#tickOnly = only !== undefined;
-    this.#ticking = this.#runTick(periodic, only).finally(() => {
+    this.#ticking = this.#runTick(periodic, only, ignoreRetryWait).finally(() => {
       this.#ticking = null;
       this.#tickOnly = false;
       const follow = this.#fullAfter;
       if (follow !== null) {
         this.#fullAfter = null;
-        follow.settle(this.#tick(follow.periodic));
+        follow.settle(this.#tick(follow.periodic, undefined, follow.ignoreRetryWait));
       }
     });
     return this.#ticking;
@@ -9666,10 +9689,8 @@ export class AgencWallet {
    * leaves the earn steps, the frozen-work watch, the deposit and refill reads, recovery and offers to the next
    * idle pass.
    */
-  async #runTick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
-    // The pass that follows an answered probe reads every job, whatever its retry wait.
-    const ignoreRetryWait = this.#ignoreRetryWait;
-    this.#ignoreRetryWait = false;
+  async #runTick(periodic: boolean, only?: ReadonlySet<string>, ignoreRetryWait = false): Promise<void> {
+    // `ignoreRetryWait`: the pass an answered probe asked reads every job, whatever its retry wait.
     // A pass may register an agent: what overviews kept about registrations ends here.
     this.#registrations.clear();
     const startedAt = this.#now();
@@ -9957,12 +9978,10 @@ export class AgencWallet {
           void this.#chain.clusterTime().then(() => {
             if (this.#closed || this.#polls.backingOff()) return;
             lastTickAt = Date.now();
-            this.#ignoreRetryWait = true;
-            void this.#tick(true);
+            void this.#tick(true, undefined, true);
           }, (error: unknown) => {
             // The limiter's own pause fails the call unsent: that is no probe, the next one may go at the next check.
-            const name = (error as { name?: string } | null)?.name;
-            if (error instanceof RpcBusyError || name === "RpcBusyError") lastProbeAt = previous;
+            if (isRpcBusy(error)) lastProbeAt = previous;
           }).finally(() => { probing = false; });
         }
       }

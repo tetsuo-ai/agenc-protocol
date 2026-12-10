@@ -12,11 +12,23 @@ afterEach(async () => {
   world = undefined;
 });
 
-async function advance(w: World, ms: number) {
+/**
+ * Fake time moves in 1 s steps. A pass reads in real time, and under load its calls can take far more than the 3 ms
+ * beat: the fake clock then ran on while the pass was still reading, so calls fell seconds after the pass began and
+ * the clock sample went older than 1 s. With `calls`, the fake clock holds after a step until the calls have been
+ * still for 3 beats of 5 ms, so a pass lives inside the fake second it began in, however slow the machine is.
+ */
+async function advance(w: World, ms: number, calls?: () => number) {
   for (let left = ms; left > 0; left -= 1_000) {
     w.sandbox.advanceClock(1);
     await vi.advanceTimersByTimeAsync(Math.min(1_000, left));
     await new Promise<void>(resolve => realTimeout(resolve, 3));
+    if (calls === undefined) continue;
+    for (let still = 0, seen = calls(); still < 3;) {
+      await new Promise<void>(resolve => realTimeout(resolve, 5));
+      const now = calls();
+      if (now === seen) still += 1; else { still = 0; seen = now; }
+    }
   }
 }
 
@@ -49,7 +61,7 @@ export async function frozenJobsCalls(jobs: number, minutes: number) {
   await advance(world, 60_000);
   for (let seen = -1; seen !== connection.calls.length;) { seen = connection.calls.length; await new Promise<void>(r => realTimeout(r, 150)); }
   connection.calls.length = 0;
-  await advance(world, minutes * 60_000);
+  await advance(world, minutes * 60_000, () => connection.calls.length);
   const byMethod = connection.calls.reduce<Record<string, number>>((m, c) => (m[c.method] = (m[c.method] ?? 0) + 1, m), {});
   return { count: connection.calls.length, byMethod, ids };
 }
@@ -77,8 +89,11 @@ it("a provider dispute on one of three turned-down jobs is seen by the next pass
   await w.sandbox.disputeTurnDown({ task: held.task as never, providerAgent: held.provider as never });
   w.sandbox.advanceClock(300);
   await vi.advanceTimersByTimeAsync(300_000);
-  await new Promise<void>(resolve => realTimeout(resolve, 50));
-  const rows = (await w.wallet.listJobs({ role: "buying" }, true)) as unknown as Array<{ id: string; turnDown?: { disputed?: boolean } }>;
+  // The pass reads in real time: wait for it (up to 30 s) instead of a fixed 50 ms that a loaded machine overruns.
+  type Row = { id: string; turnDown?: { disputed?: boolean } };
+  const list = async () => (await w.wallet.listJobs({ role: "buying" }, true)) as unknown as Row[];
+  for (let waited = 0; waited < 30_000 && !(await list()).find(j => j.id === r.ids[1])?.turnDown?.disputed; waited += 50) await new Promise<void>(resolve => realTimeout(resolve, 50));
+  const rows = await list();
   expect(rows.find(j => j.id === r.ids[1])?.turnDown?.disputed).toBe(true);
   expect(rows.find(j => j.id === r.ids[0])?.turnDown?.disputed).toBe(false);
 }, 600_000);
