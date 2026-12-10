@@ -64,6 +64,8 @@ export interface RawAccount {
 }
 
 export interface Chain {
+  /** The calls this connection handed out since the last summary (the wallet logs them every 10 minutes). */
+  rpcCalls?: import("./rpc-limit.js").RpcCallLog;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
   accountChanges?(account: Address, before?: string, until?: string): Promise<ChangePage>;
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
@@ -272,6 +274,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       return await limit.run(() => {
         assertRpcAdmission(config);
         handed = true;
+        limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
         return base(config);
       }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
@@ -339,6 +342,8 @@ export interface RpcChainOptions {
   minRequestGapMs?: number;
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
   limit?: RpcLimit;
+  /** Told of every refusal (429 or 503, with its Retry-After) and every answer: how the wallet's housekeeping learns to wait. Ignored when `limit` is given. */
+  polls?: { noteRefusal(retryAfterMs: number | null): void; noteAnswer(sentAt?: number): void };
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
@@ -386,7 +391,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     throw new WalletError("BAD_REQUEST", "The network address is not a valid URL.");
   }
   // One limit for every call on this connection, sends and their checks included.
-  const limit = options.limit ?? new RpcLimit(rpcLimitFor(host, options.minRequestGapMs));
+  const limit = options.limit ?? new RpcLimit({
+    ...rpcLimitFor(host, options.minRequestGapMs),
+    ...(options.polls ? { onRefusal: (retryAfterMs) => options.polls!.noteRefusal(retryAfterMs), onAnswer: (sentAt) => options.polls!.noteAnswer(sentAt) } : {}),
+  });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
   const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit, unsent);
@@ -506,6 +514,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     listingSendOutcome,
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
     network: options.network,
+    rpcCalls: limit.calls,
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
     clientFor(signer, sendOptions) {

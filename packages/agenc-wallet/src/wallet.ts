@@ -1,3 +1,5 @@
+import { PollPolicy, type PollSettings } from "./poll-policy.js";
+import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimActivity } from "./update-handover.js";
@@ -86,8 +88,11 @@ import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
+import { unreadableDeliveryWords } from "./client/types.js";
+import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
+import { RpcBusyError } from "./rpc-limit.js";
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import { formatMoney } from "./client/format.js";
 import { MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
@@ -376,13 +381,21 @@ const OFFLINE_BALANCE_CACHE_MS = 4_000;
 const DISPLAY_RATE_TTL_MS = 5 * 60_000;
 /** An agent's marketplace record, as the overview shows it, is kept this long. */
 const REGISTRATION_CACHE_MS = 5 * 60_000;
-/** Housekeeping reads the history again at least this often even when no balance changed. */
-const HISTORY_RECHECK_MS = 30 * 60_000;
+/** A fresh overview keeps a registration read less than this long ago (focus flicker was 4 reads each time). */
+const FRESH_REGISTRATION_MIN_MS = 30_000;
 /** The fast check of an open job slows down while nothing changes: first gap, last gap. */
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const FAST_CHECK_IDLE_MAX_MS = 30_000;
 /** Within this time of a review deadline the check keeps its 5 s pace. */
 const FAST_CHECK_DEADLINE_MS = 15 * 60_000;
+/** While someone looks, the cards waiting for the person are read from the chain at most this often. */
+const QUOTE_REFRESH_LOOKING_MS = 60_000;
+/** The clock's account: read with the cards, one call. */
+const CLOCK_SYSVAR = address("SysvarC1ock11111111111111111111111111111111");
+/** Overview events reach listeners at most this often (a trailing one follows). */
+const OVERVIEW_EVENT_GAP_MS = 2_000;
+/** The wallet logs how many calls it made to the connection this often. */
+const RPC_SUMMARY_MS = 10 * 60_000;
 /**
  * How long after a job gives money back to the main balance a read of that
  * balance may still be from before: a connection can lag a little. Only a
@@ -405,10 +418,14 @@ const RECORD_WAIT_MS = 4_000;
  * no turn-down, change request, dispute or payment could be confirmed from Market (0.1.22 K).
  */
 const REVIEW_TERMS_MS = 40_000;
+/** The record's history read: room for the pages and receipts of readReviewHistory (review-history.ts) plus the queue. */
+const REVIEW_HISTORY_MS = 9_000;
 /** How long the marketplace's fee rate is used before it is read again. */
 const FEE_RATE_TTL_MS = 10 * 60_000;
 /** After the fee rate could not be read, how long before it is tried again. */
 const FEE_RATE_RETRY_MS = 60_000;
+/** A paying wallet that has no marketplace record yet: its first-record cost is read again after this long (was 60 s). */
+const RECORD_COST_TTL_MS = 5 * 60_000;
 /** The marketplace's catalog hides a service priced below this. */
 const MIN_OFFER_PRICE_LAMPORTS = 1_000n;
 /** How long an agent gets to deliver a job hired from its own service. */
@@ -436,6 +453,8 @@ const OFFER_CHECK_RETRY_MS = 60_000;
  */
 const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
+/** A failing step is not tried again once the review end and this much time have passed (by the chain's clock). */
+const FAILED_STEP_GRACE_MS = 10 * 60_000;
 /**
  * Time an automatic "Ask for changes" needs before the review deadline. A buyer decision carries the newest
  * confirmed blockhash with its whole life (`reviewBlockhash`: 150 blocks, about 30 s measured on mainnet in December
@@ -475,7 +494,7 @@ function landingWindow() {
  * idle), or one that was asleep for a while, still sends it with far more than the landing margin left, and that a
  * send that fails is tried again on later passes before the deadline.
  */
-const UNREAD_CHANGE_BEFORE_SECS = 2 * 60 * 60;
+const UNREAD_CHANGE_BEFORE_SECS = CHANGE_REQUEST_WITHIN_MS / 1000;
 /**
  * How often a send for an unreadable delivery that did not go (the money, the costs or the note host not there just
  * now) is tried again: each try reads the decision's costs, about 13 Solana calls, and housekeeping looks every minute.
@@ -502,6 +521,8 @@ const UNREAD_CHANGE_WORDS = Object.freeze({
 const requiredFileDeadline = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
 });
+
+
 const OFFER_GATE_READ_MS = 10_000;
 const OFFER_MODERATORS_TTL_MS = 60_000;
 /** Steps one housekeeping pass may take for one offer (create, update, switch, check). */
@@ -620,6 +641,10 @@ export interface WalletConfig {
    * made there, so whatever keeps other programs away from the wallet's socket keeps them away from these too.
    */
   privateSocketDir?: string;
+  /** How fast housekeeping may poll, as the host passes it (`polls.set`). Default: the built-in pace. */
+  polls?: PollPolicy;
+  /** Reads shared by everyone, from AgenC's storefront (shared-reads.ts). Without it every read goes to the chain. */
+  shared?: SharedReads;
 }
 
 interface BalanceSnapshot {
@@ -829,6 +854,17 @@ export class AgencWallet {
   readonly #unreadChangeTried = new Map<string, number>();
   /** When (chain time) this wallet first saw a delivery it could not read (its job, hash and round). */
   readonly #unreadSince = new Map<string, number>();
+  /** The wallet's own clock (unix ms) when an unread delivery's settle time ends, per attempt (set when the change-request check waits for it). */
+  readonly #unreadWakeAt = new Map<string, number>();
+  /** When each job last had its own pass started (unix ms): a moment it must act at counts once a pass starts after it. */
+  readonly #jobServed = new Map<string, number>();
+  /**
+   * When a step for a job last ended with an error (unix ms) and how many in a row: the job is due again 1, 2, 4 ...
+   * wakes later (at most the idle pace). A step that goes through clears it.
+   */
+  readonly #jobFailedAt = new Map<string, { at: number; tries: number }>();
+  /** Per job: the delivery (its fingerprint) and the wallet-clock moments of its change-request check, kept without a readability record. */
+  readonly #unreadMoments = new Map<string, { hash: string; wake?: number; tried?: number }>();
   readonly #panelQuotes = new Map<string, { job: JobRecord; approval: ApprovalRecord }>();
   readonly #jobCalls = new Map<string, { fingerprint: string; run: Promise<unknown> }>();
   readonly #now: () => number;
@@ -843,9 +879,15 @@ export class AgencWallet {
     string,
     { reviewDeadlineAt: number; attemptAt: number | null; turnDown: JobRecord["turnDown"] }
   >();
-  #timer: ReturnType<typeof setInterval> | null = null;
+  #timer: ReturnType<typeof setTimeout> | null = null;
+  #unwatchPolls: (() => void) | null = null;
   /** Quick reads of a fresh safety check between housekeeping passes. */
   #checkTimer: ReturnType<typeof setInterval> | null = null;
+  #summaryTimer: ReturnType<typeof setInterval> | null = null;
+  #overviewAt = Number.NEGATIVE_INFINITY;
+  #overviewTrailing: ReturnType<typeof setTimeout> | null = null;
+  /** Per job: the readability state and warning last announced, so a look that finds the same says nothing. */
+  readonly #readAnnounced = new Map<string, string>();
   /** When the fast reads last read each service's check result, and any at all (wallet clock). */
   readonly #gateReadAt = new Map<string, number>();
   #lastGateReadAt = Number.NEGATIVE_INFINITY;
@@ -890,6 +932,7 @@ export class AgencWallet {
   /** The marketplace's fee rate in basis points, as last read (null: it could not be). */
   #currentSolUsd: number | null = null;
   #feeRate: { at: number; bps: number | null } | null = null;
+  readonly #polls: PollPolicy;
 
   private constructor(
     config: WalletConfig,
@@ -909,6 +952,7 @@ export class AgencWallet {
     this.#claimActivity = watch?.activity;
     this.#restoreClaims = watch?.consentGranted;
     this.#now = config.now ?? Date.now;
+    this.#polls = config.polls ?? new PollPolicy(this.#now);
     this.#log = config.log ?? (() => {});
     this.#discovery = new ServiceDiscovery({
       rate: () => this.#displayRate(), listServices: (filters) => this.#services.listServices(filters),
@@ -937,7 +981,7 @@ export class AgencWallet {
       chain: this.#chain,
       services: config.services,
       // The wallet's own RoomWork gives a private job's room B's scoped session and the durable resume.
-      options: { ...(config.earn ?? { executor: null }),
+      options: { looking: () => this.#polls.settings.looking, ...(config.shared && { sharedProbe: () => config.shared!.enabled ? config.shared!.probe() : undefined }), ...(config.earn ?? { executor: null }),
         assertNewClaimsOpen: (agentId: string) => {
           if (this.#agentRecord(agentId).earn.pendingEnable) throw new Error("An earning change is pending.");
           config.earn?.assertNewClaimsOpen?.(agentId);
@@ -1033,6 +1077,22 @@ export class AgencWallet {
   }
 
   #emit(event: WalletEvent): void {
+    if (event.type === "overview") {
+      // At most one overview event per OVERVIEW_EVENT_GAP_MS: the first goes at once, the rest become one trailing event.
+      const now = Date.now();
+      const wait = this.#overviewAt + OVERVIEW_EVENT_GAP_MS - now;
+      if (wait > 0) {
+        if (this.#overviewTrailing === null && !this.#closed) {
+          this.#overviewTrailing = setTimeout(() => {
+            this.#overviewTrailing = null;
+            if (!this.#closed) this.#emit({ type: "overview" });
+          }, wait);
+          this.#overviewTrailing.unref?.();
+        }
+        return;
+      }
+      this.#overviewAt = now;
+    }
     for (const listener of this.#listeners) {
       try {
         listener(event);
@@ -1183,13 +1243,15 @@ export class AgencWallet {
   /**
    * The rate for figures the panel only shows beside amounts (overview, job and
    * activity lists): kept for DISPLAY_RATE_TTL_MS, one read for callers asking
-   * together. It never feeds a quote, a limit or a signed amount: those use
-   * #displayRate or #freshRate, which are unchanged.
+   * together. It is the only reader that may take the storefront price. It never
+   * feeds a quote, a limit or a signed amount: those use #displayRate or
+   * #freshRate, which read the chain price. A storefront value is not stored.
    */
   async #panelRate(): Promise<number | null> {
     const kept = this.#displayRateKept;
     if (kept !== null && kept.value !== null && this.#now() - kept.at >= 0 && this.#now() - kept.at < DISPLAY_RATE_TTL_MS) return kept.value;
-    const value = await this.#displayRate();
+    const shown = await listingRequest(() => this.#config.prices.solUsd({ display: true })).catch(() => null);
+    const value = shown !== null && Number.isFinite(shown) && shown > 0 ? shown : await this.#displayRate();
     this.#displayRateKept = { at: this.#now(), value };
     return value;
   }
@@ -1231,11 +1293,24 @@ export class AgencWallet {
     ];
   }
 
-  async #readBalances(force = false): Promise<BalanceSnapshot> {
+  #balancesReading: Promise<BalanceSnapshot> | null = null;
+
+  /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
+  #readBalances(force = false): Promise<BalanceSnapshot> {
     if (!force && this.#balances !== null &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
-      return this.#balances;
+      return Promise.resolve(this.#balances);
     }
+    // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
+    if (!force && this.#balancesReading !== null) return this.#balancesReading;
+    const reading = this.#readBalancesNow().finally(() => {
+      if (this.#balancesReading === reading) this.#balancesReading = null;
+    });
+    this.#balancesReading = reading;
+    return reading;
+  }
+
+  async #readBalancesNow(): Promise<BalanceSnapshot> {
     const wallets = this.#walletIds();
     try {
       const amounts = await this.#chain.getBalances(wallets.map((wallet) => wallet.address));
@@ -1352,6 +1427,8 @@ export class AgencWallet {
 
   #dropBalances(): void {
     this.#registrations.clear();
+    // A read under way may have looked before the change: the next caller reads again.
+    this.#balancesReading = null;
     if (this.#balances !== null) this.#balances = { ...this.#balances, at: 0 };
   }
 
@@ -1586,14 +1663,20 @@ export class AgencWallet {
   async #registrationFacts(agent: AgentRecord): Promise<RegistrationFacts | null> {
     const kept = this.#registrations.get(agent.id);
     if (kept !== undefined && this.#now() - kept.at >= 0 && this.#now() - kept.at < REGISTRATION_CACHE_MS) return kept.facts;
-    const found = await this.#earn.registration(agent.id).catch(() => null);
-    if (found === null) return null;
+    const found = await this.#earn.registration(agent.id).catch(() => undefined);
+    // A read that failed is not kept. An agent that is not on the marketplace is kept as such until a pass starts,
+    // a fresh overview asks, or its balance changes:, where it used to be read again by every overview.
+    if (found === undefined) return null;
+    if (found === null) {
+      this.#registrations.set(agent.id, { at: this.#now(), facts: null });
+      return null;
+    }
     const facts = registrationFacts(found.account);
     // Shown by the overview only. A retirement reads the record itself.
     this.#registrations.set(agent.id, { at: this.#now(), facts });
     return facts;
   }
-  readonly #registrations = new Map<string, { at: number; facts: RegistrationFacts }>();
+  readonly #registrations = new Map<string, { at: number; facts: RegistrationFacts | null }>();
 
   #ratingCostLamports: bigint | null = null;
 
@@ -1653,6 +1736,7 @@ export class AgencWallet {
       ratingCostLamports: await this.#ratingCost(),
       changesCanBeSent: this.#services.postChangeRequest !== undefined,
       firstRecordCostLamports: await this.#firstRecordCost(job),
+      turnDownUnreadable: this.#store.state.turnDownUnreadable !== false,
     });
     if (job.role === "buying" && job.outcome === "paid" && job.task && job.listing) {
       const buyer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
@@ -1715,7 +1799,7 @@ export class AgencWallet {
         : (this.#store.state.agents[job.agentId]?.address as Address | undefined);
     if (payer === undefined) return null;
     const cached = this.#recordCosts.get(payer);
-    if (cached !== undefined && (cached.lamports === 0n || this.#now() - cached.at < 60_000)) {
+    if (cached !== undefined && (cached.lamports === 0n || this.#now() - cached.at < RECORD_COST_TTL_MS)) {
       return cached.lamports;
     }
     const pending = this.#recordCostReads.get(payer);
@@ -1745,7 +1829,7 @@ export class AgencWallet {
    */
   async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
     const fresh = options.fresh === true;
-    if (fresh) this.#registrations.clear();
+    if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     const [balances, rate] = await Promise.all([this.#readBalances(fresh), this.#panelRate()]);
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
@@ -3489,7 +3573,7 @@ export class AgencWallet {
     return job.payer === "main" ? MAIN_KEY : `wallet:${job.agentId}`;
   }
 
-  #patchJob(jobId: string, patch: (job: JobRecord, draft: WalletState) => void): void {
+  #patchJob(jobId: string, patch: (job: JobRecord, draft: WalletState) => void, announce = true): void {
     this.#store.update((draft) => {
       const job = draft.jobs[jobId];
       if (job === undefined) return;
@@ -3497,7 +3581,7 @@ export class AgencWallet {
       finishChildReserve(draft, job);
       job.updatedAt = this.#now();
     });
-    this.#emit({ type: "job", jobId });
+    if (announce) this.#emit({ type: "job", jobId });
   }
 
   #failJob(jobId: string, message: string): void {
@@ -3579,6 +3663,15 @@ export class AgencWallet {
         try { await this.#adoptRestoredFunding(jobId); }
         catch (error) { this.#log(`job ${jobId} restored funding: ${describeError(error)}`); return; }
       }
+      // A step that failed before is not tried again once the chain's clock is past the review end and 10 minutes: the
+      // review counts as over, as when a step succeeds.
+      const deadline = this.#store.state.jobs[jobId]?.reviewDeadlineAt;
+      if (this.#jobFailedAt.has(jobId) && this.#store.state.jobs[jobId]?.chainStatus === "pending_validation" && typeof deadline === "number" && this.#now() >= deadline * 1000 + FAILED_STEP_GRACE_MS &&
+          await this.#reviewIsOver(jobId, deadline + FAILED_STEP_GRACE_MS / 1000).catch(() => false)) {
+        this.#reviewEnded.set(jobId, deadline);
+        this.#jobFailedAt.delete(jobId);
+        return;
+      }
       for (let step = 0; step < 6; step += 1) {
         const before = this.#store.state.jobs[jobId];
         if (before === undefined || before.role !== "buying") return;
@@ -3609,14 +3702,17 @@ export class AgencWallet {
             if (before.phase === "hiring" && before.hireAttemptAt !== null) {
               await this.#reconcileCreation(before, () => this.#childLanded(before), "order");
             }
+            if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
           }
           if (before.terms?.contest && (before.phase === "done" || (!fundContest && before.phase === "hired"))) {
             await this.#refreshContest(before);
+            if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
           }
           if (before.terms?.contest && !fundContest && ["cleared", "hiring"].includes(before.phase)) {
             if (before.phase === "hiring" && before.hireAttemptAt !== null) await this.#stepSendRequest(before, true);
+            if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
           }
           if (before.phase === "cleared" || before.phase === "hiring" || before.phase === "hired") {
@@ -3635,8 +3731,11 @@ export class AgencWallet {
         } catch (error) {
           if (before.phase === "cleared" && error instanceof WalletError && error.code !== "NETWORK") this.#failJob(jobId, error.message);
           this.#log(`job ${jobId} ${before.phase}: ${describeError(error)}`);
+          this.#jobFailedAt.set(jobId, { at: this.#now(), tries: (this.#jobFailedAt.get(jobId)?.tries ?? 0) + 1 });
           return;
         }
+        // Only a step of the pass itself (it protects the delivery) ends the retries: a read the app asked for does not.
+        if (protectFiles) this.#jobFailedAt.delete(jobId);
         const after = this.#store.state.jobs[jobId];
         if (after === undefined || after.phase === before.phase) return;
       }
@@ -4384,7 +4483,9 @@ export class AgencWallet {
     // again when a request changes hands.
     let knownRecorded = job.providerRecorded;
     let read = await tracking?.read;
-    let seen = await inspectJob(this.#chain, task, provider, read);
+    // A pass shares one clock sample for every turned-down job it reads.
+    const sharedClock = tracking && (async () => (await tracking.clock()).seconds);
+    let seen = await inspectJob(this.#chain, task, provider, read, sharedClock);
     if (seen === null) return;
 
     if (job.terms?.contest) {
@@ -4449,6 +4550,7 @@ export class AgencWallet {
     }
     if (protectFiles && await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen)) return;
     await this.#refreshDelivery(this.#jobRecord(job.id));
+    if (protectFiles && !observed && await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen)) return;
     if (protectFiles && !observed && await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
 
     if (seen.status === "completed") {
@@ -4599,6 +4701,10 @@ export class AgencWallet {
             seen.submission !== null
           ? seen.submission.reviewDeadlineAt
           : null;
+    // Is a review time over by the chain's clock? The housekeeping pace relaxes only then.
+    if (seen.status === "pending_validation" && seen.submission?.status === SubmissionStatus.Submitted) {
+      await this.#reviewIsOver(job.id, seen.submission.reviewDeadlineAt, clockForTracking);
+    } else this.#reviewEnded.delete(job.id);
     const turnDown = turnDownRecord(seen.turnDown);
     const changed =
       job.chainStatus !== seen.status ||
@@ -4734,6 +4840,156 @@ export class AgencWallet {
     }
   }
 
+  /** Turn down deliveries that cannot be read, by itself: the setting in Settings > Market (on unless turned off). */
+  turnDownUnreadableSetting(set?: boolean, isOwner = true): { on: boolean } {
+    if (set !== undefined) {
+      if (!isOwner) throw new WalletError("NOT_ALLOWED", "This setting is the owner's.");
+      this.#store.update(state => { state.turnDownUnreadable = set; });
+      // A delivery that waits on this setting is looked at again by the next wake, not by the next idle pass.
+      this.#jobServed.clear();
+      this.#log(`delivery readability: turning down deliveries that cannot be read is ${set ? "on" : "off"}`);
+      this.#emit({ type: "overview" });
+    }
+    return { on: this.#store.state.turnDownUnreadable !== false };
+  }
+
+  #autoTurnDownOn(): boolean {
+    return this.#store.state.turnDownUnreadable !== false;
+  }
+
+  readonly #readDecisionLogged = new Map<string, string>();
+
+  /** One line in the local log for each decision about a delivery's readability, said once while its reason stays. */
+  #logReadDecision(jobId: string, decision: string, why: string) {
+    if (this.#readDecisionLogged.get(jobId) === decision + why) return;
+    this.#readDecisionLogged.set(jobId, decision + why);
+    this.#log(`job ${jobId} delivery readability: ${decision}: ${why}`);
+  }
+
+  /**
+   * 0.1.29: tell the person at once when a delivery on a job they posted cannot be read, look again (after 10
+   * minutes, an hour, then every hour) until it can or the job is settled, and, with the setting on, turn it down
+   * by itself near the end of its review time (`autoTurnDownGate`). The turn-down is the Market card's own: the same
+   * send, with a note of its own. It runs here, in the wallet's tracking pass, so it works with the window closed.
+   * Returns true when it turned the delivery down.
+   */
+  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>): Promise<boolean> {
+    const submission = seen?.submission;
+    const probe = this.#services.probeDelivery;
+    if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
+        submission?.status !== SubmissionStatus.Submitted || !probe || privateRequirementFromSpec(job.jobSpec) ||
+        job.deliveryPointer?.hash !== submission.proofHashHex) return false;
+    const key = `${submission.proofHashHex}:${submission.submissionCount}`;
+    let watch = job.deliveryRead?.key === key ? job.deliveryRead : newWatch(key);
+    const save = (next: ReadWatch) => {
+      watch = next;
+      // The watch is bookkeeping: a look that finds nothing new tells nobody (the caller announces a change).
+      this.#patchJob(job.id, entry => { entry.deliveryRead = next; }, false);
+    };
+    const look = async (): Promise<ReadCheck> => {
+      const at = this.#now();
+      const chainAt = await this.#chain.clusterTime().then(seconds => seconds * 1000, () => undefined);
+      const stamp = { at, ...(chainAt !== undefined && { chainAt }) };
+      // A delivery this wallet already read and checked needs no second look.
+      if (job.result?.verified && job.result.hash === submission.proofHashHex) return { ...stamp, state: "readable", reason: "the delivery was read" };
+      const answer = await probe.call(this.#services, { proofHashHex: submission.proofHashHex, resultData: submission.resultData })
+        .catch(() => ({ state: "unknown" as const, reason: "the look failed" }));
+      return { ...stamp, ...answer };
+    };
+    const deadlineMs = submission.reviewDeadlineAt * 1000;
+    // A pass can start a few ms before the look time (the look time is a little after the last pass start): 5 s of slack.
+    if (this.#now() >= watch.nextAt - 5_000) {
+      const check = await look();
+      const before = watch.checks.at(-1)?.state;
+      let next = recordCheck(watch, check);
+      // A delivery that can be read again is warned about afresh if it stops being readable.
+      if (check.state === "readable") { const { warnedAt: _warned, ...rest } = next; next = rest; }
+      const warn = check.state === "unreadable" && next.warnedAt === undefined;
+      if (warn) next = { ...next, warnedAt: check.at };
+      save(next);
+      this.#log(`job ${job.id} delivery read check ${next.checks.length}: ${check.state} (${check.reason})`);
+      if (warn) {
+        this.#patchJob(job.id, (entry, state) => {
+          this.#note(state, { kind: "note", text: unreadableDeliveryWords(deadlineMs), agentId: entry.agentId || null, jobId: job.id });
+        }, false);
+      }
+      // Say something only when the state or the warning changed since the last thing said about this job.
+      const announced = `${check.state}|${next.warnedAt ?? ""}`;
+      if (this.#readAnnounced.get(job.id) !== announced) {
+        this.#readAnnounced.set(job.id, announced);
+        if (warn) this.#emit({ type: "activity" });
+        this.#emit({ type: "job", jobId: job.id });
+      }
+    }
+
+    const last = watch.checks.at(-1);
+    if (last?.state !== "unreadable" || watch.everReadable) return false;
+    const gateEnabled = () => this.#autoTurnDownOn();
+    let chainNow = 0;
+    const gateAt = async () => {
+      chainNow = (await this.#chain.clusterTime()) * 1000;
+      return autoTurnDownGate({ watch, enabled: gateEnabled(), windowEndsAt: deadlineMs, now: chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
+    };
+    let gate = await gateAt();
+    if (!gate.ok) {
+      this.#logReadDecision(job.id, "kept", gate.why);
+      return false;
+    }
+    // Do not send twice in a row when a send did not go: try again after a while, and on every pass at the very end.
+    const tried = watch.triedAt;
+    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return false;
+    // One more look right before the send: only a definite no turns it down, and a readable one never is.
+    const final = await look();
+    // The gate below reads the setting again, after the look: turned off while it ran, nothing goes.
+    save(recordCheck(watch, final));
+    this.#log(`job ${job.id} delivery read check ${watch.checks.length} before turning down: ${final.state} (${final.reason})`);
+    gate = await gateAt();
+    if (!gate.ok) {
+      this.#logReadDecision(job.id, "kept", gate.why);
+      return false;
+    }
+    save({ ...watch, triedAt: this.#now() });
+    const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
+    if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
+        quote.reviewEndsAt !== deadlineMs || !quote.actions.includes("reject")) {
+      this.#logReadDecision(job.id, "kept", "the delivery or its review time changed, or it cannot be turned down now");
+      return false;
+    }
+    this.#log(`job ${job.id} delivery readability: turning it down: ${gate.why}`);
+    const landing = landingWindow();
+    // Right before the transaction is handed over, after the quote, the payer's queue and the note's upload (a
+    // delivery published meanwhile is still seen): the clock first, then the setting, then the delivery. A look that
+    // is not a definite no, or a gate that no longer holds, sends nothing.
+    const checkBeforeSend = async () => {
+      const left = deadlineMs / 1000 - await this.#chain.clusterTime();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) throw new WalletError("NOT_ALLOWED", "Too little time remains to turn this down.");
+      landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
+      if (!this.#autoTurnDownOn()) throw new WalletError("NOT_ALLOWED", "Turning down deliveries that cannot be read was turned off.");
+      const again = await look();
+      save(recordCheck(watch, again));
+      this.#log(`job ${job.id} delivery read check ${watch.checks.length} at the send: ${again.state} (${again.reason})`);
+      const stillOk = autoTurnDownGate({ watch, enabled: this.#autoTurnDownOn(), windowEndsAt: deadlineMs,
+        now: again.chainAt ?? chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
+      if (!stillOk.ok) throw new WalletError("NOT_ALLOWED", `The delivery may be readable now (${stillOk.why}).`);
+    };
+    try {
+      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] }, true,
+        { beforeSend: checkBeforeSend, abandon: landing.signal });
+    } catch (error) {
+      this.#log(`job ${job.id} delivery readability: the turn-down was not sent: ${describeError(error)}`);
+      return false;
+    } finally {
+      landing.close();
+    }
+    this.#patchJob(job.id, (entry, state) => {
+      if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "turned_down", why: gate.why };
+      this.#note(state, { kind: "note", text: "This delivery could not be read, so it was turned down by itself before it was paid.", agentId: entry.agentId || null, jobId: job.id });
+    });
+    this.#logReadDecision(job.id, "turned down", gate.why);
+    await this.#afterReview(job.id, job.task, "reject");
+    return true;
+  }
+
   /**
    * 0.1.23 safety net, beside the required-file one above: a delivery that still cannot be read when its review time
    * is near its end (never published where deliveries are read from, or not what its provider recorded) is sent back
@@ -4759,10 +5015,17 @@ export class AgencWallet {
     if (!this.#unreadSince.has(attempt)) this.#unreadSince.set(attempt, now);
     const left = deadline - now;
     if (left > UNREAD_CHANGE_BEFORE_SECS || left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
-    if (now - since < UNREAD_SETTLE_SECS && left > UNREAD_SETTLE_SECS + REQUIRED_FILE_LANDING_MARGIN_SECS) return false;
+    if (now - since < UNREAD_SETTLE_SECS && left > UNREAD_SETTLE_SECS + REQUIRED_FILE_LANDING_MARGIN_SECS) {
+      // Wait out the settle time: the job is due again when it ends (on the wallet's clock, as the chain's clock measured it).
+      const wake = this.#now() + (UNREAD_SETTLE_SECS - (now - since)) * 1000 + 1_000;
+      this.#unreadWakeAt.set(attempt, wake);
+      this.#unreadMoments.set(job.id, { ...this.#unreadMomentsOf(job.id, submission.proofHashHex), wake });
+      return false;
+    }
     const tried = this.#unreadChangeTried.get(attempt);
     if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && left > UNREAD_LAST_TRIES_SECS) return false;
     this.#unreadChangeTried.set(attempt, this.#now());
+    this.#unreadMoments.set(job.id, { ...this.#unreadMomentsOf(job.id, submission.proofHashHex), tried: this.#now() });
     const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
     if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
         quote.reviewEndsAt !== deadline * 1000 || !quote.actions.includes("change") || !this.#services.postChangeRequest) return false;
@@ -4800,6 +5063,20 @@ export class AgencWallet {
     }
   }
 
+  /** Jobs whose review time the chain's own clock shows as over: the review deadline (seconds) that was seen to be past. */
+  readonly #reviewEnded = new Map<string, number>();
+
+  /**
+   * Whether the review time of a delivery still waiting for review is over, by the chain's clock (the wallet's own
+   * clock can be off). Asked only when the wallet's clock says it is over. Remembered for the housekeeping rule.
+   */
+  async #reviewIsOver(jobId: string, deadlineSecs: number, clock: () => Promise<TrackingClock> = () => this.#readTrackingClock()): Promise<boolean> {
+    if (deadlineSecs * 1000 > this.#now()) { this.#reviewEnded.delete(jobId); return false; }
+    const over = await clock().then(sample => sample.seconds >= deadlineSecs, () => false);
+    if (over) this.#reviewEnded.set(jobId, deadlineSecs); else this.#reviewEnded.delete(jobId);
+    return over;
+  }
+
   /** Per open job: what was seen last time, how many reads in a row saw the same, and when to read next. */
   readonly #deliveryWatch = new Map<string, { local: string; seen: string; same: number; nextAt: number }>();
 
@@ -4813,16 +5090,29 @@ export class AgencWallet {
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
           this.#locks.has(`job:${job.id}`)) continue;
+      // Changes asked and nothing delivered since: back in progress with no review time. There is no delivery to
+      // protect. The pass sees a new one (the first-sight rule in `#timeCritical`) and the check starts again when it
+      // has patched the job to pending validation.
+      if (job.changesRequested === true && job.chainStatus === "in_progress" && job.reviewDeadlineAt === null) continue;
+      // A turned-down job on hold has no delivery left to protect: its dispute window, a dispute and the expiry settle
+      // are seen by the pass (`#stepTrack`). Reading it here as well cost seven calls after every pass.
+      if (job.chainStatus === "reject_frozen") continue;
       live.add(job.id);
       // Nothing changed here or on the chain at the last reads: wait longer
       // (5 s, 10 s, 20 s, 30 s). A change of the job's own record, or of what
       // the chain showed, brings back the 5 s check at once.
       const watch = this.#deliveryWatch.get(job.id);
       if (watch !== undefined && watch.local === this.#deliveryLocalKey(job) && this.#now() >= 0 && this.#now() < watch.nextAt) continue;
+      let firstLook = false;
       this.#backgroundWork(this.#lock(`job:${job.id}`, async () => {
         const current = this.#jobRecord(job.id);
         const agreement = await this.#reviewOutputAgreement(current, privateRequirementFromSpec(current.jobSpec));
-        if (!agreement?.requiredFiles.length) return;
+        if (!agreement?.requiredFiles.length) {
+          // Nothing to protect: look again only when the job's own record changes (not every 5 s, which opened the
+          // staging journal of each private job over and over).
+          this.#deliveryWatch.set(job.id, { local: this.#deliveryLocalKey(current), seen: "", same: 0, nextAt: this.#now() + this.#polls.idleTickMs() });
+          return;
+        }
         const task = current.task as Address;
         let provider = this.#provider(current);
         let seen = await inspectJob(this.#chain, task, provider);
@@ -4853,13 +5143,40 @@ export class AgencWallet {
         await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen);
         const before = this.#deliveryWatch.get(job.id);
         const same = before !== undefined && before.seen === seenKey ? before.same + 1 : 0;
-        // A review time running out is never waited on slowly.
-        const deadlineSoon = typeof submission?.reviewDeadlineAt === "number" && submission.reviewDeadlineAt * 1000 - this.#now() < FAST_CHECK_DEADLINE_MS;
-        const gap = deadlineSoon ? FAST_CHECK_IDLE_MIN_MS : Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same);
+        // A review time running out is never waited on slowly. Only a delivery still waiting for review has one: a
+        // past deadline, a turned-down job on hold, a job with changes asked and a settled job go at the server pace.
+        const waiting = seen?.status === "pending_validation" && submission?.status === SubmissionStatus.Submitted && typeof submission.reviewDeadlineAt === "number";
+        const over = waiting && await this.#reviewIsOver(job.id, submission!.reviewDeadlineAt);
+        if (!waiting) this.#reviewEnded.delete(job.id);
+        const reviewLeft = waiting && !over ? submission!.reviewDeadlineAt * 1000 - this.#now() : null;
+        const deadlineSoon = reviewLeft !== null && reviewLeft < FAST_CHECK_DEADLINE_MS;
+        // Far from a deadline the check follows the server's pace (the housekeeping pace, the idle one while nobody
+        // looks), but never sleeps past the moment the deadline comes within FAST_CHECK_DEADLINE_MS.
+        let gap = FAST_CHECK_IDLE_MIN_MS;
+        if (!deadlineSoon) {
+          // A job nobody has delivered to has nothing on screen to keep fresh: it is looked at on the idle pace, and
+          // the first-sight limit below still holds. Only a delivery waiting for review follows the looking pace.
+          const floor = this.#polls.settings.looking && reviewLeft !== null ? this.#polls.busyTickMs() : this.#polls.idleTickMs();
+          gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), floor);
+          if (reviewLeft !== null) {
+            gap = Math.max(FAST_CHECK_IDLE_MIN_MS, Math.min(gap, reviewLeft - FAST_CHECK_DEADLINE_MS));
+          } else if (reviewLeft === null && (seen === null || seen.status === "open" || seen.status === "in_progress")) {
+            // Not delivered yet, or changes asked and nothing new: a delivery with a short review time must still be seen early enough to protect.
+            gap = Math.max(Math.min(FAST_CHECK_IDLE_MAX_MS, FAST_CHECK_IDLE_MIN_MS * 2 ** same), Math.min(gap, this.#firstSightMs(current)));
+          }
+        }
         this.#deliveryWatch.set(job.id, { local: this.#deliveryLocalKey(this.#jobRecord(job.id)), seen: seenKey, same, nextAt: this.#now() + gap });
+        // A delivery the wallet sees here for the first time gets its first readability look now, not at a later
+        // tick (which may be an idle pass away, or not allowed at all).
+        const recorded = this.#jobRecord(job.id);
+        firstLook = same === 0 && reviewLeft !== null && !!provider && !!this.#services.probeDelivery && !privateRequirementFromSpec(recorded.jobSpec) &&
+          recorded.deliveryRead?.key !== `${submission!.proofHashHex}:${submission!.submissionCount}`;
+      }).then(() => {
+        if (firstLook && !this.#closed) return this.#advance(job.id, false, false, undefined, true);
       }).catch(error => this.#log(`job ${job.id} required-file check: ${describeError(error)}`)));
     }
     for (const id of this.#deliveryWatch.keys()) if (!live.has(id)) this.#deliveryWatch.delete(id);
+    for (const id of this.#reviewEnded.keys()) if (!this.#store.state.jobs[id]) this.#reviewEnded.delete(id);
   }
 
   async #refreshContest(job: JobRecord) {
@@ -5595,6 +5912,7 @@ export class AgencWallet {
       isOwner,
       ratingCostLamports: await this.#ratingCost(),
       changesCanBeSent: this.#services.postChangeRequest !== undefined,
+      turnDownUnreadable: this.#store.state.turnDownUnreadable !== false,
     };
     // A panel reads its jobs here only: each says what a first turn-down or
     // cancel costs, as one job's own view does.
@@ -6116,7 +6434,7 @@ export class AgencWallet {
     const termsWait = () => termsBy === null ? undefined : Math.max(1_000, termsBy - Date.now());
     const [terms, history] = await Promise.all([
       reviewRead(this.#quoteReview(job, provider, rate), termsWait()),
-      options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), 6000),
+      options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), REVIEW_HISTORY_MS),
     ]);
     const quote = terms?.quote ?? null;
     const missing = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId), termsWait()) : undefined;
@@ -6277,7 +6595,9 @@ export class AgencWallet {
     work: (payer: KeyPairSigner) => Promise<void>,
     /** The person approved this exact delivery and price: that yes covers the charge above the day's amount, once. */
     ownerYes = false,
-    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
+    automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal },
+    /** A last check before the transaction is handed over, and a signal that gives it up (the wallet's own turn-down). */
+    guard?: { beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
     const jobId = job.id;
     const cost = BigInt((action === "reject" ? quote.rejectionTotal : action === "dispute" ? quote.disputeTotal : quote.fee).lamports);
     const payer = await this.#payerSigner(job);
@@ -6343,8 +6663,8 @@ export class AgencWallet {
           signal: AbortSignal.timeout(60_000),
           // An automatic change request not handed to the network before its landing time runs out is given up
           // (0.1.24). One handed over in time is confirmed as any other send (review of 0.1.24).
-          ...(automaticChange?.abandon && { admission: automaticChange.abandon }),
-          ...(automaticChange && { beforeSend: automaticChange.beforeSend }),
+          ...((guard ?? automaticChange)?.abandon && { admission: (guard ?? automaticChange)!.abandon! }),
+          ...((guard ?? automaticChange) && { beforeSend: (guard ?? automaticChange)!.beforeSend }),
           sending: receipt => {
             checkRoom();
             this.#store.update(state => {
@@ -6430,7 +6750,18 @@ export class AgencWallet {
     const initial = this.#reviewJob(jobId);
     if (!initial.task || !input) throw new WalletError("BAD_REQUEST", "Choose a delivery to review.");
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
-    await this.#lock(`job:${jobId}`, async () => {
+    await this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, isOwner));
+    await this.#afterReview(jobId, initial.task, review.action);
+    return this.getJob(jobId, true);
+  }
+
+  /**
+   * The send of a reviewed decision. The person's confirmation and the wallet's own turn-down of a delivery that
+   * cannot be read both come here: one code path. The caller holds the job's lock.
+   */
+  async #sendReview(jobId: string, review: ReviewConfirmation & { note: string; attachments: ReviewAttachment[] }, isOwner: boolean,
+    guard?: { beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
+    try {
       await this.#reconcileReview(jobId);
       const job = this.#reviewJob(jobId);
       const quote = await this.#checkReview(job, review, review.action);
@@ -6476,10 +6807,13 @@ export class AgencWallet {
             break;
           }
         }
-      }, isOwner);
-    }).catch(cause => { throw this.#reviewError(jobId, review.quoteId, review.action, cause); });
-    if (review.action === "reject" || review.action === "dispute") {
-      await this.#watchFrozenWork(initial.task as Address).catch(error => {
+      }, isOwner, undefined, guard);
+    } catch (cause) { throw this.#reviewError(jobId, review.quoteId, review.action, cause); }
+  }
+
+  async #afterReview(jobId: string, task: string | null, action: ReviewAction): Promise<void> {
+    if (action === "reject" || action === "dispute") {
+      await this.#watchFrozenWork(task as Address).catch(error => {
         this.#log(`turned-down work check: ${describeError(error)}`);
       });
     }
@@ -6487,7 +6821,6 @@ export class AgencWallet {
     this.#emit({ type: "job", jobId });
     this.#emit({ type: "activity" });
     this.#emit({ type: "overview" });
-    return this.getJob(jobId, true);
   }
 
   /** The name of the person's own agent registered at this marketplace address, or null for someone else's. */
@@ -6521,7 +6854,9 @@ export class AgencWallet {
     if (!prior || createHash("sha256").update(prior).digest("hex") !== hex) await post.call(this.#services, envelope, payer);
     publishing(hex, true);
     await this.#checkReview(job, review, review.action);
-    return { hash, hex, uri: `agenc://artifact/sha256/${hex}` };
+    // The address a reviewer can open: where the note was just published and read back. A network with no
+    // public store keeps its own address form.
+    return { hash, hex, uri: `${this.#services.fileLinkPrefix ?? "agenc://artifact/sha256/"}${hex}` };
   }
 
   /** Send a delivery back with a note saying what to change. */
@@ -6990,8 +7325,13 @@ export class AgencWallet {
     return [...this.#workQuotes.values()].map(({ quote }) => structuredClone(quote));
   }
 
+  /**
+   * The cards waiting for the person. The chain is read at most once a minute while someone looks and once per
+   * idle pass while nobody does; in between it answers from the last read. A person's own action (`quoteWork`,
+   * `decideWork`) reads first, and an expired card is dropped at once.
+   */
   async readPendingWork() {
-    await this.#refreshWorkQuotes();
+    await this.#refreshWorkQuotes(false);
     return this.pendingWork();
   }
 
@@ -7036,18 +7376,47 @@ export class AgencWallet {
     }
   }
 
-  #refreshWorkQuotes(): Promise<void> {
+  /** When the cards were last read from the chain (unix ms). */
+  #quoteRefreshAt = 0;
+
+  /** How long the last read of the cards stands: a minute while someone looks, the idle pace otherwise. */
+  #quoteRefreshGapMs(): number {
+    return this.#polls.settings.looking ? QUOTE_REFRESH_LOOKING_MS : this.#polls.idleTickMs();
+  }
+
+  /**
+   * Read the cards against the chain. `force` is for a person's own action (`quoteWork`); the passes, the 5 s timer and
+   * the list read only when the last read is older than `#quoteRefreshGapMs`.
+   */
+  #refreshWorkQuotes(force = true): Promise<void> {
     if (this.#closed || !this.#workQuotes.size) return Promise.resolve();
+    // A read time in the future (the clock was set back) counts as stale.
+    const age = this.#now() - this.#quoteRefreshAt;
+    if (this.#workQuoteCheck === null && !force && age >= 0 && age < this.#quoteRefreshGapMs() - 1_000) return Promise.resolve();
+    if (this.#workQuoteCheck === null) this.#quoteRefreshAt = this.#now();
     this.#workQuoteCheck ??= this.#checkPendingWorkQuotes().finally(() => { this.#workQuoteCheck = null; });
     return this.#workQuoteCheck;
   }
 
   async #checkPendingWorkQuotes() {
     const entries = [...this.#workQuotes];
-    const [now, read] = await Promise.all([
-      this.#chain.clusterTime().catch(() => null),
-      observeAccounts(this.#chain, entries.flatMap(([, entry]) => [workAddress(entry.quote.job.task), entry.claim])),
-    ]);
+    // One read: the clock and every card's task and claim together (getMultipleAccounts). When it fails, the clock
+    // and the accounts are read apart as before.
+    const keys = [...new Set(entries.flatMap(([, entry]) => [workAddress(entry.quote.job.task), entry.claim]))];
+    let now: number | null = null;
+    let read: Chain["readRawAccount"] | undefined;
+    const batch = keys.length < 100 ? await this.#chain.readRawAccounts([CLOCK_SYSVAR, ...keys]).catch(() => null) : null;
+    const clock = batch?.length === keys.length + 1 ? batch[0] : null;
+    if (batch !== null && clock && clock.data.length >= 40) {
+      now = Number(Buffer.from(clock.data).readBigInt64LE(32));
+      const accounts = new Map(keys.map((key, index) => [key, batch[index + 1]!]));
+      read = async key => accounts.has(key) ? accounts.get(key)! : this.#chain.readRawAccount(key);
+    } else {
+      [now, read] = await Promise.all([
+        this.#chain.clusterTime().catch(() => null),
+        observeAccounts(this.#chain, keys),
+      ]);
+    }
     await Promise.all(entries.map(async ([id, entry]) => {
       const problem = now === null ? undefined : await this.#workQuoteProblem(entry, now, read).catch(() => undefined);
       if (this.#workQuotes.get(id) === entry && (problem || entry.deadline <= monotonicMs())) {
@@ -7116,6 +7485,7 @@ export class AgencWallet {
       if (this.#workQuotes.size >= 24 || pendingBytes > MAX_FRAME_BYTES - 4096) throw new WalletError("NOT_ALLOWED", "Too many job requests are waiting.");
       this.#workQuotes.set(quote.id, { quote, prices, terms, deadline, generation, taskGeneration: job.taskGeneration,
         claim: job.claimAccount, claimedAt: "claimedAt" in job ? job.claimedAt : null, quotedAtChain: chainNow });
+      this.#quoteRefreshAt = this.#now();
       this.#emit({ type: "approval", approvalId: quote.id });
       this.#emit({ type: "overview" });
       return structuredClone(quote);
@@ -7984,6 +8354,8 @@ export class AgencWallet {
   }
 
   #onEarnNotice(agentId: string, notice: EarnNotice): void {
+    // The worker registers before it starts to watch, and says so: what an overview kept about its record ends.
+    if (notice.type === "state") this.#registrations.delete(agentId);
     if (notice.type === "attempt-ended") {
       // A chosen step that did not go through: its next quote says so, and the job is read again (0.1.23).
       this.#noteChosenTry(agentId, notice.task, notice.action, notice.outcome);
@@ -9255,28 +9627,65 @@ export class AgencWallet {
     return { seconds, readAt: this.#now() };
   }
 
-  #tick(periodic: boolean): Promise<void> {
+  #tickOnly = false;
+  /** A full pass asked during a pass for some jobs: it follows at once. `periodic` is false when anyone asked it explicitly. */
+  /** Set by an answered probe: the pass it starts does not hold jobs back for their retry wait. */
+  #ignoreRetryWait = false;
+  #fullAfter: { periodic: boolean; done: Promise<void>; settle: (result: Promise<void>) => void } | null = null;
+
+  #tick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
     if (this.#closed) return Promise.resolve();
-    if (this.#ticking !== null) return this.#ticking;
-    this.#ticking = this.#runTick(periodic).finally(() => {
+    if (this.#ticking !== null) {
+      // A full pass that falls due while a pass for some jobs runs follows it at once, not at the next pace, and the
+      // answer to whoever asked comes after that full pass.
+      if (!only && this.#tickOnly) {
+        if (this.#fullAfter === null) {
+          let settle!: (result: Promise<void>) => void;
+          const done = new Promise<void>((resolve, reject) => { settle = result => result.then(resolve, reject); });
+          this.#fullAfter = { periodic, done, settle };
+        } else this.#fullAfter.periodic = this.#fullAfter.periodic && periodic;
+        return this.#fullAfter.done;
+      }
+      return this.#ticking;
+    }
+    this.#tickOnly = only !== undefined;
+    this.#ticking = this.#runTick(periodic, only).finally(() => {
       this.#ticking = null;
+      this.#tickOnly = false;
+      const follow = this.#fullAfter;
+      if (follow !== null) {
+        this.#fullAfter = null;
+        follow.settle(this.#tick(follow.periodic));
+      }
     });
     return this.#ticking;
   }
 
-  async #runTick(periodic: boolean): Promise<void> {
-    await this.#refreshWorkQuotes();
+  /**
+   * One pass. With `only` (the jobs that have something due, nothing else busy) the pass advances just those jobs and
+   * leaves the earn steps, the frozen-work watch, the deposit and refill reads, recovery and offers to the next
+   * idle pass.
+   */
+  async #runTick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
+    // The pass that follows an answered probe reads every job, whatever its retry wait.
+    const ignoreRetryWait = this.#ignoreRetryWait;
+    this.#ignoreRetryWait = false;
+    // A pass may register an agent: what overviews kept about registrations ends here.
+    this.#registrations.clear();
+    const startedAt = this.#now();
+    // A card past its time is dropped here: it must not keep the busy pace until someone reads the list.
+    if (!only) { this.pendingWork(); await this.#refreshWorkQuotes(!periodic); }
     // A restore waiting for consent pauses only seller work: new claims,
     // Earns and offers. Buying jobs, approvals and notices keep moving.
     const sellerPaused = this.#store.state.businessRecovery?.requiresConsent === true;
     // Before a restored quote can lapse as unspent, ask the chain whether it was funded after the backup.
-    for (const job of Object.values(this.#store.state.jobs).filter(job => job.fundingUnknown)) {
+    for (const job of only ? [] : Object.values(this.#store.state.jobs).filter(job => job.fundingUnknown)) {
       const adopted = await this.#lock(`job:${job.id}`, () => this.#adoptRestoredFunding(job.id))
         .catch(error => { this.#log(`job ${job.id} restored funding: ${describeError(error)}`); return false; });
       if (adopted) await this.#advance(job.id, true);
     }
     const now = this.#now();
-    const lapsed = Object.values(this.#store.state.approvals).filter(
+    const lapsed = only ? [] : Object.values(this.#store.state.approvals).filter(
       (approval) => approval.status === "pending" && approval.expiresAt <= now && !this.#store.state.jobs[approval.jobId]?.fundingUnknown,
     );
     if (lapsed.length > 0) {
@@ -9300,6 +9709,9 @@ export class AgencWallet {
 
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
+        (!only || only.has(job.id)) &&
+        // A job whose last step failed waits for its retry moment in the passes nobody asked for.
+        !(periodic && !only && !ignoreRetryWait && (this.#failedRetryAt(job) ?? 0) > this.#now() + 1_000) &&
         job.role === "buying" &&
         (job.phase === "cleared" ||
           job.phase === "hiring" ||
@@ -9307,6 +9719,7 @@ export class AgencWallet {
           job.phase === "active" ||
           (job.phase === "done" && ((job.terms?.contest && !job.contestScanned) || !job.tidied || (!job.terms?.contest && job.outcome === "paid" && (!job.finalDeliveryChecked || !job.result?.verified))))),
     );
+    for (const job of open) this.#jobServed.set(job.id, startedAt);
     // Reserve the job lanes in this turn. Anything already advancing, or
     // reconciling a child purchase, gets its own reads inside its lane.
     const tracked = new Set(open.filter(job => periodic && job.phase === "active" && job.task !== null &&
@@ -9324,6 +9737,7 @@ export class AgencWallet {
       return clock!;
     } };
     await Promise.all(open.map(job => this.#advance(job.id, false, false, tracked.has(job) ? tracking : undefined, true)));
+    if (only) return;
 
     for (const agent of Object.values(this.#store.state.agents)) {
       if (agent.refills.some(entry => entry.work))
@@ -9391,7 +9805,7 @@ export class AgencWallet {
   /**
    * The housekeeping pass reads an account's history only when a balance has
    * changed since the last pass (one read of all the balances tells), and at
-   * least every HISTORY_RECHECK_MS. Money cannot arrive without changing a
+   * least every `historyRecheckMs` (30 minutes or six history intervals). Money cannot arrive without changing a
    * balance, so nothing is missed: only an idle wallet stops asking.
    */
   async #noticeDepositsIfChanged(): Promise<void> {
@@ -9399,7 +9813,7 @@ export class AgencWallet {
     const balances = await this.#readBalances(true);
     const key = [...balances.values].map(([id, lamports]) => `${id}:${lamports}`).sort().join(",");
     const seen = this.#historySeen;
-    if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < HISTORY_RECHECK_MS &&
+    if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs() &&
         !this.#historyUnfinished()) return;
     await this.#noticeDeposits();
     // A pass that failed throws before this line and is tried again next time.
@@ -9480,29 +9894,243 @@ export class AgencWallet {
     }
   }
 
-  /** Housekeeping every minute while busy, every five while idle. An explicit interval wins. */
+  /**
+   * Housekeeping: a pass every `walletTick` seconds (60 by default) while work is open, every
+   * `history` seconds (300) while idle, as the host's polling policy says (`polls.set`). An explicit
+   * interval wins. After a refusal from the connection the passes nobody asked for wait out its
+   * Retry-After, until an answer to a later call ends it. Open work and the required-file check keep their pace. While the server wants no background polling and nobody looks, only open work goes on.
+   */
   start(intervalMs?: number): void {
     if (this.#timer !== null || this.#closed) return;
     let lastTickAt = Date.now();
     void this.#tick(true);
-    this.#timer = setInterval(() => {
-      const busy = Object.values(this.#store.state.jobs).some((job) =>
-        ["cleared", "hiring", "hired", "active"].includes(job.phase) || (job.phase === "done" && !job.tidied),
-      ) || Object.values(this.#store.state.agents).some((agent) =>
-        this.#earn.state(agent.id).state === "working" ||
-        agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
-      );
-      if (intervalMs === undefined && !busy && Date.now() - lastTickAt < 5 * 60_000) return;
-      lastTickAt = Date.now();
-      void this.#tick(true);
-    }, intervalMs ?? 60_000);
-    this.#timer.unref?.();
+    const busy = (): boolean => this.#timeCritical();
+    const due = (): boolean => {
+      if (intervalMs !== undefined) return true;
+      // Open work keeps its pace in a quiet time: RpcLimit protects the connection, and a deadline must not pass unwatched.
+      if (this.#polls.backingOff() && !busy()) return false;
+      const since = Date.now() - lastTickAt;
+      if (busy()) return since >= this.#polls.busyTickMs() - 1_000;
+      return this.#polls.idlePassAllowed() && since >= this.#polls.idleTickMs() - 1_000;
+    };
+    const arm = (delay: number): void => {
+      if (this.#closed) return;
+      if (this.#timer !== null) clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => {
+        if (due()) {
+          lastTickAt = Date.now();
+          void this.#tick(true);
+        } else {
+          // Not the pace of a full pass, but a job has a moment to act at: a pass for those jobs alone. The pace of
+          // the full passes (lastTickAt) is not touched.
+          const jobs = this.#dueJobs();
+          if (jobs.size > 0) void this.#tick(true, jobs);
+        }
+        arm(intervalMs ?? this.#polls.checkEveryMs());
+      }, delay);
+      this.#timer.unref?.();
+    };
+    arm(intervalMs ?? this.#polls.checkEveryMs());
+    // New settings (the window shown again, a new pace): look again at once, and run a pass that came due meanwhile.
+    let wasLooking = this.#polls.settings.looking;
+    this.#unwatchPolls = this.#polls.onChange(() => {
+      if (this.#closed) return;
+      // Someone looks now: a required-file wait set at the idle pace is over, the check re-arms at the looking pace.
+      const looking = this.#polls.settings.looking;
+      if (looking && !wasLooking) for (const watch of this.#deliveryWatch.values()) watch.nextAt = 0;
+      wasLooking = looking;
+      arm(intervalMs ?? 1_000);
+    });
+    let lastProbeAt = 0;
+    let probing = false;
     this.#checkTimer = setInterval(() => {
-      this.#readFreshChecks();
+      // The required-file check guards a review deadline: it runs in a quiet time too.
+      const quiet = this.#polls.backingOff();
+      // A quiet time does not hide a delivery that can still be protected: one cheap read now and then, so a connection
+      // that works again ends it and the pass that follows sees the (re)delivery in time.
+      if (quiet && !probing && !this.#closed) {
+        const gap = this.#probeGapMs();
+        if (gap !== null && this.#now() - lastProbeAt >= gap - 1_000) {
+          const previous = lastProbeAt;
+          lastProbeAt = this.#now();
+          probing = true;
+          void this.#chain.clusterTime().then(() => {
+            if (this.#closed || this.#polls.backingOff()) return;
+            lastTickAt = Date.now();
+            this.#ignoreRetryWait = true;
+            void this.#tick(true);
+          }, (error: unknown) => {
+            // The limiter's own pause fails the call unsent: that is no probe, the next one may go at the next check.
+            const name = (error as { name?: string } | null)?.name;
+            if (error instanceof RpcBusyError || name === "RpcBusyError") lastProbeAt = previous;
+          }).finally(() => { probing = false; });
+        }
+      }
+      if (!quiet) this.#readFreshChecks();
       this.#checkRequiredDeliveries();
-      void this.#refreshWorkQuotes();
+      // The cards are read once a minute while someone looks and once per idle pace otherwise (`#quoteRefreshGapMs`).
+      if (!quiet) void this.#refreshWorkQuotes(false);
     }, OFFER_CHECK_FAST_MS);
     this.#checkTimer.unref?.();
+    this.#summaryTimer = setInterval(() => this.#logRpcSummary(), RPC_SUMMARY_MS);
+    this.#summaryTimer.unref?.();
+  }
+
+  /**
+   * How often a quiet time (after refusals) still sends one probe read: the shortest of min(idle pace, a sixth of the
+   * review window) over the active buying jobs that can receive a delivery or a resubmission, or have one waiting for
+   * review. Null when there is none.
+   */
+  #probeGapMs(): number | null {
+    let gap: number | null = null;
+    const now = this.#now();
+    for (const job of Object.values(this.#store.state.jobs)) {
+      if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest) continue;
+      let each = this.#polls.idleTickMs();
+      if (job.chainStatus === "pending_validation") {
+        if (typeof job.reviewDeadlineAt === "number" && job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt) continue;
+        each = Math.min(each, this.#firstSightMs(job));
+      } else if (job.chainStatus === "in_progress" || job.chainStatus === "open" || job.chainStatus === null) {
+        // Can still get a delivery: a request nobody took, a hire whose claim no pass has seen, a job in progress.
+        each = Math.min(each, this.#firstSightMs(job));
+      }
+      // Any other active job (turned down and on hold, disputed) is probed at the idle pace.
+      if (gap === null || each < gap) gap = each;
+    }
+    return gap;
+  }
+
+  /** The longest a delivery on this job may go unseen: a sixth of its review time, never under 5 s. */
+  #firstSightMs(job: JobRecord): number {
+    const secs = job.terms?.reviewWindowSecs ?? Number(this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS);
+    return Math.max(FAST_CHECK_IDLE_MIN_MS, secs * 1000 / 6);
+  }
+
+  /** One line in the local log: how many calls went to the connection in the last 10 minutes, by method. */
+  #logRpcSummary(): void {
+    const calls = this.#chain.rpcCalls;
+    if (calls) this.#log(calls.take(RPC_SUMMARY_MS / 60_000));
+  }
+
+  /**
+   * Something that cannot wait for the idle pace: a send in flight, a worker job running, a service being made
+   * ready or checked, a worker quote pending, a funding or settling step, a review deadline within
+   * FAST_CHECK_DEADLINE_MS. Buying jobs that only wait for a review, for hours, are not (their moments are
+   * `#dueJobs`).
+   */
+  #timeCritical(): boolean {
+    const state = this.#store.state;
+    const now = this.#now();
+    if (this.#reviewSending.size > 0) return true;
+    // A card waits for the person: it is read again when they answer, once a minute while someone looks and at the idle
+    // pace otherwise. Only a card that runs out before the next wake keeps the busy pace.
+    if (this.#workQuotes.size > 0) {
+      const soon = monotonicMs() + this.#polls.checkEveryMs();
+      for (const { deadline } of this.#workQuotes.values()) if (deadline <= soon) return true;
+    }
+    if (Object.values(state.reviewIntents ?? {}).some(intent => !intent.confirmed)) return true;
+    for (const job of Object.values(state.jobs)) {
+      if (["cleared", "hiring", "hired"].includes(job.phase) || (job.phase === "done" && !job.tidied)) return true;
+      if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest) continue;
+      if (typeof job.reviewDeadlineAt === "number") {
+        const left = job.reviewDeadlineAt * 1000 - now;
+        // Only a delivery still waiting for review has a deadline that counts. A past deadline, a turned-down job on
+        // hold (reject frozen) and a job with changes asked go at the server pace; a new delivery is seen there.
+        if (job.chainStatus !== "pending_validation" || (left <= 0 && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
+        // Delivered: only the 15 minutes before the review time ends are busy. What the wallet must do before that
+        // (the readability looks, the change request, the turn-down) happens at known moments: `#dueJobs` names them
+        // and a pass for that job alone runs when one has come. The checks that guard a readable delivery (required
+        // files, an unpublished delivery) run on their own timer or at the idle pace, with hours to spare.
+        if (left < FAST_CHECK_DEADLINE_MS) return true;
+      } else if (!this.#polls.idlePassAllowed() || this.#polls.idleTickMs() > this.#firstSightMs(job)) {
+        // Not delivered yet: a delivery is first seen within a sixth of the review time (the idle pace when that is
+        // longer). While the server wants no idle passes, this open job keeps its pass: a delivery must not go unseen.
+        return true;
+      }
+    }
+    return Object.values(state.agents).some((agent) =>
+      this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
+      agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
+    );
+  }
+
+  /** The kept change-request moments of this job's delivery (none for another delivery). */
+  #unreadMomentsOf(jobId: string, hash: string | undefined): { hash: string; wake?: number; tried?: number } {
+    const kept = this.#unreadMoments.get(jobId);
+    return kept !== undefined && kept.hash === hash ? kept : { hash: hash ?? "" };
+  }
+
+  /**
+   * The moments (unix ms) at which the wallet must act on a delivery that waits for review and has not been seen
+   * readable: the readability looks (`nextAt`), the turn-down window (3 h before the end), the change-request window
+   * (2 h before the end), the end of the settle time and the retry of a change request, the retry of a turn-down. The window
+   * edges come with two later copies (30 s, 2 min) so a chain clock a little behind the wallet's does not make the
+   * pass wait for the next idle one. A delivery seen readable once has none: it stays at the idle pace until its
+   * last 15 minutes.
+   */
+  #deliveryMoments(job: JobRecord): number[] {
+    const end = (job.reviewDeadlineAt ?? 0) * 1000;
+    const read = job.deliveryRead;
+    if (read?.everReadable) return [];
+    const moments: number[] = [];
+    for (const edge of [end - AUTO_TURN_DOWN_WITHIN_MS, end - CHANGE_REQUEST_WITHIN_MS]) moments.push(edge, edge + 30_000, edge + 120_000);
+    if (read) {
+      moments.push(read.nextAt);
+      if (read.triedAt !== undefined) moments.push(read.triedAt + UNREAD_CHANGE_RETRY_MS);
+    }
+    // Kept by job and delivery, not by the readability record: a job with no record (no probe, or a first look that
+    // never ran) still gets its settle end and its change-request retry.
+    const kept = this.#unreadMomentsOf(job.id, job.deliveryPointer?.hash);
+    if (kept.wake !== undefined) moments.push(kept.wake);
+    if (kept.tried !== undefined) moments.push(kept.tried + UNREAD_CHANGE_RETRY_MS);
+    // A step that failed is tried again 1, 2, 4 ... wakes later, at most one idle pace, and not after the review end plus 10 minutes.
+    const retryAt = this.#failedRetryAt(job);
+    if (retryAt !== undefined && retryAt <= end + FAILED_STEP_GRACE_MS) moments.push(retryAt);
+    return moments;
+  }
+
+  /**
+   * When a job whose last step failed is tried again: 1, 2, 4 ... wakes after the failure, at most the idle pace (and
+   * at most a sixth of the review time still left, never under one wake). Undefined when the last step did not fail.
+   */
+  #failedRetryAt(job: JobRecord): number | undefined {
+    const failed = this.#jobFailedAt.get(job.id);
+    if (failed === undefined) return undefined;
+    const wake = this.#polls.checkEveryMs();
+    let cap = Math.max(this.#polls.idleTickMs(), wake);
+    const left = typeof job.reviewDeadlineAt === "number" ? job.reviewDeadlineAt * 1000 - this.#now() : 0;
+    if (left > 0) cap = Math.min(cap, Math.max(wake, left / 6));
+    // No review time known yet: a delivery may come any time, so the wait is at most the job's first-sight time.
+    else if (typeof job.reviewDeadlineAt !== "number") cap = Math.min(cap, Math.max(wake, this.#firstSightMs(job)));
+    return failed.at + Math.min(wake * 2 ** Math.min(failed.tries - 1, 20), cap);
+  }
+
+  /** The jobs with a moment that has come since their last pass started. */
+  #dueJobs(): Set<string> {
+    const due = new Set<string>();
+    const now = this.#now();
+    const jobs = this.#store.state.jobs;
+    for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
+    for (const id of this.#jobFailedAt.keys()) if (jobs[id] === undefined) this.#jobFailedAt.delete(id);
+    for (const job of Object.values(jobs)) {
+      if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest || typeof job.reviewDeadlineAt !== "number") continue;
+      if (job.chainStatus !== "pending_validation" || (job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
+      // A clock set back leaves a served time in the future: it counts as never served.
+      let served = this.#jobServed.get(job.id) ?? 0;
+      if (served > now) served = 0;
+      if (this.#deliveryMoments(job).some(at => at > served && at <= now)) due.add(job.id);
+    }
+    return due;
+  }
+
+  /** Take the storefront settings the host passes (Desktop's, from AgenC's policy and the person's switch). */
+  setShared(input: { enabled?: unknown; baseUrl?: unknown }): { enabled: boolean; baseUrl: string } | null {
+    return this.#config.shared?.set(input) ?? null;
+  }
+
+  /** Take the polling settings the host passes (Desktop's, from AgenC's server) and say what holds now. */
+  setPolls(input: Partial<Record<keyof PollSettings, unknown>>): Readonly<PollSettings> {
+    return this.#polls.set(input);
   }
 
   /**
@@ -9585,12 +10213,18 @@ export class AgencWallet {
   }
 
   async #finishClose(): Promise<void> {
-    if (this.#timer !== null) clearInterval(this.#timer);
+    if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
+    this.#unwatchPolls?.();
+    this.#unwatchPolls = null;
     for (const timer of this.#chosenStepTimers.values()) clearTimeout(timer);
     this.#chosenStepTimers.clear();
     if (this.#checkTimer !== null) clearInterval(this.#checkTimer);
     this.#checkTimer = null;
+    if (this.#summaryTimer !== null) clearInterval(this.#summaryTimer);
+    this.#summaryTimer = null;
+    if (this.#overviewTrailing !== null) clearTimeout(this.#overviewTrailing);
+    this.#overviewTrailing = null;
     await this.#earn.stopAll();
     if (this.#ticking !== null) await this.#ticking.catch(() => undefined);
     // Cancellation reaches the transports first. Join their wallet continuations

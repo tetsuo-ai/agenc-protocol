@@ -33,6 +33,11 @@ export interface RpcLimitOptions {
   maxWaitMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** A call was refused (429 or 503); `retryAfterMs` is the Retry-After the answer carried, if any. */
+  onRefusal?: (retryAfterMs: number | null) => void;
+  /** A call got an answer that is not a refusal. */
+  /** `sentAt` is when the answered call was sent. */
+  onAnswer?: (sentAt: number) => void;
 }
 
 /** The connection turned calls away and is having a pause; this call was not sent. */
@@ -74,6 +79,49 @@ export interface RpcLimitCounts {
   pauses: number;
 }
 
+/** What the marketplace's connection counts one call as: a program scan is 5 units, any other call 1. */
+export const RPC_UNITS: Readonly<Record<string, number>> = { getProgramAccounts: 5 };
+
+/**
+ * The calls handed to the connection since the last summary, by method, and the (at most 8) account addresses read
+ * most often. Only method names, addresses and counts: no call contents.
+ */
+export class RpcCallLog {
+  #byMethod = new Map<string, number>();
+  /** Reads by address, for the summary's most-read list. Capped, so a long scan cannot grow it. */
+  #byKey = new Map<string, number>();
+  note(method: string, keys?: unknown): void {
+    this.#byMethod.set(method || "unknown", (this.#byMethod.get(method || "unknown") ?? 0) + 1);
+    // Account reads: the address (getAccountInfo) or each address (getMultipleAccounts). Nothing else is kept.
+    if (method !== "getAccountInfo" && method !== "getMultipleAccounts") return;
+    for (const key of Array.isArray(keys) ? keys : [keys]) {
+      if (typeof key !== "string" || !ADDRESS.test(key)) continue;
+      if (!this.#byKey.has(key) && this.#byKey.size >= KEY_LIMIT) continue;
+      this.#byKey.set(key, (this.#byKey.get(key) ?? 0) + 1);
+    }
+  }
+  /** The summary line for the calls since the last one, and a fresh count. */
+  take(minutes: number): string {
+    let calls = 0;
+    let units = 0;
+    const parts = [...this.#byMethod].sort((a, b) => b[1] - a[1]).map(([method, count]) => {
+      calls += count;
+      units += count * (RPC_UNITS[method] ?? 1);
+      return `${method} ${count}`;
+    });
+    // Only an address read more than once says anything: a burst that repeats.
+    const top = [...this.#byKey].filter(([, count]) => count > 1).sort((a, b) => b[1] - a[1]).slice(0, 8)
+      .map(([key, count]) => `${key} ${count}`);
+    this.#byMethod = new Map();
+    this.#byKey = new Map();
+    return `rpc in the last ${minutes} min: ${calls} calls (${parts.join(", ") || "none"}), units ${units}` +
+      (top.length ? `, most read: ${top.join(", ")}` : "");
+  }
+}
+
+const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const KEY_LIMIT = 500;
+
 export const DEFAULT_PAUSE_MS = 15_000;
 export const DEFAULT_MAX_PAUSE_MS = 120_000;
 export const DEFAULT_MAX_WAIT_MS = 10_000;
@@ -86,6 +134,8 @@ export class RpcLimit {
   readonly #maxWaitMs: number;
   readonly #now: () => number;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #onRefusal: ((retryAfterMs: number | null) => void) | undefined;
+  readonly #onAnswer: ((sentAt: number) => void) | undefined;
   /** Theoretical arrival time of the next call (GCRA): the bucket, as one number. */
   #tat = Number.NEGATIVE_INFINITY;
   #pausedUntil = Number.NEGATIVE_INFINITY;
@@ -94,6 +144,8 @@ export class RpcLimit {
   /** The next pause's length; back to the first after any answer. */
   #nextPauseMs: number;
   readonly counts: RpcLimitCounts = { sent: 0, refused: 0, heldBack: 0, pauses: 0 };
+  /** Calls handed to the connection, by method, for the wallet's periodic summary. */
+  readonly calls = new RpcCallLog();
 
   constructor(options: RpcLimitOptions) {
     this.#interval = Number.isFinite(options.ratePerSecond) && options.ratePerSecond > 0 ? 1000 / options.ratePerSecond : 0;
@@ -104,6 +156,8 @@ export class RpcLimit {
     this.#now = options.now ?? Date.now;
     this.#sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }));
     this.#nextPauseMs = this.#pauseMs;
+    this.#onRefusal = options.onRefusal;
+    this.#onAnswer = options.onAnswer;
   }
 
   /** Until when everything waits after a refusal; in the past when not paused. */
@@ -125,18 +179,22 @@ export class RpcLimit {
     if (idle) this.#idleTurn();
     else await this.#turn(options.signal, options.wait === "always");
     const sequence = ++this.counts.sent;
+    const sentAt = this.#now();
     try {
       const value = await call();
       this.#nextPauseMs = this.#pauseMs;
+      this.#onAnswer?.(sentAt);
       return value;
     } catch (error) {
       const refused = refusedStatus(error);
       if (refused !== null && (refused.status === 429 || refused.status === 503)) {
         this.counts.refused += 1;
         if (!idle) this.#refused(sequence, refused.retryAfterMs);
+        this.#onRefusal?.(refused.retryAfterMs);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
         this.#nextPauseMs = this.#pauseMs;
+        this.#onAnswer?.(sentAt);
       }
       throw error;
     }

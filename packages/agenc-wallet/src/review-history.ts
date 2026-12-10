@@ -185,12 +185,20 @@ export function deliveryNotice(entry: ReviewAnchor): string | undefined {
   return `The buyer reviewed delivery ${intended.submissionCount}. The ${decision} was confirmed. Its affected delivery could not be verified.`;
 }
 
+// These bounds include the wait for a turn on the connection (1.5 calls a second on AgenC's, shared with every other
+// read). 0.1.29 candidate 787a4ebb: with three job cards open the first page and the receipt of a fresh claim waited
+// behind other reads, ran past 1 s and 0.8 s, and the card said "Some review history is unavailable" on every retry.
+// A bound that is too short only turns a slow read into a missing one, so these leave room for the queue.
+export const HISTORY_PAGE_MS = 4000;
+export const HISTORY_RECEIPT_MS = 3000;
+export const HISTORY_BUDGET_MS = 5000;
+
 export async function readReviewHistory(rpc: SettlementHistoryRpc, task: Address, claim: Address,
   cache?: Map<string, readonly ReviewAnchor[]>, cursor?: string, claimDuration?: () => Promise<bigint>): Promise<ReviewHistory> {
   const entries: ReviewAnchor[] = [];
   let before: Signature | undefined = cursor ? toSignature(cursor) : undefined;
   let complete = true;
-  const until = performance.now() + 2200;
+  const until = performance.now() + HISTORY_BUDGET_MS;
   const finish = async (next?: Signature): Promise<ReviewHistory> => {
     await Promise.all(entries.map(async (entry, i) => {
       if (entry.action !== "change" || entry.deadline !== null || !entry.round) return;
@@ -202,7 +210,7 @@ export async function readReviewHistory(rpc: SettlementHistoryRpc, task: Address
   };
   // A normal claim fits on the first page. Bound work for heavily referenced accounts.
   for (let page = 0; page < 8; page++) {
-    const rows = await reviewRead(rpc.getSignaturesForAddress(claim, { limit: 32, commitment: "confirmed", ...(before && { before }) }).send(), 1000);
+    const rows = await reviewRead(rpc.getSignaturesForAddress(claim, { limit: 32, commitment: "confirmed", ...(before && { before }) }).send(), HISTORY_PAGE_MS);
     if (!rows) { complete = false; return finish(); }
     let lastRead: string | undefined;
     for (const row of rows) {
@@ -215,7 +223,7 @@ export async function readReviewHistory(rpc: SettlementHistoryRpc, task: Address
       if (known) { entries.unshift(...known); continue; }
       const tx = await reviewRead(rpc.getTransaction(row.signature, {
         encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0,
-      }).send(), 800) as HistoryTransaction | null;
+      }).send(), HISTORY_RECEIPT_MS) as HistoryTransaction | null;
       if (!tx) { complete = false; continue; }
       if (!tx.meta || tx.meta.err !== null || tx.transaction?.signatures?.[0] !== row.signature ||
           !Array.isArray(tx.transaction.message?.instructions) || !tx.meta.logMessages?.length ||

@@ -870,26 +870,34 @@ export interface JobOnChain {
 }
 
 /** Undefined means the task could not be read, so keep any known turn-down. */
-export async function inspectTurnDown(chain: Chain, task: Address, provider: Address, read?: AccountSnapshotReader) {
+export async function inspectTurnDown(
+  chain: Chain, task: Address, provider: Address, read?: AccountSnapshotReader, clock?: () => Promise<number>,
+) {
   const seen = await facade.readTask(read ?? snapshotReader(chain), task);
   if (seen.kind === "missing") return undefined;
   return seen.kind === "task" && seen.task.status === TaskStatus.RejectFrozen
-    ? readTurnDownOnChain(chain, task, provider) : null;
+    ? readTurnDownOnChain(chain, task, provider, read, clock) : null;
 }
 
-/** Read a turned-down job's turn-down, or null when the job is not frozen. */
+/**
+ * Read a turned-down job's turn-down, or null when the job is not frozen.
+ * `read` and `clock` let a pass that already read the accounts and the clock
+ * for many jobs share them. A decision to send never passes them.
+ */
 export async function readTurnDownOnChain(
   chain: Chain,
   task: Address,
   providerAgent: Address,
+  read?: AccountSnapshotReader,
+  clock?: () => Promise<number>,
 ): Promise<TurnDownOnChain | null> {
-  const turnDown = await facade.readTurnDown(snapshotReader(chain), {
+  const turnDown = await facade.readTurnDown(read ?? snapshotReader(chain), {
     task,
     worker: providerAgent,
   });
   if (turnDown === null) return null;
-  const stage = facade.turnDownStage(turnDown, await chain.clusterTime());
-  const agent = await readAgent(chain, providerAgent);
+  const stage = facade.turnDownStage(turnDown, await (clock ? clock() : chain.clusterTime()));
+  const agent = await readAgent(chain, providerAgent, read);
   return {
     disputable: turnDown.disputable,
     disputeUntil: Number(turnDown.reviewDeadlineAt),
@@ -938,13 +946,32 @@ export async function observeAccounts(chain: Chain, addresses: readonly Address[
 }
 
 export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Address; provider: Address | null }>) {
-  const addresses = await Promise.all(jobs.map(async ({ task, provider }) => {
+  const groups = await Promise.all(jobs.map(async ({ task, provider }) => {
     if (provider === null) return [task];
     const [claim] = await findClaimPda({ task, bidder: provider });
     const [submission] = await findTaskSubmissionPda({ claim });
-    return [task, submission, claim, provider];
+    // The bond address is only used when the job is turned down; it is the one account a frozen job adds.
+    const bond = await facade.findRejectionDisputeBondPda(task);
+    return [task, submission, claim, provider, bond];
   })).catch(() => null);
-  return addresses === null ? undefined : observeAccounts(chain, addresses.flat());
+  if (groups === null) return undefined;
+  // Whole jobs fill each call (at most 100 keys), so one job's accounts come from one slot.
+  const calls: Address[][] = [];
+  let used = new Set<Address>();
+  for (const group of groups) {
+    const fresh = group.filter(key => !used.has(key));
+    if (used.size + fresh.length > 100 && used.size > 0) { calls.push([...used]); used = new Set(); }
+    for (const key of group) used.add(key);
+  }
+  if (used.size > 0) calls.push([...used]);
+  const readers = await Promise.all(calls.map(keys => observeAccounts(chain, keys)));
+  if (calls.length === 1) return readers[0];
+  const covered = new Map<Address, number>();
+  calls.forEach((keys, index) => { for (const key of keys) if (readers[index] !== undefined) covered.set(key, index); });
+  return async (key: Address) => {
+    const index = covered.get(key);
+    return index === undefined ? chain.readRawAccount(key) : readers[index]!(key);
+  };
 }
 
 export async function settledOperatorPayment(chain: Chain, task: Address) {
@@ -977,6 +1004,7 @@ export async function inspectJob(
   task: Address,
   providerAgent: Address | null,
   read?: AccountSnapshotReader,
+  clock?: () => Promise<number>,
 ): Promise<JobOnChain | null> {
   const taskRead = await facade.readTask(read ?? snapshotReader(chain), task);
   if (taskRead.kind === "missing") return null;
@@ -1011,7 +1039,7 @@ export async function inspectJob(
   const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent, read);
   const turnDown =
     status === "reject_frozen" && providerAgent !== null
-      ? await readTurnDownOnChain(chain, task, providerAgent)
+      ? await readTurnDownOnChain(chain, task, providerAgent, read, clock)
       : null;
   return {
     status,

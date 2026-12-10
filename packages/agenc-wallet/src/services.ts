@@ -11,6 +11,7 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
+import { probeCandidates, type ReadState } from "./delivery-readability.js";
 import { createPublicUriFetcher, JobSpecError, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
@@ -232,6 +233,12 @@ export interface MarketServices {
    */
   fetchFile(sha256Hex: string): Promise<Uint8Array | null>;
   fetchReviewEvidence?(uri: string, hash: string): Promise<Uint8Array | null>;
+  /**
+   * Whether a delivery can be read, decided on what each place answered (0.1.29): only a definite answer (404, 410,
+   * an empty body, a fingerprint that does not match) is "unreadable"; a lost connection, a timeout or a 5xx is
+   * "unknown". Absent where there is no delivery store to ask (a practice network).
+   */
+  probeDelivery?(input: { proofHashHex: string; resultData: Uint8Array }): Promise<{ state: ReadState; reason: string }>;
   /** Resolver for `agenc://` job-spec addresses the earn side may meet. */
   resolveAgencUri?: UriFetcher;
   /**
@@ -343,6 +350,8 @@ export interface HostedServicesOptions {
    * deliveries are then shown only when the provider recorded an https link.
    */
   artifactBaseUrl?: string | null;
+  /** Control files per delivery store address; defaults to `FIXED_STORE_OBJECTS` (tests give their own). */
+  fixedStoreObjects?: Readonly<Record<string, readonly string[]>>;
   /**
    * Endpoint that stores a delivery for the earn side (signed upload).
    * Leave unset to deliver by fingerprint only.
@@ -414,6 +423,18 @@ export function artifactUploadMessage(sha256: string, wallet: string, ts: number
   return `agenc.ag artifact upload\nsha256: ${sha256}\nwallet: ${wallet}\nts: ${ts}`;
 }
 
+/**
+ * Three small deliveries that are in the production store today. A wallet that just started has no object of its
+ * own to check the store with, so it asks for these; they must stay in the store (replace a name if one is removed).
+ */
+export const FIXED_STORE_OBJECTS: Readonly<Record<string, readonly string[]>> = {
+  "https://hppmdbethfb8gze5.public.blob.vercel-storage.com": [
+    "4d0cf2451fb9354840a3f2fbff71574986aa92b46d7838128b216155d301a671",
+    "1645eb0827baa100385f5ae60b0cad8d6585a2587661302ac4d19b23ebf635b9",
+    "d67e6f5ab86006c33ab0005ec201ab9aa9b47a0f552350e989295eb18664c4c1",
+  ],
+};
+
 /** Marketplace services backed by the public AgenC endpoints. */
 export function createHostedServices(options: HostedServicesOptions = {}): MarketServices {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -432,6 +453,31 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       : trimBase(options.specUploadUrl ?? `${siteUrl}/api/jobspecs`, "description store");
   const publicFetcher =
     options.publicFetcher ?? createPublicUriFetcher({ maxBytes: MAX_RESULT_BYTES });
+
+  // The control for "the store says not found": one object this wallet put in the delivery store, or read from it
+  // and checked against its fingerprint. A store that answers for that object has not lost its files. (A job
+  // description is not used: it lives at the job-spec address, not in the delivery store.) Kept for this process.
+  let knownInStore: string | null = null;
+  const ownStoreFetcher: UriFetcher = async (uri) => {
+    const bytes = await publicFetcher(uri);
+    const hash = artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/artifacts/`) ? uri.slice(`${artifactBaseUrl}/artifacts/`.length) : "";
+    if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;
+    return bytes;
+  };
+  const storeControl = async (): Promise<boolean> => {
+    if (artifactBaseUrl === null) return false;
+    // An object this process knows is the only control: if it is gone, the answer is no.
+    const names = knownInStore !== null ? [knownInStore] : ((options.fixedStoreObjects ?? FIXED_STORE_OBJECTS)[artifactBaseUrl] ?? []);
+    for (const hash of names) {
+      try {
+        const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${hash}`);
+        if (bytes.length > 0 && sha256Hex(bytes) === hash) return true;
+      } catch {
+        // try the next name
+      }
+    }
+    return false;
+  };
 
   let info: { at: number; moderator: Address } | null = null;
 
@@ -737,6 +783,23 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       );
     },
 
+    async probeDelivery({ proofHashHex, resultData }) {
+      const pointer = decodeResultPointer(resultData);
+      const candidates: string[] = [];
+      if (/^https:\/\//.test(pointer)) candidates.push(pointer);
+      const digest = digestFromPointer(pointer);
+      if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
+        candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
+      }
+      // No place to ask: a delivery that names none, in a network with a store, was published nowhere. Without a store
+      // there is nothing to say either way.
+      const nothingToAsk = artifactBaseUrl === null
+        ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
+        : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
+      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, ownStoreFetcher, nothingToAsk,
+        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`), storeControl);
+    },
+
     async fetchResult({ proofHashHex, resultData, onMiss }) {
       if (!HEX64.test(proofHashHex)) return null;
       const pointer = decodeResultPointer(resultData);
@@ -751,7 +814,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       let why: DeliveryMiss = "unpublished";
       for (const uri of candidates) {
         try {
-          const bytes = await publicFetcher(uri);
+          const bytes = await ownStoreFetcher(uri);
           if (bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === proofHashHex) {
             return { bytes, uri };
           }
@@ -772,7 +835,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     async fetchFile(sha256Hex) {
       if (artifactBaseUrl === null || !HEX64.test(sha256Hex)) return null;
       try {
-        const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
+        const bytes = await ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
         return bytes.length <= MAX_RESULT_BYTES && sha256Hex === createHash("sha256").update(bytes).digest("hex")
           ? bytes
           : null;
@@ -818,6 +881,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (stored?.sha256 !== digest) {
           return new Response(null, { status: 502 });
         }
+        knownInStore = digest;
         // The worker runtime wants exactly `{ "uri": ... }`. The delivery is
         // addressed by its fingerprint; the store keeps it at that address.
         return new Response(

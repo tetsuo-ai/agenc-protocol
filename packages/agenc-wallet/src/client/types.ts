@@ -512,6 +512,24 @@ export interface JobView {
    * Absent when there is no delivery, when it was read, and while it has not been looked for yet.
    */
   deliveryUnread?: DeliveryUnread;
+  /**
+   * What the wallet's looks at a delivery found (0.1.29): "unreadable" when the last look got a definite no (nothing
+   * there, empty, or not its fingerprint), "unknown" when it could not be asked, "readable" when it was read. Absent
+   * until it was looked at, and for a delivery that is not waiting for its buyer.
+   */
+  deliveryRead?: {
+    state: "readable" | "unreadable" | "unknown";
+    checkedAt: number;
+    /** Whether the wallet turns an unreadable delivery down by itself near its review time (the setting). */
+    autoTurnDown: boolean;
+    /**
+     * The setting is on but the review time is too short for the turn-down to open first: if the delivery still
+     * cannot be read, the wallet asks for changes before the time ends. `autoTurnDown` is false then.
+     */
+    asksChanges?: true;
+    /** The wallet turned this delivery down by itself. */
+    turnedDown?: boolean;
+  };
   /** When a delivered job pays out by itself if nobody reviews it. */
   autoApproveAt: number | null;
   /** When a job nobody has started is refunded by itself. */
@@ -817,4 +835,13 @@ export interface WorkerQuote {
    * spent). Absent otherwise.
    */
   lastTry?: "not_landed" | "failed";
+}
+
+const unreadableBefore = new Intl.DateTimeFormat("en-US", {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+
+/** What the person is told when a delivery cannot be read (job card, chat, notification, activity). `deadlineMs` ends its review time. */
+export function unreadableDeliveryWords(deadlineMs: number): string {
+  return `This delivery can't be read. Turn it down before ${unreadableBefore.format(deadlineMs)} or it is paid automatically.`;
 }

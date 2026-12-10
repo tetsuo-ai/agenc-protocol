@@ -1,5 +1,6 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
+import { MAX_KEPT_CHECKS, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
@@ -134,6 +135,17 @@ function buyingTurnDownText(job: JobRecord, now: number, what: "price" | "reward
 }
 
 /** The turn-down of a job "in_review", as the view carries it. */
+/** Whether the automatic turn-down can open before the net asks for changes, for the delivery this job waits on. */
+function turnDownOpensFirst(job: JobRecord): boolean {
+  const checks = job.deliveryRead?.checks ?? [];
+  const first = checks[0];
+  if (first === undefined || job.reviewDeadlineAt === null) return true;
+  // Kept looks are capped: a full list means the delivery has waited a day or more, which is a long window.
+  if (checks.length >= MAX_KEPT_CHECKS) return true;
+  // The review time is the chain's clock: measure from the chain's time of the first look when it was read.
+  return turnDownCanOpenFirst(first.chainAt ?? first.at, job.reviewDeadlineAt * 1000);
+}
+
 function turnDownView(job: JobRecord, usdPerSol: number | null): NonNullable<JobView["turnDown"]> {
   const turnDown = revision9TurnDown(job);
   if (turnDown !== null) {
@@ -322,6 +334,8 @@ export function jobView(
      * Null when not known.
      */
     firstRecordCostLamports?: bigint | null;
+    /** Settings > Market: turn down deliveries that cannot be read, by itself (on unless false). */
+    turnDownUnreadable?: boolean;
   },
 ): JobView {
   const status = jobStatus(job);
@@ -372,6 +386,16 @@ export function jobView(
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
     ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash && { deliveryUnread: job.deliveryMiss.why }),
+    ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
+      deliveryRead: {
+        state: job.deliveryRead.checks.at(-1)!.state,
+        checkedAt: job.deliveryRead.checks.at(-1)!.at,
+        // Only when the turn-down can open before the change request (a short review time asks for changes first).
+        autoTurnDown: context.turnDownUnreadable !== false && turnDownOpensFirst(job),
+        ...(context.turnDownUnreadable !== false && !turnDownOpensFirst(job) && { asksChanges: true as const }),
+        ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
+      },
+    }),
     autoApproveAt:
       !job.terms?.contest && !job.tokenReward && status === "delivered" && job.reviewDeadlineAt !== null ? job.reviewDeadlineAt * 1000 : null,
     autoRefundAt: !job.terms?.contest && status === "waiting" ? job.autoRefundAt : null,

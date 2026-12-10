@@ -29,9 +29,11 @@ import { parseArgs } from "node:util";
 import type { WalletNetwork } from "./client/types.js";
 import { connectWallet } from "./client/socket-client.js";
 import { formatMoney } from "./client/format.js";
+import { PollPolicy } from "./poll-policy.js";
 import { createRpcChain, DEFAULT_RPC_URLS, type Chain } from "./chain.js";
 import { describeError, WalletError } from "./errors.js";
 import { fixedPrice, pythPrice, type PriceSource } from "./pricing.js";
+import { SharedReads, sharedPrice, withSharedRent } from "./shared-reads.js";
 import {
   PRACTICE_OPEN_JOB_REWARD,
   PRACTICE_SERVICES,
@@ -169,6 +171,9 @@ interface ServeTarget {
 async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<OpenService> {
   const { network, dataDir } = target;
   let sandbox: Sandbox | null = null;
+  const polls = new PollPolicy();
+  // Off until Desktop turns it on (shared.set): a wallet service that runs alone never reads the storefront.
+  const shared = new SharedReads({ enabled: false });
   const wallet = await AgencWallet.openConfigured({
     dataDir, unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"), create: !target.background,
   }, async () => {
@@ -185,13 +190,14 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
       services = sandbox.services;
       prices = sandbox.prices;
     } else {
-      chain = createRpcChain({
+      chain = withSharedRent(createRpcChain({
         network,
         rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
+        polls,
         ...(bootstrap.computeUnitPrice !== undefined
           ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }
           : {}),
-      });
+      }), shared);
       services = createHostedServices({
         ...(bootstrap.hosted ?? {}),
         // What providers wrote about their services, once read and checked, is
@@ -200,7 +206,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
         // is down.
         detailsCache: openDetailsCache({ file: path.join(dataDir, "descriptions.json"), log }),
       });
-      prices = network === "mainnet" ? pythPrice(chain) : fixedPrice(0);
+      prices = network === "mainnet" ? sharedPrice(shared, pythPrice(chain)) : fixedPrice(0);
       if (network !== "mainnet") prices = { solUsd: async () => null };
     }
 
@@ -209,6 +215,8 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
       chain,
       services,
       prices,
+      polls,
+      shared,
       earn: withAgentExecutors(earnOptions(bootstrap), bootstrap.earn?.agentExecutors,
         (executor) => earnOptions({ ...bootstrap, earn: { executor: executor as never } }).executor),
       log,

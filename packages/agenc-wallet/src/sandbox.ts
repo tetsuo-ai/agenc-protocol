@@ -953,6 +953,13 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         payerSigner,
       );
     },
+    async probeDelivery({ proofHashHex, resultData }) {
+      const pointed = digestFromPointer(decodeResultPointer(resultData));
+      const bytes = pointed !== null && pointed !== proofHashHex ? undefined : deliveries.get(proofHashHex);
+      return bytes === undefined
+        ? { state: "unreadable" as const, reason: "nothing was published for this delivery" }
+        : { state: "readable" as const, reason: "the delivery was read" };
+    },
     async fetchResult({ proofHashHex, resultData, onMiss }) {
       const pointed = digestFromPointer(decodeResultPointer(resultData));
       const bytes = pointed !== null && pointed !== proofHashHex ? undefined : deliveries.get(proofHashHex);

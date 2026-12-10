@@ -1,0 +1,231 @@
+// 0.1.29: a delivery on a job the person posted that cannot be read is warned about at once, looked at again, and,
+// with the setting on, turned down by itself near the end of its review time, through the same send as the Market
+// card's turn-down. The note of every turn-down is published so a reviewer can read it.
+import { createHash } from "node:crypto";
+import { afterEach, expect, it } from "vitest";
+import type { Address } from "@solana/kit";
+import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from "@tetsuo-ai/marketplace-sdk";
+import { AUTO_TURN_DOWN_NOTE } from "../src/delivery-readability.js";
+import { readProtocolConfig } from "../src/market.js";
+import { unreadableDeliveryWords } from "../src/client/types.js";
+import { eventually, startWorld, type World } from "./harness.js";
+
+let w: World | undefined;
+afterEach(async () => {
+  await w?.wallet.close();
+  w = undefined;
+});
+
+const MIN = 60_000;
+
+/** A request taken by an outside worker that records only its delivery's fingerprint (published later, or never). */
+async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79) {
+  const { wallet, sandbox } = world;
+  const { approval } = await wallet.quotePost({ request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs });
+  const posted = await wallet.decideApproval(approval!.id, true);
+  const task = posted.task as Address;
+  const worker = await sandbox.market.fundedSigner();
+  const agentId = new Uint8Array(32).fill(seed);
+  const { minAgentStake } = await readProtocolConfig(sandbox.chain);
+  const client = sandbox.chain.clientFor(worker);
+  await client.send([await facade.registerAgent({ authority: worker, agentId, capabilities: 1n, endpoint: "https://outside.test", metadataUri: null, stakeAmount: minAgentStake })]);
+  const [workerAgent] = await findAgentPda({ agentId });
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+  await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
+  const couplet = new TextEncoder().encode("The moon leans close to hear the sea\nAnd hums along in silver key");
+  const proof = createHash("sha256").update(couplet).digest();
+  const resultData = new Uint8Array(64);
+  resultData.set(new TextEncoder().encode(proof.toString("hex")));
+  sandbox.advanceClock(60);
+  await client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: proof, resultData })]);
+  const delivered = await eventually(async () => {
+    await wallet.tick();
+    const job = await wallet.getJob(posted.id, true);
+    return job.status === "delivered" ? job : null;
+  });
+  const publish = async () => {
+    const uploader = sandbox.services.resultUploader(worker)!;
+    await uploader.fetch(uploader.url, { method: "POST", body: couplet });
+  };
+  return { delivered, publish, balances: () => Promise.all([wallet.mainAddress, worker.address].map(world.balance)) };
+}
+
+/** Both clocks move: the wallet's own and the chain's. */
+function pass(world: World, minutes: number) {
+  world.clock.now += minutes * MIN;
+  world.sandbox.advanceClock(minutes * 60);
+}
+
+const WORDS = /^This delivery can't be read\. Turn it down before .+ or it is paid automatically\.$/;
+
+it("warns at once when a delivery cannot be read, in the job, the activity and the inbox", async () => {
+  w = await startWorld();
+  const { wallet } = w;
+  const { delivered } = await fingerprintOnly(w, 6 * 3600);
+  await wallet.tick();
+  const job = await wallet.getJob(delivered.id, true);
+  expect(job.deliveryRead).toMatchObject({ state: "unreadable", autoTurnDown: true });
+  const warnings = (await wallet.listActivity()).filter(item => WORDS.test(item.text));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]!.text).toBe(unreadableDeliveryWords(delivered.autoApproveAt!));
+  const inbox = wallet.jobInbox();
+  expect(inbox.actions.map(row => row.event).sort()).toEqual(["review", "unreadable"]);
+  // Said once, however many passes look.
+  await wallet.tick();
+  expect((await wallet.listActivity()).filter(item => WORDS.test(item.text))).toHaveLength(1);
+}, 90_000);
+
+it("says autoTurnDown only when the turn-down can open before the change request; a short review time asks for changes", async () => {
+  w = await startWorld();
+  const { wallet } = w;
+  const { delivered } = await fingerprintOnly(w, 3 * 3600);   // 3 h: the net asks for changes at 2 h, the gate opens after 71 min
+  await wallet.tick();
+  const job = await wallet.getJob(delivered.id, true);
+  expect(job.deliveryRead).toMatchObject({ state: "unreadable", autoTurnDown: false, asksChanges: true });
+  await wallet.close();
+  w = await startWorld();
+  const long = await fingerprintOnly(w, 4 * 3600);            // 4 h: more than 2 h + 71 min
+  await w.wallet.tick();
+  const view = await w.wallet.getJob(long.delivered.id, true);
+  expect(view.deliveryRead).toMatchObject({ autoTurnDown: true });
+  expect(view.deliveryRead?.asksChanges).toBeUndefined();
+});
+
+it("turns an unreadable delivery down by itself: two looks 30 minutes apart, the review time within three hours", async () => {
+  const log: string[] = [];
+  w = await startWorld({ config: { log: line => log.push(line) } });
+  const { wallet, sandbox } = w;
+  const { delivered, balances } = await fingerprintOnly(w, 5 * 3600);
+  await wallet.tick();                 // look 1
+  expect((await wallet.getJob(delivered.id, true)).deliveryRead?.state).toBe("unreadable");
+  pass(w, 11); await wallet.tick();    // look 2, 11 minutes after: too close, and 5 hours are left
+  pass(w, 60); await wallet.tick();    // look 3: far enough from look 1, but the review time ends in more than 3 hours (3 h 49 min)
+  expect((await wallet.getJob(delivered.id, true)).status).toBe("delivered");
+  const before = await balances();
+  pass(w, 60); await wallet.tick();    // look 4: 2 hours 49 minutes left
+  await wallet.tick();
+  const job = await wallet.getJob(delivered.id, true);
+  expect(job).toMatchObject({ status: "in_review", deliveryRead: { turnedDown: true } });
+  expect(job.turnDown).toBeTruthy();
+  expect(await balances()).not.toEqual(before);
+  // The turn-down is the card's: the same record, with the note of its own, published where a reviewer reads it.
+  const record = await wallet.reviewRecord(delivered.id);
+  const turnDown = record.entries.find(entry => entry.action === "reject")!;
+  expect(turnDown.note).toBe(AUTO_TURN_DOWN_NOTE);
+  const published = await sandbox.services.fetchFile(turnDown.hash);
+  expect(new TextDecoder().decode(published!)).toContain(AUTO_TURN_DOWN_NOTE);
+  expect(createHash("sha256").update(published!).digest("hex")).toBe(turnDown.hash);
+  expect(log.some(line => line.includes("turning it down"))).toBe(true);
+  expect(log.filter(line => line.includes("delivery read check")).length).toBeGreaterThanOrEqual(4);
+}, 120_000);
+
+it("does not turn it down by itself with the setting off, and the setting is on until turned off", async () => {
+  w = await startWorld();
+  const { wallet } = w;
+  expect(wallet.turnDownUnreadableSetting()).toEqual({ on: true });
+  expect(wallet.turnDownUnreadableSetting(false)).toEqual({ on: false });
+  const { delivered } = await fingerprintOnly(w, 4 * 3600);
+  await wallet.tick();
+  pass(w, 40); await wallet.tick();
+  pass(w, 60); await wallet.tick();    // 2 hours 19 minutes left, two unreadable looks far apart: only the setting stops it
+  const job = await wallet.getJob(delivered.id, true);
+  expect(job).toMatchObject({ status: "delivered", deliveryRead: { state: "unreadable", autoTurnDown: false } });
+}, 120_000);
+
+it("never turns it down once any look found it readable, and an unknown look is never an unreadable one", async () => {
+  let answer: "readable" | "unreadable" | "unknown" = "readable";
+  w = await startWorld({ services: base => ({ ...base, probeDelivery: async () => ({ state: answer, reason: "test" }) }) });
+  const { wallet } = w;
+  const { delivered } = await fingerprintOnly(w, 5 * 3600);
+  await wallet.tick();                                   // readable
+  expect((await wallet.getJob(delivered.id, true)).deliveryRead?.state).toBe("readable");
+  answer = "unreadable";
+  pass(w, 11); await wallet.tick();
+  pass(w, 60); await wallet.tick();
+  pass(w, 60); await wallet.tick();                      // two unreadable looks far apart, 2 hours 48 minutes left
+  expect((await wallet.getJob(delivered.id, true)).status).toBe("delivered");
+
+  answer = "unknown";
+  const second = await fingerprintOnly(w, 5 * 3600, 80);
+  await wallet.tick();
+  pass(w, 11); await wallet.tick();
+  pass(w, 60); await wallet.tick();
+  pass(w, 60); await wallet.tick();
+  const job = await wallet.getJob(second.delivered.id, true);
+  expect(job).toMatchObject({ status: "delivered", deliveryRead: { state: "unknown" } });
+  // Only the first delivery was ever warned about (when it stopped being readable); the unknown one never was.
+  expect((await wallet.listActivity()).filter(item => WORDS.test(item.text))).toHaveLength(1);
+}, 150_000);
+
+it("looks again after 10 minutes, an hour, then every hour", async () => {
+  let looks = 0;
+  w = await startWorld({ services: base => ({ ...base, probeDelivery: async () => { looks += 1; return { state: "unknown" as const, reason: "test" }; } }) });
+  const { wallet } = w;
+  await fingerprintOnly(w, 24 * 3600);
+  await wallet.tick();
+  const after = [looks];
+  for (const minutes of [5, 6, 49, 10, 60, 60]) { pass(w, minutes); await wallet.tick(); after.push(looks); }
+  // t=0 look 1; t=5 none; t=11 look 2; t=60 none (49 after look 2, an hour is due at 71); t=70 none; t=130 look 3; t=190 look 4
+  expect(after).toEqual([1, 1, 2, 2, 2, 3, 4]);
+}, 120_000);
+
+// Item 8: the note of every turn-down is published before it is sent, so a reviewer can read what the buyer said.
+it("publishes the note of a turn-down the person makes, where its fingerprint reads back as the note", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const { delivered } = await fingerprintOnly(w, 6 * 3600);
+  const note = "It does not rhyme, and the moon is not in it.";
+  await wallet.confirmReview(delivered.id, await wallet.draftReview(delivered.id, "reject", note), true);
+  const record = await wallet.reviewRecord(delivered.id);
+  const turnDown = record.entries.find(entry => entry.action === "reject")!;
+  expect(turnDown.note).toBe(note);
+  const published = await sandbox.services.fetchFile(turnDown.hash);
+  expect(createHash("sha256").update(published!).digest("hex")).toBe(turnDown.hash);
+  expect(JSON.parse(new TextDecoder().decode(published!))).toMatchObject({ role: "buyer", body: note });
+}, 90_000);
+
+/** Two unreadable looks 30+ minutes apart and the review time under 3 hours: the next pass turns it down. */
+async function readyToTurnDown(world: World) {
+  const made = await fingerprintOnly(world, 5 * 3600);
+  await world.wallet.tick();
+  pass(world, 11); await world.wallet.tick();
+  pass(world, 60); await world.wallet.tick();
+  expect((await world.wallet.getJob(made.delivered.id, true)).status).toBe("delivered");
+  pass(world, 60);
+  return made;
+}
+
+it("reads the delivery again at the send: one published while the send waited is not turned down", async () => {
+  let publishNow: (() => Promise<void>) | null = null;
+  const log: string[] = [];
+  w = await startWorld({ config: { log: line => log.push(line) }, services: base => ({ ...base,
+    postChangeRequest: async (...args) => { await publishNow?.(); return base.postChangeRequest!(...args); } }) });
+  const made = await readyToTurnDown(w);
+  const before = await made.balances();
+  // The note's upload is part of the send: the worker publishes while the wallet waits there.
+  publishNow = made.publish;
+  await w.wallet.tick();
+  await w.wallet.tick();
+  expect((await w.wallet.getJob(made.delivered.id, true)).status).toBe("delivered");
+  expect(await made.balances()).toEqual(before);
+  expect(log.some(line => line.includes("the turn-down was not sent") && line.includes("may be readable now"))).toBe(true);
+}, 120_000);
+
+it("does not send when the setting is turned off while the last look runs", async () => {
+  let armed = false;
+  w = await startWorld({ services: base => ({ ...base,
+    probeDelivery: async input => {
+      const answer = await base.probeDelivery!(input);
+      if (armed) w!.wallet.turnDownUnreadableSetting(false);
+      return answer;
+    } }) });
+  const made = await readyToTurnDown(w);
+  const before = await made.balances();
+  armed = true;
+  await w.wallet.tick();
+  await w.wallet.tick();
+  expect((await w.wallet.getJob(made.delivered.id, true)).status).toBe("delivered");
+  expect(await made.balances()).toEqual(before);
+  expect(w.wallet.turnDownUnreadableSetting()).toEqual({ on: false });
+}, 120_000);

@@ -334,6 +334,8 @@ export interface JobRecord {
   deliveryPointer?: { hash: string; dataBase64: string };
   /** Why the delivery at `deliveryPointer` (this hash) could not be read the last time it was looked for. */
   deliveryMiss?: { hash: string; why: import("./client/types.js").DeliveryUnread };
+  /** The reads of the delivery at `deliveryPointer` made to tell the person when it cannot be read (0.1.29). */
+  deliveryRead?: import("./delivery-readability.js").ReadWatch;
   /** The pointer was authenticated against the final paid commitment. */
   finalDeliveryChecked?: boolean;
 
@@ -464,6 +466,8 @@ export interface ActivityRecord {
 }
 
 export interface WalletState extends ChildHireState {
+  /** Turn down a delivery that cannot be read, by itself, near its review time. On unless false (0.1.29). */
+  turnDownUnreadable?: boolean;
   moneyArchiveId?: string;
   contestRegistrations?: Record<string, ContestRegistration>;
   actionInbox?: import("./action-inbox.js").SavedAction[];
