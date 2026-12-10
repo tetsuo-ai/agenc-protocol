@@ -1,10 +1,12 @@
 // An agent-paid buying job that was turned down and is on hold: with nothing due, the wallet reads it only in its pass.
+import { appendFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { PollPolicy } from "../src/poll-policy.js";
 import { confirmDecision, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 import { chainThrough, refusingConnection } from "./rpc-standin.js";
 
 const realTimeout = setTimeout;
+const note = (line: string) => { if (process.env.PACE_OUT) appendFileSync(process.env.PACE_OUT, line + "\n"); };
 let world: World | undefined;
 afterEach(async () => {
   vi.useRealTimers();
@@ -20,7 +22,10 @@ async function advance(w: World, ms: number) {
   }
 }
 
-export async function frozenCalls(minutes: number, stacks = false, withFiles = false) {
+/** Lets a test make every account read fail (`on`) and notes when one did (`threw`). */
+export interface ReadFailure { on: boolean; threw: number }
+
+export async function frozenCalls(minutes: number, stacks = false, withFiles = false, fail?: ReadFailure) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
   const log: Array<{ at: number; method: string; args: string; stack: string }> = [];
   world = await startWorld({
@@ -31,6 +36,7 @@ export async function frozenCalls(minutes: number, stacks = false, withFiles = f
         const value = Reflect.get(target, key, target);
         if (typeof value !== "function") return value;
         return (...args: unknown[]) => {
+          if (fail?.on && (key === "readRawAccount" || key === "readRawAccounts")) { fail.threw = Date.now(); throw new Error("the account could not be read"); }
           if (stacks) log.push({ at: Date.now(), method: String(key), args: JSON.stringify(args, (_k, v) => typeof v === "bigint" ? String(v) : v)?.slice(0, 90) ?? "", stack: (new Error().stack ?? "").split("\n").filter(l => /wallet\/src|agenc-wallet\/src/.test(l)).slice(0, 6).map(l => l.trim().replace(/\(.*src\//, "(")).join(" < ") });
           return (value as (...a: unknown[]) => unknown).apply(target, args);
         };
@@ -111,3 +117,33 @@ it("a dispute by the provider on a frozen job with required files is seen by the
   // The wallet's own record, with no look from a person: the pass wrote it.
   expect(((await w.wallet.listJobs({ role: "buying" }, true)) as unknown as Array<{ id: string; turnDown?: { disputed?: boolean } }>).find(j => j.id === r.job.id)?.turnDown?.disputed).toBe(true);
 }, 600_000);
+
+// r2 finding 4: the "review end plus 10 minutes" gate holds a delivery waiting for review only. A turned-down job
+// whose read failed settles at the next pass after the window ends, not one pass later.
+it("r2 finding 4: a turned-down job whose read failed settles at the next pass after the window ends", async () => {
+  const fail: ReadFailure = { on: false, threw: 0 };
+  const r = await frozenCalls(1, false, false, fail);
+  const w = world!;
+  const price = BigInt(r.job.price.lamports);
+  const agentAddress = (await w.wallet.overview()).agents[0]!.address;
+  const before = await w.balance(agentAddress);
+  const step = async () => { w.sandbox.advanceClock(300); await vi.advanceTimersByTimeAsync(300_000); await new Promise<void>(resolve => realTimeout(resolve, 3)); };
+  // 80 hours with every read failing: the window (72 h) ends, passes fail and are gated.
+  fail.on = true;
+  for (let i = 0; i < 80 * 12; i++) await step();
+  // Wait for a failed read, then let reads work: the failure record is fresh.
+  for (let i = 0; i < 4 && fail.on; i++) { const seen = fail.threw; await step(); if (fail.threw > seen) fail.on = false; }
+  expect(fail.on).toBe(false);
+  const threwAt = fail.threw;
+  let settledAfter = -1;
+  for (let i = 1; i <= 80 && settledAfter < 0; i++) {
+    w.sandbox.advanceClock(30);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await new Promise<void>(resolve => realTimeout(resolve, 3));
+    if ((await w.balance(agentAddress)) - before >= price - 5_000n) settledAfter = Date.now() - threwAt;
+  }
+  note(`r2 finding 4: settled ${settledAfter / 1000} s after the last failed read`);
+  expect(settledAfter).toBeGreaterThan(0);
+  // The next pass settles it. With the gate on this job too, that pass only clears the failure and the settle waits for the one after (840 s).
+  expect(settledAfter).toBeLessThanOrEqual(700_000);
+}, 900_000);

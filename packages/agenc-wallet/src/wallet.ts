@@ -92,6 +92,7 @@ import { unreadableDeliveryWords } from "./client/types.js";
 import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
+import { RpcBusyError } from "./rpc-limit.js";
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import { formatMoney } from "./client/format.js";
 import { MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
@@ -3665,7 +3666,7 @@ export class AgencWallet {
       // A step that failed before is not tried again once the chain's clock is past the review end and 10 minutes: the
       // review counts as over, as when a step succeeds.
       const deadline = this.#store.state.jobs[jobId]?.reviewDeadlineAt;
-      if (this.#jobFailedAt.has(jobId) && typeof deadline === "number" && this.#now() >= deadline * 1000 + FAILED_STEP_GRACE_MS &&
+      if (this.#jobFailedAt.has(jobId) && this.#store.state.jobs[jobId]?.chainStatus === "pending_validation" && typeof deadline === "number" && this.#now() >= deadline * 1000 + FAILED_STEP_GRACE_MS &&
           await this.#reviewIsOver(jobId, deadline + FAILED_STEP_GRACE_MS / 1000).catch(() => false)) {
         this.#reviewEnded.set(jobId, deadline);
         this.#jobFailedAt.delete(jobId);
@@ -3701,14 +3702,17 @@ export class AgencWallet {
             if (before.phase === "hiring" && before.hireAttemptAt !== null) {
               await this.#reconcileCreation(before, () => this.#childLanded(before), "order");
             }
+            if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
           }
           if (before.terms?.contest && (before.phase === "done" || (!fundContest && before.phase === "hired"))) {
             await this.#refreshContest(before);
+            if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
           }
           if (before.terms?.contest && !fundContest && ["cleared", "hiring"].includes(before.phase)) {
             if (before.phase === "hiring" && before.hireAttemptAt !== null) await this.#stepSendRequest(before, true);
+            if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
           }
           if (before.phase === "cleared" || before.phase === "hiring" || before.phase === "hired") {
@@ -9625,6 +9629,8 @@ export class AgencWallet {
 
   #tickOnly = false;
   /** A full pass asked during a pass for some jobs: it follows at once. `periodic` is false when anyone asked it explicitly. */
+  /** Set by an answered probe: the pass it starts does not hold jobs back for their retry wait. */
+  #ignoreRetryWait = false;
   #fullAfter: { periodic: boolean; done: Promise<void>; settle: (result: Promise<void>) => void } | null = null;
 
   #tick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
@@ -9661,6 +9667,9 @@ export class AgencWallet {
    * idle pass.
    */
   async #runTick(periodic: boolean, only?: ReadonlySet<string>): Promise<void> {
+    // The pass that follows an answered probe reads every job, whatever its retry wait.
+    const ignoreRetryWait = this.#ignoreRetryWait;
+    this.#ignoreRetryWait = false;
     // A pass may register an agent: what overviews kept about registrations ends here.
     this.#registrations.clear();
     const startedAt = this.#now();
@@ -9702,7 +9711,7 @@ export class AgencWallet {
       (job) =>
         (!only || only.has(job.id)) &&
         // A job whose last step failed waits for its retry moment in the passes nobody asked for.
-        !(periodic && !only && (this.#failedRetryAt(job) ?? 0) > this.#now()) &&
+        !(periodic && !only && !ignoreRetryWait && (this.#failedRetryAt(job) ?? 0) > this.#now() + 1_000) &&
         job.role === "buying" &&
         (job.phase === "cleared" ||
           job.phase === "hiring" ||
@@ -9942,13 +9951,19 @@ export class AgencWallet {
       if (quiet && !probing && !this.#closed) {
         const gap = this.#probeGapMs();
         if (gap !== null && this.#now() - lastProbeAt >= gap - 1_000) {
+          const previous = lastProbeAt;
           lastProbeAt = this.#now();
           probing = true;
           void this.#chain.clusterTime().then(() => {
             if (this.#closed || this.#polls.backingOff()) return;
             lastTickAt = Date.now();
+            this.#ignoreRetryWait = true;
             void this.#tick(true);
-          }, () => undefined).finally(() => { probing = false; });
+          }, (error: unknown) => {
+            // The limiter's own pause fails the call unsent: that is no probe, the next one may go at the next check.
+            const name = (error as { name?: string } | null)?.name;
+            if (error instanceof RpcBusyError || name === "RpcBusyError") lastProbeAt = previous;
+          }).finally(() => { probing = false; });
         }
       }
       if (!quiet) this.#readFreshChecks();
@@ -9971,10 +9986,15 @@ export class AgencWallet {
     const now = this.#now();
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest) continue;
+      let each = this.#polls.idleTickMs();
       if (job.chainStatus === "pending_validation") {
         if (typeof job.reviewDeadlineAt === "number" && job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt) continue;
-      } else if (job.chainStatus !== "in_progress") continue;
-      const each = Math.min(this.#polls.idleTickMs(), this.#firstSightMs(job));
+        each = Math.min(each, this.#firstSightMs(job));
+      } else if (job.chainStatus === "in_progress" || job.chainStatus === "open" || job.chainStatus === null) {
+        // Can still get a delivery: a request nobody took, a hire whose claim no pass has seen, a job in progress.
+        each = Math.min(each, this.#firstSightMs(job));
+      }
+      // Any other active job (turned down and on hold, disputed) is probed at the idle pace.
       if (gap === null || each < gap) gap = each;
     }
     return gap;
@@ -10080,6 +10100,8 @@ export class AgencWallet {
     let cap = Math.max(this.#polls.idleTickMs(), wake);
     const left = typeof job.reviewDeadlineAt === "number" ? job.reviewDeadlineAt * 1000 - this.#now() : 0;
     if (left > 0) cap = Math.min(cap, Math.max(wake, left / 6));
+    // No review time known yet: a delivery may come any time, so the wait is at most the job's first-sight time.
+    else if (typeof job.reviewDeadlineAt !== "number") cap = Math.min(cap, Math.max(wake, this.#firstSightMs(job)));
     return failed.at + Math.min(wake * 2 ** Math.min(failed.tries - 1, 20), cap);
   }
 
