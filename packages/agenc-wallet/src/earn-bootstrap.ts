@@ -42,6 +42,8 @@ export interface Bootstrap {
     attestUrl?: string;
     artifactBaseUrl?: string | null;
     artifactUploadUrl?: string | null;
+    /** Marketplace registry the AgenC kit publishes deliveries to, read only. */
+    artifactRegistryUrl?: string | null;
   };
   /** Optional minimum price in micro-lamports per compute unit, subject to the transaction cap. */
   computeUnitPrice?: string;

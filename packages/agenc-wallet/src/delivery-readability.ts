@@ -87,6 +87,13 @@ export async function probeCandidates(
    * a wrong address, must not count against a delivery.
    */
   storeControl?: () => Promise<boolean>,
+  /**
+   * Places that can only find a delivery (0.1.30, the marketplace registry the AgenC kit publishes to). Asked after
+   * the candidates and before the store control. Bytes that match the fingerprint make the delivery readable; any
+   * other answer (not found, an error, a timeout, wrong or empty bytes) is ignored and changes nothing. They are
+   * never the store, and never counted as the worker's own address.
+   */
+  finders: readonly string[] = [],
 ): Promise<Pick<ReadCheck, "state" | "reason">> {
   const answers: Pick<ReadCheck, "state" | "reason">[] = [];
   const fromStore = new Set<number>();
@@ -109,6 +116,16 @@ export async function probeCandidates(
       if (outcome.kind === "http" && MISSING_STATUSES.includes(outcome.status)) storeSaysNo = true;
     }
     answers.push(answer);
+  }
+  if (proofHashHex !== null) {
+    for (const uri of finders) {
+      try {
+        const bytes = await fetchBytes(uri);
+        if (bytes.length > 0 && sha256Hex(bytes) === proofHashHex) return { state: "readable", reason: "the delivery was read from the marketplace registry" };
+      } catch {
+        // A finder that has nothing, or cannot be reached, says nothing.
+      }
+    }
   }
   if (storeSaysNo) {
     // The store itself gave a definite no. A place of the worker's own that cannot be asked cannot save the delivery:
