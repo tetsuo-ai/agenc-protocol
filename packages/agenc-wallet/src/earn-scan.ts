@@ -21,7 +21,7 @@
 //  - Agents asking in the same few seconds share one sweep.
 //
 // Reads that are not one of those two kinds go straight through.
-import { AGENC_COORDINATION_PROGRAM_ADDRESS, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { ProgramAccountsSource } from "@tetsuo-ai/marketplace-sdk";
 
 export type ScanFilter = { dataSize: number } | { memcmp: { offset: number; bytes: Uint8Array } };
@@ -36,6 +36,14 @@ export interface ScanReader {
    * (live data: 295 of 299 pin accounts belong to finished tasks). It is compared with the live part of the cache.
    */
   keys(filters: readonly ScanFilter[]): Promise<string[] & { liveOnly?: true }>;
+  /**
+   * Only the storefront index's answer for the same two key sets (the Open tasks, the pins of live tasks), or null when it
+   * cannot answer. No chain read is made. The index lists fewer tasks than the chain (an open task without a job-spec pin
+   * is not in it), so its answer is never compared with the chain's: only with its own previous answer.
+   */
+  indexKeys?(filters: readonly ScanFilter[]): Promise<string[] | null>;
+  /** The accounts at these keys, in order (null for one that is not there), by one batch read. Used for the keys that are new. */
+  accounts?(keys: readonly string[]): Promise<Array<ScanRow | null>>;
 }
 
 /** How one agent stands: decides how fast its sweeps may run. */
@@ -73,6 +81,20 @@ type Kind = "open" | "inProgress" | "pending" | "pins";
 const same = (left: Uint8Array, right: ArrayLike<number>): boolean =>
   left.length === right.length && left.every((byte, index) => byte === right[index]);
 
+const OPEN_FILTERS: readonly ScanFilter[] = [
+  { memcmp: { offset: 0, bytes: Uint8Array.from(TASK_DISCRIMINATOR) } },
+  { memcmp: { offset: TASK_STATUS_OFFSET, bytes: Uint8Array.of(TaskStatus.Open) } },
+];
+const PIN_FILTERS: readonly ScanFilter[] = [{ memcmp: { offset: 0, bytes: Uint8Array.from(TASK_JOB_SPEC_DISCRIMINATOR) } }];
+
+/** An account that is a task in the Open status, as the Open filter reads it. */
+const isOpenTask = (data: Uint8Array): boolean =>
+  data.length > TASK_STATUS_OFFSET && same(data.subarray(0, TASK_DISCRIMINATOR.length), TASK_DISCRIMINATOR) && data[TASK_STATUS_OFFSET] === TaskStatus.Open;
+
+/** The keys of `now` that `before` lacks, and whether `before` has keys `now` lacks (both sorted). */
+const added = (now: readonly string[], before: readonly string[]): string[] => { const had = new Set(before); return now.filter(key => !had.has(key)); };
+const removed = (now: readonly string[], before: readonly string[]): boolean => { const has = new Set(now); return before.some(key => !has.has(key)); };
+
 /** Which sweep read these filters are, or null when they are anything else. */
 export function classifyScan(filters: readonly ScanFilter[]): Kind | null {
   const first = filters[0];
@@ -107,6 +129,9 @@ export class SharedScan {
   #pinKeys: string[] | null = null;
   /** The cached pins that belong to a task the cache lists as open, in progress or pending. */
   #livePinKeys: string[] = [];
+  /** The index's own last answers (sorted), taken just before the last full read. null: the index did not answer then. */
+  #indexOpen: string[] | null = null;
+  #indexPins: string[] | null = null;
   #fullAt = Number.NEGATIVE_INFINITY;
   #probedAt = Number.NEGATIVE_INFINITY;
   #openFilters: readonly ScanFilter[] | null = null;
@@ -152,23 +177,97 @@ export class SharedScan {
     const now = this.#now();
     const quick = stand.looking() || stand.urgent();
     const cached: Epoch = { at: now, mode: "cached", reads: new Map() };
-    const fresh: Epoch = { at: now, mode: "fresh", reads: new Map() };
+    const fresh = async (): Promise<Epoch> => {
+      // The index is asked before the chain is read, so a task it lists after this is a change to its own answer.
+      await this.#takeIndexBaseline();
+      return { at: now, mode: "fresh", reads: new Map() };
+    };
     // The person chooses jobs by hand and nobody looks: nothing is read.
     if (!quick && !stand.automatic()) return cached;
-    if (this.#cache.size === 0 || this.#openKeys === null || this.#pinKeys === null || this.#openFilters === null || this.#pinFilters === null) return fresh;
-    if (now - this.#fullAt >= (quick ? this.#fullEvery : this.#idleFullEvery)) return fresh;
+    if (this.#cache.size === 0 || this.#openKeys === null || this.#pinKeys === null || this.#openFilters === null || this.#pinFilters === null) return fresh();
+    if (now - this.#fullAt >= (quick ? this.#fullEvery : this.#idleFullEvery)) return fresh();
     if (!quick && now - this.#probedAt < this.#idleProbeGap) return cached;
     this.#probedAt = now;
     // Both were seen in the full read that filled the cache.
     const open = this.#openFilters!;
     const pins = this.#pinFilters!;
+    if (this.#reader.indexKeys !== undefined && this.#indexOpen !== null && this.#indexPins !== null) {
+      const verdict = await this.#decideFromIndex(open, pins);
+      if (verdict === "same") return cached;
+      if (verdict === "changed") return fresh();
+      // The index did not answer: the chain's own key sets decide, as without an index.
+    }
     this.#onCall?.({ kind: "keys", what: "open" });
     const openKeys = await this.#reader.keys(open);
-    if (!sameKeys(openKeys, this.#openKeys)) return fresh;
+    if (!sameKeys(openKeys, this.#openKeys)) return fresh();
     this.#onCall?.({ kind: "keys", what: "pins" });
     const pinKeys = await this.#reader.keys(pins);
     if (sameKeys(pinKeys, pinKeys.liveOnly === true ? this.#livePinKeys : this.#pinKeys)) return cached;
-    return fresh;
+    return fresh();
+  }
+
+  async #takeIndexBaseline(): Promise<void> {
+    this.#indexOpen = this.#indexPins = null;
+    if (this.#reader.indexKeys === undefined) return;
+    const open = this.#openFilters ?? OPEN_FILTERS;
+    const pins = this.#pinFilters ?? PIN_FILTERS;
+    const [openAnswer, pinAnswer] = await Promise.all([this.#reader.indexKeys(open).catch(() => null), this.#reader.indexKeys(pins).catch(() => null)]);
+    if (openAnswer === null || pinAnswer === null) return;
+    this.#indexOpen = [...openAnswer].sort();
+    this.#indexPins = [...pinAnswer].sort();
+  }
+
+  /**
+   * The index against its own previous answer. "same": nothing new, answer from the cache. "changed": a task left its
+   * lists, or a key that is new cannot be read as what the index says: read everything. "unknown": the index did not answer.
+   * A key that is new is fetched alone (one batch read) and added to the cached rows, so a new job is seen at this sweep.
+   */
+  async #decideFromIndex(open: readonly ScanFilter[], pins: readonly ScanFilter[]): Promise<"same" | "changed" | "unknown"> {
+    this.#onCall?.({ kind: "keys", what: "index-open" });
+    const openNow = await this.#reader.indexKeys!(open).catch(() => null);
+    if (openNow === null) return "unknown";
+    this.#onCall?.({ kind: "keys", what: "index-pins" });
+    const pinsNow = await this.#reader.indexKeys!(pins).catch(() => null);
+    if (pinsNow === null) return "unknown";
+    const openSorted = [...openNow].sort();
+    const pinsSorted = [...pinsNow].sort();
+    const newOpen = added(openSorted, this.#indexOpen!);
+    const newPins = added(pinsSorted, this.#indexPins!);
+    if (removed(openSorted, this.#indexOpen!) || removed(pinsSorted, this.#indexPins!)) return "changed";
+    if (newOpen.length === 0 && newPins.length === 0) return "same";
+    const have = new Set(this.#cache.get("open")?.map(row => row.address));
+    const havePins = new Set(this.#cache.get("pins")?.map(row => row.address));
+    const wantOpen = newOpen.filter(key => !have.has(key));
+    const wantPins = newPins.filter(key => !havePins.has(key));
+    if (wantOpen.length + wantPins.length > 0) {
+      if (this.#reader.accounts === undefined || wantOpen.length + wantPins.length > 100) return "changed";
+      this.#onCall?.({ kind: "rows", what: "new-keys" });
+      const keys = [...wantOpen, ...wantPins];
+      const found = await this.#reader.accounts(keys).catch(() => null);
+      if (found === null || found.length !== keys.length) return "changed";
+      const openRows: ScanRow[] = [];
+      const pinRows: ScanRow[] = [];
+      for (const [index, key] of keys.entries()) {
+        const account = found[index];
+        // A key the index lists that is not the account it says (gone, moved on, other kind): read everything.
+        if (account === null || account === undefined) return "changed";
+        if (index < wantOpen.length) {
+          if (!isOpenTask(account.data)) return "changed";
+          openRows.push({ address: key, data: account.data });
+        } else {
+          if (!same(account.data.subarray(0, TASK_JOB_SPEC_DISCRIMINATOR.length), TASK_JOB_SPEC_DISCRIMINATOR)) return "changed";
+          pinRows.push({ address: key, data: account.data });
+        }
+      }
+      this.#cache.set("open", [...(this.#cache.get("open") ?? []), ...openRows]);
+      this.#cache.set("pins", [...(this.#cache.get("pins") ?? []), ...pinRows]);
+      this.#openKeys = this.#cache.get("open")!.map(row => row.address).sort();
+      this.#pinKeys = this.#cache.get("pins")!.map(row => row.address).sort();
+      this.#livePinKeys = this.#livePins(this.#cache.get("pins")!);
+    }
+    this.#indexOpen = openSorted;
+    this.#indexPins = pinsSorted;
+    return "same";
   }
 
   /** Pins whose task is in the cache as open, in progress or pending. A pin that names no readable task counts as live. */
@@ -231,6 +330,8 @@ export function scanReaderFor(
   program: string = AGENC_COORDINATION_PROGRAM_ADDRESS,
   /** The storefront's index of open tasks and pins. It answers the two key probes when it can; any other read, and any probe it cannot answer, goes to the chain. */
   probe?: { keys(kind: "open" | "pins"): Promise<string[] | null> },
+  /** One batch read of accounts by key (at most 100 at a time is split here). Lets a sweep fetch only the keys that are new. */
+  readAccounts?: (keys: readonly string[]) => Promise<Array<{ data: Uint8Array } | null>>,
 ): ScanReader {
   const transport = resolveProgramAccountsTransport(source);
   const rpc = source as unknown as {
@@ -239,6 +340,15 @@ export function scanReaderFor(
   };
   const sliced = typeof rpc.getAccountInfo === "function" && typeof rpc.getProgramAccounts === "function";
   return {
+    ...(probe && {
+      indexKeys: async (filters: readonly ScanFilter[]) => {
+        const kind = classifyScan(filters);
+        return kind === "open" || kind === "pins" ? probe.keys(kind) : null;
+      },
+    }),
+    ...(readAccounts && {
+      accounts: async (keys: readonly string[]) => (await readAccounts(keys)).map((account, index) => account === null ? null : { address: keys[index]!, data: account.data }),
+    }),
     rows: async filters => (await transport.getProgramAccounts({ filters: filters as never })) as ScanRow[],
     keys: async filters => {
       const kind = probe ? classifyScan(filters) : null;

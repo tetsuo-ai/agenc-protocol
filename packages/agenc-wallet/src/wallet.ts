@@ -387,7 +387,11 @@ function isDrawing(text: string): boolean {
 }
 
 /** Balances shown by an overview are kept this long; a wallet event or a fresh read drops them sooner. */
-const BALANCE_CACHE_MS = 60_000;
+const BALANCE_CACHE_MS = 120_000;
+const balanceKey = (balances: BalanceSnapshot): string => [...balances.values].map(([id, lamports]) => `${id}:${lamports}`).sort().join(",");
+
+/** A pass with no open work reads the balances (and so notices a deposit) at most this often, unless something asked sooner. */
+const IDLE_BALANCE_PASS_MS = 30 * 60_000;
 /** A read that failed (the figures shown are old ones) is tried again soon, as before. */
 const OFFLINE_BALANCE_CACHE_MS = 4_000;
 /** The dollar figure beside amounts the panel shows is kept this long. Amounts that bind money never use it. */
@@ -1439,6 +1443,8 @@ export class AgencWallet {
   }
 
   #dropBalances(): void {
+    // The next pass reads the balances, whatever its pace.
+    this.#balanceReadDue = true;
     this.#registrations.clear();
     // A read under way may have looked before the change: the next caller reads again.
     this.#balancesReading = null;
@@ -1844,6 +1850,8 @@ export class AgencWallet {
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     const [balances, rate] = await Promise.all([this.#readBalances(fresh), this.#panelRate()]);
+    // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
+    if (fresh && !balances.offline && this.#historySeen?.key !== balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
     const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
@@ -4567,7 +4575,7 @@ export class AgencWallet {
     }
     if (protectFiles && await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen)) return;
     await this.#refreshDelivery(this.#jobRecord(job.id));
-    if (protectFiles && !observed && await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen)) return;
+    if (protectFiles && !observed && await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
     if (protectFiles && !observed && await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
 
     if (seen.status === "completed") {
@@ -4890,7 +4898,7 @@ export class AgencWallet {
    * send, with a note of its own. It runs here, in the wallet's tracking pass, so it works with the window closed.
    * Returns true when it turned the delivery down.
    */
-  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>): Promise<boolean> {
+  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>, passClock?: () => Promise<TrackingClock>): Promise<boolean> {
     const submission = seen?.submission;
     const probe = this.#services.probeDelivery;
     if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
@@ -4903,9 +4911,12 @@ export class AgencWallet {
       // The watch is bookkeeping: a look that finds nothing new tells nobody (the caller announces a change).
       this.#patchJob(job.id, entry => { entry.deliveryRead = next; }, false);
     };
-    const look = async (): Promise<ReadCheck> => {
+    // The first look and the first gate of a pass take the pass's own clock sample (the job batch's, never older than 1 s
+    // when taken, see #runTick). The look right before a send and the gate after it read the chain again.
+    const sampled = async (): Promise<number> => passClock ? (await passClock()).seconds : this.#chain.clusterTime();
+    const look = async (shared = false): Promise<ReadCheck> => {
       const at = this.#now();
-      const chainAt = await this.#chain.clusterTime().then(seconds => seconds * 1000, () => undefined);
+      const chainAt = await (shared ? sampled() : this.#chain.clusterTime()).then(seconds => seconds * 1000, () => undefined);
       const stamp = { at, ...(chainAt !== undefined && { chainAt }) };
       // A delivery this wallet already read and checked needs no second look.
       if (job.result?.verified && job.result.hash === submission.proofHashHex) return { ...stamp, state: "readable", reason: "the delivery was read" };
@@ -4916,7 +4927,7 @@ export class AgencWallet {
     const deadlineMs = submission.reviewDeadlineAt * 1000;
     // A pass can start a few ms before the look time (the look time is a little after the last pass start): 5 s of slack.
     if (this.#now() >= watch.nextAt - 5_000) {
-      const check = await look();
+      const check = await look(true);
       const before = watch.checks.at(-1)?.state;
       let next = recordCheck(watch, check);
       // A delivery that can be read again is warned about afresh if it stops being readable.
@@ -4943,11 +4954,11 @@ export class AgencWallet {
     if (last?.state !== "unreadable" || watch.everReadable) return false;
     const gateEnabled = () => this.#autoTurnDownOn();
     let chainNow = 0;
-    const gateAt = async () => {
-      chainNow = (await this.#chain.clusterTime()) * 1000;
+    const gateAt = async (shared = false) => {
+      chainNow = (await (shared ? sampled() : this.#chain.clusterTime())) * 1000;
       return autoTurnDownGate({ watch, enabled: gateEnabled(), windowEndsAt: deadlineMs, now: chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
     };
-    let gate = await gateAt();
+    let gate = await gateAt(true);
     if (!gate.ok) {
       this.#logReadDecision(job.id, "kept", gate.why);
       return false;
@@ -8372,7 +8383,7 @@ export class AgencWallet {
 
   #onEarnNotice(agentId: string, notice: EarnNotice): void {
     // The worker registers before it starts to watch, and says so: what an overview kept about its record ends.
-    if (notice.type === "state") this.#registrations.delete(agentId);
+    if (notice.type === "state") { this.#registrations.delete(agentId); this.#balanceReadDue = true; }
     if (notice.type === "attempt-ended") {
       // A chosen step that did not go through: its next quote says so, and the job is read again (0.1.23).
       this.#noteChosenTry(agentId, notice.task, notice.action, notice.outcome);
@@ -8799,6 +8810,7 @@ export class AgencWallet {
       agent.earn.enabled = false;
       agent.earn.lastError = null;
       agent.earn.retiredAt = this.#now();
+      this.#registrations.delete(agentId);
       for (const offer of agentOffers(agent)) {
         offer.wanted = false;
         offer.status = "paused";
@@ -9691,8 +9703,8 @@ export class AgencWallet {
    */
   async #runTick(periodic: boolean, only?: ReadonlySet<string>, ignoreRetryWait = false): Promise<void> {
     // `ignoreRetryWait`: the pass an answered probe asked reads every job, whatever its retry wait.
-    // A pass may register an agent: what overviews kept about registrations ends here.
-    this.#registrations.clear();
+    // What overviews kept about registrations stays across passes (0.1.30): it ends after its 5 minutes, when the worker
+    // says its state changed (it registers before it watches), when an agent retires, and for a fresh overview.
     const startedAt = this.#now();
     // A card past its time is dropped here: it must not keep the busy pace until someone reads the list.
     if (!only) { this.pendingWork(); await this.#refreshWorkQuotes(!periodic); }
@@ -9745,10 +9757,16 @@ export class AgencWallet {
     // reconciling a child purchase, gets its own reads inside its lane.
     const tracked = new Set(open.filter(job => periodic && job.phase === "active" && job.task !== null &&
       !job.terms?.contest && !job.fundingUnknown && !childForJob(this.#store.state, job) && !this.#locks.has(`job:${job.id}`)));
-    const read = observeJobs(this.#chain, [...tracked].map(job => ({ task: job.task as Address, provider: this.#provider(job) })));
+    // The clock sysvar is read in the same batch as the jobs' accounts (0.1.30): one call, one slot, and the job's steps share
+    // the sample. It is a sample of this pass: the 1 s age rule below still sends a step that asks later to a new read.
+    let batchClock: TrackingClock | null = null;
+    const read = observeJobs(this.#chain, [...tracked].map(job => ({ task: job.task as Address, provider: this.#provider(job) })),
+      seconds => { batchClock = { seconds, readAt: this.#now() }; });
     let clock: Promise<TrackingClock> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
-      const previous = clock ??= this.#readTrackingClock();
+      // `readAt` is when the batch answered; a first step that asks within a second of it takes the sample as it is.
+      clock ??= read.catch(() => undefined).then(() => batchClock ?? this.#readTrackingClock());
+      const previous = clock;
       const sample = await previous.catch(() => null);
       // Job lanes may wait for other reads or delivery retrieval. A sample
       // from another lane must not postpone a deadline that has since passed.
@@ -9776,7 +9794,7 @@ export class AgencWallet {
     await this.#watchFrozenWork().catch((error) => {
       this.#log(`turned-down work check: ${describeError(error)}`);
     });
-    await this.#noticeDepositsIfChanged().catch((error) => {
+    await this.#noticeDepositsIfChanged(open.length === 0 && this.#frozenWork.size === 0 && !this.#timeCritical()).catch((error) => {
       this.#log(`deposit check: ${describeError(error)}`);
     });
     await this.#refill().catch((error) => {
@@ -9822,6 +9840,8 @@ export class AgencWallet {
   }
 
   #historySeen: { key: string; at: number } | null = null;
+  #balancePass: { at: number; wallets: string } | null = null;
+  #balanceReadDue = true;
 
   /**
    * The housekeeping pass reads an account's history only when a balance has
@@ -9829,10 +9849,18 @@ export class AgencWallet {
    * least every `historyRecheckMs` (30 minutes or six history intervals). Money cannot arrive without changing a
    * balance, so nothing is missed: only an idle wallet stops asking.
    */
-  async #noticeDepositsIfChanged(): Promise<void> {
+  async #noticeDepositsIfChanged(quiet = false): Promise<void> {
     const now = this.#now();
+    // A pass with no open work reads the balances every 30 minutes (0.1.30). Any move of money here, a deposit, a fresh
+    // overview that saw a different figure, a worker's state notice, a new agent, or a read that failed makes the next pass read.
+    const wallets = this.#walletIds().map(wallet => wallet.id).sort().join(",");
+    const last = this.#balancePass;
+    if (quiet && !this.#balanceReadDue && last !== null && last.wallets === wallets && now >= last.at && now - last.at < IDLE_BALANCE_PASS_MS &&
+        this.#balances?.offline === false && !this.#historyUnfinished()) return;
+    this.#balanceReadDue = false;
     const balances = await this.#readBalances(true);
-    const key = [...balances.values].map(([id, lamports]) => `${id}:${lamports}`).sort().join(",");
+    this.#balancePass = balances.offline ? null : { at: now, wallets };
+    const key = balanceKey(balances);
     const seen = this.#historySeen;
     if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs() &&
         !this.#historyUnfinished()) return;

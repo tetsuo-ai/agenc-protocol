@@ -1576,7 +1576,8 @@ export class EarnHost {
     // A chain without program-account reads (a stand-in) is read as it is.
     if (typeof (this.#chain.gpa as { getProgramAccounts?: unknown } | undefined)?.getProgramAccounts !== "function") return this.#chain.gpa;
     this.#sharedScan ??= new SharedScan({
-      reader: scanReaderFor(this.#chain.gpa, undefined, { keys: kind => this.#options.sharedProbe?.()?.keys(kind) ?? Promise.resolve(null) }),
+      reader: scanReaderFor(this.#chain.gpa, undefined, { keys: kind => this.#options.sharedProbe?.()?.keys(kind) ?? Promise.resolve(null) },
+        keys => this.#chain.readRawAccounts(keys as Address[])),
       ...this.#options.scan,
     });
     return this.#sharedScan.sourceFor({

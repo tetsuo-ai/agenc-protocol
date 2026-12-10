@@ -23,7 +23,7 @@ async function counted(options: Parameters<typeof startWorld>[0] = {}) {
   return { w: world, connection, count };
 }
 
-it("shows a balance up to 60 s old, and the truth at once when asked fresh or after the wallet's own action", async () => {
+it("shows a balance up to 120 s old, and the truth at once when asked fresh or after the wallet's own action", async () => {
   const { w, count } = await counted();
   const { wallet, sandbox, clock } = w;
   const first = BigInt((await wallet.overview()).main.balance.lamports);
@@ -36,9 +36,11 @@ it("shows a balance up to 60 s old, and the truth at once when asked fresh or af
   // A call that never heard of the flag works as before; the flag reads now.
   expect((await wallet.overview({ fresh: true })).main.balance.lamports).toBe(String(first + 7n * SOL));
   expect(count("getBalances")).toBe(reads + 1);
-  // 60 s after the last read the next overview reads again.
+  // 0.1.30: still kept 61 s after the last read, read again after 120 s.
   sandbox.fund(wallet.mainAddress, 1n * SOL);
   clock.now += 61_000;
+  expect((await wallet.overview()).main.balance.lamports).toBe(String(first + 7n * SOL));
+  clock.now += 60_000;
   expect((await wallet.overview()).main.balance.lamports).toBe(String(first + 8n * SOL));
   // The wallet's own action drops the figure at once.
   const agent = await wallet.createAgent("Helper");
@@ -57,6 +59,8 @@ it("reads the history in housekeeping only when a balance changed, and still not
   for (let i = 0; i < 5; i++) { clock.now += 5 * 60_000; await wallet.tick(); }
   expect(count("accountChanges")).toBe(afterFirst);
   sandbox.fund(wallet.mainAddress, 123_456n);
+  // 0.1.30: an idle pass does not read the balances inside 30 minutes; the window shown (a fresh overview) asks for it.
+  await wallet.overview({ fresh: true });
   await wallet.tick();
   expect(count("accountChanges")).toBeGreaterThan(afterFirst);
   expect(wallet.moneyHistory().rows).toContainEqual(expect.objectContaining({ kind: "deposit", delta: "123456" }));

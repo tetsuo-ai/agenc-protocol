@@ -945,7 +945,14 @@ export async function observeAccounts(chain: Chain, addresses: readonly Address[
   return async key => batch.has(key) ? batch.get(key)! : chain.readRawAccount(key);
 }
 
-export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Address; provider: Address | null }>) {
+const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
+
+/**
+ * The accounts of the jobs one pass tracks, in as few reads as the endpoint allows. With `onClock` the clock sysvar rides in
+ * the first of those reads: the clock and the accounts come from one slot, and the pass needs no read of its own for the
+ * clock (0.1.30). `onClock` gets the chain's seconds once, when the batch that held the clock has answered.
+ */
+export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Address; provider: Address | null }>, onClock?: (seconds: number) => void) {
   const groups = await Promise.all(jobs.map(async ({ task, provider }) => {
     if (provider === null) return [task];
     const [claim] = await findClaimPda({ task, bidder: provider });
@@ -964,7 +971,15 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Addr
     for (const key of group) used.add(key);
   }
   if (used.size > 0) calls.push([...used]);
+  // The endpoint takes at most 100 keys in one batch: a full first call keeps the clock for its own read.
+  const withClock = onClock !== undefined && calls.length > 0 && calls[0]!.length < 100;
+  if (withClock) calls[0]!.push(CLOCK_SYSVAR_KEY);
   const readers = await Promise.all(calls.map(keys => observeAccounts(chain, keys)));
+  if (withClock && readers[0] !== undefined) {
+    // Only a reader made from the batch holds the clock. A batch that failed (reader undefined) leaves the clock to its own read.
+    const clock = await readers[0](CLOCK_SYSVAR_KEY).catch(() => null);
+    if (clock !== null && clock.data.length >= 40) onClock!(Number(Buffer.from(clock.data).readBigInt64LE(32)));
+  }
   if (calls.length === 1) return readers[0];
   const covered = new Map<Address, number>();
   calls.forEach((keys, index) => { for (const key of keys) if (readers[index] !== undefined) covered.set(key, index); });

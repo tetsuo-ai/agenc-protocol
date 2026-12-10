@@ -136,7 +136,7 @@ describe("a busy network", () => {
 
     // The network goes away. The figures stay, marked as possibly out of date.
     mode.down = true;
-    clock.now += 60_000;
+    clock.now += 120_000;   // the overview keeps a figure 120 s (0.1.30)
     const blind = await wallet.overview();
     expect(blind.offline).toBe(true);
     expect(blind.agents[0]!.balance.lamports).toBe(seen.agents[0]!.balance.lamports);
@@ -214,7 +214,7 @@ describe("a busy network", () => {
     const { wallet, clock } = world;
     await wallet.overview();
     // A read begins and is slow: it asks for every balance there is now.
-    clock.now += 60_000;
+    clock.now += 120_000;
     gate.hold = true;
     const slow = wallet.overview();
     for (let tries = 0; gate.waiting.length === 0 && tries < 200; tries += 1) await new Promise((done) => setTimeout(done, 5));

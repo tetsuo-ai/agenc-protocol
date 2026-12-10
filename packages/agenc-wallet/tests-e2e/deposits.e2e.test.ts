@@ -54,6 +54,8 @@ describe("money arriving in the main balance", () => {
 
     // Money sent in from outside still is.
     sandbox.fund(wallet.mainAddress, 1n * SOL);
+    // 0.1.30: an idle pass reads the balances at most every 30 minutes; the window shown asks for the next pass to.
+    await wallet.overview({ fresh: true });
     await wallet.tick();
     expect(await arrivals(world)).toEqual([
       "Money arrived in your balance.",
@@ -98,6 +100,8 @@ describe("money arriving in the main balance", () => {
 
     // Money sent in from outside still is news.
     sandbox.fund(wallet.mainAddress, 1n * SOL);
+    // 0.1.30: an idle pass reads the balances at most every 30 minutes; the window shown asks for the next pass to.
+    await wallet.overview({ fresh: true });
     await wallet.tick();
     expect(await arrivals(world)).toEqual([
       "Money arrived in your balance.",
