@@ -232,6 +232,12 @@ export interface MarketServices {
    * from an address a delivery names.
    */
   fetchFile(sha256Hex: string): Promise<Uint8Array | null>;
+  /**
+   * One read of a file by its sha-256 that tells apart what answered (0.1.30): the bytes (checked against the hash),
+   * the store saying it has no such file (404, 410), other bytes, and a store that could not be asked (5xx, 429, a
+   * lost connection, a timeout, a file over the size cap). Used only by the read-back of published evidence.
+   */
+  probeFile?(sha256Hex: string, timeoutMs: number): Promise<FileProbe>;
   fetchReviewEvidence?(uri: string, hash: string): Promise<Uint8Array | null>;
   /**
    * Whether a delivery can be read, decided on what each place answered (0.1.29): only a definite answer (404, 410,
@@ -247,31 +253,76 @@ export interface MarketServices {
    * when the network has no message host, and asking for changes is then
    * unavailable.
    */
-  postChangeRequest?(envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, log?: (line: string) => void): Promise<void>;
+  postChangeRequest?(envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, options?: PublishOptions): Promise<void>;
   /** The message host the earn side reads change requests from. */
   taskThreadTransport?: ReturnType<typeof taskThread.createContentTransport>;
 }
 
+/** What one read of a published file found (see `MarketServices.probeFile`). */
+export type FileProbe =
+  | { state: "found"; bytes: Uint8Array }
+  | { state: "missing" }
+  | { state: "other" }
+  | { state: "unreachable" };
+
 /** Set on an upload answer the store confirmed: its sha256, byte count and public address are ours (0.1.30). */
 export const STORE_CONFIRMED_HEADER = "x-agenc-store-confirmed";
+
+/** One time budget for every read-back of one decision. It starts at the first read-back. */
+export interface ReadBackBudget {
+  ms: number;
+  startedAt: number | null;
+}
+
+export function newReadBackBudget(ms = READ_BACK_TOTAL_MS): ReadBackBudget {
+  return { ms, startedAt: null };
+}
+
+export interface PublishOptions {
+  log?: (line: string) => void;
+  /** Shared by every item of one decision; one is made for a call that has none. */
+  budget?: ReadBackBudget;
+  /** Told when an item is published: whether its public copy was read back (false: the store confirmed it only). */
+  published?: (hash: string, readBack: boolean) => void;
+}
+
+async function probeOnce(services: MarketServices, hash: string, timeoutMs: number): Promise<FileProbe> {
+  if (services.probeFile) return services.probeFile(hash, timeoutMs).catch((): FileProbe => ({ state: "unreachable" }));
+  // A store without a probe: a miss is a miss, bytes that do not match are other bytes.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const bytes = await Promise.race([
+      services.fetchFile(hash),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+    if (!bytes) return { state: "missing" };
+    return sha256Hex(bytes) === hash ? { state: "found", bytes } : { state: "other" };
+  } catch {
+    return { state: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Publish bytes and check the public read path before committing a fingerprint or referencing a file.
  * The upload goes first: a GET of a file's public address before its upload can leave a cached 404 at the store's
  * edge for minutes. An upload that fails is then checked against the store (exactly these bytes there means
- * published). An upload the store confirmed is followed by a short read-back that fails on other bytes but lets a
- * copy that is not served yet pass. The upload is never repeated.
+ * published). After an upload the store confirmed, the read-back forgives only "the store says not found" (its
+ * public copy may not be served yet); other bytes and a store that cannot be asked fail. The upload is never
+ * repeated, and every read-back of one decision shares one time budget.
  */
 export async function publishReviewBytes(
   services: MarketServices,
   signer: KeyPairSigner,
   bytes: Uint8Array,
-  log: (line: string) => void = () => {},
+  options: PublishOptions = {},
 ): Promise<string> {
   const uploader = services.resultUploader(signer);
   if (!uploader) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
   const hash = sha256Hex(bytes);
   const failed = new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  const budget = options.budget ?? newReadBackBudget();
   let response: Response | null = null;
   let thrown: unknown = null;
   try {
@@ -280,33 +331,42 @@ export async function publishReviewBytes(
     thrown = error;
   }
   if (!response?.ok) {
-    // The upload route may be down while the store has the file: a resend still works.
-    const there = await services.fetchFile(hash).catch(() => null);
-    if (there && sha256Hex(there) === hash) return hash;
+    // The upload route may be down or busy while the store has the file: a resend still works.
+    const there = await probeOnce(services, hash, READ_BACK_READ_MS);
+    if (there.state === "found") {
+      options.published?.(hash, true);
+      return hash;
+    }
     if (thrown !== null) throw thrown;
     throw failed;
   }
   const confirmed = response.headers.get(STORE_CONFIRMED_HEADER) === "1";
-  const started = Date.now();
+  budget.startedAt ??= Date.now();
+  let last: FileProbe = { state: "missing" };
   for (let attempt = 0; ; attempt += 1) {
-    const published = await services.fetchFile(hash);
-    if (published) {
-      if (sha256Hex(published) === hash) return hash;
-      throw failed;
+    const remaining = budget.ms - (Date.now() - budget.startedAt);
+    last = await probeOnce(services, hash, Math.max(MIN_READ_MS, Math.min(READ_BACK_READ_MS, remaining)));
+    if (last.state === "found") {
+      options.published?.(hash, true);
+      return hash;
     }
+    if (last.state === "other") throw failed;
     const wait = READ_BACK_WAITS_MS[attempt];
-    if (wait === undefined || Date.now() - started + wait > READ_BACK_BUDGET_MS) break;
+    if (wait === undefined || budget.ms - (Date.now() - budget.startedAt) <= wait) break;
     await new Promise<void>(resolve => setTimeout(resolve, wait));
   }
-  if (confirmed) {
-    log(`evidence ${hash}: the store confirmed the upload, its public copy is not served yet`);
+  if (confirmed && last.state === "missing") {
+    options.log?.(`evidence ${hash}: the store confirmed the upload, its public copy is not served yet`);
+    options.published?.(hash, false);
     return hash;
   }
   throw failed;
 }
 
 const READ_BACK_WAITS_MS = [500, 1000, 2000, 4000];
-const READ_BACK_BUDGET_MS = 9000;
+const READ_BACK_TOTAL_MS = 10_000;
+const READ_BACK_READ_MS = 3000;
+const MIN_READ_MS = 1000;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -620,9 +680,9 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     ...discovery,
     exchangeRelay: new ExchangeRelay(new URL(siteUrl).origin, fetchImpl),
     ...(artifactBaseUrl !== null && artifactUploadUrl !== null ? {
-      async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, log?: (line: string) => void) {
+      async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, options?: PublishOptions) {
         const data = new TextEncoder().encode(taskThread.canonicalEnvelopeJson(taskThread.assertTaskThreadEnvelope(envelope)));
-        await publishReviewBytes(this, signer, data, log);
+        await publishReviewBytes(this, signer, data, options);
       },
     } : {}),
     async fetchReviewEvidence(uri, hash) {
@@ -887,6 +947,25 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       }
     },
 
+    async probeFile(sha256Hex, timeoutMs) {
+      if (artifactBaseUrl === null || !HEX64.test(sha256Hex)) return { state: "unreachable" };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const bytes = await Promise.race([
+          ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("read timed out")), timeoutMs); }),
+        ]);
+        if (bytes.length > MAX_RESULT_BYTES) return { state: "unreachable" };
+        return createHash("sha256").update(bytes).digest("hex") === sha256Hex ? { state: "found", bytes } : { state: "other" };
+      } catch (error) {
+        const refused = error instanceof JobSpecError && !(error instanceof JobSpecUnreachableError);
+        const status = (error as { status?: number }).status;
+        return refused && (status === 404 || status === 410) ? { state: "missing" } : { state: "unreachable" };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
     resultUploader(signer) {
       if (artifactUploadUrl === null) return null;
       const upload: typeof fetch = async (_input, init) => {
@@ -924,12 +1003,9 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (stored?.sha256 !== digest) {
           return new Response(null, { status: 502 });
         }
-        // The route's answer is proof when it names our hash, our length and our public address (0.1.30). A field
-        // that is there and differs is a bad answer; a field that is missing (an older store) is no proof.
+        // The route's answer is proof when it names our hash, our length and our public address (0.1.30). A uri or
+        // byte count that differs or is missing is no proof, and nothing more: it never fails an upload.
         const address = artifactBaseUrl === null ? null : `${artifactBaseUrl}/artifacts/${digest}`;
-        if ((stored.bytes !== undefined && stored.bytes !== raw.length) || (address !== null && stored.uri !== undefined && stored.uri !== address)) {
-          return new Response(null, { status: 502 });
-        }
         const proven = address !== null && stored.bytes === raw.length && stored.uri === address;
         knownInStore = digest;
         // The worker runtime wants exactly `{ "uri": ... }`. The delivery is

@@ -231,6 +231,7 @@ import {
   type MarketServices,
   type ApprovalPayment,
   type PublishedJob,
+  newReadBackBudget,
 } from "./services.js";
 import type { AgentRegistration } from "@tetsuo-ai/marketplace-sdk";
 import {
@@ -6685,6 +6686,7 @@ export class AgencWallet {
             ...(action !== "dispute" && { intendedDelivery: { submissionCount: quote.submissionCount, deliveryHash: quote.deliveryHash } }),
             createdAt: prior?.quoteId === quote.id || resend ? prior!.createdAt : this.#now(),
             hashes: prior && !prior.confirmed ? prior.hashes : [], published: prior && !prior.confirmed ? prior.published ?? [] : [],
+            ...(prior && !prior.confirmed && prior.unread?.length ? { unread: prior.unread } : {}),
             ...(resend?.review && { review: resend.review }) };
         });
         await inTransportScope({
@@ -6731,7 +6733,8 @@ export class AgencWallet {
   #reviewError(jobId: string, quoteId: string, action: ReviewAction | "approve", cause: unknown) {
     const intent = this.#store.state.reviewIntents?.[jobId];
     if (!intent || intent.quoteId !== quoteId || intent.action !== action) return cause;
-    const evidence = intent.published?.length ? "The verified evidence is public. Its fingerprints are in the job record."
+    const verified = intent.published?.length && intent.published.every(hash => !intent.unread?.includes(hash));
+    const evidence = verified ? "The verified evidence is public. Its fingerprints are in the job record."
       : intent.hashes.length ? "Evidence may already be public. Its fingerprints are in the job record." : "";
     if (action !== "dispute" && assertionFailed(cause)) {
       return new WalletError("NOT_ALLOWED", ["The delivery changed. Review the current delivery before deciding again. A network fee may apply.", evidence].filter(Boolean).join(" "), { cause });
@@ -6867,9 +6870,19 @@ export class AgencWallet {
       if (!intent.hashes.includes(hash)) intent.hashes.push(hash);
       if (verified && !intent.published?.includes(hash)) (intent.published ??= []).push(hash);
     });
+    // One time budget for every read-back of this decision; evidence the store confirmed without a read is marked.
+    const options = {
+      log: this.#log, budget: newReadBackBudget(),
+      trusted: [...(this.#store.state.reviewIntents![job.id]!.published ?? [])],
+      published: (hash: string, readBack: boolean) => this.#store.update(state => {
+        const intent = state.reviewIntents![job.id]!;
+        const unread = (intent.unread ?? []).filter(entry => entry !== hash);
+        intent.unread = readBack ? unread : [...unread, hash];
+      }),
+    };
     const envelope: taskThread.TaskThreadEnvelope = {
       v: 1, taskPda: job.task!, parentHash, role: review.action === "dispute" ? "worker" : "buyer",
-      body: review.note, attachments: await publishReviewFiles(this.#services, payer, review, publishing, this.#log),
+      body: review.note, attachments: await publishReviewFiles(this.#services, payer, review, publishing, options),
       ts: Math.floor(this.#store.state.reviewIntents![job.id]!.createdAt / 1000),
     };
     const { bytes: hash, hex } = await taskThread.envelopeHash(envelope);
@@ -6880,7 +6893,7 @@ export class AgencWallet {
     publishing(hex);
     // Upload first, never a read of the note's public address before it: that read can leave a cached 404 at the
     // store for minutes (0.1.30). The upload route takes an existing note without a write.
-    await post.call(this.#services, envelope, payer, this.#log);
+    await post.call(this.#services, envelope, payer, options);
     publishing(hex, true);
     await this.#checkReview(job, review, review.action);
     // The address a reviewer can open: where the note was just published and read back. A network with no

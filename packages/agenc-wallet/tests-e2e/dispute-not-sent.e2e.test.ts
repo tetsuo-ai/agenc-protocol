@@ -325,9 +325,9 @@ it("uploads the note and each file before any read of their public address, and 
           return uploader.fetch(input, init);
         } };
       },
-      async postChangeRequest(envelope, signer, log) {
+      async postChangeRequest(envelope, signer, options) {
         const before = seen.length;
-        await services.postChangeRequest!(envelope, signer, log);
+        await services.postChangeRequest!(envelope, signer, options);
         if (envelope.role === "worker") seen.push(`note-upload ${seen.length - before}`);
       },
     }),
@@ -346,4 +346,63 @@ it("uploads the note and each file before any read of their public address, and 
   expect(seen.some(line => line.startsWith("post "))).toBe(true);
   expect(seen.filter(line => line.startsWith("post ")).length).toBe(new Set(seen.filter(line => line.startsWith("post "))).size);
   expect((await w.wallet.reviewRecord(sellerJob.id)).publication).toMatchObject({ action: "dispute", confirmed: true });
+}, 120_000);
+
+it("sends once on a resend with a kept file whose public address still answers a cached 404", async () => {
+  const contents = Buffer.from("receipt text").toString("base64");
+  const fileHash = createHash("sha256").update(Buffer.from(contents, "base64")).digest("hex");
+  const net = { seller: "", down: false, sent: false };
+  const reads: string[] = [];
+  w = await startWorld({
+    earn: EARN,
+    chain: base => ({ ...base, async getBalance(account: Address) {
+      if (net.down && account === net.seller) throw unreachable();
+      return base.getBalance(account);
+    } }),
+    services: services => ({
+      ...services,
+      // The edge keeps a 404 for the file; the route confirms every upload.
+      async fetchFile(hash) { if (hash === fileHash) { reads.push(hash); return null; } return services.fetchFile(hash); },
+      async postChangeRequest(envelope, signer, options) {
+        await services.postChangeRequest!(envelope, signer, options);
+        if (envelope.role === "worker" && !net.sent) net.down = net.sent = true;
+      },
+      async probeFile(hash, timeoutMs) {
+        if (hash === fileHash) return { state: "missing" as const };
+        const bytes = await services.fetchFile(hash);
+        return bytes ? { state: "found" as const, bytes } : { state: "missing" as const };
+      },
+      resultUploader(signer) {
+        const uploader = services.resultUploader(signer);
+        if (!uploader) return uploader;
+        return { ...uploader, fetch: async (input, init) => {
+          const response = await uploader.fetch(input, init);
+          if (createHash("sha256").update(init!.body as Uint8Array).digest("hex") !== fileHash) return response;
+          return new Response(await response.text(), { status: response.status, headers: { "x-agenc-store-confirmed": "1" } });
+        } };
+      },
+    }),
+  });
+  const { seller, sellerJob } = await turnedDown();
+  net.seller = seller.address;
+  const draft = await w.wallet.draftReview(sellerJob.id, "dispute", "The brief asked for no rhyme.", [], seller.id);
+  const failed = await w.wallet.confirmReview(sellerJob.id, { ...draft, files: [{ name: "receipt.txt", base64: contents }] }, true)
+    .then(() => null, (cause: unknown) => cause as WalletError);
+  net.down = false;
+  expect(failed).toMatchObject({ code: "NETWORK" });
+  // The store confirmed the file without a read: the words must not say the evidence is verified.
+  expect(failed!.message).not.toMatch(/verified evidence/);
+  expect(failed!.message).toMatch(/may already be public/);
+  const record = await w.wallet.reviewRecord(sellerJob.id);
+  expect(record.publication).toMatchObject({ notSent: true });
+  const kept = record.publication!.review!;
+  expect(kept.attachments).toHaveLength(1);
+  reads.length = 0;
+  const before = await w.balance(seller.address);
+  await w.wallet.confirmReview(sellerJob.id, { action: "dispute", quoteId: record.quote!.id, note: kept.note, attachments: kept.attachments }, true);
+  expect(reads).toEqual([]);
+  const after = await w.wallet.reviewRecord(sellerJob.id);
+  expect(after.publication).toMatchObject({ action: "dispute", confirmed: true });
+  expect(after.entries.filter(entry => entry.action === "dispute")).toHaveLength(1);
+  expect(before - await w.balance(seller.address)).toBe(BigInt(record.quote!.disputeTotal.lamports));
 }, 120_000);

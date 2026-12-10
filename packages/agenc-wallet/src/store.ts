@@ -481,7 +481,7 @@ export interface WalletState extends ChildHireState {
   reviewIntents?: Record<string, {
     payer: string; agentId: string | null; rate: number | null; reconciled?: boolean;
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
-    quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; confirmed: boolean;
+    quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; /** Published, but only confirmed by the store, not read back (0.1.30). */ unread?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;
     /** The note and files of the decision, saved when its evidence is ready to publish, so one that was not sent can go again as it was. */
     review?: { note: string; attachments: import("./client/reviews.js").ReviewAttachment[] };

@@ -1,7 +1,10 @@
 // publishReviewBytes: upload first, then a short bounded read-back (0.1.30).
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
+import { publishReviewFiles } from "../src/review.js";
 import {
   createHostedServices,
+  newReadBackBudget,
   publishReviewBytes,
   sha256Hex,
   type MarketServices,
@@ -29,7 +32,7 @@ function fake(reads: Array<Uint8Array | null>, upload: () => Response | Promise<
 const ok = () => new Response("{}", { status: 200 });
 const confirmed = () => new Response("{}", { status: 200, headers: { "x-agenc-store-confirmed": "1" } });
 const post = (f: ReturnType<typeof fake>, log: (l: string) => void = () => {}) =>
-  publishReviewBytes(f.services, {} as never, bytes, log);
+  publishReviewBytes(f.services, {} as never, bytes, { log });
 
 describe("publishReviewBytes", () => {
   afterEach(() => vi.useRealTimers());
@@ -104,57 +107,141 @@ async function drive<T>(promise: Promise<T>): Promise<T> {
   let done = false;
   const tracked = promise.finally(() => { done = true; });
   tracked.catch(() => {});
-  for (let i = 0; i < 400 && !done; i += 1) {
-    await vi.advanceTimersByTimeAsync(100);
+  for (let i = 0; i < 5000 && !done; i += 1) {
+    await vi.advanceTimersByTimeAsync(10);
     await new Promise(resolve => setImmediate(resolve));
   }
   return tracked;
 }
 
 describe("the hosted upload route's answer", () => {
-  async function hosted(answer: (digest: string) => unknown) {
+  afterEach(() => vi.useRealTimers());
+  type Reader = () => Promise<Uint8Array>;
+  const refused = (status: number) => () => Promise.reject(Object.assign(new JobSpecError(`refused ${status}`), { status }));
+  const unreachable: Reader = () => Promise.reject(new JobSpecUnreachableError("store answered 503"));
+  async function hosted(answer: (digest: string) => unknown, read: Reader, uploadStatus = 200) {
     const signer = await generateKeyPairSigner();
-    const calls: string[] = [];
+    const reads = { n: 0 };
+    const posts = { n: 0 };
     const services = createHostedServices({
       artifactBaseUrl: BASE,
       artifactUploadUrl: `${BASE}/api/artifacts`,
-      fetchImpl: (async (input: unknown, init?: { method?: string }) => {
-        const url = String(input);
-        calls.push(`${init?.method ?? "GET"} ${url}`);
-        if (init?.method === "POST") return new Response(JSON.stringify(answer(hash)), { status: 200 });
+      fetchImpl: (async (_input: unknown, init?: { method?: string }) => {
+        if (init?.method === "POST") {
+          posts.n += 1;
+          return new Response(uploadStatus === 200 ? JSON.stringify(answer(hash)) : null, { status: uploadStatus });
+        }
         return new Response(null, { status: 404 });
       }) as typeof fetch,
-      publicFetcher: async () => { throw new Error("not found"); },
+      publicFetcher: async () => { reads.n += 1; return read(); },
     });
-    return { services, signer, calls };
+    return { services, signer, reads, posts };
   }
   const good = (digest: string) => ({ uri: `${BASE}/artifacts/${digest}`, sha256: digest, bytes: bytes.length, pointer: "x" });
+  const fake = () => vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+  const fail = async (run: Promise<unknown>) => ((await run.catch((error: unknown) => error)) as Error).message;
 
-  it("is proof: a cached 404 afterwards does not stop the decision", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
-    const h = await hosted(good);
-    await expect(drive(publishReviewBytes(h.services, h.signer, bytes))).resolves.toBe(hash);
-    vi.useRealTimers();
-    expect(h.calls[0]).toMatch(/^POST /);
+  it("is proof: a cached 404 afterwards does not stop the decision, and no minutes of waiting", async () => {
+    fake();
+    const h = await hosted(good, refused(404));
+    const lines: string[] = [];
+    const started = Date.now();
+    await expect(drive(publishReviewBytes(h.services, h.signer, bytes, { log: l => lines.push(l) }))).resolves.toBe(hash);
+    expect(Date.now() - started).toBeLessThanOrEqual(10_500);
+    expect(lines).toHaveLength(1);
+    expect(h.posts.n).toBe(1);
+  });
+
+  it("fails at once when the public address serves other bytes, even after a confirmed upload", async () => {
+    fake();
+    const h = await hosted(good, async () => new TextEncoder().encode("damaged"));
+    expect(await fail(drive(publishReviewBytes(h.services, h.signer, bytes)))).toBe(WORDS);
+    expect(h.reads.n).toBe(1);
+  });
+
+  it("fails with the read-back words when the store answers 5xx after a confirmed upload", async () => {
+    fake();
+    const h = await hosted(good, unreachable);
+    const started = Date.now();
+    expect(await fail(drive(publishReviewBytes(h.services, h.signer, bytes)))).toBe(WORDS);
+    expect(Date.now() - started).toBeLessThanOrEqual(11_000);
+    expect(h.reads.n).toBeGreaterThan(1);
+  });
+
+  it("fails inside the budget when the store hangs after a confirmed upload", async () => {
+    fake();
+    const h = await hosted(good, () => new Promise<Uint8Array>(() => {}));
+    const started = Date.now();
+    expect(await fail(drive(publishReviewBytes(h.services, h.signer, bytes)))).toBe(WORDS);
+    expect(Date.now() - started).toBeLessThanOrEqual(14_000);
+  });
+
+  it("goes on when a slow read comes in time", async () => {
+    const h = await hosted(good, async () => { await new Promise(r => setTimeout(r, 50)); return bytes; });
+    await expect(publishReviewBytes(h.services, h.signer, bytes)).resolves.toBe(hash);
+  });
+
+  it("shares one budget between several files", async () => {
+    fake();
+    const h = await hosted(good, refused(404));
+    const budget = newReadBackBudget();
+    const started = Date.now();
+    const run = (async () => {
+      for (let i = 0; i < 9; i += 1) await publishReviewBytes(h.services, h.signer, bytes, { budget });
+    })();
+    await drive(run);
+    expect(Date.now() - started).toBeLessThanOrEqual(11_000);
+    expect(h.posts.n).toBe(9);
+  });
+
+  it("with a 429 on the upload passes when the store has the bytes and fails with the words when not", async () => {
+    fake();
+    const there = await hosted(good, async () => bytes, 429);
+    await expect(publishReviewBytes(there.services, there.signer, bytes)).resolves.toBe(hash);
+    const notThere = await hosted(good, refused(404), 429);
+    expect(await fail(drive(publishReviewBytes(notThere.services, notThere.signer, bytes)))).toBe(WORDS);
+    expect(notThere.posts.n).toBe(1);
+  });
+
+  it("fails on another sha256", async () => {
+    fake();
+    const h = await hosted(d => ({ ...good(d), sha256: "0".repeat(64) }), refused(404));
+    expect(await fail(drive(publishReviewBytes(h.services, h.signer, bytes)))).toBe(WORDS);
   });
 
   it.each([
-    ["another sha256", (d: string) => ({ ...good(d), sha256: "0".repeat(64) })],
     ["another uri", (d: string) => ({ ...good(d), uri: `${BASE}/artifacts/${"1".repeat(64)}` })],
     ["another byte count", (d: string) => ({ ...good(d), bytes: bytes.length + 1 })],
-  ])("is refused with %s", async (_name, answer) => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
-    const h = await hosted(answer);
-    const caught = await drive(publishReviewBytes(h.services, h.signer, bytes)).catch((error: unknown) => error as Error);
-    expect((caught as Error).message).toBe(WORDS);
-    vi.useRealTimers();
+    ["no uri", (d: string) => ({ sha256: d, bytes: bytes.length })],
+    ["no bytes", (d: string) => ({ sha256: d, uri: `${BASE}/artifacts/${d}` })],
+  ])("with %s is no proof: the read-back decides, and a delivery upload still answers 200", async (_name, answer) => {
+    fake();
+    const h = await hosted(answer, refused(404));
+    expect(await fail(drive(publishReviewBytes(h.services, h.signer, bytes)))).toBe(WORDS);
+    // The earn loop hands the uploader's fetch to the worker runtime: it needs the 200 it got before.
+    const uploader = h.services.resultUploader(h.signer)!;
+    const response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ uri: `agenc://result/sha256/${hash}` });
+    expect(response.headers.get("x-agenc-store-confirmed")).toBeNull();
   });
+});
 
-  it("without uri and bytes (an older store) keeps the required read-back", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
-    const h = await hosted(d => ({ sha256: d }));
-    const caught = await drive(publishReviewBytes(h.services, h.signer, bytes)).catch((error: unknown) => error as Error);
-    expect((caught as Error).message).toBe(WORDS);
-    vi.useRealTimers();
+describe("files kept with an unsent decision", () => {
+  it("are not read again when this wallet recorded them as published", async () => {
+    const reads: string[] = [];
+    const services = {
+      fileLinkPrefix: `${BASE}/artifacts/`,
+      resultUploader: () => ({ url: `${BASE}/upload`, fetch: async () => new Response("{}") }),
+      fetchFile: async (h: string) => { reads.push(h); return null; },
+    } as unknown as MarketServices;
+    const task = "11111111111111111111111111111111";
+    const kept = { uri: `${BASE}/artifacts/${hash}#note.txt`, hash };
+    const review = { action: "dispute", quoteId: "q", note: "n", attachments: [kept], files: [] } as never;
+    await expect(publishReviewFiles(services, {} as never, review, () => {}, { trusted: [hash] })).resolves.toEqual([kept]);
+    expect(reads).toEqual([]);
+    await expect(publishReviewFiles(services, {} as never, review, () => {})).rejects.toThrow(/could not be verified/);
+    expect(reads).toEqual([hash]);
+    void task;
   });
 });
