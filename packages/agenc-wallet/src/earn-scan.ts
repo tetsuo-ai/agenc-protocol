@@ -190,8 +190,10 @@ export class SharedScan {
     const cached: Epoch = { at: now, mode: "cached", reads: new Map() };
     const fresh = async (): Promise<Epoch> => {
       // The index is asked before the chain is read, so a task it lists after this is a change to its own answer.
+      // The epoch is numbered before the wait: a full read of an earlier epoch that lands during it stores nothing.
+      const id = ++this.#freshSeq;
       const baseline = await this.#takeIndexBaseline();
-      return { at: now, mode: "fresh", reads: new Map(), baseline, landed: new Map(), id: ++this.#freshSeq, addedSeq: this.#addedSeq };
+      return { at: now, mode: "fresh", reads: new Map(), baseline, landed: new Map(), id, addedSeq: this.#addedSeq };
     };
     // The person chooses jobs by hand and nobody looks: nothing is read.
     if (!quick && !stand.automatic()) return cached;
@@ -240,11 +242,21 @@ export class SharedScan {
   #landed(epoch: Epoch, kind: "open" | "pins", rows: readonly ScanRow[]): void {
     epoch.landed!.set(kind, new Set(rows.map(row => row.address)));
     if (epoch.landed!.size < 2 || epoch.baseline === null || epoch.baseline === undefined) return;
-    if (epoch.id !== this.#freshSeq || epoch.addedSeq !== this.#addedSeq) return;
+    if (epoch.id !== this.#freshSeq) return;
+    if (epoch.addedSeq !== this.#addedSeq) { this.#indexOpen = this.#indexPins = null; return; }
     const openKeys = epoch.landed!.get("open")!;
     const pinKeys = epoch.landed!.get("pins")!;
-    this.#indexOpen = epoch.baseline.open.filter(key => openKeys.has(key));
-    this.#indexPins = epoch.baseline.pins.filter(key => pinKeys.has(key));
+    const openLeft = epoch.baseline.open.filter(key => !openKeys.has(key));
+    const pinLeft = epoch.baseline.pins.filter(key => !pinKeys.has(key));
+    // Leftover keys are dropped only when the next sweep can fetch them by key; else the whole baseline is kept, so they
+    // do not force a full read at every sweep.
+    if (this.#reader.accounts !== undefined && openLeft.length + pinLeft.length <= 100) {
+      this.#indexOpen = epoch.baseline.open.filter(key => openKeys.has(key));
+      this.#indexPins = epoch.baseline.pins.filter(key => pinKeys.has(key));
+    } else {
+      this.#indexOpen = epoch.baseline.open;
+      this.#indexPins = epoch.baseline.pins;
+    }
   }
 
   /**
