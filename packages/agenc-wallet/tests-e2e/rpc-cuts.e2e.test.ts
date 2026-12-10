@@ -348,3 +348,27 @@ it("cut 4: the pass's job batch carries the clock sysvar, and a pass with a trac
   for (const batch of batches) expect(batch.keys).toContain("SysvarC1ock11111111111111111111111111111111");
   expect(count("clusterTime")).toBe(0);
 }, 120_000);
+
+it("rpcfix 4: a deposit history read that fails is tried again at the next idle pass, not 30 minutes later", async () => {
+  const failing = { on: false };
+  const { w, calls } = await countedWorld({ chain: chain => new Proxy(chain, { get(target, key) {
+    if (key === "accountChanges" && (target as { accountChanges?: unknown }).accountChanges) {
+      // A page the wallet cannot record (its amount is not a number): the history read throws, as a failed store write would.
+      return (...args: unknown[]) => { if (failing.on) { calls.push({ method: "accountChanges-failed" }); return { rows: [{ signature: "bad", delta: "x", payerFee: "0", externalSender: "Outsider1111111111111111111111111111111111" }], end: true }; } return (target as never as Record<string, (...a: unknown[]) => unknown>).accountChanges!(...args); };
+    }
+    return Reflect.get(target, key, target);
+  } }) });
+  const pass = async (minutes: number) => { w.clock.now += minutes * 60_000; await w.wallet.tick().catch(() => undefined); };
+  await w.wallet.tick();
+  await pass(5);
+  await pass(5);
+  await w.wallet.overview({ fresh: true });
+  failing.on = true;
+  w.sandbox.fund(w.wallet.mainAddress, 321_000n);
+  await w.wallet.overview({ fresh: true });
+  await pass(5);   // the balance read works, the history read fails
+  expect(calls.filter(call => call.method === "accountChanges-failed").length).toBeGreaterThan(0);
+  failing.on = false;
+  await pass(5);   // the next idle pass, 5 minutes later: the history is read again
+  expect(w.wallet.moneyHistory().rows).toContainEqual(expect.objectContaining({ kind: "deposit", delta: "321000" }));
+}, 120_000);

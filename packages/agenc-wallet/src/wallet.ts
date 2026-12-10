@@ -9864,7 +9864,8 @@ export class AgencWallet {
     const seen = this.#historySeen;
     if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs() &&
         !this.#historyUnfinished()) return;
-    await this.#noticeDeposits();
+    // A failed history read is tried again at the next idle pass, not 30 minutes later.
+    try { await this.#noticeDeposits(); } catch (error) { this.#balanceReadDue = true; throw error; }
     // A pass that failed throws before this line and is tried again next time.
     this.#historySeen = { key, at: now };
   }

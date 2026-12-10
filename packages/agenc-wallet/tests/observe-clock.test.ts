@@ -1,0 +1,35 @@
+// j130-rpcfix finding 3: with more than one job batch, the clock is handed on when the call that carried it answers.
+import { findAgentPda } from "@tetsuo-ai/marketplace-sdk";
+import type { Address } from "@solana/kit";
+import { expect, it } from "vitest";
+import { observeJobs } from "../src/market.js";
+
+it("the clock sample is stamped when the first batch call answers, not when a slow second call does", async () => {
+  const jobs: Array<{ task: Address; provider: Address | null }> = [];
+  // 19 jobs of five accounts and three of one fill the first call to 98 keys; the next job (five) starts a second call.
+  for (let i = 1; i <= 24; i += 1) {
+    const [task] = await findAgentPda({ agentId: new Uint8Array(32).fill(i) });
+    const [provider] = await findAgentPda({ agentId: new Uint8Array(32).fill(100 + i) });
+    jobs.push({ task, provider: i > 19 && i <= 22 ? null : provider });
+  }
+  const t = { now: 0 };
+  const log: string[] = [];
+  const clockData = new Uint8Array(40); new DataView(clockData.buffer).setBigInt64(32, 1_700_000_000n, true);
+  let call = 0;
+  const chain = {
+    readRawAccounts: async (keys: readonly string[]) => {
+      const mine = (call += 1);
+      log.push(`call${mine}:${keys.length}:${keys.includes("SysvarC1ock11111111111111111111111111111111")}`);
+      if (mine === 2) { await new Promise(resolve => setTimeout(resolve, 20)); t.now += 8_000; }   // the second call waits 8 s in the limiter queue
+      return keys.map(key => ({ address: key, data: key.startsWith("SysvarC1ock") ? clockData : new Uint8Array(1) }));
+    },
+    readRawAccount: async () => null,
+  };
+  let stamped = -1;
+  let seconds = 0;
+  const reader = await observeJobs(chain as never, jobs, s => { stamped = t.now; seconds = s; });
+  expect(reader).toBeDefined();
+  expect(log.length).toBe(2);
+  expect(seconds).toBe(1_700_000_000);
+  expect(stamped).toBe(0);   // the first call answered at 0; the 8 s the second took are not in the sample
+});

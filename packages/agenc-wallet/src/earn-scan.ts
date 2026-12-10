@@ -114,6 +114,13 @@ interface Epoch {
   at: number;
   mode: "fresh" | "cached";
   reads: Map<Kind, Promise<ScanRow[]>>;
+  /** Fresh epochs: the index's answers taken before the chain was read. Kept here until the Open and the pins read have both landed. */
+  baseline?: { open: string[]; pins: string[] } | null;
+  /** Fresh epochs: which of the Open and pins reads have landed, with the keys each returned. */
+  landed?: Map<"open" | "pins", Set<string>>;
+  /** Fresh epochs: its number among the fresh epochs, and how many index additions had been made when it began. */
+  id?: number;
+  addedSeq?: number;
 }
 
 export class SharedScan {
@@ -132,6 +139,10 @@ export class SharedScan {
   /** The index's own last answers (sorted), taken just before the last full read. null: the index did not answer then. */
   #indexOpen: string[] | null = null;
   #indexPins: string[] | null = null;
+  /** Counts the fresh epochs, and the rows added from the index. A full read that lands out of order does not store its baseline. */
+  #freshSeq = 0;
+  #addedSeq = 0;
+  readonly #landedId = new Map<Kind, number>();
   #fullAt = Number.NEGATIVE_INFINITY;
   #probedAt = Number.NEGATIVE_INFINITY;
   #openFilters: readonly ScanFilter[] | null = null;
@@ -179,8 +190,8 @@ export class SharedScan {
     const cached: Epoch = { at: now, mode: "cached", reads: new Map() };
     const fresh = async (): Promise<Epoch> => {
       // The index is asked before the chain is read, so a task it lists after this is a change to its own answer.
-      await this.#takeIndexBaseline();
-      return { at: now, mode: "fresh", reads: new Map() };
+      const baseline = await this.#takeIndexBaseline();
+      return { at: now, mode: "fresh", reads: new Map(), baseline, landed: new Map(), id: ++this.#freshSeq, addedSeq: this.#addedSeq };
     };
     // The person chooses jobs by hand and nobody looks: nothing is read.
     if (!quick && !stand.automatic()) return cached;
@@ -206,15 +217,34 @@ export class SharedScan {
     return fresh();
   }
 
-  async #takeIndexBaseline(): Promise<void> {
+  /**
+   * The index's answers now. They are not stored here: the epoch keeps them until its full read has landed (`#landed`), so
+   * a full read that fails leaves no baseline, and the next sweep compares with the chain again and reads again.
+   */
+  async #takeIndexBaseline(): Promise<{ open: string[]; pins: string[] } | null> {
     this.#indexOpen = this.#indexPins = null;
-    if (this.#reader.indexKeys === undefined) return;
+    if (this.#reader.indexKeys === undefined) return null;
     const open = this.#openFilters ?? OPEN_FILTERS;
     const pins = this.#pinFilters ?? PIN_FILTERS;
     const [openAnswer, pinAnswer] = await Promise.all([this.#reader.indexKeys(open).catch(() => null), this.#reader.indexKeys(pins).catch(() => null)]);
-    if (openAnswer === null || pinAnswer === null) return;
-    this.#indexOpen = [...openAnswer].sort();
-    this.#indexPins = [...pinAnswer].sort();
+    if (openAnswer === null || pinAnswer === null) return null;
+    return { open: [...openAnswer].sort(), pins: [...pinAnswer].sort() };
+  }
+
+  /**
+   * A read of a fresh epoch landed. When the Open and the pins read of the epoch both have, the baseline is stored, with
+   * only the keys the full read returned: a key it did not return (its node is behind the index, or the index is stale)
+   * counts as new at the next sweep and is fetched by key. A full read that is not the newest one, or that landed after
+   * rows were added from the index, stores nothing: the next sweep compares with the chain and reads again.
+   */
+  #landed(epoch: Epoch, kind: "open" | "pins", rows: readonly ScanRow[]): void {
+    epoch.landed!.set(kind, new Set(rows.map(row => row.address)));
+    if (epoch.landed!.size < 2 || epoch.baseline === null || epoch.baseline === undefined) return;
+    if (epoch.id !== this.#freshSeq || epoch.addedSeq !== this.#addedSeq) return;
+    const openKeys = epoch.landed!.get("open")!;
+    const pinKeys = epoch.landed!.get("pins")!;
+    this.#indexOpen = epoch.baseline.open.filter(key => openKeys.has(key));
+    this.#indexPins = epoch.baseline.pins.filter(key => pinKeys.has(key));
   }
 
   /**
@@ -247,15 +277,15 @@ export class SharedScan {
       if (found === null || found.length !== keys.length) return "changed";
       const openRows: ScanRow[] = [];
       const pinRows: ScanRow[] = [];
+      // A key that is not an Open task now (taken since, or its node is behind) or not a pin is skipped, and stays in the
+      // baseline below: it was looked at once and does not force a full read at every sweep.
       for (const [index, key] of keys.entries()) {
         const account = found[index];
         // A key the index lists that is not the account it says (gone, moved on, other kind): read everything.
-        if (account === null || account === undefined) return "changed";
+        if (account === null || account === undefined) continue;
         if (index < wantOpen.length) {
-          if (!isOpenTask(account.data)) return "changed";
-          openRows.push({ address: key, data: account.data });
-        } else {
-          if (!same(account.data.subarray(0, TASK_JOB_SPEC_DISCRIMINATOR.length), TASK_JOB_SPEC_DISCRIMINATOR)) return "changed";
+          if (isOpenTask(account.data)) openRows.push({ address: key, data: account.data });
+        } else if (same(account.data.subarray(0, TASK_JOB_SPEC_DISCRIMINATOR.length), TASK_JOB_SPEC_DISCRIMINATOR)) {
           pinRows.push({ address: key, data: account.data });
         }
       }
@@ -264,6 +294,7 @@ export class SharedScan {
       this.#openKeys = this.#cache.get("open")!.map(row => row.address).sort();
       this.#pinKeys = this.#cache.get("pins")!.map(row => row.address).sort();
       this.#livePinKeys = this.#livePins(this.#cache.get("pins")!);
+      this.#addedSeq += 1;
     }
     this.#indexOpen = openSorted;
     this.#indexPins = pinsSorted;
@@ -284,6 +315,12 @@ export class SharedScan {
       if (epoch.mode === "cached") return this.#cache.get(kind) ?? [];
       this.#onCall?.({ kind: "rows", what: kind });
       const rows = await this.#reader.rows(filters);
+      // A read of an older epoch that lands after a newer epoch's read of the same kind is older data: it answers its own
+      // caller and changes nothing kept.
+      if (epoch.id !== undefined) {
+        if (epoch.id < (this.#landedId.get(kind) ?? 0)) return rows;
+        this.#landedId.set(kind, epoch.id);
+      }
       this.#cache.set(kind, rows);
       if (kind === "open") { this.#openKeys = rows.map(row => row.address).sort(); this.#openFilters = filters; }
       if (kind === "pins") {
@@ -293,6 +330,7 @@ export class SharedScan {
         this.#fullAt = this.#now();
         this.#probedAt = this.#fullAt;
       }
+      if (kind === "open" || kind === "pins") this.#landed(epoch, kind, rows);
       return rows;
     })();
     epoch.reads.set(kind, read);

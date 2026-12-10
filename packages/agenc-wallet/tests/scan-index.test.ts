@@ -144,14 +144,14 @@ it("a task that leaves the index's list, or a key that is not the account the in
   expect(w.fullReads()).toBe(2);
 });
 
-it("a key the index lists that is not an open task on the chain reads everything", async () => {
+it("a key the index lists that is not an open task on the chain is looked at once and does not force a full read at every sweep", async () => {
   const extra = { on: false };
   const w = world(({ pinned }) => ({ open: [...pinned.map(addr), ...(extra.on ? [addr(9)] : [])], pins: pinned.map(n => `pin${n}`) }));
   await w.sweep();
   extra.on = true;   // task 9 is listed by the index, but the chain has no such open task
-  w.t.now += 60_000;
-  await w.sweep();
-  expect(w.fullReads()).toBe(2);
+  for (let i = 0; i < 5; i += 1) { w.t.now += 60_000; expect(await w.sweep()).toEqual([addr(1)]); }
+  expect(w.fullReads()).toBe(1);
+  expect(w.fetched()).toBe(1);
 });
 
 it("a full read every 15 minutes still refreshes the rows, whatever the index says", async () => {

@@ -974,12 +974,17 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Addr
   // The endpoint takes at most 100 keys in one batch: a full first call keeps the clock for its own read.
   const withClock = onClock !== undefined && calls.length > 0 && calls[0]!.length < 100;
   if (withClock) calls[0]!.push(CLOCK_SYSVAR_KEY);
-  const readers = await Promise.all(calls.map(keys => observeAccounts(chain, keys)));
-  if (withClock && readers[0] !== undefined) {
-    // Only a reader made from the batch holds the clock. A batch that failed (reader undefined) leaves the clock to its own read.
-    const clock = await readers[0](CLOCK_SYSVAR_KEY).catch(() => null);
-    if (clock !== null && clock.data.length >= 40) onClock!(Number(Buffer.from(clock.data).readBigInt64LE(32)));
-  }
+  // The clock is handed on when the call that carried it answers, not when the last call does: a later call that waits
+  // in the limiter's queue would otherwise stamp an old clock as new.
+  const readers = await Promise.all(calls.map(async (keys, index) => {
+    const reader = await observeAccounts(chain, keys);
+    if (index === 0 && withClock && reader !== undefined) {
+      // Only a reader made from the batch holds the clock. A batch that failed (reader undefined) leaves the clock to its own read.
+      const clock = await reader(CLOCK_SYSVAR_KEY).catch(() => null);
+      if (clock !== null && clock.data.length >= 40) onClock!(Number(Buffer.from(clock.data).readBigInt64LE(32)));
+    }
+    return reader;
+  }));
   if (calls.length === 1) return readers[0];
   const covered = new Map<Address, number>();
   calls.forEach((keys, index) => { for (const key of keys) if (readers[index] !== undefined) covered.set(key, index); });
