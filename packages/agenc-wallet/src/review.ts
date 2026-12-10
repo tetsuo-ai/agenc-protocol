@@ -8,7 +8,7 @@ import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES } from "
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewQuote } from "./client/reviews.js";
 import { WalletError } from "./errors.js";
 import { disputeDeposit, readProgramAccount, readSubmission, readTask, readTurnDownOnChain, snapshotReader } from "./market.js";
-import { publishReviewBytes, type MarketServices } from "./services.js";
+import { publishReviewBytes, type MarketServices, type PublishOptions } from "./services.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { money } from "./views.js";
 
@@ -30,7 +30,7 @@ export function reviewAttachments(input: unknown, task: string): ReviewAttachmen
   }
 }
 
-export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void) {
+export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void, options: PublishOptions & { trusted?: readonly string[] } = {}) {
   const attachments = [...review.attachments];
   const files = review.files ?? [];
   if (!Array.isArray(files) || files.length + attachments.length > 8) throw new WalletError("BAD_REQUEST", "Attach up to eight files.");
@@ -51,6 +51,12 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
     const name = url.hash.slice(1);
     if (!name || !url.pathname.endsWith("/" + file.hash)) continue;
     if (!deliveryFileType(name)) throw new WalletError("BAD_REQUEST", "That file name or type is unsupported.");
+    // A file this wallet recorded as published for this decision needs no read of its public address: the record
+    // was written after the upload, and a read can only meet a cached 404 (0.1.30).
+    if (options.trusted?.includes(file.hash)) {
+      names.push(name);
+      continue;
+    }
     const bytes = await services.fetchFile(file.hash);
     if (!bytes || createHash("sha256").update(bytes).digest("hex") !== file.hash || deliveryFileProblem(name, bytes)) {
       throw new WalletError("BAD_REQUEST", "The referenced input file could not be verified.");
@@ -64,10 +70,8 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
     if (!services.fileLinkPrefix) throw new WalletError("NOT_AVAILABLE", "File storage is unavailable.");
     const hash = createHash("sha256").update(file.bytes).digest("hex");
     publishing(hash);
-    const existing = await services.fetchFile(hash).catch(() => null);
-    if (!existing || createHash("sha256").update(existing).digest("hex") !== hash) {
-      await publishReviewBytes(services, signer, file.bytes);
-    }
+    // Upload first: a read of the public address before it can leave a cached 404 at the store.
+    await publishReviewBytes(services, signer, file.bytes, options);
     publishing(hash, true);
     attachments.push({ uri: services.fileLinkPrefix + hash + "#" + encodeURIComponent(file.name), hash });
   }
