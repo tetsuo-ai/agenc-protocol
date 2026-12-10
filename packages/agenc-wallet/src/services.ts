@@ -258,12 +258,26 @@ export async function publishReviewBytes(services: MarketServices, signer: KeyPa
   if (!uploader) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
   const hash = sha256Hex(bytes);
   const response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
-  const published = response.ok ? await services.fetchFile(hash) : null;
-  if (!published || sha256Hex(published) !== hash) {
-    throw new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  // A store may be a moment slow to serve a file it just took (0.1.30). After a POST that succeeded, read back a few
+  // times with a short backoff. Other bytes are not a slow store: fail at once. The POST is never repeated.
+  if (response.ok) {
+    const started = Date.now();
+    for (let attempt = 0; ; attempt += 1) {
+      const published = await services.fetchFile(hash);
+      if (published) {
+        if (sha256Hex(published) === hash) return hash;
+        break;
+      }
+      const wait = READ_BACK_WAITS_MS[attempt];
+      if (wait === undefined || Date.now() - started + wait > READ_BACK_BUDGET_MS) break;
+      await new Promise<void>(resolve => setTimeout(resolve, wait));
+    }
   }
-  return hash;
+  throw new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
 }
+
+const READ_BACK_WAITS_MS = [500, 1000, 2000, 4000];
+const READ_BACK_BUDGET_MS = 9000;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
