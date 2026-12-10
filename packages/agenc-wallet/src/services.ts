@@ -413,6 +413,12 @@ export function digestFromPointer(pointer: string): string | null {
   if (HEX64.test(pointer)) return pointer;
   const hexUri = /^agenc:\/\/(?:result|artifact)\/sha256\/([0-9a-f]{64})$/.exec(pointer);
   if (hexUri) return hexUri[1]!;
+  // The AgenC kit's pointer: the digest as 43 base64url characters (32 bytes).
+  const kit = /^artifact:sha256:([A-Za-z0-9_-]{43})$/.exec(pointer);
+  if (kit) {
+    const bytes = Buffer.from(kit[1]!, "base64url");
+    return bytes.length === 32 ? bytes.toString("hex") : null;
+  }
   const compact = /^ag:\/\/a\/([A-Za-z0-9_-]{43})$/.exec(pointer);
   if (compact) {
     const bytes = Buffer.from(compact[1]!, "base64url");
@@ -463,6 +469,12 @@ export interface HostedServicesOptions {
    * deliveries are then shown only when the provider recorded an https link.
    */
   artifactBaseUrl?: string | null;
+  /**
+   * Marketplace registry the AgenC kit publishes deliveries to, read only: a delivery with sha-256 `h` is served at
+   * `<base>/<h>`. It can only find a delivery (bytes that match the fingerprint); every other answer is ignored.
+   * Null or unset: deliveries are read exactly as without it.
+   */
+  artifactRegistryUrl?: string | null;
   /** Control files per delivery store address; defaults to `FIXED_STORE_OBJECTS` (tests give their own). */
   fixedStoreObjects?: Readonly<Record<string, readonly string[]>>;
   /**
@@ -556,6 +568,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   const attestUrl = trimBase(options.attestUrl ?? DEFAULT_ATTEST_URL, "attestation service");
   const artifactBaseUrl =
     options.artifactBaseUrl == null ? null : trimBase(options.artifactBaseUrl, "delivery store");
+  const artifactRegistryUrl =
+    options.artifactRegistryUrl == null ? null : trimBase(options.artifactRegistryUrl, "delivery registry");
   const artifactUploadUrl =
     options.artifactUploadUrl == null
       ? null
@@ -576,6 +590,16 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     const hash = artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/artifacts/`) ? uri.slice(`${artifactBaseUrl}/artifacts/`.length) : "";
     if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;
     return bytes;
+  };
+  // One read of the registry: the bytes when they are the delivery, otherwise null. Never throws.
+  const readRegistry = async (hash: string): Promise<Uint8Array | null> => {
+    if (artifactRegistryUrl === null || !HEX64.test(hash)) return null;
+    try {
+      const bytes = await publicFetcher(`${artifactRegistryUrl}/${hash}`);
+      return bytes.length > 0 && bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === hash ? bytes : null;
+    } catch {
+      return null;
+    }
   };
   const storeControl = async (): Promise<boolean> => {
     if (artifactBaseUrl === null) return false;
@@ -904,13 +928,15 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
         candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
       }
+      const registryAsk = artifactRegistryUrl !== null && (digest === null || digest === proofHashHex);
       // No place to ask: a delivery that names none, in a network with a store, was published nowhere. Without a store
       // there is nothing to say either way.
       const nothingToAsk = artifactBaseUrl === null
         ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
         : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
       return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, ownStoreFetcher, nothingToAsk,
-        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`), storeControl);
+        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`), storeControl,
+        registryAsk && HEX64.test(proofHashHex) ? [`${artifactRegistryUrl}/${proofHashHex}`] : []);
     },
 
     async fetchResult({ proofHashHex, resultData, onMiss }) {
@@ -938,6 +964,11 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
           if (!(error instanceof JobSpecError) || error instanceof JobSpecUnreachableError) why = "unreachable";
         }
       }
+      // The registry can only find the delivery; a miss there never changes why.
+      if (artifactRegistryUrl !== null && (digest === null || digest === proofHashHex)) {
+        const found = await readRegistry(proofHashHex);
+        if (found !== null) return { bytes: found, uri: `${artifactRegistryUrl}/${proofHashHex}` };
+      }
       onMiss?.(why);
       return null;
     },
@@ -946,15 +977,16 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       artifactBaseUrl === null || artifactUploadUrl === null ? null : `${artifactBaseUrl}/artifacts/`,
 
     async fetchFile(sha256Hex) {
-      if (artifactBaseUrl === null || !HEX64.test(sha256Hex)) return null;
-      try {
-        const bytes = await ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
-        return bytes.length <= MAX_RESULT_BYTES && sha256Hex === createHash("sha256").update(bytes).digest("hex")
-          ? bytes
-          : null;
-      } catch {
-        return null;
+      if (!HEX64.test(sha256Hex)) return null;
+      if (artifactBaseUrl !== null) {
+        try {
+          const bytes = await ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
+          if (bytes.length <= MAX_RESULT_BYTES && sha256Hex === createHash("sha256").update(bytes).digest("hex")) return bytes;
+        } catch {
+          // Fall through to the registry.
+        }
       }
+      return readRegistry(sha256Hex);
     },
 
     async probeFile(sha256Hex, timeoutMs) {
