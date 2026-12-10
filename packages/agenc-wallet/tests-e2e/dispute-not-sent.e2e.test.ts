@@ -4,6 +4,7 @@
 // dispute could not be tried again. A decision known not sent (no transaction handed to the network,
 // or one that can no longer land) now says so, keeps its note and files, and goes again once, with
 // the evidence it already published. A decision whose outcome is unknown is still checked first.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { getSignatureFromTransaction, type Address } from "@solana/kit";
@@ -88,7 +89,8 @@ it("sends a dispute that failed after its evidence was published again, once, wi
   // The person tries again from Market with those words and the terms read now: it goes out once.
   await w.wallet.confirmReview(sellerJob.id, { action: "dispute", quoteId: record.quote!.id,
     note: record.publication!.review!.note, attachments: record.publication!.review!.attachments }, true);
-  expect(net.posts).toBe(1);
+  // The words go up again with the new send (the store takes the same bytes without a write); one send goes on-chain.
+  expect(net.posts).toBe(2);
   expect(before - await w.balance(seller.address)).toBe(BigInt(held.disputeTotal.lamports));
   expect(charges(seller.id)).toEqual([held.disputeTotal.lamports]);
   const after = await w.wallet.reviewRecord(sellerJob.id);
@@ -220,7 +222,7 @@ it.each(["reject", "change"] as const)("sends a %s that failed after its evidenc
   expect(record.quote!.actions).toContain(action);
   await w.wallet.confirmReview(job.id, { action, quoteId: record.quote!.id, note: record.publication!.review!.note,
     attachments: record.publication!.review!.attachments }, true);
-  expect(net.posts).toBe(1);
+  expect(net.posts).toBe(2);
   expect((await w.wallet.getJob(job.id, true)).status).toBe(action === "reject" ? "in_review" : "changes_requested");
   const cost = action === "reject" ? quote.rejectionTotal.lamports : quote.fee.lamports;
   expect(charges(agent.id)).toEqual([cost]);
@@ -306,4 +308,42 @@ it("reads the delivery for a turn-down before the decision's blockhash, never be
   expect(blockhash).toBeGreaterThan(0);
   expect(events.slice(0, blockhash)).toContain("delivery");
   expect(events.slice(blockhash + 1, send)).not.toContain("delivery");
+}, 120_000);
+
+it("uploads the note and each file before any read of their public address, and sends once", async () => {
+  const seen: string[] = [];
+  w = await startWorld({
+    earn: EARN,
+    services: services => ({
+      ...services,
+      async fetchFile(hash) { seen.push(`get ${hash}`); return services.fetchFile(hash); },
+      resultUploader(signer) {
+        const uploader = services.resultUploader(signer);
+        if (!uploader) return uploader;
+        return { ...uploader, fetch: async (input, init) => {
+          seen.push(`post ${createHash("sha256").update(init!.body as Uint8Array).digest("hex")}`);
+          return uploader.fetch(input, init);
+        } };
+      },
+      async postChangeRequest(envelope, signer, log) {
+        const before = seen.length;
+        await services.postChangeRequest!(envelope, signer, log);
+        if (envelope.role === "worker") seen.push(`note-upload ${seen.length - before}`);
+      },
+    }),
+  });
+  const { seller, sellerJob } = await turnedDown();
+  const contents = Buffer.from("receipt text").toString("base64");
+  const draft = await w.wallet.draftReview(sellerJob.id, "dispute", "The brief asked for no rhyme.", [], seller.id);
+  seen.length = 0;
+  await w.wallet.confirmReview(sellerJob.id, { ...draft, files: [{ name: "receipt.txt", base64: contents }] }, true);
+  const hashes = new Set(seen.filter(line => line.startsWith("get ")).map(line => line.slice(4)));
+  expect(hashes.size).toBeGreaterThan(0);
+  for (const hash of hashes) {
+    const first = seen.findIndex(line => line.endsWith(" " + hash));
+    expect(seen[first]).toBe(`post ${hash}`);
+  }
+  expect(seen.some(line => line.startsWith("post "))).toBe(true);
+  expect(seen.filter(line => line.startsWith("post ")).length).toBe(new Set(seen.filter(line => line.startsWith("post "))).size);
+  expect((await w.wallet.reviewRecord(sellerJob.id)).publication).toMatchObject({ action: "dispute", confirmed: true });
 }, 120_000);

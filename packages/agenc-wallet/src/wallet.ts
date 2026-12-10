@@ -6869,7 +6869,7 @@ export class AgencWallet {
     });
     const envelope: taskThread.TaskThreadEnvelope = {
       v: 1, taskPda: job.task!, parentHash, role: review.action === "dispute" ? "worker" : "buyer",
-      body: review.note, attachments: await publishReviewFiles(this.#services, payer, review, publishing),
+      body: review.note, attachments: await publishReviewFiles(this.#services, payer, review, publishing, this.#log),
       ts: Math.floor(this.#store.state.reviewIntents![job.id]!.createdAt / 1000),
     };
     const { bytes: hash, hex } = await taskThread.envelopeHash(envelope);
@@ -6878,8 +6878,9 @@ export class AgencWallet {
       state.reviewIntents![job.id]!.review = { note: envelope.body, attachments: envelope.attachments.map(({ uri, hash: fingerprint }) => ({ uri, hash: fingerprint })) };
     });
     publishing(hex);
-    const prior = await this.#services.fetchFile(hex).catch(() => null);
-    if (!prior || createHash("sha256").update(prior).digest("hex") !== hex) await post.call(this.#services, envelope, payer);
+    // Upload first, never a read of the note's public address before it: that read can leave a cached 404 at the
+    // store for minutes (0.1.30). The upload route takes an existing note without a write.
+    await post.call(this.#services, envelope, payer, this.#log);
     publishing(hex, true);
     await this.#checkReview(job, review, review.action);
     // The address a reviewer can open: where the note was just published and read back. A network with no

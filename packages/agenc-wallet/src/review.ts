@@ -30,7 +30,7 @@ export function reviewAttachments(input: unknown, task: string): ReviewAttachmen
   }
 }
 
-export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void) {
+export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void, log: (line: string) => void = () => {}) {
   const attachments = [...review.attachments];
   const files = review.files ?? [];
   if (!Array.isArray(files) || files.length + attachments.length > 8) throw new WalletError("BAD_REQUEST", "Attach up to eight files.");
@@ -64,10 +64,8 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
     if (!services.fileLinkPrefix) throw new WalletError("NOT_AVAILABLE", "File storage is unavailable.");
     const hash = createHash("sha256").update(file.bytes).digest("hex");
     publishing(hash);
-    const existing = await services.fetchFile(hash).catch(() => null);
-    if (!existing || createHash("sha256").update(existing).digest("hex") !== hash) {
-      await publishReviewBytes(services, signer, file.bytes);
-    }
+    // Upload first: a read of the public address before it can leave a cached 404 at the store.
+    await publishReviewBytes(services, signer, file.bytes, log);
     publishing(hash, true);
     attachments.push({ uri: services.fileLinkPrefix + hash + "#" + encodeURIComponent(file.name), hash });
   }

@@ -247,33 +247,62 @@ export interface MarketServices {
    * when the network has no message host, and asking for changes is then
    * unavailable.
    */
-  postChangeRequest?(envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner): Promise<void>;
+  postChangeRequest?(envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, log?: (line: string) => void): Promise<void>;
   /** The message host the earn side reads change requests from. */
   taskThreadTransport?: ReturnType<typeof taskThread.createContentTransport>;
 }
 
-/** Check the public read path before committing a fingerprint or referencing a file. */
-export async function publishReviewBytes(services: MarketServices, signer: KeyPairSigner, bytes: Uint8Array): Promise<string> {
+/** Set on an upload answer the store confirmed: its sha256, byte count and public address are ours (0.1.30). */
+export const STORE_CONFIRMED_HEADER = "x-agenc-store-confirmed";
+
+/**
+ * Publish bytes and check the public read path before committing a fingerprint or referencing a file.
+ * The upload goes first: a GET of a file's public address before its upload can leave a cached 404 at the store's
+ * edge for minutes. An upload that fails is then checked against the store (exactly these bytes there means
+ * published). An upload the store confirmed is followed by a short read-back that fails on other bytes but lets a
+ * copy that is not served yet pass. The upload is never repeated.
+ */
+export async function publishReviewBytes(
+  services: MarketServices,
+  signer: KeyPairSigner,
+  bytes: Uint8Array,
+  log: (line: string) => void = () => {},
+): Promise<string> {
   const uploader = services.resultUploader(signer);
   if (!uploader) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
   const hash = sha256Hex(bytes);
-  const response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
-  // A store may be a moment slow to serve a file it just took (0.1.30). After a POST that succeeded, read back a few
-  // times with a short backoff. Other bytes are not a slow store: fail at once. The POST is never repeated.
-  if (response.ok) {
-    const started = Date.now();
-    for (let attempt = 0; ; attempt += 1) {
-      const published = await services.fetchFile(hash);
-      if (published) {
-        if (sha256Hex(published) === hash) return hash;
-        break;
-      }
-      const wait = READ_BACK_WAITS_MS[attempt];
-      if (wait === undefined || Date.now() - started + wait > READ_BACK_BUDGET_MS) break;
-      await new Promise<void>(resolve => setTimeout(resolve, wait));
-    }
+  const failed = new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  let response: Response | null = null;
+  let thrown: unknown = null;
+  try {
+    response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
+  } catch (error) {
+    thrown = error;
   }
-  throw new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  if (!response?.ok) {
+    // The upload route may be down while the store has the file: a resend still works.
+    const there = await services.fetchFile(hash).catch(() => null);
+    if (there && sha256Hex(there) === hash) return hash;
+    if (thrown !== null) throw thrown;
+    throw failed;
+  }
+  const confirmed = response.headers.get(STORE_CONFIRMED_HEADER) === "1";
+  const started = Date.now();
+  for (let attempt = 0; ; attempt += 1) {
+    const published = await services.fetchFile(hash);
+    if (published) {
+      if (sha256Hex(published) === hash) return hash;
+      throw failed;
+    }
+    const wait = READ_BACK_WAITS_MS[attempt];
+    if (wait === undefined || Date.now() - started + wait > READ_BACK_BUDGET_MS) break;
+    await new Promise<void>(resolve => setTimeout(resolve, wait));
+  }
+  if (confirmed) {
+    log(`evidence ${hash}: the store confirmed the upload, its public copy is not served yet`);
+    return hash;
+  }
+  throw failed;
 }
 
 const READ_BACK_WAITS_MS = [500, 1000, 2000, 4000];
@@ -591,9 +620,9 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     ...discovery,
     exchangeRelay: new ExchangeRelay(new URL(siteUrl).origin, fetchImpl),
     ...(artifactBaseUrl !== null && artifactUploadUrl !== null ? {
-      async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner) {
+      async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, log?: (line: string) => void) {
         const data = new TextEncoder().encode(taskThread.canonicalEnvelopeJson(taskThread.assertTaskThreadEnvelope(envelope)));
-        await publishReviewBytes(this, signer, data);
+        await publishReviewBytes(this, signer, data, log);
       },
     } : {}),
     async fetchReviewEvidence(uri, hash) {
@@ -895,12 +924,19 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (stored?.sha256 !== digest) {
           return new Response(null, { status: 502 });
         }
+        // The route's answer is proof when it names our hash, our length and our public address (0.1.30). A field
+        // that is there and differs is a bad answer; a field that is missing (an older store) is no proof.
+        const address = artifactBaseUrl === null ? null : `${artifactBaseUrl}/artifacts/${digest}`;
+        if ((stored.bytes !== undefined && stored.bytes !== raw.length) || (address !== null && stored.uri !== undefined && stored.uri !== address)) {
+          return new Response(null, { status: 502 });
+        }
+        const proven = address !== null && stored.bytes === raw.length && stored.uri === address;
         knownInStore = digest;
         // The worker runtime wants exactly `{ "uri": ... }`. The delivery is
         // addressed by its fingerprint; the store keeps it at that address.
         return new Response(
           JSON.stringify({ uri: `agenc://result/sha256/${digest}` }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          { status: 200, headers: { "content-type": "application/json", ...(proven ? { [STORE_CONFIRMED_HEADER]: "1" } : {}) } },
         );
       };
       return { url: artifactUploadUrl, fetch: upload };
