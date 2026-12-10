@@ -268,14 +268,22 @@ export type FileProbe =
 /** Set on an upload answer the store confirmed: its sha256, byte count and public address are ours (0.1.30). */
 export const STORE_CONFIRMED_HEADER = "x-agenc-store-confirmed";
 
-/** One time budget for every read-back of one decision. It starts at the first read-back. */
+/**
+ * One time budget for every read-back of one decision. It counts only re-reading: the waits between reads and the
+ * reads after the first one of each item. Upload time and each item's first read do not count.
+ */
 export interface ReadBackBudget {
   ms: number;
-  startedAt: number | null;
+  usedMs: number;
 }
 
 export function newReadBackBudget(ms = READ_BACK_TOTAL_MS): ReadBackBudget {
-  return { ms, startedAt: null };
+  return { ms, usedMs: 0 };
+}
+
+/** What one read of a file may take: 3 s, and 1 s more for every 64 KiB of the file (3 s for a note, 7 s for 256 KiB). */
+export function readTimeoutMs(size: number): number {
+  return READ_BACK_READ_MS + 1000 * Math.floor(size / 65_536);
 }
 
 export interface PublishOptions {
@@ -323,6 +331,7 @@ export async function publishReviewBytes(
   const hash = sha256Hex(bytes);
   const failed = new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
   const budget = options.budget ?? newReadBackBudget();
+  const readTimeout = readTimeoutMs(bytes.length);
   let response: Response | null = null;
   let thrown: unknown = null;
   try {
@@ -332,7 +341,7 @@ export async function publishReviewBytes(
   }
   if (!response?.ok) {
     // The upload route may be down or busy while the store has the file: a resend still works.
-    const there = await probeOnce(services, hash, READ_BACK_READ_MS);
+    const there = await probeOnce(services, hash, readTimeout);
     if (there.state === "found") {
       options.published?.(hash, true);
       return hash;
@@ -341,19 +350,21 @@ export async function publishReviewBytes(
     throw failed;
   }
   const confirmed = response.headers.get(STORE_CONFIRMED_HEADER) === "1";
-  budget.startedAt ??= Date.now();
-  let last: FileProbe = { state: "missing" };
+  let last = await probeOnce(services, hash, readTimeout);
   for (let attempt = 0; ; attempt += 1) {
-    const remaining = budget.ms - (Date.now() - budget.startedAt);
-    last = await probeOnce(services, hash, Math.max(MIN_READ_MS, Math.min(READ_BACK_READ_MS, remaining)));
     if (last.state === "found") {
       options.published?.(hash, true);
       return hash;
     }
     if (last.state === "other") throw failed;
+    // A retry (its wait and a read that may take its whole timeout) starts only if the budget can hold it, so a
+    // store that never answers ends after the first read's timeout plus the budget at most.
     const wait = READ_BACK_WAITS_MS[attempt];
-    if (wait === undefined || budget.ms - (Date.now() - budget.startedAt) <= wait) break;
+    if (wait === undefined || budget.usedMs + wait + readTimeout > budget.ms) break;
+    const started = Date.now();
     await new Promise<void>(resolve => setTimeout(resolve, wait));
+    last = await probeOnce(services, hash, readTimeout);
+    budget.usedMs += Math.max(Date.now() - started, 0);
   }
   if (confirmed && last.state === "missing") {
     options.log?.(`evidence ${hash}: the store confirmed the upload, its public copy is not served yet`);
@@ -366,7 +377,6 @@ export async function publishReviewBytes(
 const READ_BACK_WAITS_MS = [500, 1000, 2000, 4000];
 const READ_BACK_TOTAL_MS = 10_000;
 const READ_BACK_READ_MS = 3000;
-const MIN_READ_MS = 1000;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 

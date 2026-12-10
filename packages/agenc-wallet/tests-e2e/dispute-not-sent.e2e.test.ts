@@ -406,3 +406,32 @@ it("sends once on a resend with a kept file whose public address still answers a
   expect(after.entries.filter(entry => entry.action === "dispute")).toHaveLength(1);
   expect(before - await w.balance(seller.address)).toBe(BigInt(record.quote!.disputeTotal.lamports));
 }, 120_000);
+
+it("a decision whose evidence takes longer than the 60 s scope is not sent, keeps its words and files, and goes once on a resend", async () => {
+  const contents = Buffer.from("receipt text").toString("base64");
+  const slow = { first: true };
+  w = await startWorld({
+    earn: EARN,
+    services: services => ({ ...services, async postChangeRequest(envelope, signer, options) {
+      await services.postChangeRequest!(envelope, signer, options);
+      if (envelope.role === "worker" && slow.first) { slow.first = false; await new Promise(resolve => setTimeout(resolve, 61_000)); }
+    } }),
+  });
+  const { seller, sellerJob } = await turnedDown();
+  const draft = await w.wallet.draftReview(sellerJob.id, "dispute", "The brief asked for no rhyme.", [], seller.id);
+  const before = await w.balance(seller.address);
+  const failed = await w.wallet.confirmReview(sellerJob.id, { ...draft, files: [{ name: "receipt.txt", base64: contents }] }, true)
+    .then(() => null, (cause: unknown) => cause as WalletError);
+  expect(failed).not.toBeNull();
+  expect(await w.balance(seller.address)).toBe(before);
+  const record = await w.wallet.reviewRecord(sellerJob.id);
+  expect(record.publication).toMatchObject({ action: "dispute", confirmed: false, notSent: true });
+  expect(record.publication!.signature).toBeUndefined();
+  expect(record.publication!.review!.note).toBe("The brief asked for no rhyme.");
+  expect(record.publication!.review!.attachments).toHaveLength(1);
+  const kept = record.publication!.review!;
+  await w.wallet.confirmReview(sellerJob.id, { action: "dispute", quoteId: record.quote!.id, note: kept.note, attachments: kept.attachments }, true);
+  const after = await w.wallet.reviewRecord(sellerJob.id);
+  expect(after.entries.filter(entry => entry.action === "dispute")).toHaveLength(1);
+  expect(before - await w.balance(seller.address)).toBe(BigInt(record.quote!.disputeTotal.lamports));
+}, 180_000);

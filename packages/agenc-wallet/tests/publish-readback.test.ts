@@ -5,6 +5,7 @@ import { publishReviewFiles } from "../src/review.js";
 import {
   createHostedServices,
   newReadBackBudget,
+  readTimeoutMs,
   publishReviewBytes,
   sha256Hex,
   type MarketServices,
@@ -58,7 +59,7 @@ describe("publishReviewBytes", () => {
     const caught = post(f).catch((error: unknown) => error as Error);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(((await caught) as Error).message).toBe(WORDS);
-    expect(f.calls.filter(c => c === "get")).toHaveLength(5);
+    expect(f.calls.filter(c => c === "get")).toHaveLength(4);
     expect(f.calls.filter(c => c === "post")).toHaveLength(1);
   });
 
@@ -224,6 +225,78 @@ describe("the hosted upload route's answer", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ uri: `agenc://result/sha256/${hash}` });
     expect(response.headers.get("x-agenc-store-confirmed")).toBeNull();
+  });
+});
+
+describe("a slow link, one budget for the decision (round 4)", () => {
+  afterEach(() => vi.useRealTimers());
+  const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  const item = (i: number, size = 40) => new TextEncoder().encode(`item ${i} `.repeat(Math.ceil(size / 7)).slice(0, size));
+
+  /** Every upload takes `uploadMs` and is confirmed; each good read takes `readMs`. `cached` hashes answer a 404. */
+  async function slow(opts: { uploadMs: number; readMs: number; cached?: Set<string>; hang?: boolean }) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const signer = await generateKeyPairSigner();
+    const stored = new Map<string, Uint8Array>();
+    const services = createHostedServices({
+      artifactBaseUrl: BASE,
+      artifactUploadUrl: `${BASE}/api/artifacts`,
+      fetchImpl: (async (_input: unknown, init?: { body?: Uint8Array }) => {
+        await sleep(opts.uploadMs);
+        const body = init!.body as Uint8Array;
+        const digest = sha256Hex(body);
+        stored.set(digest, body);
+        return new Response(JSON.stringify({ uri: `${BASE}/artifacts/${digest}`, sha256: digest, bytes: body.length }), { status: 200 });
+      }) as typeof fetch,
+      publicFetcher: async (uri: string) => {
+        const digest = uri.slice(`${BASE}/artifacts/`.length);
+        if (opts.hang) return new Promise<Uint8Array>(() => {});
+        await sleep(opts.readMs);
+        if (opts.cached?.has(digest)) throw Object.assign(new JobSpecError("refused 404"), { status: 404 });
+        return stored.get(digest)!;
+      },
+    });
+    return { services, signer };
+  }
+
+  it("9 items with uploads of 1.5 s and good reads of 2.5 s pass", async () => {
+    const h = await slow({ uploadMs: 1500, readMs: 2500 });
+    const budget = newReadBackBudget();
+    await drive((async () => { for (let i = 0; i < 9; i += 1) await publishReviewBytes(h.services, h.signer, item(i), { budget }); })());
+    expect(budget.usedMs).toBe(0);
+  });
+
+  it("9 items with uploads of 0.7 s and reads of 1.2 s pass", async () => {
+    const h = await slow({ uploadMs: 700, readMs: 1200 });
+    const budget = newReadBackBudget();
+    await drive((async () => { for (let i = 0; i < 9; i += 1) await publishReviewBytes(h.services, h.signer, item(i), { budget }); })());
+    expect(budget.usedMs).toBe(0);
+  });
+
+  it("one cached 404 on item 1, then reads of 1.2 s, passes", async () => {
+    const first = item(0);
+    const h = await slow({ uploadMs: 700, readMs: 1200, cached: new Set([sha256Hex(first)]) });
+    const budget = newReadBackBudget();
+    const lines: string[] = [];
+    await drive((async () => {
+      await publishReviewBytes(h.services, h.signer, first, { budget, log: l => lines.push(l) });
+      for (let i = 1; i < 9; i += 1) await publishReviewBytes(h.services, h.signer, item(i), { budget });
+    })());
+    expect(lines).toHaveLength(1);
+    expect(budget.usedMs).toBeLessThanOrEqual(10_000);
+  });
+
+  it("a store that never answers fails within the first read's timeout plus the budget", async () => {
+    const h = await slow({ uploadMs: 700, readMs: 0, hang: true });
+    const started = Date.now();
+    const caught = await drive(publishReviewBytes(h.services, h.signer, item(0))).catch((error: unknown) => error as Error);
+    expect((caught as Error).message).toBe(WORDS);
+    expect(Date.now() - started).toBeLessThanOrEqual(700 + 3000 + 10_000 + 100);
+  });
+
+  it("gives a 256 KiB file 7 s and a note 3 s", () => {
+    expect(readTimeoutMs(300)).toBe(3000);
+    expect(readTimeoutMs(256 * 1024)).toBe(7000);
   });
 });
 
