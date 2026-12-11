@@ -41,6 +41,16 @@ export const IDLE_TICK_FLOOR_SECONDS = 120;
 export const BACKOFF_FIRST_MS = 60_000;
 export const BACKOFF_MAX_MS = 60 * 60_000;
 
+/**
+ * A refusal that names a wait at least this long holds the wallet's own passes until the time it names (0.1.31). The
+ * marketplace's daily limit names the time left until 00:00 UTC; its rate limits name a second or two. During that
+ * time a few calls still get answers from the install's small reserve for its own actions (a turn-down, an
+ * approval): such an answer does not mean the allowance is back, so it does not end the hold.
+ */
+export const HOLD_AFTER_MS = 10 * 60_000;
+/** The longest hold: a day. */
+export const HOLD_MAX_MS = 24 * 60 * 60_000;
+
 /** How many history intervals pass before the history is read even when no balance changed. */
 export const HISTORY_RECHECK_FACTOR = 6;
 /** The history is read at least this often (0.1.28 value). */
@@ -55,6 +65,7 @@ function seconds(value: unknown, range: readonly [number, number], fallback: num
 export class PollPolicy {
   #settings: PollSettings = { ...DEFAULT_POLL_SETTINGS };
   #backoffUntil = Number.NEGATIVE_INFINITY;
+  #heldUntil = Number.NEGATIVE_INFINITY;
   #lastRefusalAt = Number.NEGATIVE_INFINITY;
   #nextBackoffMs = BACKOFF_FIRST_MS;
   readonly #now: () => number;
@@ -95,8 +106,14 @@ export class PollPolicy {
   noteRefusal(retryAfterMs: number | null): void {
     this.#lastRefusalAt = this.#now();
     const asked = retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
+    // A long wait the server named (its daily limit) holds the wallet's own passes until then, at most a day. A hold
+    // that is on keeps its end; one that is over (or came before a clock set back) gives way to the new one.
+    if (asked >= HOLD_AFTER_MS) {
+      const until = this.#now() + Math.min(asked, HOLD_MAX_MS);
+      this.#heldUntil = this.held() ? Math.max(this.#heldUntil, until) : until;
+    }
     // Several calls of one burst are refused together: that is one refusal, not a doubling per call.
-    if (this.backingOff()) {
+    if (this.#quiet()) {
       this.#backoffUntil = Math.max(this.#backoffUntil, Math.min(this.#now() + BACKOFF_MAX_MS, this.#now() + asked));
       return;
     }
@@ -108,19 +125,39 @@ export class PollPolicy {
   /**
    * Any answer from the connection ends the doubling. An answer to a call that was sent after the last
    * refusal also ends the quiet time: the connection takes calls again. An answer to a call sent before
-   * it (several calls out together) does not.
+   * it (several calls out together) does not. No answer ends a hold (`held`).
    */
   noteAnswer(sentAt?: number): void {
     this.#nextBackoffMs = BACKOFF_FIRST_MS;
-    if (sentAt !== undefined && sentAt > this.#lastRefusalAt && this.backingOff()) this.#backoffUntil = this.#now();
+    if (sentAt !== undefined && sentAt > this.#lastRefusalAt && this.#quiet()) this.#backoffUntil = this.#now();
   }
 
-  /** Quiet until this time (ms since epoch), for the passes nobody asked for. */
+  /** Quiet until this time (ms since epoch), for the passes nobody asked for. At most an hour after a refusal. */
   get backoffUntil(): number {
     return this.#backoffUntil;
   }
 
+  /** Held until this time (ms since epoch): the end of the long wait a refusal named. */
+  get heldUntil(): number {
+    return this.#heldUntil;
+  }
+
+  /** The passes nobody asked for wait: a quiet time after refusals, or a hold. */
   backingOff(): boolean {
+    return this.#quiet() || this.held();
+  }
+
+  /**
+   * A refusal named a long wait (the daily limit) and it is not over: the wallet sends nothing nobody asked for,
+   * except for a job that cannot wait (see the wallet's timer). Calls the person makes still go.
+   */
+  held(): boolean {
+    // An end further away than the longest hold comes from a clock set back: it is no hold (the next refusal makes one).
+    const left = this.#heldUntil - this.#now();
+    return left > 0 && left <= HOLD_MAX_MS;
+  }
+
+  #quiet(): boolean {
     return this.#now() < this.#backoffUntil;
   }
 
