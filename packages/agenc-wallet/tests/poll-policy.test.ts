@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PollPolicy, DEFAULT_POLL_SETTINGS, BACKOFF_FIRST_MS, BACKOFF_MAX_MS } from "../src/poll-policy.js";
+import { PollPolicy, DEFAULT_POLL_SETTINGS, BACKOFF_FIRST_MS, BACKOFF_MAX_MS, HOLD_AFTER_MS, HOLD_MAX_MS } from "../src/poll-policy.js";
 import { RpcLimit } from "../src/rpc-limit.js";
 import { SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError } from "@solana/kit";
 
@@ -109,7 +109,8 @@ describe("poll policy", () => {
     const other = limit.run(() => new Promise<string>(resolve => { finishOther = () => resolve("ok"); }), { wait: "always" });
     await new Promise(resolve => setImmediate(resolve));
     now += 1_000;
-    await expect(limit.run(async () => { throw refused("3600"); }, { wait: "always" })).rejects.toBeTruthy();
+    // A wait shorter than a hold (HOLD_AFTER_MS): a quiet time an answer can end.
+    await expect(limit.run(async () => { throw refused("300"); }, { wait: "always" })).rejects.toBeTruthy();
     expect(polls.backingOff()).toBe(true);
     finishOther();
     await other;
@@ -121,5 +122,60 @@ describe("poll policy", () => {
     // The next refusal starts from the first quiet time again.
     await expect(limit.run(async () => { throw refused(); }, { wait: "always" })).rejects.toBeTruthy();
     expect(polls.backoffUntil - now).toBe(BACKOFF_FIRST_MS);
+  });
+
+  // 0.1.31: the daily limit names the time left until 00:00 UTC. Until then a few calls are answered from the install's
+  // small reserve for its own actions; such an answer must not start the passes again (they would spend that reserve).
+  it("holds until the long wait a refusal named, and no answer ends the hold", async () => {
+    let now = 9_000_000;
+    const polls = new PollPolicy(() => now);
+    const limit = new RpcLimit({
+      ratePerSecond: Infinity, burst: 4, now: () => now, sleep: async () => {},
+      onRefusal: ms => polls.noteRefusal(ms), onAnswer: sentAt => polls.noteAnswer(sentAt),
+    });
+    await expect(limit.run(async () => { throw refused(String(7 * 3600)); }, { wait: "always" })).rejects.toBeTruthy();
+    expect(polls.held()).toBe(true);
+    expect(polls.heldUntil - now).toBe(7 * 3_600_000);
+    // The quiet time after refusals keeps its hour; the hold is what lasts.
+    expect(polls.backoffUntil - now).toBe(BACKOFF_MAX_MS);
+    // A call sent after the refusal is answered (a person's turn-down on the reserve): still held.
+    now += 200_000;
+    await expect(limit.run(async () => "ok", { wait: "always" })).resolves.toBe("ok");
+    expect(polls.held()).toBe(true);
+    expect(polls.backingOff()).toBe(true);
+    // Another refusal of the same limit names a shorter wait (nearer 00:00 UTC): the hold keeps its end.
+    now += 60_000;
+    await expect(limit.run(async () => { throw refused(String(6 * 3600)); }, { wait: "always" })).rejects.toBeTruthy();
+    expect(polls.heldUntil).toBe(9_000_000 + 7 * 3_600_000);
+    // At the time it named, it is over, and nothing else holds the passes.
+    now = polls.heldUntil;
+    expect(polls.held()).toBe(false);
+    expect(polls.backingOff()).toBe(false);
+  });
+
+  it("a short wait is no hold, and no hold lasts more than a day", () => {
+    const now = 1_000_000;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(HOLD_AFTER_MS - 1);
+    expect(polls.held()).toBe(false);
+    expect(polls.backingOff()).toBe(true);
+    polls.noteRefusal(3 * HOLD_MAX_MS);
+    expect(polls.held()).toBe(true);
+    expect(polls.heldUntil - now).toBe(HOLD_MAX_MS);
+  });
+
+  it("a clock set back by more than a day does not stretch a hold", () => {
+    let now = 50 * HOLD_MAX_MS;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(6 * 3_600_000);
+    expect(polls.held()).toBe(true);
+    now -= 2 * HOLD_MAX_MS;
+    expect(polls.held()).toBe(false);
+    // The next refusal of the limit holds again, from the clock as it is now.
+    polls.noteRefusal(6 * 3_600_000);
+    expect(polls.held()).toBe(true);
+    expect(polls.heldUntil - now).toBe(6 * 3_600_000);
+    now += 6 * 3_600_000;
+    expect(polls.held()).toBe(false);
   });
 });
