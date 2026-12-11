@@ -66,12 +66,16 @@ async function hashOnly(w: World, n: number, reviewWindowSecs: number, claimOnly
   return { jobId: posted.id, task, worker, workerAgent, client, hash: proof.toString("hex"), text: new TextDecoder().decode(couplet), publish, deliver };
 }
 
-/** Both clocks in 5 s steps, with a real beat after each so the wallet's promises settle. */
+/**
+ * Both clocks one second at a time, with a real beat after each so the wallet's promises settle. A step longer than
+ * 3 s would end every read a decision bounds with a 3 s timer (`reviewRead`) before it answers, and no automatic
+ * decision would ever run.
+ */
 async function advanceBoth(w: World, ms: number, each?: () => Promise<void>) {
-  for (let left = ms; left > 0; left -= 5_000) {
-    w.sandbox.advanceClock(5);
-    await vi.advanceTimersByTimeAsync(Math.min(5_000, left));
-    await new Promise<void>(resolve => realTimeout(resolve, 3));
+  for (let left = ms; left > 0; left -= 1_000) {
+    w.sandbox.advanceClock(1);
+    await vi.advanceTimersByTimeAsync(Math.min(1_000, left));
+    await new Promise<void>(resolve => realTimeout(resolve, 5));
     await each?.();
   }
 }
@@ -164,7 +168,7 @@ async function measure(market: Market, minutes = 60, options: { held?: boolean; 
   w.wallet.start();
   // Desktop's panel asks for the overview and the list every 20 s while Market is on screen.
   const panel = market === "open" ? async () => {
-    if (Date.now() % 20_000 < 5_000) { await w.wallet.overview({}); await w.wallet.listJobs({ role: "buying" }, true); }
+    if (Date.now() % 20_000 < 1_000) { await w.wallet.overview({}); await w.wallet.listJobs({ role: "buying" }, true); }
   } : undefined;
   await advanceBoth(w, 120_000, panel);
   for (let settled = 0; settled < 3;) { settled += 1; await new Promise<void>(resolve => realTimeout(resolve, 150)); }
@@ -280,8 +284,9 @@ it("four requests taken and not delivered yet: the claims come from the pass's b
 }, 600_000);
 
 // In a hold, what money needs still goes: a request taken with an hour of review time is looked at every 10 minutes
-// (a sixth of its review time, the longest a delivery may go unseen), and a delivery made during the hold is seen.
-it("in a hold, an open job is still looked at every sixth of its review time, and a delivery made then is seen", async () => {
+// (a sixth of its review time, the longest a delivery may go unseen), a delivery made during the hold is seen, and
+// when nothing was published for it the automatic change request is sent before its review time ends.
+it("in a hold, an open job is still looked at every sixth of its review time, a delivery made then is seen and sent back", async () => {
   const { result, claimed, w } = await measure("closed", 60, { held: true, world: "short" });
   if (!MEASURE) {
     // No full pass; one batch read of the job each 10 minutes (and its clock with it).
@@ -294,6 +299,10 @@ it("in a hold, an open job is still looked at every sixth of its review time, an
   await advanceBoth(w, 11 * 60_000);
   for (let settled = 0; settled < 3;) { settled += 1; await new Promise<void>(resolve => realTimeout(resolve, 150)); }
   expect((await w.wallet.listJobs({ role: "buying" }, true)).find(row => row.id === job.jobId)?.status).toBe("delivered");
+  // Nothing was published for it: after the 10-minute settle time the change request goes, in the hold.
+  await advanceBoth(w, 15 * 60_000);
+  for (let settled = 0; settled < 3;) { settled += 1; await new Promise<void>(resolve => realTimeout(resolve, 150)); }
+  expect((await w.wallet.listJobs({ role: "buying" }, true)).find(row => row.id === job.jobId)?.status).toBe("changes_requested");
 }, 600_000);
 
 // ---- what the waits keep ----
@@ -320,11 +329,11 @@ async function passes(w: World, minutes: number) {
   }
 }
 
-it("a delivery never published: 10 looks by itself, then none until the person opens the job or the wallet starts again", async () => {
+it("a delivery never published: 10 looks by itself, then one a day; the person opening the job looks at once", async () => {
   const { w, fetchesOf } = await fetchCounted();
   const job = await hashOnly(w, 1, 24 * 3600);
   await passes(w, 6 * 60);
-  // 30 s, 1, 2, 4, 8, 16, 32 minutes, then an hour: the tenth look about 3 hours after the first, then no more.
+  // 30 s, 1, 2, 4, 8, 16, 32 minutes, then an hour: the tenth look about 3 hours after the first (183.5 minutes).
   expect(fetchesOf(job.hash)).toBe(10);
   const unread = await w.wallet.listJobs({ role: "buying" }, true);
   expect(unread.find(row => row.id === job.jobId)).toMatchObject({ status: "delivered", result: null, deliveryUnread: "unpublished" });
@@ -332,11 +341,18 @@ it("a delivery never published: 10 looks by itself, then none until the person o
   await w.wallet.getJob(job.jobId, false);
   await passes(w, 30);
   expect(fetchesOf(job.hash)).toBe(10);
+  // Then one look a day: the eleventh a day after the tenth (at 1,623.5 minutes), none before.
+  await passes(w, 1_623 - 390);
+  expect(fetchesOf(job.hash)).toBe(10);
+  await passes(w, 1);
+  expect(fetchesOf(job.hash)).toBe(11);
+  await passes(w, 60);
+  expect(fetchesOf(job.hash)).toBe(11);
   // The person opens the job: a look at once, then the waits from 30 s again.
   await w.wallet.getJob(job.jobId, true);
-  expect(fetchesOf(job.hash)).toBe(11);
+  expect(fetchesOf(job.hash)).toBe(12);
   await passes(w, 2);
-  expect(fetchesOf(job.hash)).toBe(13);
+  expect(fetchesOf(job.hash)).toBe(14);
   // A wallet that starts again looks at its first pass.
   await w.wallet.close();
   w.wallet = await w.reopen();
@@ -345,7 +361,7 @@ it("a delivery never published: 10 looks by itself, then none until the person o
   expect(fetchesOf(job.hash)).toBe(before + 1);
 }, 600_000);
 
-it("a delivery published later is read at its next look; one waiting for review, after its looks stopped, at its hourly readability look", async () => {
+it("a delivery published later is read at its next look; one waiting for review, after its looks went daily, at its hourly readability look", async () => {
   const { w, fetchesOf } = await fetchCounted();
   const early = await hashOnly(w, 1, 24 * 3600);
   const late = await hashOnly(w, 2, 24 * 3600);
@@ -365,8 +381,8 @@ it("a delivery published later is read at its next look; one waiting for review,
   const settled = fetchesOf(early.hash);
   await passes(w, 10);
   expect(fetchesOf(early.hash)).toBe(settled);
-  // The other is published only after its looks stopped. The readability watch (0.1.29: every hour while it waits for
-  // review) still looks; once it finds it readable, the next pass reads it.
+  // The other is published only after its looks went daily. The readability watch (0.1.29: every hour while it waits
+  // for review) still looks; once it finds it readable, the next pass reads it.
   await passes(w, 6 * 60);
   expect(fetchesOf(late.hash)).toBe(10);
   await late.publish();
@@ -377,25 +393,41 @@ it("a delivery published later is read at its next look; one waiting for review,
   expect(shown.deliveryUnread).toBeUndefined();
 }, 600_000);
 
-it("a paid job's delivery published after its looks stopped is read when the person opens the job", async () => {
+it("a paid job's delivery published after its looks went daily is read at once when opened, or at its daily look, and tidied", async () => {
   const { w, fetchesOf } = await fetchCounted();
-  const job = await hashOnly(w, 4, 3600);
-  // Its review time ran out and it was paid (a keeper's auto-accept).
+  const opened = await hashOnly(w, 4, 3600);
+  const unopened = await hashOnly(w, 5, 3600);
+  // Their review times ran out and both were paid (a keeper's auto-accept).
   w.sandbox.advanceClock(3600 + 600);
   const { treasury } = await readProtocolConfig(w.sandbox.chain);
-  await job.client.autoAcceptTaskResult({ task: job.task, worker: job.workerAgent, treasury, creator: w.wallet.mainAddress as Address,
-    workerAuthority: job.worker.address, authority: job.worker });
+  for (const job of [opened, unopened]) {
+    await job.client.autoAcceptTaskResult({ task: job.task, worker: job.workerAgent, treasury, creator: w.wallet.mainAddress as Address,
+      workerAuthority: job.worker.address, authority: job.worker });
+  }
   await passes(w, 6 * 60);
-  expect(fetchesOf(job.hash)).toBe(10);
-  const listed = async () => (await w.wallet.listJobs({ role: "buying" }, true)).find(row => row.id === job.jobId)!;
-  expect(await listed()).toMatchObject({ status: "paid", result: null });
-  await job.publish();
+  expect(fetchesOf(opened.hash)).toBe(10);
+  expect(fetchesOf(unopened.hash)).toBe(10);
+  const listed = async (id: string) => (await w.wallet.listJobs({ role: "buying" }, true)).find(row => row.id === id)!;
+  expect(await listed(opened.jobId)).toMatchObject({ status: "paid", result: null });
+  await opened.publish();
+  await unopened.publish();
   await passes(w, 2 * 60);
-  expect(fetchesOf(job.hash)).toBe(10);
-  expect((await listed()).result).toBeNull();
-  const opened = await w.wallet.getJob(job.jobId, true);
-  expect(opened.result).toMatchObject({ text: job.text, verified: true });
-  expect(fetchesOf(job.hash)).toBe(11);
+  expect(fetchesOf(opened.hash)).toBe(10);
+  expect((await listed(opened.jobId)).result).toBeNull();
+  // The person opens one: read at once.
+  const shown = await w.wallet.getJob(opened.jobId, true);
+  expect(shown.result).toMatchObject({ text: opened.text, verified: true });
+  expect(fetchesOf(opened.hash)).toBe(11);
+  await passes(w, 2);
+  // The other is read at its daily look (a day after its tenth look, at 1,623.5 minutes), then tidied: the rent of its
+  // accounts goes back to the buyer.
+  await passes(w, 1_623 - 482);
+  expect(fetchesOf(unopened.hash)).toBe(10);
+  const before = await w.balance(w.wallet.mainAddress);
+  await passes(w, 2);
+  expect(fetchesOf(unopened.hash)).toBe(11);
+  expect((await listed(unopened.jobId)).result).toMatchObject({ text: unopened.text, verified: true });
+  expect(await w.balance(w.wallet.mainAddress)).toBeGreaterThan(before);
 }, 600_000);
 
 it("a readable delivery is read at the first pass, once, as before", async () => {
