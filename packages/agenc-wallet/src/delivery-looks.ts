@@ -6,7 +6,8 @@
 // wallet takes by itself: 30 s, then twice as long after every look that finds nothing, at most an hour. After 10 such
 // looks in a row it is looked for once a day, so one published late is still read and its job tidied (the rent goes
 // back to the buyer). A place that could not be asked (an error, not an answer) is asked again soon: 30 s, doubling, at
-// most 5 minutes, and that never lengthens the wait for a missing delivery nor counts toward the daily looks.
+// most 5 minutes, and that never lengthens the wait for a missing delivery nor counts toward its daily looks. After 12
+// such looks in a row (a host that never answers) the waits step up the same way: up to an hour, then daily.
 //
 // The looks are kept per job and delivery (the wallet passes a key made of both, and starts them again for a new
 // submission), never per fingerprint alone: two jobs delivered with one fingerprint each get their own looks. A look
@@ -25,6 +26,8 @@ export const DELIVERY_MISSES_BEFORE_DAILY = 10;
 export const DELIVERY_DAILY_WAIT_MS = 24 * 60 * 60_000;
 /** The longest wait after looks that could not ask (a store error): the idle pace. */
 export const DELIVERY_UNREACHABLE_LONGEST_WAIT_MS = 5 * 60_000;
+/** Looks in a row that could not ask, before their waits step up like a missing delivery's (a host that never answers). */
+export const DELIVERY_UNREACHABLE_SOON_LOOKS = 12;
 /** Deliveries remembered at most; the one looked at longest ago goes first. */
 const MAX_REMEMBERED = 1_000;
 
@@ -51,6 +54,7 @@ export interface DeliveryLookOptions {
   missesBeforeDaily?: number;
   dailyWaitMs?: number;
   unreachableLongestWaitMs?: number;
+  unreachableSoonLooks?: number;
   maxRemembered?: number;
 }
 
@@ -62,6 +66,7 @@ export class DeliveryLooks {
   readonly #missesBeforeDaily: number;
   readonly #dailyWaitMs: number;
   readonly #unreachableLongestWaitMs: number;
+  readonly #unreachableSoonLooks: number;
   readonly #maxRemembered: number;
 
   constructor(options: DeliveryLookOptions = {}) {
@@ -70,6 +75,7 @@ export class DeliveryLooks {
     this.#missesBeforeDaily = Math.max(1, options.missesBeforeDaily ?? DELIVERY_MISSES_BEFORE_DAILY);
     this.#dailyWaitMs = Math.max(this.#longestWaitMs, options.dailyWaitMs ?? DELIVERY_DAILY_WAIT_MS);
     this.#unreachableLongestWaitMs = Math.max(this.#firstWaitMs, options.unreachableLongestWaitMs ?? DELIVERY_UNREACHABLE_LONGEST_WAIT_MS);
+    this.#unreachableSoonLooks = Math.max(0, options.unreachableSoonLooks ?? DELIVERY_UNREACHABLE_SOON_LOOKS);
     this.#maxRemembered = Math.max(1, options.maxRemembered ?? MAX_REMEMBERED);
   }
 
@@ -107,9 +113,18 @@ export class DeliveryLooks {
     return this.#remembered.get(key)?.missing ?? 0;
   }
 
-  /** Whether the looks are daily now. */
+  /** Whether the looks are daily now: after a row of misses, or of looks that could not ask. */
   daily(key: string): boolean {
-    return this.misses(key) >= this.#missesBeforeDaily;
+    const kept = this.#remembered.get(key);
+    return kept !== undefined && (kept.missing >= this.#missesBeforeDaily ||
+      kept.unreachable - this.#unreachableSoonLooks >= this.#missesBeforeDaily);
+  }
+
+  /** The wait after the `steps`-th look in a row that found nothing: 30 s doubling, at most an hour, then daily. */
+  #ladder(steps: number): number {
+    return steps >= this.#missesBeforeDaily
+      ? this.#dailyWaitMs
+      : Math.min(this.#longestWaitMs, this.#firstWaitMs * 2 ** Math.min(steps - 1, 30));
   }
 
   /** What a look found, whoever asked for it. A delivery that was read is forgotten. */
@@ -123,13 +138,15 @@ export class DeliveryLooks {
     if (look === "missing") {
       kept.missing += 1;
       kept.unreachable = 0;
-      wait = kept.missing >= this.#missesBeforeDaily
-        ? this.#dailyWaitMs
-        : Math.min(this.#longestWaitMs, this.#firstWaitMs * 2 ** Math.min(kept.missing - 1, 30));
+      wait = this.#ladder(kept.missing);
     } else {
-      // A place that could not be asked says nothing about the delivery: ask again soon, whatever the row of misses.
+      // A place that could not be asked says nothing about the delivery: ask again soon, whatever the row of misses. A
+      // host that never answers: after the first looks the waits step up like a miss's, and never get shorter.
       kept.unreachable += 1;
-      wait = Math.min(this.#unreachableLongestWaitMs, this.#firstWaitMs * 2 ** Math.min(kept.unreachable - 1, 30));
+      const steps = kept.unreachable - this.#unreachableSoonLooks;
+      wait = steps <= 0
+        ? Math.min(this.#unreachableLongestWaitMs, this.#firstWaitMs * 2 ** Math.min(kept.unreachable - 1, 30))
+        : Math.max(this.#unreachableLongestWaitMs, this.#ladder(steps));
     }
     kept.at = now;
     kept.nextAt = now + wait;

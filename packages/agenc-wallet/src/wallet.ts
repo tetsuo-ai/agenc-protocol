@@ -533,6 +533,24 @@ const UNREAD_LAST_TRIES_SECS = 15 * 60;
 const DECISION_LOOK_MARGIN_MS = 10 * 60_000;
 /** 0.1.31: a look at least this old is taken again before an automatic change request publishes or sends anything. */
 const FRESH_LOOK_MS = 60_000;
+/**
+ * 0.1.31: a turn-down whose quote read gave up waits for the job's next pass only while that pass will have this much time
+ * beside the landing margin: for its reads, the note and the send of either decision, and a few more tries.
+ */
+const NEXT_PASS_ROOM_MS = 3 * 60_000;
+/** 0.1.31: while a turn-down waits for its next pass the timer wakes at least this often, whatever the pace (`#nextWakeMs`). */
+const DEFERRED_WAKE_MS = 20_000;
+/**
+ * 0.1.31: the quote read of an automatic decision waits 3 s, as before, and 3 s more for each read of the same job before it
+ * that gave up in a row, at most 15 s (`#automaticQuote`).
+ */
+const AUTO_QUOTE_FIRST_MS = 3_000;
+const AUTO_QUOTE_LONGEST_MS = 15_000;
+/**
+ * What the readability watch did with the turn-down at this pass. `deferred` (0.1.31): its gate holds, but its quote read
+ * gave up, so it is weighed again at the job's next pass and no change is asked meanwhile.
+ */
+type TurnDownStep = "sent" | "kept" | "deferred";
 /** The public note an automatic "Ask for changes" sends the provider for a delivery that cannot be read, and what the person is told. */
 const UNREAD_CHANGE_WORDS = Object.freeze({
   unpublished: {
@@ -892,6 +910,10 @@ export class AgencWallet {
   readonly #deliveryLooks = new DeliveryLooks();
   /** The submission (claim generation and count) each job's looks are for: a new one starts its looks again (0.1.31). */
   readonly #lookSubmission = new Map<string, string>();
+  /** A turn-down whose quote read gave up, per job: when it is weighed again (unix ms, 0.1.31). */
+  readonly #turnDownDeferred = new Map<string, number>();
+  /** The automatic decisions' quote reads that gave up in a row, per job (0.1.31). A read that answers clears it. */
+  readonly #autoQuoteGaveUp = new Map<string, number>();
   /**
    * When a step for a job last ended with an error (unix ms) and how many in a row: the job is due again 1, 2, 4 ...
    * wakes later (at most the idle pace). A step that goes through clears it.
@@ -4601,8 +4623,12 @@ export class AgencWallet {
     // A delivery waiting for review: its review end, so its looks do not wait near the change-request window.
     const inReview = seen.status === "pending_validation" && seen.submission?.status === SubmissionStatus.Submitted;
     await this.#refreshDelivery(this.#jobRecord(job.id), { reviewEndsAt: inReview ? seen.submission!.reviewDeadlineAt : undefined });
-    if (protectFiles && !observed && await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
-    if (protectFiles && !observed && await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock)) return;
+    const turnDownStep = protectFiles && !observed
+      ? await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock) : "kept";
+    if (turnDownStep === "sent") return;
+    // 0.1.31: a turn-down that could not be weighed at this pass comes first at the next one, not a change request now.
+    if (protectFiles && !observed &&
+        await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock, turnDownStep === "deferred")) return;
 
     if (seen.status === "completed") {
       if (!this.#jobRecord(job.id).finalDeliveryChecked) {
@@ -4922,14 +4948,16 @@ export class AgencWallet {
    * minutes, an hour, then every hour) until it can or the job is settled, and, with the setting on, turn it down
    * by itself near the end of its review time (`autoTurnDownGate`). The turn-down is the Market card's own: the same
    * send, with a note of its own. It runs here, in the wallet's tracking pass, so it works with the window closed.
-   * Returns true when it turned the delivery down.
+   * Returns `sent` when it turned the delivery down, and `deferred` when its quote read gave up: it is weighed again at
+   * the next pass, and no change is asked meanwhile (0.1.31).
    */
-  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>, passClock?: () => Promise<TrackingClock>): Promise<boolean> {
+  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>, passClock?: () => Promise<TrackingClock>): Promise<TurnDownStep> {
+    this.#turnDownDeferred.delete(job.id);
     const submission = seen?.submission;
     const probe = this.#services.probeDelivery;
     if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
         submission?.status !== SubmissionStatus.Submitted || !probe || privateRequirementFromSpec(job.jobSpec) ||
-        job.deliveryPointer?.hash !== submission.proofHashHex) return false;
+        job.deliveryPointer?.hash !== submission.proofHashHex) return "kept";
     const key = `${submission.proofHashHex}:${submission.submissionCount}`;
     let watch = job.deliveryRead?.key === key ? job.deliveryRead : newWatch(key);
     const save = (next: ReadWatch) => {
@@ -4979,7 +5007,7 @@ export class AgencWallet {
     }
 
     const last = watch.checks.at(-1);
-    if (last?.state !== "unreadable" || watch.everReadable) return false;
+    if (last?.state !== "unreadable" || watch.everReadable) return "kept";
     const gateEnabled = () => this.#autoTurnDownOn();
     let chainNow = 0;
     const gateAt = async (shared = false) => {
@@ -4989,11 +5017,11 @@ export class AgencWallet {
     let gate = await gateAt(true);
     if (!gate.ok) {
       this.#logReadDecision(job.id, "kept", gate.why);
-      return false;
+      return "kept";
     }
     // Do not send twice in a row when a send did not go: try again after a while, and on every pass at the very end.
     const tried = watch.triedAt;
-    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return false;
+    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return "kept";
     // One more look right before the send: only a definite no turns it down, and a readable one never is.
     const final = await look();
     // The gate below reads the setting again, after the look: turned off while it ran, nothing goes.
@@ -5002,14 +5030,35 @@ export class AgencWallet {
     gate = await gateAt();
     if (!gate.ok) {
       this.#logReadDecision(job.id, "kept", gate.why);
-      return false;
+      return "kept";
     }
+    const readFrom = this.#now();
+    const read = await this.#automaticQuote(job, provider);
+    if (read === null) {
+      // 0.1.31: the quote read gave up (after its wait, or on an error), so this pass cannot weigh the turn-down. The job's
+      // next pass weighs it again, 1, 2, 4 ... wakes later as a failed step is tried again, and no change is asked
+      // meanwhile (the change request needs the same read). That pass must come while either decision still has time:
+      // the landing margin and `NEXT_PASS_ROOM_MS`, and one wake more, as another pass may still run at its wake. When not
+      // even the next wake leaves that, a change may be asked at this pass, as before 0.1.31: both keep their deadline.
+      const wake = this.#polls.checkEveryMs();
+      const spent = Math.max(0, this.#now() - readFrom);
+      const longestWait = deadlineMs - chainNow - spent - wake - REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 - NEXT_PASS_ROOM_MS;
+      if (longestWait >= wake) {
+        // Whole wakes from the start of this pass. 1 s of slack: a wake can come a few ms before its time.
+        const wakes = Math.floor(Math.min(this.#retryWaitMs(job, this.#autoQuoteGaveUp.get(job.id) ?? 1), longestWait) / wake);
+        this.#turnDownDeferred.set(job.id, (this.#jobServed.get(job.id) ?? this.#now()) + wakes * wake - 1_000);
+        this.#logReadDecision(job.id, "deferred", "the quote could not be read in time, so it is weighed again at the next pass");
+        return "deferred";
+      }
+      this.#logReadDecision(job.id, "kept", "the quote could not be read in time, and the review time ends too soon to wait for the next pass");
+      return "kept";
+    }
+    const quote = read.quote;
     save({ ...watch, triedAt: this.#now() });
-    const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
     if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
         quote.reviewEndsAt !== deadlineMs || !quote.actions.includes("reject")) {
       this.#logReadDecision(job.id, "kept", "the delivery or its review time changed, or it cannot be turned down now");
-      return false;
+      return "kept";
     }
     this.#log(`job ${job.id} delivery readability: turning it down: ${gate.why}`);
     const landing = landingWindow();
@@ -5033,7 +5082,7 @@ export class AgencWallet {
         { beforeSend: checkBeforeSend, abandon: landing.signal });
     } catch (error) {
       this.#log(`job ${job.id} delivery readability: the turn-down was not sent: ${describeError(error)}`);
-      return false;
+      return "kept";
     } finally {
       landing.close();
     }
@@ -5043,7 +5092,7 @@ export class AgencWallet {
     });
     this.#logReadDecision(job.id, "turned down", gate.why);
     await this.#afterReview(job.id, job.task, "reject");
-    return true;
+    return "sent";
   }
 
   /**
@@ -5054,7 +5103,7 @@ export class AgencWallet {
    * nor twice for the same delivery: the attempt is kept with the delivery it was for. A turn-down stays the person's.
    */
   async #protectUnreadDelivery(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>,
-    clock?: () => Promise<TrackingClock>) {
+    clock?: () => Promise<TrackingClock>, turnDownDeferred = false) {
     const submission = seen?.submission;
     if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
         submission?.status !== SubmissionStatus.Submitted || job.result !== null || privateRequirementFromSpec(job.jobSpec)) return false;
@@ -5078,6 +5127,9 @@ export class AgencWallet {
       this.#unreadMoments.set(job.id, { ...this.#unreadMomentsOf(job.id, submission.proofHashHex), wake });
       return false;
     }
+    // 0.1.31: this pass could not weigh the turn-down and weighs it again at the next one: no change is asked meanwhile.
+    // The settle time above runs on, so the change request keeps its own timeline.
+    if (turnDownDeferred) return false;
     const tried = this.#unreadChangeTried.get(attempt);
     if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && left > UNREAD_LAST_TRIES_SECS) return false;
     // 0.1.31: the looks the wallet takes by itself can wait (`#deliveryLooks`). Near this window every pass looks
@@ -5094,7 +5146,7 @@ export class AgencWallet {
     }
     this.#unreadChangeTried.set(attempt, this.#now());
     this.#unreadMoments.set(job.id, { ...this.#unreadMomentsOf(job.id, submission.proofHashHex), tried: this.#now() });
-    const quote = await reviewRead(this.#quoteReview(job, provider, null).then(read => read.quote));
+    const quote = (await this.#automaticQuote(job, provider))?.quote;
     if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
         quote.reviewEndsAt !== deadline * 1000 || !quote.actions.includes("change") || !this.#services.postChangeRequest) return false;
     const prior = this.#store.state.reviewIntents?.[job.id];
@@ -5130,6 +5182,20 @@ export class AgencWallet {
     } finally {
       landing.close();
     }
+  }
+
+  /**
+   * The review quote an automatic decision (turn-down or change request) needs, or null when its read gave up (0.1.31):
+   * after 3 s, and 3 s more for each read for this job that gave up in a row before it, at most 15 s. Both decisions need
+   * this read and it runs in the background, so a slow connection or a busy computer must not make it give up at every
+   * pass until the review ends. Passes run their jobs side by side, so a longer wait holds up no other job. The person's
+   * own review of this job waits for it, as for any step of the pass (the job's lock).
+   */
+  async #automaticQuote(job: JobRecord, provider: Address) {
+    const gaveUp = this.#autoQuoteGaveUp.get(job.id) ?? 0;
+    const read = await reviewRead(this.#quoteReview(job, provider, null), Math.min(AUTO_QUOTE_LONGEST_MS, AUTO_QUOTE_FIRST_MS * (gaveUp + 1)));
+    if (read === null) this.#autoQuoteGaveUp.set(job.id, gaveUp + 1); else this.#autoQuoteGaveUp.delete(job.id);
+    return read;
   }
 
   /** Jobs whose review time the chain's own clock shows as over: the review deadline (seconds) that was seen to be past. */
@@ -10097,7 +10163,7 @@ export class AgencWallet {
           if (this.#polls.held()) for (const id of this.#jobsThatCannotWait()) jobs.add(id);
           if (jobs.size > 0) void this.#tick(true, jobs);
         }
-        arm(intervalMs ?? this.#polls.checkEveryMs());
+        arm(intervalMs ?? this.#nextWakeMs());
       }, delay);
       this.#timer.unref?.();
     };
@@ -10144,6 +10210,16 @@ export class AgencWallet {
     this.#checkTimer.unref?.();
     this.#summaryTimer = setInterval(() => this.#logRpcSummary(), RPC_SUMMARY_MS);
     this.#summaryTimer.unref?.();
+  }
+
+  /**
+   * How long the timer sleeps until its next wake: the pace, and at most 20 s while a turn-down waits for its next pass
+   * (0.1.31). That wait was measured at the pace of its moment. If the server slows the pace down since, or another pass
+   * runs at that wake, the job still gets its pass in time. A wake by itself costs no call, and full passes keep their pace.
+   */
+  #nextWakeMs(): number {
+    const pace = this.#polls.checkEveryMs();
+    return this.#turnDownDeferred.size > 0 ? Math.min(pace, DEFERRED_WAKE_MS) : pace;
   }
 
   /**
@@ -10321,6 +10397,9 @@ export class AgencWallet {
     // A step that failed is tried again 1, 2, 4 ... wakes later, at most one idle pace, and not after the review end plus 10 minutes.
     const retryAt = this.#failedRetryAt(job);
     if (retryAt !== undefined && retryAt <= end + FAILED_STEP_GRACE_MS) moments.push(retryAt);
+    // A turn-down whose quote read gave up is weighed again then (0.1.31).
+    const deferred = this.#turnDownDeferred.get(job.id);
+    if (deferred !== undefined) moments.push(deferred);
     return moments;
   }
 
@@ -10330,14 +10409,18 @@ export class AgencWallet {
    */
   #failedRetryAt(job: JobRecord): number | undefined {
     const failed = this.#jobFailedAt.get(job.id);
-    if (failed === undefined) return undefined;
+    return failed === undefined ? undefined : failed.at + this.#retryWaitMs(job, failed.tries);
+  }
+
+  /** The wait after the `tries`-th time in a row: 1, 2, 4 ... wakes, with the limits `#failedRetryAt` names. */
+  #retryWaitMs(job: JobRecord, tries: number): number {
     const wake = this.#polls.checkEveryMs();
     let cap = Math.max(this.#polls.idleTickMs(), wake);
     const left = typeof job.reviewDeadlineAt === "number" ? job.reviewDeadlineAt * 1000 - this.#now() : 0;
     if (left > 0) cap = Math.min(cap, Math.max(wake, left / 6));
     // No review time known yet: a delivery may come any time, so the wait is at most the job's first-sight time.
     else if (typeof job.reviewDeadlineAt !== "number") cap = Math.min(cap, Math.max(wake, this.#firstSightMs(job)));
-    return failed.at + Math.min(wake * 2 ** Math.min(failed.tries - 1, 20), cap);
+    return Math.min(wake * 2 ** Math.min(tries - 1, 20), cap);
   }
 
   /** The jobs with a moment that has come since their last pass started. */
@@ -10348,6 +10431,8 @@ export class AgencWallet {
     for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
     for (const id of this.#jobFailedAt.keys()) if (jobs[id] === undefined) this.#jobFailedAt.delete(id);
     for (const id of this.#lookSubmission.keys()) if (jobs[id] === undefined) this.#lookSubmission.delete(id);
+    for (const id of this.#turnDownDeferred.keys()) if (jobs[id]?.chainStatus !== "pending_validation") this.#turnDownDeferred.delete(id);
+    for (const id of this.#autoQuoteGaveUp.keys()) if (jobs[id]?.chainStatus !== "pending_validation") this.#autoQuoteGaveUp.delete(id);
     for (const job of Object.values(jobs)) {
       if (this.#awaitsDeliveryLook(job)) {
         // 0.1.31: the next look for a paid job's delivery, in a pass for it alone (now, after a clock set back).

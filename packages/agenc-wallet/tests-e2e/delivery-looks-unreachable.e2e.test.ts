@@ -39,14 +39,15 @@ async function hashOnly(w: World, reviewWindowSecs: number) {
   return { jobId: posted.id, at: w.clock.now };
 }
 
-/** A world whose delivery store fails while `failing.on` is set: every fetch ends as unreachable (a network error). */
+/** A world whose delivery store fails while `failing.on` is set: every fetch ends as unreachable (a network error), and is counted. */
 async function storeThatFails() {
-  const failing = { on: false };
+  const failing = { on: false, asked: 0 };
   world = await startWorld({ services: services => new Proxy(services, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (key !== "fetchResult" || typeof value !== "function") return value;
     return (input: { onMiss?: (why: string) => void }, ...rest: unknown[]) => {
       if (!failing.on) return (value as (...a: unknown[]) => unknown).call(target, input, ...rest);
+      failing.asked += 1;
       input.onMiss?.("unreachable");
       return Promise.resolve(null);
     };
@@ -67,7 +68,8 @@ function decisions(w: World, scenario: string, job: { jobId: string; at: number 
       lines.push(`DECISION ${scenario} job ${Math.round((w.clock.now - job.at) / 1000)}s ${status}`);
     },
     get status() { return last; },
-    write() {
+    write(...more: string[]) {
+      lines.push(...more);
       console.log(lines.join("\n"));
       if (process.env.DECISIONS_OUT) appendFileSync(process.env.DECISIONS_OUT, lines.join("\n") + "\n");
     },
@@ -118,4 +120,24 @@ it("2 h review, default settings: a store error just before the change request d
   await passesUntil(w, job, 30 * 60, log);
   log.write();
   expect(atItsTime).toBe("changes_requested");
+}, 600_000);
+
+// The 24 h review, turn-down off: the store does not answer for 23 hours. It is asked less and less, once a day after about
+// 4 hours. From 10 minutes before the change-request window every pass asks again, so the first pass after it is back sees
+// that nothing was published. Changes are asked when the 10 minutes of settle time from there are over, as before.
+it("24 h review, turn-down off: a host that never answers is asked less and less, and does not delay the change request", async () => {
+  const { w, failing } = await storeThatFails();
+  w.wallet.turnDownUnreadableSetting(false, true);
+  failing.on = true;
+  const job = await hashOnly(w, 24 * 3600);
+  const log = decisions(w, "unreachable-24h", job);
+  await passesUntil(w, job, (22 * 60 - 11) * 60, log);
+  const asked = failing.asked;
+  await passesUntil(w, job, 23 * 3600, log);
+  failing.on = false;
+  await passesUntil(w, job, 23 * 3600 + 640, log);
+  log.write(`RESULT unreachable-24h the store was asked ${asked} times in the first 21 h 49 min`);
+  expect(log.status).toBe("changes_requested");
+  // 22 looks in about 4 hours, the next one a day later.
+  expect(asked).toBeLessThanOrEqual(22);
 }, 600_000);

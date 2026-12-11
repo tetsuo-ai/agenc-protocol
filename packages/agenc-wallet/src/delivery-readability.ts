@@ -174,9 +174,13 @@ export function newWatch(key: string): ReadWatch {
   return { key, checks: [], everReadable: false, nextAt: 0 };
 }
 
-/** The watch after one more look. */
+/**
+ * The watch after one more look. Over the cap the oldest look goes, but never the first of the run that ends now (0.1.31):
+ * `autoTurnDownGate` measures the time since it, and a turn-down weighed at every pass would push it out within minutes.
+ */
 export function recordCheck(watch: ReadWatch, check: ReadCheck): ReadWatch {
-  const checks = [...watch.checks, check].slice(-MAX_KEPT_CHECKS);
+  const checks = [...watch.checks, check];
+  while (checks.length > MAX_KEPT_CHECKS) checks.splice(checks.every(kept => kept.state === check.state) ? 1 : 0, 1);
   return {
     ...watch,
     checks,

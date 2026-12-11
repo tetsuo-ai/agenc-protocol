@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DELIVERY_DAILY_WAIT_MS, DELIVERY_FIRST_WAIT_MS, DELIVERY_LONGEST_WAIT_MS, DELIVERY_MISSES_BEFORE_DAILY,
-  DELIVERY_UNREACHABLE_LONGEST_WAIT_MS, DeliveryLooks,
+  DELIVERY_UNREACHABLE_LONGEST_WAIT_MS, DELIVERY_UNREACHABLE_SOON_LOOKS, DeliveryLooks,
 } from "../src/delivery-looks.js";
 
 const HASH = "ab".repeat(32);
@@ -94,11 +94,34 @@ describe("delivery looks", () => {
     looks.note(JOB_A, "missing", now);
     expect(looks.misses(JOB_A)).toBe(8);
     expect(looks.dueAt(JOB_A, now)! - now).toBe(60 * MIN);
-    // Errors alone never make the looks daily.
-    const errors = new DeliveryLooks();
-    inARow(errors, JOB_B, 50, START, "unreachable");
-    expect(errors.daily(JOB_B)).toBe(false);
-    expect(errors.misses(JOB_B)).toBe(0);
+  });
+
+  it("a host that never answers is asked every 5 minutes for 12 looks, then less often, then daily", () => {
+    const looks = new DeliveryLooks();
+    const waits: number[] = [];
+    let now = START;
+    // 12 looks at most 5 minutes apart, then 9 on the miss ladder (never under 5 minutes), then daily.
+    const until = DELIVERY_UNREACHABLE_SOON_LOOKS + DELIVERY_MISSES_BEFORE_DAILY;
+    for (let i = 1; i <= until + 1; i++) {
+      expect(looks.due(JOB_A, now)).toBe(true);
+      looks.note(JOB_A, "unreachable", now);
+      expect(looks.daily(JOB_A)).toBe(i >= until);
+      const next = looks.dueAt(JOB_A, now)!;
+      waits.push(next - now);
+      now = next;
+    }
+    expect(waits).toEqual([0.5, 1, 2, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 8, 16, 32, 60, 60, 24 * 60, 24 * 60].map(minutes => minutes * MIN));
+    // The first day: 22 looks in about 4 hours, instead of one every 5 minutes for good (288 a day).
+    expect(waits.slice(0, until - 1).reduce((sum, wait) => sum + wait, 0)).toBe(243.5 * MIN);
+    // No miss was counted, and an answer starts the waits again from 30 s: the delivery is missing, its first miss.
+    expect(looks.misses(JOB_A)).toBe(0);
+    looks.note(JOB_A, "missing", now);
+    expect(looks.daily(JOB_A)).toBe(false);
+    expect(looks.misses(JOB_A)).toBe(1);
+    expect(looks.dueAt(JOB_A, now)! - now).toBe(DELIVERY_FIRST_WAIT_MS);
+    // A store error after that: asked again after 30 s, the run of errors starts over.
+    looks.note(JOB_A, "unreachable", looks.dueAt(JOB_A, now)!);
+    expect(looks.daily(JOB_A)).toBe(false);
   });
 
   it("forgets a delivery that was read, daily looks included", () => {

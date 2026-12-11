@@ -131,6 +131,20 @@ describe("the gate for turning it down by itself", () => {
   it("never lets two looks seconds apart pass, however long ago the first unreadable look was", () => {
     expect(autoTurnDownGate(base({ watch: watchOf(look(now - 3 * HOUR, "unreadable"), look(now - 2 * HOUR, "unknown"), look(now - 20_000, "unreadable"), look(now - 10_000, "unreadable")) })).ok).toBe(false);
   });
+  it("stays open when it is weighed at every pass: the first look of the run is kept when older ones are dropped", () => {
+    // 60 looks, 20 s apart (the server's pace), after one 100 minutes ago: more than a watch keeps.
+    const often = Array.from({ length: 60 }, (_, i) => look(now - 20 * MIN + i * 20_000, "unreadable"));
+    const watch = watchOf(look(now - 3 * HOUR, "unknown"), look(now - 100 * MIN, "unreadable"), look(now - 90 * MIN, "unreadable"), ...often);
+    expect(watch.checks).toHaveLength(MAX_KEPT_CHECKS);
+    expect(watch.checks[0]!.at).toBe(now - 100 * MIN);
+    expect(watch.checks.slice(1).map(check => check.at)).toEqual(often.slice(1 - MAX_KEPT_CHECKS).map(check => check.at));
+    expect(autoTurnDownGate(base({ watch })).ok).toBe(true);
+    // A run that an unknown look broke stays out: the gate counts from the first look after it.
+    const broken = watchOf(look(now - 100 * MIN, "unreadable"), look(now - 25 * MIN, "unknown"), ...often);
+    expect(broken.checks).toHaveLength(MAX_KEPT_CHECKS);
+    expect(broken.checks[0]!.at).toBe(often[0]!.at);
+    expect(autoTurnDownGate(base({ watch: broken }))).toMatchObject({ ok: false, why: "the looks are less than 30 minutes apart" });
+  });
   it("measures the gap on the chain's clock too, when the looks have it", () => {
     const at = (wall: number, chain: number | undefined): ReadCheck => ({ at: now - wall, ...(chain !== undefined && { chainAt: now - chain }), state: "unreadable", reason: "r" });
     // The wallet's clock jumped, the chain's did not.
