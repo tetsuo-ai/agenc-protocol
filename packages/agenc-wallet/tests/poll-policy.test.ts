@@ -178,4 +178,39 @@ describe("poll policy", () => {
     now += 6 * 3_600_000;
     expect(polls.held()).toBe(false);
   });
+
+  it("discards an invalid hold and bounds quiet time after a clock correction without another refusal", () => {
+    let now = 50 * HOLD_MAX_MS;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(6 * 3_600_000);
+    now -= 2 * HOLD_MAX_MS;
+    expect(polls.held()).toBe(false);
+    now += BACKOFF_MAX_MS;
+    expect.soft(polls.backingOff()).toBe(false);
+    // The old end is now within a day again.
+    now += 29 * 3_600_000;
+    expect.soft(polls.held()).toBe(false);
+    expect(polls.backingOff()).toBe(false);
+  });
+
+  it("does not revive an expired hold when the clock crosses its end again", () => {
+    let now = 50 * HOLD_MAX_MS;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(6 * 3_600_000);
+    now += 6 * 3_600_000;
+    expect(polls.backingOff()).toBe(false);
+    now -= 3_600_000;
+    expect(polls.held()).toBe(false);
+  });
+
+  it("accepts an answer sent after the clock correction to end the rebased quiet time", () => {
+    let now = 50 * HOLD_MAX_MS;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(6 * 3_600_000);
+    now -= 2 * HOLD_MAX_MS;
+    expect(polls.backingOff()).toBe(true);
+    now += 1_000;
+    polls.noteAnswer(now);
+    expect(polls.backingOff()).toBe(false);
+  });
 });

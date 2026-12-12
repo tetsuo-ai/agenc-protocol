@@ -104,22 +104,22 @@ export class PollPolicy {
 
   /** Pass the time of a pause the connection asked for (Retry-After) or a first pause when it named none. */
   noteRefusal(retryAfterMs: number | null): void {
-    this.#lastRefusalAt = this.#now();
+    const now = this.#checkTime();
+    this.#lastRefusalAt = now;
     const asked = retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
     // A long wait the server named (its daily limit) holds the wallet's own passes until then, at most a day. A hold
     // that is on keeps its end; one that is over (or came before a clock set back) gives way to the new one.
     if (asked >= HOLD_AFTER_MS) {
-      const until = this.#now() + Math.min(asked, HOLD_MAX_MS);
-      this.#heldUntil = this.held() ? Math.max(this.#heldUntil, until) : until;
+      this.#heldUntil = Math.max(this.#heldUntil, now + Math.min(asked, HOLD_MAX_MS));
     }
     // Several calls of one burst are refused together: that is one refusal, not a doubling per call.
-    if (this.#quiet()) {
-      this.#backoffUntil = Math.max(this.#backoffUntil, Math.min(this.#now() + BACKOFF_MAX_MS, this.#now() + asked));
+    if (now < this.#backoffUntil) {
+      this.#backoffUntil = Math.max(this.#backoffUntil, now + Math.min(BACKOFF_MAX_MS, asked));
       return;
     }
     const wait = Math.min(BACKOFF_MAX_MS, Math.max(this.#nextBackoffMs, asked));
     this.#nextBackoffMs = Math.min(BACKOFF_MAX_MS, this.#nextBackoffMs * 2);
-    this.#backoffUntil = Math.max(this.#backoffUntil, this.#now() + wait);
+    this.#backoffUntil = now + wait;
   }
 
   /**
@@ -128,23 +128,27 @@ export class PollPolicy {
    * it (several calls out together) does not. No answer ends a hold (`held`).
    */
   noteAnswer(sentAt?: number): void {
+    this.#checkTime();
     this.#nextBackoffMs = BACKOFF_FIRST_MS;
-    if (sentAt !== undefined && sentAt > this.#lastRefusalAt && this.#quiet()) this.#backoffUntil = this.#now();
+    if (sentAt !== undefined && sentAt > this.#lastRefusalAt) this.#backoffUntil = Number.NEGATIVE_INFINITY;
   }
 
   /** Quiet until this time (ms since epoch), for the passes nobody asked for. At most an hour after a refusal. */
   get backoffUntil(): number {
+    this.#checkTime();
     return this.#backoffUntil;
   }
 
   /** Held until this time (ms since epoch): the end of the long wait a refusal named. */
   get heldUntil(): number {
+    this.#checkTime();
     return this.#heldUntil;
   }
 
   /** The passes nobody asked for wait: a quiet time after refusals, or a hold. */
   backingOff(): boolean {
-    return this.#quiet() || this.held();
+    const now = this.#checkTime();
+    return now < this.#backoffUntil || now < this.#heldUntil;
   }
 
   /**
@@ -152,13 +156,20 @@ export class PollPolicy {
    * except for a job that cannot wait (see the wallet's timer). Calls the person makes still go.
    */
   held(): boolean {
-    // An end further away than the longest hold comes from a clock set back: it is no hold (the next refusal makes one).
-    const left = this.#heldUntil - this.#now();
-    return left > 0 && left <= HOLD_MAX_MS;
+    return this.#checkTime() < this.#heldUntil;
   }
 
-  #quiet(): boolean {
-    return this.#now() < this.#backoffUntil;
+  #checkTime(): number {
+    const now = this.#now();
+    // Forget expired or impossible deadlines so a later clock change cannot revive them.
+    if (this.#heldUntil <= now || this.#heldUntil - now > HOLD_MAX_MS) this.#heldUntil = Number.NEGATIVE_INFINITY;
+    if (this.#backoffUntil <= now) this.#backoffUntil = Number.NEGATIVE_INFINITY;
+    if (now < this.#lastRefusalAt) {
+      // Keep at most the quiet time that remained at the last refusal.
+      this.#backoffUntil += now - this.#lastRefusalAt;
+      this.#lastRefusalAt = now;
+    }
+    return now;
   }
 
   /** Pace of a pass while something is open. */
