@@ -4554,7 +4554,7 @@ export class AgencWallet {
     if (seen === null) return;
 
     if (job.terms?.contest) {
-      await this.#trackContest(job, seen);
+      await this.#trackContest(job, seen, protectFiles);
       return;
     }
     if (request) {
@@ -4619,15 +4619,18 @@ export class AgencWallet {
       if (lookedFor !== undefined && lookedFor !== submissionId) this.#deliveryLooks.forget(this.#lookKey(job.id, pointer));
       this.#lookSubmission.set(job.id, submissionId);
     }
-    if (protectFiles && await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen)) return;
+    const fileStep = protectFiles ? await this.#protectRequiredDelivery(this.#jobRecord(job.id), provider, seen) : undefined;
+    if (fileStep === "sent") return;
     // A delivery waiting for review: its review end, so its looks do not wait near the change-request window.
     const inReview = seen.status === "pending_validation" && seen.submission?.status === SubmissionStatus.Submitted;
     await this.#refreshDelivery(this.#jobRecord(job.id), { reviewEndsAt: inReview ? seen.submission!.reviewDeadlineAt : undefined });
-    const turnDownStep = protectFiles && !observed
+    // A failed evidence check must not fall through to either automatic decision about an unread delivery.
+    const protectUnread = protectFiles && !observed && fileStep !== "unavailable";
+    const turnDownStep = protectUnread
       ? await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock) : "kept";
     if (turnDownStep === "sent") return;
     // 0.1.31: a turn-down that could not be weighed at this pass comes first at the next one, not a change request now.
-    if (protectFiles && !observed &&
+    if (protectUnread &&
         await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock, turnDownStep === "deferred")) return;
 
     if (seen.status === "completed") {
@@ -4839,40 +4842,52 @@ export class AgencWallet {
     return true;
   }
 
-  async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>) {
-    if (await this.#reconcileAutomaticChanges(job)) return true;
+  async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>): Promise<"sent" | "unavailable" | void> {
+    if (await this.#reconcileAutomaticChanges(job)) return "sent";
     const submission = seen?.submission;
     if (!provider || seen?.status !== "pending_validation" || submission?.status !== SubmissionStatus.Submitted) {
       this.#requiredFileWarning(job, null, null);
-      return false;
+      return;
     }
     const privateInputs = privateRequirementFromSpec(job.jobSpec);
     const agreement = await this.#reviewOutputAgreement(job, privateInputs);
     const required = agreement?.requiredFiles;
-    if (!required?.length) return false;
+    if (!required?.length) return;
     const task = job.task as Address;
     const deadline = submission.reviewDeadlineAt;
+    // Both background checks share this wait. Reading the manifest alone must never reset a file's wait.
+    const key = ["files", job.id, submission.address, submission.submissionCount, deadline,
+      submission.proofHashHex, Buffer.from(submission.resultData).toString("base64")].join(":");
+    if (!this.#deliveryLooks.due(key, this.#now())) return "unavailable";
     const currentQuote = async () => (await this.#quoteReview(job, provider, null)).quote;
     const privateQuote = privateInputs ? await reviewRead(currentQuote()) : null;
+    let deliveryMissing = false;
     const missing = privateInputs
       ? privateQuote ? await reviewRead(this.#missingReviewFiles(job, provider, privateQuote)) : null
-      : await reviewRead(missingPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required));
+      : await reviewRead(missingPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required,
+          why => { deliveryMissing = why === "unpublished" || why === "mismatch"; }));
+    if (missing || deliveryMissing) this.#deliveryLooks.forget(key);
     if (missing?.length === 0) {
       this.#requiredFileWarning(job, null, null);
-      return false;
+      return;
     }
 
     const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
-    const warn = async (reason: string) => {
+    const warn = async (reason: string, absent = missing) => {
       const deadlinePassed = await remaining() <= 0;
       const when = deadlinePassed ? "The recorded review deadline has passed. Payment may be collected."
         : `Payment may be collected from ${requiredFileDeadline.format(deadline * 1000)}.`;
-      const problem = missing ? `Missing required file: ${missing.join(", ")}.` : "The required files could not be verified.";
-      this.#requiredFileWarning(job, [provider, submission.proofHashHex, submission.submissionCount, deadline, deadlinePassed, missing, reason],
+      const problem = absent ? `Missing required file: ${absent.join(", ")}.` : "The required files could not be verified.";
+      this.#requiredFileWarning(job, [provider, submission.proofHashHex, submission.submissionCount, deadline, deadlinePassed, absent, reason],
         `${problem} ${reason} ${when}`);
-      return false;
     };
-    if (!missing) return warn("Review the delivery in Market.");
+    const retry = async () => {
+      this.#deliveryLooks.note(key, "unreachable", this.#now());
+      await warn("The wallet will try again. Review the delivery in Market.", null);
+      return "unavailable" as const;
+    };
+    // A definite miss for the whole delivery still gets the ordinary readability checks.
+    if (!missing) return deliveryMissing ? warn("Review the delivery in Market.") : retry();
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.
     if (privateInputs) return warn("The wallet cannot publish a change request for private files. Review the delivery in Market.");
     // A third delivery takes no change request (MAX_REVISION_ROUNDS), and with no note host none can be sent: say so
@@ -4882,7 +4897,7 @@ export class AgencWallet {
       return warn("The wallet cannot ask for changes on this delivery. Review it in Market.");
     const quote = await reviewRead(currentQuote());
     if (quote && (quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
-        quote.reviewEndsAt !== deadline * 1000)) return false;
+        quote.reviewEndsAt !== deadline * 1000)) return;
     if (!quote?.actions.includes("change") || !this.#services.postChangeRequest)
       return warn("The wallet cannot ask for changes on this delivery. Review it in Market.");
     if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
@@ -4896,6 +4911,7 @@ export class AgencWallet {
     const notice = `Asked for changes: ${names} ${missing.length === 1 ? "is" : "are"} missing.`;
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const landing = landingWindow();
+    let readFailed = false;
     // The clock first, then the files (review of 0.1.24): a file that arrives while the clock is read is still seen.
     const checkBeforeSend = async () => {
       const left = await remaining();
@@ -4903,6 +4919,10 @@ export class AgencWallet {
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
       const current = await reviewRead(this.#missingReviewFiles(job, provider, quote));
+      if (!current) {
+        readFailed = true;
+        throw new WalletError("NOT_AVAILABLE", "The required files could not be verified.", { retryable: true });
+      }
       if (JSON.stringify(current) !== JSON.stringify(missing))
         throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
     };
@@ -4912,10 +4932,11 @@ export class AgencWallet {
         const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote, deadline);
         this.#recordChanges(job.id, signature, reason.hex, note, notice);
       }, false, { note, notice, beforeSend: checkBeforeSend, abandon: landing.signal });
-      return true;
+      return "sent";
     } catch (error) {
       this.#log(`job ${job.id} automatic change request: ${describeSendFailure(error)}`);
-      if (this.#jobRecord(job.id).requiredFileChange === notice) return true;
+      if (this.#jobRecord(job.id).requiredFileChange === notice) return "sent";
+      if (readFailed) return retry();
       return warn("The wallet could not confirm a change request. Review it in Market.");
     } finally {
       landing.close();
@@ -5324,7 +5345,7 @@ export class AgencWallet {
     await this.#trackContest(job, await inspectJob(this.#chain, job.task as Address, null));
   }
 
-  async #trackContest(job: JobRecord, seen: Awaited<ReturnType<typeof inspectJob>>) {
+  async #trackContest(job: JobRecord, seen: Awaited<ReturnType<typeof inspectJob>>, background = false) {
     const task = job.task as Address;
     if (job.contestPending) {
       await this.#reconcileContest(job);
@@ -5343,10 +5364,13 @@ export class AgencWallet {
     const required = publishedOutputs(job.jobSpec)?.requiredFiles ?? [];
     const entries = await Promise.all(live.map(async ({ entry: snapshot, data }) => {
       const { missingRequiredFiles: _previousMissing, ...entry } = identifyEntry(snapshot, archived);
+      const key = `contest:${job.id}:${entry.id}:${entry.hash}`;
+      const checkFiles = required.length > 0 && (!background || this.#deliveryLooks.due(key, this.#now()));
       const [result, missing] = await Promise.all([
         entry.text !== null || entry.uri !== null || entry.files?.length ? null : this.#loadResult(entry.hash, data),
-        required.length ? reviewRead(missingPublicFiles(this.#services, entry.hash, data, required)) : null,
+        checkFiles ? reviewRead(missingPublicFiles(this.#services, entry.hash, data, required)) : null,
       ]);
+      if (checkFiles && (background || missing !== null)) this.#deliveryLooks.note(key, missing === null ? "unreachable" : "found", this.#now());
       return { ...entry, ...(result && { text: result.text, uri: result.uri, textTruncated: result.textTruncated, files: result.files }),
         ...(missing !== null && { missingRequiredFiles: missing }) };
     }));

@@ -7,7 +7,7 @@ import type { DeliveryBinding, DeliveryChunkAck, EvidenceChunk, OutputAgreement 
 import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
 import { digest, type ExchangeJournal, type PrivateBundle } from "./private-inputs.js";
-import type { MarketServices } from "./services.js";
+import type { DeliveryMiss, MarketServices } from "./services.js";
 
 const CHUNK = 24 * 1024;
 const unavailable = (): never => { throw new WalletError("NOT_AVAILABLE", "The current delivery could not be verified. Retry before the review deadline.", { retryable: true }); };
@@ -20,22 +20,23 @@ export interface Evidence {
 }
 
 async function verifiedFile(services: MarketServices, file: DeliveryFile, local?: Uint8Array) {
-  const bytes = local ?? await services.fetchFile(file.sha256).catch(() => null);
-  return bytes && bytes.length === file.bytes && digest(bytes) === file.sha256 && !deliveryFileProblem(file.name, bytes) ? bytes : null;
+  // The store and registry can both fail and leave fetchFile with a null result.
+  const bytes = local ?? await services.fetchFile(file.sha256).catch(unavailable);
+  if (!bytes || bytes.length !== file.bytes || digest(bytes) !== file.sha256 || deliveryFileProblem(file.name, bytes)) return unavailable();
+  return bytes;
 }
 
-/** Use the submission's committed manifest and bytes, since a listed link alone can be broken. */
-export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[]) {
-  const result = await services.fetchResult({ proofHashHex, resultData }).catch(() => null);
+/** Only the committed list can establish absence. Verify every listed required file before acting on any omissions. */
+export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
+  onMiss?: (why: DeliveryMiss) => void) {
+  const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
   if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
   const { files } = splitDelivery(raw);
-  const present = await Promise.all(required.map(async name => {
-    const file = files.find(item => item.name === name);
-    return file && await verifiedFile(services, file);
-  }));
-  return required.filter((_, index) => !present[index]);
+  const listed = files.filter(file => required.includes(file.name));
+  await Promise.all(listed.map(file => verifiedFile(services, file)));
+  return required.filter(name => !listed.some(file => file.name === name));
 }
 
 export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {
@@ -80,7 +81,6 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
       new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   for (const file of files) {
     const bytes = await verifiedFile(services, file, parts.get(file.name));
-    if (!bytes) return unavailable();
     parts.set(file.name, Buffer.from(bytes));
   }
   parts.set("text", Buffer.from(text));
