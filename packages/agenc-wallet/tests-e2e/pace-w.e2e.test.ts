@@ -225,6 +225,58 @@ it("does not accelerate an unchanged text job when the review is shorter than th
   }, p => p.set({ looking: false, visible: false, walletTickSeconds: 60 }));
 }, 120_000);
 
+it.each([60, 20])("protects a free job while another attestation blocks the full pass (%i s tick)", async tick => {
+  let slow = false, restarting = false;
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  world = await startWorld({ config: { now: () => Date.now() }, services: base => ({ ...base,
+    async attestTask(input) {
+      if (!slow) return base.attestTask(input);
+      if (!restarting) throw new Error("Attestation unavailable");
+      entered();
+      await blocked;
+      return base.attestTask(input);
+    },
+  }) });
+  const w = world;
+  const job = await postedAndDelivered(w, 180, false, true);
+  slow = true;
+  const { approval } = await w.wallet.quotePost({ request: "Write a second note.", reward: { usdCents: 45 } });
+  await w.wallet.decideApproval(approval!.id, true);
+  await w.wallet.close();
+  vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
+  const polls = new PollPolicy(() => Date.now());
+  polls.set({ looking: false, walletTickSeconds: tick });
+  restarting = true;
+  w.wallet = await w.reopen({ polls });
+  w.wallet.start();
+  try {
+    await started;
+    await w.wallet.getJob(job.id, false); // Drain the first observation before delivery.
+    await advanceBoth(w, 5_000);
+    await w.wallet.getJob(job.id, false); // Also drain the legacy five-second observation.
+    await job.deliver();
+    expect(await waiting(w, job.task as Address, job.workerAgent)).toBe(true);
+    // The job is due at 30 s and the safe send interval ends at 65 s.
+    // Keep the other attestation in flight for 100 s, inside its 120 s timeout.
+    for (let t = 10; t <= 100; t += 5) {
+      w.sandbox.advanceClock(5);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // Let the quote finish at either version's first check. Observe only the
+      // chain here, since opening the job could start a file check itself.
+      if (t === 30 || t === 35) {
+        for (let i = 0; i < 30 && await waiting(w, job.task as Address, job.workerAgent); i++)
+          await new Promise<void>(resolve => realTimeout(resolve, 50));
+      }
+    }
+    expect((await w.wallet.getJob(job.id, false)).status).toBe("changes_requested");
+    expect(await waiting(w, job.task as Address, job.workerAgent)).toBe(false);
+  } finally {
+    release();
+  }
+}, 120_000);
+
 it("a short review time still gets its delivery seen early, whatever the pace", async () => {
   beatMs = 50;
   // 20 minutes of review time and nobody looking: a delivery is first seen within a sixth of it, not at the 5 minute idle pace.

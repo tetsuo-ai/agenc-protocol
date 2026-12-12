@@ -5397,17 +5397,21 @@ export class AgencWallet {
       if (this.#locks.has(`job:${id}`) || (now >= check.at && now < check.nextAt)) continue;
       due.add(id);
     }
-    // At a very slow server pace the normal pass can miss a short review. Keep the existing
-    // first-sight bound with a batched status read. No file work starts until it sees a submission.
+    // A slow pace or an unfinished pass can miss a short review. Keep the first-sight
+    // bound with a batched status read. No file work starts until it sees a submission.
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
           job.reviewDeadlineAt != null || job.chainStatus === "reject_frozen" || this.#locks.has(`job:${job.id}`)) continue;
       const gap = this.#firstSightMs(job);
-      if (gap >= this.#polls.busyTickMs() || (this.#failedRetryAt(job) ?? 0) > now) continue;
+      if ((!this.#ticking && gap >= this.#polls.busyTickMs()) || (this.#failedRetryAt(job) ?? 0) > now) continue;
       const last = this.#jobServed.get(job.id) ?? job.createdAt;
       if (last > now || now - last >= gap) due.add(job.id);
     }
-    if (due.size) void this.#tick(true, due);
+    if (!due.size) return;
+    // Only free jobs were selected. Reserve their locks now, even while a different
+    // job is holding up the full pass. The targeted pass still batches their reads.
+    if (this.#ticking) this.#backgroundWork(this.#runTick(true, due));
+    else void this.#tick(true, due);
   }
 
   async #refreshContest(job: JobRecord) {
