@@ -87,7 +87,7 @@ import {
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
-import { SYSTEM_PROGRAM_ADDRESS } from "./chain.js";
+import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
 import { WalletError } from "./errors.js";
 import type { MarketServices } from "./services.js";
 import type { ChainTaskStatus } from "./store.js";
@@ -843,6 +843,8 @@ export interface TurnDownOnChain {
 }
 
 export interface JobOnChain {
+  /** A worker can give up a claim and take the same task again between observations. */
+  claimGeneration?: string;
   status: ChainTaskStatus;
   /** Closed markers no longer carry the reward mint. */
   tokenReward?: boolean;
@@ -933,14 +935,26 @@ export async function readSubmission(
   return { address: submission, claim, account };
 }
 
-/** A fresh account batch for one observation pass. Unlisted addresses and failed batches read normally. */
-export async function observeAccounts(chain: Chain, addresses: readonly Address[]): Promise<AccountSnapshotReader | undefined> {
+/** A fresh account batch for one observation pass. Background callers can opt out of single reads on failure. */
+export async function observeAccounts(chain: Chain, addresses: readonly Address[], fallback = true): Promise<AccountSnapshotReader | undefined> {
   const unique = [...new Set(addresses)];
   // The RPC splits larger requests into separate slots. Keep each job's
   // accounts together, or let its lane read them when it observes the job.
   if (unique.length < 2 || unique.length > 100) return undefined;
-  const accounts = await chain.readRawAccounts(unique).catch(() => null);
-  if (accounts?.length !== unique.length) return undefined;
+  let accounts;
+  try {
+    accounts = await chain.readRawAccounts(unique);
+    if (accounts.length !== unique.length) throw new WalletError("NETWORK", "The network returned an incomplete batch.");
+  } catch (error) {
+    // The RPC chain wraps transport failures in NETWORK. Adapters may pass through a status or a timeout.
+    // Keep individual reads for a local account error so one bad account cannot stall unrelated jobs.
+    const status = (error as { status?: number } | null)?.status;
+    const network = chain.rpcPaused || (error instanceof WalletError && error.code === "NETWORK") ||
+      isNetworkTrouble(error) || status === 429 || (status !== undefined && status >= 500) ||
+      (error instanceof Error && /\b(429|5\d\d|timeout|timed out|unreachable|offline)\b/i.test(error.message));
+    if (fallback || !network) return undefined;
+    return async () => { throw error; };
+  }
   const batch = new Map(unique.map((key, index) => [key, accounts[index]!]));
   return async key => batch.has(key) ? batch.get(key)! : chain.readRawAccount(key);
 }
@@ -977,9 +991,9 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Addr
   // The clock is handed on when the call that carried it answers, not when the last call does: a later call that waits
   // in the limiter's queue would otherwise stamp an old clock as new.
   const readers = await Promise.all(calls.map(async (keys, index) => {
-    const reader = await observeAccounts(chain, keys);
+    const reader = await observeAccounts(chain, keys, false);
     if (index === 0 && withClock && reader !== undefined) {
-      // Only a reader made from the batch holds the clock. A batch that failed (reader undefined) leaves the clock to its own read.
+      // A failed batch has no clock sample.
       const clock = await reader(CLOCK_SYSVAR_KEY).catch(() => null);
       if (clock !== null && clock.data.length >= 40) onClock!(Number(Buffer.from(clock.data).readBigInt64LE(32)));
     }
@@ -1066,6 +1080,7 @@ export async function inspectJob(
     deadline: Number(account.deadline),
     rewardLamports: account.rewardAmount,
     tokenReward: account.rewardMint.__option === "Some",
+    claimGeneration: claimGeneration(account),
     workers: account.currentWorkers,
     completions: account.completions,
     submission:

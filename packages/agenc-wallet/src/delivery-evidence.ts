@@ -32,14 +32,20 @@ async function verifiedFile(services: MarketServices, file: DeliveryFile, local?
 
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
 export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
-  onMiss?: (why: DeliveryMiss) => void) {
+  onMiss?: (why: DeliveryMiss) => void, checked?: Map<string, boolean>) {
   const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
   if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
   const { files } = splitDelivery(raw);
   const listed = files.filter(file => required.includes(file.name));
-  const missing = await Promise.all(listed.map(async file => await verifiedFile(services, file) ? null : file.name));
+  const missing = await Promise.all(listed.map(async file => {
+    // Only background retries supply this map. A throw leaves this attachment inconclusive.
+    const key = JSON.stringify([file.name, file.sha256, file.bytes]);
+    const verified = checked?.get(key) ?? !!await verifiedFile(services, file);
+    checked?.set(key, verified);
+    return verified ? null : file.name;
+  }));
   return required.filter(name => !listed.some(file => file.name === name) || missing.includes(name));
 }
 

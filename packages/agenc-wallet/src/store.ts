@@ -327,6 +327,8 @@ export interface JobRecord {
   providerGaveBack?: boolean;
   outcome: "paid" | "refunded" | "problem" | null;
   changesRequested: boolean;
+  /** Background evidence only. A payment must still verify the current submission afresh. */
+  requiredFileVerdict?: { key: string; missing: string[] | null; reason?: string };
   requiredFileWarning?: { key: string; text: string };
   requiredFileChange?: string;
   result: JobResult | null;

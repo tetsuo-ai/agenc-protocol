@@ -11,6 +11,9 @@ import { serveWallet } from "../src/server.js";
 import type { Chain } from "../src/chain.js";
 import { EarnHost } from "../src/earn.js";
 import type { JobOnChain } from "../src/market.js";
+import { PollPolicy } from "../src/poll-policy.js";
+import { RpcBusyError } from "../src/rpc-limit.js";
+import { WalletError } from "../src/errors.js";
 import { fixedPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
 import { MAX_WORK_RECORD_CACHE_BYTES, StateStore, type JobRecord } from "../src/store.js";
@@ -115,6 +118,95 @@ function seedWork(dataDir: string, agentId: string, count = 1) {
   }
   saveState(path.join(dataDir, "earn", agentId), state);
 }
+
+const requiredSpec = { acceptance: ["Agreed outputs v1: at least one file; required files: report.txt"] };
+
+describe("required file polling", () => {
+  it("respects a wrapped RPC retry time and the transport pause even without a daily hold", async () => {
+    const f = await fixture([job({ jobSpec: requiredSpec })]);
+    let paused = false;
+    Object.defineProperty(f.chain, "rpcPaused", { get: () => paused });
+    const error = new WalletError("NETWORK", "Offline", { cause: new RpcBusyError(NOW + 90_000) });
+    mocks.inspect.mockRejectedValueOnce(error);
+    await f.wallet.tick();
+    f.clock.now += 89_999;
+    await f.wallet.tick();
+    expect(mocks.inspect).toHaveBeenCalledTimes(1);
+    paused = true;
+    f.clock.now++;
+    await f.wallet.tick();
+    expect(mocks.inspect).toHaveBeenCalledTimes(1);
+    paused = false;
+    await f.wallet.tick();
+    expect(mocks.inspect).toHaveBeenCalledTimes(2);
+  });
+
+  it("backs off a failing job through ten minutes and logs its failure and recovery once", async () => {
+    const good = getAddressDecoder().decode(new Uint8Array(32).fill(2));
+    const f = await fixture([job({ jobSpec: requiredSpec }), job({ id: "other", task: good })]);
+    const failed = [new WalletError("NETWORK", "Offline", { cause: new RpcBusyError(NOW + 10_000) }),
+      new Error("429"), new Error("503"), new Error("timeout"), new Error("unreachable")];
+    let attempts = 0, healthy = 0, restored = false;
+    const { wallet } = f;
+    mocks.inspect.mockImplementation(async (_chain, task) => {
+      if (task === good) { healthy++; return chainJob(); }
+      attempts++;
+      if (!restored) throw failed[(attempts - 1) % failed.length];
+      return { ...chainJob(), status: "open", workers: 0, submission: null };
+    });
+    await wallet.tick();
+    for (const [index, seconds] of [10, 20, 40, 80, 160, 320, 600, 600].entries()) {
+      f.clock.now += seconds * 1000 - 1;
+      await wallet.tick();
+      expect(attempts).toBe(index + 1);
+      f.clock.now++;
+      if (index === 7) restored = true;
+      await wallet.tick();
+      expect(attempts).toBe(index + 2);
+    }
+    expect(healthy).toBe(17);
+    const lines = f.log.mock.calls.map(([line]) => String(line)).filter(line => line.includes("job job_test"));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("RpcBusyError");
+    expect(lines[1]).toContain("8 failed attempts");
+  });
+
+  it("caches a verdict by claim and round across restart, including an identical resubmission", async () => {
+    const file = Buffer.from("Report");
+    const sha = createHash("sha256").update(file).digest("hex");
+    const body = Buffer.from(`Report.\n\n---\nFiles with this delivery:\n1. report.txt (text/plain, 6 bytes)\n   agenc://artifact/sha256/${sha}\n`);
+    const seen = { ...chainJob(), claimGeneration: "1" };
+    seen.submission!.proofHashHex = createHash("sha256").update(body).digest("hex");
+    const f = await fixture([job({ jobSpec: requiredSpec })]);
+    mocks.inspect.mockResolvedValue(seen);
+    f.fetchResult.mockResolvedValue({ bytes: body, uri: URI });
+    const read = vi.fn(async () => file);
+    f.config.services.fetchFile = read;
+    const polls = new PollPolicy(() => f.clock.now);
+    f.config.polls = polls;
+    const wallet = await f.reopen();
+    polls.noteRefusal(6 * 3_600_000);
+    await wallet.tick();
+    polls.noteAnswer(f.clock.now + 1);
+    await wallet.tick();
+    expect(read).not.toHaveBeenCalled();
+    f.clock.now += 6 * 3_600_000;
+    await wallet.tick();
+    await wallet.tick();
+    expect(read).toHaveBeenCalledTimes(1);
+    const reopened = await f.reopen();
+    await reopened.tick();
+    expect(read).toHaveBeenCalledTimes(1);
+    seen.submission!.submissionCount++;
+    await reopened.tick();
+    await reopened.tick();
+    expect(read).toHaveBeenCalledTimes(2);
+    seen.claimGeneration = "2";
+    await reopened.tick();
+    await reopened.tick();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe("delivery recovery", () => {
   it.each(["throw", "missing", "empty"])("retries a %s download and persists only the successful result", async (failure) => {

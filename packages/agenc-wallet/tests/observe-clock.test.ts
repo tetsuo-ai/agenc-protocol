@@ -3,6 +3,8 @@ import { findAgentPda } from "@tetsuo-ai/marketplace-sdk";
 import type { Address } from "@solana/kit";
 import { expect, it } from "vitest";
 import { observeJobs } from "../src/market.js";
+import { WalletError } from "../src/errors.js";
+import { RpcBusyError } from "../src/rpc-limit.js";
 
 it("the clock sample is stamped when the first batch call answers, not when a slow second call does", async () => {
   const jobs: Array<{ task: Address; provider: Address | null }> = [];
@@ -32,4 +34,19 @@ it("the clock sample is stamped when the first batch call answers, not when a sl
   expect(log.length).toBe(2);
   expect(seconds).toBe(1_700_000_000);
   expect(stamped).toBe(0);   // the first call answered at 0; the 8 s the second took are not in the sample
+});
+
+it("propagates a failed observation batch without retrying every task separately", async () => {
+  const keys = await Promise.all([1, 2, 3].map(async n => (await findAgentPda({ agentId: new Uint8Array(32).fill(n) }))[0]));
+  let single = 0;
+  for (const error of [new Error("503"), new Error("timeout"), new Error("unreachable"),
+    Object.assign(new Error("busy"), { status: 429 }), new RpcBusyError(Date.now() + 10_000), new WalletError("NETWORK", "Paused")]) {
+    const chain = {
+      readRawAccounts: async () => { throw error; },
+      readRawAccount: async () => { single++; return null; },
+    };
+    const reader = await observeJobs(chain as never, keys.map(task => ({ task, provider: null })));
+    for (const key of keys) await expect((reader ?? chain.readRawAccount)(key)).rejects.toBe(error);
+  }
+  expect(single).toBe(0);
 });
