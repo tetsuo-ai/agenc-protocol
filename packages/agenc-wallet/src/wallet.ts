@@ -4893,8 +4893,14 @@ export class AgencWallet {
     }
     if (check) check.key = key;
     // A view can discover a new submission. Only a fresh tracking pass may act on it.
-    if (!background || this.#fileChecksPaused()) return "unavailable";
+    if (!background) return "unavailable";
     if (check && this.#now() >= check.at && this.#now() < check.nextAt) return "unavailable";
+    // A definite whole-delivery miss has no attachments to inspect. During a hold the
+    // readability watch still needs its own fresh evidence, including at the send.
+    if (this.#fileChecksPaused()) {
+      if (saved?.missing === null && this.#polls.held() && !this.#chain.rpcPaused) return;
+      return "unavailable";
+    }
 
     const warn = async (reason: string, absent: string[] | null) => {
       const deadlinePassed = (clock ? (await clock()).seconds : await this.#chain.clusterTime()) >= deadline;

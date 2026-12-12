@@ -23,9 +23,10 @@ afterEach(async () => {
   world = undefined;
 });
 
-async function hashOnly(w: World, n: number, reviewWindowSecs: number) {
+async function hashOnly(w: World, n: number, reviewWindowSecs: number, required = false) {
   const { wallet, sandbox } = w;
-  const { approval } = await wallet.quotePost({ request: `Write a rhyming couplet about the moon, number ${n}.`, reward: { usdCents: 45 }, reviewWindowSecs });
+  const { approval } = await wallet.quotePost({ request: `Write a rhyming couplet about the moon, number ${n}.`, reward: { usdCents: 45 }, reviewWindowSecs,
+    ...(required && { outputs: { requiredFiles: ["welcome.txt"], allowTextOnly: false } }) });
   const posted = await wallet.decideApproval(approval!.id, true);
   const task = posted.task as Address;
   const worker = await sandbox.market.fundedSigner();
@@ -115,6 +116,29 @@ it.each([[3600, 60, true], [4 * 3600, 90, true], [3600, 60, false], [4 * 3600, 9
   // Asked for changes (a review time too short for the turn-down) or turned down: never paid for nothing.
   expect(log.status).toBe(windowSecs <= 3600 ? "changes_requested" : "in_review");
 }, 600_000);
+
+it("protects an unpublished delivery with required files during a daily hold", async () => {
+  const lines: string[] = [];
+  world = await startWorld({ config: { now: () => Date.now(), log: line => lines.push(line) } });
+  const w = world;
+  const job = await hashOnly(w, 1, 3600, true);
+  const policy = await ownTimers(w);
+  await advanceBoth(w, 30_000);
+  const status = async () => (await w.wallet.listJobs({ role: "buying" }, true)).find(row => row.id === job.jobId)!.status;
+  expect(await status()).toBe("delivered");
+  const before = await w.balance(w.wallet.mainAddress);
+  policy.noteRefusal(6 * 3_600_000);
+  await advanceBoth(w, 550_000);
+  // Let each timer pass finish its quote before advancing the three-second read timeout.
+  for (let i = 0; i < 5; i++) {
+    w.sandbox.advanceClock(20);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await new Promise<void>(resolve => realTimeout(resolve, 500));
+  }
+  if (held(policy) !== undefined) expect(held(policy)).toBe(true);
+  expect(await status(), lines.join("\n")).toBe("changes_requested");
+  expect(await w.balance(w.wallet.mainAddress)).toBe(before - w.sandbox.chain.transferFeeLamports);
+}, 120_000);
 
 it("in a hold, a delivery published 8 minutes before its change-request window is read and never sent back", async () => {
   let batches = 0;
