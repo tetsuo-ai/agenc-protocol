@@ -3,12 +3,14 @@ import { join } from "node:path";
 import type { WalletState } from "../src/store.js";
 import { type TransactionSigner, type Address } from "@solana/kit";
 import { createHash } from "node:crypto";
-import { uploadResult } from "@tetsuo-ai/agenc-worker";
+import { JobSpecError, JobSpecUnreachableError, uploadResult } from "@tetsuo-ai/agenc-worker";
 import { findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
 import { inTransportScope } from "../src/transport-scope.js";
 import { contestRegistration } from "../src/contest.js";
+import { withFiles, type DeliveryFile } from "../src/client/delivery-files.js";
 import { readProtocolConfig } from "../src/market.js";
+import { createHostedServices, sha256Hex } from "../src/services.js";
 import { startWorld, type World, SOL } from "./harness.js";
 
 let world: World;
@@ -75,7 +77,7 @@ async function welcomeDelivery() {
   return `Here is the welcome note.\n\n---\nFiles with this delivery:\n1. welcome.txt (text/plain, ${Buffer.byteLength(body)} bytes)\n   agenc://artifact/sha256/${hash}\n`;
 }
 
-async function postedWithFile(requiredFiles = outputs.requiredFiles) {
+async function postedWithFile(requiredFiles = outputs.requiredFiles, delivery?: string) {
   const { wallet, sandbox } = world;
   const { approval } = await wallet.quotePost({
     request: "Send a welcome note.", reward: { usdCents: 50 }, reviewWindowSecs: 5 * 3600,
@@ -85,9 +87,115 @@ async function postedWithFile(requiredFiles = outputs.requiredFiles) {
   const task = job.task as Address;
   const [pointer] = await findTaskJobSpecPda({ task });
   const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
-  await enter(task, Uint8Array.from(jobSpecHash), true, await welcomeDelivery());
+  await enter(task, Uint8Array.from(jobSpecHash), true, delivery ?? await welcomeDelivery());
   return wallet.getJob(job.id, true);
 }
+
+const welcome = Buffer.from("Welcome aboard!");
+const listedText = (name: string, bytes: Buffer): DeliveryFile =>
+  ({ name, type: "text/plain", bytes: bytes.length, sha256: sha256Hex(bytes) });
+const welcomeFile = listedText("welcome.txt", welcome);
+const listedDelivery = (...files: DeliveryFile[]) => withFiles("Here is the note.", files, "https://store.test/artifacts/");
+
+// Use the hosted reader for the listed files only. The sandbox still serves the manifest and review notes.
+function withFileStore(files: DeliveryFile[], read: (hash: string, registry: boolean) => Uint8Array | number | Error) {
+  const hosted = createHostedServices({
+    artifactBaseUrl: "https://store.test",
+    artifactRegistryUrl: "https://registry.test/artifacts",
+    publicFetcher: async uri => {
+      const answer = read(uri.split("/").pop()!, uri.startsWith("https://registry.test/"));
+      if (answer instanceof Error) throw answer;
+      if (typeof answer === "number") {
+        const error = answer === 404 || answer === 410 ? new JobSpecError("missing") : new JobSpecUnreachableError("busy");
+        throw Object.assign(error, { status: answer });
+      }
+      return answer;
+    },
+  });
+  return startWorld({ services: base => ({ ...base,
+    fetchFile: (...args) => files.some(file => file.sha256 === args[0]) ? hosted.fetchFile(...args) : base.fetchFile(...args),
+  }) });
+}
+
+const invalidText = Buffer.from("not\0text");
+it.each([
+  ["404 from both stores", welcomeFile, 404],
+  ["no upload to the practice store", welcomeFile, undefined],
+  ["the wrong listed size", { ...welcomeFile, bytes: welcome.length + 1 }, welcome],
+  ["invalid text with the listed hash", listedText("welcome.txt", invalidText), invalidText],
+] as const)("automatically asks for changes for a listed file with %s", async (_, file, answer) => {
+  world = answer === undefined ? await startWorld() : await withFileStore([file], (_, registry) => registry ? 404 : answer);
+  const { wallet, sandbox } = world;
+  const job = await postedWithFile(outputs.requiredFiles, listedDelivery(file));
+  const before = await world.balance(wallet.mainAddress);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  expect.soft(quote).toMatchObject({ canPay: false, missingRequiredFiles: [file.name] });
+  await expect.soft(wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/missing welcome\.txt/);
+  await wallet.tick();
+  await wallet.tick();
+  expect(await wallet.getJob(job.id, true)).toMatchObject({
+    status: "changes_requested", requiredFileNotice: "Asked for changes: welcome.txt is missing.", autoApproveAt: null,
+  });
+  expect(await world.balance(wallet.mainAddress)).toBe(before - sandbox.chain.transferFeeLamports);
+  expect((await wallet.reviewRecord(job.id)).entries.filter(entry => entry.action === "change")).toEqual([
+    expect.objectContaining({ note: "Missing required file: welcome.txt." }),
+  ]);
+});
+
+it("accepts a listed file found only in the registry after a store 404", async () => {
+  world = await withFileStore([welcomeFile], (_, registry) => registry ? welcome : 404);
+  const { wallet } = world;
+  const job = await postedWithFile(outputs.requiredFiles, listedDelivery(welcomeFile));
+  const before = await world.balance(wallet.mainAddress);
+  await wallet.tick();
+  expect((await wallet.getJob(job.id, true)).requiredFileNotice).toBeUndefined();
+  expect((await wallet.reviewRecord(job.id)).quote).toMatchObject({ canPay: true, missingRequiredFiles: [] });
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+});
+
+it.each([503, 429, "timeout", "offline"])("holds a listed 404 while another required file returns %s", async failure => {
+  const other = Buffer.from("Notes");
+  const notes = listedText("notes.txt", other);
+  let restored = false;
+  world = await withFileStore([welcomeFile, notes], (hash, registry) => {
+    if (registry || hash === welcomeFile.sha256) return 404;
+    if (restored) return other;
+    return typeof failure === "number" ? failure : new JobSpecUnreachableError(failure);
+  });
+  const { wallet, clock, sandbox } = world;
+  const job = await postedWithFile([welcomeFile.name, notes.name], listedDelivery(welcomeFile, notes));
+  const before = await world.balance(wallet.mainAddress);
+  await wallet.tick();
+  expect(await wallet.getJob(job.id, true)).toMatchObject({
+    status: "delivered", requiredFileNotice: expect.stringContaining("could not be verified"),
+  });
+  const { quote } = await wallet.reviewRecord(job.id);
+  expect(quote?.canPay).toBe(false);
+  expect(quote?.missingRequiredFiles).toBeUndefined();
+  await expect(wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+  restored = true;
+  clock.now += 30_000;
+  sandbox.advanceClock(30);
+  await wallet.tick();
+  expect((await wallet.getJob(job.id, true)).requiredFileNotice).toBe("Asked for changes: welcome.txt is missing.");
+  expect(await world.balance(wallet.mainAddress)).toBe(before - sandbox.chain.transferFeeLamports);
+});
+
+it("stops a change request when a listed 404 becomes a 503 at the last check", async () => {
+  let reads = 0;
+  world = await withFileStore([welcomeFile], (_, registry) => registry || ++reads === 1 ? 404 : 503);
+  const { wallet } = world;
+  const job = await postedWithFile(outputs.requiredFiles, listedDelivery(welcomeFile));
+  const before = await world.balance(wallet.mainAddress);
+  await wallet.tick();
+  await wallet.tick();
+  expect(reads).toBe(2);
+  expect(await wallet.getJob(job.id, true)).toMatchObject({
+    status: "delivered", requiredFileNotice: expect.stringContaining("could not be verified"),
+  });
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+});
 
 it("backs off a failed file read without asking for changes, turning down or paying", async () => {
   let fileHash = "", reads = 0, restored = false;
@@ -357,6 +465,19 @@ it("warns early about a missing-file contest entry and leaves the other entry al
   expect((await wallet.listActivity()).filter(item => item.text === watched.requiredFileNotice)).toHaveLength(1);
   expect(await Promise.all([wallet.mainAddress, missing.authority, present.authority].map(world.balance))).toEqual(before);
   expect(await sandbox.chain.clusterTime()).toBeLessThan(job.terms!.contest!.releaseAt);
+});
+
+it("reports a listed contest file missing when both stores answer 404", async () => {
+  world = await withFileStore([welcomeFile], () => 404);
+  const { wallet } = world;
+  const { task, hash, job } = await post(false, 3, outputs);
+  const worker = await enter(task, hash, true, listedDelivery(welcomeFile));
+  const before = await world.balance(worker.authority);
+  await wallet.tick();
+  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  expect(entry.missingRequiredFiles).toEqual(["welcome.txt"]);
+  await expect(wallet.quoteContest(job.id, { entryId: entry.id, action: "winner" })).rejects.toThrow(/missing welcome\.txt/);
+  expect(await world.balance(worker.authority)).toBe(before);
 });
 
 it.each([false, true])("checks a contest entry's required files before awarding the prize (file attached: %s)", async attached => {

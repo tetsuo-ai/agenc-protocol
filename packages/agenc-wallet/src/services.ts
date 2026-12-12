@@ -11,7 +11,7 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { probeCandidates, type ReadState } from "./delivery-readability.js";
+import { MISSING_STATUSES, probeCandidates, type ReadState } from "./delivery-readability.js";
 import { createPublicUriFetcher, JobSpecError, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
@@ -228,10 +228,11 @@ export interface MarketServices {
   /**
    * A file that came with a delivery, by its sha-256. The bytes are checked
    * against it; anything else, and a file that cannot be had, is null. The
-   * file is always fetched from this network's own delivery store, never
-   * from an address a delivery names.
+   * file is fetched by hash from the configured store and registry, never
+   * from an address a delivery names. A null result without an explicit
+   * reason is inconclusive.
    */
-  fetchFile(sha256Hex: string): Promise<Uint8Array | null>;
+  fetchFile(sha256Hex: string, onMiss?: (why: DeliveryMiss) => void): Promise<Uint8Array | null>;
   /**
    * One read of a file by its sha-256 that tells apart what answered (0.1.30): the bytes (checked against the hash),
    * the store saying it has no such file (404, 410), other bytes, and a store that could not be asked (5xx, 429, a
@@ -591,16 +592,33 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;
     return bytes;
   };
-  // One read of the registry: the bytes when they are the delivery, otherwise null. Never throws.
-  const readRegistry = async (hash: string): Promise<Uint8Array | null> => {
-    if (artifactRegistryUrl === null || !HEX64.test(hash)) return null;
+  // Only an explicit 404 or 410 establishes absence. The downloader also uses JobSpecError for the size cap.
+  const readFileAt = async (fetcher: UriFetcher, uri: string, hash: string, timeoutMs?: number): Promise<FileProbe> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const bytes = await publicFetcher(`${artifactRegistryUrl}/${hash}`);
-      return bytes.length > 0 && bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === hash ? bytes : null;
-    } catch {
-      return null;
+      const read = fetcher(uri);
+      const bytes = timeoutMs === undefined ? await read : await Promise.race([
+        read,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("read timed out")), timeoutMs); }),
+      ]);
+      if (bytes.length > MAX_RESULT_BYTES) return { state: "unreachable" };
+      return sha256Hex(bytes) === hash ? { state: "found", bytes } : { state: "other" };
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      if (!(error instanceof JobSpecUnreachableError) && typeof status === "number" && MISSING_STATUSES.includes(status)) {
+        return { state: "missing" };
+      }
+      return { state: "unreachable" };
+    } finally {
+      clearTimeout(timer);
     }
   };
+  const probeFile = async (hash: string, timeoutMs?: number): Promise<FileProbe> => {
+    if (artifactBaseUrl === null || !HEX64.test(hash)) return { state: "unreachable" };
+    return readFileAt(ownStoreFetcher, `${artifactBaseUrl}/artifacts/${hash}`, hash, timeoutMs);
+  };
+  const readRegistry = (hash: string) => artifactRegistryUrl === null ? null
+    : readFileAt(publicFetcher, `${artifactRegistryUrl}/${hash}`, hash);
   const storeControl = async (): Promise<boolean> => {
     if (artifactBaseUrl === null) return false;
     // An object this process knows is the only control: if it is gone, the answer is no.
@@ -967,7 +985,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       // The registry can only find the delivery; a miss there never changes why.
       if (artifactRegistryUrl !== null && (digest === null || digest === proofHashHex)) {
         const found = await readRegistry(proofHashHex);
-        if (found !== null) return { bytes: found, uri: `${artifactRegistryUrl}/${proofHashHex}` };
+        if (found?.state === "found" && found.bytes.length > 0) return { bytes: found.bytes, uri: `${artifactRegistryUrl}/${proofHashHex}` };
       }
       onMiss?.(why);
       return null;
@@ -976,36 +994,18 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     fileLinkPrefix:
       artifactBaseUrl === null || artifactUploadUrl === null ? null : `${artifactBaseUrl}/artifacts/`,
 
-    async fetchFile(sha256Hex) {
-      if (!HEX64.test(sha256Hex)) return null;
-      if (artifactBaseUrl !== null) {
-        try {
-          const bytes = await ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
-          if (bytes.length <= MAX_RESULT_BYTES && sha256Hex === createHash("sha256").update(bytes).digest("hex")) return bytes;
-        } catch {
-          // Fall through to the registry.
-        }
-      }
-      return readRegistry(sha256Hex);
-    },
+    probeFile,
 
-    async probeFile(sha256Hex, timeoutMs) {
-      if (artifactBaseUrl === null || !HEX64.test(sha256Hex)) return { state: "unreachable" };
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const bytes = await Promise.race([
-          ownStoreFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`),
-          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("read timed out")), timeoutMs); }),
-        ]);
-        if (bytes.length > MAX_RESULT_BYTES) return { state: "unreachable" };
-        return createHash("sha256").update(bytes).digest("hex") === sha256Hex ? { state: "found", bytes } : { state: "other" };
-      } catch (error) {
-        const refused = error instanceof JobSpecError && !(error instanceof JobSpecUnreachableError);
-        const status = (error as { status?: number }).status;
-        return refused && (status === 404 || status === 410) ? { state: "missing" } : { state: "unreachable" };
-      } finally {
-        clearTimeout(timer);
-      }
+    async fetchFile(hash, onMiss) {
+      if (!HEX64.test(hash)) return null;
+      const store = await probeFile(hash);
+      if (store.state === "found") return store.bytes;
+      const registry = await readRegistry(hash);
+      if (registry?.state === "found") return registry.bytes;
+      // A verified copy wins. Otherwise every configured source must have answered before a paid review.
+      if (store.state === "unreachable" || registry?.state === "unreachable") onMiss?.("unreachable");
+      else onMiss?.(store.state === "other" || registry?.state === "other" ? "mismatch" : "unpublished");
+      return null;
     },
 
     resultUploader(signer) {

@@ -973,8 +973,10 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     },
     // Practice deliveries and their files never leave this process.
     fileLinkPrefix: "agenc://artifact/sha256/",
-    async fetchFile(sha256Hex) {
-      return deliveries.get(sha256Hex) ?? null;
+    async fetchFile(sha256Hex, onMiss) {
+      const bytes = deliveries.get(sha256Hex);
+      if (bytes === undefined) onMiss?.("unpublished");
+      return bytes ?? null;
     },
     resolveAgencUri,
     async postChangeRequest(envelope) {

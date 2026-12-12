@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { Address } from "@solana/kit";
 import { getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, SubmissionStatus, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
-import { deliveryFileProblem, deliveryFileType, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
+import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import type { DeliveryBinding, DeliveryChunkAck, EvidenceChunk, OutputAgreement } from "./client/job-exchange.js";
 import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
@@ -20,13 +20,17 @@ export interface Evidence {
 }
 
 async function verifiedFile(services: MarketServices, file: DeliveryFile, local?: Uint8Array) {
-  // The store and registry can both fail and leave fetchFile with a null result.
-  const bytes = local ?? await services.fetchFile(file.sha256).catch(unavailable);
-  if (!bytes || bytes.length !== file.bytes || digest(bytes) !== file.sha256 || deliveryFileProblem(file.name, bytes)) return unavailable();
-  return bytes;
+  let missing = false;
+  const bytes = local ?? await services.fetchFile(file.sha256, why => {
+    missing = why === "unpublished" || why === "mismatch";
+  }).catch(unavailable);
+  if (!bytes) return missing ? null : unavailable();
+  // Only bytes bound to the committed hash can prove the listed size or file kind wrong.
+  if (bytes.length > MAX_DELIVERY_FILE_BYTES || digest(bytes) !== file.sha256) return unavailable();
+  return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : null;
 }
 
-/** Only the committed list can establish absence. Verify every listed required file before acting on any omissions. */
+/** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
 export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
   onMiss?: (why: DeliveryMiss) => void) {
   const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
@@ -35,8 +39,8 @@ export async function missingPublicFiles(services: MarketServices, proofHashHex:
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
   const { files } = splitDelivery(raw);
   const listed = files.filter(file => required.includes(file.name));
-  await Promise.all(listed.map(file => verifiedFile(services, file)));
-  return required.filter(name => !listed.some(file => file.name === name));
+  const missing = await Promise.all(listed.map(async file => await verifiedFile(services, file) ? null : file.name));
+  return required.filter(name => !listed.some(file => file.name === name) || missing.includes(name));
 }
 
 export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {
@@ -81,6 +85,7 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
       new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   for (const file of files) {
     const bytes = await verifiedFile(services, file, parts.get(file.name));
+    if (!bytes) return unavailable();
     parts.set(file.name, Buffer.from(bytes));
   }
   parts.set("text", Buffer.from(text));
