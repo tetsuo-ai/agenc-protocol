@@ -484,6 +484,9 @@ const FAILED_STEP_GRACE_MS = 10 * 60_000;
  */
 const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
 
+/** A balance or allowance check that can recover before the review deadline. */
+class ReviewFundingShortfall extends WalletError {}
+
 /**
  * The time an automatic change request may still go out (0.1.24): its last check sets it from the review time left,
  * less the landing margin, and a send still waiting for its turn when it runs out is given up, nothing sent.
@@ -5009,6 +5012,11 @@ export class AgencWallet {
         check?.files.clear();
         return retry();
       }
+      if (error instanceof ReviewFundingShortfall) {
+        await warn("The wallet will retry the change request. Check the balance and daily allowance.", missing);
+        this.#waitForFileCheck(job, error, false, 30_000);
+        return "unavailable";
+      }
       if (isNetworkTrouble(error) || (error instanceof WalletError && error.code === "NETWORK")) return retry(error);
       this.#log(`job ${job.id} automatic change request: ${describeSendFailure(error)}`);
       return finish("The wallet could not confirm a change request. Review it in Market.");
@@ -6892,7 +6900,7 @@ export class AgencWallet {
       const balance = await this.#spendingJob.run(job.id, () => this.#chain.getBalance(payer.address));
       if (balance < cost) {
         const words = await this.#amountWords();
-        throw new WalletError("NOT_ENOUGH_MONEY", `This decision needs ${words.cost(cost)}. Add at least ${words.add(cost - balance)}.`);
+        throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY", `This decision needs ${words.cost(cost)}. Add at least ${words.add(cost - balance)}.`);
       }
       // The network refuses a payment that leaves a wallet holding something
       // below its minimum (it may be emptied, or keep the minimum), and still
@@ -6900,7 +6908,7 @@ export class AgencWallet {
       const floor = await this.#floor();
       if (balance > cost && balance - cost < floor) {
         const words = await this.#amountWords();
-        throw new WalletError("NOT_ENOUGH_MONEY",
+        throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
           `This decision needs ${words.cost(cost)}, and the wallet must keep ${words.cost(floor)} after it. Add at least ${words.add(cost + floor - balance)}.`);
       }
       const rate = agentId === null ? null : await this.#freshRate().catch(() => null);
@@ -6918,7 +6926,7 @@ export class AgencWallet {
         if (agentId !== null && !(ownerYes && ownerYesCovers(action)) &&
             cost > this.#dailyRoom(this.#agentRecord(agentId), rate, undefined, child ? job.id : undefined)) {
           guard?.onLimit();
-          throw new WalletError("NOT_ALLOWED", "This review would exceed the agent's daily allowance.");
+          throw new ReviewFundingShortfall("NOT_ALLOWED", "This review would exceed the agent's daily allowance.");
         }
       };
       checkRoom();

@@ -204,6 +204,31 @@ it("retries just the inconclusive attachment and keeps the complete verdict", as
   expect((await wallet.getJob(job.id, true)).requiredFileNotice).toBeUndefined();
 });
 
+it.each([false, true])("retries a missing file change after the buyer restores the rent floor (restart %s)", async restart => {
+  const lines: string[] = [];
+  world = await startWorld({ config: { log: line => lines.push(line) } });
+  const { wallet, clock, sandbox } = world;
+  const job = await postedWithFile(["report.txt"], "A note without its attachment.");
+  const floor = await sandbox.chain.getMinimumBalanceForRentExemption(0);
+  const { svm } = sandbox.market;
+  svm.setAccount({ ...svm.getAccount(wallet.mainAddress), lamports: floor } as never);
+  await wallet.tick();
+  expect(await world.balance(wallet.mainAddress)).toBe(floor);
+  expect(lines.some(line => /NOT_ENOUGH_MONEY|wallet must keep/.test(line))).toBe(true);
+  expect(await wallet.getJob(job.id, true)).toMatchObject({
+    status: "delivered", requiredFileNotice: expect.stringContaining("report.txt"),
+  });
+  if (restart) await wallet.close();
+  clock.now += 60_000;
+  sandbox.advanceClock(60);
+  sandbox.fund(wallet.mainAddress, SOL);
+  const before = await world.balance(wallet.mainAddress);
+  if (restart) world.wallet = await world.reopen();
+  await world.wallet.tick();
+  expect((await world.wallet.getJob(job.id, true)).status).toBe("changes_requested");
+  expect(await world.balance(wallet.mainAddress)).toBe(before - sandbox.chain.transferFeeLamports);
+});
+
 it("a failed review quote backs off without spending even when a file is absent", async () => {
   let refuse = false;
   const lines: string[] = [];
