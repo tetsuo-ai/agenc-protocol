@@ -12,6 +12,10 @@ import { publishReviewBytes, type MarketServices, type PublishOptions } from "./
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { money } from "./views.js";
 
+/** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
+ * two. From the third delivery on, a job can only be accepted or turned down. */
+export const MAX_REVISION_ROUNDS = 3;
+
 export function reviewNote(input: unknown): string {
   if (typeof input !== "string" || !input.trim() || input.trim().length > 2000) {
     throw new WalletError("BAD_REQUEST", "Enter a reason or instructions in up to 2,000 characters.");
@@ -122,7 +126,7 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   if (reviewOpen) {
     if (account.taskType === TaskType.Exclusive && account.rewardMint.__option === "None") actions.push("reject");
     if (!(account.taskType === TaskType.Competitive && account.reserved[0]! >= 1) &&
-        submission.account.submissionCount < 3) actions.push("change");
+        submission.account.submissionCount < MAX_REVISION_ROUNDS) actions.push("change");
   }
   if (!buying && account.status === TaskStatus.RejectFrozen) {
     const frozen = await readTurnDownOnChain(chain, task, provider);
