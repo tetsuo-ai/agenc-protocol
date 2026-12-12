@@ -1,3 +1,4 @@
+import { PollPolicy } from "../src/poll-policy.js";
 import { approvedPost } from "./harness.js";
 import { confirmDecision, REVIEW_ALLOWANCE, setEarnWithApproval } from "./harness.js";
 // "Take jobs while idle": the stock worker loop runs for an agent, signs with
@@ -77,6 +78,38 @@ describe("earning", () => {
       code: "NOT_AVAILABLE",
     });
   });
+
+  it("stops automatic discovery during the daily hold while an existing delivery settles", async () => {
+    let now = Date.now();
+    const polls = new PollPolicy(() => now);
+    const scans = vi.fn();
+    world = await startWorld({
+      config: { polls },
+      earn: {
+        executor: { argv: [process.execPath, "-e", "process.stdout.write('Done')", "{prompt}"],
+          mode: "sandboxed", envAllowlist: [], timeoutMs: 30_000 },
+        pollIntervalMs: 100, maxIdlePollIntervalMs: 100, scan: { onCall: scans },
+      },
+    });
+    const { wallet, sandbox } = world;
+    const seller = await wallet.createAgent("Seller");
+    await setEarnWithApproval(wallet, seller.id, true, 10);
+    const post = (title: string) => sandbox.postOpenJob({ title, instructions: "Write a sentence.", rewardLamports: 50n * CENT });
+    const first = await post("First");
+    await eventually(() => first.delivered());
+    expect(scans).toHaveBeenCalled();
+    polls.noteRefusal(6 * 3_600_000);
+    scans.mockClear();
+    const second = await post("Second");
+    await first.approve();
+    await eventually(async () => BigInt((await wallet.overview()).agents[0]!.earned.lamports) > 0n);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(scans).not.toHaveBeenCalled();
+    expect(await second.delivered()).toBeFalsy();
+    now += 6 * 3_600_000;
+    await eventually(() => second.delivered());
+    expect(scans).toHaveBeenCalled();
+  }, 60_000);
 
   it("takes a public job, delivers it and gets paid", async () => {
     world = await startWorld({

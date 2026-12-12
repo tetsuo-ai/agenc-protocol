@@ -182,6 +182,56 @@ it.each([503, 429, "timeout", "offline"])("holds a listed 404 while another requ
   expect(await world.balance(wallet.mainAddress)).toBe(before - sandbox.chain.transferFeeLamports);
 });
 
+it("retries just the inconclusive attachment and keeps the complete verdict", async () => {
+  const other = Buffer.from("Notes");
+  const notes = listedText("notes.txt", other);
+  let ok = 0, retry = 0;
+  world = await startWorld({ services: base => ({ ...base, async fetchFile(hash) {
+    if (hash === welcomeFile.sha256) { ok++; return welcome; }
+    if (hash === notes.sha256 && ++retry === 1) throw new Error("offline");
+    return other;
+  } }) });
+  const { wallet, clock, sandbox } = world;
+  const job = await postedWithFile([welcomeFile.name, notes.name], listedDelivery(welcomeFile, notes));
+  await wallet.tick();
+  await wallet.tick();
+  expect([ok, retry]).toEqual([1, 1]);
+  clock.now += 30_000;
+  sandbox.advanceClock(30);
+  await wallet.tick();
+  await wallet.tick();
+  expect([ok, retry]).toEqual([1, 2]);
+  expect((await wallet.getJob(job.id, true)).requiredFileNotice).toBeUndefined();
+});
+
+it("a failed review quote backs off without spending even when a file is absent", async () => {
+  let refuse = false;
+  const lines: string[] = [];
+  world = await startWorld({ config: { log: line => lines.push(line) }, chain: base => ({ ...base,
+    async clusterTime() {
+      if (refuse) throw new Error("503 unavailable");
+      return base.clusterTime();
+    },
+  }) });
+  const { wallet, clock, sandbox } = world;
+  const job = await postedWithFile(outputs.requiredFiles, "A note without its attachment.");
+  const before = await world.balance(wallet.mainAddress);
+  refuse = true;
+  await wallet.tick();
+  refuse = false;
+  clock.now += 9_999;
+  sandbox.advanceClock(9);
+  await wallet.tick();
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+  expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+  clock.now++;
+  sandbox.advanceClock(1);
+  await wallet.tick();
+  expect((await wallet.getJob(job.id, true)).status).toBe("changes_requested");
+  expect(await world.balance(wallet.mainAddress)).toBe(before - sandbox.chain.transferFeeLamports);
+  expect(lines.filter(line => line.includes(`job ${job.id} required-file check`))).toHaveLength(2);
+});
+
 it("stops a change request when a listed 404 becomes a 503 at the last check", async () => {
   let reads = 0;
   world = await withFileStore([welcomeFile], (_, registry) => registry || ++reads === 1 ? 404 : 503);
@@ -465,6 +515,23 @@ it("warns early about a missing-file contest entry and leaves the other entry al
   expect((await wallet.listActivity()).filter(item => item.text === watched.requiredFileNotice)).toHaveLength(1);
   expect(await Promise.all([wallet.mainAddress, missing.authority, present.authority].map(world.balance))).toEqual(before);
   expect(await sandbox.chain.clusterTime()).toBeLessThan(job.terms!.contest!.releaseAt);
+});
+
+it("keeps a contest entry verdict across background passes and verifies a fresh award", async () => {
+  let reads = 0;
+  world = await startWorld({ services: base => ({ ...base, async fetchFile(hash) {
+    if (hash === welcomeFile.sha256) { reads++; return reads === 1 ? welcome : null; }
+    return base.fetchFile(hash);
+  } }) });
+  const { wallet } = world;
+  const { task, hash, job } = await post(false, 3, outputs);
+  await enter(task, hash, true, listedDelivery(welcomeFile));
+  await wallet.tick();
+  await wallet.tick();
+  expect(reads).toBe(1);
+  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  await expect(wallet.quoteContest(job.id, { entryId: entry.id, action: "winner" })).rejects.toThrow();
+  expect(reads).toBeGreaterThan(1);
 });
 
 it("reports a listed contest file missing when both stores answer 404", async () => {

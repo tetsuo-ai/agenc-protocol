@@ -172,7 +172,8 @@ export interface EarnOptions {
    * jobs costs less while nobody looks, see earn-scan.ts. Absent: somebody does.
    */
   looking?: () => boolean;
-  /** Scan timings (tests). */
+  /** Only the watcher for new work waits for the daily allowance to reset. */
+  discoveryHeld?: () => boolean;
   /** The storefront's index, used only to decide whether a sweep must read the chain. */
   sharedProbe?: () => import("./shared-reads.js").ScanProbe | undefined;
   scan?: Pick<import("./earn-scan.js").SharedScanOptions, "fullEveryMs" | "idleFullEveryMs" | "idleProbeGapMs" | "shareMs" | "onCall" | "now">;
@@ -1582,6 +1583,7 @@ export class EarnHost {
     });
     return this.#sharedScan.sourceFor({
       looking: () => this.#options.looking?.() ?? true,
+      held: () => this.#options.discoveryHeld?.() ?? false,
       automatic: () => agent.chooseOpenJobs?.() !== true,
       urgent: () => this.#serves(agent.agentId) || this.ownJobsOnly || this.hasUnfinishedJob(agent.agentId),
     }, this.#chain.gpa);

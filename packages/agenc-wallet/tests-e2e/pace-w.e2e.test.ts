@@ -1,5 +1,5 @@
 // 0.1.29 pace: the wallet's background reads follow the server's pace. Fake timers; calls are counted through the
-// stand-in connection. A review deadline within 15 minutes keeps the 5 s check and its protection exactly.
+// stand-in connection. A review deadline within 15 minutes keeps the busy tracking pass.
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import type { Address } from "@solana/kit";
@@ -25,6 +25,7 @@ const outputs = { requiredFiles: ["welcome.txt"], allowTextOnly: false };
 let world: World | undefined;
 afterEach(async () => {
   vi.useRealTimers();
+  beatMs = 3;
   chainHook = undefined;
   outerHook = undefined;
   wireQuiet = false;
@@ -186,13 +187,15 @@ const tenMinutes = async (reviewWindowSecs: number, polls?: (p: PollPolicy) => v
   return calls;
 };
 
-it("a review ending in 10 minutes is still checked every 5 s and protected in time", async () => {
+it("a review ending in 10 minutes is protected in time", async () => {
+  // Give the local quote time to finish before the fake clock jumps past its three-second timeout.
+  beatMs = 50;
   let status = "";
   let notice: string | undefined;
   let secondsToProtect = -1;
   let jobId = "";
   await counted(async w => { jobId = (await postedAndDelivered(w, 600)).id; }, async w => {
-    // Not looking at all: the nearness of the deadline alone keeps the fast check.
+    // Not looking at all: the nearness of the deadline alone keeps tracking busy.
     w.wallet.setPolls({ looking: false, visible: false, backgroundPolling: false });
     w.sandbox.advanceClock(20);
     for (let s = 5; s <= 30 && status !== "changes_requested"; s += 5) {
@@ -209,6 +212,7 @@ it("a review ending in 10 minutes is still checked every 5 s and protected in ti
 }, 120_000);
 
 it("a short review time still gets its delivery seen early, whatever the pace", async () => {
+  beatMs = 50;
   // 20 minutes of review time and nobody looking: a delivery is first seen within a sixth of it, not at the 5 minute idle pace.
   let jobId = "";
   let deliver: () => Promise<unknown> = async () => {};
@@ -220,21 +224,19 @@ it("a short review time still gets its delivery seen early, whatever the pace", 
     await w.wallet.getJob(jobId, true);
     await deliver();
     w.sandbox.advanceClock(1);
-    for (let s = 0; s < 240 && status !== "changes_requested"; s += 5) {
-      await advance(5_000);
-      w.sandbox.advanceClock(5);
-      status = (await w.wallet.getJob(jobId, false)).status;
-    }
-  }, p => p.set({ looking: false, visible: false, backgroundPolling: false, historySeconds: 3600 }));
+    // Opening the job can itself discover the submission. Leave it closed for the whole interval.
+    await advance(200_000);
+    status = (await w.wallet.getJob(jobId, false)).status;
+  }, p => p.set({ looking: false, visible: false, backgroundPolling: false, walletTickSeconds: 900, historySeconds: 3600 }));
   expect(status).toBe("changes_requested");
 }, 120_000);
 
-it("far from a deadline the check follows the server's pace; near one it keeps 5 s", async () => {
+it("near a deadline tracking stays busy, but opening Market never repeats a file check", async () => {
   const near = await tenMinutes(900);
   const far = await tenMinutes(4 * 3600);
   const farQuiet = await tenMinutes(4 * 3600, p => p.set({ looking: false }));
   expect(near).toBeGreaterThan(far * 3);
-  expect(farQuiet).toBeLessThan(far);
+  expect(farQuiet).toBe(far);
 }, 240_000);
 
 it("a buying job that waits for a review for hours does not keep the busy tick", async () => {
@@ -342,7 +344,7 @@ async function quietCalls(setup: (w: World) => Promise<string>, opts: { looking?
 
 /** Calls in 10 minutes for one claimed job with nobody looking: measured on 36f2e967 and unchanged by the probe. */
 const IDLE_CALLS_BOUND = 12;
-// Housekeeping passes every 10 hours: only the 5 s required-file check reads in these tests.
+// Housekeeping passes every 10 hours: only a new observation or retry can trigger a file check.
 const FAST_ONLY = 36_000_000;
 const attachedJob = async (w: World, windowSecs: number) => (await postedAndDelivered(w, windowSecs, true)).id;
 const turnedDown = async (w: World) => {
@@ -387,12 +389,12 @@ it("a job with changes asked and no new delivery is not checked every 5 s", asyn
   expect(idle.calls).toBeLessThanOrEqual(20);
 }, 240_000);
 
-it("a review ending in 10 minutes keeps its 5 s check (call count)", async () => {
+it("a checked submission makes no extra reads near the deadline", async () => {
   const near = await quietCalls(w => attachedJob(w, 900), {}, FAST_ONLY);
-  expect(near.calls).toBeGreaterThan(60);
+  expect(near.calls).toBe(0);
 }, 240_000);
 
-it("a hash-only delivery gets its first readability look and warning from the fast check alone", async () => {
+it("an observed hash-only delivery gets its first readability look without a full pass", async () => {
   const events: WalletEvent[] = [];
   let jobId = "";
   let deliver: () => Promise<unknown> = async () => {};
@@ -405,7 +407,7 @@ it("a hash-only delivery gets its first readability look and warning from the fa
     await deliver();
     w.sandbox.advanceClock(1);
     let state: string | undefined;
-    // No housekeeping pass runs in this time (the interval is 10 hours): only the fast check can have looked.
+    // The owner view observes the delivery. No full pass runs in this time (the interval is 10 hours).
     for (let s = 0; s < 420 && state === undefined; s += 5) {
       await advance(5_000);
       state = (await w.wallet.getJob(jobId, true)).deliveryRead?.state;
@@ -417,7 +419,7 @@ it("a hash-only delivery gets its first readability look and warning from the fa
   }, p => p.set({ looking: false }), 36_000_000);
 }, 120_000);
 
-it("when someone starts looking, a wait set at the idle pace is over", async () => {
+it("opening Market does not recheck an unchanged delivery", async () => {
   let jobId = "";
   let calls = -1;
   await counted(async w => { jobId = await attachedJob(w, 24 * 3600); }, async (w, count) => {
@@ -428,7 +430,7 @@ it("when someone starts looking, a wait set at the idle pace is over", async () 
     await advance(10_000);
     calls = count() - before;
   }, p => p.set({ looking: false, historySeconds: 3600 }), 36_000_000);
-  expect(calls).toBeGreaterThan(0);
+  expect(calls).toBe(0);
 }, 120_000);
 
 // A delivery waiting for review with 2 hours or 10 minutes left, nobody looking, the server asking for the 20 s tick.
@@ -463,7 +465,9 @@ it("a delivery read once, 2 hours before its end and nobody looking, runs idle p
 it("the same readable delivery 10 minutes before its end is busy", async () => {
   const run = await readableIdle("readable", 11 * 60);
   expect(run.record?.state).toBe("readable");
-  expect(run.calls).toBeGreaterThan(150);
+  // Thirty tracking passes in ten minutes, without individual five-second file checks.
+  expect(run.calls).toBeGreaterThanOrEqual(30);
+  expect(run.calls).toBeLessThanOrEqual(65);
 }, 240_000);
 
 it("a delivery that cannot be read, 2 hours before its end, is not busy: only what is due runs", async () => {
@@ -620,7 +624,7 @@ it("one unreadable delivery in its watch time and three pending cards, nobody lo
   await world?.wallet.close();
   world = undefined;
   vi.useRealTimers();
-  (await import("node:fs")).appendFileSync("/tmp/combo.txt", `calls=${calls} cards=${cards}\n`);
+  note(`calls=${calls} cards=${cards}`);
   expect(cards).toBe(3);
   expect(calls).toBeLessThanOrEqual(2 * 10 + 20);
 }, 600_000);
@@ -628,13 +632,12 @@ it("one unreadable delivery in its watch time and three pending cards, nobody lo
 // 0.1.29 mktvis: Market on screen (looking) must not read a job nobody delivered to at the busy pace.
 const undelivered = async (w: World) => (await postedAndDelivered(w, 4 * 3600, true, true)).id;
 
-it("a job nobody delivered to is checked at the idle pace while Market is on screen", async () => {
+it("a job nobody delivered to makes no separate reads while Market is on screen", async () => {
   const away = await quietCalls(undelivered, { looking: false }, FAST_ONLY);
   const looking = await quietCalls(undelivered, { looking: true }, FAST_ONLY);
   if (process.env.PACE_LOG) console.log(`undelivered, 10 min: away ${away.calls} looking ${looking.calls}`);
-  expect(looking.calls).toBeLessThanOrEqual(away.calls + 2);
-  // The old looking pace was one check each 20 to 30 s: 20 or more reads in 10 minutes.
-  expect(looking.calls).toBeLessThanOrEqual(10);
+  expect(away.calls).toBe(0);
+  expect(looking.calls).toBe(0);
 }, 240_000);
 
 it("a private-free job with no required file is never read by the required-file check", async () => {

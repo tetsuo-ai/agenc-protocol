@@ -165,6 +165,10 @@ export class RpcLimit {
     return this.#pausedUntil;
   }
 
+  get paused(): boolean {
+    return this.#now() < this.#pausedUntil;
+  }
+
   /**
    * Wait for a turn, then run `call` once. `wait: "always"` is for calls that
    * must not give up because of the limit (a send and its confirmation);

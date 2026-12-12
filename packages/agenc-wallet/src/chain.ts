@@ -66,6 +66,8 @@ export interface RawAccount {
 export interface Chain {
   /** The calls this connection handed out since the last summary (the wallet logs them every 10 minutes). */
   rpcCalls?: import("./rpc-limit.js").RpcCallLog;
+  /** True while this connection's transport is paused, including a custom limiter. */
+  readonly rpcPaused?: boolean;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
   accountChanges?(account: Address, before?: string, until?: string): Promise<ChangePage>;
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
@@ -143,7 +145,7 @@ export interface Chain {
   reviewHistory?(task: Address, claim: Address, before?: string): Promise<ReviewHistory>;
   /** Delivery commitment from a settled task's authenticated transaction history. */
   settledChildRound?(task: Address, claim: Address, signature: string): Promise<import("./client/reviews.js").ReviewedDelivery | undefined>;
-  findSettledDelivery?(task: Address, creator: Address): Promise<SettledDelivery | null>;
+  findSettledDelivery?(task: Address, creator: Address, knownSignature?: string): Promise<SettledDelivery | null>;
   /**
    * The agent the transaction that settled a finished task paid, read from
    * the task's history on the chain; null when none of it settles the task.
@@ -515,6 +517,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
     network: options.network,
     rpcCalls: limit.calls,
+    get rpcPaused() { return limit.paused; },
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
     clientFor(signer, sendOptions) {
@@ -637,7 +640,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),
     settledChildRound: (task, claim, signature) => network(() => deliveryBeforeDecision(rpc, task, claim, {signature})),
-    findSettledDelivery: (task, creator) => network(() => readSettledDelivery(rpc, task, creator)),
+    findSettledDelivery: (task, creator, signature) => network(() => readSettledDelivery(rpc, task, creator, signature)),
     findSettlementWorker: (task) => network(() => readSettlementWorker(rpc, task)),
     findSettlement: (task, creator, options) =>
       network(() => readSettlementFacts(rpc, task, creator, options)),
