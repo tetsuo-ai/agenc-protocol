@@ -172,8 +172,10 @@ it("checks a dispute whose outcome is unknown before anything else, and sends it
   await expect(w.wallet.confirmReview(sellerJob.id, draft, true)).rejects.toMatchObject({ code: "NETWORK" });
   expect(net.sends).toBe(sends);
   expect(await w.balance(seller.address)).toBe(before);
-  // Known not to land: now it is not sent, and it goes out once.
+  // An absent status alone cannot release the charge while the blockhash is still valid.
   hold.clear();
+  expect((await w.wallet.reviewRecord(sellerJob.id)).publication?.signature).toBe(signature);
+  w.sandbox.market.expireBlockhash();
   const record = await w.wallet.reviewRecord(sellerJob.id);
   expect(record.publication).toMatchObject({ action: "dispute", confirmed: false, notSent: true });
   expect(record.publication!.signature).toBeUndefined();

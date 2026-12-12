@@ -6839,8 +6839,19 @@ export class AgencWallet {
     if (!outcome || outcome === "pending") {
       throw new WalletError("NETWORK", "The review transaction is awaiting confirmation. Open the record for its signature.");
     }
+    // History can lose the status again while we wait for the transaction body.
+    if (outcome === "landed" && !prior.confirmed && prior.agentId) {
+      this.#store.update(state => {
+        const intent = state.reviewIntents?.[jobId];
+        if (intent?.receipt?.signature === receipt.signature) intent.confirmed = true;
+      });
+    }
     const paid = prior.agentId && this.#chain.reviewDebit
       ? await this.#chain.reviewDebit(receipt.signature, prior.payer as Address) : null;
+    // An expired blockhash alone says nothing about a transaction that already landed.
+    if (outcome === "expired" && (paid || !await this.#chain.sendNeverLands?.(receipt).catch(() => false))) {
+      throw new WalletError("NETWORK", "The review transaction is awaiting confirmation. Open the record for its signature.");
+    }
     if (prior.agentId && !paid && outcome !== "expired") {
       throw new WalletError("NETWORK", "The review receipt is unavailable. Its allowance remains reserved until it can be checked.");
     }

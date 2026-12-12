@@ -257,6 +257,78 @@ it.each((["before its read", "while its blockhash is read", "after signing"] as 
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
 });
 
+it.each([true, false])("keeps a landed turn-down charged through missing history (success seen %s)", async seen => {
+  let loseReply = false, missing = true, statusVisible = seen;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Turn-down reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base,
+      // Two absent statuses past the last valid height give "expired" even on a lagging node.
+      async reviewSendOutcome(receipt) { return statusVisible ? base.reviewSendOutcome!(receipt) : "expired"; },
+      async reviewDebit(signature, payer) { return missing ? null : base.reviewDebit!(signature, payer); },
+    }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
+  const before = await world.balance(agent.address);
+  loseReply = true;
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/job record/);
+  const debit = before - await world.balance(agent.address);
+  expect(debit).toBeGreaterThan(world.sandbox.chain.transferFeeLamports);
+  const intent = () => state().reviewIntents![job.id]!;
+  const signature = intent().receipt!.signature;
+  const charged = () => state().agents[agent.id]!.refills.filter(row => row.signature === signature).map(row => row.lamports);
+  expect(charged()).toEqual([String(debit)]);
+  const room = async () => (await world.wallet.quoteEarn(agent.id)).dailyRemaining.lamports;
+  const reserved = await room();
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  statusVisible = false;
+  world.clock.now += 120_000;
+  world.sandbox.advanceClock(120);
+  await world.wallet.tick();
+  expect.soft(await room()).toBe(reserved);
+  expect(charged()).toEqual([String(debit)]);
+  expect(intent().receipt?.signature).toBe(signature);
+  if (seen) expect(intent().confirmed).toBe(true);
+  statusVisible = true;
+  missing = false;
+  world.clock.now += 300_000;
+  world.sandbox.advanceClock(300);
+  await world.wallet.tick();
+  expect(intent()).toMatchObject({ confirmed: true, reconciled: true });
+  expect(charged()).toEqual([String(debit)]);
+});
+
+it("releases a dropped review only after the saved transaction cannot land", async () => {
+  let drop = false;
+  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    if (drop) { drop = false; throw new Error("Dropped before dispatch"); }
+    return base.sendAndConfirm(tx, guard);
+  } }) });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
+  drop = true;
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/job record/);
+  const signature = state().reviewIntents![job.id]!.receipt!.signature;
+  const charged = () => state().agents[agent.id]!.refills.some(row => row.signature === signature);
+  await world.wallet.tick();
+  expect(charged()).toBe(true);
+  world.sandbox.market.expireBlockhash();
+  world.clock.now += 60_000;
+  await world.wallet.tick();
+  expect(charged()).toBe(false);
+  expect(state().reviewIntents![job.id]!.receipt).toBeUndefined();
+});
+
 it("backs off a missing approval debit across restarts and waits out the daily hold", async () => {
   let loseReply = false, missing = true, debits = 0, statuses = 0;
   world = await startWorld({
