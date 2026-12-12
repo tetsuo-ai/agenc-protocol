@@ -3754,7 +3754,7 @@ export class AgencWallet {
             // and reconcile on reads and subsequent ticks, even after settlement.
             await this.#lock(this.#payerLock(before), async () => {
               await reconcileChildSettlement(this.#store, this.#chain, before, this.#now());
-              await this.#reconcileReview(jobId);
+              if (!protectFiles) await this.#reconcileReview(jobId);
             }).catch(error => this.#log(`supplier receipt ${jobId}: ${describeError(error)}`));
           }
           if (observed && before.phase !== "active") {
@@ -4833,14 +4833,9 @@ export class AgencWallet {
     this.#emit({ type: "activity" });
   }
 
-  async #reconcileAutomaticChanges(job: JobRecord): Promise<boolean> {
-    let intent = this.#store.state.reviewIntents?.[job.id];
-    if (!intent?.automaticChange || !intent.receipt || job.signatures.changes === intent.receipt.signature) return false;
-    if (!intent.confirmed) {
-      await this.#lock(this.#payerLock(job), () => this.#reconcileReview(job.id)).catch(() => {});
-      intent = this.#store.state.reviewIntents?.[job.id];
-    }
-    if (!intent?.confirmed || !intent.receipt || !intent.automaticChange) return false;
+  #recordAutomaticChanges(job: JobRecord): boolean {
+    const intent = this.#store.state.reviewIntents?.[job.id];
+    if (!intent?.confirmed || !intent.receipt || !intent.automaticChange || job.signatures.changes === intent.receipt.signature) return false;
     const hash = intent.published?.at(-1);
     if (!hash) return false;
     this.#recordChanges(job.id, intent.receipt.signature, hash, intent.automaticChange.note, intent.automaticChange.notice);
@@ -4848,7 +4843,7 @@ export class AgencWallet {
   }
 
   async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>): Promise<"sent" | "unavailable" | void> {
-    if (await this.#reconcileAutomaticChanges(job)) return "sent";
+    if (this.#recordAutomaticChanges(job)) return "sent";
     const submission = seen?.submission;
     if (!provider || seen?.status !== "pending_validation" || submission?.status !== SubmissionStatus.Submitted) {
       this.#requiredFileWarning(job, null, null);
@@ -9965,6 +9960,19 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
     }
 
+    // A reply can be lost even when the job has already settled and left the open list.
+    // Queue these first in the same job -> payer lock order as a send. Other jobs can advance in parallel.
+    const reviews: Promise<void>[] = [];
+    for (const [id, intent] of Object.entries(this.#store.state.reviewIntents ?? {})) {
+      if (!intent.receipt || intent.reconciled || (only && !only.has(id))) continue;
+      const payer = intent.agentId === null ? MAIN_KEY : `wallet:${intent.agentId}`;
+      reviews.push(this.#lock(`job:${id}`, () => this.#lock(payer, async () => {
+        if (this.#store.state.reviewIntents?.[id]?.receipt?.signature !== intent.receipt?.signature) return;
+        // Pending status or an unavailable debit leaves the reservation intact for the next pass.
+        await this.#reconcileReview(id).catch(() => {});
+      })));
+    }
+
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
         (!only || only.has(job.id)) &&
@@ -10000,7 +10008,7 @@ export class AgencWallet {
       if (clock === previous) clock = this.#readTrackingClock();
       return clock!;
     } };
-    await Promise.all(open.map(job => this.#advance(job.id, false, false, tracked.has(job) ? tracking : undefined, true)));
+    await Promise.all([...reviews, ...open.map(job => this.#advance(job.id, false, false, tracked.has(job) ? tracking : undefined, true))]);
     if (only) return;
 
     for (const agent of Object.values(this.#store.state.agents)) {

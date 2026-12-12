@@ -255,3 +255,39 @@ it.each((["before its read", "while its blockhash is read", "after signing"] as 
   if (stage === "before its read") expect(state().reviewIntents?.[job.id]?.receipt).toBeUndefined();
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
 });
+
+it("reconciles a lost approval reply on a paid job without opening the review record", async () => {
+  let loseReply = false, pending = true, checks = 0;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Approval reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base, async reviewSendOutcome(receipt) {
+      checks++;
+      return pending ? "pending" : base.reviewSendOutcome!(receipt);
+    } }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  await world.wallet.getJob(job.id, true);
+  const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  loseReply = true;
+  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/job record/);
+  const afterPayment = await world.balance(agent.address);
+  await world.wallet.tick();
+  expect(state().jobs[job.id]?.outcome).toBe("paid");
+  expect(state().reviewIntents?.[job.id]?.confirmed).toBe(false);
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  pending = false;
+  checks = 0;
+  await world.wallet.tick();
+  await world.wallet.tick();
+  expect(state().reviewIntents?.[job.id]).toMatchObject({ confirmed: true, reconciled: true });
+  expect(checks).toBe(1);
+  expect(state().agents[agent.id]!.refills.filter(row => row.id?.startsWith("review:")).map(row => row.lamports)).toEqual(["5000"]);
+  expect(await world.balance(agent.address)).toBe(afterPayment);
+});
