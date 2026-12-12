@@ -89,7 +89,7 @@ import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-
 import { deliveryNotice } from "./review-history.js";
 import { MAX_REVISION_ROUNDS, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
-import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
+import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
@@ -550,7 +550,12 @@ const AUTO_QUOTE_LONGEST_MS = 15_000;
  * What the readability watch did with the turn-down at this pass. `deferred` (0.1.31): its gate holds, but its quote read
  * gave up, so it is weighed again at the job's next pass and no change is asked meanwhile.
  */
-type TurnDownStep = "sent" | "kept" | "deferred";
+type TurnDownStep = "sent" | "kept" | "deferred" | "needs_owner";
+interface AutomaticTurnDown {
+  beforeSend: () => Promise<void>;
+  abandon: AbortSignal;
+  onLimit: () => void;
+}
 /** The public note an automatic "Ask for changes" sends the provider for a delivery that cannot be read, and what the person is told. */
 const UNREAD_CHANGE_WORDS = Object.freeze({
   unpublished: {
@@ -4630,7 +4635,7 @@ export class AgencWallet {
       ? await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock) : "kept";
     if (turnDownStep === "sent") return;
     // 0.1.31: a turn-down that could not be weighed at this pass comes first at the next one, not a change request now.
-    if (protectUnread &&
+    if (protectUnread && turnDownStep !== "needs_owner" &&
         await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock, turnDownStep === "deferred")) return;
 
     if (seen.status === "completed") {
@@ -5032,6 +5037,8 @@ export class AgencWallet {
       }
     }
 
+    // Keep checking for a late delivery. A decision left to the owner must not become an automatic change request.
+    if (watch.decision?.outcome === "needs_owner" && !watch.everReadable) return "needs_owner";
     const last = watch.checks.at(-1);
     if (last?.state !== "unreadable" || watch.everReadable) return "kept";
     const gateEnabled = () => this.#autoTurnDownOn();
@@ -5103,11 +5110,20 @@ export class AgencWallet {
         now: again.chainAt ?? chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
       if (!stillOk.ok) throw new WalletError("NOT_ALLOWED", `The delivery may be readable now (${stillOk.why}).`);
     };
+    let overLimit = false;
     try {
-      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] }, true,
-        { beforeSend: checkBeforeSend, abandon: landing.signal });
+      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] },
+        { beforeSend: checkBeforeSend, abandon: landing.signal, onLimit: () => { overLimit = true; } });
     } catch (error) {
       this.#log(`job ${job.id} delivery readability: the turn-down was not sent: ${describeError(error)}`);
+      if (overLimit) {
+        this.#patchJob(job.id, (entry, state) => {
+          if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "needs_owner", why: TURN_DOWN_NEEDS_OWNER };
+          this.#note(state, { kind: "note", text: TURN_DOWN_NEEDS_OWNER, agentId: job.agentId, jobId: job.id });
+        });
+        this.#emit({ type: "activity" });
+        return "needs_owner";
+      }
       return "kept";
     } finally {
       landing.close();
@@ -6807,7 +6823,7 @@ export class AgencWallet {
     ownerYes = false,
     automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal },
     /** A last check before the transaction is handed over, and a signal that gives it up (the wallet's own turn-down). */
-    guard?: { beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
+    guard?: AutomaticTurnDown): Promise<void> {
     const jobId = job.id;
     const cost = BigInt((action === "reject" ? quote.rejectionTotal : action === "dispute" ? quote.disputeTotal : quote.fee).lamports);
     const payer = await this.#payerSigner(job);
@@ -6843,11 +6859,10 @@ export class AgencWallet {
         // As with a work quote (`decideWork`), the person's yes to paying this
         // exact delivery covers it above what is left of the agent's daily
         // amount, for this approval only. It is still counted against the day.
-        // A turn-down and a dispute are the person's decisions only (an agent
-        // never makes them), so the person's yes to that exact quote covers
-        // them the same way, once.
+        // The automatic turn-down setting never approves a particular quote.
         if (agentId !== null && !(ownerYes && ownerYesCovers(action)) &&
             cost > this.#dailyRoom(this.#agentRecord(agentId), rate, undefined, child ? job.id : undefined)) {
+          guard?.onLimit();
           throw new WalletError("NOT_ALLOWED", "This review would exceed the agent's daily allowance.");
         }
       };
@@ -6962,7 +6977,7 @@ export class AgencWallet {
     const initial = this.#reviewJob(jobId);
     if (!initial.task || !input) throw new WalletError("BAD_REQUEST", "Choose a delivery to review.");
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
-    await this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, isOwner));
+    await this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner"));
     await this.#afterReview(jobId, initial.task, review.action);
     return this.getJob(jobId, true);
   }
@@ -6971,8 +6986,8 @@ export class AgencWallet {
    * The send of a reviewed decision. The person's confirmation and the wallet's own turn-down of a delivery that
    * cannot be read both come here: one code path. The caller holds the job's lock.
    */
-  async #sendReview(jobId: string, review: ReviewConfirmation & { note: string; attachments: ReviewAttachment[] }, isOwner: boolean,
-    guard?: { beforeSend: () => Promise<void>; abandon?: AbortSignal }): Promise<void> {
+  async #sendReview(jobId: string, review: ReviewConfirmation & { note: string; attachments: ReviewAttachment[] },
+    decision: "owner" | AutomaticTurnDown): Promise<void> {
     try {
       await this.#reconcileReview(jobId);
       const job = this.#reviewJob(jobId);
@@ -7019,7 +7034,7 @@ export class AgencWallet {
             break;
           }
         }
-      }, isOwner, undefined, guard);
+      }, decision === "owner", undefined, decision === "owner" ? undefined : decision);
     } catch (cause) { throw this.#reviewError(jobId, review.quoteId, review.action, cause); }
   }
 
@@ -10657,7 +10672,7 @@ function stoppedJobSentence(stopped: NonNullable<EarnedJob["stopped"]>, contest:
   return stopped.reason.endsWith(SELLER_SETUP_KEPT.failed) ? `${said} Giving it back did not go through. ${rule}` : `${said} ${rule}`;
 }
 
-/** Decisions that only the person makes: their yes to the exact quote covers the charge above the agent's daily amount, once. */
+/** Decisions where the person's yes to the exact quote covers the charge above the agent's daily amount, once. */
 function ownerYesCovers(action: ReviewAction | "approve"): boolean {
   return action === "approve" || action === "reject" || action === "dispute";
 }

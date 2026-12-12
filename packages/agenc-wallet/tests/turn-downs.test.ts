@@ -62,6 +62,27 @@ const working = (patch: Partial<JobRecord> = {}) =>
   hire({ role: "working", id: "earn_agt_1_7Z9CYgQ4ytmGHW9a8qr998CiS6DJn7wdeWcCNQFBAGid", ...patch });
 
 describe("a turned-down job, for the buyer", () => {
+  it("shows a turn-down waiting for the owner only on the affected delivery", () => {
+    const hash = "ab".repeat(32);
+    const job = hire({
+      chainStatus: "pending_validation",
+      deliveryPointer: { hash, dataBase64: "" },
+      deliveryRead: {
+        key: `${hash}:1`, checks: [{ at: NOW, state: "unreadable", reason: "404" }], everReadable: false, nextAt: NOW,
+        decision: { at: NOW, outcome: "needs_owner", why: "daily limit" },
+      },
+    });
+    const view = jobView(job, context);
+    expect(view.statusText).toMatch(/turn-down.*owner.*daily limit/i);
+    expect(view.deliveryRead).toMatchObject({ autoTurnDown: false, waitingForOwner: true });
+    expect(view.deliveryRead?.asksChanges).toBeUndefined();
+    expect(view.canRefund).toBe(true);
+    expect(jobView(job, { ...context, isOwner: false }).canRefund).toBe(false);
+    job.deliveryPointer = { hash: "cd".repeat(32), dataBase64: "" };
+    expect(jobView(job, context).statusText).not.toContain("daily limit");
+    expect(jobView(job, context).deliveryRead?.waitingForOwner).toBeUndefined();
+  });
+
   it("says the provider may dispute, and the price comes back if it does not", () => {
     const view = jobView(hire(), context);
     expect(view.status).toBe("in_review");
