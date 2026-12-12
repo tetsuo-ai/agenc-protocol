@@ -103,13 +103,14 @@ export class PollPolicy {
   }
 
   /** Pass the time of a pause the connection asked for (Retry-After) or a first pause when it named none. */
-  noteRefusal(retryAfterMs: number | null): void {
+  noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void {
     const now = this.#checkTime();
     this.#lastRefusalAt = now;
-    const asked = retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
-    // A long wait the server named (its daily limit) holds the wallet's own passes until then, at most a day. A hold
-    // that is on keeps its end; one that is over (or came before a clock set back) gives way to the new one.
-    if (asked >= HOLD_AFTER_MS) {
+    const daily = dailyResetAt !== undefined && dailyResetAt > now && dailyResetAt <= now + HOLD_MAX_MS;
+    const asked = daily ? dailyResetAt - now
+      : retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
+    // An identified daily refusal holds even in the last ten minutes. Keep the long-wait fallback.
+    if (daily || asked >= HOLD_AFTER_MS) {
       this.#heldUntil = Math.max(this.#heldUntil, now + Math.min(asked, HOLD_MAX_MS));
     }
     // Several calls of one burst are refused together: that is one refusal, not a doubling per call.
@@ -117,7 +118,7 @@ export class PollPolicy {
       this.#backoffUntil = Math.max(this.#backoffUntil, now + Math.min(BACKOFF_MAX_MS, asked));
       return;
     }
-    const wait = Math.min(BACKOFF_MAX_MS, Math.max(this.#nextBackoffMs, asked));
+    const wait = Math.min(BACKOFF_MAX_MS, daily ? asked : Math.max(this.#nextBackoffMs, asked));
     this.#nextBackoffMs = Math.min(BACKOFF_MAX_MS, this.#nextBackoffMs * 2);
     this.#backoffUntil = now + wait;
   }
@@ -139,7 +140,7 @@ export class PollPolicy {
     return this.#backoffUntil;
   }
 
-  /** Held until this time (ms since epoch): the end of the long wait a refusal named. */
+  /** Held until this time (ms since epoch), the daily reset or the end of a long wait. */
   get heldUntil(): number {
     this.#checkTime();
     return this.#heldUntil;
@@ -152,7 +153,7 @@ export class PollPolicy {
   }
 
   /**
-   * A refusal named a long wait (the daily limit) and it is not over: the wallet sends nothing nobody asked for,
+   * During a daily limit or long wait the wallet sends nothing nobody asked for,
    * except for a job that cannot wait (see the wallet's timer). Calls the person makes still go.
    */
   held(): boolean {

@@ -33,8 +33,8 @@ export interface RpcLimitOptions {
   maxWaitMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  /** A call was refused (429 or 503); `retryAfterMs` is the Retry-After the answer carried, if any. */
-  onRefusal?: (retryAfterMs: number | null) => void;
+  /** Retry-After on a 429 or 503, plus the marketplace's daily reset (unix ms) when identified. */
+  onRefusal?: (retryAfterMs: number | null, dailyResetAt?: number) => void;
   /** A call got an answer that is not a refusal. */
   /** `sentAt` is when the answered call was sent. */
   onAnswer?: (sentAt: number) => void;
@@ -60,6 +60,21 @@ export function refusedStatus(error: unknown): { status: number; retryAfterMs: n
     status: context.statusCode ?? 0,
     retryAfterMs: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null,
   };
+}
+
+// Kit drops the HTTP body (including MARKETPLACE_RPC_DAILY_LIMIT_REACHED). Minute limits also carry
+// the daily counters. Only the daily 429 asks for the seconds to reset, rounded up by the proxy.
+function dailyReset(error: unknown, retryAfterMs: number | null, sentAt: number, now: number): number | undefined {
+  if (!retryAfterMs || !isSolanaError(error, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR)) return;
+  const headers = error.context.headers;
+  const remaining = headers?.get?.("x-agenc-rpc-daily-remaining");
+  const reset = Number(headers?.get?.("x-agenc-rpc-daily-reset")) * 1000;
+  if (!remaining || !/^\d+$/.test(remaining) || !Number.isSafeInteger(reset) || reset <= now || reset % 86_400_000 !== 0) return;
+  // A refusal can leave units over when a call costs more than one or a shared limit is full.
+  const second = reset - retryAfterMs;
+  const date = Date.parse(headers.get("date") ?? "");
+  if (date === second) return reset;
+  return second <= now && second + 1000 > sentAt ? reset : undefined;
 }
 
 /** True for an answer that means "too many calls, wait": 429 or 503. */
@@ -134,7 +149,7 @@ export class RpcLimit {
   readonly #maxWaitMs: number;
   readonly #now: () => number;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly #onRefusal: ((retryAfterMs: number | null) => void) | undefined;
+  readonly #onRefusal: RpcLimitOptions["onRefusal"];
   readonly #onAnswer: ((sentAt: number) => void) | undefined;
   /** Theoretical arrival time of the next call (GCRA): the bucket, as one number. */
   #tat = Number.NEGATIVE_INFINITY;
@@ -194,7 +209,8 @@ export class RpcLimit {
       if (refused !== null && (refused.status === 429 || refused.status === 503)) {
         this.counts.refused += 1;
         if (!idle) this.#refused(sequence, refused.retryAfterMs);
-        this.#onRefusal?.(refused.retryAfterMs);
+        this.#onRefusal?.(refused.retryAfterMs, refused.status === 429
+          ? dailyReset(error, refused.retryAfterMs, sentAt, this.#now()) : undefined);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
         this.#nextPauseMs = this.#pauseMs;
