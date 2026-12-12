@@ -3723,7 +3723,7 @@ export class AgencWallet {
   }
 
   /** Move one job as far as it can go right now. Safe to call at any time. */
-  #advance(jobId: string, fundContest = false, observed = false, tracking?: JobTracking, protectFiles = false): Promise<void> {
+  #advance(jobId: string, fundContest = false, observed: boolean | "owner" = false, tracking?: JobTracking, protectFiles = false): Promise<void> {
     return this.#lock(`job:${jobId}`, async () => {
       if (this.#store.state.jobs[jobId]?.fundingUnknown) {
         try { await this.#adoptRestoredFunding(jobId); }
@@ -3761,7 +3761,7 @@ export class AgencWallet {
             if (child && before.phase === "hiring" && before.hireAttemptAt !== null)
               await this.#reconcileCreation(before, () => this.#childLanded(before), "order");
             if (before.terms?.contest) await this.#refreshContest(before);
-            if (before.phase === "done") await this.#stepTidy(before, !!child);
+            if (before.phase === "done") await this.#stepTidy(before, !!child, observed === "owner" && step === 0);
             return;
           }
           if (child && !fundContest && ["cleared", "hiring"].includes(before.phase)) {
@@ -3791,7 +3791,7 @@ export class AgencWallet {
             } else if (child) await this.#spendingJob.run(jobId, advanceFunding);
             else await advanceFunding();
           }
-          else if (before.phase === "active") await this.#stepTrack(before, observed, step === 0 ? tracking : undefined, protectFiles);
+          else if (before.phase === "active") await this.#stepTrack(before, !!observed, step === 0 ? tracking : undefined, protectFiles);
           else if (before.phase === "done") await this.#spendingJob.run(jobId, () => this.#stepTidy(before));
           else return;
         } catch (error) {
@@ -5605,20 +5605,34 @@ export class AgencWallet {
     if (job.finalDeliveryChecked || job.task === null) return;
     const creator = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
     if (creator === undefined || this.#chain.findSettledDelivery === undefined) return;
-    try {
-      const delivery = await this.#chain.findSettledDelivery(job.task as Address, creator as Address);
-      if (delivery === null || (job.providerAgent && job.providerAgent !== delivery.worker)) return;
-      this.#patchJob(job.id, (entry) => {
-        entry.providerAgent = delivery.worker;
-        const pointer = { hash: delivery.proofHashHex, dataBase64: Buffer.from(delivery.resultData).toString("base64") };
-        if (entry.deliveryPointer?.hash !== pointer.hash || entry.deliveryPointer?.dataBase64 !== pointer.dataBase64) entry.result = null;
-        entry.deliveryPointer = pointer;
-        entry.finalDeliveryChecked = true;
+    const review = this.#store.state.reviewIntents?.[job.id];
+    const signature = job.signatures.accept ?? job.signatures.settle ?? (review?.action === "approve" ? review.receipt?.signature : undefined);
+    const delivery = await this.#chain.findSettledDelivery(job.task as Address, creator as Address, signature).catch(error => {
+      this.#log(`job ${job.id} paid delivery lookup: ${describeError(error)}`);
+      return null;
+    });
+    if (!delivery || (job.providerAgent && job.providerAgent !== delivery.worker)) {
+      // A scan can read 100 transactions. Keep the wait through restarts, separately from file downloads.
+      const tries = (job.paidDeliveryRetry?.tries ?? 0) + 1;
+      const at = this.#now();
+      const wait = Math.min(24 * 60, 5 * 2 ** Math.min(tries - 1, 9)) * 60_000;
+      this.#store.update(state => {
+        state.jobs[job.id]!.paidDeliveryRetry = { tries, at, nextAt: at + wait };
+        if (tries === 3) this.#note(state, { kind: "note", jobId: job.id, agentId: job.agentId || null,
+          text: `The wallet could not verify the delivery for ${job.title} from payment history. It will try again before collecting deposits.` });
       });
-      await this.#refreshDelivery(this.#jobRecord(job.id));
-    } catch (error) {
-      this.#log(`paid delivery lookup: ${describeError(error)}`);
+      if (tries === 3) this.#emit({ type: "activity" });
+      return;
     }
+    this.#patchJob(job.id, (entry) => {
+      entry.providerAgent = delivery.worker;
+      const pointer = { hash: delivery.proofHashHex, dataBase64: Buffer.from(delivery.resultData).toString("base64") };
+      if (entry.deliveryPointer?.hash !== pointer.hash || entry.deliveryPointer?.dataBase64 !== pointer.dataBase64) entry.result = null;
+      entry.deliveryPointer = pointer;
+      entry.finalDeliveryChecked = true;
+      delete entry.paidDeliveryRetry;
+    });
+    await this.#refreshDelivery(this.#jobRecord(job.id));
   }
 
   /**
@@ -5722,10 +5736,13 @@ export class AgencWallet {
   }
 
   /** done: collect what can come back and free the provider's slot. */
-  async #stepTidy(job: JobRecord, observed = false): Promise<void> {
+  async #stepTidy(job: JobRecord, observed = false, ownerRetry = false): Promise<void> {
     // Downloads still retry after payment, including records made by older builds.
     if (!job.terms?.contest && job.outcome === "paid" && (!job.finalDeliveryChecked || !job.result?.verified)) {
-      if (!job.finalDeliveryChecked) {
+      const retry = job.paidDeliveryRetry;
+      // Opening the paid job can request a fresh read. A pass, including the one that first saw payment, waits.
+      if (!ownerRetry && !job.finalDeliveryChecked && retry && this.#now() >= retry.at && this.#now() < retry.nextAt) return;
+      if (!job.finalDeliveryChecked && (job.result || job.deliveryPointer)) {
         this.#patchJob(job.id, (entry) => { entry.result = null; delete entry.deliveryPointer; });
       }
       if (!job.finalDeliveryChecked && job.task !== null) {
@@ -5737,6 +5754,7 @@ export class AgencWallet {
           this.#patchJob(job.id, (entry) => {
             entry.result = null;
             entry.finalDeliveryChecked = true;
+            delete entry.paidDeliveryRetry;
             entry.deliveryPointer = {
               hash: seen.submission!.proofHashHex,
               dataBase64: Buffer.from(seen.submission!.resultData).toString("base64"),
@@ -5745,10 +5763,7 @@ export class AgencWallet {
         }
       }
       await this.#recoverPaidDelivery(this.#jobRecord(job.id));
-      if (!this.#jobRecord(job.id).finalDeliveryChecked) {
-        this.#patchJob(job.id, (entry) => { entry.result = null; delete entry.deliveryPointer; });
-        return;
-      }
+      if (!this.#jobRecord(job.id).finalDeliveryChecked) return;
       await this.#refreshDelivery(this.#jobRecord(job.id));
       // Do not destroy the last on-chain pointer before retaining the delivery.
       if (!this.#jobRecord(job.id).result?.verified) return;
@@ -6159,7 +6174,7 @@ export class AgencWallet {
       this.#deliveryLooks.reopen(this.#lookKey(job.id, pointer), this.#now());
     }
     if (job.phase !== "needs_approval" && job.phase !== "declined" && job.phase !== "failed") {
-      await this.#advance(jobId, false, true);
+      await this.#advance(jobId, false, isOwner && agentId === undefined ? "owner" : true);
     }
     return this.#jobView(this.#jobRecord(jobId), isOwner);
   }
@@ -10363,7 +10378,8 @@ export class AgencWallet {
    * hour, then daily, so one published late is still read and the job tidied.
    */
   #awaitsDeliveryLook(job: JobRecord): boolean {
-    if (job.phase !== "done" || job.tidied || job.terms?.contest || job.outcome !== "paid" || !job.finalDeliveryChecked) return false;
+    if (job.phase !== "done" || job.tidied || job.terms?.contest || job.outcome !== "paid") return false;
+    if (!job.finalDeliveryChecked) return job.paidDeliveryRetry !== undefined;
     const pointer = job.deliveryPointer;
     if (pointer === undefined || (job.result?.verified && job.result.hash === pointer.hash)) return false;
     return this.#deliveryLooks.known(this.#lookKey(job.id, pointer));
@@ -10488,7 +10504,8 @@ export class AgencWallet {
     for (const job of Object.values(jobs)) {
       if (this.#awaitsDeliveryLook(job)) {
         // 0.1.31: the next look for a paid job's delivery, in a pass for it alone (now, after a clock set back).
-        const at = this.#deliveryLooks.dueAt(this.#lookKey(job.id, job.deliveryPointer!), now);
+        const retry = job.paidDeliveryRetry;
+        const at = retry ? (now < retry.at ? now : retry.nextAt) : this.#deliveryLooks.dueAt(this.#lookKey(job.id, job.deliveryPointer!), now);
         let served = this.#jobServed.get(job.id) ?? 0;
         if (served > now) served = 0;
         if (at !== undefined && at > served && at <= now) due.add(job.id);

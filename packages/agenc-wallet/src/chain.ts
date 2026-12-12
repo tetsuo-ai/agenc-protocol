@@ -143,7 +143,7 @@ export interface Chain {
   reviewHistory?(task: Address, claim: Address, before?: string): Promise<ReviewHistory>;
   /** Delivery commitment from a settled task's authenticated transaction history. */
   settledChildRound?(task: Address, claim: Address, signature: string): Promise<import("./client/reviews.js").ReviewedDelivery | undefined>;
-  findSettledDelivery?(task: Address, creator: Address): Promise<SettledDelivery | null>;
+  findSettledDelivery?(task: Address, creator: Address, knownSignature?: string): Promise<SettledDelivery | null>;
   /**
    * The agent the transaction that settled a finished task paid, read from
    * the task's history on the chain; null when none of it settles the task.
@@ -637,7 +637,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),
     settledChildRound: (task, claim, signature) => network(() => deliveryBeforeDecision(rpc, task, claim, {signature})),
-    findSettledDelivery: (task, creator) => network(() => readSettledDelivery(rpc, task, creator)),
+    findSettledDelivery: (task, creator, signature) => network(() => readSettledDelivery(rpc, task, creator, signature)),
     findSettlementWorker: (task) => network(() => readSettlementWorker(rpc, task)),
     findSettlement: (task, creator, options) =>
       network(() => readSettlementFacts(rpc, task, creator, options)),

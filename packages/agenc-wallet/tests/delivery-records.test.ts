@@ -154,7 +154,35 @@ describe("delivery recovery", () => {
     mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
     f.chain.findSettledDelivery = vi.fn(async () => ({ worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) }));
     expect(await f.wallet.getJob("job_test", true)).toMatchObject({ status: "paid", result: { text: "Complete work.", uri: URI, verified: true } });
-    expect(f.chain.findSettledDelivery).toHaveBeenCalledWith(TASK, f.wallet.mainAddress);
+    expect(f.chain.findSettledDelivery).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, undefined);
+  });
+
+  it("spaces paid history misses across passes and restarts, then recovers before cleanup", async () => {
+    const f = await fixture([job({ rating: 5, signatures: { accept: "settled" } })]);
+    mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
+    const lookup = vi.fn<NonNullable<Chain["findSettledDelivery"]>>()
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) });
+    f.chain.findSettledDelivery = lookup;
+    await f.wallet.tick();
+    await f.wallet.tick();
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, "settled");
+    const wallet = await f.reopen();
+    for (const [index, minutes] of [5, 10, 20].entries()) {
+      f.clock.now += minutes * 60_000 - 1;
+      await wallet.tick();
+      expect(lookup).toHaveBeenCalledTimes(index + 1);
+      expect(mocks.tidy).not.toHaveBeenCalled();
+      f.clock.now++;
+      await wallet.tick();
+    }
+    expect(lookup).toHaveBeenCalledTimes(4);
+    expect(mocks.tidy).toHaveBeenCalledTimes(1);
+    expect((await wallet.getJob("job_test", true)).result?.verified).toBe(true);
+    expect((await wallet.listActivity()).filter(row => row.text.includes("payment history"))).toHaveLength(1);
   });
 
   it("serves full delivery text over the socket and keeps agent reads scoped", async () => {

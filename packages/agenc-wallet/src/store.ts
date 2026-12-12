@@ -338,6 +338,8 @@ export interface JobRecord {
   deliveryRead?: import("./delivery-readability.js").ReadWatch;
   /** The pointer was authenticated against the final paid commitment. */
   finalDeliveryChecked?: boolean;
+  /** A closed submission whose payment event has not been recovered yet. Times in ms. */
+  paidDeliveryRetry?: { tries: number; at: number; nextAt: number };
 
   /**
    * Whether the provider has a marketplace record of turn-downs, read while
