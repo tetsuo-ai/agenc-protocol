@@ -6,6 +6,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import type { WalletState } from "../src/store.js";
+import { PollPolicy } from "../src/poll-policy.js";
 import { HAIKU, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 
 import { reviewRpc } from "./review-rpc.js";
@@ -256,6 +257,125 @@ it.each((["before its read", "while its blockhash is read", "after signing"] as 
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
 });
 
+it.each([true, false])("keeps a landed turn-down charged through missing history (success seen %s)", async seen => {
+  let loseReply = false, missing = true, statusVisible = seen;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Turn-down reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base,
+      // Two absent statuses past the last valid height give "expired" even on a lagging node.
+      async reviewSendOutcome(receipt) { return statusVisible ? base.reviewSendOutcome!(receipt) : "expired"; },
+      async reviewDebit(signature, payer) { return missing ? null : base.reviewDebit!(signature, payer); },
+    }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
+  const before = await world.balance(agent.address);
+  loseReply = true;
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/job record/);
+  const debit = before - await world.balance(agent.address);
+  expect(debit).toBeGreaterThan(world.sandbox.chain.transferFeeLamports);
+  const intent = () => state().reviewIntents![job.id]!;
+  const signature = intent().receipt!.signature;
+  const charged = () => state().agents[agent.id]!.refills.filter(row => row.signature === signature).map(row => row.lamports);
+  expect(charged()).toEqual([String(debit)]);
+  const room = async () => (await world.wallet.quoteEarn(agent.id)).dailyRemaining.lamports;
+  const reserved = await room();
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  statusVisible = false;
+  world.clock.now += 120_000;
+  world.sandbox.advanceClock(120);
+  await world.wallet.tick();
+  expect.soft(await room()).toBe(reserved);
+  expect(charged()).toEqual([String(debit)]);
+  expect(intent().receipt?.signature).toBe(signature);
+  if (seen) expect(intent().confirmed).toBe(true);
+  statusVisible = true;
+  missing = false;
+  world.clock.now += 300_000;
+  world.sandbox.advanceClock(300);
+  await world.wallet.tick();
+  expect(intent()).toMatchObject({ confirmed: true, reconciled: true });
+  expect(charged()).toEqual([String(debit)]);
+});
+
+it("releases a dropped review only after the saved transaction cannot land", async () => {
+  let drop = false;
+  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    if (drop) { drop = false; throw new Error("Dropped before dispatch"); }
+    return base.sendAndConfirm(tx, guard);
+  } }) });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
+  drop = true;
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/job record/);
+  const signature = state().reviewIntents![job.id]!.receipt!.signature;
+  const charged = () => state().agents[agent.id]!.refills.some(row => row.signature === signature);
+  await world.wallet.tick();
+  expect(charged()).toBe(true);
+  world.sandbox.market.expireBlockhash();
+  world.clock.now += 60_000;
+  await world.wallet.tick();
+  expect(charged()).toBe(false);
+  expect(state().reviewIntents![job.id]!.receipt).toBeUndefined();
+});
+
+it("backs off a missing approval debit across restarts and waits out the daily hold", async () => {
+  let loseReply = false, missing = true, debits = 0, statuses = 0;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Approval reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base,
+      async reviewSendOutcome(receipt) { statuses++; return base.reviewSendOutcome!(receipt); },
+      async reviewDebit(signature, payer) { debits++; return missing ? null : base.reviewDebit!(signature, payer); },
+    }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  loseReply = true;
+  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/job record/);
+  const pass = async (seconds: number) => {
+    world.clock.now += seconds * 1000;
+    world.sandbox.advanceClock(seconds);
+    await world.wallet.tick();
+  };
+  await pass(0);
+  expect(state().jobs[job.id]?.outcome).toBe("paid");
+  await pass(20);
+  await world.wallet.close();
+  const polls = new PollPolicy(() => world.clock.now);
+  world.wallet = await world.reopen({ polls });
+  await pass(20);
+  expect({ statuses, debits }).toEqual({ statuses: 1, debits: 1 });
+  expect(state().agents[agent.id]!.refills.filter(row => row.id?.startsWith("review:"))).toHaveLength(1);
+  await pass(20);
+  expect(debits).toBe(2);
+  await pass(60);
+  expect(debits).toBe(2);
+  polls.noteRefusal(6 * 3_600_000);
+  missing = false;
+  await pass(60);
+  expect(debits).toBe(2);
+  await pass(6 * 3600);
+  await pass(60);
+  expect(debits).toBe(3);
+  expect(state().reviewIntents?.[job.id]).toMatchObject({ confirmed: true, reconciled: true });
+});
+
 it("reconciles a lost approval reply on a paid job without opening the review record", async () => {
   let loseReply = false, pending = true, checks = 0;
   world = await startWorld({
@@ -284,6 +404,8 @@ it("reconciles a lost approval reply on a paid job without opening the review re
   world.wallet = await world.reopen();
   pending = false;
   checks = 0;
+  world.clock.now += 60_000;
+  world.sandbox.advanceClock(60);
   await world.wallet.tick();
   await world.wallet.tick();
   expect(state().reviewIntents?.[job.id]).toMatchObject({ confirmed: true, reconciled: true });

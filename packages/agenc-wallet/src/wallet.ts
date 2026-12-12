@@ -484,6 +484,9 @@ const FAILED_STEP_GRACE_MS = 10 * 60_000;
  */
 const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
 
+/** A balance or allowance check that can recover before the review deadline. */
+class ReviewFundingShortfall extends WalletError {}
+
 /**
  * The time an automatic change request may still go out (0.1.24): its last check sets it from the review time left,
  * less the landing margin, and a send still waiting for its turn when it runs out is given up, nothing sent.
@@ -878,6 +881,7 @@ interface RequestTerms {
 }
 
 type TrackingClock = { seconds: number; readAt: number };
+type ReviewIntent = NonNullable<WalletState["reviewIntents"]>[string];
 type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock> };
 
 function sellerMoney(lamports: bigint, rate: number | null) {
@@ -4890,8 +4894,14 @@ export class AgencWallet {
     }
     if (check) check.key = key;
     // A view can discover a new submission. Only a fresh tracking pass may act on it.
-    if (!background || this.#fileChecksPaused()) return "unavailable";
+    if (!background) return "unavailable";
     if (check && this.#now() >= check.at && this.#now() < check.nextAt) return "unavailable";
+    // A definite whole-delivery miss has no attachments to inspect. During a hold the
+    // readability watch still needs its own fresh evidence, including at the send.
+    if (this.#fileChecksPaused(deadline)) {
+      if (saved?.missing === null && this.#polls.held() && !this.#chain.rpcPaused) return;
+      return "unavailable";
+    }
 
     const warn = async (reason: string, absent: string[] | null) => {
       const deadlinePassed = (clock ? (await clock()).seconds : await this.#chain.clusterTime()) >= deadline;
@@ -4914,7 +4924,7 @@ export class AgencWallet {
       return;
     }
     const retry = async (error?: unknown) => {
-      if (!this.#fileChecksPaused()) await warn("The wallet will try again. Review the delivery in Market.", null);
+      if (!this.#fileChecksPaused(deadline)) await warn("The wallet will try again. Review the delivery in Market.", null);
       this.#waitForFileCheck(job, error ?? new Error("The required files could not be verified."), !!error, error ? 10_000 : 30_000);
       return "unavailable" as const;
     };
@@ -4924,7 +4934,7 @@ export class AgencWallet {
       return null;
     });
     let deliveryMissing = false;
-    if (this.#fileChecksPaused()) return "unavailable";
+    if (this.#fileChecksPaused(deadline)) return "unavailable";
     const privateQuote = privateInputs ? await reviewRead(currentQuote()) : null;
     if (privateInputs && !privateQuote) return retry(quoteError ?? new Error("The review quote is unavailable."));
     const missing = privateQuote
@@ -4947,7 +4957,7 @@ export class AgencWallet {
       this.#finishFileCheck(job.id);
     };
     if (!missing.length) return finish();
-    if (this.#fileChecksPaused()) return "unavailable";
+    if (this.#fileChecksPaused(deadline)) return "unavailable";
     const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.
     if (privateInputs) return finish("The wallet cannot publish a change request for private files. Review the delivery in Market.");
@@ -4977,7 +4987,7 @@ export class AgencWallet {
     let readFailed = false;
     // The clock first, then the files (review of 0.1.24): a file that arrives while the clock is read is still seen.
     const checkBeforeSend = async () => {
-      if (this.#fileChecksPaused()) throw new WalletError("NETWORK", "The connection is paused.");
+      if (this.#fileChecksPaused(deadline)) throw new WalletError("NETWORK", "The connection is paused.");
       const left = await remaining();
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
@@ -4987,7 +4997,7 @@ export class AgencWallet {
         readFailed = true;
         throw new WalletError("NOT_AVAILABLE", "The required files could not be verified.", { retryable: true });
       }
-      if (this.#fileChecksPaused() || JSON.stringify(current) !== JSON.stringify(missing)) {
+      if (this.#fileChecksPaused(deadline) || JSON.stringify(current) !== JSON.stringify(missing)) {
         readFailed = true;
         throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
       }
@@ -5008,6 +5018,11 @@ export class AgencWallet {
       if (readFailed) {
         check?.files.clear();
         return retry();
+      }
+      if (error instanceof ReviewFundingShortfall) {
+        await warn("The wallet will retry the change request. Check the balance and daily allowance.", missing);
+        this.#waitForFileCheck(job, error, false, 30_000);
+        return "unavailable";
       }
       if (isNetworkTrouble(error) || (error instanceof WalletError && error.code === "NETWORK")) return retry(error);
       this.#log(`job ${job.id} automatic change request: ${describeSendFailure(error)}`);
@@ -5338,8 +5353,13 @@ export class AgencWallet {
     catch { return false; }
   }
 
-  #fileChecksPaused(): boolean {
-    return this.#polls.backingOff() || this.#chain.rpcPaused === true;
+  #fileChecksPaused(deadline?: number | null): boolean {
+    if (this.#chain.rpcPaused) return true;
+    if (!this.#polls.backingOff()) return false;
+    // Use the reserve only for a review that cannot safely wait for the first pass after reset.
+    if (!this.#polls.held() || !deadline) return true;
+    const room = deadline * 1000 - this.#chainNowMs() - REQUIRED_FILE_LANDING_MARGIN_SECS * 1000;
+    return room <= 0 || room > this.#polls.heldUntil - this.#now() + this.#polls.checkEveryMs();
   }
 
   #finishFileCheck(id: string): void {
@@ -5366,11 +5386,13 @@ export class AgencWallet {
 
   #inspectionWaiting(id: string): boolean {
     const check = this.#fileChecks.get(id);
-    return !!check?.inspectionFailed && (this.#fileChecksPaused() || (this.#now() >= check.at && this.#now() < check.nextAt));
+    return !!check?.inspectionFailed && (this.#fileChecksPaused(this.#store.state.jobs[id]?.reviewDeadlineAt) ||
+      (this.#now() >= check.at && this.#now() < check.nextAt));
   }
 
   #trackDueSubmissions(): void {
-    if (this.#closed || this.#fileChecksPaused()) return;
+    const held = this.#polls.held();
+    if (this.#closed || this.#chain.rpcPaused || (!held && this.#polls.backingOff())) return;
     const due = new Set<string>();
     const now = this.#now();
     for (const [id, check] of this.#fileChecks) {
@@ -5380,19 +5402,30 @@ export class AgencWallet {
         continue;
       }
       if (this.#locks.has(`job:${id}`) || (now >= check.at && now < check.nextAt)) continue;
+      if (held && this.#fileChecksPaused(job.reviewDeadlineAt)) continue;
       due.add(id);
     }
-    // At a very slow server pace the normal pass can miss a short review. Keep the existing
-    // first-sight bound with a batched status read. No file work starts until it sees a submission.
+    // A slow pace or an unfinished pass can miss a short review. Keep the first-sight
+    // bound with a batched status read. No file work starts until it sees a submission.
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
-          job.reviewDeadlineAt != null || job.chainStatus === "reject_frozen" || this.#locks.has(`job:${job.id}`)) continue;
-      const gap = this.#firstSightMs(job);
-      if (gap >= this.#polls.busyTickMs() || (this.#failedRetryAt(job) ?? 0) > now) continue;
+          job.chainStatus === "reject_frozen" || this.#locks.has(`job:${job.id}`) || (this.#failedRetryAt(job) ?? 0) > now) continue;
       const last = this.#jobServed.get(job.id) ?? job.createdAt;
+      if (job.reviewDeadlineAt != null) {
+        // A slow hold wake can also skip the settle time or a readability decision.
+        if (held && job.chainStatus === "pending_validation" && !this.#fileChecksPaused(job.reviewDeadlineAt) &&
+            this.#deliveryMoments(job).some(at => at > last && at <= now)) due.add(job.id);
+        continue;
+      }
+      const gap = this.#firstSightMs(job);
+      if (!held && !this.#ticking && gap >= this.#polls.busyTickMs()) continue;
       if (last > now || now - last >= gap) due.add(job.id);
     }
-    if (due.size) void this.#tick(true, due);
+    if (!due.size) return;
+    // Only free jobs were selected. Reserve their locks now, even while a different
+    // job is holding up the full pass. The targeted pass still batches their reads.
+    if (this.#ticking) this.#backgroundWork(this.#runTick(true, due));
+    else void this.#tick(true, due);
   }
 
   async #refreshContest(job: JobRecord) {
@@ -6824,14 +6857,26 @@ export class AgencWallet {
     if (!outcome || outcome === "pending") {
       throw new WalletError("NETWORK", "The review transaction is awaiting confirmation. Open the record for its signature.");
     }
+    // History can lose the status again while we wait for the transaction body.
+    if (outcome === "landed" && !prior.confirmed && prior.agentId) {
+      this.#store.update(state => {
+        const intent = state.reviewIntents?.[jobId];
+        if (intent?.receipt?.signature === receipt.signature) intent.confirmed = true;
+      });
+    }
     const paid = prior.agentId && this.#chain.reviewDebit
       ? await this.#chain.reviewDebit(receipt.signature, prior.payer as Address) : null;
+    // An expired blockhash alone says nothing about a transaction that already landed.
+    if (outcome === "expired" && (paid || !await this.#chain.sendNeverLands?.(receipt).catch(() => false))) {
+      throw new WalletError("NETWORK", "The review transaction is awaiting confirmation. Open the record for its signature.");
+    }
     if (prior.agentId && !paid && outcome !== "expired") {
       throw new WalletError("NETWORK", "The review receipt is unavailable. Its allowance remains reserved until it can be checked.");
     }
     this.#store.update(state => {
       const intent = state.reviewIntents![jobId]!;
       if (intent.receipt?.signature !== receipt.signature) return;
+      delete intent.receiptRetry;
       const job = state.jobs[jobId];
       const child = job && childForJob(state, job);
       const reserved = child?.reviewDebits?.[receipt.signature];
@@ -6892,7 +6937,7 @@ export class AgencWallet {
       const balance = await this.#spendingJob.run(job.id, () => this.#chain.getBalance(payer.address));
       if (balance < cost) {
         const words = await this.#amountWords();
-        throw new WalletError("NOT_ENOUGH_MONEY", `This decision needs ${words.cost(cost)}. Add at least ${words.add(cost - balance)}.`);
+        throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY", `This decision needs ${words.cost(cost)}. Add at least ${words.add(cost - balance)}.`);
       }
       // The network refuses a payment that leaves a wallet holding something
       // below its minimum (it may be emptied, or keep the minimum), and still
@@ -6900,7 +6945,7 @@ export class AgencWallet {
       const floor = await this.#floor();
       if (balance > cost && balance - cost < floor) {
         const words = await this.#amountWords();
-        throw new WalletError("NOT_ENOUGH_MONEY",
+        throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
           `This decision needs ${words.cost(cost)}, and the wallet must keep ${words.cost(floor)} after it. Add at least ${words.add(cost + floor - balance)}.`);
       }
       const rate = agentId === null ? null : await this.#freshRate().catch(() => null);
@@ -6918,7 +6963,7 @@ export class AgencWallet {
         if (agentId !== null && !(ownerYes && ownerYesCovers(action)) &&
             cost > this.#dailyRoom(this.#agentRecord(agentId), rate, undefined, child ? job.id : undefined)) {
           guard?.onLimit();
-          throw new WalletError("NOT_ALLOWED", "This review would exceed the agent's daily allowance.");
+          throw new ReviewFundingShortfall("NOT_ALLOWED", "This review would exceed the agent's daily allowance.");
         }
       };
       checkRoom();
@@ -10024,12 +10069,19 @@ export class AgencWallet {
     // Queue these first in the same job -> payer lock order as a send. Other jobs can advance in parallel.
     const reviews: Promise<void>[] = [];
     for (const [id, intent] of Object.entries(this.#store.state.reviewIntents ?? {})) {
-      if (!intent.receipt || intent.reconciled || (only && !only.has(id))) continue;
+      if ((only && !only.has(id)) || !this.#reviewDue(intent)) continue;
       const payer = intent.agentId === null ? MAIN_KEY : `wallet:${intent.agentId}`;
       reviews.push(this.#lock(`job:${id}`, () => this.#lock(payer, async () => {
-        if (this.#store.state.reviewIntents?.[id]?.receipt?.signature !== intent.receipt?.signature) return;
-        // Pending status or an unavailable debit leaves the reservation intact for the next pass.
-        await this.#reconcileReview(id).catch(() => {});
+        const current = this.#store.state.reviewIntents?.[id];
+        if (!current || current.receipt?.signature !== intent.receipt?.signature || !this.#reviewDue(current)) return;
+        // Keep the reservation. Retry a pending status or missing debit after 1, 2, 4 ... minutes, up to an hour.
+        await this.#reconcileReview(id).catch(() => this.#store.update(state => {
+          const entry = state.reviewIntents?.[id];
+          if (!entry?.receipt || entry.receipt.signature !== intent.receipt?.signature || entry.reconciled) return;
+          const tries = (entry.receiptRetry?.tries ?? 0) + 1;
+          const at = this.#now();
+          entry.receiptRetry = { tries, at, nextAt: at + Math.min(60, 2 ** Math.min(tries - 1, 6)) * 60_000 };
+        }));
       })));
     }
 
@@ -10242,9 +10294,11 @@ export class AgencWallet {
    * Housekeeping: a pass every `walletTick` seconds (60 by default) while work is open, every
    * `history` seconds (300) while idle, as the host's polling policy says (`polls.set`). An explicit
    * interval wins. After a refusal from the connection the passes nobody asked for wait out its
-   * Retry-After, until an answer to a later call ends it. Open work keeps its pace. Required-file checks wait for the pause to end. While the server wants no background polling and nobody looks, only open work goes on.
+   * Retry-After, until an answer to a later call ends it. Open work keeps its pace. While the server wants
+   * no background polling and nobody looks, only open work goes on.
    * A Retry-After of 10 minutes or more (the daily limit, 0.1.31) is a hold: no full pass and no probe until it ends,
-   * whatever is answered meanwhile. Only what money needs gets passes of its own (`#jobsThatCannotWait`, `#dueJobs`).
+   * whatever is answered meanwhile. Urgent jobs get targeted passes. The five-second timer covers
+   * short review windows between wakes, including file checks that cannot wait for the reset.
    */
   start(intervalMs?: number): void {
     if (this.#timer !== null || this.#closed) return;
@@ -10269,7 +10323,7 @@ export class AgencWallet {
         if (due()) {
           lastTickAt = Date.now();
           void this.#tick(true);
-        } else {
+        } else if (!this.#polls.held() || !this.#chain.rpcPaused) {
           // Not the pace of a full pass, but a job has a moment to act at: a pass for those jobs alone. The pace of
           // the full passes (lastTickAt) is not touched.
           const jobs = this.#dueJobs();
@@ -10353,9 +10407,10 @@ export class AgencWallet {
     return gap;
   }
 
-  /** The longest a delivery on this job may go unseen: a sixth of its review time, never under 5 s. */
+  /** Accelerate discovery only when a delivery can still get an automatic decision. */
   #firstSightMs(job: JobRecord): number {
     const secs = job.terms?.reviewWindowSecs ?? Number(this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS);
+    if (secs <= REQUIRED_FILE_LANDING_MARGIN_SECS) return this.#polls.busyTickMs();
     return Math.max(FAST_CHECK_IDLE_MIN_MS, secs * 1000 / 6);
   }
 
@@ -10381,7 +10436,6 @@ export class AgencWallet {
       const soon = monotonicMs() + this.#polls.checkEveryMs();
       for (const { deadline } of this.#workQuotes.values()) if (deadline <= soon) return true;
     }
-    if (Object.entries(state.reviewIntents ?? {}).some(([jobId, intent]) => this.#decisionInFlight(jobId, intent))) return true;
     for (const job of Object.values(state.jobs)) if (this.#jobCannotWait(job, now)) return true;
     return Object.values(state.agents).some((agent) =>
       this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
@@ -10424,21 +10478,18 @@ export class AgencWallet {
     return this.#deliveryLooks.known(this.#lookKey(job.id, pointer));
   }
 
-  /**
-   * A decision handed to the network and not confirmed yet, or being handed over now (0.1.31). One that never got a
-   * receipt was never sent: its send stopped before (the look right before it found the delivery, say) or its
-   * transaction can no longer land. It keeps its record, whose evidence a resend of the same decision reuses
-   * (0.1.22 K), but it no longer keeps the wallet at the busy pace, across restarts too.
-   */
-  #decisionInFlight(jobId: string, intent: { confirmed: boolean; receipt?: unknown }): boolean {
-    return !intent.confirmed && (intent.receipt !== undefined || this.#reviewSending.has(jobId));
+  /** Receipt history gets a targeted pass when due, even after the job is pruned. Explicit reviews can check sooner. */
+  #reviewDue(intent: ReviewIntent): boolean {
+    if (!intent.receipt || intent.reconciled || this.#polls.backingOff() || this.#chain.rpcPaused) return false;
+    const retry = intent.receiptRetry;
+    return !retry || this.#now() < retry.at || this.#now() >= retry.nextAt;
   }
 
   /**
    * In a hold (the server named a long wait, `PollPolicy.held`): the jobs that still get a pass of their own, after
    * their retry wait. Until 00:00 UTC only the install's small reserve answers (about four of the person's own actions
    * a day), so this is what money needs and no more:
-   * - a job being funded or hired, and a decision handed to the network and not yet confirmed: an action finishing;
+   * - a job being funded or hired, or a decision being sent;
    * - an open job that can still get a delivery (or a new one after changes were asked): once every sixth of its
    *   review time (`#firstSightMs`), the longest a delivery may go unseen, so one that comes now is still seen in time;
    * - a delivery waiting for review that was never readable, once the wallet may ask for changes or turn it down by
@@ -10449,12 +10500,10 @@ export class AgencWallet {
    */
   #jobsThatCannotWait(): Set<string> {
     const now = this.#now();
-    const intents = this.#store.state.reviewIntents ?? {};
     const ids = new Set<string>();
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || (this.#failedRetryAt(job) ?? 0) > now + 1_000) continue;
-      const intent = intents[job.id];
-      if (["cleared", "hiring", "hired"].includes(job.phase) || (intent !== undefined && this.#decisionInFlight(job.id, intent))) {
+      if (["cleared", "hiring", "hired"].includes(job.phase) || this.#reviewSending.has(job.id)) {
         ids.add(job.id);
         continue;
       }
@@ -10467,7 +10516,7 @@ export class AgencWallet {
         if (now - served >= Math.min(this.#polls.idleTickMs(), Math.max(this.#polls.busyTickMs(), left / 6)) - 1_000) ids.add(job.id);
         continue;
       }
-      if (now - served >= Math.max(this.#polls.busyTickMs(), this.#firstSightMs(job)) - 1_000) ids.add(job.id);
+      if (now - served >= this.#firstSightMs(job) - 1_000) ids.add(job.id);
     }
     return ids;
   }
@@ -10535,6 +10584,9 @@ export class AgencWallet {
     const due = new Set<string>();
     const now = this.#now();
     const jobs = this.#store.state.jobs;
+    for (const [id, intent] of Object.entries(this.#store.state.reviewIntents ?? {})) {
+      if (this.#reviewDue(intent)) due.add(id);
+    }
     for (const id of this.#reviewEnded.keys()) if (!jobs[id]) this.#reviewEnded.delete(id);
     for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
     for (const id of this.#jobFailedAt.keys()) if (jobs[id] === undefined) this.#jobFailedAt.delete(id);
