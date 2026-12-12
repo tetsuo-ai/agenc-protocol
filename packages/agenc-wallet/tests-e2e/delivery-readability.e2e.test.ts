@@ -8,7 +8,7 @@ import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from 
 import { AUTO_TURN_DOWN_NOTE } from "../src/delivery-readability.js";
 import { readProtocolConfig } from "../src/market.js";
 import { unreadableDeliveryWords } from "../src/client/types.js";
-import { eventually, startWorld, type World } from "./harness.js";
+import { CENT, eventually, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
 
 let w: World | undefined;
 afterEach(async () => {
@@ -19,10 +19,11 @@ afterEach(async () => {
 const MIN = 60_000;
 
 /** A request taken by an outside worker that records only its delivery's fingerprint (published later, or never). */
-async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79) {
+async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79, buyerId?: string) {
   const { wallet, sandbox } = world;
-  const { approval } = await wallet.quotePost({ request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs });
-  const posted = await wallet.decideApproval(approval!.id, true);
+  const request = { request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs };
+  const { job, approval } = buyerId ? await wallet.post({ ...request, agentId: buyerId }) : await wallet.quotePost(request);
+  const posted = approval ? await wallet.decideApproval(approval.id, true) : job;
   const task = posted.task as Address;
   const worker = await sandbox.market.fundedSigner();
   const agentId = new Uint8Array(32).fill(seed);
@@ -56,6 +57,67 @@ function pass(world: World, minutes: number) {
   world.clock.now += minutes * MIN;
   world.sandbox.advanceClock(minutes * 60);
 }
+
+async function agentDelivery(world: World, seed: number) {
+  const { wallet, sandbox } = world;
+  const agent = await wallet.createAgent("Buyer");
+  sandbox.fund(agent.address as Address, SOL);
+  const limit = (perDayCents: number) => wallet.setPolicy(agent.id, {
+    askAboveCents: 1000, refill: { ...REVIEW_ALLOWANCE, perDayCents },
+  });
+  await limit(REVIEW_ALLOWANCE.perDayCents);
+  const { delivered } = await fingerprintOnly(world, 5 * 3600, seed, agent.id);
+  const { quote } = await wallet.reviewRecord(delivered.id, undefined, { termsOnly: true });
+  expect(quote?.payer).toBe(agent.address);
+  const balance = () => world.balance(agent.address);
+  const room = async () => BigInt((await wallet.quoteEarn(agent.id)).dailyRemaining.lamports);
+  return { agent, jobId: delivered.id, limit, balance, room, total: BigInt(quote!.rejectionTotal.lamports) };
+}
+
+it("waits for the owner at a zero daily limit and accepts one explicit turn-down", async () => {
+  w = await startWorld();
+  const { wallet } = w;
+  const { agent, jobId, balance, total } = await agentDelivery(w, 80);
+  await wallet.setBudget(agent.id, 0);
+  const before = await balance();
+  pass(w, 131);
+  await wallet.tick();
+  expect(await balance()).toBe(before);
+  expect(await wallet.getJob(jobId, true)).toMatchObject({
+    status: "delivered", statusText: expect.stringMatching(/turn-down.*owner.*daily limit/i),
+    deliveryRead: { waitingForOwner: true, autoTurnDown: false },
+  });
+  expect((await wallet.reviewRecord(jobId)).publication).toBeUndefined();
+  const draft = await wallet.draftReview(jobId, "reject", "The delivery is unavailable.");
+  const done = await wallet.confirmReview(jobId, draft, true);
+  expect(done.status).toBe("in_review");
+  expect(done.deliveryRead?.waitingForOwner).toBeUndefined();
+  await wallet.tick();
+  expect(before - await balance()).toBe(total);
+});
+
+it("counts the automatic turn-down once and waits when only the fee fits the daily limit", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const allowed = await agentDelivery(w, 81);
+  const limited = await agentDelivery(w, 82);
+  const fee = sandbox.chain.transferFeeLamports;
+  const spent = BigInt(REVIEW_ALLOWANCE.perDayCents) * CENT - await limited.room();
+  await limited.limit(Number((spent + fee + CENT - 1n) / CENT));
+  expect(await limited.room()).toBeGreaterThanOrEqual(fee);
+  expect(await limited.room()).toBeLessThan(limited.total);
+  const before = await allowed.balance(), room = await allowed.room(), held = await limited.balance();
+  pass(w, 131);
+  await wallet.tick();
+  pass(w, 60); // A change request would now fit both the deadline and the remaining allowance.
+  await wallet.tick();
+  expect((await wallet.getJob(allowed.jobId, true)).deliveryRead?.turnedDown).toBe(true);
+  expect(before - await allowed.balance()).toBe(allowed.total);
+  expect(room - await allowed.room()).toBe(allowed.total);
+  expect(await limited.balance()).toBe(held);
+  expect(await wallet.getJob(limited.jobId, true)).toMatchObject({ status: "delivered", deliveryRead: { waitingForOwner: true } });
+  expect((await wallet.reviewRecord(limited.jobId)).entries).toEqual([]);
+});
 
 const WORDS = /^This delivery can't be read\. Turn it down before .+ or it is paid automatically\.$/;
 

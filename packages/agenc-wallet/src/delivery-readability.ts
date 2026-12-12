@@ -167,7 +167,7 @@ export interface ReadWatch {
   /** When the wallet last tried to turn the delivery down and could not send it (unix ms). */
   triedAt?: number;
   /** What the wallet decided by itself, and when. */
-  decision?: { at: number; outcome: "turned_down" | "kept"; why: string };
+  decision?: { at: number; outcome: "turned_down" | "kept" | "needs_owner"; why: string };
 }
 
 export function newWatch(key: string): ReadWatch {
@@ -209,6 +209,7 @@ export function turnDownCanOpenFirst(firstLookAt: number, windowEndsAt: number):
 export const AUTO_TURN_DOWN_MIN_GAP_MS = 30 * 60_000;
 /** The words of an automatic turn-down. */
 export const AUTO_TURN_DOWN_NOTE = "The delivery could not be read.";
+export const TURN_DOWN_NEEDS_OWNER = "The turn-down needs the owner's approval in Market. It would exceed the agent's daily limit.";
 
 export interface AutoGateInput {
   watch: ReadWatch;

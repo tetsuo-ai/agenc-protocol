@@ -520,8 +520,10 @@ export interface JobView {
   deliveryRead?: {
     state: "readable" | "unreadable" | "unknown";
     checkedAt: number;
-    /** Whether the wallet turns an unreadable delivery down by itself near its review time (the setting). */
+    /** Whether the wallet can turn this delivery down by itself near its review time. */
     autoTurnDown: boolean;
+    /** The turn-down would exceed the paying agent's daily limit. */
+    waitingForOwner?: true;
     /**
      * The setting is on but the review time is too short for the turn-down to open first: if the delivery still
      * cannot be read, the wallet asks for changes before the time ends. `autoTurnDown` is false then.

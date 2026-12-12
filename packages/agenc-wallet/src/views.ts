@@ -1,6 +1,6 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
-import { MAX_KEPT_CHECKS, turnDownCanOpenFirst } from "./delivery-readability.js";
+import { MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
@@ -349,6 +349,10 @@ export function jobView(
   const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && !job.tokenReward;
   const requiredFileNotice = status === "changes_requested" ? job.requiredFileChange
     : status === "delivered" ? job.requiredFileWarning?.text : undefined;
+  const waitingForOwner = buying && status === "delivered" && !job.result?.verified &&
+    job.deliveryRead?.decision?.outcome === "needs_owner" && !job.deliveryRead.everReadable &&
+    job.deliveryPointer && job.deliveryRead.key.startsWith(`${job.deliveryPointer.hash}:`);
+  const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
   return {
     id: job.id,
     role: job.role,
@@ -367,7 +371,7 @@ export function jobView(
     ...(typeof job.hiredAt === "number" && job.hiredAt > 0 && { hiredAt: job.hiredAt }),
     price,
     status,
-    statusText: requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
+    statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
     // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).
     ...(job.role === "working" && (status === "working" || status === "problem") && job.workSending !== undefined &&
@@ -391,8 +395,9 @@ export function jobView(
         state: job.deliveryRead.checks.at(-1)!.state,
         checkedAt: job.deliveryRead.checks.at(-1)!.at,
         // Only when the turn-down can open before the change request (a short review time asks for changes first).
-        autoTurnDown: context.turnDownUnreadable !== false && turnDownOpensFirst(job),
-        ...(context.turnDownUnreadable !== false && !turnDownOpensFirst(job) && { asksChanges: true as const }),
+        autoTurnDown: automatic && turnDownOpensFirst(job),
+        ...(waitingForOwner && { waitingForOwner: true as const }),
+        ...(automatic && !turnDownOpensFirst(job) && { asksChanges: true as const }),
         ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
       },
     }),
