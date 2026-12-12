@@ -3747,6 +3747,11 @@ export class AgencWallet {
         if (before === undefined || before.role !== "buying") return;
         try {
           const child = childForJob(this.#store.state, before);
+          // A paid supplier job can still have receipts. A storage retry must not start their chain reads.
+          if (child && before.phase === "done" && before.outcome === "paid" && observed !== "owner" && this.#polls.held()) {
+            await this.#stepTidy(before, true);
+            return;
+          }
           if (child) {
             await reconcilePurchaseSends(this.#store, this.#chain, before);
             await this.#reconcileFundedChild(before);
@@ -5679,8 +5684,23 @@ export class AgencWallet {
     return (await (read ? read(claim) : this.#chain.readAccountInfo(claim))) !== null;
   }
 
-  async #recoverPaidDelivery(job: JobRecord): Promise<void> {
+  /** A daily refusal is not a missing payment. Keep the retry across a restart without advancing its backoff. */
+  #deferPaidHistory(job: JobRecord): boolean {
+    const nextAt = this.#polls.heldUntil;
+    if (!Number.isFinite(nextAt)) return false;
+    const at = this.#now();
+    const retry = job.paidDeliveryRetry;
+    if (!retry || at < retry.at || retry.nextAt < nextAt) {
+      this.#store.update(state => {
+        state.jobs[job.id]!.paidDeliveryRetry = { tries: retry?.tries ?? 0, at, nextAt };
+      });
+    }
+    return true;
+  }
+
+  async #recoverPaidDelivery(job: JobRecord, ownerRetry = false): Promise<void> {
     if (job.finalDeliveryChecked || job.task === null) return;
+    if (!ownerRetry && this.#deferPaidHistory(job)) return;
     const creator = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
     if (creator === undefined || this.#chain.findSettledDelivery === undefined) return;
     const review = this.#store.state.reviewIntents?.[job.id];
@@ -5690,6 +5710,7 @@ export class AgencWallet {
       return null;
     });
     if (!delivery || (job.providerAgent && job.providerAgent !== delivery.worker)) {
+      if (this.#deferPaidHistory(job)) return;
       // A scan can read 100 transactions. Keep the wait through restarts, separately from file downloads.
       const tries = (job.paidDeliveryRetry?.tries ?? 0) + 1;
       const at = this.#now();
@@ -5820,6 +5841,7 @@ export class AgencWallet {
       const retry = job.paidDeliveryRetry;
       // Opening the paid job can request a fresh read. A pass, including the one that first saw payment, waits.
       if (!ownerRetry && !job.finalDeliveryChecked && retry && this.#now() >= retry.at && this.#now() < retry.nextAt) return;
+      if (!ownerRetry && !job.finalDeliveryChecked && this.#deferPaidHistory(job)) return;
       if (!job.finalDeliveryChecked && (job.result || job.deliveryPointer)) {
         this.#patchJob(job.id, (entry) => { entry.result = null; delete entry.deliveryPointer; });
       }
@@ -5840,13 +5862,14 @@ export class AgencWallet {
           });
         }
       }
-      await this.#recoverPaidDelivery(this.#jobRecord(job.id));
+      await this.#recoverPaidDelivery(this.#jobRecord(job.id), ownerRetry);
       if (!this.#jobRecord(job.id).finalDeliveryChecked) return;
       await this.#refreshDelivery(this.#jobRecord(job.id));
       // Do not destroy the last on-chain pointer before retaining the delivery.
       if (!this.#jobRecord(job.id).result?.verified) return;
     }
-    if (observed || job.tidied || job.task === null) return;
+    // A verified pointer can be downloaded on its own schedule. Collecting deposits needs the chain.
+    if (observed || job.tidied || job.task === null || (!ownerRetry && job.outcome === "paid" && this.#polls.held())) return;
     if (job.terms?.contest) return;
     // A paid hire stays open for a while so it can be rated. A request has
     // no service to rate, so it is tidied at once.
