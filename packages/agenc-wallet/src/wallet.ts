@@ -10376,9 +10376,10 @@ export class AgencWallet {
     return gap;
   }
 
-  /** The longest a delivery on this job may go unseen: a sixth of its review time, never under 5 s. */
+  /** Accelerate discovery only when a delivery can still get an automatic decision. */
   #firstSightMs(job: JobRecord): number {
     const secs = job.terms?.reviewWindowSecs ?? Number(this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS);
+    if (secs <= REQUIRED_FILE_LANDING_MARGIN_SECS) return this.#polls.busyTickMs();
     return Math.max(FAST_CHECK_IDLE_MIN_MS, secs * 1000 / 6);
   }
 

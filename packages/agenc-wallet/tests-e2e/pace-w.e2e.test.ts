@@ -211,6 +211,20 @@ it("a review ending in 10 minutes is protected in time", async () => {
   expect(secondsToProtect).toBeLessThanOrEqual(15);
 }, 120_000);
 
+it("does not accelerate an unchanged text job when the review is shorter than the landing margin", async () => {
+  beatMs = 50;
+  await counted(async w => {
+    const job = await unreadableDelivery(w, 30, false, true);
+    await job.claim();
+  }, async () => {
+    const batches = () => lastConnection!.calls.filter(call => call.method === "readRawAccounts").length;
+    await advance(55_000);
+    expect(batches()).toBe(0);
+    await advance(5_000);
+    expect(batches()).toBe(1);
+  }, p => p.set({ looking: false, visible: false, walletTickSeconds: 60 }));
+}, 120_000);
+
 it("a short review time still gets its delivery seen early, whatever the pace", async () => {
   beatMs = 50;
   // 20 minutes of review time and nobody looking: a delivery is first seen within a sixth of it, not at the 5 minute idle pace.
