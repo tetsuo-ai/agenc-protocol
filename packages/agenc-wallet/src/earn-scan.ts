@@ -50,6 +50,8 @@ export interface ScanReader {
 export interface ScanStand {
   /** The person has Market or Earns on screen. */
   looking(): boolean;
+  /** The wallet is waiting for its daily RPC allowance. */
+  held?(): boolean;
   /** The agent takes jobs by itself. False: the person chooses by hand, so nothing is read unless they look. */
   automatic(): boolean;
   /** The agent must find work quickly whoever looks: it offers a service, or has unfinished work. */
@@ -167,9 +169,13 @@ export class SharedScan {
       getProgramAccounts: async ({ filters }: { filters: readonly ScanFilter[] }) => {
         const kind = classifyScan(filters);
         if (kind === null) return direct.getProgramAccounts({ filters: filters as never });
+        // Return no candidates, even from cache. Claims and settlements use the direct source.
+        if (stand.held?.()) return [];
         // The sweep begins with the Open read; the others follow the same decision.
         const epoch = kind === "open" ? await this.#begin(stand) : this.#epoch ?? (await this.#begin(stand));
-        return this.#read(epoch, kind, filters);
+        if (stand.held?.()) return [];
+        const rows = await this.#read(epoch, kind, filters);
+        return stand.held?.() ? [] : rows;
       },
     } as never;
   }
@@ -205,13 +211,15 @@ export class SharedScan {
     const open = this.#openFilters!;
     const pins = this.#pinFilters!;
     if (this.#reader.indexKeys !== undefined && this.#indexOpen !== null && this.#indexPins !== null) {
-      const verdict = await this.#decideFromIndex(open, pins);
+      const verdict = await this.#decideFromIndex(open, pins, stand);
+      if (stand.held?.()) return cached;
       if (verdict === "same") return cached;
       if (verdict === "changed") return fresh();
       // The index did not answer: the chain's own key sets decide, as without an index.
     }
     this.#onCall?.({ kind: "keys", what: "open" });
     const openKeys = await this.#reader.keys(open);
+    if (stand.held?.()) return cached;
     if (!sameKeys(openKeys, this.#openKeys)) return fresh();
     this.#onCall?.({ kind: "keys", what: "pins" });
     const pinKeys = await this.#reader.keys(pins);
@@ -264,13 +272,13 @@ export class SharedScan {
    * lists, or a key that is new cannot be read as what the index says: read everything. "unknown": the index did not answer.
    * A key that is new is fetched alone (one batch read) and added to the cached rows, so a new job is seen at this sweep.
    */
-  async #decideFromIndex(open: readonly ScanFilter[], pins: readonly ScanFilter[]): Promise<"same" | "changed" | "unknown"> {
+  async #decideFromIndex(open: readonly ScanFilter[], pins: readonly ScanFilter[], stand: ScanStand): Promise<"same" | "changed" | "unknown"> {
     this.#onCall?.({ kind: "keys", what: "index-open" });
     const openNow = await this.#reader.indexKeys!(open).catch(() => null);
-    if (openNow === null) return "unknown";
+    if (openNow === null || stand.held?.()) return "unknown";
     this.#onCall?.({ kind: "keys", what: "index-pins" });
     const pinsNow = await this.#reader.indexKeys!(pins).catch(() => null);
-    if (pinsNow === null) return "unknown";
+    if (pinsNow === null || stand.held?.()) return "unknown";
     const openSorted = [...openNow].sort();
     const pinsSorted = [...pinsNow].sort();
     const newOpen = added(openSorted, this.#indexOpen!);

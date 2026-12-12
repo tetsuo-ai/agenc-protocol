@@ -1043,6 +1043,7 @@ export class AgencWallet {
       services: config.services,
       // The wallet's own RoomWork gives a private job's room B's scoped session and the durable resume.
       options: { looking: () => this.#polls.settings.looking, ...(config.shared && { sharedProbe: () => config.shared!.enabled ? config.shared!.probe() : undefined }), ...(config.earn ?? { executor: null }),
+        discoveryHeld: () => this.#polls.held(),
         assertNewClaimsOpen: (agentId: string) => {
           if (this.#agentRecord(agentId).earn.pendingEnable) throw new Error("An earning change is pending.");
           config.earn?.assertNewClaimsOpen?.(agentId);

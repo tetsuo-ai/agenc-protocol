@@ -65,6 +65,29 @@ describe("classifying sweep reads", () => {
 });
 
 describe("the shared scan", () => {
+  it("suspends discovery during a daily hold, including cached candidates, while other reads still work", async () => {
+    const { chain, clock, source } = setup();
+    let held = true;
+    const worker = { ...stand({ urgent: true }), held: () => held };
+    const s = source(worker);
+    expect((await sweep(s)).open).toEqual([]);
+    expect(chain.calls).toEqual([]);
+    held = false;
+    expect((await sweep(s)).open).toEqual(["a", "b"]);
+    chain.calls.length = 0;
+    held = true;
+    clock.now += MIN;
+    expect((await sweep(s)).open).toEqual([]);
+    clock.now += 60 * MIN;
+    expect((await sweep(s)).pinned).toEqual([]);
+    expect(chain.calls).toEqual([]);
+    await s.getProgramAccounts({ filters: [{ dataSize: 10 }] });
+    expect(chain.calls).toEqual(["fallback"]);
+    held = false;
+    chain.state.open.push("c");
+    expect((await sweep(s)).open).toEqual(["a", "b", "c"]);
+  });
+
   it("reads everything the first time, then asks only two key sets while nothing changed", async () => {
     const { chain, clock, source } = setup();
     const s = source();
