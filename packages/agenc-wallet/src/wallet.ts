@@ -87,7 +87,7 @@ import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, workEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
-import { publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
+import { MAX_REVISION_ROUNDS, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
 import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
@@ -4875,6 +4875,11 @@ export class AgencWallet {
     if (!missing) return warn("Review the delivery in Market.");
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.
     if (privateInputs) return warn("The wallet cannot publish a change request for private files. Review the delivery in Market.");
+    // A third delivery takes no change request (MAX_REVISION_ROUNDS), and with no note host none can be sent: say so
+    // without a quote. A quote gives the same answer at every pass and check until the review ends, at several reads each
+    // (0.1.30 read one such job's task, claim and validation terms every 10 s).
+    if (submission.submissionCount >= MAX_REVISION_ROUNDS || !this.#services.postChangeRequest)
+      return warn("The wallet cannot ask for changes on this delivery. Review it in Market.");
     const quote = await reviewRead(currentQuote());
     if (quote && (quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
         quote.reviewEndsAt !== deadline * 1000)) return false;
