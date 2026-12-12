@@ -881,6 +881,7 @@ interface RequestTerms {
 }
 
 type TrackingClock = { seconds: number; readAt: number };
+type ReviewIntent = NonNullable<WalletState["reviewIntents"]>[string];
 type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock> };
 
 function sellerMoney(lamports: bigint, rate: number | null) {
@@ -6846,6 +6847,7 @@ export class AgencWallet {
     this.#store.update(state => {
       const intent = state.reviewIntents![jobId]!;
       if (intent.receipt?.signature !== receipt.signature) return;
+      delete intent.receiptRetry;
       const job = state.jobs[jobId];
       const child = job && childForJob(state, job);
       const reserved = child?.reviewDebits?.[receipt.signature];
@@ -10038,12 +10040,19 @@ export class AgencWallet {
     // Queue these first in the same job -> payer lock order as a send. Other jobs can advance in parallel.
     const reviews: Promise<void>[] = [];
     for (const [id, intent] of Object.entries(this.#store.state.reviewIntents ?? {})) {
-      if (!intent.receipt || intent.reconciled || (only && !only.has(id))) continue;
+      if ((only && !only.has(id)) || !this.#reviewDue(intent)) continue;
       const payer = intent.agentId === null ? MAIN_KEY : `wallet:${intent.agentId}`;
       reviews.push(this.#lock(`job:${id}`, () => this.#lock(payer, async () => {
-        if (this.#store.state.reviewIntents?.[id]?.receipt?.signature !== intent.receipt?.signature) return;
-        // Pending status or an unavailable debit leaves the reservation intact for the next pass.
-        await this.#reconcileReview(id).catch(() => {});
+        const current = this.#store.state.reviewIntents?.[id];
+        if (!current || current.receipt?.signature !== intent.receipt?.signature || !this.#reviewDue(current)) return;
+        // Keep the reservation. Retry a pending status or missing debit after 1, 2, 4 ... minutes, up to an hour.
+        await this.#reconcileReview(id).catch(() => this.#store.update(state => {
+          const entry = state.reviewIntents?.[id];
+          if (!entry?.receipt || entry.receipt.signature !== intent.receipt?.signature || entry.reconciled) return;
+          const tries = (entry.receiptRetry?.tries ?? 0) + 1;
+          const at = this.#now();
+          entry.receiptRetry = { tries, at, nextAt: at + Math.min(60, 2 ** Math.min(tries - 1, 6)) * 60_000 };
+        }));
       })));
     }
 
@@ -10395,7 +10404,6 @@ export class AgencWallet {
       const soon = monotonicMs() + this.#polls.checkEveryMs();
       for (const { deadline } of this.#workQuotes.values()) if (deadline <= soon) return true;
     }
-    if (Object.entries(state.reviewIntents ?? {}).some(([jobId, intent]) => this.#decisionInFlight(jobId, intent))) return true;
     for (const job of Object.values(state.jobs)) if (this.#jobCannotWait(job, now)) return true;
     return Object.values(state.agents).some((agent) =>
       this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
@@ -10438,21 +10446,18 @@ export class AgencWallet {
     return this.#deliveryLooks.known(this.#lookKey(job.id, pointer));
   }
 
-  /**
-   * A decision handed to the network and not confirmed yet, or being handed over now (0.1.31). One that never got a
-   * receipt was never sent: its send stopped before (the look right before it found the delivery, say) or its
-   * transaction can no longer land. It keeps its record, whose evidence a resend of the same decision reuses
-   * (0.1.22 K), but it no longer keeps the wallet at the busy pace, across restarts too.
-   */
-  #decisionInFlight(jobId: string, intent: { confirmed: boolean; receipt?: unknown }): boolean {
-    return !intent.confirmed && (intent.receipt !== undefined || this.#reviewSending.has(jobId));
+  /** Receipt history gets a targeted pass when due, even after the job is pruned. Explicit reviews can check sooner. */
+  #reviewDue(intent: ReviewIntent): boolean {
+    if (!intent.receipt || intent.reconciled || this.#polls.backingOff() || this.#chain.rpcPaused) return false;
+    const retry = intent.receiptRetry;
+    return !retry || this.#now() < retry.at || this.#now() >= retry.nextAt;
   }
 
   /**
    * In a hold (the server named a long wait, `PollPolicy.held`): the jobs that still get a pass of their own, after
    * their retry wait. Until 00:00 UTC only the install's small reserve answers (about four of the person's own actions
    * a day), so this is what money needs and no more:
-   * - a job being funded or hired, and a decision handed to the network and not yet confirmed: an action finishing;
+   * - a job being funded or hired, or a decision being sent;
    * - an open job that can still get a delivery (or a new one after changes were asked): once every sixth of its
    *   review time (`#firstSightMs`), the longest a delivery may go unseen, so one that comes now is still seen in time;
    * - a delivery waiting for review that was never readable, once the wallet may ask for changes or turn it down by
@@ -10463,12 +10468,10 @@ export class AgencWallet {
    */
   #jobsThatCannotWait(): Set<string> {
     const now = this.#now();
-    const intents = this.#store.state.reviewIntents ?? {};
     const ids = new Set<string>();
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || (this.#failedRetryAt(job) ?? 0) > now + 1_000) continue;
-      const intent = intents[job.id];
-      if (["cleared", "hiring", "hired"].includes(job.phase) || (intent !== undefined && this.#decisionInFlight(job.id, intent))) {
+      if (["cleared", "hiring", "hired"].includes(job.phase) || this.#reviewSending.has(job.id)) {
         ids.add(job.id);
         continue;
       }
@@ -10549,6 +10552,9 @@ export class AgencWallet {
     const due = new Set<string>();
     const now = this.#now();
     const jobs = this.#store.state.jobs;
+    for (const [id, intent] of Object.entries(this.#store.state.reviewIntents ?? {})) {
+      if (this.#reviewDue(intent)) due.add(id);
+    }
     for (const id of this.#reviewEnded.keys()) if (!jobs[id]) this.#reviewEnded.delete(id);
     for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
     for (const id of this.#jobFailedAt.keys()) if (jobs[id] === undefined) this.#jobFailedAt.delete(id);
