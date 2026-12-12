@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { existsSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
 import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
@@ -233,6 +234,8 @@ export type WorkerContext = {
   gpa: ProgramAccountsSource;
   /** The read source for the watcher's sweeps only, when the host answers them from a cache (the wallet does). Default: `gpa`. */
   watchGpa?: ProgramAccountsSource;
+  /** Pause automatic candidates, including queued jobs and retries. Accepted work keeps running. */
+  discoveryHeld?: () => boolean;
   /** Raw single-account reader. */
   readAccount: AccountReader;
   /** Optional confirmed snapshot of several protocol accounts, in request order. */
@@ -4298,7 +4301,7 @@ async function runUpLocked(
         }
         const resumed = await resumeOpenClaim(ctx, agent);
         const candidate = deferred.values().next().value;
-        if (resumed === null && candidate !== undefined && !signal?.aborted) await attempt(candidate);
+        if (resumed === null && candidate !== undefined && !signal?.aborted && !ctx.discoveryHeld?.()) await attempt(candidate);
       } catch (error) {
         ctx.log({
           event: "settlement.check-failed",
@@ -4353,12 +4356,16 @@ async function runUpLocked(
     ctx.log({ event: "watch.started" });
     for await (const claimable of watch) {
       if (signal?.aborted) break;
-      await enqueue(async () => {
+      let waiting = true;
+      const take = async () => {
+        waiting = false;
         try {
           // Try to clear a stuck claim first so the worker can make progress.
           await checkSettlements(ctx, agent);
           const resumed = await resumeOpenClaim(ctx, agent);
           if (resumed !== null) return;
+          // A settlement read can itself start the hold.
+          if (ctx.discoveryHeld?.()) { waiting = true; return; }
           await attempt({
             task: claimable.task,
             ...(claimable.jobSpecHash && {jobSpecHash:claimable.jobSpecHash}),
@@ -4382,7 +4389,16 @@ async function runUpLocked(
             reason: formatDiagnosticError(error),
           });
         }
-      });
+      };
+      // Leave the backlog in the watcher. Wait outside the serialized steps so settlement, resumption
+      // and owner operations still run. The ordinary candidate path re-reads the task after the hold.
+      while (waiting && !signal?.aborted) {
+        if (ctx.discoveryHeld?.()) {
+          await delay(ctx.config.pollIntervalMs, undefined, { signal }).catch(error => {
+            if (!signal?.aborted) throw error;
+          });
+        } else await enqueue(take);
+      }
     }
   } finally {
     stopped.abort();

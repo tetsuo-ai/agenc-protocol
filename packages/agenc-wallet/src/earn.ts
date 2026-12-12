@@ -1596,6 +1596,7 @@ export class EarnHost {
       signer: agent.signer,
       gpa: this.#chain.gpa,
       watchGpa: this.#scanFor(agent),
+      ...(this.#options.discoveryHeld && { discoveryHeld: this.#options.discoveryHeld }),
       readAccount: (account: Address) => this.#chain.readAccount(account),
       readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,

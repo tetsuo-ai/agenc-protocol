@@ -165,17 +165,22 @@ export class SharedScan {
   /** The source one agent's watcher reads through. Anything but a sweep read goes to `fallback`. */
   sourceFor(stand: ScanStand, fallback: ProgramAccountsSource): ProgramAccountsSource {
     const direct = resolveProgramAccountsTransport(fallback);
+    // An empty sweep tells the watcher to forget every job. An interrupted sweep keeps the last snapshot
+    // and uses the watcher's existing retry backoff. Claims and settlements use the direct source.
+    const check = () => {
+      if (stand.held?.()) throw new Error("Discovery paused until the daily RPC reset.");
+    };
     return {
       getProgramAccounts: async ({ filters }: { filters: readonly ScanFilter[] }) => {
         const kind = classifyScan(filters);
         if (kind === null) return direct.getProgramAccounts({ filters: filters as never });
-        // Return no candidates, even from cache. Claims and settlements use the direct source.
-        if (stand.held?.()) return [];
+        check();
         // The sweep begins with the Open read; the others follow the same decision.
         const epoch = kind === "open" ? await this.#begin(stand) : this.#epoch ?? (await this.#begin(stand));
-        if (stand.held?.()) return [];
+        check();
         const rows = await this.#read(epoch, kind, filters);
-        return stand.held?.() ? [] : rows;
+        check();
+        return rows;
       },
     } as never;
   }
