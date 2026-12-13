@@ -41,7 +41,7 @@ use anchor_lang::system_program::{
 
 /// Create the record PDA if it does not exist yet. Returns `true` when it was
 /// created in this call (its data is then all zero, with no discriminator yet).
-fn create_record_if_missing<'info>(
+pub(crate) fn create_record_if_missing<'info>(
     record: &AccountInfo<'info>,
     payer: &AccountInfo<'info>,
     system_program: &AccountInfo<'info>,

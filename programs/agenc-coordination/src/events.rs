@@ -1552,3 +1552,19 @@ pub struct RewardMintUpdated {
     pub min_bond: u64,
     pub timestamp: i64,
 }
+
+#[event]
+pub struct TokenCreditDeferred {
+    pub task: Pubkey,
+    pub mint: Pubkey,
+    pub wallet: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct TokenCreditWithdrawn {
+    pub task: Pubkey,
+    pub mint: Pubkey,
+    pub wallet: Pubkey,
+    pub amount: u64,
+}

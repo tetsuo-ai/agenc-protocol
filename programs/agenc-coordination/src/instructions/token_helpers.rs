@@ -93,7 +93,7 @@ pub(crate) fn ensure_ata<'info>(
     validate_unchecked_token_mint(ata, mint.key, wallet.key)
 }
 
-fn require_token_program(program: &AccountInfo<'_>) -> Result<()> {
+pub(crate) fn require_token_program(program: &AccountInfo<'_>) -> Result<()> {
     require!(
         program.key() == anchor_spl::token::ID,
         CoordinationError::InvalidInput
@@ -136,7 +136,7 @@ pub fn validate_token_escrow_account(
     validate_unchecked_token_mint(account, expected_mint, escrow_authority)
 }
 
-fn transfer_tokens_from_escrow_account_info<'info>(
+pub(crate) fn transfer_tokens_from_escrow_account_info<'info>(
     token_escrow: &AccountInfo<'info>,
     recipient_ata: &AccountInfo<'info>,
     escrow_authority: &AccountInfo<'info>,
@@ -176,7 +176,7 @@ fn transfer_tokens_from_escrow_account_info<'info>(
     Ok(())
 }
 
-fn close_token_account_account_info<'info>(
+pub(crate) fn close_token_account_account_info<'info>(
     token_escrow: &AccountInfo<'info>,
     rent_recipient: &AccountInfo<'info>,
     escrow_authority: &AccountInfo<'info>,

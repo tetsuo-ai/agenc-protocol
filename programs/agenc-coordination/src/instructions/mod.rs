@@ -463,3 +463,7 @@ pub use withdraw_reputation_stake::*;
 pub mod reward_mint;
 #[cfg(feature = "spl-token-rewards")]
 pub use reward_mint::*;
+#[cfg(feature = "spl-token-rewards")]
+pub mod token_custody;
+#[cfg(feature = "spl-token-rewards")]
+pub use token_custody::*;

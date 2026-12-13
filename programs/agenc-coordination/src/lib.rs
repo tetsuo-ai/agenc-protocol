@@ -89,6 +89,11 @@ pub mod agenc_coordination {
         reward_mint::set_mint(ctx, enabled, min_reward, min_deposit, min_bond)
     }
 
+    /// Deliver a deferred credit to its canonical ATA and close drained custody.
+    pub fn withdraw_token_credit(ctx: Context<WithdrawTokenCredit>) -> Result<()> {
+        token_custody::withdraw(ctx)
+    }
+
     /// Register a new agent on-chain with its capabilities and metadata.
     /// Creates a unique PDA for the agent that serves as its on-chain identity.
     ///

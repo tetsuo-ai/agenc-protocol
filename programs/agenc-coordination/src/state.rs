@@ -4961,3 +4961,30 @@ impl RewardMint {
     pub const SEED: &'static [u8] = b"reward_mint";
     pub const SIZE: usize = 8 + Self::INIT_SPACE;
 }
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, InitSpace)]
+pub struct TokenCredit {
+    pub wallet: Pubkey,
+    pub amount: u64,
+}
+
+/// All principal is held in the classic ATA of the TaskEscrow address.
+/// Outstanding deposit slots name worker agents. Credits name wallet owners.
+#[account]
+#[derive(Default, InitSpace)]
+pub struct TokenLedger {
+    pub task: Pubkey,
+    pub mint: Pubkey,
+    pub creator: Pubkey,
+    pub deposit: u64,
+    pub bond: u64,
+    pub deposits: [Pubkey; 4],
+    pub sealed: bool,
+    #[max_len(12)]
+    pub credits: Vec<TokenCredit>,
+}
+
+impl TokenLedger {
+    pub const SEED: &'static [u8] = b"token_ledger";
+    pub const SIZE: usize = 8 + Self::INIT_SPACE;
+}
