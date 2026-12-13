@@ -5369,7 +5369,10 @@ export class AgencWallet {
    * clock can be off). Asked only when the wallet's clock says it is over. Remembered for the housekeeping rule.
    */
   async #reviewIsOver(jobId: string, deadlineSecs: number, clock: () => Promise<TrackingClock> = () => this.#readTrackingClock()): Promise<boolean> {
-    if (deadlineSecs * 1000 > this.#chainNowMs()) { this.#reviewEnded.delete(jobId); return false; }
+    if (deadlineSecs * 1000 > this.#now() && deadlineSecs * 1000 > this.#chainNowMs()) {
+      this.#reviewEnded.delete(jobId);
+      return false;
+    }
     const over = await clock().then(sample => sample.seconds >= deadlineSecs, () => false);
     if (over) this.#reviewEnded.set(jobId, deadlineSecs); else this.#reviewEnded.delete(jobId);
     return over;
