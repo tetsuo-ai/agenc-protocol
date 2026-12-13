@@ -118,6 +118,7 @@ export {
   decodeListingTags,
   elementClass,
   formatPriceSol,
+  formatListingPrice,
   formatRate,
   formatSol,
   moderationStateOf,

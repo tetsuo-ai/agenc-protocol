@@ -35,7 +35,7 @@ import type {
   ValidatedReferrerConfig,
 } from "../types.js";
 import type { HireStatus } from "../hooks/useHire.js";
-import { formatPriceSol, tc } from "./format.js";
+import { formatListingPrice, tc } from "./format.js";
 import { ModerationBadge } from "./badges.js";
 import { Modal } from "./Modal.js";
 import { ReferrerDisclosure } from "./ReferrerDisclosure.js";
@@ -111,7 +111,7 @@ export function HireCheckoutModal({
 }: HireCheckoutModalProps): ReactNode {
   const pending = status === "pending";
   const success = status === "success";
-  const price = formatPriceSol(listing.account.price);
+  const price = formatListingPrice(listing.account);
 
   // SYNCHRONOUS double-submit guard. The parent-controlled `status` prop does
   // NOT flip to "pending" within the same tick as the click, so two fast

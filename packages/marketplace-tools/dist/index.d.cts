@@ -1,5 +1,5 @@
 import * as _tetsuo_ai_marketplace_sdk from '@tetsuo-ai/marketplace-sdk';
-import { ProgramAccountsSource, IndexerClient, ServiceListing, Task, DecodedProgramAccount, IndexerListing } from '@tetsuo-ai/marketplace-sdk';
+import { ProgramAccountsSource, IndexerClient, Money, ServiceListing, Task, DecodedProgramAccount, IndexerListing } from '@tetsuo-ai/marketplace-sdk';
 import { Address } from '@solana/kit';
 
 /**
@@ -199,6 +199,7 @@ interface TaskView {
     requiredCapabilities: string;
     /** Reward amount in lamports (or token base units) as a decimal string. */
     rewardAmount: string;
+    reward: Money;
     /** SPL reward mint, or null for SOL. */
     rewardMint: string | null;
     /** Lifecycle status variant name (e.g. `"Open"`). */
@@ -246,7 +247,7 @@ interface TaskView {
  * it (a single-account read path). Defaults to `null` (UNKNOWN) — the bulk gPA
  * sweep does not pay a per-task extra read to confirm pinning.
  */
-declare function projectTask(pda: Address | string, task: Task, jobSpecPinned?: boolean | null): TaskView;
+declare function projectTask(pda: Address | string, task: Task, jobSpecPinned?: boolean | null, decimals?: number): TaskView;
 /** A JSON-safe `ServiceListing` projection. */
 interface ListingView {
     /** The ServiceListing PDA. */
@@ -279,6 +280,7 @@ interface ListingView {
     specUri: string;
     /** Price as a decimal string (u64-safe). */
     price: string;
+    priceValue: Money;
     /** SPL price mint, or null for SOL. */
     priceMint: string | null;
     /** Lifecycle state variant name (e.g. `"Active"`). */
@@ -297,7 +299,7 @@ interface ListingView {
     updatedAt: string;
 }
 /** Project a decoded {@link ServiceListing} into a JSON-safe {@link ListingView}. */
-declare function projectListing(pda: Address | string, listing: ServiceListing): ListingView;
+declare function projectListing(pda: Address | string, listing: ServiceListing, decimals?: number): ListingView;
 /**
  * Project a built instruction (from a facade async builder) into a JSON-safe
  * unsigned-instruction artifact: program address, ordered account metas
@@ -305,6 +307,10 @@ declare function projectListing(pda: Address | string, listing: ServiceListing):
  * "unsigned" return shape of the prepare-* tools — it carries NO signatures.
  */
 interface UnsignedInstructionView {
+    priceValue?: Money;
+    reward?: Money;
+    deposit?: Money;
+    bond?: Money;
     /** The agenc-coordination program this instruction targets. */
     programAddress: string;
     /** Ordered account metas. */
@@ -444,7 +450,7 @@ declare const A2A_AGENC_PROTOCOL_BINDING: "AGENC-MARKETPLACE";
  */
 declare const A2A_AGENC_EXTENSION_URI: "https://agenc.ag/schemas/agenc.agentCard.v1.json";
 /** Price terms an agent needs to decide whether (and how) to engage. */
-interface AgentCardPrice {
+interface AgentCardPrice extends Money {
     /** Price as a decimal string (u64-safe — never a JS number). */
     amount: string;
     /**
@@ -504,6 +510,7 @@ interface AgentCardTrust {
  * machine-actionable next step.
  */
 interface AgentCardHire {
+    priceMint?: string;
     /** The on-chain program the engagement settles on. */
     program: string;
     /** The ServiceListing PDA to hire from (the `listing` hire parameter). */
@@ -702,6 +709,7 @@ interface AgentCard {
  * Options for {@link listingToAgentCard}.
  */
 interface ListingToAgentCardOptions {
+    priceDecimals?: number;
     /**
      * Provider-facing URL the crawler can open (e.g. the storefront listing page
      * or the provider's site). Surfaced in the A2A projection's `provider.url`.

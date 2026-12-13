@@ -534,3 +534,19 @@ surface. On-chain coverage is via litesvm e2e tests.
 
 MIT (see [LICENSE](https://github.com/tetsuo-ai/agenc-protocol/blob/main/packages/sdk-ts/LICENSE), shipped in the tarball). The parent repository's on-chain program is GPL-3.0;
 this SDK package is independently MIT-licensed for embedding anywhere.
+
+## Governed token payments
+
+Use a mint address and an owner-aware account reader. Keep the mint pinned on every step, including both hire variants and hire recovery. Without a token pin, the default is SOL.
+
+```ts
+const rewardToken = { mint, readAccount: facade.accountSnapshotReader(rpc) };
+const entry = await facade.readRewardMint(rewardToken.readAccount, mint);
+const reward = money(1_000_000n, mint, entry.decimals);
+const create = await facade.createTask({
+  ...reviewedTask, rewardAmount: BigInt(reward.amount), rewardMintArg: mint, rewardToken,
+});
+const claim = await facade.claimTaskWithJobSpec({ ...claimInput, rewardToken });
+```
+
+For a service, set `priceMint`, `price` in base units, and `rewardToken`. Pass `rewardToken` with `expectedPrice` on hire. Wallet-only task creation uses `rewardToken` without a mint argument. The SDK validates the enabled classic mint, minimum and address bindings before funding. Later instructions use the task mint even after removal. Read deposit and bond with `facade.readTaskTokenTerms`. Keep SOL for network fees and rent. A missing or frozen destination can leave a deferred credit. Once its canonical ATA is usable, `facade.withdrawTokenCredit(task, mint, creator, recipient)` builds the redemption instruction.

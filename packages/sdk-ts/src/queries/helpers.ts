@@ -11,7 +11,7 @@
 // ranges, fields at variable offsets) are refined CLIENT-SIDE after the fetch —
 // each helper documents exactly which of its filters are server-side vs
 // client-side.
-import { getAddressEncoder, type Address } from "@solana/kit";
+import { unwrapOption, getAddressEncoder, type Address } from "@solana/kit";
 import {
   COMPLETION_BOND_DISCRIMINATOR,
   HIRE_RECORD_DISCRIMINATOR,
@@ -223,10 +223,12 @@ export type ListOpenTasksOptions = {
    */
   capabilities?: bigint;
   /**
-   * Keep only tasks with `rewardAmount >= minReward` (lamports).
+   * Keep only tasks with `rewardAmount >= minReward` in the selected mint’s base units.
    * CLIENT-SIDE filter — range comparisons cannot be expressed as memcmp.
    */
   minReward?: bigint;
+  /** Denomination for the threshold, default SOL. With no threshold all mints are returned. */
+  rewardMint?: Address | null;
   /** Task creator wallet (`Task.creator`). Server-side memcmp filter. */
   creator?: Address;
 };
@@ -410,9 +412,9 @@ export async function listDirectClaimableTasks(
         account.requiredCapabilities,
     );
   }
-  if (options.minReward !== undefined) {
-    const minReward = options.minReward;
-    tasks = tasks.filter(({ account }) => account.rewardAmount >= minReward);
+  if (options.minReward !== undefined || options.rewardMint !== undefined) {
+    const min = options.minReward ?? 0n;
+    tasks = tasks.filter(({ account }) => unwrapOption(account.rewardMint) === (options.rewardMint ?? null) && account.rewardAmount >= min);
   }
   return tasks;
 }
@@ -469,9 +471,9 @@ export async function listOpenTasks(
         (account.requiredCapabilities & caps) === account.requiredCapabilities,
     );
   }
-  if (options.minReward !== undefined) {
-    const min = options.minReward;
-    tasks = tasks.filter(({ account }) => account.rewardAmount >= min);
+  if (options.minReward !== undefined || options.rewardMint !== undefined) {
+    const min = options.minReward ?? 0n;
+    tasks = tasks.filter(({ account }) => unwrapOption(account.rewardMint) === (options.rewardMint ?? null) && account.rewardAmount >= min);
   }
   return tasks;
 }

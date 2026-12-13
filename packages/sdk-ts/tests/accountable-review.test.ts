@@ -2,9 +2,9 @@
 // dispute bond math, the windows, the freeze kind, and the turn-down readers.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { address, type Address } from "@solana/kit";
+import { address, createNoopSigner, getAddressEncoder, some, type Address } from "@solana/kit";
 import {
-  AGENC_COORDINATION_PROGRAM_ADDRESS,
+  AGENC_COORDINATION_PROGRAM_ADDRESS, CLASSIC_TOKEN_PROGRAM, facade, USDC_MINT,
   findClaimPda,
   findCreatorStatsPda,
   findDisputeRejectionDisputeBondPda,
@@ -161,8 +161,10 @@ describe("claim deposit and dispute bond math", () => {
       rewardMint: { __option: "Some", value: TASK } as const,
     };
     expect(workerShareLamports(token)).toBe(0n);
-    expect(claimDepositForTask(token)).toBe(MIN_CLAIM_DEPOSIT_LAMPORTS);
-    expect(disputeBondForTask(token)).toBe(MIN_DISPUTE_BOND_LAMPORTS);
+    expect(() => claimDepositForTask(token)).toThrow(/ledger/);
+    expect(claimDepositForTask(token, {tokenTerms: {deposit: 300000n}})).toBe(300000n);
+    expect(() => disputeBondForTask(token)).toThrow(/ledger/);
+    expect(disputeBondForTask(token, {bond: 600000n})).toBe(600000n);
   });
 
   it("charges no second deposit on a contest claim", () => {
@@ -529,5 +531,62 @@ describe("missingRecordCost", () => {
     expect(dusted.creatorRecord?.exists).toBe(false);
     expect(dusted.workerRecord).toBeNull();
     expect(dusted.lamports).toBe(129_000n);
+  });
+});
+
+describe("token settlements after allowlist removal", () => {
+  const mint = address(USDC_MINT);
+  async function funded() {
+    const { read, claim } = await world({freezeKind:1,bond:"none"});
+    const program = AGENC_COORDINATION_PROGRAM_ADDRESS;
+    const [ledger] = await facade.findTokenLedgerPda(TASK);
+    const encode = getAddressEncoder();
+    const snapshot = new Uint8Array(733);
+    snapshot.set([156,247,9,188,54,108,85,77,...encode.encode(TASK),...encode.encode(mint),...encode.encode(CREATOR)]);
+    const terms = new DataView(snapshot.buffer);
+    terms.setBigUint64(104,300000n,true);
+    terms.setBigUint64(112,600000n,true);
+    const bytes = new Uint8Array(82);
+    bytes.set([6,1,1],44);
+    const readAccount = async (account:Address) => {
+      if (account === ledger) return {owner:program,data:snapshot};
+      if (account === mint) return {owner:address(CLASSIC_TOKEN_PROGRAM),data:bytes};
+      if (account === TASK) return {owner:program,data:getTaskEncoder().encode(taskArgs({
+        rewardMint:some(mint),rewardAmount:1000000n,operator:CREATOR,operatorFeeBps:5,referrer:WORKER_AGENT,referrerFeeBps:4
+      }))};
+      return read(account);
+    };
+    return { ledger, claim, rewardToken:{mint,readAccount} };
+  }
+  it("uses the frozen task's ledger and funds the worker's bond from the worker ATA", async()=>{
+    const {rewardToken,ledger}=await funded();
+    const view=await readTurnDown(rewardToken.readAccount,{task:TASK,worker:WORKER_AGENT});
+    expect(view?.bondQuote).toEqual({mint,amount:"600000",decimals:6,display:"0.6 USDC"});
+    const ix=await facade.disputeRejection({task:TASK,worker:WORKER_AGENT,authority:createNoopSigner(WORKER_WALLET),
+      creator:CREATOR,rewardToken,evidenceHash:new Uint8Array(32).fill(1),evidenceUri:""});
+    expect(ix.accounts.at(-6)?.address).toBe(ledger);
+    expect(ix.accounts.at(-1)?.address).toBe(await facade.rewardAta(WORKER_WALLET,mint));
+  });
+  it("binds worker, treasury and both fee ATAs before dependency evidence", async()=>{
+    const {rewardToken,ledger}=await funded();
+    const input={task:TASK,worker:WORKER_AGENT,creator:createNoopSigner(CREATOR),workerAuthority:WORKER_WALLET,
+      treasury:SYSTEM_PROGRAM,dependencyParent:WORKER_AGENT,rewardToken};
+    const ix=await facade.acceptTaskResult(input);
+    const keys=ix.accounts.map(a=>a.address);
+    expect(keys.slice(16,19)).toEqual([await facade.rewardAta(WORKER_WALLET,mint),
+      await facade.rewardAta(SYSTEM_PROGRAM,mint),mint]);
+    expect(keys.slice(-4)).toEqual([ledger,await facade.rewardAta(CREATOR,mint),
+      await facade.rewardAta(WORKER_AGENT,mint),WORKER_AGENT]);
+    await expect(facade.acceptTaskResult({...input,workerTokenAccount:CREATOR})).rejects.toThrow(/Unexpected token/);
+    const auto=await facade.autoAcceptTaskResult({...input,creator:CREATOR,authority:createNoopSigner(WORKER_WALLET)});
+    expect(auto.accounts.slice(-4).map(a=>a.address)).toEqual(keys.slice(-4));
+  });
+  it("preserves cancellation worker bundles and the dependency parent",async()=>{
+    const {rewardToken,ledger,claim}=await funded();
+    const ix=await facade.cancelTask({task:TASK,authority:createNoopSigner(CREATOR),workerBondAuthority:WORKER_WALLET,
+      dependencyParent:CREATOR,workerAccounts:[{claim,workerAgent:WORKER_AGENT,workerAuthority:WORKER_WALLET}],rewardToken});
+    expect(ix.accounts.slice(-6).map(a=>a.address)).toEqual([
+      ledger,await facade.rewardAta(WORKER_WALLET,mint),CREATOR,claim,WORKER_AGENT,WORKER_WALLET
+    ]);
   });
 });

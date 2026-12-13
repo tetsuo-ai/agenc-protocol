@@ -9,7 +9,7 @@
  *
  * @module components/format
  */
-import { values } from "@tetsuo-ai/marketplace-sdk";
+import { money, USDC_MINT, values } from "@tetsuo-ai/marketplace-sdk";
 import type { ServiceListing } from "../types.js";
 import { t, type StringVars, type TranslateOptions } from "../strings/index.js";
 import { COMPONENT_CATALOG, type ComponentStringId } from "./strings.js";
@@ -56,11 +56,17 @@ export function formatSol(lamports: bigint): string {
   return negative ? `-${out}` : out;
 }
 
-/**
- * A price label like `"1.5 SOL"` (SOL leg) — the only denomination the v1
- * components render (SPL-priced listings surface the raw lamport-equivalent
- * with the configured unit label by the caller; v1 assumes SOL).
- */
+export function formatListingPrice(
+  listing: Pick<ServiceListing, "price" | "priceMint"> & { priceValue?: { mint: string; decimals: number } },
+): string {
+  if (listing.priceMint.__option === "None") return formatPriceSol(listing.price);
+  const mint = listing.priceMint.value;
+  const decimals = listing.priceValue?.mint === mint ? listing.priceValue.decimals : undefined;
+  if (mint !== USDC_MINT && decimals === undefined) return listing.price + " base units (" + mint + ")";
+  return money(listing.price, mint, decimals).display;
+}
+
+/** Format a native price in lamports. */
 export function formatPriceSol(
   lamports: bigint,
   options?: TranslateOptions,

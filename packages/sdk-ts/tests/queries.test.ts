@@ -819,6 +819,20 @@ describe("client-side refinements", () => {
     expect(captured).toHaveLength(1);
   });
 
+  it("never compares an SPL amount against a lamport floor or a different mint", async () => {
+    const mint = addrFromByte(0x71);
+    const rows = staticTransport([null, mint, addrFromByte(0x72)].map((rewardMint, i) => ({
+      address: addrFromByte(0x81 + i),
+      data: encodeTask({ status: TaskStatus.Open, rewardAmount: 10_000_000n, rewardMint }),
+    })));
+    expect(await listOpenTasks(rows)).toHaveLength(3);
+    const native = await listOpenTasks(rows, { minReward: 1n });
+    expect(native.map(row => row.address)).toEqual([addrFromByte(0x81)]);
+    const token = await listOpenTasks(rows, { minReward: 1n, rewardMint: mint });
+    expect(token.map(row => row.address)).toEqual([addrFromByte(0x82)]);
+    expect(await listOpenTasks(rows, { minReward: 10_000_001n, rewardMint: mint })).toHaveLength(0);
+  });
+
   it("listOpenTasks refines capabilities (bitmask superset) and minReward client-side", async () => {
     const cheapEasy = addrFromByte(0x81); // caps 1, reward 4M
     const richHard = addrFromByte(0x82); // caps 0b11, reward 10M

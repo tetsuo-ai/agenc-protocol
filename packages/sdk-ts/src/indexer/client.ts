@@ -1,3 +1,5 @@
+import { withRewardAccounts, type RewardTokenInput } from "../facade/reward-token.js";
+import { money, type Money, USDC_MINT } from "../rewardCurrency.js";
 // The hosted indexer API client (PLAN.md P3.2): a thin, typed, fetch-based
 // reader over the storefront explorer/listings surface, plus the no-RPC write
 // path (`POST /v1/hires` transaction builder) and webhook management.
@@ -11,6 +13,7 @@
 // Browser-safe: fetch + `@solana/kit` codecs only — no Node built-ins.
 import {
   address,
+  AccountRole,
   getBase58Decoder,
   getBase58Encoder,
   getBase64Decoder,
@@ -147,6 +150,7 @@ export interface IndexerListingDecoded {
   price: string;
   /** SPL price mint, or `null` for SOL. */
   priceMint: string | null;
+  priceValue?: Money;
   /**
    * Lifecycle state. The wire serialization is the decoded
    * {@link ListingState} value (numeric enum) or its PascalCase variant name;
@@ -232,6 +236,8 @@ export interface IndexerHire {
   listing: string;
   /** Price paid as a decimal string (u64-safe). */
   price: string;
+  /** Indexed price when the historical row carries its currency. HireRecord alone has no mint. */
+  priceValue?: Money;
   /** Slot of the hire. */
   slot: number;
   /** Transaction signature of the hire. */
@@ -265,7 +271,7 @@ export interface IndexerAgentTrackRecord {
 }
 
 /** Parameters for {@link IndexerClient.buildHireTransaction}. */
-export interface BuildHireTransactionParams {
+export interface BuildHireTransactionParams extends RewardTokenInput {
   /** Buyer wallet (fee payer + signer of the returned transaction). */
   buyer: Address | string;
   /** The ServiceListing PDA to hire from. */
@@ -1069,6 +1075,9 @@ export function createIndexerClient(
         `${context}.decoded.updatedAt`,
       ),
     };
+    if (!decoded.priceMint || decoded.priceMint === USDC_MINT || typeof decodedRaw.priceDecimals === "number") {
+      decoded.priceValue = money(decoded.price, decoded.priceMint ?? "SOL", typeof decodedRaw.priceDecimals === "number" ? decodedRaw.priceDecimals : undefined);
+    }
     // The projection is convenient but must never contradict the authenticated
     // account bytes it accompanies. Check every directly comparable field.
     const decodedState =
@@ -1157,6 +1166,15 @@ export function createIndexerClient(
         "HireRecord bytes disagree with taskPda/listing metadata",
       );
     }
+    const price = decimalValue(hire.price, `${context}.price`);
+    const rawMint = hire.priceMint !== undefined ? hire.priceMint : hire.rewardMint;
+    const mint = rawMint === undefined ? undefined
+      : rawMint === null || rawMint === "SOL" ? "SOL"
+      : addressValue(rawMint, `${context}.priceMint`);
+    const scale = hire.priceDecimals ?? hire.rewardDecimals;
+    const priceValue = mint && (mint === "SOL" || mint === USDC_MINT || typeof scale === "number")
+      ? money(price, mint, typeof scale === "number" ? scale : undefined)
+      : undefined;
     return {
       taskPda,
       hireRecordPda: addressValue(
@@ -1166,7 +1184,8 @@ export function createIndexerClient(
       accountData,
       buyer: addressValue(hire.buyer, `${context}.buyer`),
       listing,
-      price: decimalValue(hire.price, `${context}.price`),
+      price,
+      ...(priceValue ? { priceValue } : {}),
       slot: integerValue(hire.slot, `${context}.slot`),
       signature: signatureValue(hire.signature, `${context}.signature`),
     };
@@ -1397,8 +1416,8 @@ export function createIndexerClient(
         throw new Error("instruction terms disagree with requested intent");
       }
       const indices = instruction.accountIndices ?? [];
-      if (indices.length !== 16)
-        throw new Error("hire instruction must have exactly 16 accounts");
+      if (indices.length !== (params.rewardToken ? 23 : 16))
+        throw new Error("Unexpected account count for the selected currency");
       const instructionAccounts = indices.map((index) => {
         const account = message.staticAccounts[index];
         if (account === undefined)
@@ -1434,6 +1453,22 @@ export function createIndexerClient(
         true,
         false,
       ];
+      if (params.rewardToken) {
+        // Rebuild the suffix locally. A server cannot choose the mint, ATA,
+        // ledger or privileges, even when it supplies the transaction bytes.
+        const expected = await withRewardAccounts("hire_from_listing", params, Promise.resolve({
+          accounts: instructionAccounts.slice(0, 16).map(address => ({
+            address, role: AccountRole.READONLY as AccountRole,
+          })),
+          data,
+        }));
+        for (const [index, account] of expected.accounts.slice(16).entries()) {
+          if (account.address !== instructionAccounts[16 + index]) {
+            throw new Error("Unexpected token account on hire");
+          }
+          expectedWritable.push(account.role === AccountRole.WRITABLE);
+        }
+      }
       for (let position = 0; position < indices.length; position += 1) {
         const staticIndex = indices[position]!;
         const isSigner = staticIndex < message.header.numSignerAccounts;
@@ -1824,6 +1859,7 @@ export function createIndexerClient(
           buyer,
           listing,
           ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
+          ...(params.rewardToken ? { priceMint: params.rewardToken.mint } : {}),
           expectedPrice: String(params.expectedPrice),
           expectedVersion: String(params.expectedVersion),
           ...(params.listingSpecHash !== undefined

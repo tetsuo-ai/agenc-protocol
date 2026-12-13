@@ -22,14 +22,14 @@ import {
   type Address,
 } from "@solana/kit";
 import {
-  facade,
+  money, facade,
   findCreatorCompletionBondPda,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   MarketplaceToolError,
   defineTool,
-  type MarketplaceTool,
+  type MarketplaceTool, type MarketplaceToolContext,
 } from "../types.js";
 import {
   projectInstruction,
@@ -77,6 +77,34 @@ function accountAddress(value: string, field: string, tool: string): Address {
       tool,
     );
   }
+}
+
+// A caller pins the denomination. Fetch the entry and task locally. Never
+// accept program addresses or payout accounts from a job specification.
+function tokenReader(ctx: MarketplaceToolContext, key: string | undefined, tool: string) {
+  if (!key) return undefined;
+  const rpc = ctx.rpc ?? (ctx.read as unknown as NonNullable<MarketplaceToolContext["rpc"]>);
+  if (typeof rpc?.getAccountInfo !== "function") {
+    throw new MarketplaceToolError("UNSUPPORTED_TOKEN_PRICING", "A single-account RPC is required to verify the reward mint", tool);
+  }
+  const read = facade.accountSnapshotReader(rpc);
+  const cache = new Map<Address,ReturnType<typeof read>>();
+  return {mint: address(key), readAccount(account: Address) {
+    if (!cache.has(account)) cache.set(account, read(account));
+    return cache.get(account)!;
+  }};
+}
+
+async function taskQuote(token: ReturnType<typeof tokenReader>, task: string, withLedger: boolean) {
+  if (!token) return {};
+  const read = token.readAccount;
+  const current = facade.decodeTaskAccount(await read(address(task)));
+  if (current.kind !== "task" || current.task.rewardMint.__option !== "Some" || current.task.rewardMint.value !== token.mint) {
+    throw new Error("Task mint differs from the requested mint");
+  }
+  if (!withLedger) return {reward: money(current.task.rewardAmount, token.mint, await facade.readRewardDecimals(read,token.mint))};
+  const terms = await facade.readTaskTokenTerms(read,address(task),current.task);
+  return {reward:terms.reward, deposit:money(terms.deposit,terms.mint,terms.decimals), bond:money(terms.bond,terms.mint,terms.decimals)};
 }
 
 const MAX_FEE_BPS = 2_000;
@@ -249,10 +277,10 @@ const prepareCreateServiceListing = defineTool<
       ),
       specUri: contentUri("Hosted listing spec URI."),
       price: uint64(
-        "Listing price in lamports as a decimal u64 string (minimum 1000).",
+        "Listing price in base units as a decimal u64 string.",
       ),
       priceMint: solanaAddress(
-        "Reserved optional SPL token mint. Token-priced listings are currently unsupported by the on-chain hire flows; omit this field for SOL listings.",
+        "Allowlisted classic SPL mint. Omit for SOL.",
       ),
       requiredCapabilities: uint64(
         "Non-zero capability bitmask as a decimal u64 string.",
@@ -277,14 +305,8 @@ const prepareCreateServiceListing = defineTool<
       },
     },
   },
-  async handler(args) {
-    if (args.priceMint !== undefined) {
-      throw new MarketplaceToolError(
-        "UNSUPPORTED_TOKEN_PRICING",
-        "prepare_create_service_listing: priceMint is reserved but currently unsupported; service-listing creation and both hire flows are SOL-only",
-        "prepare_create_service_listing",
-      );
-    }
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.priceMint,"prepare_create_service_listing");
     if (!values.isListingCategory(args.category)) {
       throw new MarketplaceToolError(
         "BAD_CATEGORY",
@@ -300,7 +322,7 @@ const prepareCreateServiceListing = defineTool<
     const price = BigInt(args.price);
     assertBigIntRange(
       price,
-      MIN_LISTING_PRICE,
+      args.priceMint ? 1n : MIN_LISTING_PRICE,
       undefined,
       "price",
       "prepare_create_service_listing",
@@ -326,6 +348,7 @@ const prepareCreateServiceListing = defineTool<
       "prepare_create_service_listing",
     );
     const ix = await facade.createServiceListing({
+      rewardToken,
       providerAgent: args.providerAgent as Address,
       authority: createNoopSigner(args.authority as Address),
       listingId: hex32(
@@ -343,14 +366,15 @@ const prepareCreateServiceListing = defineTool<
       ),
       specUri: args.specUri,
       price,
-      priceMint: null,
+      priceMint: rewardToken?.mint ?? null,
       requiredCapabilities: BigInt(args.requiredCapabilities),
       defaultDeadlineSecs,
       maxOpenJobs: args.maxOpenJobs,
       operator: args.operator ? (args.operator as Address) : null,
       operatorFeeBps: args.operatorFeeBps ?? 0,
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = {priceValue: money(price, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint))};
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
@@ -359,6 +383,7 @@ const prepareCreateServiceListing = defineTool<
 // ===========================================================================
 
 interface PrepareHireArgs {
+  priceMint?: string;
   listing: string;
   providerAgent: string;
   buyer: string;
@@ -404,6 +429,7 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
       "taskJobSpecHash",
     ],
     properties: {
+      priceMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       listing: solanaAddress("ServiceListing PDA to hire from (base58)."),
       providerAgent: solanaAddress(
         "Provider AgentRegistration PDA pinned by the listing (base58).",
@@ -419,7 +445,7 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
         true,
       ),
       expectedPrice: uint64(
-        "Expected listing price in lamports (decimal u64 string) — CAS guard.",
+        "Expected listing price in base units. Send a decimal u64 string.",
       ),
       expectedVersion: uint64(
         "Expected non-zero listing version (decimal u64 string) — CAS guard.",
@@ -468,7 +494,8 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
       },
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.priceMint,"prepare_hire");
     assertPayeeForFee(
       args.referrer,
       args.referrerFeeBps,
@@ -479,7 +506,7 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
     const expectedPrice = BigInt(args.expectedPrice);
     assertBigIntRange(
       expectedPrice,
-      MIN_LISTING_PRICE,
+      args.priceMint ? 1n : MIN_LISTING_PRICE,
       undefined,
       "expectedPrice",
       "prepare_hire",
@@ -494,6 +521,7 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
     );
     const buyer = createNoopSigner(args.buyer as Address);
     const input: Parameters<typeof facade.hireFromListing>[0] = {
+      rewardToken,
       listing: args.listing as Address,
       providerAgent: args.providerAgent as Address,
       creatorAgent: args.creatorAgent as Address,
@@ -525,7 +553,8 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
     if (args.referrerFeeBps !== undefined)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await facade.hireFromListing(input);
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = {priceValue: money(expectedPrice, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint))};
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
@@ -534,6 +563,7 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
 // ===========================================================================
 
 interface PrepareHireHumanlessArgs {
+  priceMint?: string;
   listing: string;
   providerAgent: string;
   buyer: string;
@@ -577,13 +607,14 @@ const prepareHireHumanless = defineTool<
       "taskJobSpecHash",
     ],
     properties: {
+      priceMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       listing: solanaAddress("ServiceListing PDA to hire from (base58)."),
       providerAgent: solanaAddress(
         "Provider AgentRegistration PDA pinned by the listing (base58).",
       ),
       buyer: solanaAddress("Plain buyer wallet that signs and funds escrow."),
       taskId: hex32Schema("Non-zero 32-byte task id as 64 hex chars.", true),
-      expectedPrice: uint64("Expected listing price in lamports."),
+      expectedPrice: uint64("Expected listing price in base units."),
       expectedVersion: uint64("Expected non-zero listing version.", true),
       moderator: solanaAddress(
         "Pubkey (base58) whose listing-moderation attestation this hire consumes " +
@@ -624,7 +655,8 @@ const prepareHireHumanless = defineTool<
       },
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.priceMint,"prepare_hire_humanless");
     assertPayeeForFee(
       args.referrer,
       args.referrerFeeBps,
@@ -635,7 +667,7 @@ const prepareHireHumanless = defineTool<
     const expectedPrice = BigInt(args.expectedPrice);
     assertBigIntRange(
       expectedPrice,
-      MIN_LISTING_PRICE,
+      args.priceMint ? 1n : MIN_LISTING_PRICE,
       undefined,
       "expectedPrice",
       "prepare_hire_humanless",
@@ -650,6 +682,7 @@ const prepareHireHumanless = defineTool<
     );
     const buyer = createNoopSigner(args.buyer as Address);
     const input: Parameters<typeof facade.hireFromListingHumanless>[0] = {
+      rewardToken,
       listing: args.listing as Address,
       providerAgent: args.providerAgent as Address,
       creator: buyer,
@@ -679,7 +712,8 @@ const prepareHireHumanless = defineTool<
     if (args.referrerFeeBps !== undefined)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await facade.hireFromListingHumanless(input);
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = {priceValue: money(expectedPrice, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint))};
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
@@ -769,6 +803,7 @@ const prepareSetTaskJobSpec = defineTool<
 // ===========================================================================
 
 interface PrepareClaimArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   workerAuthority: string;
@@ -785,7 +820,7 @@ const prepareClaim = defineTool<PrepareClaimArgs, UnsignedInstructionView>({
     "eligible task against its pre-existing pinned job-spec pointer). Returns the unsigned instruction — NOT " +
     "signed, NOT sent. The caller signs with the worker's authority wallet behind their " +
     "own policy gate and broadcasts it. Revision 9: a non-contest claim moves a claim " +
-    "deposit from the worker wallet (10% of the worker's share, at least 0.005 SOL). It " +
+    "deposit from the worker wallet (10% of the worker's share, with the task currency minimum). It " +
     "comes back on the first delivery and goes to the buyer if the claim ends without one " +
     "after its expiry. The first claim also creates the worker's record, paid by the worker.",
   inputSchema: {
@@ -793,6 +828,7 @@ const prepareClaim = defineTool<PrepareClaimArgs, UnsignedInstructionView>({
     additionalProperties: false,
     required: ["task", "worker", "workerAuthority", "jobSpecHash"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("The Task PDA to claim (base58)."),
       worker: solanaAddress("The worker's AgentRegistration PDA (base58)."),
       workerAuthority: solanaAddress(
@@ -810,9 +846,11 @@ const prepareClaim = defineTool<PrepareClaimArgs, UnsignedInstructionView>({
       ),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_claim");
     const authority = createNoopSigner(args.workerAuthority as Address);
     const ix = await facade.claimTaskWithJobSpec({
+      rewardToken,
       task: args.task as Address,
       worker: args.worker as Address,
       authority,
@@ -836,7 +874,8 @@ const prepareClaim = defineTool<PrepareClaimArgs, UnsignedInstructionView>({
           }
         : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,true);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
@@ -845,6 +884,7 @@ const prepareClaim = defineTool<PrepareClaimArgs, UnsignedInstructionView>({
 // ===========================================================================
 
 interface PrepareSubmitArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   workerAuthority: string;
@@ -867,6 +907,7 @@ const prepareSubmit = defineTool<PrepareSubmitArgs, UnsignedInstructionView>({
     additionalProperties: false,
     required: ["task", "worker", "workerAuthority", "proofHash"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("The claimed Task PDA (base58)."),
       worker: solanaAddress("The worker's AgentRegistration PDA (base58)."),
       workerAuthority: solanaAddress(
@@ -884,7 +925,8 @@ const prepareSubmit = defineTool<PrepareSubmitArgs, UnsignedInstructionView>({
       ),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_submit");
     const authority = createNoopSigner(args.workerAuthority as Address);
     const resultData =
       args.resultData !== undefined
@@ -899,13 +941,15 @@ const prepareSubmit = defineTool<PrepareSubmitArgs, UnsignedInstructionView>({
           )
         : none<Uint8Array>();
     const ix = await facade.submitTaskResult({
+      rewardToken,
       task: args.task as Address,
       worker: args.worker as Address,
       authority,
       proofHash: hex32(args.proofHash, "proofHash", "prepare_submit"),
       resultData,
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,true);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
@@ -914,6 +958,7 @@ const prepareSubmit = defineTool<PrepareSubmitArgs, UnsignedInstructionView>({
 // ===========================================================================
 
 interface PrepareAcceptArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   workerAuthority: string;
@@ -933,6 +978,7 @@ const prepareAccept = defineTool<PrepareAcceptArgs, UnsignedInstructionView>({
     additionalProperties: false,
     required: ["task", "worker", "workerAuthority", "treasury", "creator"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("Task PDA in creator review."),
       worker: solanaAddress("Worker agent PDA."),
       workerAuthority: solanaAddress("Worker payout authority wallet."),
@@ -942,8 +988,10 @@ const prepareAccept = defineTool<PrepareAcceptArgs, UnsignedInstructionView>({
       referrer: solanaAddress("Optional referrer payee."),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_accept_task_result");
     const ix = await facade.acceptTaskResult({
+      rewardToken,
       task: args.task as Address,
       worker: args.worker as Address,
       workerAuthority: args.workerAuthority as Address,
@@ -952,11 +1000,13 @@ const prepareAccept = defineTool<PrepareAcceptArgs, UnsignedInstructionView>({
       ...(args.operator ? { operator: args.operator as Address } : {}),
       ...(args.referrer ? { referrer: args.referrer as Address } : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareRejectArgs {
+  rewardMint?: string;
   task: string;
   claim: string;
   worker: string;
@@ -985,6 +1035,7 @@ const prepareReject = defineTool<PrepareRejectArgs, UnsignedInstructionView>({
       "rejectionHash",
     ],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("Task PDA in creator review."),
       claim: solanaAddress("TaskClaim PDA for this task/worker."),
       worker: solanaAddress("Worker agent PDA."),
@@ -996,7 +1047,8 @@ const prepareReject = defineTool<PrepareRejectArgs, UnsignedInstructionView>({
       ),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_reject_task_result");
     const ix = await facade.rejectTaskResult({
       task: args.task as Address,
       claim: args.claim as Address,
@@ -1009,11 +1061,13 @@ const prepareReject = defineTool<PrepareRejectArgs, UnsignedInstructionView>({
         "prepare_reject_task_result",
       ),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareRejectAndFreezeArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   creator: string;
@@ -1037,24 +1091,28 @@ const prepareRejectAndFreeze = defineTool<
     additionalProperties: false,
     required: ["task", "worker", "creator", "rejectionHash"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("Task PDA in creator review."),
       worker: solanaAddress("The claim's worker agent PDA (derives the claim and its record)."),
       creator: solanaAddress("Task creator wallet that signs."),
       rejectionHash: hex32Schema("Non-zero 32-byte turn-down reason hash.", true),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_reject_and_freeze");
     const ix = await facade.rejectAndFreeze({
       task: args.task as Address,
       worker: args.worker as Address,
       creator: createNoopSigner(args.creator as Address),
       rejectionHash: hex32(args.rejectionHash, "rejectionHash", "prepare_reject_and_freeze"),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareDisputeRejectionArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   workerAuthority: string;
@@ -1072,7 +1130,7 @@ const prepareDisputeRejection = defineTool<
   description:
     "Build an UNSIGNED dispute_rejection instruction: the worker disputes a buyer's " +
     "revision 9 turn-down within its 72-hour window, posting a bond of 10% of the price " +
-    "(at least 0.01 SOL) plus the bond account's rent, which always comes back. The " +
+    "(with the task currency minimum) plus the bond account's rent, which always comes back. The " +
     "multisig rules within 72 hours: for the worker it is paid and the bond comes back; " +
     "for the buyer the buyer gets the bond; with no ruling the buyer is refunded and the " +
     "bond comes back. The bond is at risk, so only send it on a deliberate decision.",
@@ -1081,6 +1139,7 @@ const prepareDisputeRejection = defineTool<
     additionalProperties: false,
     required: ["task", "worker", "workerAuthority", "creator", "evidenceHash"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("The turned-down Task PDA (RejectFrozen)."),
       worker: solanaAddress("The worker agent PDA that delivered."),
       workerAuthority: solanaAddress("The worker agent's wallet; signs and posts the bond."),
@@ -1089,8 +1148,10 @@ const prepareDisputeRejection = defineTool<
       evidenceUri: contentUri("Optional evidence URI, at most 256 bytes. Omit for none.", 256),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_dispute_rejection");
     const ix = await facade.disputeRejection({
+      rewardToken,
       task: args.task as Address,
       worker: args.worker as Address,
       creator: args.creator as Address,
@@ -1098,11 +1159,13 @@ const prepareDisputeRejection = defineTool<
       evidenceHash: hex32(args.evidenceHash, "evidenceHash", "prepare_dispute_rejection"),
       evidenceUri: args.evidenceUri ?? "",
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,true);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareExpireRejectFrozenArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   workerAuthority: string;
@@ -1130,6 +1193,7 @@ const prepareExpireRejectFrozen = defineTool<
     additionalProperties: false,
     required: ["task", "worker", "workerAuthority", "treasury", "creator", "authority"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("The turned-down Task PDA (RejectFrozen)."),
       worker: solanaAddress("The worker agent PDA."),
       workerAuthority: solanaAddress("The worker agent's wallet."),
@@ -1140,8 +1204,10 @@ const prepareExpireRejectFrozen = defineTool<
       referrer: solanaAddress("Optional referrer payee (paid only on a revision 8 payout)."),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_expire_reject_frozen");
     const ix = await facade.expireRejectFrozen({
+      rewardToken,
       task: args.task as Address,
       claim: (
         await facade.findClaimPda({ task: args.task as Address, bidder: args.worker as Address })
@@ -1154,11 +1220,13 @@ const prepareExpireRejectFrozen = defineTool<
       ...(args.operator ? { operator: args.operator as Address } : {}),
       ...(args.referrer ? { referrer: args.referrer as Address } : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareReleaseClaimArgs {
+  rewardMint?: string;
   task: string;
   worker: string;
   workerAuthority: string;
@@ -1182,6 +1250,7 @@ const prepareReleaseClaim = defineTool<
     additionalProperties: false,
     required: ["task", "worker", "workerAuthority", "creator"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("The claimed Task PDA."),
       worker: solanaAddress("The worker agent PDA."),
       workerAuthority: solanaAddress("The worker agent's wallet; signs."),
@@ -1193,15 +1262,18 @@ const prepareReleaseClaim = defineTool<
       },
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_release_claim");
     const ix = await facade.releaseClaim({
+      rewardToken,
       task: args.task as Address,
       worker: args.worker as Address,
       creator: args.creator as Address,
       authority: createNoopSigner(args.workerAuthority as Address),
       ...(args.autoTask === true ? { taskValidationConfig: null } : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,true);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
@@ -1232,6 +1304,7 @@ const prepareAutoAccept = defineTool<
       "authority",
     ],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("Task PDA in creator review."),
       worker: solanaAddress("Worker agent PDA."),
       workerAuthority: solanaAddress("Worker payout authority wallet."),
@@ -1242,8 +1315,10 @@ const prepareAutoAccept = defineTool<
       referrer: solanaAddress("Optional referrer payee."),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_auto_accept_task_result");
     const ix = await facade.autoAcceptTaskResult({
+      rewardToken,
       task: args.task as Address,
       worker: args.worker as Address,
       workerAuthority: args.workerAuthority as Address,
@@ -1253,11 +1328,13 @@ const prepareAutoAccept = defineTool<
       ...(args.operator ? { operator: args.operator as Address } : {}),
       ...(args.referrer ? { referrer: args.referrer as Address } : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareCancelArgs {
+  rewardMint?: string;
   task: string;
   authority: string;
   workerBondAuthority?: string;
@@ -1277,6 +1354,7 @@ const prepareCancel = defineTool<PrepareCancelArgs, UnsignedInstructionView>({
     additionalProperties: false,
     required: ["task", "authority"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("Task PDA to cancel."),
       authority: solanaAddress("Task creator wallet that signs."),
       workerBondAuthority: solanaAddress(
@@ -1287,8 +1365,10 @@ const prepareCancel = defineTool<PrepareCancelArgs, UnsignedInstructionView>({
       ),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_cancel_task");
     const ix = await facade.cancelTask({
+      rewardToken,
       task: args.task as Address,
       authority: createNoopSigner(args.authority as Address),
       // audit F5/F12: required bond PDAs are facade-derived; default to the
@@ -1298,11 +1378,13 @@ const prepareCancel = defineTool<PrepareCancelArgs, UnsignedInstructionView>({
         ? { dependencyParent: args.dependencyParent as Address }
         : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 
 interface PrepareCloseArgs {
+  rewardMint?: string;
   task: string;
   authority: string;
   hireRecord?: string;
@@ -1321,13 +1403,15 @@ const prepareClose = defineTool<PrepareCloseArgs, UnsignedInstructionView>({
     additionalProperties: false,
     required: ["task", "authority"],
     properties: {
+      rewardMint: solanaAddress("Expected classic SPL mint address. Omit for SOL."),
       task: solanaAddress("Terminal task PDA to close."),
       authority: solanaAddress("Task creator wallet that signs."),
       hireRecord: solanaAddress("Optional HireRecord PDA for hired tasks."),
       listing: solanaAddress("Optional source listing PDA for hired tasks."),
     },
   },
-  async handler(args) {
+  async handler(args, ctx) {
+    const rewardToken = tokenReader(ctx,args.rewardMint,"prepare_close_task");
     const task = args.task as Address;
     const authority = createNoopSigner(args.authority as Address);
     const [creatorCompletionBond] = await findCreatorCompletionBondPda({
@@ -1335,13 +1419,15 @@ const prepareClose = defineTool<PrepareCloseArgs, UnsignedInstructionView>({
       creator: authority.address,
     });
     const ix = await facade.closeTask({
+      rewardToken,
       task,
       authority,
       creatorCompletionBond,
       ...(args.hireRecord ? { hireRecord: args.hireRecord as Address } : {}),
       ...(args.listing ? { listing: args.listing as Address } : {}),
     });
-    return projectInstruction(ix as unknown as BuiltInstructionLike);
+    const quote = await taskQuote(rewardToken,args.task,false);
+    return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
 

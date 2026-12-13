@@ -1,0 +1,239 @@
+/** Revision 9 reward units. Symbols are display aliases, never an allowlist. */
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const CLASSIC_TOKEN_PROGRAM =
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+export const ASSOCIATED_TOKEN_PROGRAM =
+  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export type Money = {
+  mint: string;
+  decimals: number;
+  amount: string;
+  display: string;
+};
+
+export function baseUnits(input: string | bigint | number): bigint {
+  if (
+    (typeof input === "number" && !Number.isSafeInteger(input)) ||
+    !/^\d{1,20}$/.test(String(input)) ||
+    BigInt(input) > 0xffff_ffff_ffff_ffffn
+  ) {
+    throw new RangeError("Use a u64 integer in base units");
+  }
+  return BigInt(input);
+}
+
+export function money(
+  input: string | bigint | number,
+  mint = "SOL",
+  decimals?: number,
+): Money {
+  const scale = mint === "SOL" ? 9 : mint === USDC_MINT ? 6 : decimals;
+  if (
+    scale === undefined ||
+    !Number.isInteger(scale) ||
+    scale < 0 ||
+    scale > 255 ||
+    (decimals !== undefined && decimals !== scale)
+  ) {
+    throw new Error("Missing or invalid decimals for " + mint);
+  }
+  const amount = baseUnits(input).toString();
+  const digits = amount.padStart(scale + 1, "0");
+  const fraction = scale ? digits.slice(-scale).replace(/0+$/, "") : "";
+  const whole = digits.slice(0, digits.length - scale);
+  const display =
+    whole +
+    (fraction ? "." + fraction : "") +
+    " " +
+    (mint === USDC_MINT ? "USDC" : mint);
+  return { mint, decimals: scale, amount, display };
+}
+
+type Bytes = ArrayLike<number>;
+function matches(data: Bytes, offset: number, expected: Bytes): boolean {
+  for (let i = 0; i < expected.length; i++)
+    if (data[offset + i] !== expected[i]) return false;
+  return true;
+}
+export function classicMintDecimals(mint: Bytes): number {
+  // Classic Mint layout. Freeze authority is permitted for a governed mint.
+  if (mint.length !== 82 || mint[45] !== 1)
+    throw new Error("Expected an initialized classic SPL mint");
+  return mint[44]!;
+}
+export interface RewardMintTerms {
+  decimals: number;
+  minReward: bigint;
+  minDeposit: bigint;
+  minBond: bigint;
+}
+export function decodeRewardMint(
+  data: Bytes,
+  key: Bytes,
+  bump: number,
+  mint: Bytes,
+): RewardMintTerms {
+  const decimals = classicMintDecimals(mint);
+  if (
+    data.length !== 67 ||
+    key.length !== 32 ||
+    !matches(data, 0, [233, 63, 191, 22, 229, 91, 74, 155]) ||
+    !matches(data, 8, key) ||
+    data[40] !== decimals ||
+    data[41] !== 1 ||
+    data[66] !== bump
+  ) {
+    throw new Error("Reward mint is disabled or not on the allowlist");
+  }
+  const view = new DataView(Uint8Array.from(data).buffer);
+  const minReward = view.getBigUint64(42, true);
+  const minDeposit = view.getBigUint64(50, true);
+  const minBond = view.getBigUint64(58, true);
+  if (!minReward || !minDeposit || !minBond)
+    throw new Error("Invalid reward mint minimums");
+  return { decimals, minReward, minDeposit, minBond };
+}
+
+/** For new obligations only. Existing tasks use the immutable ledger terms. */
+export function tokenTerms(reward: bigint, entry: RewardMintTerms, parts = 1) {
+  if (baseUnits(reward) < entry.minReward)
+    throw new Error(
+      "Reward below mint minimum of " + entry.minReward + " base units",
+    );
+  if (!Number.isInteger(parts) || parts < 1)
+    throw new Error("Invalid worker count");
+  const tenth = reward / BigInt(parts) / 10n;
+  return {
+    deposit: tenth > entry.minDeposit ? tenth : entry.minDeposit,
+    bond: tenth > entry.minBond ? tenth : entry.minBond,
+  };
+}
+
+/** A new claim reserves another twelve credit slots beyond the live vector. */
+export function tokenLedgerClaimSize(data: Bytes): number {
+  if (data.length < 253 || data[248]! > 1)
+    throw new Error("Invalid token ledger header");
+  const count = new DataView(Uint8Array.from(data).buffer).getUint32(249, true);
+  if (253 + count * 40 > data.length)
+    throw new Error("Invalid token ledger credits");
+  return 733 + count * 40;
+}
+
+export function decodeTokenLedger(
+  data: Bytes,
+  task: Bytes,
+  mint: Bytes,
+  creator: Bytes,
+) {
+  if (
+    data.length < 253 ||
+    !matches(data, 0, [156, 247, 9, 188, 54, 108, 85, 77]) ||
+    ![task, mint, creator].every(
+      (key, index) => key.length === 32 && matches(data, 8 + index * 32, key),
+    )
+  ) {
+    throw new Error("Invalid token ledger for this task, mint or creator");
+  }
+  const view = new DataView(Uint8Array.from(data).buffer);
+  tokenLedgerClaimSize(data);
+  const deposit = view.getBigUint64(104, true),
+    bond = view.getBigUint64(112, true);
+  if (!deposit || !bond) throw new Error("Invalid token ledger terms");
+  return { deposit, bond };
+}
+
+// Prefix precedes every existing remaining account, including owner signers,
+// quota, dependency and worker bundles. Never deduplicate overlapping roles.
+export function tokenLayout(
+  kind: string,
+  operator = false,
+  referrer = false,
+  workers = 0,
+) {
+  const ledger = "tokenLedger",
+    escrow = "escrow",
+    entry = "rewardMintEntry";
+  const mint = "rewardMint",
+    token = "tokenProgram",
+    associated = "associatedTokenProgram";
+  const vault = "tokenEscrowAta",
+    buyer = "creatorTokenAccount",
+    worker = "workerTokenAccount",
+    treasury = "treasuryTokenAccount";
+  const funding = [ledger, escrow, vault, mint, token];
+  const fees = [
+    ...(operator ? ["operatorTokenAccount"] : []),
+    ...(referrer ? ["referrerTokenAccount"] : []),
+  ];
+  const slots = (prefix: string[], named: string[] = []) => ({ prefix, named });
+  switch (kind) {
+    case "create_task":
+    case "create_dependent_task":
+      return slots([entry, ledger], [mint, buyer, vault, token, associated]);
+    case "create_service_listing":
+      return slots([entry, mint, "providerTokenAccount", token, associated]);
+    case "update_service_listing":
+      return slots([entry]);
+    case "create_task_humanless":
+    case "hire_from_listing":
+    case "hire_from_listing_humanless":
+      return slots([entry, ledger, mint, buyer, vault, token, associated]);
+    case "claim_task_with_job_spec":
+      return slots([...funding, worker, associated]);
+    case "submit_task_result":
+    case "settle_dispute_claim":
+      return slots([...funding, worker]);
+    case "release_claim":
+    case "expire_claim":
+    case "reclaim_terminal_claim":
+    case "cancel_dispute":
+      return slots([...funding, buyer, worker]);
+    case "complete_task":
+    case "accept_task_result":
+    case "auto_accept_task_result":
+    case "validate_task_result":
+      return slots([ledger, ...fees], [vault, worker, treasury, mint, token]);
+    case "cancel_task":
+      return slots(
+        [ledger, ...Array.from({ length: workers }, (_, i) => worker + i)],
+        [vault, buyer, mint, token],
+      );
+    case "initiate_dispute":
+    case "dispute_rejection":
+      return slots([...funding, "filerTokenAccount"]);
+    case "resolve_reject_frozen":
+    case "expire_reject_frozen":
+      return slots([...funding, buyer, worker, treasury, ...fees]);
+    case "resolve_dispute":
+    case "expire_dispute":
+      return slots(
+        [ledger, ...(kind === "resolve_dispute" ? fees : [])],
+        [vault, buyer, "workerTokenAccountAta", mint, token],
+      );
+    case "apply_dispute_slash":
+      return slots(
+        [ledger, worker],
+        [escrow, vault, treasury, mint, token, "creator"],
+      );
+    case "close_task":
+      return slots([], [escrow]);
+    case "configure_task_validation":
+    case "set_task_job_spec":
+    case "request_changes":
+    case "reject_and_freeze":
+    case "reject_task_result":
+    case "apply_initiator_slash":
+    case "rate_hire":
+    case "set_service_listing_state":
+      return slots([]);
+    default:
+      throw new Error("Token rewards are unsupported for " + kind);
+  }
+}
+export function writableTokenRole(name: string): boolean {
+  return (
+    name === "tokenLedger" ||
+    name === "tokenEscrowAta" ||
+    name.includes("TokenAccount")
+  );
+}

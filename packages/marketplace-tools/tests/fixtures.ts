@@ -40,6 +40,7 @@ export interface EncodedListingOptions {
   category?: string;
   tags?: string[];
   price?: bigint;
+  priceMint?: Address;
   state?: ListingState;
   version?: bigint;
 }
@@ -59,7 +60,7 @@ export function encodeListing(opts: EncodedListingOptions = {}): {
     specHash: new Uint8Array(32).fill(7),
     specUri: "agenc://job-spec/sha256/" + "07".repeat(32),
     price: opts.price ?? 50_000_000n,
-    priceMint: none<Address>(),
+    priceMint: opts.priceMint ? some(opts.priceMint) : none<Address>(),
     requiredCapabilities: 3n,
     defaultDeadlineSecs: 0n,
     operator: A_PROVIDER,
@@ -83,6 +84,7 @@ export interface EncodedTaskOptions {
   pda?: Address;
   status?: TaskStatus;
   reward?: bigint;
+  rewardMint?: Address;
   requiredCapabilities?: bigint;
   creator?: Address;
 }
@@ -115,7 +117,7 @@ export function encodeTask(opts: EncodedTaskOptions = {}): {
     dependsOn: none<Address>(),
     dependencyType: DependencyType.None,
     minReputation: 0,
-    rewardMint: none<Address>(),
+    rewardMint: opts.rewardMint ? some(opts.rewardMint) : none<Address>(),
     operator: A_PROVIDER,
     operatorFeeBps: 0,
     reserved: zeros(16),
@@ -179,7 +181,7 @@ function filterMatches(f: GpaFilter, data: Uint8Array): boolean {
  * `getProgramAccounts` shim so it can double as a `read` source if needed.
  */
 export function fakeRpc(
-  accounts: Array<{ address: Address; data: Uint8Array }>,
+  accounts: Array<{ address: Address; data: Uint8Array; owner?: Address }>,
 ): { getAccountInfo: (addr: Address) => { send: () => Promise<unknown> } } {
   const toBase64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
   return {
@@ -193,7 +195,7 @@ export function fakeRpc(
               data: [toBase64(hit.data), "base64"],
               executable: false,
               lamports: 1_000_000n,
-              owner: "HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK",
+              owner: hit.owner ?? "HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK",
               rentEpoch: 0n,
               space: BigInt(hit.data.length),
             },

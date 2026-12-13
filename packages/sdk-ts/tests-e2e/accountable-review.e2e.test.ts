@@ -1,7 +1,14 @@
 import { describe, it, expect } from "vitest";
-import type { Address } from "@solana/kit";
+import {
+  address,
+  getAddressEncoder,
+  lamports,
+  type Address,
+} from "@solana/kit";
 import {
   facade,
+  CLASSIC_TOKEN_PROGRAM,
+  AGENC_COORDINATION_PROGRAM_ADDRESS,
   values,
   findAgentPda,
   findTaskPda,
@@ -59,8 +66,64 @@ function svmReader(svm: Svm): facade.ReadAccountSnapshot {
   };
 }
 
+/** Local classic SPL mint, governed terms and funded canonical source accounts. */
+async function seedRewardToken(
+  svm: Svm,
+  creator: Address,
+  worker: Address,
+  treasury: Address,
+) {
+  const mint = (await fundedSigner(svm)).address;
+  const encode = getAddressEncoder();
+  const program = address(CLASSIC_TOKEN_PROGRAM);
+  function seed(
+    key: Address,
+    data: Uint8Array,
+    programAddress: Address = program,
+  ) {
+    const space = BigInt(data.length);
+    svm.setAccount({
+      address: key,
+      data,
+      programAddress,
+      executable: false,
+      space,
+      lamports: lamports(svm.minimumBalanceForRentExemption(space)),
+    });
+  }
+  const bytes = Buffer.alloc(82);
+  bytes.writeBigUInt64LE(20_000_000n, 36);
+  bytes.set([6, 1, 1], 44);
+  bytes.set(encode.encode(treasury), 50);
+  seed(mint, bytes);
+  for (const owner of [creator, worker, treasury]) {
+    const data = Buffer.alloc(165);
+    data.set(encode.encode(mint));
+    data.set(encode.encode(owner), 32);
+    data.writeBigUInt64LE(owner === treasury ? 0n : 10_000_000n, 64);
+    data[108] = 1;
+    seed(await facade.rewardAta(owner, mint), data);
+  }
+  const [entry, bump] = await facade.findRewardMintPda(mint);
+  const data = Buffer.alloc(67);
+  data.set([233, 63, 191, 22, 229, 91, 74, 155, ...encode.encode(mint), 6, 1]);
+  [1_000_000n, 300_000n, 600_000n].forEach((value, i) =>
+    data.writeBigUInt64LE(value, 42 + i * 8),
+  );
+  data[66] = bump;
+  seed(entry, data, AGENC_COORDINATION_PROGRAM_ADDRESS);
+  return {
+    mint,
+    readAccount: svmReader(svm),
+    disable: () => {
+      data[41] = 0;
+      seed(entry, data, AGENC_COORDINATION_PROGRAM_ADDRESS);
+    },
+  };
+}
+
 /** A direct CreatorReview task (Exclusive, one worker), ready to claim. */
-async function reviewTask(reward: bigint) {
+async function reviewTask(reward: bigint, token = false) {
   const svm = freshSvm();
   const admin = await fundedSigner(svm);
   const modAuth = await fundedSigner(svm);
@@ -90,6 +153,9 @@ async function reviewTask(reward: bigint) {
   const creatorAgent = await register(creator, 11);
   const workerAgent = await register(worker, 22);
 
+  const rewardToken = token
+    ? await seedRewardToken(svm, creator.address, worker.address, admin.address)
+    : undefined;
   const taskId = new Uint8Array(32).fill(33);
   const now = svm.getClock().unixTimestamp;
   await send(svm, creator, [
@@ -106,7 +172,8 @@ async function reviewTask(reward: bigint) {
       taskType: 0,
       constraintHash: null,
       minReputation: 0,
-      rewardMintArg: null,
+      rewardMintArg: rewardToken?.mint ?? null,
+      rewardToken,
     }),
   ]);
   const [task] = await findTaskPda({ creator: creator.address, taskId });
@@ -156,10 +223,13 @@ async function reviewTask(reward: bigint) {
   const doClaim = async () => {
     await send(svm, payer, [
       await facade.claimTaskWithJobSpec({
+        rewardToken,
         task,
         worker: workerAgent,
         authority: worker,
-        moderationBlock: (await findModerationBlockPda({ contentHash: jobSpecHash }))[0],
+        moderationBlock: (
+          await findModerationBlockPda({ contentHash: jobSpecHash })
+        )[0],
         jobSpecHash,
       }),
     ]);
@@ -168,6 +238,7 @@ async function reviewTask(reward: bigint) {
   const doSubmit = async () => {
     await send(svm, payer, [
       await facade.submitTaskResult({
+        rewardToken,
         task,
         worker: workerAgent,
         authority: worker,
@@ -189,6 +260,7 @@ async function reviewTask(reward: bigint) {
   const expireFrozen = async () =>
     send(svm, payer, [
       await facade.expireRejectFrozen({
+        rewardToken,
         task,
         claim,
         worker: workerAgent,
@@ -198,10 +270,13 @@ async function reviewTask(reward: bigint) {
         authority: payer,
       }),
     ]);
-  const deposit = values.claimDepositForTask(
-    getTaskDecoder().decode(accountData(svm, task)!),
-  );
+  const decoded = getTaskDecoder().decode(accountData(svm, task)!);
+  const deposit = rewardToken
+    ? (await facade.readTaskTokenTerms(rewardToken.readAccount, task, decoded))
+        .deposit
+    : values.claimDepositForTask(decoded);
   return {
+    rewardToken,
     svm,
     admin,
     payer,
@@ -236,9 +311,7 @@ describe("e2e: revision 9 claim deposits and release_claim on the real program",
     expect(accountData(w.svm, w.workerRecord)).not.toBeNull();
     const afterClaim = lamportsOf(w.svm, w.worker.address);
     expect(afterClaim).toBe(
-      before -
-        lamportsOf(w.svm, w.claim) -
-        lamportsOf(w.svm, w.workerRecord),
+      before - lamportsOf(w.svm, w.claim) - lamportsOf(w.svm, w.workerRecord),
     );
 
     await w.doSubmit();
@@ -278,7 +351,9 @@ describe("e2e: revision 9 claim deposits and release_claim on the real program",
       workerBefore + claimLamports,
     );
     expect(lamportsOf(early.svm, early.creator.address)).toBe(creatorBefore);
-    const reopened = getTaskDecoder().decode(accountData(early.svm, early.task)!);
+    const reopened = getTaskDecoder().decode(
+      accountData(early.svm, early.task)!,
+    );
     expect(reopened.status).toBe(TaskStatus.Open);
     expect(reopened.currentWorkers).toBe(0);
     expect(
@@ -351,7 +426,9 @@ describe("e2e: revision 9 claim deposits and release_claim on the real program",
       treasury: w.admin.address,
     });
     await send(w.svm, w.payer, [expire]);
-    expect(lamportsOf(w.svm, w.creator.address)).toBe(creatorBefore + w.deposit);
+    expect(lamportsOf(w.svm, w.creator.address)).toBe(
+      creatorBefore + w.deposit,
+    );
     expect(lamportsOf(w.svm, w.worker.address)).toBe(
       workerBefore + claimLamports - w.deposit,
     );
@@ -484,4 +561,74 @@ describe("e2e: revision 9 turn-downs refund the buyer unless a ruling pays the w
     );
     expect(accountData(w.svm, bond)).toBeNull();
   });
+});
+
+it("settles a disabled classic mint in its own units and closes the escrow ATA", async () => {
+  const job = await reviewTask(2_000_000n, true);
+  const { svm, creator, worker, workerAgent, admin, payer, task, escrow } = job;
+  const rewardToken = job.rewardToken!;
+  const ata = (owner: Address) => facade.rewardAta(owner, rewardToken.mint);
+  const balance = async (owner: Address) =>
+    Buffer.from(accountData(svm, await ata(owner))!).readBigUInt64LE(64);
+  expect(await balance(creator.address)).toBe(8_000_000n);
+  expect(await balance(escrow)).toBe(2_000_000n);
+  rewardToken.disable();
+  await job.doClaim();
+  expect(await balance(worker.address)).toBe(9_700_000n);
+  expect(await balance(escrow)).toBe(2_300_000n);
+  await job.doSubmit();
+  expect(await balance(worker.address)).toBe(10_000_000n);
+  await send(svm, payer, [
+    await facade.acceptTaskResult({
+      task,
+      worker: workerAgent,
+      workerAuthority: worker.address,
+      treasury: admin.address,
+      creator,
+      rewardToken,
+    }),
+  ]);
+  expect(await balance(worker.address)).toBe(11_980_000n);
+  expect(await balance(admin.address)).toBe(20_000n);
+  expect(accountData(svm, await ata(escrow))).toBeNull();
+});
+
+it("returns the token bond and refunds principal on an unruled turn-down", async () => {
+  const w = await reviewTask(2_000_000n, true);
+  const rewardToken = w.rewardToken!;
+  const balance = async (owner: Address) => {
+    const ata = await facade.rewardAta(owner, rewardToken.mint);
+    return Buffer.from(accountData(w.svm, ata)!).readBigUInt64LE(64);
+  };
+  await w.doClaim();
+  await w.doSubmit();
+  await w.doFreeze();
+  rewardToken.disable();
+  const pin = { task: w.task, worker: w.workerAgent };
+  const view = await facade.readTurnDown(w.read, pin);
+  expect(view?.bondQuote).toMatchObject({
+    mint: rewardToken.mint,
+    decimals: 6,
+    amount: "600000",
+  });
+  await send(w.svm, w.payer, [
+    await facade.disputeRejection({
+      ...pin,
+      rewardToken,
+      creator: w.creator.address,
+      authority: w.worker,
+      evidenceHash: new Uint8Array(32).fill(67),
+      evidenceUri: "",
+    }),
+  ]);
+  expect(await balance(w.worker.address)).toBe(9_400_000n);
+  expect(await balance(w.escrow)).toBe(2_600_000n);
+  const dispute = await facade.readTurnDown(w.read, pin);
+  warp(w.svm, dispute!.dispute!.rulingDeadline + 1n);
+  await w.expireFrozen();
+  expect(await balance(w.creator.address)).toBe(10_000_000n);
+  expect(await balance(w.worker.address)).toBe(10_000_000n);
+  expect(
+    accountData(w.svm, await facade.rewardAta(w.escrow, rewardToken.mint)),
+  ).toBeNull();
 });

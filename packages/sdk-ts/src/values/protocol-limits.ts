@@ -125,7 +125,7 @@ function assertLamports(value: bigint, label: string): void {
  * The worker's share of a task's reward, in lamports: the whole reward on a
  * single-worker task, `rewardAmount / requiredCompletions` (rounded down) on
  * a Collaborative task. A token-reward task has no SOL share and reads as 0,
- * so the SOL floors apply. Mirrors `sol_worker_share_lamports`.
+ * outside the native accounting path. Mirrors `sol_worker_share_lamports`.
  */
 export function workerShareLamports(task: WorkerShareTask): bigint {
   assertLamports(task.rewardAmount, "workerShareLamports: rewardAmount");
@@ -160,8 +160,12 @@ export function claimDepositLamports(share: bigint): bigint {
  */
 export function claimDepositForTask(
   task: WorkerShareTask,
-  options: { contest?: boolean } = {},
+  options: { contest?: boolean; tokenTerms?: {deposit: bigint} } = {},
 ): bigint {
+  if (hasTokenReward(task.rewardMint)) {
+    if (!options.tokenTerms || options.contest) throw new Error("Read the token ledger for the claim deposit");
+    return options.tokenTerms.deposit;
+  }
   if (options.contest === true) return 0n;
   return claimDepositLamports(workerShareLamports(task));
 }
@@ -178,11 +182,15 @@ export function disputeBondLamports(disputedAmount: bigint): bigint {
 /**
  * The bond a filer posts to dispute on this task: 10% of the reward on a
  * single-worker task, of the defendant's share on a Collaborative task, with
- * the 0.01 SOL floor. A token-reward task pays the floor. Mirrors
+ * the 0.01 SOL floor. Token tasks use their ledger. Mirrors
  * `dispute_bond_for_task`. The bond is held above the `DisputeBond` account's
  * rent, which the filer also pays and always gets back.
  */
-export function disputeBondForTask(task: WorkerShareTask): bigint {
+export function disputeBondForTask(task: WorkerShareTask, tokenTerms?: { bond: bigint }): bigint {
+  if (hasTokenReward(task.rewardMint)) {
+    if (!tokenTerms) throw new Error("Read the token ledger for the dispute bond");
+    return tokenTerms.bond;
+  }
   return disputeBondLamports(workerShareLamports(task));
 }
 

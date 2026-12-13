@@ -1,3 +1,5 @@
+import { checkTokenDebit, rewardLimits, tokenInput, workerTerms } from "./token-reward.js";
+import { money, facade } from "@tetsuo-ai/marketplace-sdk";
 import { parseJobBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
 // worker never holds more than one open claim) → verify the job spec against
@@ -116,6 +118,7 @@ export type WorkerLogger = (event: WorkerLogEvent) => void;
 export type WorkerRuntimeConfig = Pick<
   WorkerConfig,
   | "capabilities"
+  | "mintCaps"
   | "minRewardLamports"
   | "maxRewardLamports"
   | "allowUnboundedReward"
@@ -513,6 +516,7 @@ async function assertFreshClaimFunding(
   agent: WorkerAgent,
   task: Task,
   chosenTask?: Address,
+  ledgerTopUp = 0n,
 ): Promise<void> {
   if (
     ctx.getBalance === undefined ||
@@ -532,8 +536,8 @@ async function assertFreshClaimFunding(
     rents.claim = funded < rents.claim ? rents.claim - funded : 0n;
     if (task.constraintHash.every(b => b === 0)) rents.submission = 0n;
   }
-  const depositLamports = claimDepositFor(task);
-  const recordRentLamports = await workerRecordShortfall(ctx, agent);
+  const depositLamports = unwrapOption(task.rewardMint) ? 0n : claimDepositFor(task);
+  const recordRentLamports = await workerRecordShortfall(ctx, agent) + ledgerTopUp;
   const required = claimFundingRequirement(rents, {
     depositLamports,
     recordRentLamports,
@@ -799,7 +803,8 @@ function passesLocalFilters(
   candidate: ClaimCandidate,
 ): { ok: true } | { ok: false; reason: string } {
   const { config } = ctx;
-  if (candidate.rewardMint !== null) {
+  const limits = rewardLimits(config, candidate.rewardMint);
+  if (!limits) {
     return { ok: false, reason: "spl-reward-unsupported" };
   }
   if (
@@ -808,12 +813,12 @@ function passesLocalFilters(
   ) {
     return { ok: false, reason: "capabilities" };
   }
-  if (candidate.rewardAmount < config.minRewardLamports && ctx.owedTasks?.has(candidate.task) !== true && !ctx.acceptServiceHiresBelowMinReward) {
+  if (candidate.rewardAmount < limits.min && ctx.owedTasks?.has(candidate.task) !== true && !ctx.acceptServiceHiresBelowMinReward) {
     return { ok: false, reason: "below-min-reward" };
   }
   if (
-    config.maxRewardLamports !== null &&
-    candidate.rewardAmount > config.maxRewardLamports
+    limits.max !== null &&
+    candidate.rewardAmount > limits.max
   ) {
     return { ok: false, reason: "above-max-reward-cap" };
   }
@@ -870,6 +875,7 @@ export async function listClaimCandidates(
     if (verdict.ok) candidates.push(candidate);
   }
   candidates.sort((a, b) =>
+    a.rewardMint !== b.rewardMint ? (a.rewardMint ?? "").localeCompare(b.rewardMint ?? "") :
     a.rewardAmount > b.rewardAmount
       ? -1
       : a.rewardAmount < b.rewardAmount
@@ -1115,6 +1121,7 @@ function keptMarkerFields(
 ): Pick<
   OpenClaim,
   | "chosen"
+  | "rewardValue"
   | "jobEvidence"
   | "jobEvidenceRef"
   | "modelBudget"
@@ -1127,6 +1134,7 @@ function keptMarkerFields(
   | "lastFailure"
 > {
   return {
+    ...(marker.rewardValue && { rewardValue: marker.rewardValue }),
     ...(marker.chosen ? { chosen: true } : {}),
     ...(marker.jobEvidenceRef !== undefined ? { jobEvidenceRef: marker.jobEvidenceRef } : {}),
     ...(marker.modelBudget !== undefined ? { modelBudget: marker.modelBudget } : {}),
@@ -1682,6 +1690,7 @@ function restoreRevisionRound(
     task: task as string,
     claimedAt: claimTimestamp(claim, fallbackClaimedAt),
     phase: "claimed",
+    ...((priorMarker?.rewardValue ?? priorRecord?.rewardValue) && { rewardValue: (priorMarker?.rewardValue ?? priorRecord?.rewardValue)! }),
     ...(priorMarker?.chosen || priorRecord?.chosen ? { chosen: true } : {}),
     ...(priorMarker?.ownerDecision && { ownerDecision: true }),
     ...(priorMarker?.claimTransactionSignature !== undefined
@@ -1740,6 +1749,7 @@ function commitSubmission(
     resultUri: intent.resultUri,
     resultHashHex: intent.resultHashHex,
     rewardAmount: intent.rewardAmount,
+    ...(marker?.rewardValue && { rewardValue: marker.rewardValue }),
     submittedAt: options.submittedAt ?? new Date().toISOString(),
     settled: false,
     ...(marker?.chosen && { chosen: true }),
@@ -1759,8 +1769,11 @@ function commitSubmission(
     task,
     signature: options.signature,
     resultHashHex: intent.resultHashHex,
-    rewardLamports: intent.rewardAmount,
-    rewardSol: lamportsToSol(BigInt(intent.rewardAmount)),
+    reward: record.rewardValue ?? money(intent.rewardAmount),
+    ...(!record.rewardValue && {
+      rewardLamports: intent.rewardAmount,
+      rewardSol: lamportsToSol(BigInt(intent.rewardAmount)),
+    }),
   });
   return record;
 }
@@ -1792,6 +1805,7 @@ async function submitPreparedResult(
   try {
     const { signature } = await ctx.client.submitTaskResult(
       {
+        ...tokenInput(ctx, (broadcastingMarker.rewardValue?.mint as Address | undefined) ?? null),
         task,
         worker: agent.agentPda,
         authority: ctx.signer,
@@ -2157,7 +2171,7 @@ export async function processCandidate(
   if (!chosen && !hireBinding.isHire && ctx.chooseOpenJobs?.()) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
-  if (!hireBinding.isHire && decodedTask.rewardAmount < ctx.config.minRewardLamports && ctx.owedTasks?.has(task) !== true) {
+  if (!hireBinding.isHire && decodedTask.rewardAmount < rewardLimits(ctx.config, reboundCandidate.rewardMint)!.min && ctx.owedTasks?.has(task) !== true) {
     ctx.log({ event: "task.skipped", task, reason: "below-min-reward" });
     return { status: "skipped", task, reason: "below-min-reward" };
   }
@@ -2233,6 +2247,13 @@ export async function processCandidate(
   } catch {
     return { status: "skipped", task, reason: "The room cannot fulfil the verified job terms.", retryable: true };
   }
+  let tokenTerms;
+  try {
+    tokenTerms = await workerTerms(ctx, task, decodedTask);
+    if (tokenTerms && !ctx.dryRun) await checkTokenDebit(ctx, tokenTerms.mint, tokenTerms.deposit);
+  } catch (error) {
+    return { status: "skipped", task, reason: formatDiagnosticError(error), retryable: true };
+  }
   const facts = { task: decodedTask, spec: verified, isHire: hireBinding.isHire };
   options.inspect?.(facts);
   if (!ctx.dryRun && !hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) {
@@ -2244,8 +2265,11 @@ export async function processCandidate(
       event: "task.would-claim",
       task,
       creator: reboundCandidate.creator,
-      rewardLamports: reboundCandidate.rewardAmount.toString(),
-      rewardSol: lamportsToSol(reboundCandidate.rewardAmount),
+      reward: tokenTerms?.reward ?? money(reboundCandidate.rewardAmount),
+      ...(tokenTerms ? { deposit: money(tokenTerms.deposit, tokenTerms.mint, tokenTerms.decimals) } : {
+        rewardLamports: reboundCandidate.rewardAmount.toString(),
+        rewardSol: lamportsToSol(reboundCandidate.rewardAmount),
+      }),
       jobSpecUri: redactSensitiveText(verified.jobSpecUri),
       parentTask: reboundCandidate.parentTask,
       dryRun: true,
@@ -2271,7 +2295,14 @@ export async function processCandidate(
     return { status: "skipped", task, reason, retryable: true };
   }
   try {
-    await assertFreshClaimFunding(ctx, agent, decodedTask, options.authorizeChosen ? task : undefined);
+    let topUp = 0n;
+    if (tokenTerms && tokenTerms.claimLedgerSize > 733) {
+      const [ledger] = await facade.findTokenLedgerPda(task);
+      const rent = await ctx.getMinimumBalanceForRentExemption!(tokenTerms.claimLedgerSize);
+      const funded = await ctx.getBalance!(ledger);
+      if (funded < rent) topUp = rent - funded;
+    }
+    await assertFreshClaimFunding(ctx, agent, decodedTask, options.authorizeChosen ? task : undefined, topUp);
   } catch (error) {
     // Nothing was claimed: say exactly what is missing and retry this job on
     // the next tick, so money that arrives later lets it start without a restart.
@@ -2331,6 +2362,7 @@ export async function processCandidate(
   claimingState.openClaim = {
     task: task as string,
     claimedAt: claimStartedAt,
+    ...(tokenTerms && { rewardValue: tokenTerms.reward }),
     phase: "claiming",
     ...(options.authorizeChosen ? { chosen: true } : {}),
     ...(budget !== undefined ? { modelBudget: claimBudget(budget, ctx.reserveRevisionBudget === true && decodedTask.taskType === TaskType.Exclusive) } : {}),
@@ -2346,6 +2378,7 @@ export async function processCandidate(
   try {
     const { signature } = await ctx.client.claimTaskWithJobSpec(
       {
+        ...tokenInput(ctx, reboundCandidate.rewardMint),
         task,
         worker: agent.agentPda,
         authority: ctx.signer,
@@ -2960,6 +2993,8 @@ function replaySettlementEvents(ctx: WorkerContext): void {
       earnedLamports:
         earnedLamports === null ? null : earnedLamports.toString(),
       earnedSol: earnedLamports === null ? null : lamportsToSol(earnedLamports),
+      reward: record.rewardValue ?? money(record.rewardAmount),
+      earned: earnedLamports === null ? null : money(earnedLamports),
       settlementSignature: record.settlementSignature ?? null,
       receiptUrl,
       message:
@@ -3008,7 +3043,7 @@ export async function checkSettlements(
     const taskRead = await readTaskAccount(ctx, task);
     const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
     if (decodedTask === null) {
-      wouldPay.set(record, recordedReward(record));
+      if (!record.rewardValue) wouldPay.set(record, recordedReward(record));
     } else if (unwrapOption(decodedTask.rewardMint) === null) {
       wouldPay.set(record, expectedWorkerPayout(decodedTask));
     }
@@ -3053,10 +3088,9 @@ export async function checkSettlements(
         resolved.push({ record, outcome: "straggler", solDenominated: false });
       } else {
         // The accept closed the claim and the submission to this worker. The
-        // worker only takes SOL tasks, and the AgentRegistration delta below
-        // is the second piece of evidence before anything counts as paid.
+        // AgentRegistration delta only measures native earnings.
         delete record.terminalEvidence;
-        resolved.push({ record, outcome: "accepted", solDenominated: true });
+        resolved.push({ record, outcome: "accepted", solDenominated: !record.rewardValue });
       }
       continue;
     }
@@ -3102,6 +3136,7 @@ export async function checkSettlements(
           task: record.task,
           claimedAt: claimTimestamp(claim, record.submittedAt),
           phase: "claimed",
+          ...(record.rewardValue && { rewardValue: record.rewardValue }),
           ...(record.chosen && { chosen: true }),
           ...(revisionBudget !== undefined ? { modelBudget: revisionBudget } : {}),
           ...(record.jobEvidenceRef !== undefined ? { jobEvidenceRef: record.jobEvidenceRef } : {}),
@@ -3296,7 +3331,7 @@ export async function checkSettlements(
   const reports: SettlementReport[] = [];
   for (const { record, outcome, solDenominated } of resolved) {
     const paid = outcome === "accepted" || outcome === "closed";
-    const earnedLamports = !paid
+    const earnedLamports = record.rewardValue ? null : !paid
       ? 0n
       : !solDenominated
         ? null
@@ -3622,10 +3657,10 @@ async function runUpLocked(
     filter: {
       capabilities: ctx.config.capabilities,
       // Low enough to see a hire it owes; the local filters keep the floor for the rest.
-      minReward: ctx.acceptServiceHiresBelowMinReward ? 0n : [...(ctx.owedTasks?.values() ?? [])].reduce(
+      ...(ctx.config.mintCaps ? {} : { minReward: ctx.acceptServiceHiresBelowMinReward ? 0n : [...(ctx.owedTasks?.values() ?? [])].reduce(
         (least, reward) => (reward < least ? reward : least),
         ctx.config.minRewardLamports,
-      ),
+      ) }),
     },
     pollIntervalMs: ctx.config.pollIntervalMs,
     ...(ctx.config.maxIdlePollIntervalMs === undefined ? {} : { maxIdlePollIntervalMs: ctx.config.maxIdlePollIntervalMs }),
@@ -3665,10 +3700,7 @@ async function runUpLocked(
             task: claimable.task,
             creator: claimable.creator,
             rewardAmount: claimable.rewardAmount,
-            rewardMint:
-              claimable.account === undefined
-                ? null
-                : unwrapOption(claimable.account.rewardMint),
+            rewardMint: claimable.rewardMint,
             requiredCapabilities: claimable.requiredCapabilities,
             parentTask:
               claimable.account === undefined

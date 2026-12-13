@@ -13,6 +13,7 @@
 import { unwrapOption, type Address, type Option } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
+  money, type Money,
   ListingState,
   values,
   type ServiceListing,
@@ -62,7 +63,7 @@ export const A2A_AGENC_EXTENSION_URI =
   "https://agenc.ag/schemas/agenc.agentCard.v1.json" as const;
 
 /** Price terms an agent needs to decide whether (and how) to engage. */
-export interface AgentCardPrice {
+export interface AgentCardPrice extends Money {
   /** Price as a decimal string (u64-safe — never a JS number). */
   amount: string;
   /**
@@ -125,6 +126,7 @@ export interface AgentCardTrust {
  * machine-actionable next step.
  */
 export interface AgentCardHire {
+  priceMint?: string;
   /** The on-chain program the engagement settles on. */
   program: string;
   /** The ServiceListing PDA to hire from (the `listing` hire parameter). */
@@ -327,6 +329,7 @@ export interface AgentCard {
  * Options for {@link listingToAgentCard}.
  */
 export interface ListingToAgentCardOptions {
+  priceDecimals?: number;
   /**
    * Provider-facing URL the crawler can open (e.g. the storefront listing page
    * or the provider's site). Surfaced in the A2A projection's `provider.url`.
@@ -434,7 +437,7 @@ export function listingToAgentCard(
 
   const priceMint = unwrapOption(account.priceMint as Option<Address>);
   const price: AgentCardPrice = {
-    amount: account.price.toString(),
+    ...money(account.price, priceMint ?? "SOL", options.priceDecimals),
     denomination: priceMint === null ? "SOL" : String(priceMint),
     native: priceMint === null,
   };
@@ -481,6 +484,7 @@ export function listingToAgentCard(
       listing: listingPda,
       providerAgent: String(account.providerAgent),
       expectedPrice: account.price.toString(),
+      ...(priceMint && {priceMint}),
       expectedVersion: account.version.toString(),
       listingSpecHash: specHash,
       specUri: account.specUri,
@@ -490,6 +494,7 @@ export function listingToAgentCard(
       recommendedTier: "escrow",
       instruction:
         `To hire: prepare a humanless hire transaction (buyer wallet, listing=${listingPda}, ` +
+        (priceMint ? `priceMint=${priceMint}, ` : "") +
         `expectedPrice=${account.price.toString()}, expectedVersion=${account.version.toString()}, ` +
         `listingSpecHash=${specHash}, plus the moderator pubkey whose moderation ` +
         `attestation the hire consumes — from your attestation service, e.g. ` +
@@ -594,7 +599,10 @@ export function indexerListingToAgentCard(
   options: Omit<ListingToAgentCardOptions, "metadataValid" | "metadataIssues"> = {},
 ): AgentCard {
   const decoded = decode(listing.pda, listing.accountData);
+  const quote = listing.decoded?.priceValue;
+  const mint = unwrapOption(decoded.account.priceMint);
   return listingToAgentCard(decoded, {
+    ...(mint && quote?.mint === mint ? { priceDecimals: quote.decimals } : {}),
     ...options,
     metadataValid: listing.metadataValid,
     metadataIssues: listing.metadataIssues,

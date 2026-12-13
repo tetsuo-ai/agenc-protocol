@@ -1,3 +1,5 @@
+import { readTaskTokenTerms } from "./reward-token.js";
+import { money, type Money } from "../rewardCurrency.js";
 // Facade: revision 9 readers for turn-downs (disputable freezes), dispute
 // bonds and creator records.
 //
@@ -177,7 +179,8 @@ export type TurnDown = {
    * Revision 8: the end of the review time, after which the worker is paid.
    */
   reviewDeadlineAt: bigint;
-  /** Lamports a dispute would post as its bond (the bond account's rent comes on top and always comes back). */
+  bondQuote?: Money;
+  /** Base units a dispute would post as its bond (the bond account's rent comes on top and always comes back). */
   bondToDispute: bigint;
   /** The posted bond, when the worker disputed. */
   dispute: {
@@ -220,6 +223,8 @@ export async function readTurnDown(
   if (submission === null || submission.task !== input.task) return null;
   const bondAddress = await findRejectionDisputeBondPda(input.task);
   const disputable = isDisputableFreeze(submission);
+  const terms = task.rewardMint.__option === "Some" ? await readTaskTokenTerms(read, input.task, task) : undefined;
+  const bondToDispute = disputeBondForTask(task, terms);
   const bond = disputable ? decodeDisputeBond(await read(bondAddress)) : null;
   return {
     task: input.task,
@@ -228,7 +233,8 @@ export async function readTurnDown(
     freezeKind: submissionFreezeKind(submission),
     disputable,
     reviewDeadlineAt: submission.reviewDeadlineAt,
-    bondToDispute: disputeBondForTask(task),
+    bondToDispute,
+    bondQuote: money(bondToDispute, terms?.mint, terms?.decimals),
     dispute:
       bond === null
         ? null
