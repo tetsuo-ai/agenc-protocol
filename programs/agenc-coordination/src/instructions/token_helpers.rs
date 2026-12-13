@@ -1,11 +1,9 @@
-//! Shared SPL token transfer helpers for token-denominated task rewards.
-//!
-//! These functions handle token CPI calls (transfer, close) with PDA-signed contexts.
-//! The escrow PDA acts as the token authority for all token operations.
+//! Classic token program, ATA creation and custody checks. Only a bound
+//! token_custody::Funds can issue PDA-signed transfers or close a vault.
 
 use crate::errors::CoordinationError;
 use anchor_lang::prelude::*;
-use anchor_lang::solana_program::program::{invoke, invoke_signed};
+use anchor_lang::solana_program::program::invoke;
 use anchor_lang::system_program;
 use anchor_spl::token::{self, TokenAccount};
 use spl_associated_token_account_client::{
@@ -103,81 +101,6 @@ pub fn validate_token_escrow_account(
         CoordinationError::InvalidTokenEscrow
     );
     validate_unchecked_token_mint(account, expected_mint, escrow_authority)
-}
-
-pub(crate) fn transfer_tokens_from_escrow_account_info<'info>(
-    token_escrow: &AccountInfo<'info>,
-    recipient_ata: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    amount: u64,
-    escrow_seeds: &[&[u8]],
-    token_program: &AccountInfo<'info>,
-) -> Result<()> {
-    if amount == 0 {
-        return Ok(());
-    }
-    require_token_program(token_program)?;
-    let escrow_mint =
-        token::accessor::mint(token_escrow).map_err(|_| CoordinationError::InvalidTokenEscrow)?;
-    validate_token_escrow_account(token_escrow, &escrow_mint, escrow_authority.key)?;
-
-    let transfer_ix = anchor_spl::token::spl_token::instruction::transfer(
-        token_program.key,
-        token_escrow.key,
-        recipient_ata.key,
-        escrow_authority.key,
-        &[],
-        amount,
-    )
-    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-    invoke_signed(
-        &transfer_ix,
-        &[
-            token_escrow.clone(),
-            recipient_ata.clone(),
-            escrow_authority.clone(),
-            token_program.clone(),
-        ],
-        &[escrow_seeds],
-    )
-    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-    Ok(())
-}
-
-pub(crate) fn close_token_account_account_info<'info>(
-    token_escrow: &AccountInfo<'info>,
-    rent_recipient: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    escrow_seeds: &[&[u8]],
-    token_program: &AccountInfo<'info>,
-) -> Result<()> {
-    require_token_program(token_program)?;
-    let escrow_mint =
-        token::accessor::mint(token_escrow).map_err(|_| CoordinationError::InvalidTokenEscrow)?;
-    validate_token_escrow_account(token_escrow, &escrow_mint, escrow_authority.key)?;
-
-    let close_ix = anchor_spl::token::spl_token::instruction::close_account(
-        token_program.key,
-        token_escrow.key,
-        rent_recipient.key,
-        escrow_authority.key,
-        &[],
-    )
-    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-    invoke_signed(
-        &close_ix,
-        &[
-            token_escrow.clone(),
-            rent_recipient.clone(),
-            escrow_authority.clone(),
-            token_program.clone(),
-        ],
-        &[escrow_seeds],
-    )
-    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-    Ok(())
 }
 
 /// Validate an UncheckedAccount is a valid SPL token account with the expected mint
