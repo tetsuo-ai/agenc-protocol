@@ -1,13 +1,14 @@
-// Release fixture: point AGENC_TEST_BRIDGE_DIR at Desktop's installed bridge
-// resources. The test hosts only a private socket and a local LiteSVM wallet.
+// Point AGENC_TEST_BRIDGE_DIR at Desktop's src/main/outsideAgents.
+// The test hosts only a private socket and a local LiteSVM wallet.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { once } from "node:events";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { REVIEW_ALLOWANCE, SOL, startWorld } from "./harness.js";
 import { WalletError } from "../src/errors.js";
 
@@ -20,6 +21,13 @@ it.skipIf(!process.env.AGENC_TEST_BRIDGE_DIR).each(["market_hire", "market_offer
   await w.wallet.setPolicy(a.id, { askAboveCents: 1000, refill: REVIEW_ALLOWANCE });
   if (method === "market_hire") await w.wallet.fundAgent(a.id, { lamports: String(SOL) });
   const data = mkdtempSync(join(tmpdir(), "br-"));
+  onTestFinished(() => rmSync(data, { recursive: true, force: true }));
+  const identity = join(data, "fixture.json");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  writeFileSync(identity, JSON.stringify({
+    installation: "fixture", key: privateKey.export({ type: "pkcs8", format: "pem" }),
+  }), { mode: 0o600 });
+  let challenge: string | null = null;
   const profile = join(data, "market-connect");
   mkdirSync(profile, { mode: 0o700 });
   const socket = join(data, "m.sock");
@@ -32,7 +40,21 @@ it.skipIf(!process.env.AGENC_TEST_BRIDGE_DIR).each(["market_hire", "market_offer
     res.setHeader("content-type", "application/json");
     try {
       if (req.method === "DELETE") return void res.end("{}");
-      if (req.url === "/market/connect") return void res.end(JSON.stringify({ token: "a".repeat(64) }));
+      if (req.url === "/market/connect") {
+        if (req.method === "GET") {
+          challenge = randomBytes(32).toString("base64url");
+          return void res.end(JSON.stringify({ challenge }));
+        }
+        const nonce = challenge;
+        challenge = null;
+        const signed = JSON.stringify(["agenc.market.desktop.v1", "fixture", "codex", nonce]);
+        if (!nonce || msg.nonce !== nonce || msg.agent !== "codex" ||
+            !verify(null, Buffer.from(signed), publicKey, Buffer.from(msg.signature, "base64"))) {
+          res.statusCode = 403;
+          return void res.end("{}");
+        }
+        return void res.end(JSON.stringify({ token: "a".repeat(64) }));
+      }
       if (msg.method === "initialize") {
         res.setHeader("mcp-session-id", String(++sessions));
         return void res.end(JSON.stringify({ id: msg.id, result: { protocolVersion: msg.params.protocolVersion } }));
@@ -74,7 +96,7 @@ it.skipIf(!process.env.AGENC_TEST_BRIDGE_DIR).each(["market_hire", "market_offer
   await once(broker, "listening");
   async function call() {
     const bridge = spawn(process.env.AGENC_TEST_BRIDGE_NODE || process.execPath,
-      [join(dir, "market-bridge.mjs"), "--agent", "codex", "--desktop-data", data],
+      [join(dir, "market-bridge.mjs"), "--agent", "codex", "--desktop-data", data, "--credential", identity],
       { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
     const done = once(bridge, "exit");
     let out = "";
@@ -83,7 +105,9 @@ it.skipIf(!process.env.AGENC_TEST_BRIDGE_DIR).each(["market_hire", "market_offer
       name: method, arguments: method === "market_hire" ? { listing: w.listing, request: "One lighthouse poem." } :
         { action: "create", name: "Editing", description: "Line edits", price_usd: 0.30 } } }) + "\n");
     expect((await done)[0]).toBe(0);
-    return JSON.parse(out.trim()).result;
+    const reply = JSON.parse(out.trim()).result;
+    expect(reply.isError, reply.content?.[0]?.text).not.toBe(true);
+    return reply;
   }
   try {
     const first = await call();
