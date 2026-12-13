@@ -1,0 +1,142 @@
+# Allowlisted task rewards
+
+Client contract for the full program at HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK.
+Keep the release stamp at **9**. Desktop 0.1.31 and kit 0.1.133 can keep
+sending all revision 9 SOL instructions. No existing instruction gains a
+required account or changes its discriminator, named account order or args.
+Use the revision 9 IDL, including the usual program-ID placeholders for
+unused optional accounts. Token extensions below are **remaining accounts**.
+Never send a token extension for SOL. Old UIs can mislabel token amounts.
+Ship with no entries, update clients, then enable USDC by multisig. Check
+the actual entry before offering a currency. No revision probe signals enablement.
+
+## Governance and state
+
+* New full instruction `set_reward_mint(enabled: bool, min_reward: u64,
+  min_deposit: u64, min_bond: u64)`. Named accounts in order
+  `protocol_config, reward_mint, entry W, treasury, treasury_token_account W,
+  authority WS, system_program, token_program, associated_token_program`.
+  Append the distinct protocol multisig owner signers as in update_protocol_fee.
+  Include authority again if counting it. Threshold validation is the revision
+  9 check. Authority funds rent. Add or update with enabled=true and positive
+  minima. Creates the treasury ATA if missing. Disable with enabled=false
+  and zero arguments to retain the record and its last amounts. No close or
+  treasury ATA requirement beyond the address on disable. Re-enable by upsert.
+* `RewardMint` PDA A = [UTF8 "reward_mint", mint]. Anchor discriminator
+  then mint Pubkey, decimals u8, enabled bool, min_reward u64, min_deposit
+  u64, min_bond u64, bump u8. 67 bytes including discriminator. Integers
+  little endian, amounts in base units. Validate PDA, program owner, type,
+  mint, bump, decimals and enabled flag. Read decimals from the classic mint.
+  First add after rollout is EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+  with 6 decimals and 1000000, 300000, 600000. No hardcoded mint list.
+  Emit RewardMintUpdated. Invalid inputs fail InvalidInput, InvalidTokenMint,
+  RewardMintNotAllowed, InvalidTokenEscrow or existing Multisig errors.
+* New `TokenLedger` PDA L = [UTF8 "token_ledger", task]. Creator funds
+  this record at task creation. Discriminator, task Pubkey, mint Pubkey,
+  creator Pubkey, deposit u64, bond u64, deposits [Pubkey; 4] (outstanding
+  worker agents, default means free), sealed bool, credits Vec<TokenCredit>
+  (u32 count then wallet Pubkey and amount u64). Initial allocation 733
+  bytes including room for 12 deferred credits. Ledger holds accounting only.
+  No existing layout, reserved bytes, or seed changes. No backfill on the
+  stated zero-token-task deployment. Claims, disputes and exits read the
+  snapshotted terms even if disabled or updated later. Minimums apply per
+  task at ingress and per worker share for deposits and bonds. Both use
+  max(floor(share / 10), respective minimum), share = reward for Exclusive
+  or floor(reward / required_completions) for Collaborative.
+* SOL still covers transaction fees, all data and token account rent, and
+  agent registration stake. D20 applies except that a governed classic mint
+  can have a freeze authority. The only custody account is the classic ATA V
+  of E = ["escrow", task] for M = task.reward_mint. Rewards, deposits and
+  bonds share V. Only reward principal is booked in TaskEscrow.amount.
+  Never infer a deposit, bond, or slash from the live balance.
+
+## Wire notation
+
+W means writable, S signer, otherwise readonly. M is the mint, P the classic
+Token program, X the associated token program. B, Wk, T, O, R are writable
+classic ATAs for this mint of buyer (task.creator), worker authority,
+protocol treasury, operator and referrer respectively. All payee wallets
+retain their revision 9 positions and checks. Repeat a meta when two roles
+share an address. Each list below is a **prefix** to the old remaining
+accounts (quota, dependency parent, worker bundles, owners etc follow it).
+All named accounts stay in IDL order before that prefix.
+
+* F = `L writable, E readonly, V writable, M, P`. Repeat E here even if
+  named. No TaskEscrow data needed to sign after state escrow closure.
+* Fees = append O if operator_fee_bps is positive, then R if referrer_fee_bps
+  is positive. No placeholders in remaining accounts. Payee ATAs can be
+  prepared idempotently by the fee payer in the same transaction. Source
+  ATAs must hold the amount being posted. Create and fund them first if
+  needed. Provider listing creates its ATA even without a token balance.
+* Named create slots = reward_mint M, creator_token_account B,
+  token_escrow_ata V, token_program P, associated_token_program X.
+* Named completion slots = token_escrow_ata V, worker_token_account Wk,
+  treasury_token_account T, reward_mint M, token_program P.
+* Named dispute slots = token_escrow_ata V, creator_token_account B,
+  worker_token_account_ata Wk, reward_mint M, token_program P.
+  Leave the extra resolve_dispute treasury_token_account null.
+
+## Instructions
+
+All revision 9 status, deadline, dependency, moderation, signatures, rate
+limits, review debt, conflict, evidence, reputation and event checks still
+apply. Events with monetary fields use the task mint's units except explicit
+rent, stake and lamport counters. Match the task via TaskCreated.reward_mint.
+SOL volume and rating fee qualification exclude token rewards.
+
+| Instruction | SOL today | Token task and additional metas | Events and checks |
+| --- | --- | --- | --- |
+| create_task, create_dependent_task | Creator funds reward in E | Set reward_mint argument and named create slots. Prefix A, L writable. Fund V, create it if absent. | TaskCreated. Enabled A, correct mint, reward >= min_reward, fee caps. BidTaskSolOnly, ContestSolRewardOnly and private guard unchanged. |
+| create_task_humanless | SOL direct create | Unchanged, no mint argument. For a service use the hire variant. | TaskCreated |
+| create_service_listing | Price >= MIN_SKILL_PRICE | Set price_mint. Prefix A, M, provider ATA writable, P, X. Provider pays creation. | ServiceListingCreated. Enabled A, price >= min_reward, ListingPriceTooLow. |
+| update_service_listing, set_service_listing_state | Price floor and lifecycle | Price update only takes A. Immutable mint. No extra metas for state or metadata. | ServiceListingUpdated, state event. Recheck enabled and floor on price changes and hires. |
+| hire_from_listing, hire_from_listing_humanless | Buyer funds E, locks provider, opens CreatorReview | Prefix A, L writable, M, B, V writable, P, X. Buyer funds V. Copy listing mint. | TaskCreated, ServiceListingHired. Same version, price, capacity and moderation checks as SOL plus ingress guards. |
+| configure_task_validation, set_task_job_spec, record_task_moderation, record_listing_moderation | Configure review or publication. SOL rent | No additional metas. CreatorReview enabled for token tasks. | Existing events. Bid review, validator and attestation restrictions remain. |
+| claim_task_with_job_spec | Worker posts 10% with 5000000 lamport floor on claim | Prefix F, Wk, X. Worker funds ATA and posts ledger deposit into V. | TaskClaimed, ClaimDepositPosted. Designated provider, stake, job spec and agent checked. Bare claim_task remains disabled. |
+| submit_task_result | Return deposit on first delivery | Prefix F, Wk. Clear deposit exactly once including on resubmission. | TaskResultSubmitted, ClaimDepositSettled. Same claim deadline. |
+| request_changes, reject_task_result, reject_and_freeze | Review state only, single worker freeze opens three-day challenge window | No additional metas. Freeze is a task state transition. | Existing review events including TaskRejectFrozen. Exclusive CreatorReview and evidence checks on freeze. |
+| release_claim, expire_claim | Refund within 3600s inclusive on release, late release or pure no-show to buyer subject to dispute and dependency protections | Prefix F, B, Wk. Same recipient rule. Skip lamport cleanup reward on token expiry. | ClaimReleased or TaskClaimExpired, ClaimDepositSettled if still posted. |
+| complete_task, accept_task_result, auto_accept_task_result, validate_task_result approval | Pay worker less reputation-adjusted protocol fee and marketplace fees. Close on final completion. | Named completion slots. Prefix L writable, Fees. Refund still-posted deposit on direct completion. | TaskCompleted, RewardDistributed, OperatorFeePaid, ReferrerFeePaid, review events. Existing actor, timeout, claim and payee checks. |
+| cancel_task | Refund remaining reward, settle outstanding claim deposits with revision 9 grace and no-show rules | Named V, B, M, P. Prefix L writable, then one Wk per live worker in bundle order before old remaining metas. | TaskCancelled, ClaimDepositSettled. Same creator, cancellation, submission and worker-bundle constraints. |
+| dispute_rejection, initiate_dispute | Filer posts bond above DisputeBond rent with 10000000 lamport floor | Prefix F, filer ATA writable. Post ledger bond in V. Bond.amount records principal. | RejectionDisputed or DisputeBondPosted and dispute event. Subject task or Dispute PDA as before. Single-worker manual jobs use rejection dispute only. |
+| resolve_reject_frozen, expire_reject_frozen | Ruling pays worker with fees or refunds buyer. Uncontested or unruled rev9 expiry refunds buyer. | Prefix F, B, Wk, T, Fees before owner signers. Return bond to worker on win or no ruling, to buyer on loss. | RejectFrozenResolved or RejectFrozenExpired, RejectionDisputeSettled, DisputeBondSettled when present. Same three-day ruling window, multisig conflicts and timing errors. |
+| cancel_dispute | Restore work and pay respondent bond | Prefix F, B, Wk before defendant and optional validation. | DisputeCancelled, DisputeBondSettled. Initiator only. |
+| resolve_dispute | Refund, Complete, Split or denied refund. No protocol fee on adjudication. Marketplace fees on worker portion. Bond to successful filer or respondent. | Named dispute slots. Prefix L writable, Fees. Refund outstanding defendant deposit, except while claim closure deferred. Preserve token slash reserve on worker loss. | DisputeResolved, DisputeBondSettled, fee and deposit events. Resolver or unconflicted multisig. |
+| expire_dispute | Refund buyer, return bond, pure pre-filing no-show deposit to buyer, otherwise worker | Named dispute slots. Prefix L writable. | DisputeExpired and settlement events. Same expiry and peer checks. |
+| apply_dispute_slash | Finalize worker stake slash and deferred claim | Named E, V, T, M, P and creator when reserve due. Prefix L writable, Wk. Send only reserved principal to T. Return deferred deposit. | Existing slash events. Task and dispute bound. Agent stake remains SOL. |
+| apply_initiator_slash | Agent stake slash or finalization | Unchanged. No additional metas. | Existing eligibility and stake checks. |
+| settle_dispute_claim, reclaim_terminal_claim | Return peer claim rent and deposit or apply terminal no-show rule | Prefix F, Wk for peer or F, B, Wk for reclaim. | DisputePeerClaimSettled, TerminalClaimReclaimed, deposit event. Same pending, worker and terminal guards. |
+| close_task, reclaim_orphan_task_child | Return rent, free listing slot, compact task, sweep children | No additional metas. Supply named E on token close even if empty. V and ledger normally close at terminal settlement, rent to creator. | TaskClosed, TaskCompacted. Pending worker/slash/peer guards remain. |
+
+Bid, contest, ghost share, completion bonds and private proof flows cannot
+open token task obligations. Goods and skills are independent purchase
+instructions, outside this task rail. No canary expansion.
+
+## Failed payments and recovery
+
+Reject wrong program, mint, PDA, ATA, authority or payee. Use existing
+MissingTokenAccounts, InvalidTokenMint, InvalidTokenEscrow,
+InvalidTokenAccountOwner, TokenEscrowFrozen, TokenTransferFailed,
+InvalidDisputeBond and RewardTooSmall errors. A frozen V blocks SPL movement
+until the mint authority thaws it. No SOL fallback. A missing or frozen
+canonical destination instead records a credit in L, emits TokenCreditDeferred
+and continues the other payments. Never sweep credit, deposit or reserve
+amounts as dust. A terminal ledger with liabilities remains redeemable
+independently of task compaction. The recipient can recreate an ATA or wait
+for thaw. New permissionless `withdraw_token_credit()` takes
+`ledger W, escrow, token_escrow_ata W, reward_mint, recipient,
+recipient_token_account W, creator W, token_program`. Supply the recipient's
+canonical ATA, optionally preceded by an idempotent ATA creation instruction.
+Pay only that wallet's recorded amount and emit TokenCreditWithdrawn.
+When sealed and empty sweep unsolicited tokens to a checked destination,
+close V by PDA signature and return its rent and ledger rent to creator.
+A zero-credit cleanup call can close a sealed ledger after the last peer.
+
+## Budget and rollout
+
+Simulate and set compute limits with margin, especially for ATA creation and
+multi-leg settlements. Use a versioned transaction and lookup table if large
+rulings exceed legacy message size. Compare measured LiteSVM token/SOL
+pairs and release SBF size in the job report. Revision 9 is 2183448 bytes.
+Capacity from supplied headroom is 2303608 bytes. Extend before upgrade only
+if the release binary exceeds this. No network operation is part of this job.
