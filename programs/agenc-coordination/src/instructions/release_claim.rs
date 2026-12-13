@@ -203,8 +203,9 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ReleaseClaim<'info>>) -> R
             &ctx.accounts.task,
             ctx.remaining_accounts,
             worker_key,
-            ctx.accounts.authority.key(),
+            &ctx.accounts.authority,
             !deposit_refunded,
+            6,
             now,
         )?;
     } else if deposit_refunded {

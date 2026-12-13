@@ -3632,6 +3632,8 @@ impl RewardMint {
 pub struct TokenCredit {
     pub wallet: Pubkey,
     pub amount: u64,
+    /// Exact growth top-up to return to this wallet when the credit clears.
+    pub rent_lamports: u64,
 }
 
 /// All principal is held in the classic ATA of the TaskEscrow address.
@@ -3645,6 +3647,8 @@ pub struct TokenLedger {
     pub deposit: u64,
     pub bond: u64,
     pub deposits: [Pubkey; 4],
+    /// Lamports paid by each corresponding deposit's worker for one extra slot.
+    pub deposit_rent: [u64; 4],
     pub sealed: bool,
     #[max_len(12)]
     pub credits: Vec<TokenCredit>,

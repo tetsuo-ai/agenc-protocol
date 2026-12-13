@@ -208,7 +208,11 @@ fn add_credit(ledger: &mut TokenLedger, wallet: Pubkey, amount: u64) -> Result<(
             .checked_add(amount)
             .ok_or(CoordinationError::ArithmeticOverflow)?;
     } else {
-        ledger.credits.push(TokenCredit { wallet, amount });
+        ledger.credits.push(TokenCredit {
+            wallet,
+            amount,
+            rent_lamports: 0,
+        });
     }
     Ok(())
 }
@@ -237,20 +241,28 @@ pub(crate) fn settle_claim<'info>(
     task: &Account<'info, Task>,
     prefix: &[AccountInfo<'info>],
     agent: Pubkey,
-    wallet: Pubkey,
+    wallet: &AccountInfo<'info>,
     forfeit: bool,
+    worker_ata_index: usize,
     now: i64,
 ) -> Result<u64> {
-    let (recipient, dest) = if forfeit {
-        (task.creator, meta(prefix, 5)?)
-    } else {
-        (wallet, meta(prefix, 6)?)
-    };
-    Funds::from_prefix(task, prefix)?.settle_deposit(agent, recipient, dest, now)
+    let mut funds = Funds::from_prefix(task, prefix)?;
+    let amount = funds.settle_deposit(
+        agent,
+        wallet,
+        forfeit,
+        meta(prefix, if forfeit { 5 } else { worker_ata_index })?,
+        now,
+    )?;
+    funds.refund_rent()?;
+    Ok(amount)
 }
 
 pub(crate) struct Funds<'info> {
     pub ledger: TokenLedger,
+    // Apply after the last SPL CPI. A close passes the ledger, but not the
+    // worker, to the token program and must see a balanced instruction.
+    rent_refunds: Vec<(AccountInfo<'info>, u64)>,
     record: AccountInfo<'info>,
     escrow: AccountInfo<'info>,
     vault: AccountInfo<'info>,
@@ -321,6 +333,7 @@ impl<'info> Funds<'info> {
         validate_token_escrow_account(vault, &ledger.mint, &address)?;
         Ok(Box::new(Self {
             ledger,
+            rent_refunds: Vec::new(),
             record: record.clone(),
             escrow: escrow.clone(),
             vault: vault.clone(),
@@ -367,22 +380,19 @@ impl<'info> Funds<'info> {
         let slot = self
             .ledger
             .deposits
-            .iter_mut()
-            .find(|slot| **slot == Pubkey::default())
+            .iter()
+            .position(|slot| *slot == Pubkey::default())
             .ok_or(CoordinationError::TaskFullyClaimed)?;
-        *slot = agent;
-        // Repeated releases with blocked ATAs can leave credits across generations.
-        // Reserve headroom on admission, never charge an exit crank to grow it.
-        let space = TokenLedger::SIZE
-            .checked_add(
-                self.ledger
-                    .credits
-                    .len()
-                    .checked_mul(TokenCredit::INIT_SPACE)
-                    .ok_or(CoordinationError::ArithmeticOverflow)?,
-            )
-            .ok_or(CoordinationError::ArithmeticOverflow)?;
-        if space > self.record.data_len() {
+        self.ledger.deposits[slot] = agent;
+        // The creator covers the first cohort and non-worker payees. While
+        // earlier credits remain, reserve one independent slot per new claim.
+        // Never bill this worker for every earlier credit or charge an exit.
+        if !self.ledger.credits.is_empty() {
+            let space = self
+                .record
+                .data_len()
+                .checked_add(TokenCredit::INIT_SPACE)
+                .ok_or(CoordinationError::ArithmeticOverflow)?;
             let topup = Rent::get()?
                 .minimum_balance(space)
                 .saturating_sub(self.record.lamports());
@@ -399,6 +409,7 @@ impl<'info> Funds<'info> {
                 )?;
             }
             self.record.resize(space)?;
+            self.ledger.deposit_rent[slot] = topup;
         }
         ensure_ata(
             source,
@@ -421,19 +432,42 @@ impl<'info> Funds<'info> {
         Ok(self.ledger.deposit)
     }
 
+    /// The caller binds the worker wallet to the registration even on a
+    /// forfeiture. Only the token principal can follow the buyer in that case.
     pub fn settle_deposit(
         &mut self,
         agent: Pubkey,
-        recipient: Pubkey,
+        wallet: &AccountInfo<'info>,
+        forfeit: bool,
         ata: &AccountInfo<'info>,
         now: i64,
     ) -> Result<u64> {
-        let Some(slot) = self.ledger.deposits.iter_mut().find(|slot| **slot == agent) else {
+        let Some(slot) = self.ledger.deposits.iter().position(|k| *k == agent) else {
             return Ok(0);
         };
-        *slot = Pubkey::default();
+        self.ledger.deposits[slot] = Pubkey::default();
+        let rent = std::mem::take(&mut self.ledger.deposit_rent[slot]);
         let amount = self.ledger.deposit;
+        let recipient = if forfeit {
+            self.ledger.creator
+        } else {
+            wallet.key()
+        };
         self.pay(recipient, ata, amount)?;
+        if rent > 0 {
+            // A bond or reward may already have created this worker's credit.
+            // Back at most one slot per wallet. Return duplicate reservations now.
+            if let Some(credit) = self
+                .ledger
+                .credits
+                .iter_mut()
+                .find(|c| c.wallet == wallet.key() && c.rent_lamports == 0)
+            {
+                credit.rent_lamports = rent;
+            } else {
+                self.rent_refunds.push((wallet.clone(), rent));
+            }
+        }
         let task = self.ledger.task;
         let claim =
             Pubkey::find_program_address(&[b"claim", task.as_ref(), agent.as_ref()], &crate::ID).0;
@@ -448,6 +482,24 @@ impl<'info> Funds<'info> {
         });
         self.save()?;
         Ok(amount)
+    }
+
+    /// Release only paid slots. A partial top-up returns only the amount
+    /// actually transferred, irrespective of donations or later rent changes.
+    pub fn refund_rent(&mut self) -> Result<()> {
+        for (wallet, amount) in self.rent_refunds.drain(..) {
+            require!(wallet.is_writable, CoordinationError::InvalidRentRecipient);
+            let space = self
+                .record
+                .data_len()
+                .checked_sub(TokenCredit::INIT_SPACE)
+                .filter(|n| *n >= TokenLedger::SIZE)
+                .ok_or(CoordinationError::InvalidTokenLedger)?;
+            self.record.resize(space)?;
+            self.record.sub_lamports(amount)?;
+            wallet.add_lamports(amount)?;
+        }
+        Ok(())
     }
 
     pub fn pay(&mut self, wallet: Pubkey, ata: &AccountInfo<'info>, amount: u64) -> Result<()> {
@@ -498,13 +550,14 @@ impl<'info> Funds<'info> {
         if self.ledger.deposits.iter().any(|k| *k != Pubkey::default())
             || !self.ledger.credits.is_empty()
         {
+            self.refund_rent()?;
             return self.save();
         }
         let live = token::accessor::amount(&self.vault)?;
         if live > 0 {
             self.pay(dust_wallet, dust, live)?;
             if !self.ledger.credits.is_empty() {
-                return Ok(());
+                return self.refund_rent();
             }
         }
         // The creator may already have received bond rent by direct
@@ -518,6 +571,7 @@ impl<'info> Funds<'info> {
             &[b"escrow", self.ledger.task.as_ref(), &[self.bump]],
             &self.program,
         )?;
+        self.refund_rent()?;
         close_program_account(&self.record, creator)
     }
 }
@@ -532,6 +586,7 @@ pub struct WithdrawTokenCredit<'info> {
     pub token_escrow_ata: Account<'info, TokenAccount>,
     pub reward_mint: Account<'info, Mint>,
     /// CHECK: Must own both the outstanding credit and its canonical ATA.
+    // The existing slot must be writable when the credit carries growth rent.
     pub recipient: UncheckedAccount<'info>,
     #[account(mut)]
     pub recipient_token_account: Account<'info, TokenAccount>,
@@ -558,7 +613,17 @@ pub fn withdraw(ctx: Context<WithdrawTokenCredit>) -> Result<()> {
         CoordinationError::TokenCreditUnavailable
     );
     if let Some(index) = funds.ledger.credits.iter().position(|c| c.wallet == wallet) {
-        let amount = funds.ledger.credits.swap_remove(index).amount;
+        let credit = funds.ledger.credits.swap_remove(index);
+        let amount = credit.amount;
+        if credit.rent_lamports > 0 {
+            require!(
+                a.recipient.is_writable,
+                CoordinationError::InvalidRentRecipient
+            );
+            funds
+                .rent_refunds
+                .push((a.recipient.to_account_info(), credit.rent_lamports));
+        }
         funds.send(&ata, amount)?;
         emit!(TokenCreditWithdrawn {
             task: funds.ledger.task,
@@ -577,6 +642,8 @@ pub fn withdraw(ctx: Context<WithdrawTokenCredit>) -> Result<()> {
     }
     if funds.ledger.sealed {
         funds.finish(&a.creator, wallet, &ata)?;
+    } else {
+        funds.refund_rent()?;
     }
     a.ledger.set_inner(funds.ledger);
     Ok(())
@@ -587,7 +654,8 @@ mod tests {
     use super::*;
     #[test]
     fn usdc_floors_and_shared_reward_math() {
-        assert_eq!(TokenLedger::SIZE, 733);
+        assert_eq!(TokenLedger::SIZE, 861);
+        assert_eq!(TokenCredit::INIT_SPACE, 48);
         let entry = RewardMint {
             min_reward: 1_000_000,
             min_deposit: 300_000,
@@ -739,14 +807,30 @@ mod tests {
             };
             let ata = destination(funds.ledger.mint, wallet, None);
             let worker = Pubkey::new_unique();
+            let authority = info(
+                if forfeit {
+                    Pubkey::new_unique()
+                } else {
+                    wallet
+                },
+                system_program::ID,
+                vec![],
+            );
             let peer = Pubkey::new_unique();
             funds.ledger.deposits[0] = worker;
             funds.ledger.deposits[1] = peer;
             assert_eq!(
-                funds.settle_deposit(worker, wallet, &ata, 1).unwrap(),
+                funds
+                    .settle_deposit(worker, &authority, forfeit, &ata, 1)
+                    .unwrap(),
                 300_000
             );
-            assert_eq!(funds.settle_deposit(worker, wallet, &ata, 2).unwrap(), 0);
+            assert_eq!(
+                funds
+                    .settle_deposit(worker, &authority, forfeit, &ata, 2)
+                    .unwrap(),
+                0
+            );
             let stored: TokenLedger = deserialize_program_account(&funds.record).unwrap();
             assert!(stored.deposits.contains(&peer));
             assert!(!stored.deposits.contains(&worker));

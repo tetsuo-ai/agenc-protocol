@@ -719,12 +719,18 @@ fn process_cancel_task_impl<'info>(
                 ),
             );
             if let Some((funds, buyer)) = token.as_mut() {
-                let (recipient, dest) = if forfeit {
-                    (task.creator, &*buyer)
+                let dest = if forfeit {
+                    &*buyer
                 } else {
-                    (worker.authority, meta(prefix, i + 1)?)
+                    meta(prefix, i + 1)?
                 };
-                funds.settle_deposit(worker_info.key(), recipient, dest, clock.unix_timestamp)?;
+                funds.settle_deposit(
+                    worker_info.key(),
+                    rent_recipient_info,
+                    forfeit,
+                    dest,
+                    clock.unix_timestamp,
+                )?;
             } else if !forfeit {
                 crate::instructions::claim_deposit_helpers::refund_claim_deposit(
                     claim_info,

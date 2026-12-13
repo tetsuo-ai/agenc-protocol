@@ -313,8 +313,9 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ReclaimTerminalClaim<'info
             task,
             ctx.remaining_accounts,
             worker.key(),
-            worker.authority,
+            &ctx.accounts.rent_recipient,
             recipient == ReclaimSurplus::Creator,
+            6,
             clock.unix_timestamp,
         )?;
     }

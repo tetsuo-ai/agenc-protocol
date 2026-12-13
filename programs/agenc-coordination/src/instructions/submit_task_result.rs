@@ -188,12 +188,13 @@ pub fn handler<'info>(
     // deposit until its settlement. Full surface only.
     #[cfg(not(feature = "mainnet-canary"))]
     if task.reward_mint.is_some() {
-        use super::token_custody::{meta, Funds};
-        let r = ctx.remaining_accounts;
-        Funds::from_prefix(task, r)?.settle_deposit(
+        super::token_custody::settle_claim(
+            task,
+            ctx.remaining_accounts,
             ctx.accounts.worker.key(),
-            ctx.accounts.authority.key(),
-            meta(r, 5)?,
+            &ctx.accounts.authority,
+            false,
+            5,
             clock.unix_timestamp,
         )?;
     } else if !is_contest_configured_task(task) {

@@ -210,6 +210,7 @@ impl<'a, 'info> TokenPaymentAccounts<'a, 'info> {
     fn distribute(
         &mut self,
         worker: &Account<'info, AgentRegistration>,
+        authority: &AccountInfo<'info>,
         worker_reward: u64,
         treasury: Pubkey,
         fee: u64,
@@ -217,8 +218,12 @@ impl<'a, 'info> TokenPaymentAccounts<'a, 'info> {
         referrer: Option<(&AccountInfo<'info>, u64)>,
         now: i64,
     ) -> Result<()> {
+        require!(
+            authority.key() == worker.authority,
+            CoordinationError::InvalidRentRecipient
+        );
         self.funds
-            .settle_deposit(worker.key(), worker.authority, &self.worker, now)?;
+            .settle_deposit(worker.key(), authority, false, &self.worker, now)?;
         self.funds
             .pay(worker.authority, &self.worker, worker_reward)?;
         self.funds.pay(treasury, &self.treasury, fee)?;
@@ -1254,6 +1259,7 @@ pub fn execute_completion_rewards<'a, 'info>(
         if let Some(ref mut ta) = token_accounts {
             ta.distribute(
                 worker,
+                authority_info,
                 worker_reward,
                 treasury_info.key(),
                 protocol_fee,
@@ -1283,6 +1289,8 @@ pub fn execute_completion_rewards<'a, 'info>(
                     .finish(creator_info, treasury_info.key(), &ta.treasury)?;
             }
             close_escrow_to_creator(escrow, creator_info)?;
+        } else if let Some(ref mut ta) = token_accounts {
+            ta.funds.refund_rent()?;
         }
     }
 

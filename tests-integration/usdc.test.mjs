@@ -5,7 +5,7 @@ import { ComputeBudgetProgram, PublicKey, TransactionInstruction } from "@solana
 import {
   arr, id32, Keypair, SystemProgram, TOKEN_PROGRAM_ID as P, ASSOCIATED_TOKEN_PROGRAM_ID as X,
   makeProgram, freshWorld, configureTestMultisig, send, sendMany, expectFail, expectOk, decode, isClosed,
-  findEvents, tokenAmount, agentStatsPda, creatorStatsPda, disputeBondPda, moderationBlockPda,
+  findEvents, tokenAmount, agentStatsPda, creatorStatsPda, creatorStatsCreationCost, disputeBondPda, moderationBlockPda,
   listingModV2Pda, warpSeconds, setSurfaceRevision, seatTestAuthorityResolver,
 } from "./harness.mjs";
 import {
@@ -33,9 +33,11 @@ function measure(w, label, result) {
 
 async function tx(w, label, builder, payer, prefix = [], expected = null, owners = []) {
   const ix = await builder.remainingAccounts([...(w.mint ? prefix : []), ...owners]).instruction();
+  // A crank must make the existing recipient writable to return SOL with a credit.
+  if (label === "withdraw_token_credit") ix.keys[4].isWritable = true;
   w.svm.expireBlockhash();
   // PDA bumps and the number of SPL legs vary. Leave room for costly rulings and hires.
-  const ixs = w.mint && /^(resolve_|expire_dispute|hire_from_|accept_with_fees)/.test(label)
+  const ixs = w.mint && /^(resolve_|expire_dispute|hire_from_|accept_with_fees|cancel_task_multi)/.test(label)
     ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), ix] : [ix];
   const result = sendMany(w.svm, ixs, Array.isArray(payer) ? payer : [payer]);
   if (expected) return expectFail(result, expected, label);
@@ -109,6 +111,24 @@ function claim(w, { source, expected } = {}) {
     w.provider, prefix, expected);
 }
 
+async function addPeer(w, balance = deposit) {
+  const provider = Keypair.generate();
+  const workerAuthority = provider.publicKey;
+  w.svm.airdrop(workerAuthority, 10_000_000_000n);
+  const agentId = id32();
+  const providerAgent = derive("agent", agentId);
+  const providerProg = makeProgram(provider);
+  expectOk(send(w.svm, await providerProg.methods
+    .registerAgent(arr(agentId), amount(1), "http://peer.test", null, amount(0))
+    .accounts({ agent: providerAgent, protocolConfig: w.protocolPda, authority: workerAuthority, systemProgram })
+    .instruction(), [provider]), "peer agent");
+  const peerClaim = derive("claim", w.task, providerAgent);
+  return { ...w, provider, providerProg, providerAgent, workerAuthority, claim: peerClaim,
+    W: w.mint ? fund(w, w.mint, provider, balance) : null,
+    workerBond: derive("completion_bond", w.task, workerAuthority),
+    submission: derive("task_submission", peerClaim) };
+}
+
 function review(w) {
   return { task: w.task, claim: w.claim, taskValidationConfig: w.validation, taskSubmission: w.submission,
     protocolConfig: w.protocolPda };
@@ -143,14 +163,15 @@ async function close(w) {
   assert.equal(w.svm.getAccount(w.task).data.length, 56);
 }
 
-function cancel(w, live = false) {
-  return tx(w, live ? "cancel_task_no_show" : "cancel_task", w.buyerProg.methods.cancelTask().accounts({ task: w.task, escrow: w.escrow,
+function cancel(w, workers = []) {
+  const label = workers.length > 1 ? "cancel_task_multi" : workers.length ? "cancel_task_no_show" : "cancel_task";
+  return tx(w, label, w.buyerProg.methods.cancelTask().accounts({ task: w.task, escrow: w.escrow,
     authority: w.creator, protocolConfig: w.protocolPda, systemProgram, tokenEscrowAta: w.V, creatorTokenAccount: w.B,
     rewardMint: w.mint, tokenProgram: w.mint && P, creatorCompletionBond: w.creatorBond,
     workerCompletionBond: w.workerBond, workerBondAuthority: w.workerAuthority,
     creatorAgent: null, agentStats: null, treasury: null, creatorStats: creatorStatsPda(w.creator) }), w.buyer,
-    live ? [rw(w.L), rw(w.W)] : [rw(w.L)], null,
-    live ? [rw(w.claim), rw(w.providerAgent), rw(w.workerAuthority)] : []);
+    [rw(w.L), ...workers.map(p => rw(p.W))], null,
+    workers.flatMap(p => [rw(p.claim), rw(p.providerAgent), rw(p.workerAuthority)]));
 }
 
 function reject(w) {
@@ -183,11 +204,15 @@ async function adjudicate(w, ruling, filed = true) {
       .accounts({ ...accounts, authority: w.admin.publicKey }), approvals.approvers, prefix, null, approvals.remainingAccounts);
 }
 
-function withdraw(w, wallet, expected = null) {
-  return tx(w, "withdraw_token_credit", makeProgram(w.crank).methods.withdrawTokenCredit().accounts({
+function withdrawal(w, wallet) {
+  return makeProgram(w.crank).methods.withdrawTokenCredit().accounts({
     ledger: w.L, escrow: w.escrow, tokenEscrowAta: w.V, rewardMint: w.mint,
     recipient: wallet, recipientTokenAccount: ata(w.mint, wallet), creator: w.creator, tokenProgram: P,
-  }), w.crank, [], expected);
+  });
+}
+
+function withdraw(w, wallet, expected = null) {
+  return tx(w, "withdraw_token_credit", withdrawal(w, wallet), w.crank, [], expected);
 }
 
 async function listing(w) {
@@ -656,19 +681,8 @@ for (const token of [true, false]) {
     test(rail + " dispute expiry preserves peer settlement, delivered=" + delivered, async () => {
       const w = await world({ token });
       await open(w, { workers: 2 });
-      const peer = Keypair.generate();
-      w.svm.airdrop(peer.publicKey, 10000000000n);
-      const agentId = id32();
-      const worker = derive("agent", agentId);
-      const peerProg = makeProgram(peer);
-      expectOk(send(w.svm, await peerProg.methods.registerAgent(arr(agentId), amount(1), "http://peer.test", null, amount(0))
-        .accounts({ agent: worker, protocolConfig: w.protocolPda, authority: peer.publicKey, systemProgram })
-        .instruction(), [peer]), "peer agent");
-      const peerAta = token ? fund(w, w.mint, peer, deposit) : null;
-      const peerClaim = derive("claim", w.task, worker);
-      const peerSubmission = derive("task_submission", peerClaim);
-      const other = { ...w, provider: peer, providerProg: peerProg, providerAgent: worker,
-        workerAuthority: peer.publicKey, W: peerAta, claim: peerClaim, submission: peerSubmission };
+      const other = await addPeer(w);
+      const { provider: peer, providerAgent: worker, claim: peerClaim, submission: peerSubmission, W: peerAta } = other;
       await claim(w);
       await claim(other);
       if (delivered) await submit(other);
@@ -712,7 +726,7 @@ for (const token of [true, false]) {
     await open(w);
     await claim(w);
     warpSeconds(w.svm, 700000);
-    await cancel(w, true);
+    await cancel(w, [w]);
     assert.ok(isClosed(w.svm, w.claim));
     if (token) {
       assert.equal(bal(w, w.B), BigInt(units) + deposit);
@@ -774,18 +788,28 @@ test("a repeat claimant preserves prior credits through ledger growth and cancel
   await open(w);
   await claim(w);
   const oldSize = w.svm.getAccount(w.L).data.length;
+  const base = rent(w, w.L);
   freeze(w, w.mint, w.W);
   await release(w, "release_claim_deferred");
   freeze(w, w.mint, w.W, false);
   await claim(w);
-  assert.equal(w.svm.getAccount(w.L).data.length, oldSize + 40);
+  assert.equal(w.svm.getAccount(w.L).data.length, oldSize + 48);
+  const topup = rent(w, w.L) - base;
   freeze(w, w.mint, w.W);
   await release(w, "release_claim_deferred");
+  const prior = rent(w, w.workerAuthority);
+  freeze(w, w.mint, w.W, false);
+  await claim(w);
+  freeze(w, w.mint, w.W);
+  await release(w, "release_claim_deferred");
+  assert.equal(rent(w, w.L), base + topup);
+  assert.equal(rent(w, w.workerAuthority), prior - 10_000n);
   await cancel(w);
   assert.equal(bal(w, w.B), BigInt(units));
-  assert.equal(bal(w, w.V), deposit * 2n);
+  assert.equal(bal(w, w.V), deposit * 3n);
   freeze(w, w.mint, w.W, false);
   await withdraw(w, w.workerAuthority);
+  assert.equal(rent(w, w.workerAuthority), prior - 10_000n + topup);
   assert.equal(bal(w, w.W), starting);
   assert.ok(isClosed(w.svm, w.V) && isClosed(w.svm, w.L));
 });
@@ -823,5 +847,171 @@ test("above both floors the deposit and rejection bond are each ten percent", as
   assert.equal(bal(w, w.W), starting - amountDue);
   await adjudicate(w, false);
   assert.equal(bal(w, w.B), 9_000_000n + amountDue);
+  assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+});
+
+async function deferredRelease(w) {
+  const peer = await addPeer(w);
+  const before = rent(w, peer.workerAuthority);
+  const prior = rent(w, w.L);
+  await claim(peer);
+  const topup = rent(w, w.L) - prior;
+  freeze(w, w.mint, peer.W);
+  const [credit] = findEvents(await release(peer, "release_claim_deferred"), "TokenCreditDeferred");
+  assert.ok(credit.wallet.equals(peer.workerAuthority));
+  assert.equal(BigInt(credit.amount.toString()), deposit);
+  assert.ok(isClosed(w.svm, peer.claim));
+  const net = before - rent(w, agentStatsPda(peer.providerAgent)) - 10_000n; // two signatures
+  assert.equal(rent(w, peer.workerAuthority), net - topup);
+  return { peer, net, topup };
+}
+
+test("thirteen deferred releases refund growth to each claimant out of order after compaction", async () => {
+  const w = await world();
+  await open(w);
+  const initial = rent(w, w.L);
+  const baseSize = w.svm.getAccount(w.L).data.length;
+  const creatorRent = initial + rent(w, w.V);
+  assert.equal(baseSize, 861);
+  const workers = [];
+  let outstanding = 0n;
+  for (let i = 0; i < 13; ++i) {
+    const item = await deferredRelease(w);
+    assert.equal(item.topup > 0n, i !== 0);
+    workers.push(item);
+    outstanding += item.topup;
+    const size = w.svm.getAccount(w.L).data.length;
+    assert.equal(size, baseSize + 48 * i);
+    assert.equal(rent(w, w.L), w.svm.minimumBalanceForRentExemption(BigInt(size)));
+    const ledgerState = decode(w.svm, "TokenLedger", w.L);
+    assert.equal(ledgerState.credits.length, i + 1);
+    assert.equal(BigInt(ledgerState.credits[i].rent_lamports.toString()), item.topup);
+    assert.equal(bal(w, w.V), BigInt(units) + deposit * BigInt(i + 1));
+  }
+  await cancel(w);
+  await close(w);
+  assert.ok(decode(w.svm, "TokenLedger", w.L).sealed);
+  assert.equal(bal(w, w.B), BigInt(units));
+  assert.equal(rent(w, w.L), initial + outstanding);
+  const before = rent(w, w.creator);
+  // Remove from the middle, including the base slot before the last paid slot.
+  for (const index of [6, 12, 0, 3, 10, 4, 1, 9, 8, 11, 5, 2, 7]) {
+    const { peer, net, topup } = workers[index];
+    freeze(w, w.mint, peer.W, false);
+    const [event] = findEvents(await withdraw(w, peer.workerAuthority), "TokenCreditWithdrawn");
+    assert.ok(event.wallet.equals(peer.workerAuthority));
+    assert.equal(bal(w, peer.W), deposit);
+    assert.equal(rent(w, peer.workerAuthority), net, "claimant must recover its own growth rent");
+    outstanding -= topup;
+    if (outstanding > 0n) {
+      assert.equal(rent(w, w.creator), before);
+      assert.equal(rent(w, w.L), initial + outstanding);
+      const size = w.svm.getAccount(w.L).data.length;
+      assert.ok(size >= baseSize);
+      assert.equal(rent(w, w.L), w.svm.minimumBalanceForRentExemption(BigInt(size)));
+      const remaining = decode(w.svm, "TokenLedger", w.L).credits;
+      assert.ok(remaining.every(c => !c.wallet.equals(peer.workerAuthority)));
+      assert.equal(bal(w, w.V), deposit * BigInt(remaining.length));
+    }
+  }
+  assert.equal(rent(w, w.creator) - before, creatorRent);
+  for (const { peer, net } of workers) assert.equal(rent(w, peer.workerAuthority), net);
+  assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+});
+
+for (const exit of ["release", "late release", "submit", "cancel"]) {
+  test("growth rent returns on " + exit + " even after the earlier credit clears", async () => {
+    const w = await world();
+    await open(w);
+    const { peer } = await deferredRelease(w);
+    const base = rent(w, w.L);
+    const before = rent(w, w.workerAuthority);
+    await claim(w);
+    const costs = rent(w, agentStatsPda(w.providerAgent)) + 5000n;
+    assert.ok(rent(w, w.L) > base);
+    freeze(w, w.mint, peer.W, false);
+    await withdraw(w, peer.workerAuthority);
+    if (exit === "cancel") {
+      warpSeconds(w.svm, 700000);
+      const prior = rent(w, w.creator);
+      const escrow = rent(w, w.escrow) + rent(w, w.V);
+      const record = creatorStatsCreationCost(w.svm, w.creator);
+      await cancel(w, [w]);
+      assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+      assert.equal(rent(w, w.creator) - prior, base + escrow - record - 5000n);
+    } else {
+      if (exit === "submit") {
+        await submit(w);
+      } else {
+        if (exit === "late release") {
+          warpSeconds(w.svm, 3601);
+          freeze(w, w.mint, w.B);
+        }
+        await release(w, "release_claim");
+      }
+      assert.equal(rent(w, w.L), base);
+    }
+    const fee = exit === "cancel" ? 0n : 5000n;
+    assert.equal(rent(w, w.workerAuthority), before - costs - rent(w, w.claim) - rent(w, w.submission) - fee);
+  });
+}
+
+test("pre-funded growth refunds only the shortfall and a crank must supply a writable wallet", async () => {
+  const w = await world();
+  await open(w);
+  const { peer: first } = await deferredRelease(w);
+  const initial = rent(w, w.L);
+  const subsidy = 123_456n;
+  expectOk(send(w.svm, SystemProgram.transfer({ fromPubkey: w.crank.publicKey, toPubkey: w.L,
+    lamports: subsidy }), [w.crank]), "partial prefunding");
+  const { peer, net, topup } = await deferredRelease(w);
+  assert.equal(topup, w.svm.minimumBalanceForRentExemption(909n) - initial - subsidy);
+  freeze(w, w.mint, peer.W, false);
+  const readonly = await withdrawal(w, peer.workerAuthority).instruction();
+  expectFail(send(w.svm, readonly, [w.crank]), "InvalidRentRecipient", "readonly rent destination");
+  assert.equal(bal(w, peer.W), 0n);
+  assert.equal(rent(w, peer.workerAuthority), net - topup);
+  await withdraw(w, peer.workerAuthority);
+  assert.equal(rent(w, peer.workerAuthority), net);
+  assert.equal(rent(w, w.L), initial + subsidy);
+  assert.equal(bal(w, peer.W), deposit);
+  await withdraw(w, peer.workerAuthority, "TokenCreditUnavailable");
+  assert.equal(rent(w, peer.workerAuthority), net);
+  freeze(w, w.mint, first.W, false);
+  await withdraw(w, first.workerAuthority);
+  const prior = rent(w, w.creator);
+  const record = creatorStatsCreationCost(w.svm, w.creator);
+  const escrow = rent(w, w.escrow) + rent(w, w.V);
+  await cancel(w);
+  assert.equal(rent(w, w.creator) - prior, initial + subsidy + escrow - record - 5000n);
+});
+
+test("one cancellation returns all four simultaneous growth payments and claim rents", async () => {
+  const w = await world();
+  await open(w, { workers: 4 });
+  const { peer } = await deferredRelease(w);
+  const base = rent(w, w.L);
+  const workers = [w];
+  for (let i = 1; i < 4; ++i) workers.push(await addPeer(w, starting));
+  const before = workers.map(p => rent(w, p.workerAuthority));
+  for (const p of workers) await claim(p);
+  assert.equal(w.svm.getAccount(w.L).data.length, 861 + 4 * 48);
+  const ledgerState = decode(w.svm, "TokenLedger", w.L);
+  assert.equal(ledgerState.deposit_rent.reduce((sum, n) => sum + BigInt(n.toString()), 0n), rent(w, w.L) - base);
+  freeze(w, w.mint, peer.W, false);
+  await withdraw(w, peer.workerAuthority);
+  warpSeconds(w.svm, 604801);
+  const prior = rent(w, w.creator);
+  const record = creatorStatsCreationCost(w.svm, w.creator);
+  const escrow = rent(w, w.escrow) + rent(w, w.V);
+  const events = findEvents(await cancel(w, workers), "ClaimDepositSettled");
+  assert.equal(events.length, 4);
+  for (const [i, p] of workers.entries()) {
+    assert.ok(isClosed(w.svm, p.claim));
+    assert.equal(bal(w, p.W), starting - deposit);
+    assert.equal(rent(w, p.workerAuthority), before[i] - rent(w, agentStatsPda(p.providerAgent)) - 5000n);
+  }
+  assert.equal(bal(w, w.B), BigInt(units) + 4n * deposit);
+  assert.equal(rent(w, w.creator) - prior, base + escrow - record - 5000n);
   assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
 });

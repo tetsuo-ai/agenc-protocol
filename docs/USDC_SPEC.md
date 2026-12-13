@@ -34,13 +34,12 @@ the actual entry before offering a currency. No revision probe signals enablemen
 * New `TokenLedger` PDA L = [UTF8 "token_ledger", task]. Creator funds
   this record at task creation. Discriminator, task Pubkey, mint Pubkey,
   creator Pubkey, deposit u64, bond u64, deposits [Pubkey; 4] (outstanding
-  worker agents, default means free), sealed bool, credits Vec<TokenCredit>
-  (u32 count then wallet Pubkey and amount u64). Initial allocation 733
-  bytes including room for 12 deferred credits. On a new claim with unpaid
-  credits, the claimant tops up any rent shortfall for 40 bytes per
-  outstanding wallet to keep room for further blocked payments. The creator
-  receives the ledger rent on final close. Ledger holds accounting only.
-  No existing layout, reserved bytes, or seed changes. No backfill on the
+  worker agents, default means free), deposit_rent [u64; 4] (lamports by
+  deposit slot), sealed bool, credits Vec<TokenCredit> (u32 count then
+  wallet Pubkey, amount u64 in mint units, rent_lamports u64 in SOL
+  lamports). The creator funds 861 bytes including 12 credits. Ledger
+  holds accounting and rent only. No deployed layout, reserved bytes or
+  seed changes. Use this layout for new token tasks. No backfill on the
   stated zero-token-task deployment. Claims, disputes and exits read the
   snapshotted terms even if disabled or updated later. Minimums apply per
   task at ingress and per worker share for deposits and bonds. Both use
@@ -52,6 +51,24 @@ the actual entry before offering a currency. No revision probe signals enablemen
   of E = ["escrow", task] for M = task.reward_mint. Rewards, deposits and
   bonds share V. Only reward principal is booked in TaskEscrow.amount.
   Never infer a deposit, bond, or slash from the live balance.
+
+### Growth rent
+
+If L has unpaid credits at claim, reserve one extra 48-byte slot. Quote
+`max(0, rent_exempt_minimum(L.data_len + 48) - L.lamports)` in lamports
+using the current rent schedule. Otherwise quote zero. The signing worker
+pays only this shortfall. Refresh the quote if L changes. The program records
+the actual payment in the deposit slot. No exit charges a crank for growth.
+
+When that deposit clears, return the top-up to the worker authority, even
+if the buyer receives the deposit. If the worker has an unpaid credit, one
+top-up stays with that wallet's credit until withdrawal. A second reservation
+for a wallet with a funded credit returns immediately. Merged payments keep
+the same beneficiary. Removing a paid reservation shrinks L by 48 bytes and
+returns exactly its recorded lamports. This works before or after sealing,
+in any withdrawal order. The creator receives the base rent, vault rent
+and any unsolicited surplus on final close. Keep network fees, worker
+record rent and the token deposit separate in the quote.
 
 ## Wire notation
 
@@ -148,11 +165,15 @@ amounts as dust. A terminal ledger with liabilities remains redeemable
 independently of task compaction. The recipient can recreate an ATA or wait
 for thaw. New permissionless `withdraw_token_credit()` takes
 `ledger W, escrow, token_escrow_ata W, reward_mint, recipient,
-recipient_token_account W, creator W, token_program`. Supply the recipient's
+recipient_token_account W, creator W, token_program`. Mark the existing
+recipient at index 4 **writable** when rent_lamports is positive. Clients
+can set it writable on every withdrawal. It need not sign. The IDL permits
+readonly recipients for credits without rent. If the wallet is readonly
+when rent is due, InvalidRentRecipient aborts both transfers. Supply its
 canonical ATA, optionally preceded by an idempotent ATA creation instruction.
-Pay only that wallet's recorded amount and emit TokenCreditWithdrawn.
+Pay that wallet its recorded tokens and growth rent and emit TokenCreditWithdrawn.
 When sealed and empty sweep unsolicited tokens to a checked destination,
-close V by PDA signature and return its rent and ledger rent to creator.
+close V by PDA signature and return its rent and remaining ledger rent to creator.
 A zero-credit cleanup call by any crank naming the creator and B can close
 a sealed ledger after the last peer. A submitted peer may have already
 recovered its deposit. In that case the exact empty L address proves that

@@ -968,7 +968,8 @@ pub fn handler<'info>(
         if let Some(t) = tokens.as_mut() {
             t.funds.settle_deposit(
                 defendant_worker_key,
-                worker_wallet_key,
+                &worker_wallet_info,
+                false,
                 &t.worker,
                 clock.unix_timestamp,
             )?;

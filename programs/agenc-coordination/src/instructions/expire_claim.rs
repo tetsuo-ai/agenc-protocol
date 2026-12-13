@@ -732,8 +732,9 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
             task,
             token,
             worker.key(),
-            worker.authority,
+            &ctx.accounts.rent_recipient,
             forfeit,
+            6,
             clock.unix_timestamp,
         )?;
         if forfeit && amount > 0 {

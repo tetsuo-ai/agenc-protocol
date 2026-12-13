@@ -499,14 +499,18 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
     // submit, and a bid claim carries a bid bond instead (settled above).
     // Review R1-2 / R2-3: exactly the posted deposit, never older rent.
     let deposit_forfeited = if let Some(t) = tokens.as_mut() {
-        let (wallet, dest) = if no_show_penalty_allowed {
-            (task.creator, &t.buyer)
+        let dest = if no_show_penalty_allowed {
+            &t.buyer
         } else {
-            (worker_wallet_info.key(), &t.worker)
+            &t.worker
         };
-        let amount =
-            t.funds
-                .settle_deposit(defendant_worker_key, wallet, dest, clock.unix_timestamp)?;
+        let amount = t.funds.settle_deposit(
+            defendant_worker_key,
+            &worker_wallet_info,
+            no_show_penalty_allowed,
+            dest,
+            clock.unix_timestamp,
+        )?;
         if no_show_penalty_allowed {
             amount
         } else {

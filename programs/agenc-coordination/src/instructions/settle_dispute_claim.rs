@@ -97,14 +97,15 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, SettleDisputeClaim<'info>>
     if task.reward_mint.is_some()
         && super::token_custody::has_live_ledger(task.key(), ctx.remaining_accounts)?
     {
-        use super::token_custody::{meta, Funds};
         // Peer validation below binds the worker and authority. A failure
         // reverts the entire instruction, including this SPL transfer.
-        let r = ctx.remaining_accounts;
-        Funds::from_prefix(task, r)?.settle_deposit(
+        super::token_custody::settle_claim(
+            task,
+            ctx.remaining_accounts,
             ctx.accounts.worker.key(),
-            ctx.accounts.worker_authority.key(),
-            meta(r, 5)?,
+            &ctx.accounts.worker_authority,
+            false,
+            5,
             Clock::get()?.unix_timestamp,
         )?;
     }

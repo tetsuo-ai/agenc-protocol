@@ -357,7 +357,8 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ApplyDisputeSlash<'info>>)
         funds.pay(config.treasury, &treasury, reserve)?;
         funds.settle_deposit(
             worker_agent.key(),
-            worker_agent.authority,
+            &ctx.accounts.worker_authority,
+            false,
             meta(prefix, 1)?,
             clock.unix_timestamp,
         )?;
