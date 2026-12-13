@@ -94,8 +94,12 @@ export interface RpcLimitCounts {
   pauses: number;
 }
 
-/** What the marketplace's connection counts one call as: a program scan is 5 units, any other call 1. */
-export const RPC_UNITS: Readonly<Record<string, number>> = { getProgramAccounts: 5 };
+/** Marketplace proxy method prices. Unlisted calls cost one unit. */
+export const RPC_UNITS: Readonly<Record<string, number>> = {
+  getProgramAccounts: 5, getParsedProgramAccounts: 5,
+  getTokenAccountsByOwner: 3, getParsedTokenAccountsByOwner: 3, sendTransaction: 3, simulateTransaction: 3,
+  getMultipleAccounts: 2, getSignaturesForAddress: 2, getTransaction: 2, getBlock: 2, getBlocks: 2,
+};
 
 /**
  * The calls handed to the connection since the last summary, by method, and the (at most 8) account addresses read

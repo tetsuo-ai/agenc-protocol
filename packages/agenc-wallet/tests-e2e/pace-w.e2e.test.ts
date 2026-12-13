@@ -411,7 +411,7 @@ it("every 10 minutes the wallet logs how many calls went out, by method, with un
   expect(log.filter(line => line.startsWith("rpc in the last"))).toEqual([]);
   await vi.advanceTimersByTimeAsync(61_000);
   expect(log.filter(line => line.startsWith("rpc in the last"))).toEqual([
-    "rpc in the last 10 min: 4 calls (getAccountInfo 2, getMultipleAccounts 1, getProgramAccounts 1), units 8",
+    "rpc in the last 10 min: 4 calls (getAccountInfo 2, getMultipleAccounts 1, getProgramAccounts 1), units 9",
   ]);
 }, 60_000);
 
@@ -1320,3 +1320,11 @@ it("r2 finding 2, with the step failing: a 7 min review, the job in progress, ev
   expect(firstRead).toBeGreaterThan(0);
   expect(firstRead).toBeLessThanOrEqual(90_000);
 }, 1_800_000);
+
+it("prices the ten-minute Market sample at the proxy's method rates", () => {
+  const log = new RpcCallLog();
+  for (const [method, count] of Object.entries({
+    getAccountInfo: 264, getMultipleAccounts: 52, getTransaction: 23, getSignaturesForAddress: 5,
+  })) for (let i = 0; i < count; i++) log.note(method);
+  expect(log.take(10)).toMatch(/344 calls .*units 424$/);
+});
