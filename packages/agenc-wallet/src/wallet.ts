@@ -10076,7 +10076,7 @@ export class AgencWallet {
 
   /** The chain's clock as a pass last read it (0.1.31). */
   #lastChainClock: TrackingClock | null = null;
-  readonly #workerRecords = new Map<Address, { at: number; raw: RawAccount }>();
+  readonly #workerRecords = new Map<Address, { at: number; raw: RawAccount | null }>();
 
   #forgetWorker(jobId: string): void {
     const worker = this.#provider(this.#jobRecord(jobId));
@@ -10230,7 +10230,7 @@ export class AgencWallet {
     for (const job of tracked) this.#observing.set(`job:${job.id}`, pass);
     // Cache only successful worker reads. The transaction paths still read
     // the accounts and chain clock afresh before any automatic decision.
-    const registrations = new Map<Address, RawAccount>();
+    const registrations = new Map<Address, RawAccount | null>();
     for (const [worker, record] of this.#workerRecords) {
       if (now < record.at || now - record.at >= REGISTRATION_CACHE_MS) this.#workerRecords.delete(worker);
       else registrations.set(worker, record.raw);
@@ -10268,9 +10268,9 @@ export class AgencWallet {
       const snapshot = await read.catch(() => undefined);
       const key = `job:${job.id}`;
       const worker = this.#provider(job);
-      const raw = snapshot && worker && !registrations.has(worker) ? await snapshot(worker).catch(() => null) : null;
+      const raw = snapshot && worker && !registrations.has(worker) ? await snapshot(worker).catch(() => undefined) : undefined;
       if (this.#observing.get(key) !== pass) return;
-      if (worker && raw) this.#workerRecords.set(worker, { at: now, raw });
+      if (worker && raw !== undefined) this.#workerRecords.set(worker, { at: now, raw });
       this.#observing.delete(key);
       if (!this.#closed) await this.#advance(job.id, false, false, tracking, true);
     })]);

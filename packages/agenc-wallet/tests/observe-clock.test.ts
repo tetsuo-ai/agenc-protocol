@@ -73,3 +73,19 @@ it("keeps a job intact across the 100-key boundary and skips unrelated bonds", a
   expect(calls.map(keys => keys.length)).toEqual([100, 4]);
   for (const { task, provider } of jobs) expect(calls.find(keys => keys.includes(task))).toContain(provider);
 });
+
+it("a confirmed null worker registration stays in the observation cache", async () => {
+  const [task] = await findAgentPda({ agentId: new Uint8Array(32).fill(1) });
+  const [provider] = await findAgentPda({ agentId: new Uint8Array(32).fill(2) });
+  const reads: Address[] = [];
+  const chain = {
+    readRawAccounts: async (keys: Address[]) => {
+      reads.push(...keys);
+      return keys.map(() => null);
+    },
+    readRawAccount: async (key: Address) => { reads.push(key); return null; },
+  };
+  const reader = await observeJobs(chain as never, [{ task, provider }], undefined, new Map([[provider, null]]));
+  expect(await reader!(provider)).toBeNull();
+  expect(reads).not.toContain(provider);
+});

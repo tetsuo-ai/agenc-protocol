@@ -970,7 +970,7 @@ const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
  */
 export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
   task: Address; provider: Address | null; frozen?: boolean; checkRecord?: boolean;
-}>, onClock?: (seconds: number) => void, registrations?: ReadonlyMap<Address, RawAccount>,
+}>, onClock?: (seconds: number) => void, registrations?: ReadonlyMap<Address, RawAccount | null>,
   balances?: { addresses: Address[]; accept: (values: bigint[]) => void }) {
   const groups = await Promise.all(jobs.map(async ({ task, provider, frozen = true, checkRecord }) => {
     if (provider === null) return [task];
@@ -1021,7 +1021,8 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
   calls.forEach((keys, index) => { for (const key of keys) if (readers[index] !== undefined) covered.set(key, index); });
   return async (key: Address) => {
     const index = covered.get(key);
-    return index === undefined ? registrations?.get(key) ?? chain.readRawAccount(key) : readers[index]!(key);
+    if (index !== undefined) return readers[index]!(key);
+    return registrations?.has(key) ? registrations.get(key)! : chain.readRawAccount(key);
   };
 }
 
