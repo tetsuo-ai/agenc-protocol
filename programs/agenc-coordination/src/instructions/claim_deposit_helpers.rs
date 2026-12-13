@@ -1,8 +1,8 @@
 //! Revision 9 (E): claim deposit math.
 //!
-//! Every non-contest claim made through `claim_task_with_job_spec` puts down
+//! A non-contest SOL claim made through `claim_task_with_job_spec` puts down
 //! `max(10% of the worker's share, 0.005 SOL)` as surplus lamports on the claim
-//! account (the same pattern as the contest entry deposit). It comes back on the
+//! account. Token claims use the ledger and escrow ATA. It comes back on the
 //! worker's first delivery and goes to the buyer when the claim ends without a
 //! delivery after its expiry. A forfeit takes exactly the posted deposit (review
 //! R1-2 / R2-3); anything else above the rent minimum is the worker's.

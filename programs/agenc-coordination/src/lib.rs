@@ -1404,8 +1404,8 @@ pub mod agenc_coordination {
     /// ValidationMode::CreatorReview so settlement routes through buyer review.
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task_humanless(
-        ctx: Context<CreateTaskHumanless>,
+    pub fn create_task_humanless<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateTaskHumanless<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],

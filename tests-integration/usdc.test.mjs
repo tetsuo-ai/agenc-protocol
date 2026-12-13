@@ -21,6 +21,7 @@ const bond = 600_000n;
 const rent = (w, address) => BigInt(w.svm.getBalance(address) ?? 0);
 const bal = (w, address) => tokenAmount(w.svm, address);
 const blank = (n, v) => arr(Buffer.alloc(n, v));
+const commitment = () => arr(Buffer.concat([id32(), Buffer.alloc(32)]));
 
 function measure(w, label, result) {
   const meta = expectOk(result, label);
@@ -77,7 +78,7 @@ async function world({ token = true, enable = true, listed = false, bare = false
 function create(w, { policy, reward = w.reward, mint = w.mint, vault = w.V, expected, workers = 1 } = {}) {
   const now = Number(w.svm.getClock().unixTimestamp);
   return tx(w, "create_task", w.buyerProg.methods
-    .createTask(arr(w.taskId), amount(1), blank(64, 3), amount(reward), workers, amount(now + 604800),
+    .createTask(arr(w.taskId), amount(1), commitment(), amount(reward), workers, amount(now + 604800),
       workers === 1 ? 0 : 1, null, 0, w.mint, null, 0)
     .accounts({ task: w.task, escrow: w.escrow, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
       authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram,
@@ -606,6 +607,20 @@ test("frozen operator gets a credit while worker, referrer and treasury get toke
 for (const token of [true, false]) {
   const rail = token ? "USDC" : "SOL";
 
+  test(rail + " wallet-only public create pins review through acceptance", async () => {
+    const w = await world({ token, bare: true });
+    await tx(w, "create_task_humanless", w.buyerProg.methods.createTaskHumanless(arr(w.taskId), amount(1),
+      commitment(), amount(w.reward), amount(Number(w.svm.getClock().unixTimestamp) + 3600), 0, amount(3600), null, 0)
+      .accounts({ task: w.task, escrow: w.escrow, taskValidationConfig: w.validation, protocolConfig: w.protocolPda,
+        authorityRateLimit: w.rateLimit, creator: w.creator, systemProgram }), w.buyer,
+      token ? [...ingress(w.mint, w.task), ro(w.mint), rw(w.B), rw(w.V), ro(P), ro(X)] : []);
+    await publish(w, w.task, w.jobHash);
+    await claim(w);
+    await submit(w);
+    await accept(w);
+    if (token) paid(w);
+  });
+
   test(rail + " dependent task funds a distinct escrow", async () => {
     const w = await world({ token });
     await create(w);
@@ -615,7 +630,7 @@ for (const token of [true, false]) {
     const vault = token ? ata(w.mint, escrow) : null;
     if (token) fund(w, w.mint, w.buyer, units);
     await tx(w, "create_dependent_task", w.buyerProg.methods
-      .createDependentTask(arr(id), amount(1), blank(64, 3), amount(w.reward), 1,
+      .createDependentTask(arr(id), amount(1), commitment(), amount(w.reward), 1,
         amount(Number(w.svm.getClock().unixTimestamp) + 3600), 0, null, 3, 0, w.mint)
       .accounts({ task, escrow, parentTask: w.task, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
         authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram, rewardMint: w.mint,

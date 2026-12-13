@@ -359,20 +359,13 @@ pub fn handler<'info>(
     let escrow = ctx.accounts.escrow.as_mut();
     init_escrow_fields(escrow, task_key, reward_amount, ctx.bumps.escrow);
 
-    // Fund escrow from the human buyer (SOL).
     if reward_mint.is_some() {
-        use super::token_custody::{fund, meta};
-        fund(
+        super::token_custody::fund_from_prefix(
             task,
             ingress,
             &ctx.accounts.creator,
             &escrow.to_account_info(),
             &ctx.accounts.system_program,
-            meta(ingress, 2)?,
-            meta(ingress, 3)?,
-            meta(ingress, 4)?,
-            meta(ingress, 5)?,
-            meta(ingress, 6)?,
         )?;
     } else {
         system_program::transfer(

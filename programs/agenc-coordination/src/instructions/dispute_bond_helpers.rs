@@ -1,7 +1,8 @@
 //! Revision 9 (B): dispute bonds.
 //!
-//! Every dispute costs the filer a bond of `max(10% of the disputed amount,
-//! 0.01 SOL)`, held as lamports above the rent of a `DisputeBond` account at
+//! A SOL dispute holds the larger of 10% and 0.01 SOL above the rent of
+//! its bond account. Token disputes post to the escrow ATA instead.
+//! Both record principal in the DisputeBond account at
 //! `["dispute_bond", subject]` (subject = the task for a dispute of a
 //! rejection, the Dispute account for a task dispute). The loser's principal
 //! goes to the winner; the rent always goes back to the filer.

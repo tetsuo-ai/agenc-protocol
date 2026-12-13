@@ -98,6 +98,29 @@ fn post<'info>(
     .map_err(|_| error!(CoordinationError::TokenTransferFailed))
 }
 
+/// Shared by the wallet-only create and both hire instructions. These
+/// instructions have no named token accounts on the revision 9 wire.
+pub(crate) fn fund_from_prefix<'info>(
+    task: &Account<'info, Task>,
+    ingress: &[AccountInfo<'info>],
+    creator: &AccountInfo<'info>,
+    escrow: &AccountInfo<'info>,
+    system: &AccountInfo<'info>,
+) -> Result<()> {
+    fund(
+        task,
+        ingress,
+        creator,
+        escrow,
+        system,
+        meta(ingress, 2)?,
+        meta(ingress, 3)?,
+        meta(ingress, 4)?,
+        meta(ingress, 5)?,
+        meta(ingress, 6)?,
+    )
+}
+
 #[inline(never)]
 pub(crate) fn fund<'info>(
     task: &Account<'info, Task>,
