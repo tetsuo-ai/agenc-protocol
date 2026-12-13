@@ -195,11 +195,12 @@ export class RpcLimit {
    * longer than the longest wait to go. `wait: "idle"` is for calls that may
    * simply be skipped (another copy of a send already out, 0.1.24): one runs
    * only on a turn free right now, never waits behind other calls or a
-   * pause, and a refusal of it starts no pause.
+   * pause, and a refusal of it starts no pause. Polls also take only a free
+   * turn, but still respect refusals and start a pause.
    */
-  async run<T>(call: () => Promise<T>, options: { signal?: AbortSignal; wait?: "always" | "bounded" | "idle" } = {}): Promise<T> {
+  async run<T>(call: () => Promise<T>, options: { signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" } = {}): Promise<T> {
     const idle = options.wait === "idle";
-    if (idle) this.#idleTurn();
+    if (idle || options.wait === "poll") this.#idleTurn();
     else await this.#turn(options.signal, options.wait === "always");
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();

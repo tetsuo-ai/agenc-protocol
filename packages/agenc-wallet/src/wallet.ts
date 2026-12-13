@@ -92,7 +92,7 @@ import { unreadableDeliveryWords } from "./client/types.js";
 import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
-import { isNetworkTrouble, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
+import { isNetworkTrouble, pollRead, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
 import { RpcBusyError } from "./rpc-limit.js";
 
 /**
@@ -902,6 +902,8 @@ export class AgencWallet {
   readonly #releaseLock: () => void;
   readonly #listeners = new Set<(event: WalletEvent) => void>();
   readonly #locks = new Map<string, Promise<unknown>>();
+  // Any job operation that starts while the batch is in flight supersedes its answer.
+  readonly #observing = new Map<string, symbol>();
   /** When an automatic change request for an unreadable delivery (its job, hash and round) was last tried. */
   readonly #unreadChangeTried = new Map<string, number>();
   /** When (chain time) this wallet first saw a delivery it could not read (its job, hash and round). */
@@ -1170,6 +1172,7 @@ export class AgencWallet {
   /** Run `work` alone for `key`; later callers queue behind it. */
   #lock<T>(key: string, work: () => Promise<T>): Promise<T> {
     if (this.#closed && !this.#closing) return Promise.reject(new WalletError("NOT_AVAILABLE", "This wallet is closed."));
+    this.#observing.delete(key);
     const previous = this.#locks.get(key) ?? Promise.resolve();
     const run = previous.then(work, work);
     const settled = run.then(
@@ -10111,6 +10114,7 @@ export class AgencWallet {
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
         (!only || only.has(job.id)) &&
+        !(periodic && job.phase === "active" && (this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`))) &&
         !this.#inspectionWaiting(job.id) &&
         // A job whose last step failed waits for its retry moment in the passes nobody asked for.
         !(periodic && !only && !ignoreRetryWait && (this.#failedRetryAt(job) ?? 0) > this.#now() + 1_000) &&
@@ -10125,16 +10129,18 @@ export class AgencWallet {
     // A supplier's receipt reconciliation still runs inside its own job lane.
     // It can share the same observation as any other active purchase.
     const tracked = new Set(open.filter(job => periodic && job.phase === "active" && job.task !== null &&
-      !job.terms?.contest && !job.fundingUnknown && !this.#locks.has(`job:${job.id}`)));
+      !job.terms?.contest && !job.fundingUnknown));
+    const pass = Symbol();
+    for (const job of tracked) this.#observing.set(`job:${job.id}`, pass);
     // The clock sysvar is read in the same batch as the jobs' accounts (0.1.30): one call, one slot, and the job's steps share
     // the sample. It is a sample of this pass: the 1 s age rule below still sends a step that asks later to a new read.
     let batchClock: TrackingClock | null = null;
-    const read = observeJobs(this.#chain, [...tracked].map(job => ({
+    const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => ({
       task: job.task as Address, provider: this.#provider(job),
       frozen: job.chainStatus === "reject_frozen",
       checkRecord: job.chainStatus === "pending_validation" && job.providerRecorded !== true,
     })),
-      seconds => { batchClock = { seconds, readAt: this.#now() }; this.#lastChainClock = batchClock; });
+      seconds => { batchClock = { seconds, readAt: this.#now() }; this.#lastChainClock = batchClock; }));
     let clock: Promise<TrackingClock> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
       // `readAt` is when the batch answered; a first step that asks within a second of it takes the sample as it is.
@@ -10148,7 +10154,16 @@ export class AgencWallet {
       if (clock === previous) clock = this.#readTrackingClock();
       return clock!;
     } };
-    await Promise.all([...reviews, ...open.map(job => this.#advance(job.id, false, false, tracked.has(job) ? tracking : undefined, true))]);
+    await Promise.all([...reviews, ...open.map(async job => {
+      if (!tracked.has(job)) return this.#advance(job.id, false, false, undefined, true);
+      // The RPC can stall. Take the lock only after it answers and only if
+      // no owner operation or other pass has taken this job in the meantime.
+      await read.catch(() => undefined);
+      const key = `job:${job.id}`;
+      if (this.#observing.get(key) !== pass) return;
+      this.#observing.delete(key);
+      if (!this.#closed) await this.#advance(job.id, false, false, tracking, true);
+    })]);
     if (only) return;
 
     for (const agent of Object.values(this.#store.state.agents)) {

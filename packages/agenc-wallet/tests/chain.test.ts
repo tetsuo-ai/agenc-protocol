@@ -467,3 +467,14 @@ describe("a send that never left the wallet", () => {
     expect(methods).toEqual(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
   });
 });
+
+it("a poll cannot reserve the next send slot and a refused poll still starts a pause", async () => {
+  let now = 0;
+  const limit = new RpcLimit({ ratePerSecond: 1, burst: 1, now: () => now, sleep: async ms => { now += ms; } });
+  await limit.run(async () => 1);
+  await expect(limit.run(async () => 2, { wait: "poll" })).rejects.toBeInstanceOf(RpcBusyError);
+  expect(await limit.run(async () => now, { wait: "always" })).toBe(1000);
+  now = 2000;
+  await expect(limit.run(async () => { throw refused(429); }, { wait: "poll" })).rejects.toBeInstanceOf(SolanaError);
+  expect(limit.paused).toBe(true);
+});

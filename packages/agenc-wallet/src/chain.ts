@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
@@ -254,6 +255,13 @@ export function isNetworkTrouble(error: unknown): boolean {
  */
 const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
+// Limit the priority change to observation calls. A decision and its fresh
+// reads run in the caller's normal context, even when a poll noticed it.
+const polling = new AsyncLocalStorage<boolean>();
+export function pollRead<T>(read: () => Promise<T>): Promise<T> {
+  return polling.run(true, read);
+}
+
 /**
  * Wrap an RPC transport so every call takes its turn from `limit`, the one
  * limit of the wallet's connection (see rpc-limit.ts). A refused call is not
@@ -279,7 +287,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
         return base(config);
-      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
+      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : polling.getStore() ? "poll" : "bounded" });
     } catch (error) {
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.
