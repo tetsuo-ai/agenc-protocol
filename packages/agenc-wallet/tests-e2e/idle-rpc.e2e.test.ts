@@ -38,7 +38,8 @@ function priceAccount() {
   return { data, owner: PYTH_RECEIVER_PROGRAM, lamports: 1n };
 }
 
-it("keeps background RPC within budget with two services and five jobs while Market is closed", async () => {
+it.each([true, false])("keeps background RPC within budget with two services and five jobs (visible %s)", async visible => {
+  const batches: (readonly Address[])[] = [];
   const connection = refusingConnection({ rate: 1_000, burst: 10_000 });
   const earn = { executor, checkExecutionReady: async () => {} };
   let heartbeatCount = 0;
@@ -48,7 +49,12 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     earn: { ...earn, pollIntervalMs: 100 },
     config: { now: () => Date.now(), listingRelay: async () => { heartbeatCount++; return new Response("{}"); } },
     chain: chain => {
-      const counted = chainThrough({ ...chain, readRawAccount: async (account: Address) =>
+      const counted = chainThrough({ ...chain,
+        readRawAccounts: (keys, slot) => {
+          batches.push(keys);
+          return chain.readRawAccounts(keys, slot);
+        },
+        readRawAccount: async (account: Address) =>
         account === PYTH_SOL_USD_ACCOUNT ? priceAccount() : chain.readRawAccount(account) }, () => connection.base);
       prices = pythPrice(counted, { now: () => Date.now() });
       return counted;
@@ -87,6 +93,7 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     await world.wallet.close();
     vi.useFakeTimers();
     world.wallet = await world.reopen({ earn, prices: prices! });
+    world.wallet.setPolls({ visible, looking: visible });
     world.wallet.start();
     stopHeartbeats = world.wallet.startListingHeartbeats();
     const minute = async () => {
@@ -98,6 +105,7 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     };
     for (let i = 0; i < 5; i++) await minute();
     connection.calls.length = 0;
+    batches.length = 0;
     const sentBefore = connection.sent.length;
     const heartbeatsBefore = heartbeatCount;
     const perMinute: number[] = [];
@@ -109,20 +117,24 @@ it("keeps background RPC within budget with two services and five jobs while Mar
     const methods: Record<string, number> = {};
     for (const { method } of connection.calls) methods[method] = (methods[method] ?? 0) + 1;
     const callsPerMinute = connection.calls.length / SAMPLE_MINUTES;
-    const weightedPerHour = 60 / SAMPLE_MINUTES * (connection.calls.length + 4 * (methods.getProgramAccounts ?? 0));
+    const units: Record<string, number> = { getBalances: 2, readRawAccounts: 2, accountChanges: 2, getProgramAccounts: 5 };
+    const weightedPerHour = 60 / SAMPLE_MINUTES * Object.entries(methods).reduce((sum, [name, n]) => sum + n * (units[name] ?? 1), 0);
+    const shared = batches.filter(keys => keys.includes(world.wallet.mainAddress as Address)).length;
     if (process.env.AGENC_IDLE_RPC_METRICS_FILE) writeFileSync(process.env.AGENC_IDLE_RPC_METRICS_FILE,
-      JSON.stringify({ callsPerMinute, weightedPerHour, perMinute, methods, heartbeats: heartbeatCount - heartbeatsBefore }, null, 2));
+      JSON.stringify({ callsPerMinute, weightedPerHour, perMinute, methods, shared, heartbeats: heartbeatCount - heartbeatsBefore }, null, 2));
     expect(callsPerMinute).toBeLessThanOrEqual(IDLE_CALLS_PER_MINUTE);
     expect(Math.max(...perMinute)).toBeLessThanOrEqual(IDLE_PEAK_CALLS);
     expect(weightedPerHour).toBeLessThanOrEqual(IDLE_WEIGHTED_UNITS_PER_HOUR);
     expect(connection.sent.length).toBe(sentBefore);
     expect(heartbeatCount - heartbeatsBefore).toBeGreaterThanOrEqual(38);
-    // The history is read when a balance changed (or a read is unfinished); every pass reads the balances once.
-    // Nothing is time critical here (no review time is near), so the passes run at the idle pace: 300 s, 4 in 20 minutes.
-    expect(methods.getBalances).toBeGreaterThanOrEqual(3);
-    expect(methods.getBalances).toBeLessThanOrEqual(6);
-    // The shared scan (earn-scan.ts) answers most sweeps from its last full read; the stand-in chain has no data slice, so its key probes are reads too.
-    expect(methods.getProgramAccounts).toBeGreaterThanOrEqual(20);
+    // A status batch now carries the balances. Expect a minute between
+    // visible checks and five minutes when hidden, including the endpoint.
+    expect(shared).toBeGreaterThanOrEqual(visible ? 19 : 3);
+    expect(shared).toBeLessThanOrEqual(visible ? 21 : 5);
+    expect(methods.getBalances ?? 0).toBeLessThanOrEqual(1);
+    // Shared worker discovery also rests when hidden. The stand-in has
+    // no data slice, so each key probe is a program read too.
+    expect(methods.getProgramAccounts).toBeGreaterThanOrEqual(visible ? 20 : 2);
 
     const statuses = async () => {
       const rows = await world.wallet.listJobs({ role: "buying" }, true);

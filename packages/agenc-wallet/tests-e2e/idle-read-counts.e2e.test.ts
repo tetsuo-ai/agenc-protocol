@@ -51,6 +51,7 @@ async function measure(s: Scenario) {
   await world.wallet.close();
   vi.useFakeTimers();
   world.wallet = await world.reopen({ prices: prices!, earn: { executor, pollIntervalMs: 3_600_000, checkExecutionReady: async () => {} } });
+  world.wallet.setPolls?.({ visible: s.panel, looking: s.panel });
   world.wallet.start();
   const step = async () => {
     await vi.advanceTimersByTimeAsync(5_000);
@@ -100,11 +101,14 @@ it("counts: registered agent, Earns off, window hidden", async () => {
 }, 180_000);
 
 it("counts: one open job that requires a file, nobody has taken it", async () => {
-  await measure({ name: "C open job with required file, hidden", minutes: 10, panel: false, setup: async w => {
+  const usage = await measure({ name: "C open job with required file, hidden", minutes: 10, panel: false, setup: async w => {
     const buyer = await w.wallet.createAgent("Buyer");
     await w.wallet.setPolicy(buyer.id, { askAboveCents: 1000, refill: REVIEW_ALLOWANCE });
     await w.wallet.fundAgent(buyer.id, { usdCents: 2000 });
     const { job } = await w.wallet.post({ agentId: buyer.id, request: "Prepare a report.", reward: { usdCents: 40 }, outputs: { requiredFiles: ["report.csv"], allowTextOnly: false } });
     await eventually(async () => (await w.wallet.getJob(job.id, true)).task ?? null);
   } });
+  // Two hidden passes in ten minutes, with the balances in those same calls.
+  expect(usage.methods.readRawAccounts).toBe(2);
+  expect(usage.methods.getBalances ?? 0).toBeLessThanOrEqual(1);
 }, 120_000);
