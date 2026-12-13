@@ -941,10 +941,12 @@ export async function observeAccounts(chain: Chain, addresses: readonly Address[
   // The RPC splits larger requests into separate slots. Keep each job's
   // accounts together, or let its lane read them when it observes the job.
   if (unique.length < 2 || unique.length > 100) return undefined;
-  let accounts;
+  let accounts: Awaited<ReturnType<Chain["readRawAccounts"]>>;
   try {
     accounts = await chain.readRawAccounts(unique);
-    if (accounts.length !== unique.length) throw new WalletError("NETWORK", "The network returned an incomplete batch.");
+    if (accounts.length !== unique.length || unique.some((_, i) => accounts[i] === undefined)) {
+      throw new WalletError("NETWORK", "The network returned an incomplete batch.");
+    }
   } catch (error) {
     // The RPC chain wraps transport failures in NETWORK. Adapters may pass through a status or a timeout.
     // Keep individual reads for a local account error so one bad account cannot stall unrelated jobs.
@@ -966,14 +968,17 @@ const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
  * the first of those reads: the clock and the accounts come from one slot, and the pass needs no read of its own for the
  * clock (0.1.30). `onClock` gets the chain's seconds once, when the batch that held the clock has answered.
  */
-export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{ task: Address; provider: Address | null }>, onClock?: (seconds: number) => void) {
-  const groups = await Promise.all(jobs.map(async ({ task, provider }) => {
+export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
+  task: Address; provider: Address | null; frozen?: boolean; checkRecord?: boolean;
+}>, onClock?: (seconds: number) => void) {
+  const groups = await Promise.all(jobs.map(async ({ task, provider, frozen = true, checkRecord }) => {
     if (provider === null) return [task];
     const [claim] = await findClaimPda({ task, bidder: provider });
     const [submission] = await findTaskSubmissionPda({ claim });
-    // The bond address is only used when the job is turned down; it is the one account a frozen job adds.
-    const bond = await facade.findRejectionDisputeBondPda(task);
-    return [task, submission, claim, provider, bond];
+    const keys = [task, submission, claim, provider];
+    if (frozen) keys.push(await facade.findRejectionDisputeBondPda(task));
+    if (checkRecord) keys.push(await providerRecordAddress(provider));
+    return keys;
   })).catch(() => null);
   if (groups === null) return undefined;
   // Whole jobs fill each call (at most 100 keys), so one job's accounts come from one slot.
@@ -1250,8 +1255,9 @@ export async function providerRecordAddress(providerAgent: Address): Promise<Add
  * claim is older has none; a turn-down then starts it, paid by the buyer. A
  * record is never removed.
  */
-export async function providerHasRecord(chain: Chain, providerAgent: Address): Promise<boolean> {
-  const info = await chain.readAccountInfo(await providerRecordAddress(providerAgent));
+export async function providerHasRecord(chain: Chain, providerAgent: Address, read?: AccountSnapshotReader): Promise<boolean> {
+  const key = await providerRecordAddress(providerAgent);
+  const info = read ? await read(key) : await chain.readAccountInfo(key);
   return (
     info !== null &&
     info.owner === AGENC_COORDINATION_PROGRAM_ADDRESS &&

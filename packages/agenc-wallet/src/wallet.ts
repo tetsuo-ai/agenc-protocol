@@ -4798,7 +4798,7 @@ export class AgencWallet {
       // remove it.
       if (providerRecorded !== true && provider !== null) {
         providerRecorded =
-          (await providerHasRecord(this.#chain, provider).catch(() => undefined)) ?? providerRecorded;
+          (await providerHasRecord(this.#chain, provider, read).catch(() => undefined)) ?? providerRecorded;
       }
     }
     // On hold after a turn-down, the clock that matters is the one running:
@@ -10122,14 +10122,18 @@ export class AgencWallet {
           (job.phase === "done" && ((job.terms?.contest && !job.contestScanned) || !job.tidied || (!job.terms?.contest && job.outcome === "paid" && (!job.finalDeliveryChecked || !job.result?.verified))))),
     );
     for (const job of open) this.#jobServed.set(job.id, startedAt);
-    // Reserve the job lanes in this turn. Anything already advancing, or
-    // reconciling a child purchase, gets its own reads inside its lane.
+    // A supplier's receipt reconciliation still runs inside its own job lane.
+    // It can share the same observation as any other active purchase.
     const tracked = new Set(open.filter(job => periodic && job.phase === "active" && job.task !== null &&
-      !job.terms?.contest && !job.fundingUnknown && !childForJob(this.#store.state, job) && !this.#locks.has(`job:${job.id}`)));
+      !job.terms?.contest && !job.fundingUnknown && !this.#locks.has(`job:${job.id}`)));
     // The clock sysvar is read in the same batch as the jobs' accounts (0.1.30): one call, one slot, and the job's steps share
     // the sample. It is a sample of this pass: the 1 s age rule below still sends a step that asks later to a new read.
     let batchClock: TrackingClock | null = null;
-    const read = observeJobs(this.#chain, [...tracked].map(job => ({ task: job.task as Address, provider: this.#provider(job) })),
+    const read = observeJobs(this.#chain, [...tracked].map(job => ({
+      task: job.task as Address, provider: this.#provider(job),
+      frozen: job.chainStatus === "reject_frozen",
+      checkRecord: job.chainStatus === "pending_validation" && job.providerRecorded !== true,
+    })),
       seconds => { batchClock = { seconds, readAt: this.#now() }; this.#lastChainClock = batchClock; });
     let clock: Promise<TrackingClock> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
