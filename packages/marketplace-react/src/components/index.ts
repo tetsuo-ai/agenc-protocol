@@ -56,6 +56,7 @@ export {
   decodeListingName,
   decodeListingTags,
   formatPriceSol,
+  formatListingPrice,
   formatRate,
   formatSol,
   tc,

@@ -1,3 +1,4 @@
+import { CLASSIC_TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM } from "../rewardCurrency.js";
 /**
  * `hireAndActivate` — the complete buyer-side service-hire orchestration in
  * the open SDK: commit and hire a listing, host + moderate the buyer-specific job spec,
@@ -37,7 +38,7 @@ import {
   createSolanaRpc,
   getBase58Decoder,
   getBase58Encoder,
-  isNone,
+  unwrapOption,
   type Address,
   type ReadonlyUint8Array,
   type TransactionSigner,
@@ -86,7 +87,7 @@ import {
 export type HireAndActivateHireInput = Omit<
   HireFromListingHumanlessInput,
   "creator" | "listingSpecHash"
-> & {
+> & facade.RewardTokenInput & {
   /** Exact non-zero listing content hash required for safe ambiguous recovery. */
   listingSpecHash: NonNullable<
     HireFromListingHumanlessInput["listingSpecHash"]
@@ -305,6 +306,7 @@ function snapshotInput<TJobSpec>(
 ): HireAndActivateInput<TJobSpec> {
   const hire: HireAndActivateHireInput = {
     ...input.hire,
+    ...(input.hire.rewardToken && {rewardToken: {...input.hire.rewardToken}}),
     taskId: snapshotFixedBytes(
       input.hire.taskId,
       32,
@@ -637,6 +639,7 @@ async function hireIntentDigest<TJobSpec>(
   const listingSpecHash = input.hire.listingSpecHash;
   const logicalFields = [
     INTENT_DIGEST_DOMAIN,
+    ...(input.hire.rewardToken ? [input.hire.rewardToken.mint] : []),
     creator.address,
     input.hire.listing,
     input.hire.providerAgent,
@@ -801,7 +804,14 @@ async function proveFinalizedHireTransaction<TJobSpec>(
     }),
     findModerationAttestorPda({ attestor: input.hire.moderator }),
   ]);
-  if (instruction.accounts.length !== 14) {
+  const mint = input.hire.rewardToken?.mint;
+  const tokenAccounts = mint ? [
+    (await facade.findRewardMintPda(mint))[0],
+    (await facade.findTokenLedgerPda(taskPda))[0],
+    mint, await facade.rewardAta(creator.address, mint), await facade.rewardAta(escrowPda, mint),
+    address(CLASSIC_TOKEN_PROGRAM), address(ASSOCIATED_TOKEN_PROGRAM)
+  ] : [];
+  if (instruction.accounts.length !== 14 + tokenAccounts.length) {
     throw new Error(
       "candidate hire transaction does not use the revision-5 humanless-hire account surface",
     );
@@ -828,6 +838,7 @@ async function proveFinalizedHireTransaction<TJobSpec>(
     [11, authorityRateLimitPda],
     [12, creator.address],
     [13, DEFAULT_ADDRESS],
+    ...tokenAccounts.map((key,i) => [14+i, key] as const),
   ];
   for (const [index, expected] of exactAccounts) {
     if (accounts[index] !== expected) {
@@ -992,7 +1003,7 @@ async function reconcileHire<TJobSpec>(
     task.data.completions === 0 &&
     task.data.requiredCompletions === 1 &&
     task.data.minReputation === 0 &&
-    isNone(task.data.rewardMint) &&
+    unwrapOption(task.data.rewardMint) === (input.hire.rewardToken?.mint ?? null) &&
     task.data.operator === hireRecord.data.operator &&
     task.data.operatorFeeBps === hireRecord.data.operatorFeeBps &&
     task.data.referrer === referral.referrer &&

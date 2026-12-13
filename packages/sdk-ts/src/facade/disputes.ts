@@ -1,3 +1,4 @@
+import { withRewardAccounts, type RewardTokenInput } from "./reward-token.js";
 // Facade: ergonomic, named entry points over the generated client for the dispute
 // lifecycle. Thin by design — the generated client already resolves most PDAs and
 // encodes data; the facade adds friendly signatures, defaults, and (for the multi-PDA
@@ -87,7 +88,11 @@ export {
  * Once a dispute was filed on a task, a creator cannot file again against a
  * claim that lapsed after that filing (`ClaimExpired`).
  */
-export async function initiateDispute(input: InitiateDisputeAsyncInput) {
+export async function initiateDispute(input: InitiateDisputeAsyncInput & RewardTokenInput) {
+  return withRewardAccounts("initiate_dispute", input, buildInitiateDispute(input));
+}
+
+async function buildInitiateDispute(input: InitiateDisputeAsyncInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   return getInitiateDisputeInstructionAsync({
     ...stableInput,
@@ -258,7 +263,11 @@ export type ResolveDisputeInput = Omit<
 } & DisputeRemainingAccounts &
   ResolveDisputeAuthorization;
 
-export async function resolveDispute(input: ResolveDisputeInput) {
+export async function resolveDispute(input: ResolveDisputeInput & RewardTokenInput) {
+  return withRewardAccounts("resolve_dispute", input, buildResolveDispute(input));
+}
+
+async function buildResolveDispute(input: ResolveDisputeInput) {
   const { generatedInput, multisigSigners: givenMultisigSigners } =
     snapshotMultisigFacadeInput(input, ["authority"], {
       multisigRequired: false,
@@ -394,7 +403,11 @@ export type ExpireDisputeInput = Omit<
   workerCompletionBond?: Address;
 } & DisputeRemainingAccounts;
 
-export async function expireDispute(input: ExpireDisputeInput) {
+export async function expireDispute(input: ExpireDisputeInput & RewardTokenInput) {
+  return withRewardAccounts("expire_dispute", input, buildExpireDispute(input));
+}
+
+async function buildExpireDispute(input: ExpireDisputeInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const {
     workerBondAuthority,
@@ -473,7 +486,11 @@ export type SettleDisputeClaimInput = Omit<
   taskSubmission?: Address;
 };
 
-export async function settleDisputeClaim(input: SettleDisputeClaimInput) {
+export async function settleDisputeClaim(input: SettleDisputeClaimInput & RewardTokenInput) {
+  return withRewardAccounts("settle_dispute_claim", input, buildSettleDisputeClaim(input));
+}
+
+async function buildSettleDisputeClaim(input: SettleDisputeClaimInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const { taskSubmission, ...rest } = stableInput;
   const submission =
@@ -521,7 +538,11 @@ export type CancelDisputeInput = Omit<
   taskValidationConfig?: Address;
 };
 
-export async function cancelDispute(input: CancelDisputeInput) {
+export async function cancelDispute(input: CancelDisputeInput & RewardTokenInput) {
+  return withRewardAccounts("cancel_dispute", input, buildCancelDispute(input));
+}
+
+async function buildCancelDispute(input: CancelDisputeInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const {
     defendant,
@@ -604,7 +625,11 @@ export type ApplyDisputeSlashInput = ApplyDisputeSlashBase &
     | ApplyDisputeSlashWithTokenSettlement
   );
 
-export async function applyDisputeSlash(input: ApplyDisputeSlashInput) {
+export async function applyDisputeSlash(input: ApplyDisputeSlashInput & RewardTokenInput) {
+  return withRewardAccounts("apply_dispute_slash", input, buildApplyDisputeSlash(input));
+}
+
+async function buildApplyDisputeSlash(input: ApplyDisputeSlashInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const settlementValues = [
     stableInput.tokenEscrowAta,
@@ -688,7 +713,11 @@ export type ResolveRejectFrozenInput = ResolveRejectFrozenAsyncInput & {
   readonly multisigSigners: readonly TransactionSigner[];
 };
 
-export async function resolveRejectFrozen(input: ResolveRejectFrozenInput) {
+export async function resolveRejectFrozen(input: ResolveRejectFrozenInput & RewardTokenInput) {
+  return withRewardAccounts("resolve_reject_frozen", input, buildResolveRejectFrozen(input));
+}
+
+async function buildResolveRejectFrozen(input: ResolveRejectFrozenInput) {
   const { generatedInput, multisigSigners: stableMultisigSigners } =
     snapshotMultisigFacadeInput(input, ["authority"]);
   const rationaleHash = snapshotFixedBytes(
@@ -729,7 +758,11 @@ export async function resolveRejectFrozen(input: ResolveRejectFrozenInput) {
  */
 export type ExpireRejectFrozenInput = ExpireRejectFrozenAsyncInput;
 
-export async function expireRejectFrozen(input: ExpireRejectFrozenInput) {
+export async function expireRejectFrozen(input: ExpireRejectFrozenInput & RewardTokenInput) {
+  return withRewardAccounts("expire_reject_frozen", input, buildExpireRejectFrozen(input));
+}
+
+async function buildExpireRejectFrozen(input: ExpireRejectFrozenInput) {
   return getExpireRejectFrozenInstructionAsync(
     canonicalizeFacadeInputSignerFields(input, ["authority"]),
   );
@@ -770,7 +803,11 @@ export type DisputeRejectionInput = Omit<
  * allowed). Nothing here ever disputes on its own: the bond is at risk, so a
  * person (or an operator policy that is off by default) must choose to.
  */
-export async function disputeRejection(input: DisputeRejectionInput) {
+export async function disputeRejection(input: DisputeRejectionInput & RewardTokenInput) {
+  return withRewardAccounts("dispute_rejection", input, buildDisputeRejection(input));
+}
+
+async function buildDisputeRejection(input: DisputeRejectionInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const { claim, creator, creatorStats, ...generatedInput } = stableInput;
   if (creator === undefined && creatorStats === undefined) {

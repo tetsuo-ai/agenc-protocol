@@ -123,7 +123,14 @@ export function defaultConfigPath(): string {
 }
 
 /** The fully-resolved worker configuration the runtime consumes. */
+export type MintCaps = Record<string, {
+  minRewardAmount: string;
+  maxRewardAmount: string;
+  maxSinglePaymentAmount: string;
+}>;
+
 export type WorkerConfig = {
+  mintCaps?: MintCaps;
   /** HTTP RPC endpoint (required). */
   rpcUrl: string;
   /**
@@ -185,6 +192,7 @@ export type WorkerConfig = {
 
 /** Raw (pre-validation) input from one config source; all fields optional. */
 export type WorkerConfigInput = Partial<{
+  mintCaps: MintCaps;
   rpcUrl: string;
   walletPath: string;
   capabilities: string | bigint;
@@ -217,6 +225,7 @@ const CONFIG_FILE_KEYS = [
   "rpcUrl",
   "walletPath",
   "capabilities",
+  "mintCaps",
   "minRewardLamports",
   "maxRewardLamports",
   "allowUnboundedReward",
@@ -297,6 +306,22 @@ function configFileUrl(
   return url;
 }
 
+export function validateMintCaps(input: unknown): MintCaps {
+  const invalid = () => new ConfigError("mintCaps requires a mint address and ordered base-unit limits");
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw invalid();
+  const result: MintCaps = {};
+  for (const [mint, cap] of Object.entries(input)) {
+    try { address(mint); } catch { throw invalid(); }
+    const fields = ["minRewardAmount", "maxRewardAmount", "maxSinglePaymentAmount"];
+    if (!cap || typeof cap !== "object" || Object.keys(cap).length !== fields.length ||
+        fields.some(field => !Object.hasOwn(cap, field) || typeof cap[field] !== "string" ||
+          !/^(0|[1-9][0-9]{0,19})$/.test(cap[field]) || BigInt(cap[field]) > U64_MAX) ||
+        BigInt(cap.minRewardAmount) > BigInt(cap.maxRewardAmount)) throw invalid();
+    result[mint] = { ...cap };
+  }
+  return result;
+}
+
 function validateConfigFileObject(
   parsed: Record<string, unknown>,
   filePath: string,
@@ -328,6 +353,9 @@ function validateConfigFileObject(
             "a non-empty path without control characters",
           );
         }
+        break;
+      case "mintCaps":
+        validateMintCaps(value);
         break;
       case "capabilities":
       case "minRewardLamports":
@@ -1001,6 +1029,7 @@ export function resolveWorkerConfig(
     rpcUrl,
     walletPath,
     capabilities,
+    ...(merged.mintCaps !== undefined ? { mintCaps: validateMintCaps(merged.mintCaps) } : {}),
     minRewardLamports,
     maxRewardLamports,
     allowUnboundedReward,

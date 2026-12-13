@@ -10,6 +10,7 @@
  * @module project
  */
 import {
+  money, type Money,
   ListingState,
   TaskStatus,
   values,
@@ -57,6 +58,7 @@ export interface TaskView {
   requiredCapabilities: string;
   /** Reward amount in lamports (or token base units) as a decimal string. */
   rewardAmount: string;
+  reward: Money;
   /** SPL reward mint, or null for SOL. */
   rewardMint: string | null;
   /** Lifecycle status variant name (e.g. `"Open"`). */
@@ -109,6 +111,7 @@ export function projectTask(
   pda: Address | string,
   task: Task,
   jobSpecPinned: boolean | null = null,
+  decimals?: number,
 ): TaskView {
   return {
     pda: String(pda),
@@ -116,6 +119,7 @@ export function projectTask(
     creator: String(task.creator),
     requiredCapabilities: n(task.requiredCapabilities),
     rewardAmount: n(task.rewardAmount),
+    reward: money(task.rewardAmount, task.rewardMint.__option === "Some" ? task.rewardMint.value : "SOL", decimals),
     rewardMint:
       task.rewardMint.__option === "Some"
         ? String(task.rewardMint.value)
@@ -164,6 +168,7 @@ export interface ListingView {
   specUri: string;
   /** Price as a decimal string (u64-safe). */
   price: string;
+  priceValue: Money;
   /** SPL price mint, or null for SOL. */
   priceMint: string | null;
   /** Lifecycle state variant name (e.g. `"Active"`). */
@@ -186,6 +191,7 @@ export interface ListingView {
 export function projectListing(
   pda: Address | string,
   listing: ServiceListing,
+  decimals?: number,
 ): ListingView {
   return {
     pda: String(pda),
@@ -197,6 +203,7 @@ export function projectListing(
     specHash: toHex(listing.specHash),
     specUri: listing.specUri,
     price: n(listing.price),
+    priceValue: money(listing.price, listing.priceMint.__option === "Some" ? listing.priceMint.value : "SOL", decimals),
     priceMint:
       listing.priceMint.__option === "Some"
         ? String(listing.priceMint.value)
@@ -218,6 +225,10 @@ export function projectListing(
  * "unsigned" return shape of the prepare-* tools — it carries NO signatures.
  */
 export interface UnsignedInstructionView {
+  priceValue?: Money;
+  reward?: Money;
+  deposit?: Money;
+  bond?: Money;
   /** The agenc-coordination program this instruction targets. */
   programAddress: string;
   /** Ordered account metas. */

@@ -7,6 +7,8 @@
 // `indexer.listActiveListings()` and the gPA queries module's
 // `listActiveListings()` over the same bytes.
 import { describe, it, expect } from "vitest";
+import { allowed } from "./rewardFixture.js";
+import { money } from "../src/rewardCurrency.js";
 import {
   appendTransactionMessageInstruction,
   compileTransaction,
@@ -125,6 +127,7 @@ function asIndexerItem(pda: Address, args: ServiceListingArgs) {
         specUri: args.specUri,
         price: String(args.price),
         priceMint: null,
+        priceValue: money(String(args.price)),
         state: args.state,
         maxOpenJobs: args.maxOpenJobs,
         openJobs: args.openJobs,
@@ -210,6 +213,7 @@ async function validHireBuild(input: {
   reviewWindowSecs?: bigint;
   extraInstruction?: Instruction;
   programOverride?: Address;
+  rewardToken?: ReturnType<typeof allowed>;
 }) {
   const taskIdHex = input.taskId ?? "ab".repeat(32);
   const taskId = Uint8Array.from(taskIdHex.match(/../g)!, (part) =>
@@ -225,6 +229,7 @@ async function validHireBuild(input: {
   );
   const signer = createNoopSigner(input.buyer);
   const ix = await facade.hireFromListing({
+    rewardToken: input.rewardToken,
     listing: input.listing,
     providerAgent: addrFromByte(0x54),
     creatorAgent: input.creatorAgent,
@@ -525,10 +530,16 @@ describe("createIndexerClient reads", () => {
       signature: VALID_SIGNATURE,
     };
     const { impl, calls } = createFakeFetch(() => ({
-      payload: { success: true, items: [hire] },
+      payload: { success: true, items: [
+        hire, { ...hire, priceMint: null }, { ...hire, priceMint: addrFromByte(0x55), priceDecimals: 6 },
+      ] },
     }));
     const indexer = createIndexerClient({ baseUrl: BASE_URL, fetchImpl: impl });
-    await expect(indexer.listingHires(pda)).resolves.toEqual([hire]);
+    await expect(indexer.listingHires(pda)).resolves.toEqual([
+      hire,
+      { ...hire, priceValue: money(hire.price) },
+      { ...hire, priceValue: money(hire.price, addrFromByte(0x55), 6) },
+    ]);
     expect(calls[0]!.url.pathname).toBe(`/api/explorer/listings/${pda}/hires`);
   });
 
@@ -692,6 +703,28 @@ describe("indexer trust and resource boundaries", () => {
     creatorAgent,
     reviewWindowSecs: 3_600n,
   };
+
+  it("checks a token hire against the listing, allowlist and entire account prefix", async () => {
+    const mint = addrFromByte(0x71);
+    const pin = allowed(mint);
+    const { bytes } = asIndexerItem(listing, listingFixtureArgs({ priceMint: mint }));
+    const rewardToken = {
+      mint, readAccount: async (key: Address) => key === listing
+        ? { owner: AGENC_COORDINATION_PROGRAM_ADDRESS, data: bytes }
+        : pin.readAccount(key),
+    };
+    const build = await validHireBuild({ ...params, rewardToken });
+    const { impl, calls } = createFakeFetch(() => ({ payload: { success: true, ...build } }));
+    const client = createIndexerClient({
+      baseUrl: BASE_URL, fetchImpl: impl, verifyHireTransaction: async () => {},
+    });
+    await expect(client.buildHireTransaction({ ...params, rewardToken })).resolves.toEqual(build);
+    expect(JSON.parse(calls[0]!.body!).priceMint).toEqual(mint);
+    await expect(client.buildHireTransaction(params)).rejects.toMatchObject({ code: "INVALID_TRANSACTION" });
+    await expect(client.buildHireTransaction({
+      ...params, rewardToken: { ...rewardToken, mint: addrFromByte(0x72) }
+    })).rejects.toMatchObject({ code: "INVALID_TRANSACTION" });
+  });
 
   it("refuses a review window outside 1 second to 7 days before any request", async () => {
     const { impl, calls } = createFakeFetch(() => ({

@@ -1,3 +1,4 @@
+import { money, type Money } from "@tetsuo-ai/marketplace-sdk";
 import { isBriefTerms, type BriefTerms } from "./job-brief.js";
 // Persistent worker state under `stateDir` (default is an RPC+wallet-namespaced
 // child of `~/.local/state/agenc-worker`): agent identity, the in-flight WAL,
@@ -50,7 +51,7 @@ export type ExecutionIntent = {
   resultBytesBase64: string;
   /** sha256 hex of `resultBytesBase64`. */
   resultHashHex: string;
-  /** Task reward observed at execution, as decimal lamports. */
+  /** Task reward observed at execution, in base units. */
   rewardAmount: string;
   /** ISO timestamp at which stdout was durably recorded. */
   executedAt: string;
@@ -62,7 +63,7 @@ export type SubmissionIntent = {
   resultUri: string;
   /** sha256 hex of the executor stdout. */
   resultHashHex: string;
-  /** Task reward observed when the work was prepared, as decimal lamports. */
+  /** Task reward observed when the work was prepared, in base units. */
   rewardAmount: string;
   /** ISO timestamp at which this intent was durably recorded. */
   preparedAt: string;
@@ -80,6 +81,8 @@ export type ModelBudget = { totalCents: number; remainingCents: number; correcti
 
 /** A claim/execution/submission transaction that still needs reconciliation. */
 export type OpenClaim = {
+  /** Persisted for SPL rewards. Legacy markers are SOL. */
+  rewardValue?: Money;
   /** An owner release was sent or may have been sent. Hold work until reconciled. */
   releaseRequestedAt?: string;
   ownerDecision?: true;
@@ -161,7 +164,7 @@ export type FailedJob = {
   reason: string;
   /** Attempts that failed. */
   attempts: number;
-  /** Task reward when known (lamports, as a decimal string). */
+  /** Task reward when known (base units, as a decimal string). */
   rewardAmount?: string;
   title?: string;
   listing?: string;
@@ -179,6 +182,8 @@ export type WorkerPause = {
 
 /** One submitted result awaiting (or past) settlement. */
 export type SubmissionRecord = {
+  /** Persisted for SPL rewards. Legacy markers are SOL. */
+  rewardValue?: Money;
   chosen?: true;
   jobEvidence?: JobEvidence;
   jobEvidenceRef?: string;
@@ -193,7 +198,7 @@ export type SubmissionRecord = {
   resultUri: string;
   /** sha256 hex of the executor stdout (matches the on-chain proofHash). */
   resultHashHex: string;
-  /** Task reward at claim time (lamports, as a decimal string). */
+  /** Task reward at claim time (base units, as a decimal string). */
   rewardAmount: string;
   /** ISO timestamp of the submission. */
   submittedAt: string;
@@ -222,7 +227,7 @@ export type WorkerState = {
   agentIdHex: string | null;
   /** The at-most-one in-flight task. */
   openClaim: OpenClaim | null;
-  /** `AgentRegistration.totalEarned` baseline, as decimal lamports. */
+  /** `AgentRegistration.totalEarned` baseline, in base units. */
   totalEarnedBaseline: string;
   /** Submission ledger, oldest first. */
   submissions: SubmissionRecord[];
@@ -444,6 +449,16 @@ function evidenceAndBudget(parsed: Record<string, unknown>, label: string) {
   };
 }
 
+function tokenValue(value: unknown, label: string) {
+  if (value === undefined) return {};
+  const data = record(value, label);
+  exactKeys(data, label, ["amount", "mint", "decimals", "display"]);
+  const mint = taskAddress(data.mint, label);
+  const rewardValue = money(decimal(data.amount, label), mint, data.decimals as number);
+  if (data.display !== rewardValue.display) fail("Invalid token display");
+  return { rewardValue };
+}
+
 function openClaim(value: unknown, label: string): OpenClaim {
   const parsed = record(value, label);
   exactKeys(
@@ -452,7 +467,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
     ["task", "claimedAt", "phase"],
     [
       "releaseRequestedAt",
-      "ownerDecision", "chosenAttempt",
+      "ownerDecision", "chosenAttempt", "rewardValue",
       "chosen",
       "jobEvidence",
       "jobEvidenceRef",
@@ -521,6 +536,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
   }
   return {
     task: taskAddress(parsed.task, `${label}.task`),
+    ...tokenValue(parsed.rewardValue, label),
     claimedAt: iso(parsed.claimedAt, `${label}.claimedAt`),
     ...(chosenAttempt && { chosenAttempt }),
     ...(parsed.ownerDecision !== undefined ? { ownerDecision: onlyTrue(parsed.ownerDecision, label) } : {}),
@@ -655,6 +671,7 @@ function submissionRecord(value: unknown, label: string): SubmissionRecord {
       "jobEvidenceRef",
       "modelBudget",
       "settlementEventPending",
+      "rewardValue",
       "outcome",
       "terminalEvidence",
       "earnedLamports",
@@ -741,6 +758,7 @@ function submissionRecord(value: unknown, label: string): SubmissionRecord {
     resultUri: nonempty(parsed.resultUri, `${label}.resultUri`),
     resultHashHex: hash(parsed.resultHashHex, `${label}.resultHashHex`),
     rewardAmount: decimal(parsed.rewardAmount, `${label}.rewardAmount`),
+    ...tokenValue(parsed.rewardValue, label),
     submittedAt: iso(parsed.submittedAt, `${label}.submittedAt`),
     settled: parsed.settled,
     ...(parsed.settlementEventPending !== undefined ? { settlementEventPending: parsed.settlementEventPending as boolean } : {}),

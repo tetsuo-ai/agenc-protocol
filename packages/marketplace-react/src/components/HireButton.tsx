@@ -17,12 +17,14 @@
  *
  * @module components/HireButton
  */
+import { createSolanaRpc } from "@solana/kit";
+import { facade } from "@tetsuo-ai/marketplace-sdk";
 import { useCallback, useRef, useState, type ReactNode } from "react";
 import { useAgencContext } from "../provider/context.js";
 import { useHire, type AnyHireInput } from "../hooks/useHire.js";
 import { useWalletSigner } from "../hooks/useWalletSigner.js";
 import type { Address } from "../types.js";
-import { formatPriceSol, tc } from "./format.js";
+import { formatListingPrice, tc } from "./format.js";
 import {
   HireCheckoutModal,
   type HireCheckoutListing,
@@ -106,18 +108,30 @@ export function HireButton({
     inFlightRef.current = true;
     try {
       const input = buildHireInput(listing);
-      const result = await hire(input);
+      const priceMint = listing.account.priceMint;
+      const mint = priceMint.__option === "Some" ? priceMint.value : undefined;
+      if (input.rewardToken && input.rewardToken.mint !== mint) throw new Error("Listing mint changed");
+      if (mint && (input.expectedPrice !== listing.account.price || input.listing !== listing.address)) {
+        throw new Error("Listing or token price changed");
+      }
+      const rpc = mint && !input.rewardToken
+        ? ctx.orchestrationRpc ?? (ctx.orchestrationRpcUrl && createSolanaRpc(ctx.orchestrationRpcUrl))
+        : null;
+      if (mint && !input.rewardToken && !rpc) throw new Error("A token hire requires an account reader");
+      const result = await hire(mint && rpc ? {
+        ...input, rewardToken: { mint, readAccount: facade.accountSnapshotReader(rpc) },
+      } : input);
       onHired?.(result.taskPda);
     } finally {
       inFlightRef.current = false;
     }
-  }, [buildHireInput, hire, listing, onHired]);
+  }, [buildHireInput, ctx.orchestrationRpc, ctx.orchestrationRpcUrl, hire, listing, onHired]);
 
   const buttonLabel =
     label ??
     (showPriceInLabel
       ? tc("components.hire.ctaPrice", {
-          price: formatPriceSol(listing.account.price),
+          price: formatListingPrice(listing.account),
         })
       : tc("components.hire.cta"));
 

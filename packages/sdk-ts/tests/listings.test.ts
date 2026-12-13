@@ -1,3 +1,4 @@
+import { allowed } from "./rewardFixture.js";
 import { runInNewContext } from "node:vm";
 import { describe, it, expect } from "vitest";
 import {
@@ -239,6 +240,7 @@ describe("listing facade async intent boundaries", () => {
       specUri: "ipfs://option-snapshot",
       price: 1n,
       priceMint,
+      rewardToken: allowed(providerAgent),
       requiredCapabilities: 0n,
       defaultDeadlineSecs: 1n,
       maxOpenJobs: 1,

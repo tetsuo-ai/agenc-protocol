@@ -1,3 +1,4 @@
+import { withRewardAccounts, type RewardTokenInput } from "./reward-token.js";
 import {
   appendTaskCreationQuota,
   snapshotTaskQuotaSurface,
@@ -200,9 +201,11 @@ function assertDisputeSafeWorkerLimit(
  * for the exact pre-referrer behavior (they default to the no-leg skip path —
  * `referrer: null`, `referrerFeeBps: 0`).
  */
-export async function createTask(
-  input: OptionalReferrer<CreateTaskAsyncInput> & TaskCreationQuotaInput,
-) {
+export async function createTask(input: OptionalReferrer<CreateTaskAsyncInput> & TaskCreationQuotaInput & RewardTokenInput) {
+  return withRewardAccounts("create_task", input, buildCreateTask(input));
+}
+
+async function buildCreateTask(input: OptionalReferrer<CreateTaskAsyncInput> & TaskCreationQuotaInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
@@ -252,6 +255,12 @@ export async function createTask(
  * path (`referrer: null`, `referrerFeeBps: 0`).
  */
 export async function createTaskHumanless(
+  input: OptionalReferrer<CreateTaskHumanlessAsyncInput> & TaskCreationQuotaInput & RewardTokenInput,
+) {
+  return withRewardAccounts("create_task_humanless", input, buildCreateTaskHumanless(input));
+}
+
+async function buildCreateTaskHumanless(
   input: OptionalReferrer<CreateTaskHumanlessAsyncInput> &
     TaskCreationQuotaInput,
 ) {
@@ -285,9 +294,11 @@ export async function createTaskHumanless(
  * Create a task that depends on a parent task. Caller supplies `parentTask`;
  * the rest of the task/escrow/config/rate-limit PDAs auto-derive.
  */
-export async function createDependentTask(
-  input: CreateDependentTaskAsyncInput & TaskCreationQuotaInput,
-) {
+export async function createDependentTask(input: CreateDependentTaskAsyncInput & TaskCreationQuotaInput & RewardTokenInput) {
+  return withRewardAccounts("create_dependent_task", input, buildCreateDependentTask(input));
+}
+
+async function buildCreateDependentTask(input: CreateDependentTaskAsyncInput & TaskCreationQuotaInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
@@ -349,7 +360,11 @@ export type ClaimTaskWithJobSpecInput = Omit<
   parentTask?: Address;
 };
 
-export async function claimTaskWithJobSpec(input: ClaimTaskWithJobSpecInput) {
+export async function claimTaskWithJobSpec(input: ClaimTaskWithJobSpecInput & RewardTokenInput) {
+  return withRewardAccounts("claim_task_with_job_spec", input, buildClaimTaskWithJobSpec(input));
+}
+
+async function buildClaimTaskWithJobSpec(input: ClaimTaskWithJobSpecInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const { jobSpecHash, moderationBlock, parentTask, ...generatedInput } =
     stableInput;
@@ -388,7 +403,11 @@ export async function claimTaskWithJobSpec(input: ClaimTaskWithJobSpecInput) {
  * Submit a worker result for a claimed task. Auto-derives claim, validation
  * config, submission, and protocol-config PDAs from `task`/`worker`.
  */
-export async function submitTaskResult(input: SubmitTaskResultAsyncInput) {
+export async function submitTaskResult(input: SubmitTaskResultAsyncInput & RewardTokenInput) {
+  return withRewardAccounts("submit_task_result", input, buildSubmitTaskResult(input));
+}
+
+async function buildSubmitTaskResult(input: SubmitTaskResultAsyncInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   return getSubmitTaskResultInstructionAsync({
     ...stableInput,
@@ -585,7 +604,11 @@ async function appendBidRejectionRemainingAccounts<
 export type AcceptTaskResultInput = AcceptTaskResultAsyncInput &
   CompletionRemainingAccounts;
 
-export async function acceptTaskResult(input: AcceptTaskResultInput) {
+export async function acceptTaskResult(input: AcceptTaskResultInput & RewardTokenInput) {
+  return withRewardAccounts("accept_task_result", input, buildAcceptTaskResult(input));
+}
+
+async function buildAcceptTaskResult(input: AcceptTaskResultInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "creator",
   ]);
@@ -673,7 +696,11 @@ export async function rejectTaskResult(input: RejectTaskResultInput) {
  * tasks that is the empty system-owned PDA, which settles with no legs, exactly
  * as before.
  */
-export async function autoAcceptTaskResult(input: AutoAcceptTaskResultInput) {
+export async function autoAcceptTaskResult(input: AutoAcceptTaskResultInput & RewardTokenInput) {
+  return withRewardAccounts("auto_accept_task_result", input, buildAutoAcceptTaskResult(input));
+}
+
+async function buildAutoAcceptTaskResult(input: AutoAcceptTaskResultInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
   ]);
@@ -748,7 +775,11 @@ function validationAcceptanceDependencyParent(
   return dependencyParent;
 }
 
-export async function validateTaskResult(input: ValidateTaskResultInput) {
+export async function validateTaskResult(input: ValidateTaskResultInput & RewardTokenInput) {
+  return withRewardAccounts("validate_task_result", input, buildValidateTaskResult(input));
+}
+
+async function buildValidateTaskResult(input: ValidateTaskResultInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "reviewer",
   ]);
@@ -897,7 +928,11 @@ export async function rejectAndFreeze(input: RejectAndFreezeInput) {
 export type CompleteTaskInput = CompleteTaskAsyncInput &
   CompletionRemainingAccounts;
 
-export async function completeTask(input: CompleteTaskInput) {
+export async function completeTask(input: CompleteTaskInput & RewardTokenInput) {
+  return withRewardAccounts("complete_task", input, buildCompleteTask(input));
+}
+
+async function buildCompleteTask(input: CompleteTaskInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
   ]);
@@ -1033,7 +1068,11 @@ function snapshotCancelTaskWorkerAccounts(
  * dependent task whose parent is not passed or does not prove Completed, which
  * goes back to the worker.
  */
-export async function cancelTask(input: CancelTaskInput) {
+export async function cancelTask(input: CancelTaskInput & RewardTokenInput) {
+  return withRewardAccounts("cancel_task", input, buildCancelTask(input));
+}
+
+async function buildCancelTask(input: CancelTaskInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
   ]);
@@ -1311,7 +1350,11 @@ function optionalAddress(value: Address | null | undefined): Address {
  * `reclaimOrphanTaskChild` is only for a destroyed historical parent and cannot
  * replace this live-parent batching flow.
  */
-export async function closeTask(input: CloseTaskInput) {
+export async function closeTask(input: CloseTaskInput & RewardTokenInput) {
+  return withRewardAccounts("close_task", input, buildCloseTask(input));
+}
+
+async function buildCloseTask(input: CloseTaskInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
   ]);
@@ -1536,7 +1579,11 @@ export type ExpireClaimInput = ExpireClaimAsyncInput & {
   bidSettlement?: ExpireClaimBidSettlement;
 };
 
-export async function expireClaim(input: ExpireClaimInput) {
+export async function expireClaim(input: ExpireClaimInput & RewardTokenInput) {
+  return withRewardAccounts("expire_claim", input, buildExpireClaim(input));
+}
+
+async function buildExpireClaim(input: ExpireClaimInput) {
   const signerStableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
   ]);
@@ -1849,9 +1896,11 @@ export async function distributeGhostShare(
  * deposit goes to the creator once the claim has expired, and back to the
  * worker before that.
  */
-export async function reclaimTerminalClaim(
-  input: ReclaimTerminalClaimAsyncInput,
-) {
+export async function reclaimTerminalClaim(input: ReclaimTerminalClaimAsyncInput & RewardTokenInput) {
+  return withRewardAccounts("reclaim_terminal_claim", input, buildReclaimTerminalClaim(input));
+}
+
+async function buildReclaimTerminalClaim(input: ReclaimTerminalClaimAsyncInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   return getReclaimTerminalClaimInstructionAsync(stableInput);
 }
@@ -1886,7 +1935,11 @@ export type ReleaseClaimInput = Omit<
  * Auto-derives the claim, submission, worker completion bond, worker record and
  * protocol config from `task`/`worker`/`authority`.
  */
-export async function releaseClaim(input: ReleaseClaimInput) {
+export async function releaseClaim(input: ReleaseClaimInput & RewardTokenInput) {
+  return withRewardAccounts("release_claim", input, buildReleaseClaim(input));
+}
+
+async function buildReleaseClaim(input: ReleaseClaimInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const { taskValidationConfig, ...generatedInput } = stableInput;
   const validation =

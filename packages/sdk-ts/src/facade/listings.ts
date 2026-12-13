@@ -1,3 +1,4 @@
+import { withRewardAccounts, type RewardTokenInput } from "./reward-token.js";
 import {
   appendTaskCreationQuota,
   snapshotTaskQuotaSurface,
@@ -135,7 +136,11 @@ function isTagStrings(
  * });
  * ```
  */
-export async function createServiceListing(input: CreateServiceListingInput) {
+export async function createServiceListing(input: CreateServiceListingInput & RewardTokenInput) {
+  return withRewardAccounts("create_service_listing", input, buildCreateServiceListing(input));
+}
+
+async function buildCreateServiceListing(input: CreateServiceListingInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const { listingId, name, category, tags, specHash, ...rest } = stableInput;
   if (typeof category === "string" && !isListingCategory(category)) {
@@ -202,7 +207,11 @@ export type UpdateServiceListingInput = Omit<
     | { specHash: null; specUri: null }
   );
 
-export async function updateServiceListing(input: UpdateServiceListingInput) {
+export async function updateServiceListing(input: UpdateServiceListingInput & RewardTokenInput) {
+  return withRewardAccounts("update_service_listing", input, buildUpdateServiceListing(input));
+}
+
+async function buildUpdateServiceListing(input: UpdateServiceListingInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const specHash = snapshotOptionalFixedBytes(
     stableInput.specHash,
@@ -440,7 +449,11 @@ export type HireFromListingInput = Omit<
  * specHash + moderator) and the REQUIRED `moderationBlock` BLOCK-floor PDA
  * from it.
  */
-export async function hireFromListing(input: HireFromListingInput) {
+export async function hireFromListing(input: HireFromListingInput & RewardTokenInput) {
+  return withRewardAccounts("hire_from_listing", input, buildHireFromListing(input));
+}
+
+async function buildHireFromListing(input: HireFromListingInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
@@ -539,9 +552,11 @@ export type HireFromListingHumanlessInput = Omit<
  * argument. `listingModeration` (v2) and the REQUIRED `moderationBlock` are
  * derived from `listingSpecHash` when given and not passed explicitly.
  */
-export async function hireFromListingHumanless(
-  input: HireFromListingHumanlessInput,
-) {
+export async function hireFromListingHumanless(input: HireFromListingHumanlessInput & RewardTokenInput) {
+  return withRewardAccounts("hire_from_listing_humanless", input, buildHireFromListingHumanless(input));
+}
+
+async function buildHireFromListingHumanless(input: HireFromListingHumanlessInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "creator",
