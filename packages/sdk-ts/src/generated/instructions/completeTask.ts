@@ -228,7 +228,6 @@ export type CompleteTaskAsyncInput<
   tokenEscrowAta?: Address<TAccountTokenEscrowAta>;
   /** Worker's token account to receive reward (optional) */
   workerTokenAccount?: Address<TAccountWorkerTokenAccount>;
-  /** Treasury's token account for protocol fees (optional, must pre-exist) */
   treasuryTokenAccount?: Address<TAccountTreasuryTokenAccount>;
   /** SPL token mint (optional, must match task.reward_mint) */
   rewardMint?: Address<TAccountRewardMint>;
@@ -530,7 +529,6 @@ export type CompleteTaskInput<
   tokenEscrowAta?: Address<TAccountTokenEscrowAta>;
   /** Worker's token account to receive reward (optional) */
   workerTokenAccount?: Address<TAccountWorkerTokenAccount>;
-  /** Treasury's token account for protocol fees (optional, must pre-exist) */
   treasuryTokenAccount?: Address<TAccountTreasuryTokenAccount>;
   /** SPL token mint (optional, must match task.reward_mint) */
   rewardMint?: Address<TAccountRewardMint>;
@@ -759,7 +757,6 @@ export type ParsedCompleteTaskInstruction<
     tokenEscrowAta?: TAccountMetas[9] | undefined;
     /** Worker's token account to receive reward (optional) */
     workerTokenAccount?: TAccountMetas[10] | undefined;
-    /** Treasury's token account for protocol fees (optional, must pre-exist) */
     treasuryTokenAccount?: TAccountMetas[11] | undefined;
     /** SPL token mint (optional, must match task.reward_mint) */
     rewardMint?: TAccountMetas[12] | undefined;

@@ -339,6 +339,10 @@ import {
   type RewardDistributedEventData,
 } from "./rewardDistributed";
 import {
+  getRewardMintUpdatedEventDecoder,
+  type RewardMintUpdatedEventData,
+} from "./rewardMintUpdated";
+import {
   getServiceListingCreatedEventDecoder,
   type ServiceListingCreatedEventData,
 } from "./serviceListingCreated";
@@ -471,6 +475,14 @@ import {
   type TerminalClaimReclaimedEventData,
 } from "./terminalClaimReclaimed";
 import {
+  getTokenCreditDeferredEventDecoder,
+  type TokenCreditDeferredEventData,
+} from "./tokenCreditDeferred";
+import {
+  getTokenCreditWithdrawnEventDecoder,
+  type TokenCreditWithdrawnEventData,
+} from "./tokenCreditWithdrawn";
+import {
   getTreasuryUpdatedEventDecoder,
   type TreasuryUpdatedEventData,
 } from "./treasuryUpdated";
@@ -570,6 +582,7 @@ export type AgencEvent =
   | { eventName: "ReputationStakeWithdrawn"; data: ReputationStakeWithdrawnEventData }
   | { eventName: "ReputationStaked"; data: ReputationStakedEventData }
   | { eventName: "RewardDistributed"; data: RewardDistributedEventData }
+  | { eventName: "RewardMintUpdated"; data: RewardMintUpdatedEventData }
   | { eventName: "ServiceListingCreated"; data: ServiceListingCreatedEventData }
   | { eventName: "ServiceListingHired"; data: ServiceListingHiredEventData }
   | { eventName: "ServiceListingStateChanged"; data: ServiceListingStateChangedEventData }
@@ -603,6 +616,8 @@ export type AgencEvent =
   | { eventName: "TaskResultValidationRecorded"; data: TaskResultValidationRecordedEventData }
   | { eventName: "TaskValidationConfigured"; data: TaskValidationConfiguredEventData }
   | { eventName: "TerminalClaimReclaimed"; data: TerminalClaimReclaimedEventData }
+  | { eventName: "TokenCreditDeferred"; data: TokenCreditDeferredEventData }
+  | { eventName: "TokenCreditWithdrawn"; data: TokenCreditWithdrawnEventData }
   | { eventName: "TreasuryUpdated"; data: TreasuryUpdatedEventData };
 
 /** The name of any agenc-coordination program event. */
@@ -1206,6 +1221,13 @@ export const AGENC_EVENT_DECODERS: {
       data: getRewardDistributedEventDecoder().decode(payload),
     }),
   },
+  "c31ae2065f4baef7": {
+    eventName: "RewardMintUpdated",
+    decode: (payload) => ({
+      eventName: "RewardMintUpdated",
+      data: getRewardMintUpdatedEventDecoder().decode(payload),
+    }),
+  },
   "d63355275ccab578": {
     eventName: "ServiceListingCreated",
     decode: (payload) => ({
@@ -1435,6 +1457,20 @@ export const AGENC_EVENT_DECODERS: {
     decode: (payload) => ({
       eventName: "TerminalClaimReclaimed",
       data: getTerminalClaimReclaimedEventDecoder().decode(payload),
+    }),
+  },
+  "6adae5d6a2df6137": {
+    eventName: "TokenCreditDeferred",
+    decode: (payload) => ({
+      eventName: "TokenCreditDeferred",
+      data: getTokenCreditDeferredEventDecoder().decode(payload),
+    }),
+  },
+  "a219484482233ac4": {
+    eventName: "TokenCreditWithdrawn",
+    decode: (payload) => ({
+      eventName: "TokenCreditWithdrawn",
+      data: getTokenCreditWithdrawnEventDecoder().decode(payload),
     }),
   },
   "50ef36a82b265591": {

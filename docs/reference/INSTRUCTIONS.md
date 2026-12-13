@@ -7,7 +7,7 @@
 
 Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0.1.0).
 
-**106 instructions**, sorted alphabetically. Accounts are listed in wire order; PDA seeds use `"literal"`, `account:<path>`, and `arg:<path>` notation.
+**108 instructions**, sorted alphabetically. Accounts are listed in wire order; PDA seeds use `"literal"`, `account:<path>`, and `arg:<path>` notation.
 
 ## Index
 
@@ -90,6 +90,7 @@ Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0
 - [`revoke_moderation_attestor`](#revoke_moderation_attestor)
 - [`set_default_trust_list`](#set_default_trust_list)
 - [`set_moderation_block`](#set_moderation_block)
+- [`set_reward_mint`](#set_reward_mint)
 - [`set_service_listing_state`](#set_service_listing_state)
 - [`set_task_job_spec`](#set_task_job_spec)
 - [`settle_dispute_claim`](#settle_dispute_claim)
@@ -117,6 +118,7 @@ Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0
 - [`validate_task_result`](#validate_task_result)
 - [`vote_proposal`](#vote_proposal)
 - [`withdraw_reputation_stake`](#withdraw_reputation_stake)
+- [`withdraw_token_credit`](#withdraw_token_credit)
 
 ## accept_bid
 
@@ -523,7 +525,7 @@ For collaborative tasks, multiple completions may be needed.
 | 9 | `system_program` |  |  |  | address `11111111111111111111111111111111` |  |
 | 10 | `token_escrow_ata` | yes |  | yes |  | Token escrow ATA holding reward tokens (optional) |
 | 11 | `worker_token_account` | yes |  | yes |  | Worker's token account to receive reward (optional) |
-| 12 | `treasury_token_account` | yes |  | yes |  | Treasury's token account for protocol fees (optional, must pre-exist) |
+| 12 | `treasury_token_account` | yes |  | yes |  |  |
 | 13 | `reward_mint` |  |  | yes |  | SPL token mint (optional, must match task.reward_mint) |
 | 14 | `token_program` |  |  | yes | address `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | SPL Token program (optional, required for token tasks) |
 | 15 | `hire_record` |  |  |  | PDA ["hire", account:task] | Hire link PDA for this task. ALWAYS required — the caller passes the derived ["hire", task] address even for non-hired tasks (where it is an empty system account). A live, program-owned record means the task was hired from a listing and its operator fee MUST be paid at settlement, so a worker CANNOT omit the account to pocket the operator's cut. Mirrors close_task's required-hire_record design (the same dodge an audit caught there). handler, and a live record is deserialized + validated there. |
@@ -2271,6 +2273,33 @@ blocked hash regardless of which CLEAN attestor the caller presents.
 | 2 | `rationale_hash` | `[u8; 32]` |
 | 3 | `rationale_uri` | `string` |
 
+## set_reward_mint
+
+Admit, update or disable a classic task reward mint by protocol multisig.
+
+### Accounts (9)
+
+| # | Account | Writable | Signer | Optional | PDA / address | Notes |
+|---|---|---|---|---|---|---|
+| 1 | `protocol_config` |  |  |  | PDA ["protocol"] |  |
+| 2 | `reward_mint` |  |  |  |  |  |
+| 3 | `entry` | yes |  |  | PDA ["reward_mint", account:reward_mint] |  |
+| 4 | `treasury` |  |  |  |  |  |
+| 5 | `treasury_token_account` | yes |  |  |  |  |
+| 6 | `authority` | yes | yes |  |  |  |
+| 7 | `system_program` |  |  |  | address `11111111111111111111111111111111` |  |
+| 8 | `token_program` |  |  |  | address `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` |  |
+| 9 | `associated_token_program` |  |  |  | address `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL` |  |
+
+### Args (4)
+
+| # | Arg | Type |
+|---|---|---|
+| 1 | `enabled` | `bool` |
+| 2 | `min_reward` | `u64` |
+| 3 | `min_deposit` | `u64` |
+| 4 | `min_bond` | `u64` |
+
 ## set_service_listing_state
 
 Pause / reactivate / retire a service listing (provider-only). Reactivating
@@ -2902,3 +2931,24 @@ Agent must have no pending disputes as defendant.
 | # | Arg | Type |
 |---|---|---|
 | 1 | `amount` | `u64` |
+
+## withdraw_token_credit
+
+Deliver a deferred credit to its canonical ATA and close drained custody.
+
+### Accounts (8)
+
+| # | Account | Writable | Signer | Optional | PDA / address | Notes |
+|---|---|---|---|---|---|---|
+| 1 | `ledger` | yes |  |  | PDA ["token_ledger", account:ledger.task (TokenLedger)] |  |
+| 2 | `escrow` |  |  |  |  |  |
+| 3 | `token_escrow_ata` | yes |  |  |  |  |
+| 4 | `reward_mint` |  |  |  |  |  |
+| 5 | `recipient` |  |  |  |  |  |
+| 6 | `recipient_token_account` | yes |  |  |  |  |
+| 7 | `creator` | yes |  |  |  |  |
+| 8 | `token_program` |  |  |  | address `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` |  |
+
+### Args (0)
+
+_None._

@@ -7,7 +7,7 @@
 
 Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0.1.0).
 
-**435 error codes**, sorted by code. Anchor custom errors start at 6000 (0x1770).
+**438 error codes**, sorted by code. Anchor custom errors start at 6000 (0x1770).
 
 | Code | Hex | Name | Message |
 |---|---|---|---|
@@ -440,9 +440,12 @@ Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0
 | 6426 | 0x191a | `ClaimDepositRecipientRequired` | The task creator account must receive the claim deposit |
 | 6427 | 0x191b | `ClaimNotReleasable` | This claim cannot be released |
 | 6428 | 0x191c | `ValidationModeClosed` | This validation mode is closed for new tasks |
-| 6429 | 0x191d | `CreatorReviewUnsupportedForTask` | Creator review needs a SOL reward and a non-bid task |
+| 6429 | 0x191d | `CreatorReviewUnsupportedForTask` | Creator review cannot be used with bid tasks |
 | 6430 | 0x191e | `TaskNotCompactable` | Task cannot be compacted yet |
 | 6431 | 0x191f | `InvalidTaskMarker` | Account is neither a Task nor a TaskMarker |
 | 6432 | 0x1920 | `ModeratorIsTaskCreator` | A task creator cannot moderate its own task |
 | 6433 | 0x1921 | `InvalidModerationRentPayer` | Moderation rent payer must be the task creator or the moderator |
 | 6434 | 0x1922 | `ModeratorIsListingProvider` | A listing provider cannot moderate its own listing |
+| 6435 | 0x1923 | `RewardMintNotAllowed` | Reward mint is missing or disabled |
+| 6436 | 0x1924 | `InvalidTokenLedger` | Token ledger does not match the task |
+| 6437 | 0x1925 | `TokenCreditUnavailable` | Token credit is unavailable |

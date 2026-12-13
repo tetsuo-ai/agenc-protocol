@@ -59,7 +59,7 @@ export type DisputeBond = {
   filer: Address;
   /** Respondent wallet. Gets the principal when the filer loses. */
   respondent: Address;
-  /** Principal held above rent. */
+  /** Principal in the task denomination. SOL sits above rent. Tokens sit in the escrow ATA. */
   amount: bigint;
   /** `DisputeBond::KIND_*`. */
   kind: number;
@@ -84,7 +84,7 @@ export type DisputeBondArgs = {
   filer: Address;
   /** Respondent wallet. Gets the principal when the filer loses. */
   respondent: Address;
-  /** Principal held above rent. */
+  /** Principal in the task denomination. SOL sits above rent. Tokens sit in the escrow ATA. */
   amount: number | bigint;
   /** `DisputeBond::KIND_*`. */
   kind: number;

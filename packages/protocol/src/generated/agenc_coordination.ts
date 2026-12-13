@@ -3247,9 +3247,6 @@ export type AgencCoordination = {
         },
         {
           "name": "treasuryTokenAccount",
-          "docs": [
-            "Treasury's token account for protocol fees (optional, must pre-exist)"
-          ],
           "writable": true,
           "optional": true
         },
@@ -15255,6 +15252,117 @@ export type AgencCoordination = {
       ]
     },
     {
+      "name": "setRewardMint",
+      "docs": [
+        "Admit, update or disable a classic task reward mint by protocol multisig."
+      ],
+      "discriminator": [
+        163,
+        98,
+        152,
+        110,
+        111,
+        9,
+        56,
+        94
+      ],
+      "accounts": [
+        {
+          "name": "protocolConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  114,
+                  111,
+                  116,
+                  111,
+                  99,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "rewardMint"
+        },
+        {
+          "name": "entry",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  119,
+                  97,
+                  114,
+                  100,
+                  95,
+                  109,
+                  105,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "rewardMint"
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury"
+        },
+        {
+          "name": "treasuryTokenAccount",
+          "writable": true
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "tokenProgram",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associatedTokenProgram",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        }
+      ],
+      "args": [
+        {
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "name": "minReward",
+          "type": "u64"
+        },
+        {
+          "name": "minDeposit",
+          "type": "u64"
+        },
+        {
+          "name": "minBond",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "setServiceListingState",
       "docs": [
         "Pause / reactivate / retire a service listing (provider-only). Reactivating",
@@ -18787,6 +18895,80 @@ export type AgencCoordination = {
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "withdrawTokenCredit",
+      "docs": [
+        "Deliver a deferred credit to its canonical ATA and close drained custody."
+      ],
+      "discriminator": [
+        222,
+        65,
+        61,
+        111,
+        146,
+        153,
+        1,
+        165
+      ],
+      "accounts": [
+        {
+          "name": "ledger",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  111,
+                  107,
+                  101,
+                  110,
+                  95,
+                  108,
+                  101,
+                  100,
+                  103,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "ledger.task",
+                "account": "tokenLedger"
+              }
+            ]
+          }
+        },
+        {
+          "name": "escrow"
+        },
+        {
+          "name": "tokenEscrowAta",
+          "writable": true
+        },
+        {
+          "name": "rewardMint"
+        },
+        {
+          "name": "recipient"
+        },
+        {
+          "name": "recipientTokenAccount",
+          "writable": true
+        },
+        {
+          "name": "creator",
+          "writable": true
+        },
+        {
+          "name": "tokenProgram",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
     }
   ],
   "accounts": [
@@ -19207,6 +19389,19 @@ export type AgencCoordination = {
       ]
     },
     {
+      "name": "rewardMint",
+      "discriminator": [
+        233,
+        63,
+        191,
+        22,
+        229,
+        91,
+        74,
+        155
+      ]
+    },
+    {
       "name": "saleReceipt",
       "discriminator": [
         114,
@@ -19425,6 +19620,19 @@ export type AgencCoordination = {
         5,
         68,
         65
+      ]
+    },
+    {
+      "name": "tokenLedger",
+      "discriminator": [
+        156,
+        247,
+        9,
+        188,
+        54,
+        108,
+        85,
+        77
       ]
     }
   ],
@@ -20509,6 +20717,19 @@ export type AgencCoordination = {
       ]
     },
     {
+      "name": "rewardMintUpdated",
+      "discriminator": [
+        195,
+        26,
+        226,
+        6,
+        95,
+        75,
+        174,
+        247
+      ]
+    },
+    {
       "name": "serviceListingCreated",
       "discriminator": [
         214,
@@ -20935,6 +21156,32 @@ export type AgencCoordination = {
         173,
         108,
         51
+      ]
+    },
+    {
+      "name": "tokenCreditDeferred",
+      "discriminator": [
+        106,
+        218,
+        229,
+        214,
+        162,
+        223,
+        97,
+        55
+      ]
+    },
+    {
+      "name": "tokenCreditWithdrawn",
+      "discriminator": [
+        162,
+        25,
+        72,
+        68,
+        130,
+        35,
+        58,
+        196
       ]
     },
     {
@@ -23100,7 +23347,7 @@ export type AgencCoordination = {
     {
       "code": 6429,
       "name": "creatorReviewUnsupportedForTask",
-      "msg": "Creator review needs a SOL reward and a non-bid task"
+      "msg": "Creator review cannot be used with bid tasks"
     },
     {
       "code": 6430,
@@ -23126,6 +23373,21 @@ export type AgencCoordination = {
       "code": 6434,
       "name": "moderatorIsListingProvider",
       "msg": "A listing provider cannot moderate its own listing"
+    },
+    {
+      "code": 6435,
+      "name": "rewardMintNotAllowed",
+      "msg": "Reward mint is missing or disabled"
+    },
+    {
+      "code": 6436,
+      "name": "invalidTokenLedger",
+      "msg": "Token ledger does not match the task"
+    },
+    {
+      "code": 6437,
+      "name": "tokenCreditUnavailable",
+      "msg": "Token credit is unavailable"
     }
   ],
   "types": [
@@ -25483,7 +25745,7 @@ export type AgencCoordination = {
           {
             "name": "amount",
             "docs": [
-              "Principal held above rent."
+              "Principal in the task denomination. SOL sits above rent. Tokens sit in the escrow ATA."
             ],
             "type": "u64"
           },
@@ -29719,6 +29981,81 @@ export type AgencCoordination = {
       }
     },
     {
+      "name": "rewardMint",
+      "docs": [
+        "Admission and denomination policy for one classic SPL mint."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "decimals",
+            "type": "u8"
+          },
+          {
+            "name": "enabled",
+            "type": "bool"
+          },
+          {
+            "name": "minReward",
+            "type": "u64"
+          },
+          {
+            "name": "minDeposit",
+            "type": "u64"
+          },
+          {
+            "name": "minBond",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rewardMintUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "decimals",
+            "type": "u8"
+          },
+          {
+            "name": "enabled",
+            "type": "bool"
+          },
+          {
+            "name": "minReward",
+            "type": "u64"
+          },
+          {
+            "name": "minDeposit",
+            "type": "u64"
+          },
+          {
+            "name": "minBond",
+            "type": "u64"
+          },
+          {
+            "name": "timestamp",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
       "name": "saleReceipt",
       "docs": [
         "Per-UNIT sale receipt — the provenance witness for one sold good.",
@@ -33202,6 +33539,125 @@ export type AgencCoordination = {
           {
             "name": "timestamp",
             "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tokenCredit",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tokenCreditDeferred",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "task",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tokenCreditWithdrawn",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "task",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tokenLedger",
+      "docs": [
+        "All principal is held in the classic ATA of the TaskEscrow address.",
+        "Outstanding deposit slots name worker agents. Credits name wallet owners."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "task",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "creator",
+            "type": "pubkey"
+          },
+          {
+            "name": "deposit",
+            "type": "u64"
+          },
+          {
+            "name": "bond",
+            "type": "u64"
+          },
+          {
+            "name": "deposits",
+            "type": {
+              "array": [
+                "pubkey",
+                4
+              ]
+            }
+          },
+          {
+            "name": "sealed",
+            "type": "bool"
+          },
+          {
+            "name": "credits",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "tokenCredit"
+                }
+              }
+            }
           }
         ]
       }
