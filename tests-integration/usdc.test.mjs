@@ -94,13 +94,15 @@ async function open(w, opts) {
   await tx(w, "configure_task_validation", w.buyerProg.methods.configureTaskValidation(1, amount(3600), 0, null)
     .accounts({ task: w.task, taskValidationConfig: w.validation, taskAttestorConfig: derive("task_attestor", w.task),
       protocolConfig: w.protocolPda, hireRecord: w.hireRecord, creator: w.creator, systemProgram }), w.buyer);
-  await publish(w, w.task, w.jobHash);
+  const { moderation, publication } = await publish(w, w.task, w.jobHash);
+  measure(w, "record_task_moderation", moderation);
+  measure(w, "set_task_job_spec", publication);
 }
 
 function claim(w, { source, expected } = {}) {
   const prefix = w.mint ? claimPrefix(w.mint, w.task, w.workerAuthority) : [];
   if (source) prefix[5] = rw(source);
-  return tx(w, "claim_task_with_job_spec", w.providerProg.methods.claimTaskWithJobSpec()
+  return tx(w, w.listing ? "claim_hire" : "claim_task_with_job_spec", w.providerProg.methods.claimTaskWithJobSpec()
     .accounts({ task: w.task, taskJobSpec: w.taskJobSpec, hireRecord: w.hireRecord, legacyListing: null,
       moderationBlock: moderationBlockPda(w.jobHash)[0], claim: w.claim, protocolConfig: w.protocolPda,
       worker: w.providerAgent, authority: w.workerAuthority, systemProgram, workerStats: agentStatsPda(w.providerAgent) }),
@@ -141,12 +143,14 @@ async function close(w) {
   assert.equal(w.svm.getAccount(w.task).data.length, 56);
 }
 
-function cancel(w) {
-  return tx(w, "cancel_task", w.buyerProg.methods.cancelTask().accounts({ task: w.task, escrow: w.escrow,
+function cancel(w, live = false) {
+  return tx(w, live ? "cancel_task_no_show" : "cancel_task", w.buyerProg.methods.cancelTask().accounts({ task: w.task, escrow: w.escrow,
     authority: w.creator, protocolConfig: w.protocolPda, systemProgram, tokenEscrowAta: w.V, creatorTokenAccount: w.B,
     rewardMint: w.mint, tokenProgram: w.mint && P, creatorCompletionBond: w.creatorBond,
     workerCompletionBond: w.workerBond, workerBondAuthority: w.workerAuthority,
-    creatorAgent: null, agentStats: null, treasury: null, creatorStats: creatorStatsPda(w.creator) }), w.buyer, [rw(w.L)]);
+    creatorAgent: null, agentStats: null, treasury: null, creatorStats: creatorStatsPda(w.creator) }), w.buyer,
+    live ? [rw(w.L), rw(w.W)] : [rw(w.L)], null,
+    live ? [rw(w.claim), rw(w.providerAgent), rw(w.workerAuthority)] : []);
 }
 
 function reject(w) {
@@ -173,7 +177,8 @@ async function adjudicate(w, ruling, filed = true) {
       w.crank, prefix);
   }
   const approvals = await configureTestMultisig(w);
-  return tx(w, ruling ? "resolve_reject_frozen_worker" : "resolve_reject_frozen_buyer",
+  const label = ruling ? "resolve_reject_frozen_worker" : "resolve_reject_frozen_buyer";
+  return tx(w, w.listing ? label + "_with_fees" : label,
     makeProgram(w.admin).methods.resolveRejectFrozen(ruling, arr(id32()), "agenc://ruling/1")
       .accounts({ ...accounts, authority: w.admin.publicKey }), approvals.approvers, prefix, null, approvals.remainingAccounts);
 }
@@ -377,7 +382,7 @@ test("admission requires a threshold, a classic mint and a genuine enabled entry
   await create(w, { reward: 999_999, expected: "RewardTooSmall" });
   await create(w, { mint: await makeMint(w), expected: "InvalidTokenMint" });
   await create(w, { vault: w.W, expected: "InvalidTokenEscrow" });
-  await govern(w, w.mint, { enabled: false });
+  measure(w, "disable_reward_mint", await govern(w, w.mint, { enabled: false }));
   await create(w, { expected: "RewardMintNotAllowed" });
   assert.equal(bal(w, w.B), BigInt(units));
   assert.ok(isClosed(w.svm, w.task) && isClosed(w.svm, w.L));
@@ -386,8 +391,8 @@ test("admission requires a threshold, a classic mint and a genuine enabled entry
 test("updated floors and removal leave existing deposits, bonds and payouts intact", async () => {
   const w = await world();
   await open(w);
-  await govern(w, w.mint, { floors: [10_000_000, 900_000, 950_000] });
-  await govern(w, w.mint, { enabled: false });
+  measure(w, "update_reward_mint", await govern(w, w.mint, { floors: [10_000_000, 900_000, 950_000] }));
+  measure(w, "disable_reward_mint", await govern(w, w.mint, { enabled: false }));
   await claim(w);
   assert.equal(bal(w, w.W), starting - deposit);
   await submit(w);
@@ -401,7 +406,7 @@ test("updated floors and removal leave existing deposits, bonds and payouts inta
 test("a removed listing mint cannot fund another hire", async () => {
   const w = await world({ listed: true });
   await listing(w);
-  await govern(w, w.mint, { enabled: false });
+  measure(w, "disable_reward_mint", await govern(w, w.mint, { enabled: false }));
   await hire(w, "RewardMintNotAllowed");
   assert.equal(bal(w, w.B), BigInt(units));
 });
@@ -533,9 +538,11 @@ for (const token of [true, false]) {
     await update(w.reward * 2);
     assert.equal(Number(decode(w.svm, "ServiceListing", w.listing).price), w.reward * 2);
     if (token) {
-      await govern(w, w.mint, { enabled: false });
+      measure(w, "disable_reward_mint", await govern(w, w.mint, { enabled: false }));
       await update(w.reward, "RewardMintNotAllowed");
     }
+    await tx(w, "set_service_listing_state", w.providerProg.methods.setServiceListingState(1)
+      .accounts({ listing: w.listing, protocolConfig: w.protocolPda, authority: w.workerAuthority }), w.provider);
   });
 
   for (const [outcome, resolution] of [["cancel", 0], ["expire", 0], ["refund", 0], ["complete", 1],
@@ -689,3 +696,132 @@ for (const token of [true, false]) {
     });
   }
 }
+
+function release(w, label) {
+  return tx(w, label, w.providerProg.methods.releaseClaim().accounts({ ...review(w),
+    worker: w.providerAgent, systemProgram, workerCompletionBond: w.workerBond, creator: w.creator,
+    workerStats: agentStatsPda(w.providerAgent), authority: w.workerAuthority }),
+    w.provider, [...w.F, rw(w.B), rw(w.W)]);
+}
+
+for (const token of [true, false]) {
+  const rail = token ? "USDC" : "SOL";
+
+  test(rail + " post-deadline cancel settles a live no-show", async () => {
+    const w = await world({ token });
+    await open(w);
+    await claim(w);
+    warpSeconds(w.svm, 700000);
+    await cancel(w, true);
+    assert.ok(isClosed(w.svm, w.claim));
+    if (token) {
+      assert.equal(bal(w, w.B), BigInt(units) + deposit);
+      assert.equal(bal(w, w.W), starting - deposit);
+      assert.ok(isClosed(w.svm, w.V) && isClosed(w.svm, w.L));
+    }
+  });
+
+  test(rail + " late release pays buyer", async () => {
+    const w = await world({ token });
+    await open(w);
+    await claim(w);
+    warpSeconds(w.svm, 3601);
+    await release(w, "release_claim_late");
+    assert.ok(isClosed(w.svm, w.claim));
+    if (token) {
+      assert.equal(bal(w, w.B), deposit);
+      assert.equal(bal(w, w.W), starting - deposit);
+    }
+  });
+
+  test(rail + " collaborative rejection releases claim without paying twice", async () => {
+    const w = await world({ token });
+    await open(w, { workers: 2 });
+    await claim(w);
+    await submit(w);
+    await tx(w, "reject_task_result", w.buyerProg.methods.rejectTaskResult(arr(id32()))
+      .accounts({ ...review(w), worker: w.providerAgent, creator: w.creator, workerAuthority: w.workerAuthority,
+        agentStats: agentStatsPda(w.providerAgent), systemProgram, workerCompletionBond: w.workerBond,
+        creatorStats: creatorStatsPda(w.creator) }), w.buyer);
+    assert.ok(isClosed(w.svm, w.claim));
+    if (token) {
+      assert.equal(bal(w, w.W), starting);
+      assert.equal(bal(w, w.V), BigInt(units));
+    }
+  });
+
+  test(rail + " worker ruling on a service hire includes both marketplace fees", async () => {
+    const w = await world({ token, listed: true });
+    await listing(w);
+    await hire(w);
+    await publish(w, w.task, w.jobHash);
+    await claim(w);
+    await submit(w);
+    await reject(w);
+    await challenge(w);
+    if (token) freeze(w, w.mint, w.B);
+    await adjudicate(w, true);
+    if (token) {
+      assert.equal(bal(w, w.fees[0].pubkey), 20_000n);
+      assert.equal(bal(w, w.fees[1].pubkey), 10_000n);
+      paid(w, 30_000n);
+    }
+  });
+}
+
+test("a repeat claimant preserves prior credits through ledger growth and cancellation", async () => {
+  const w = await world();
+  await open(w);
+  await claim(w);
+  const oldSize = w.svm.getAccount(w.L).data.length;
+  freeze(w, w.mint, w.W);
+  await release(w, "release_claim_deferred");
+  freeze(w, w.mint, w.W, false);
+  await claim(w);
+  assert.equal(w.svm.getAccount(w.L).data.length, oldSize + 40);
+  freeze(w, w.mint, w.W);
+  await release(w, "release_claim_deferred");
+  await cancel(w);
+  assert.equal(bal(w, w.B), BigInt(units));
+  assert.equal(bal(w, w.V), deposit * 2n);
+  freeze(w, w.mint, w.W, false);
+  await withdraw(w, w.workerAuthority);
+  assert.equal(bal(w, w.W), starting);
+  assert.ok(isClosed(w.svm, w.V) && isClosed(w.svm, w.L));
+});
+
+test("frozen buyer receives a later credit without delaying the worker's split payout", async () => {
+  const w = await directTask(true);
+  await file(w, 2);
+  freeze(w, w.mint, w.B);
+  const resolverAssignment = await seatTestAuthorityResolver(w);
+  await tx(w, "resolve_dispute_split_deferred", makeProgram(w.admin).methods
+    .resolveDispute(true, arr(id32()), "agenc://ruling/1")
+    .accounts({ ...disputeAccounts(w), authority: w.admin.publicKey, resolverAssignment,
+      agentStats: agentStatsPda(w.providerAgent), treasuryTokenAccount: null, bondTreasury: w.admin.publicKey }),
+    w.admin, [rw(w.L)]);
+  assert.equal(bal(w, w.W), starting + 1_000_000n);
+  assert.equal(bal(w, w.B), 0n);
+  assert.equal(bal(w, w.V), 1_000_000n + bond);
+  freeze(w, w.mint, w.B, false);
+  await withdraw(w, w.creator);
+  assert.equal(bal(w, w.B), 1_000_000n + bond);
+  assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+});
+
+test("above both floors the deposit and rejection bond are each ten percent", async () => {
+  const w = await world();
+  const amountDue = 900_000n;
+  fund(w, w.mint, w.buyer, 7_000_000);
+  await open(w, { reward: 9_000_000 });
+  await claim(w);
+  assert.equal(bal(w, w.W), starting - amountDue);
+  await submit(w);
+  assert.equal(bal(w, w.W), starting);
+  await reject(w);
+  await challenge(w);
+  assert.equal(bal(w, w.W), starting - amountDue);
+  await adjudicate(w, false);
+  assert.equal(bal(w, w.B), 9_000_000n + amountDue);
+  assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+});

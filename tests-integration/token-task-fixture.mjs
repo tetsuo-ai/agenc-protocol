@@ -74,12 +74,13 @@ export async function publish(w, task, jobHash = id32()) {
   const taskModeration = taskModV2Pda(task, jobHash, w.modAuth.publicKey)[0];
   const taskJobSpec = derive("task_job_spec", task);
   const common = { moderationConfig: w.modCfg, task, taskModeration, moderationAttestor: null, systemProgram: SystemProgram.programId };
-  expectOk(send(w.svm, await makeProgram(w.modAuth).methods
+  const moderation = expectOk(send(w.svm, await makeProgram(w.modAuth).methods
     .recordTaskModeration(arr(jobHash), 0, 0, amount(0), arr(id32()), arr(id32()), amount(0))
     .accounts({ ...common, moderator: w.modAuth.publicKey, rentPayer: w.modAuth.publicKey })
     .instruction(), [w.modAuth]), "moderate task");
-  expectOk(send(w.svm, await w.buyerProg.methods
+  const publication = expectOk(send(w.svm, await w.buyerProg.methods
     .setTaskJobSpec(arr(jobHash), "agenc://job-spec/sha256/usdc", w.modAuth.publicKey)
     .accounts({ ...common, protocolConfig: w.protocolPda, moderationBlock: moderationBlockPda(jobHash)[0],
       taskJobSpec, creator: w.buyer.publicKey }).instruction(), [w.buyer]), "publish task");
+  return { moderation, publication };
 }
