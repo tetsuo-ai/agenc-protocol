@@ -635,7 +635,9 @@ pub mod agenc_coordination {
     /// Revision 9: the bond principal goes to the respondent, its rent back to
     /// the filer.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn cancel_dispute(ctx: Context<CancelDispute>) -> Result<()> {
+    pub fn cancel_dispute<'info>(
+        ctx: Context<'_, '_, '_, 'info, CancelDispute<'info>>,
+    ) -> Result<()> {
         instructions::cancel_dispute::handler(ctx)
     }
 
@@ -1483,8 +1485,8 @@ pub mod agenc_coordination {
     /// window by posting a bond (10% of the price, at least 0.01 SOL). The
     /// multisig then has the ruling window to rule. Exit path (works while paused).
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn dispute_rejection(
-        ctx: Context<DisputeRejection>,
+    pub fn dispute_rejection<'info>(
+        ctx: Context<'_, '_, '_, 'info, DisputeRejection<'info>>,
         evidence_hash: [u8; 32],
         evidence_uri: String,
     ) -> Result<()> {
@@ -1502,8 +1504,8 @@ pub mod agenc_coordination {
     /// `sha256("global:resolve_reject_frozen_v2")[0..8]` makes old clients fail loudly.
     #[cfg(not(feature = "mainnet-canary"))]
     #[instruction(discriminator = [64, 51, 69, 144, 38, 227, 148, 59])]
-    pub fn resolve_reject_frozen(
-        ctx: Context<ResolveRejectFrozen>,
+    pub fn resolve_reject_frozen<'info>(
+        ctx: Context<'_, '_, '_, 'info, ResolveRejectFrozen<'info>>,
         approve_completion: bool,
         rationale_hash: [u8; 32],
         rationale_uri: String,
@@ -1522,7 +1524,9 @@ pub mod agenc_coordination {
     /// if disputed and not ruled, after the ruling window (the bond goes back to
     /// the worker). Exit path.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn expire_reject_frozen(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
+    pub fn expire_reject_frozen<'info>(
+        ctx: Context<'_, '_, '_, 'info, ExpireRejectFrozen<'info>>,
+    ) -> Result<()> {
         instructions::reject_frozen_exits::expire_handler(ctx)
     }
 

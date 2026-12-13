@@ -1416,6 +1416,7 @@ pub fn handler<'info>(
             (&worker_info, &creator_info)
         };
         settle_dispute_bond(
+            None,
             &ctx.accounts.dispute_bond.to_account_info(),
             &dispute.key(),
             &task_key,

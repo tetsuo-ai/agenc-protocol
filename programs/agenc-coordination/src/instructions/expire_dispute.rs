@@ -636,6 +636,7 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
             (&worker_wallet_info, &creator_info)
         };
         settle_dispute_bond(
+            None,
             &ctx.accounts.dispute_bond.to_account_info(),
             &dispute.key(),
             &task_key,

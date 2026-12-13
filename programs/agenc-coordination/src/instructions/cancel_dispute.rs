@@ -94,7 +94,7 @@ pub struct CancelDispute<'info> {
     pub system_program: Program<'info, System>,
 }
 
-pub fn handler(ctx: Context<CancelDispute>) -> Result<()> {
+pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CancelDispute<'info>>) -> Result<()> {
     require!(
         ctx.accounts.authority.is_signer,
         CoordinationError::UnauthorizedResolver
@@ -123,6 +123,11 @@ pub fn handler(ctx: Context<CancelDispute>) -> Result<()> {
     )?;
     let dispute = &mut ctx.accounts.dispute;
     let task = &mut ctx.accounts.task;
+    use super::token_custody::{split_prefix, Funds};
+    let (prefix, remaining) = split_prefix(
+        ctx.remaining_accounts,
+        if task.reward_mint.is_some() { 7 } else { 0 },
+    )?;
     let clock = Clock::get()?;
 
     // Fail closed on retired voter-era/corrupt state. Historical disputes keep
@@ -158,8 +163,7 @@ pub fn handler(ctx: Context<CancelDispute>) -> Result<()> {
         let legacy_pending_submissions = if is_manual_validation_task(task)
             && task.task_schema() < Task::TASK_SCHEMA_CONTEST_AWARE
         {
-            let config_info = ctx
-                .remaining_accounts
+            let config_info = remaining
                 .get(1)
                 .ok_or(CoordinationError::TaskValidationConfigRequired)?;
             validate_account_owner(config_info)?;
@@ -191,8 +195,7 @@ pub fn handler(ctx: Context<CancelDispute>) -> Result<()> {
                 .unix_timestamp
                 .saturating_sub(dispute.created_at)
                 .min(i64::from(u32::MAX));
-            let config_info = ctx
-                .remaining_accounts
+            let config_info = remaining
                 .get(1)
                 .ok_or(CoordinationError::TaskValidationConfigRequired)?;
             require!(
@@ -218,10 +221,10 @@ pub fn handler(ctx: Context<CancelDispute>) -> Result<()> {
     // remaining_accounts: [0] = dispute.defendant (required); [1] = TaskValidationConfig
     // (writable; required for PendingValidation restoration and schema-0 manual review).
     require!(
-        ctx.remaining_accounts.len() == 1 || ctx.remaining_accounts.len() == 2,
+        remaining.len() == 1 || remaining.len() == 2,
         CoordinationError::InvalidInput
     );
-    let defendant_info = &ctx.remaining_accounts[0];
+    let defendant_info = &remaining[0];
     validate_account_owner(defendant_info)?;
     require!(defendant_info.is_writable, CoordinationError::InvalidInput);
     require!(
@@ -239,7 +242,20 @@ pub fn handler(ctx: Context<CancelDispute>) -> Result<()> {
 
     // Revision 9 (B): the filer withdrew, so the bond principal goes to the
     // respondent and its rent back to the filer (the signing initiator).
+    drop(defendant_data);
+    let mut funds = if task.reward_mint.is_some() {
+        Some(Funds::from_prefix(task, prefix)?)
+    } else {
+        None
+    };
     settle_dispute_bond(
+        funds
+            .as_deref_mut()
+            .map(|funds| super::dispute_bond_helpers::BondTokens {
+                funds,
+                buyer: &prefix[5],
+                worker: &prefix[6],
+            }),
         &ctx.accounts.dispute_bond.to_account_info(),
         &dispute.key(),
         &task.key(),

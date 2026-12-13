@@ -21,7 +21,7 @@ use crate::errors::CoordinationError;
 use crate::events::{CreatorTrackRecordUpdated, RejectionDisputed};
 use crate::instructions::constants::{FREEZE_KIND_DISPUTABLE, REJECT_RULING_WINDOW_SECS};
 use crate::instructions::creator_stats_helpers::{bump_creator_counter, CreatorCounter};
-use crate::instructions::dispute_bond_helpers::dispute_bond_for_task;
+use crate::instructions::dispute_bond_helpers::post_dispute_bond;
 use crate::instructions::reject_frozen_exits::rejection_dispute_window_open;
 use crate::state::{
     AgentRegistration, AgentStatus, CreatorStats, DisputeBond, ProtocolConfig, SubmissionStatus,
@@ -29,7 +29,6 @@ use crate::state::{
 };
 use crate::utils::version::check_version_compatible_for_exit;
 use anchor_lang::prelude::*;
-use anchor_lang::system_program::{transfer, Transfer};
 
 /// Maximum byte length of the dispute's evidence pointer (same as a task dispute).
 pub const MAX_REJECTION_EVIDENCE_URI_LEN: usize = 256;
@@ -97,8 +96,8 @@ pub struct DisputeRejection<'info> {
     pub system_program: Program<'info, System>,
 }
 
-pub fn handler(
-    ctx: Context<DisputeRejection>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, DisputeRejection<'info>>,
     evidence_hash: [u8; HASH_SIZE],
     evidence_uri: String,
 ) -> Result<()> {
@@ -140,23 +139,19 @@ pub fn handler(
 
     let task_key = ctx.accounts.task.key();
     let respondent = ctx.accounts.task.creator;
-    let amount = dispute_bond_for_task(ctx.accounts.task.as_ref())?;
+
     let ruling_deadline = now
         .checked_add(REJECT_RULING_WINDOW_SECS)
         .ok_or(CoordinationError::ArithmeticOverflow)?;
 
     // The principal sits on the bond account above its rent.
-    transfer(
-        CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: ctx.accounts.authority.to_account_info(),
-                to: ctx.accounts.dispute_bond.to_account_info(),
-            },
-        ),
-        amount,
+    let amount = post_dispute_bond(
+        &ctx.accounts.task,
+        &ctx.accounts.dispute_bond.to_account_info(),
+        &ctx.accounts.authority,
+        &ctx.accounts.system_program,
+        ctx.remaining_accounts,
     )?;
-
     let filer = ctx.accounts.authority.key();
     let bond = ctx.accounts.dispute_bond.as_mut();
     bond.subject = task_key;
