@@ -941,6 +941,7 @@ export class AgencWallet {
   readonly #now: () => number;
   readonly #log: (line: string) => void;
   #balances: BalanceSnapshot | null = null;
+  #balanceRevision = 0;
   /**
    * Deliveries of this wallet's agents that a buyer turned down, by task:
    * when their review time ends, and when collecting was last tried. Review
@@ -1384,26 +1385,31 @@ export class AgencWallet {
     return reading;
   }
 
+  #keepBalances(wallets: { id: string }[], amounts: bigint[]): BalanceSnapshot {
+    // A read that began before an agent was made does not cover it, and may
+    // end after one that did: what it did not read keeps its last figure,
+    // so a new agent is never taken for one whose balance was never read.
+    const values = new Map<string, bigint>(this.#balances?.values ?? []);
+    wallets.forEach((wallet, index) => values.set(wallet.id, amounts[index]!));
+    this.#balances = { at: this.#now(), values, offline: false };
+    // Remembered across restarts, so a busy network never shows an agent
+    // with nothing when it has money.
+    const known = this.#store.state.lastSeenLamports ?? {};
+    if ([...values].some(([id, lamports]) => known[id] !== lamports.toString())) {
+      this.#store.update((draft) => {
+        draft.lastSeenLamports = Object.fromEntries(
+          [...values].map(([id, lamports]) => [id, lamports.toString()]),
+        );
+      });
+    }
+    return this.#balances;
+  }
+
   async #readBalancesNow(): Promise<BalanceSnapshot> {
     const wallets = this.#walletIds();
     try {
       const amounts = await this.#chain.getBalances(wallets.map((wallet) => wallet.address));
-      // A read that began before an agent was made does not cover it, and may
-      // end after one that did: what it did not read keeps its last figure,
-      // so a new agent is never taken for one whose balance was never read.
-      const values = new Map<string, bigint>(this.#balances?.values ?? []);
-      wallets.forEach((wallet, index) => values.set(wallet.id, amounts[index]!));
-      this.#balances = { at: this.#now(), values, offline: false };
-      // Remembered across restarts, so a busy network never shows an agent
-      // with nothing when it has money.
-      const known = this.#store.state.lastSeenLamports ?? {};
-      if ([...values].some(([id, lamports]) => known[id] !== lamports.toString())) {
-        this.#store.update((draft) => {
-          draft.lastSeenLamports = Object.fromEntries(
-            [...values].map(([id, lamports]) => [id, lamports.toString()]),
-          );
-        });
-      }
+      return this.#keepBalances(wallets, amounts);
     } catch (error) {
       this.#log(`balances unavailable: ${describeError(error)}`);
       // The last figures seen: from this run, else from the journal.
@@ -1500,6 +1506,7 @@ export class AgencWallet {
   }
 
   #dropBalances(): void {
+    this.#balanceRevision++;
     // The next pass reads the balances, whatever its pace.
     this.#balanceReadDue = true;
     this.#registrations.clear();
@@ -10203,11 +10210,25 @@ export class AgencWallet {
     const onClock = this.#estimatedClock() ? undefined : (seconds: number) => {
       this.#lastChainClock = { seconds, readAt: this.#now() };
     };
+    const wallets = this.#walletIds();
+    const revision = this.#balanceRevision;
+    const before = this.#balances;
+    let shared: BalanceSnapshot | undefined;
+    const panel = this.#polls.settings.visible && this.#polls.settings.looking;
+    const balances = !this.#polls.backingOff() && (!only || panel) ? {
+      addresses: wallets.map(wallet => wallet.address),
+      accept: (amounts: bigint[]) => {
+        // A send, a new agent or a newer overview supersedes this read.
+        if (revision !== this.#balanceRevision || before !== this.#balances || this.#balancesReading) return;
+        shared = this.#keepBalances(wallets, amounts);
+        if (this.#historySeen?.key !== balanceKey(shared)) this.#balanceReadDue = true;
+      },
+    } : undefined;
     const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => ({
       task: job.task as Address, provider: this.#provider(job),
       frozen: job.chainStatus === "reject_frozen",
       checkRecord: job.chainStatus === "pending_validation" && job.providerRecorded !== true,
-    })), onClock, registrations));
+    })), onClock, registrations, balances));
     let clock: Promise<TrackingClock> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
       const estimate = this.#estimatedClock();
@@ -10245,7 +10266,8 @@ export class AgencWallet {
     await this.#watchFrozenWork().catch((error) => {
       this.#log(`turned-down work check: ${describeError(error)}`);
     });
-    await this.#noticeDepositsIfChanged(open.every(job => this.#awaitsDeliveryLook(job)) && this.#frozenWork.size === 0 && !this.#timeCritical()).catch((error) => {
+    const quiet = open.every(job => this.#awaitsDeliveryLook(job)) && this.#frozenWork.size === 0 && !this.#timeCritical();
+    await this.#noticeDepositsIfChanged(quiet, shared).catch((error) => {
       this.#log(`deposit check: ${describeError(error)}`);
     });
     await this.#refill().catch((error) => {
@@ -10300,7 +10322,7 @@ export class AgencWallet {
    * least every `historyRecheckMs` (30 minutes or six history intervals). Money cannot arrive without changing a
    * balance, so nothing is missed: only an idle wallet stops asking.
    */
-  async #noticeDepositsIfChanged(quiet = false): Promise<void> {
+  async #noticeDepositsIfChanged(quiet = false, shared?: BalanceSnapshot): Promise<void> {
     const now = this.#now();
     // A pass with no open work reads the balances every 30 minutes (0.1.30). Any move of money here, a deposit, a fresh
     // overview that saw a different figure, a worker's state notice, a new agent, or a read that failed makes the next pass read.
@@ -10309,7 +10331,7 @@ export class AgencWallet {
     if (quiet && !this.#balanceReadDue && last !== null && last.wallets === wallets && now >= last.at && now - last.at < IDLE_BALANCE_PASS_MS &&
         this.#balances?.offline === false && !this.#historyUnfinished()) return;
     this.#balanceReadDue = false;
-    const balances = await this.#readBalances(true);
+    const balances = shared && this.#balances === shared ? shared : await this.#readBalances(true);
     this.#balancePass = balances.offline ? null : { at: now, wallets };
     const key = balanceKey(balances);
     const seen = this.#historySeen;

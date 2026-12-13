@@ -970,7 +970,8 @@ const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
  */
 export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
   task: Address; provider: Address | null; frozen?: boolean; checkRecord?: boolean;
-}>, onClock?: (seconds: number) => void, registrations?: ReadonlyMap<Address, RawAccount>) {
+}>, onClock?: (seconds: number) => void, registrations?: ReadonlyMap<Address, RawAccount>,
+  balances?: { addresses: Address[]; accept: (values: bigint[]) => void }) {
   const groups = await Promise.all(jobs.map(async ({ task, provider, frozen = true, checkRecord }) => {
     if (provider === null) return [task];
     const [claim] = await findClaimPda({ task, bidder: provider });
@@ -994,6 +995,10 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
   // The endpoint takes at most 100 keys in one batch: a full first call keeps the clock for its own read.
   const withClock = onClock !== undefined && calls.length > 0 && calls[0]!.length < 100;
   if (withClock) calls[0]!.push(CLOCK_SYSVAR_KEY);
+  // Only piggyback balances if the entire set fits. Never split a job or
+  // make an additional call for a panel read.
+  const balanceIndex = balances ? calls.findIndex(keys => keys.length + balances.addresses.length <= 100) : -1;
+  if (balances && balanceIndex >= 0) calls[balanceIndex]!.push(...balances.addresses);
   // The clock is handed on when the call that carried it answers, not when the last call does: a later call that waits
   // in the limiter's queue would otherwise stamp an old clock as new.
   const readers = await Promise.all(calls.map(async (keys, index) => {
@@ -1002,6 +1007,12 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
       // A failed batch has no clock sample.
       const clock = await reader(CLOCK_SYSVAR_KEY).catch(() => null);
       if (clock !== null && clock.data.length >= 40) onClock!(Number(Buffer.from(clock.data).readBigInt64LE(32)));
+    }
+    if (balances && index === balanceIndex && reader) {
+      const rows = await Promise.all(balances.addresses.map(reader)).catch(() => null);
+      if (rows && rows.every(row => row === null || typeof row.lamports === "bigint")) {
+        balances.accept(rows.map(row => row?.lamports ?? 0n));
+      }
     }
     return reader;
   }));
