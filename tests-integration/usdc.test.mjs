@@ -35,7 +35,7 @@ async function tx(w, label, builder, payer, prefix = [], expected = null, owners
   const ix = await builder.remainingAccounts([...(w.mint ? prefix : []), ...owners]).instruction();
   w.svm.expireBlockhash();
   // PDA bumps and the number of SPL legs vary. Leave room for costly rulings and hires.
-  const ixs = w.mint && /^(resolve_|expire_dispute|hire_from_)/.test(label)
+  const ixs = w.mint && /^(resolve_|expire_dispute|hire_from_|accept_with_fees)/.test(label)
     ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), ix] : [ix];
   const result = sendMany(w.svm, ixs, Array.isArray(payer) ? payer : [payer]);
   if (expected) return expectFail(result, expected, label);

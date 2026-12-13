@@ -162,7 +162,8 @@ token custody has closed and the claim rent can still be returned.
 
 Simulate with the intended metas. Leave room for address derivations,
 ATA creation and multiple SPL transfers. The paired LiteSVM tests set
-350000 CU on token hires, dispute rulings and general dispute expiry.
+350000 CU on token hires, acceptance with marketplace fees, dispute
+rulings and general dispute expiry.
 The remaining test transactions use the default limit. Measured consumption varies with the accounts. See the job report for paired results.
 
 The signed legacy packet limit is 1232 bytes. A worker ruling with the short
@@ -175,5 +176,7 @@ size. Use versioned transactions with lookup tables for larger rulings,
 additional signers, priority fees or longer URIs.
 
 Revision 9 is 2183448 bytes. Capacity from supplied headroom is 2303608 bytes.
-Extend before upgrade if the release binary exceeds this capacity.
+The supplied Agave 3.0.13 check:stack build measures 2576280 bytes. This
+binary requires a minimum extension of 272672 bytes. Recheck the selected
+release binary with the pinned Agave 4.1.0 toolchain before deployment.
 No network operation is part of this job.
