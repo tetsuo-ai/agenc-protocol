@@ -74,19 +74,19 @@ async function world({ token = true, enable = true, listed = false, bare = false
   return w;
 }
 
-function create(w, { policy, reward = w.reward, mint = w.mint, vault = w.V, expected } = {}) {
+function create(w, { policy, reward = w.reward, mint = w.mint, vault = w.V, expected, workers = 1 } = {}) {
   const now = Number(w.svm.getClock().unixTimestamp);
   return tx(w, "create_task", w.buyerProg.methods
-    .createTask(arr(w.taskId), amount(1), blank(64, 3), amount(reward), 1, amount(now + 604800),
-      0, null, 0, w.mint, null, 0)
+    .createTask(arr(w.taskId), amount(1), blank(64, 3), amount(reward), workers, amount(now + 604800),
+      workers === 1 ? 0 : 1, null, 0, w.mint, null, 0)
     .accounts({ task: w.task, escrow: w.escrow, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
       authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram,
       rewardMint: mint, creatorTokenAccount: w.B, tokenEscrowAta: vault, tokenProgram: mint && P,
       associatedTokenProgram: mint && X }), w.buyer, mint ? [ro(policy ?? entry(w.mint)), rw(w.L)] : [], expected);
 }
 
-async function open(w) {
-  await create(w);
+async function open(w, opts) {
+  await create(w, opts);
   await tx(w, "configure_task_validation", w.buyerProg.methods.configureTaskValidation(1, amount(3600), 0, null)
     .accounts({ task: w.task, taskValidationConfig: w.validation, taskAttestorConfig: derive("task_attestor", w.task),
       protocolConfig: w.protocolPda, hireRecord: w.hireRecord, creator: w.creator, systemProgram }), w.buyer);
@@ -483,7 +483,7 @@ async function directTask(token) {
   return w;
 }
 
-async function file(w, resolution) {
+async function file(w, resolution, held = deposit) {
   if (w.mint) fund(w, w.mint, w.buyer, bond);
   const id = id32();
   w.dispute = derive("dispute", id);
@@ -494,7 +494,7 @@ async function file(w, resolution) {
       protocolConfig: w.protocolPda, initiatorClaim: null, workerAgent: w.providerAgent, workerClaim: w.claim,
       taskSubmission: null, authority: w.creator, systemProgram, disputeBond: w.disputeBond }),
     w.buyer, [...w.F, rw(w.B)]);
-  if (w.mint) assert.equal(bal(w, w.V), BigInt(units) + deposit + bond);
+  if (w.mint) assert.equal(bal(w, w.V), BigInt(units) + held + bond);
 }
 
 function disputeAccounts(w) {
@@ -581,6 +581,93 @@ for (const token of [true, false]) {
         }
       }
       assert.ok(isClosed(w.svm, w.disputeBond));
+    });
+  }
+}
+
+test("frozen operator gets a credit while worker, referrer and treasury get tokens", async () => {
+  const w = await world({ listed: true });
+  await listing(w);
+  await hire(w);
+  await publish(w, w.task, w.jobHash);
+  await claim(w);
+  await submit(w);
+  freeze(w, w.mint, w.fees[0].pubkey);
+  await accept(w);
+  assert.equal(bal(w, w.W), starting + BigInt(units) - 30_000n - bal(w, w.T));
+  assert.equal(bal(w, w.fees[1].pubkey), 10_000n);
+  assert.equal(bal(w, w.V), 20_000n);
+  freeze(w, w.mint, w.fees[0].pubkey, false);
+  await withdraw(w, w.operator);
+  assert.equal(bal(w, w.fees[0].pubkey), 20_000n);
+  paid(w, 30_000n);
+});
+
+for (const token of [true, false]) {
+  const rail = token ? "USDC" : "SOL";
+
+  test(rail + " dependent task funds a distinct escrow", async () => {
+    const w = await world({ token });
+    await create(w);
+    const id = id32();
+    const task = derive("task", w.creator, id);
+    const escrow = derive("escrow", task);
+    const vault = token ? ata(w.mint, escrow) : null;
+    if (token) fund(w, w.mint, w.buyer, units);
+    await tx(w, "create_dependent_task", w.buyerProg.methods
+      .createDependentTask(arr(id), amount(1), blank(64, 3), amount(w.reward), 1,
+        amount(Number(w.svm.getClock().unixTimestamp) + 3600), 0, null, 3, 0, w.mint)
+      .accounts({ task, escrow, parentTask: w.task, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
+        authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram, rewardMint: w.mint,
+        creatorTokenAccount: w.B, tokenEscrowAta: vault, tokenProgram: token ? P : null,
+        associatedTokenProgram: token ? X : null }), w.buyer, token ? ingress(w.mint, task) : []);
+    if (token) {
+      assert.equal(bal(w, w.V), BigInt(units));
+      assert.equal(bal(w, vault), BigInt(units));
+    }
+  });
+
+  for (const delivered of [true, false]) {
+    test(rail + " dispute expiry preserves peer settlement, delivered=" + delivered, async () => {
+      const w = await world({ token });
+      await open(w, { workers: 2 });
+      const peer = Keypair.generate();
+      w.svm.airdrop(peer.publicKey, 10000000000n);
+      const agentId = id32();
+      const worker = derive("agent", agentId);
+      const peerProg = makeProgram(peer);
+      expectOk(send(w.svm, await peerProg.methods.registerAgent(arr(agentId), amount(1), "http://peer.test", null, amount(0))
+        .accounts({ agent: worker, protocolConfig: w.protocolPda, authority: peer.publicKey, systemProgram })
+        .instruction(), [peer]), "peer agent");
+      const peerAta = token ? fund(w, w.mint, peer, deposit) : null;
+      const peerClaim = derive("claim", w.task, worker);
+      const peerSubmission = derive("task_submission", peerClaim);
+      const other = { ...w, provider: peer, providerProg: peerProg, providerAgent: worker,
+        workerAuthority: peer.publicKey, W: peerAta, claim: peerClaim, submission: peerSubmission };
+      await claim(w);
+      await claim(other);
+      if (delivered) await submit(other);
+      await file(w, 0, delivered ? deposit : 2n * deposit);
+      warpSeconds(w.svm, 900000);
+      await tx(w, "expire_dispute_with_peer", makeProgram(w.crank).methods.expireDispute()
+        .accounts({ ...disputeAccounts(w), taskValidationConfig: w.validation, authority: w.crank.publicKey }),
+        w.crank, [rw(w.L)]);
+      if (token) {
+        assert.equal(bal(w, w.B), BigInt(units) + bond);
+        assert.equal(bal(w, w.W), starting);
+        assert.equal(isClosed(w.svm, w.L), delivered);
+      }
+      await tx(w, delivered ? "settle_dispute_claim_delivered" : "settle_dispute_claim",
+        makeProgram(w.crank).methods.settleDisputeClaim().accounts({ protocolConfig: w.protocolPda,
+          dispute: w.dispute, task: w.task, claim: peerClaim, worker, taskSubmission: peerSubmission,
+          taskValidationConfig: w.validation, authority: w.crank.publicKey, workerAuthority: peer.publicKey }),
+        w.crank, [...w.F, rw(peerAta)]);
+      assert.ok(isClosed(w.svm, peerClaim));
+      if (token) {
+        assert.equal(bal(w, peerAta), deposit);
+        if (!delivered) await withdraw(w, w.creator);
+        assert.ok(isClosed(w.svm, w.V) && isClosed(w.svm, w.L));
+      }
     });
   }
 }
