@@ -60,10 +60,10 @@ using the current rent schedule. Otherwise quote zero. The signing worker
 pays only this shortfall. Refresh the quote if L changes. The program records
 the actual payment in the deposit slot. No exit charges a crank for growth.
 
-When that deposit clears, return the top-up to the worker authority, even
+When that deposit clears, the worker authority gets its top-up back, even
 if the buyer receives the deposit. If the worker has an unpaid credit, one
 top-up stays with that wallet's credit until withdrawal. A second reservation
-for a wallet with a funded credit returns immediately. Merged payments keep
+for a wallet with a funded credit returns at deposit settlement. Merged payments keep
 the same beneficiary. Removing a paid reservation shrinks L by 48 bytes and
 returns exactly its recorded lamports. This works before or after sealing,
 in any withdrawal order. The creator receives the base rent, vault rent
@@ -179,25 +179,121 @@ a sealed ledger after the last peer. A submitted peer may have already
 recovered its deposit. In that case the exact empty L address proves that
 token custody has closed and the claim rent can still be returned.
 
-## Budget and rollout
+## Transaction budget
 
-Simulate with the intended metas. Leave room for address derivations,
-ATA creation and multiple SPL transfers. The paired LiteSVM tests set
-350000 CU on token hires, acceptance with marketplace fees, dispute
-rulings and general dispute expiry.
-The remaining test transactions use the default limit. Measured consumption varies with the accounts. See the job report for paired results.
+Keep **60 bytes free** in a 1,232-byte packet. Count all signatures. Use
+legacy only at **1,172 bytes or less**. Above that, compile a version 0
+message with the table below. Sign the new message and check the same
+limit again. Simulate the final instructions, accounts and signers. Allow
+for variable PDA search costs and SPL transfers. Use a compute limit with
+margin over the simulation. A two-fee worker ruling exceeded 200,000 CU.
+The fixtures request 350,000 CU. Actual consumption varies with the accounts.
 
-The signed legacy packet limit is 1232 bytes. A worker ruling with the short
-URI `agenc://ruling/1`, two owner signers including the payer and both
-marketplace fees uses 1189 bytes. A compute limit instruction raises this
-to **1229 bytes**. Even a priority fee instruction can put it over the limit.
-The same ruling without marketplace fees uses 1059 or 1099 bytes respectively.
-An agent hire with both fees uses 996 or 1036 bytes. Preflight the signed
-size. Use versioned transactions with lookup tables for larger rulings,
-additional signers, priority fees or longer URIs.
+After multisig approval, the protocol operator creates and funds an address
+lookup table for this cluster, protocol, mint and treasury. The operator
+adds the six addresses below in index order, freezes the table and
+publishes its address in the client configuration. The operator can use a
+separate funding wallet.
 
-Revision 9 is 2183448 bytes. Capacity from supplied headroom is 2303608 bytes.
-The supplied Agave 3.0.13 check:stack build measures 2576280 bytes. This
-binary requires a minimum extension of 272672 bytes. Recheck the selected
-release binary with the pinned Agave 4.1.0 toolchain before deployment.
-No network operation is part of this job.
+| Index | Address |
+| ---: | --- |
+| 0 | ProtocolConfig PDA, seed `protocol` under the coordination program |
+| 1 | System program |
+| 2 | Classic SPL Token program P |
+| 3 | Approved reward mint M |
+| 4 | Treasury wallet from ProtocolConfig |
+| 5 | Treasury's canonical classic ATA T for M |
+
+Wait for a slot after extension before using the table. Verify the table
+program owner, active and frozen state, and all six addresses against local
+derivations and current configuration. Replace the table if the treasury
+changes. Only load referenced non-signers. Preserve the instruction's
+account order, repeated indices and writable flags. Leave signers and
+invoked program IDs static. The Token and System programs can use lookups
+here because the coordination program invokes them by CPI.
+
+Use a required signer as payer where possible. Additional signatures,
+longer URIs, quotas, extra accounts or ATA setup can change the choice of
+message. If the signed v0 packet still exceeds 1,172 bytes, prepare ATAs
+separately and remeasure. If necessary the submitter can fund an additional
+table for task-specific non-signers. Verify its contents before signing.
+Never omit approvals, required metas or compute instructions to fit.
+
+### Signed token packet sizes
+
+Each row includes one coordination instruction after SetComputeUnitLimit
+(350,000) and SetComputeUnitPrice (1,000 micro-lamports per CU). URI and
+evidence strings are 64 ASCII bytes wherever accepted. No separate ATA
+setup instruction or optional quota is included. Each multisig row has two
+owner signatures including the payer. Otherwise there is one signature.
+A shared treasury means the payer is also the treasury wallet. A separate
+treasury has its own non-signer address. A blank v0 column means legacy
+fits the margin. Numbers separated by slashes follow the variant order.
+
+| Instruction | Variant | Legacy bytes | v0 bytes |
+| --- | --- | ---: | ---: |
+| set_reward_mint | Add, shared treasury | 585 | |
+| create_task | Plain / referrer | 822 / 854 | |
+| create_task_humanless | Wallet, reviewed | 793 | |
+| create_dependent_task | Proof parent | 853 | |
+| configure_task_validation | Creator review | 439 | |
+| record_task_moderation | Moderator pays | 478 | |
+| set_task_job_spec | Creator publishes | 628 | |
+| create_service_listing | Operator | 882 | |
+| update_service_listing | Price and all metadata | 596 | |
+| set_service_listing_state | State change | 297 | |
+| record_listing_moderation | Moderator pays | 477 | |
+| hire_from_listing | Both fees | 1048 | |
+| hire_from_listing_humanless | Both fees | 1014 | |
+| claim_task_with_job_spec | Direct or hire / with parent | 759 / 792 | |
+| submit_task_result | First delivery or resubmission, 64-byte result | 756 | |
+| request_changes | Creator | 427 | |
+| reject_task_result | Collaborative | 625 | |
+| reject_and_freeze | Exclusive | 526 | |
+| release_claim | Auto / reviewed | 759 / 791 | |
+| expire_claim | Reviewed, separate crank | 859 | |
+| complete_task | Empty / 64-byte result | 826 / 890 | |
+| accept_task_result | Plain / both fees | 859 / 989 | |
+| auto_accept_task_result | Plain / both fees | 892 / 1022 | |
+| validate_task_result | Retained quorum approval, size only | 925 | |
+| cancel_task | Zero / one / four live workers | 662 / 762 / 1158 | |
+| cancel_task | Four workers and creator agent records | 1222 | 1134 |
+| cancel_task | Same plus completed parent | 1255 | 1167 |
+| dispute_rejection | Worker files | 792 | |
+| expire_reject_frozen | Plain, with or without filing / filed with both fees | 992 / 1122 | |
+| resolve_reject_frozen | Shared treasury, no fees, either ruling | 1159 | |
+| resolve_reject_frozen | Shared treasury, both fees, either ruling | 1289 | 1170 |
+| resolve_reject_frozen | Separate treasury, no fees | 1191 | 1041 |
+| resolve_reject_frozen | Separate treasury, referrer | 1256 | 1106 |
+| resolve_reject_frozen | Separate treasury, both fees | 1321 | 1171 |
+| initiate_dispute | Buyer or worker files | 893 | |
+| cancel_dispute | Buyer / worker with validation | 758 / 791 | |
+| resolve_dispute | Assigned resolver, shared treasury, no validation, all four outcomes | 1095 | |
+| resolve_dispute | Assigned resolver, separate treasury, validation | 1159 | |
+| resolve_dispute | Same plus referrer | 1224 | 1105 |
+| resolve_dispute | Multisig, separate treasury, refund without validation | 1193 | 1074 |
+| resolve_dispute | Multisig, separate treasury, validation | 1225 | 1106 |
+| resolve_dispute | Same plus referrer | 1290 | 1171 |
+| expire_dispute | Direct / with validation and peer | 959 / 991 | |
+| apply_dispute_slash | Deferred claim and reserve | 725 | |
+| apply_initiator_slash | Separate caller | 362 | |
+| settle_dispute_claim | Delivered or undelivered peer | 692 | |
+| reclaim_terminal_claim | With validation, size only | 758 | |
+| withdraw_token_credit | Creator / distinct recipient | 461 / 493 | |
+| close_task | Direct / listing | 398 / 430 | |
+| reclaim_orphan_task_child | Validation rent | 362 | |
+
+The fixtures in `tests-integration/usdc.test.mjs` use the signed serializer
+in `token-packets.mjs`. Set `AGENC_USDC_CU=1` to print the byte counts and
+consumption. Each `PACKET` line gives the case, signed legacy bytes, signed
+v0 bytes and consumed CU. A hyphen means that value does not apply.
+LiteSVM executes every v0 row using a table created by the
+lookup table program. The retained quorum and terminal cleanup rows measure
+signed messages only. New quorum configurations are closed. Competitive
+tasks require SOL, so the cleanup fixture only signs the account list.
+
+## Rollout
+
+Keep the allowlist empty until the updated clients ship. Confirm release
+capacity using the selected release artifact and toolchain. Development
+build sizes do not determine the required release capacity.
