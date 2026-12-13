@@ -38,18 +38,29 @@ type Counts = Record<string, number>;
 function increment(counts: Counts, key: string, n = 1) { counts[key] = (counts[key] ?? 0) + n; }
 function meter() {
   let methods: Counts = {}, singles: Counts = {}, batched: Counts = {};
+  let last: Counts = {}, longestGapSecs: Counts = {};
+  const transactions = new Map<Address, number>();
   const labels = new Map<string, string>([[CLOCK, "clock"], [PYTH_SOL_USD_ACCOUNT, "price"]]);
   const rents = new Map<number, Promise<bigint>>();
-  const one = (address: string) => { increment(methods, "getAccountInfo"); increment(singles, labels.get(address) ?? "other"); };
+  const account = (counts: Counts, key: string) => {
+    const label = labels.get(key) ?? "other";
+    increment(counts, label);
+    if (!/^(hire|(?:open|claimed|frozen|delivered|paid|third|changes)\d+)$/.test(label)) return;
+    const now = Date.now();
+    const previous = last[label];
+    if (previous !== undefined) longestGapSecs[label] = Math.max(longestGapSecs[label] ?? 0, (now - previous) / 1000);
+    last[label] = now;
+  };
+  const one = (address: string) => { increment(methods, "getAccountInfo"); account(singles, address); };
   const batch = (keys: readonly Address[]) => {
     batchCount++;
     increment(methods, "getMultipleAccounts", Math.ceil(keys.length / 100));
-    for (const key of keys) increment(batched, labels.get(key) ?? "other");
+    for (const key of keys) account(batched, key);
   };
   return {
-    labels,
-    start() { methods = {}; singles = {}; batched = {}; },
-    counts() { return { methods, singles, batched }; },
+    labels, transactions,
+    start() { methods = {}; singles = {}; batched = {}; last = {}; longestGapSecs = {}; },
+    counts() { return { methods, singles, batched, longestGapSecs }; },
     chain: (base: Chain): Chain => ({
       ...base,
       gpa: { getProgramAccounts(params: unknown) {
@@ -80,8 +91,8 @@ function meter() {
       async reviewHistory(...args) {
         increment(methods, "getSignaturesForAddress");
         const page = await base.reviewHistory!(...args);
-        // Claim, three submissions and two changes on the opened job.
-        increment(methods, "getTransaction", 6);
+        // Price one transaction per signature involving this claim in the fixture.
+        increment(methods, "getTransaction", transactions.get(args[1]) ?? 0);
         return page;
       },
     }),
@@ -89,7 +100,7 @@ function meter() {
 }
 
 type State = "open" | "claimed" | "delivered" | "third" | "frozen" | "paid" | "changes";
-async function post(w: World, state: State, label: string, labels: Map<string, string>, reviewWindowSecs = 86_400) {
+async function post(w: World, state: State, label: string, labels: Map<string, string>, reviewWindowSecs = 86_400, transactions?: Map<Address, number>) {
   const { wallet, sandbox } = w;
   const job = await approvedPost(wallet, { request: `Write report ${label}.`, reward: { usdCents: 50 }, reviewWindowSecs,
     ...(state === "third" && { outputs: { requiredFiles: ["welcome.txt"], allowTextOnly: false } }) });
@@ -119,12 +130,19 @@ async function post(w: World, state: State, label: string, labels: Map<string, s
     const { treasury } = await readProtocolConfig(sandbox.chain);
     await client.autoAcceptTaskResult({ task, worker, treasury, creator: wallet.mainAddress as Address, workerAuthority: authority.address, authority });
   };
-  if (state !== "open") await take();
+  if (state !== "open") {
+    await take();
+    transactions?.set(claim, 1);
+  }
   if (state !== "open" && state !== "claimed") {
     for (let round = 1; round <= (state === "third" ? 3 : 1); round++) {
       await deliver(round);
       await wallet.getJob(job.id, true);
-      if (state === "changes" || state === "third" && round < 3) await confirmDecision(wallet, job.id, "change");
+      transactions?.set(claim, (transactions.get(claim) ?? 0) + 1);
+      if (state === "changes" || state === "third" && round < 3) {
+        await confirmDecision(wallet, job.id, "change");
+        transactions?.set(claim, (transactions.get(claim) ?? 0) + 1);
+      }
     }
     if (state === "paid") await confirmPayout(wallet, job.id);
     if (state === "frozen") await confirmDecision(wallet, job.id, "reject");
@@ -202,9 +220,16 @@ async function run(size: number) {
   if (size === 25) mix.push("delivered", "delivered", "delivered", "changes", "changes", "claimed", "claimed", "claimed",
     "open", "open", "open", "open", "open", "open", "open");
   const jobs = [await frozenHire(w, rpc.labels)];
-  for (const [index, state] of mix.entries()) if (index > 0) jobs.push(await post(w, state, state + index, rpc.labels, index === 9 ? 1_500 : index === 5 ? 23_400 : 86_400));
+  const control = process.env.POLL_CONTROL;
+  for (const [index, state] of mix.entries()) {
+    if (!index) continue;
+    // The older claim's original review length is unknown. A short one
+    // exercises the busy pass. POLL_CONTROL=long removes both assumptions.
+    const secs = index === 9 && control !== "long" ? 1_500 : state === "third" ? 23_400 : 86_400;
+    jobs.push(await post(w, state, state + index, rpc.labels, secs, rpc.transactions));
+  }
   await w.wallet.close();
-  if (!process.env.POLL_CONTROL) supplierLink(w, jobs[0]!.id, jobs[9]!.task);
+  if (!control) supplierLink(w, jobs[0]!.id, jobs[9]!.task);
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
   vi.setSystemTime(await w.sandbox.chain.clusterTime() * 1000);
   const polls = new PollPolicy(() => Date.now());
@@ -235,12 +260,16 @@ async function run(size: number) {
       await advance(w, 20);
     }
     await settle(200);
-    const { methods, singles, batched } = rpc.counts();
+    const { methods, singles, batched, longestGapSecs } = rpc.counts();
     const costs: Counts = { getMultipleAccounts: 2, getTransaction: 2, getSignaturesForAddress: 2, getProgramAccounts: 5 };
     const hourly = Object.entries(methods).reduce((sum, [name, n]) => sum + n * (costs[name] ?? 1), 0) * 60 / duration;
-    console.log("POLL", JSON.stringify({ size, mode, duration, hourly, daily: hourly * 24, methods, singles, batched }));
+    console.log("POLL", JSON.stringify({ size, mode, control, duration, hourly, daily: hourly * 24, methods, singles, longestGapSecs, batched }));
     expect.soft(batched.open7).toBeGreaterThan(0);
-    expect.soft(batched.paid6 ?? 0).toBe(0);
+    expect.soft((batched.paid6 ?? 0) + (singles.paid6 ?? 0)).toBe(0);
+    expect.soft(longestGapSecs.open7).toBeLessThanOrEqual(visible ? 65 : 305);
+    expect.soft(longestGapSecs.claimed9).toBeLessThanOrEqual(visible ? 65 : 305);
+    expect.soft(longestGapSecs.third5).toBeLessThanOrEqual(305);
+    if (duration >= 45) expect.soft(longestGapSecs.hire).toBeGreaterThanOrEqual(895);
     expect.soft((batched.clock ?? 0) + (singles.clock ?? 0)).toBeLessThanOrEqual(Math.ceil(duration / 10) + (mode === "job" ? 5 : 0));
     expect.soft(batched["third5.worker"] ?? 0).toBeLessThanOrEqual(Math.ceil(duration / 10));
     // Include opening the record in the log. It is an owner request, outside the idle Home budget.
