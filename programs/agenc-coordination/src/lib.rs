@@ -520,13 +520,17 @@ pub mod agenc_coordination {
     }
 
     /// Accept a creator-reviewed submission and settle rewards.
-    pub fn accept_task_result(ctx: Context<AcceptTaskResult>) -> Result<()> {
+    pub fn accept_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, AcceptTaskResult<'info>>,
+    ) -> Result<()> {
         instructions::accept_task_result::handler(ctx)
     }
 
     /// Permissionlessly auto-accept a creator-reviewed submission after timeout.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn auto_accept_task_result(ctx: Context<AutoAcceptTaskResult>) -> Result<()> {
+    pub fn auto_accept_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, AutoAcceptTaskResult<'info>>,
+    ) -> Result<()> {
         instructions::auto_accept_task_result::handler(ctx)
     }
 
@@ -1984,7 +1988,9 @@ pub mod agenc_coordination {
     }
 
     /// Accept a creator-reviewed submission and settle rewards.
-    pub fn accept_task_result(ctx: Context<AcceptTaskResult>) -> Result<()> {
+    pub fn accept_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, AcceptTaskResult<'info>>,
+    ) -> Result<()> {
         instructions::accept_task_result::handler(ctx)
     }
 

@@ -2,6 +2,8 @@
 //!
 //! Used by both `complete_task` (public) and `complete_task_private` (ZK) instructions.
 
+#[cfg(feature = "spl-token-rewards")]
+use super::token_custody::{meta, named, split_prefix, Funds};
 use crate::errors::CoordinationError;
 use crate::events::{
     marketplace_fee_role, reputation_reason, MarketplaceFeeForfeited, OperatorFeePaid,
@@ -14,10 +16,6 @@ use crate::instructions::constants::{
 use crate::instructions::lamport_transfer::transfer_lamports;
 use crate::instructions::program_account_helpers::deserialize_program_account;
 use crate::instructions::task_parent_helpers::load_canonical_parent_task;
-#[cfg(feature = "spl-token-rewards")]
-use crate::instructions::token_helpers::{
-    close_token_escrow_account_info, transfer_tokens_from_escrow,
-};
 use crate::state::{
     AgentRegistration, DependencyType, HireRecord, ProtocolConfig, Task, TaskClaim, TaskEscrow,
     TaskStatus, TaskType, RESULT_DATA_SIZE,
@@ -25,7 +23,7 @@ use crate::state::{
 use crate::utils::compute_budget::{calculate_reputation_fee_discount, calculate_tiered_fee};
 use anchor_lang::prelude::*;
 #[cfg(feature = "spl-token-rewards")]
-use anchor_spl::token::{self, Token, TokenAccount};
+use anchor_spl::token::{Mint, Token, TokenAccount};
 #[cfg(not(feature = "spl-token-rewards"))]
 use core::marker::PhantomData;
 
@@ -141,14 +139,103 @@ fn calculate_reward_per_worker(task: &Task) -> Result<u64> {
 /// with mutable borrows of task/claim/escrow in handler functions.
 #[cfg(feature = "spl-token-rewards")]
 pub struct TokenPaymentAccounts<'a, 'info> {
-    pub token_escrow_ata: &'a mut Account<'info, TokenAccount>,
-    pub token_escrow_starting_amount: u64,
-    pub worker_token_account: AccountInfo<'info>,
-    pub treasury_token_account: AccountInfo<'info>,
-    pub token_program: &'a Program<'info, Token>,
-    pub escrow_authority: AccountInfo<'info>,
-    pub escrow_bump: u8,
-    pub task_key: Pubkey,
+    pub(crate) funds: Box<Funds<'info>>,
+    pub worker: AccountInfo<'info>,
+    pub treasury: AccountInfo<'info>,
+    pub fees: &'a [AccountInfo<'info>],
+}
+
+#[cfg(feature = "spl-token-rewards")]
+pub(crate) fn payment_prefix<'a, 'info>(
+    task: &Task,
+    remaining: &'a [AccountInfo<'info>],
+    fixed: usize,
+) -> Result<(&'a [AccountInfo<'info>], &'a [AccountInfo<'info>])> {
+    let count = if task.reward_mint.is_some() {
+        fixed + usize::from(task.operator_fee_bps > 0) + usize::from(task.referrer_fee_bps > 0)
+    } else {
+        0
+    };
+    split_prefix(remaining, count)
+}
+
+#[cfg(feature = "spl-token-rewards")]
+impl<'a, 'info> TokenPaymentAccounts<'a, 'info> {
+    #[inline(never)]
+    pub(crate) fn load(
+        task: &Account<'info, Task>,
+        prefix: &'a [AccountInfo<'info>],
+        escrow: &Account<'info, TaskEscrow>,
+        vault: &Option<Account<'info, TokenAccount>>,
+        mint: &Option<Account<'info, Mint>>,
+        program: &Option<Program<'info, Token>>,
+        worker: &Option<UncheckedAccount<'info>>,
+        treasury: &Option<UncheckedAccount<'info>>,
+    ) -> Result<Option<Self>> {
+        if task.reward_mint.is_none() {
+            return Ok(None);
+        }
+        let funds = Funds::load(
+            task,
+            meta(prefix, 0)?,
+            &escrow.to_account_info(),
+            &named(vault)?,
+            &named(mint)?,
+            &named(program)?,
+        )?;
+        Ok(Some(Self {
+            funds,
+            worker: named(worker)?,
+            treasury: named(treasury)?,
+            fees: &prefix[1..],
+        }))
+    }
+
+    pub(crate) fn frozen(
+        task: &Account<'info, Task>,
+        prefix: &'a [AccountInfo<'info>],
+    ) -> Result<Option<Self>> {
+        if task.reward_mint.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            funds: Funds::from_prefix(task, prefix)?,
+            worker: meta(prefix, 6)?.clone(),
+            treasury: meta(prefix, 7)?.clone(),
+            fees: &prefix[8..],
+        }))
+    }
+
+    #[inline(never)]
+    fn distribute(
+        &mut self,
+        worker: &Account<'info, AgentRegistration>,
+        worker_reward: u64,
+        treasury: Pubkey,
+        fee: u64,
+        operator: Option<(&AccountInfo<'info>, u64)>,
+        referrer: Option<(&AccountInfo<'info>, u64)>,
+        now: i64,
+    ) -> Result<()> {
+        self.funds
+            .settle_deposit(worker.key(), worker.authority, &self.worker, now)?;
+        self.funds
+            .pay(worker.authority, &self.worker, worker_reward)?;
+        self.funds.pay(treasury, &self.treasury, fee)?;
+        if let Some((wallet, amount)) = operator {
+            self.funds.pay(wallet.key(), meta(self.fees, 0)?, amount)?;
+        }
+        if let Some((wallet, amount)) = referrer {
+            self.funds.pay(
+                wallet.key(),
+                self.fees
+                    .last()
+                    .ok_or(CoordinationError::MissingTokenAccounts)?,
+                amount,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Placeholder used when SPL rewards are not compiled into a canary binary.
@@ -174,48 +261,6 @@ pub fn load_task_claim_or_not_claimed(
     let claim = deserialize_program_account::<TaskClaim>(claim_info.as_ref())?;
     require!(claim.task == *task_key, CoordinationError::NotClaimed);
     Ok(claim)
-}
-
-/// Transfer tokens from escrow ATA to worker and treasury ATAs via PDA-signed CPI.
-#[cfg(feature = "spl-token-rewards")]
-fn transfer_token_rewards(
-    ta: &mut TokenPaymentAccounts<'_, '_>,
-    worker_reward: u64,
-    protocol_fee: u64,
-) -> Result<()> {
-    let task_key_bytes = ta.task_key.to_bytes();
-    let bump_slice = [ta.escrow_bump];
-    let escrow_seeds: &[&[u8]] = &[b"escrow", task_key_bytes.as_ref(), &bump_slice];
-
-    if worker_reward > 0 {
-        transfer_tokens_from_escrow(
-            ta.token_escrow_ata,
-            &ta.worker_token_account,
-            &ta.escrow_authority,
-            worker_reward,
-            escrow_seeds,
-            ta.token_program,
-        )?;
-    }
-
-    if protocol_fee > 0 {
-        let remaining_balance = token::accessor::amount(&ta.token_escrow_ata.to_account_info())
-            .map_err(|_| CoordinationError::TokenTransferFailed)?;
-        require!(
-            remaining_balance >= protocol_fee,
-            CoordinationError::InsufficientEscrowBalance
-        );
-        transfer_tokens_from_escrow(
-            ta.token_escrow_ata,
-            &ta.treasury_token_account,
-            &ta.escrow_authority,
-            protocol_fee,
-            escrow_seeds,
-            ta.token_program,
-        )?;
-    }
-
-    Ok(())
 }
 
 /// Transfer lamports from escrow to worker and treasury.
@@ -1013,10 +1058,11 @@ pub fn execute_completion_rewards<'a, 'info>(
     // §4 3-/4-way split: resolve the active operator + referrer fee bps (0 when a leg
     // is absent or its payee is default), then carve BOTH legs out of the worker's
     // share through a SINGLE combined-cap calculation so the math can never disagree.
-    // STRICTLY gated — when neither leg is supplied (every existing and non-hire,
-    // non-referred task), both fees are 0 and the 2-way behavior below is
-    // byte-for-byte unchanged. Both legs are SOL-only (they originate from on-chain
-    // snapshots set on SOL hires), so a present leg forbids the token path.
+    // A token settlement must use token accounts for every leg.
+    require!(
+        task.reward_mint.is_some() == token_accounts.is_some(),
+        CoordinationError::MissingTokenAccounts
+    );
     let operator_active = matches!(
         operator_leg.as_ref(),
         Some(leg) if leg.fee_bps > 0 && leg.payee.key() != Pubkey::default()
@@ -1037,10 +1083,6 @@ pub fn execute_completion_rewards<'a, 'info>(
     };
 
     let marketplace_fees = if operator_active || referrer_active {
-        require!(
-            task.reward_mint.is_none() && token_accounts.is_none(),
-            CoordinationError::InvalidTokenMint
-        );
         let base = worker_reward
             .checked_add(protocol_fee)
             .ok_or(CoordinationError::ArithmeticOverflow)?;
@@ -1058,11 +1100,19 @@ pub fn execute_completion_rewards<'a, 'info>(
         require!(worker_reward > 0, CoordinationError::RewardTooSmall);
         // A leg whose payee cannot be credited above the rent floor stays with the
         // worker instead of reverting the settlement (AGNC-02).
-        let fees = split_creditable_marketplace_fees(
-            operator_leg.as_ref().map(|leg| (&leg.payee, op_fee)),
-            referrer_leg.as_ref().map(|leg| (&leg.payee, ref_fee)),
-            &Rent::get()?,
-        );
+        let fees = if token_accounts.is_some() {
+            CreditableMarketplaceFees {
+                operator_fee: op_fee,
+                referrer_fee: ref_fee,
+                ..Default::default()
+            }
+        } else {
+            split_creditable_marketplace_fees(
+                operator_leg.as_ref().map(|leg| (&leg.payee, op_fee)),
+                referrer_leg.as_ref().map(|leg| (&leg.payee, ref_fee)),
+                &Rent::get()?,
+            )
+        };
         worker_reward = worker_reward
             .checked_add(fees.forfeited()?)
             .ok_or(CoordinationError::ArithmeticOverflow)?;
@@ -1202,7 +1252,15 @@ pub fn execute_completion_rewards<'a, 'info>(
     {
         let mut token_accounts = token_accounts;
         if let Some(ref mut ta) = token_accounts {
-            transfer_token_rewards(ta, worker_reward, protocol_fee)?;
+            ta.distribute(
+                worker,
+                worker_reward,
+                treasury_info.key(),
+                protocol_fee,
+                operator_xfer,
+                referrer_xfer,
+                clock.unix_timestamp,
+            )?;
         } else {
             transfer_rewards(
                 escrow,
@@ -1221,30 +1279,9 @@ pub fn execute_completion_rewards<'a, 'info>(
         if task_completed {
             if let Some(ref mut ta) = token_accounts {
                 // Close token escrow ATA first, return rent to creator
-                let task_key_bytes = ta.task_key.to_bytes();
-                let bump_slice = [ta.escrow_bump];
-                let escrow_seeds: &[&[u8]] = &[b"escrow", task_key_bytes.as_ref(), &bump_slice];
-                let transferred_total = worker_reward
-                    .checked_add(protocol_fee)
-                    .ok_or(CoordinationError::ArithmeticOverflow)?;
-                let residual_amount = ta
-                    .token_escrow_starting_amount
-                    .checked_sub(transferred_total)
-                    .ok_or(CoordinationError::ArithmeticOverflow)?;
-                close_token_escrow_account_info(
-                    ta.token_escrow_ata,
-                    residual_amount,
-                    &ta.treasury_token_account,
-                    creator_info,
-                    &ta.escrow_authority,
-                    escrow_seeds,
-                    ta.token_program,
-                )?;
+                ta.funds
+                    .finish(creator_info, treasury_info.key(), &ta.treasury)?;
             }
-            // Always close the escrow PDA (returns rent-exempt SOL to creator).
-            // Anchor's close helper also assigns the account to the system program and
-            // resizes it to zero, preventing exit serialization from writing TaskEscrow
-            // data back into a zero-lamport account and failing the runtime rent check.
             close_escrow_to_creator(escrow, creator_info)?;
         }
     }

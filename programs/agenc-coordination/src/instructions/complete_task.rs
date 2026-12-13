@@ -13,9 +13,6 @@ use crate::instructions::completion_helpers::{
 };
 use crate::instructions::program_account_helpers::close_program_account;
 use crate::instructions::task_validation_helpers::is_manual_validation_task;
-use crate::instructions::token_helpers::{
-    validate_token_account, validate_token_escrow_account, validate_unchecked_token_mint,
-};
 #[cfg(not(feature = "mainnet-canary"))]
 use crate::state::CompletionBond;
 use crate::state::{
@@ -98,9 +95,9 @@ pub struct CompleteTask<'info> {
     #[account(mut)]
     pub worker_token_account: Option<UncheckedAccount<'info>>,
 
-    /// Treasury's token account for protocol fees (optional, must pre-exist)
     #[account(mut)]
-    pub treasury_token_account: Option<Account<'info, TokenAccount>>,
+    /// CHECK: Bound to the treasury ATA by Funds::pay, including blocked destinations.
+    pub treasury_token_account: Option<UncheckedAccount<'info>>,
 
     /// SPL token mint (optional, must match task.reward_mint)
     pub reward_mint: Option<Account<'info, Mint>>,
@@ -188,6 +185,8 @@ fn handle_complete_task<'info>(
 
     let task_key = accounts.task.key();
     let mut claim = load_task_claim_or_not_claimed(&accounts.claim, &task_key)?;
+    let (prefix, remaining_accounts) =
+        super::completion_helpers::payment_prefix(&accounts.task, remaining_accounts, 1)?;
     let bid_settlement = load_bid_task_completion_meta(
         accounts.task.as_ref(),
         &task_key,
@@ -241,68 +240,16 @@ fn handle_complete_task<'info>(
     );
 
     // Build optional token payment accounts
-    let token_accounts = if task.reward_mint.is_some() {
-        require!(
-            accounts.token_escrow_ata.is_some()
-                && accounts.worker_token_account.is_some()
-                && accounts.treasury_token_account.is_some()
-                && accounts.reward_mint.is_some()
-                && accounts.token_program.is_some(),
-            CoordinationError::MissingTokenAccounts
-        );
-
-        let mint = accounts
-            .reward_mint
-            .as_mut()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_escrow = accounts
-            .token_escrow_ata
-            .as_mut()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let treasury_ta = accounts
-            .treasury_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let expected_mint = task
-            .reward_mint
-            .ok_or(CoordinationError::InvalidTokenMint)?;
-
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-
-        validate_token_escrow_account(&token_escrow.to_account_info(), &mint.key(), &escrow.key())?;
-        validate_token_account(treasury_ta, &mint.key(), &accounts.protocol_config.treasury)?;
-        let token_escrow_starting_amount =
-            anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-                .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-        let worker_ta_info = accounts
-            .worker_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?
-            .to_account_info();
-        validate_unchecked_token_mint(&worker_ta_info, &mint.key(), &accounts.authority.key())?;
-
-        Some(TokenPaymentAccounts {
-            token_escrow_ata: token_escrow,
-            token_escrow_starting_amount,
-            worker_token_account: worker_ta_info,
-            treasury_token_account: treasury_ta.to_account_info(),
-            token_program: accounts
-                .token_program
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?,
-            escrow_authority: escrow.to_account_info(),
-            escrow_bump: escrow.bump,
-            task_key: task.key(),
-        })
-    } else {
-        None
-    };
-
-    // Update claim fields (must be set before execute_completion_rewards)
+    let token_accounts = TokenPaymentAccounts::load(
+        task,
+        prefix,
+        escrow,
+        &accounts.token_escrow_ata,
+        &accounts.reward_mint,
+        &accounts.token_program,
+        &accounts.worker_token_account,
+        &accounts.treasury_token_account,
+    )?;
     let claim_result_data = result_data.unwrap_or([0u8; RESULT_DATA_SIZE]);
     claim.proof_hash = proof_hash;
     claim.result_data = claim_result_data;

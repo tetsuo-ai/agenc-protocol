@@ -14,9 +14,6 @@ use crate::instructions::completion_helpers::{
 };
 use crate::instructions::program_account_helpers::close_program_account;
 use crate::instructions::task_validation_helpers::is_manual_validation_task;
-use crate::instructions::token_helpers::{
-    validate_token_account, validate_token_escrow_account, validate_unchecked_token_mint,
-};
 use crate::private_completion_payload::PrivateCompletionPayload;
 use crate::state::{
     AgentRegistration, BindingSpend, NullifierSpend, ProtocolConfig, Task, TaskClaim, TaskEscrow,
@@ -254,73 +251,11 @@ fn complete_task_private_impl<'info>(
     let reward_amount_override = bid_settlement
         .as_ref()
         .map(|settlement| settlement.accepted_bid_price);
-    let token_accounts = if accounts.task.reward_mint.is_some() {
-        require!(
-            accounts.token_escrow_ata.is_some()
-                && accounts.worker_token_account.is_some()
-                && accounts.treasury_token_account.is_some()
-                && accounts.reward_mint.is_some()
-                && accounts.token_program.is_some(),
-            CoordinationError::MissingTokenAccounts
-        );
-
-        let mint = accounts
-            .reward_mint
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_escrow = accounts
-            .token_escrow_ata
-            .as_mut()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let worker_token_account = accounts
-            .worker_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let treasury_ta = accounts
-            .treasury_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_program = accounts
-            .token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let expected_mint = accounts
-            .task
-            .reward_mint
-            .ok_or(CoordinationError::InvalidTokenMint)?;
-
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-        validate_token_escrow_account(
-            &token_escrow.to_account_info(),
-            &mint.key(),
-            &accounts.escrow.key(),
-        )?;
-        validate_token_account(treasury_ta, &mint.key(), &accounts.protocol_config.treasury)?;
-        let token_escrow_starting_amount =
-            anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-                .map_err(|_| CoordinationError::TokenTransferFailed)?;
-        validate_unchecked_token_mint(
-            &worker_token_account.to_account_info(),
-            &mint.key(),
-            &accounts.authority.key(),
-        )?;
-
-        Some(TokenPaymentAccounts {
-            token_escrow_ata: token_escrow,
-            token_escrow_starting_amount,
-            worker_token_account: worker_token_account.to_account_info(),
-            treasury_token_account: treasury_ta.to_account_info(),
-            token_program,
-            escrow_authority: accounts.escrow.to_account_info(),
-            escrow_bump: accounts.escrow.bump,
-            task_key: accounts.task.key(),
-        })
-    } else {
-        None
-    };
+    require!(
+        accounts.task.reward_mint.is_none(),
+        CoordinationError::InvalidTokenMint
+    );
+    let token_accounts = None;
     let authority_info = accounts.authority.to_account_info();
     let treasury_info = accounts.treasury.to_account_info();
     let creator_info = accounts.creator.to_account_info();

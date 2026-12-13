@@ -18,9 +18,6 @@ use crate::instructions::task_validation_helpers::{
     note_submission_left_review, release_claim_slot, sync_task_validation_status,
     validate_completing_accept_sole_submission, validate_contest_accept_window,
 };
-use crate::instructions::token_helpers::{
-    validate_token_account, validate_token_escrow_account, validate_unchecked_token_mint,
-};
 #[cfg(not(feature = "mainnet-canary"))]
 use crate::state::CompletionBond;
 use crate::state::{
@@ -147,7 +144,8 @@ pub struct ValidateTaskResult<'info> {
     pub worker_token_account: Option<UncheckedAccount<'info>>,
 
     #[account(mut)]
-    pub treasury_token_account: Option<Account<'info, TokenAccount>>,
+    /// CHECK: Bound to the treasury ATA by Funds::pay, including blocked destinations.
+    pub treasury_token_account: Option<UncheckedAccount<'info>>,
 
     pub reward_mint: Option<Account<'info, Mint>>,
 
@@ -368,11 +366,11 @@ pub fn handler<'info>(
         // Both checks run before counter mutation while this submission is counted.
         validate_completing_accept_sole_submission(&ctx.accounts.task)?;
 
-        validate_task_dependency(
-            ctx.accounts.task.as_ref(),
-            ctx.remaining_accounts,
-            ctx.program_id,
-        )?;
+        let remaining = ctx.remaining_accounts;
+        #[cfg(feature = "spl-token-rewards")]
+        let (prefix, remaining) =
+            super::completion_helpers::payment_prefix(&ctx.accounts.task, remaining, 1)?;
+        validate_task_dependency(ctx.accounts.task.as_ref(), remaining, ctx.program_id)?;
         decrement_pending_submission_count(&mut ctx.accounts.task_validation_config)?;
         note_submission_left_review(&mut ctx.accounts.task)?;
 
@@ -380,7 +378,7 @@ pub fn handler<'info>(
             ctx.accounts.task.as_ref(),
             &ctx.accounts.task.key(),
             ctx.accounts.claim.as_ref(),
-            ctx.remaining_accounts,
+            remaining,
         )?;
         let reward_amount_override = bid_completion_meta
             .as_ref()
@@ -390,85 +388,16 @@ pub fn handler<'info>(
             ctx.accounts.worker.reputation,
         );
 
-        let token_accounts = if ctx.accounts.task.reward_mint.is_some() {
-            require!(
-                ctx.accounts.token_escrow_ata.is_some()
-                    && ctx.accounts.worker_token_account.is_some()
-                    && ctx.accounts.treasury_token_account.is_some()
-                    && ctx.accounts.reward_mint.is_some()
-                    && ctx.accounts.token_program.is_some(),
-                CoordinationError::MissingTokenAccounts
-            );
-
-            let mint = ctx
-                .accounts
-                .reward_mint
-                .as_mut()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let token_escrow = ctx
-                .accounts
-                .token_escrow_ata
-                .as_mut()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let treasury_ta = ctx
-                .accounts
-                .treasury_token_account
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let expected_mint = ctx
-                .accounts
-                .task
-                .reward_mint
-                .ok_or(CoordinationError::InvalidTokenMint)?;
-
-            require!(
-                mint.key() == expected_mint,
-                CoordinationError::InvalidTokenMint
-            );
-            validate_token_escrow_account(
-                &token_escrow.to_account_info(),
-                &mint.key(),
-                &ctx.accounts.escrow.key(),
-            )?;
-            validate_token_account(
-                treasury_ta,
-                &mint.key(),
-                &ctx.accounts.protocol_config.treasury,
-            )?;
-            let token_escrow_starting_amount =
-                anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-                    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-            let worker_ta_info = ctx
-                .accounts
-                .worker_token_account
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?
-                .to_account_info();
-            validate_unchecked_token_mint(
-                &worker_ta_info,
-                &mint.key(),
-                &ctx.accounts.worker_authority.key(),
-            )?;
-
-            Some(TokenPaymentAccounts {
-                token_escrow_ata: token_escrow,
-                token_escrow_starting_amount,
-                worker_token_account: worker_ta_info,
-                treasury_token_account: treasury_ta.to_account_info(),
-                token_program: ctx
-                    .accounts
-                    .token_program
-                    .as_ref()
-                    .ok_or(CoordinationError::MissingTokenAccounts)?,
-                escrow_authority: ctx.accounts.escrow.to_account_info(),
-                escrow_bump: ctx.accounts.escrow.bump,
-                task_key: ctx.accounts.task.key(),
-            })
-        } else {
-            None
-        };
-
+        let token_accounts = TokenPaymentAccounts::load(
+            &ctx.accounts.task,
+            prefix,
+            &ctx.accounts.escrow,
+            &ctx.accounts.token_escrow_ata,
+            &ctx.accounts.reward_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.worker_token_account,
+            &ctx.accounts.treasury_token_account,
+        )?;
         ctx.accounts.claim.proof_hash = ctx.accounts.task_submission.proof_hash;
         ctx.accounts.claim.result_data = ctx.accounts.task_submission.result_data;
         ctx.accounts.claim.is_completed = true;
@@ -517,7 +446,7 @@ pub fn handler<'info>(
 
         if let Some(meta) = bid_completion_meta {
             finalize_bid_task_completion(
-                ctx.remaining_accounts,
+                remaining,
                 &ctx.accounts.task.key(),
                 ctx.accounts.claim.as_ref(),
                 &meta,
