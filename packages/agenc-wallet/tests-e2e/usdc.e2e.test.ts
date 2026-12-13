@@ -745,3 +745,63 @@ it.skipIf(!("withRewardAccounts" in facade))(
   },
   15000,
 );
+
+it("recovers a seller's USDC receipt on opening the job and never counts it twice", async () => {
+  const { emptyState, saveState } = await import("@tetsuo-ai/agenc-worker");
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  let reads = 0;
+  let worker: Address;
+  world = await startWorld({
+    chain: (chain) => ({
+      ...chain,
+      async findSettlement() {
+        reads++;
+        if (reads === 1) throw new Error("offline");
+        return {
+          worker: reads === 2 ? program : worker,
+          mint: USDC, priceLamports: 1_000_001n, feeLamports: 50_000n, sellerUnits: 950_001n, listing: null,
+        };
+      },
+    }),
+  });
+  const agent = await world.wallet.createAgent("Writer");
+  worker = (await world.sandbox.market.fundedSigner()).address;
+  const task = (await world.sandbox.market.fundedSigner()).address;
+  const owner = world.wallet.mainAddress;
+  await world.wallet.close();
+  const jobId = "earn_" + agent.id + "_" + task;
+  const record = join(world.dataDir, "state.json");
+  const store = JSON.parse(readFileSync(record, "utf8"));
+  store.workRecords = {
+    [jobId]: {
+      partiesFinal: true,
+      parties: { rewardMint: USDC, creatorWallet: owner, workerRegistration: worker, workerWallet: agent.address,
+        claimedAt: null, workerProfile: null },
+    },
+  };
+  writeFileSync(record, JSON.stringify(store));
+  const state = emptyState();
+  const hash = "ab".repeat(32);
+  state.agentIdHex = "cd".repeat(32);
+  const at = new Date(world.clock.now).toISOString();
+  state.submissions.push({
+    task, submissionSignature: "submitted", resultUri: "https://artifacts.example/artifacts/" + hash,
+    resultHashHex: hash, rewardAmount: "1000001", title: "Short report",
+    submittedAt: at, settled: true, outcome: "closed", settledAt: at, earnedLamports: null, settlementSignature: null,
+  });
+  saveState(join(world.dataDir, "earn", agent.id), state);
+  const wallet = (world.wallet = await world.reopen());
+  const earned = async () => (await wallet.overview()).agents[0]!.usdcEarned?.units;
+  wallet.setPolls({ visible: false, looking: false });
+  await wallet.getJob(jobId, true);
+  expect(reads).toBe(0);
+  wallet.setPolls({ visible: true, looking: true });
+  expect((await wallet.getJob(jobId, true)).statusText).toContain("could not verify");
+  expect((await wallet.getJob(jobId, true)).status).toBe("problem");
+  expect(await earned()).toBe("0");
+  expect((await wallet.getJob(jobId, true)).price.units).toBe("950001");
+  await wallet.getJob(jobId, true);
+  expect(await earned()).toBe("950001");
+  expect(reads).toBe(3);
+});

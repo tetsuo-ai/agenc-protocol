@@ -245,6 +245,7 @@ export interface EarnedJob {
   task: string;
   rewardLamports: bigint;
   state: "working" | "delivered" | "paid" | "not_paid" | "failed";
+  receiptPending?: boolean;
   earnedLamports: bigint | null;
   modelUsage?: ServiceUsage | null;
   at: number;
@@ -781,6 +782,8 @@ export class EarnHost {
       jobs.push({
         task: record.task,
         mint: workerMint(record),
+        receiptPending: record.settled && earned === null &&
+          (record.outcome === "closed" || record.outcome === "accepted"),
         rewardLamports: BigInt(record.rewardAmount),
         state: !record.settled
           ? "delivered"

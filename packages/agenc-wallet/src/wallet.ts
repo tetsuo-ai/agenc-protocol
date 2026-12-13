@@ -6216,8 +6216,8 @@ export class AgencWallet {
       const saved = this.#store.state.workRecords?.[`earn_${agentId}_${job.task}`];
       const mint = job.mint ?? saved?.parties?.rewardMint;
       const credit = mint === USDC && saved?.usdcEarned;
-      if (credit) return {...job,mint,state:"paid" as const,earnedLamports:BigInt(credit)};
-      return mint ? {...job,mint} : job;
+      if (credit) return { ...job, mint, state: "paid" as const, earnedLamports: BigInt(credit), receiptPending: false };
+      return { ...job, mint, receiptPending: mint === USDC && !!job.receiptPending };
     }).map((entry) => ({
       id: `earn_${agentId}_${entry.task}`,
       ...(entry.modelUsage && { modelUsage: entry.modelUsage, settledSellerLamports: entry.earnedLamports?.toString() ?? null }),
@@ -6270,7 +6270,7 @@ export class AgencWallet {
         : {}),
       autoRefundAt: null,
       // A chosen job the worker stopped on reads as a problem for its owner, never as being worked on (0.1.22 B2).
-      outcome: entry.state === "paid" ? "paid" : entry.state === "not_paid" ? "refunded" : entry.stopped ? "problem" : null,
+      outcome: entry.receiptPending ? "problem" : entry.state === "paid" ? "paid" : entry.state === "not_paid" ? "refunded" : entry.stopped ? "problem" : null,
       changesRequested: false,
       result: this.#store.state.workRecords?.[`earn_${agentId}_${entry.task}`]?.result?.hash === entry.resultHashHex
         ? this.#store.state.workRecords![`earn_${agentId}_${entry.task}`]!.result!
@@ -6283,7 +6283,8 @@ export class AgencWallet {
       tidied: true,
       signatures: entry.settlementSignature === null ? {} : { accept: entry.settlementSignature },
       changes: [],
-      error: entry.stopped ? stoppedJobSentence(entry.stopped, entry.terms?.contest !== undefined)
+      error: entry.receiptPending ? "The wallet could not verify the USDC payout. Open this job again to check."
+        : entry.stopped ? stoppedJobSentence(entry.stopped, entry.terms?.contest !== undefined)
         : entry.failure === null ? null : earnFailureSentence(entry.failure),
       ...(entry.sending !== undefined && { workSending: entry.sending }),
       // Its room's result waits for the owner's Submit (0.1.23). Its time to deliver runs on the chain's clock: a
@@ -6424,13 +6425,23 @@ export class AgencWallet {
   /** The job, refreshed from the chain first when it is still running. */
   // Only an owner opening a settled job reads deferred credits. No history
   // scan or timer, and never an automatic paid recovery transaction.
-  async #openedJob(job:JobRecord, isOwner:boolean) {
-    const view = await this.#jobView(job,isOwner);
-    if (!isOwner || !this.#polls.marketVisible || this.#polls.held() || this.#polls.backingOff() ||
-        job.mint !== USDC || !job.task || job.phase !== "done") return view;
+  async #openedJob(job: JobRecord, isOwner: boolean) {
+    const visible = () => isOwner && this.#polls.marketVisible && !this.#polls.held() && !this.#polls.backingOff();
+    if (!visible() || job.mint !== USDC || !job.task || job.phase !== "done")
+      return this.#jobView(job, isOwner);
+    const task = job.task;
+    // A hold or inconclusive settlement read at the time of the worker event
+    // must not lose the net amount permanently. Retry only on an explicit open.
+    if (job.role === "working" && job.outcome === "problem" && !this.#store.state.workRecords?.[job.id]?.usdcEarned) {
+      await this.#creditUsdc(job.agentId, task, job.signatures.accept ?? null).catch(() => {});
+      if (this.#store.state.workRecords?.[job.id]?.usdcEarned)
+        job = this.#earnJobs(job.agentId).find(row => row.id === job.id) ?? job;
+    }
+    const view = await this.#jobView(job, isOwner);
+    if (!visible()) return view;
     const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     try {
-      const amount = await outstandingCredit(this.#chain,job.task as Address,recipient);
+      const amount = await outstandingCredit(this.#chain, task as Address, recipient);
       if (amount > 0n)
         view.statusText = `${formatMoney(money(amount,null,USDC))} is still owed to this wallet. Restore access to its USDC account before collecting the credit.`;
     } catch {
