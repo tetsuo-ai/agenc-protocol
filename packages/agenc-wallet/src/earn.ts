@@ -326,8 +326,14 @@ export function serviceMintLimits(agent: Pick<EarnAgent,"serviceDeposits">) {
 
 // An absent mintCaps keeps the worker's SOL minimum in the server query.
 // Retain a zero debit limit during recovery so an old claim can still exit.
-export function scanMintLimits(limits: ReturnType<typeof serviceMintLimits>, unfinished: boolean) {
-  return unfinished || limits.mintCaps[USDC]!.maxRewardAmount !== "0" ? limits : {};
+export function scanMintLimits(
+  limits: ReturnType<typeof serviceMintLimits>,
+  unfinished: boolean,
+  submissions: readonly { settled: boolean; rewardValue?: unknown }[] = [],
+) {
+  if (unfinished || limits.mintCaps[USDC]!.maxRewardAmount !== "0") return limits;
+  // A submitted job may need auto-acceptance after the service is paused.
+  return submissions.some(row => !row.settled && workerMint(row)) ? limits : {};
 }
 
 function chosenMintLimits(minimum = 1n) {
@@ -1515,7 +1521,7 @@ export class EarnHost {
         ...ctx,
         config: {
           ...baseConfig,
-          ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId)),
+          ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions),
           creatorAllowlist: own,
           allowAnyCreator: own === null,
         },
@@ -1606,7 +1612,7 @@ export class EarnHost {
         ? DEFAULT_MAX_REWARD_LAMPORTS
         : this.#options.maxRewardLamports;
     return {
-      ...scanMintLimits(serviceMintLimits(agent), this.hasUnfinishedJob(agent.agentId)),
+      ...serviceMintLimits(agent),
       capabilities: agent.capabilities ?? 1n,
       minRewardLamports: agent.minRewardLamports,
       maxRewardLamports: maxReward,

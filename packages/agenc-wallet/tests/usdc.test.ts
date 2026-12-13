@@ -310,6 +310,10 @@ it("reads the worker's token journal and limits automatic claims to approved dep
   expect(none.mintCaps[USDC]!.maxSinglePaymentAmount).toBe("0");
   expect(scanMintLimits(none, false)).toEqual({});
   expect(scanMintLimits(none, true)).toEqual(none);
+  const review = { settled: false, rewardValue: { mint: USDC, decimals: 6, amount: "1000001" } };
+  expect(scanMintLimits(none, false, [review])).toEqual(none);
+  expect(scanMintLimits(none, false, [{ ...review, settled: true }])).toEqual({});
+  expect(scanMintLimits(none, false, [{ settled: false }])).toEqual({});
   const caps = serviceMintLimits({
     serviceDeposits: () =>
       new Map([
