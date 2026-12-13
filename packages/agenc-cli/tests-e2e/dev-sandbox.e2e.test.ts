@@ -8,10 +8,17 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runDev } from "../src/dev.js";
 import { SANDBOX_PROTOCOL_FEE_BPS } from "../src/sandbox.js";
 import { LocalnetError } from "../src/localnet.js";
+
+// TMPDIR can be inside or alongside a protocol checkout. These cases need
+// an absent stack and must never start a developer's validator.
+vi.mock(import("../src/localnet.js"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  findLocalnetEnv: () => null,
+}));
 
 const REWARD = 1_000_000n;
 const OPERATOR_FEE_BPS = 1000; // 10%
@@ -45,8 +52,6 @@ function scratchProject(): string {
 
 describe("e2e: agenc dev falls back to the in-process litesvm sandbox", () => {
   it("--sandbox runs the full bot loop and settles at the live 500 bps protocol fee", async () => {
-    // Ensure discovery cannot accidentally find a real stack.
-    delete process.env.AGENC_LOCALNET_ENV;
     const logs: string[] = [];
     const summary = await runDev(scratchProject(), {
       sandbox: true,
@@ -96,9 +101,7 @@ describe("e2e: agenc dev falls back to the in-process litesvm sandbox", () => {
   });
 
   it("falls back automatically when no localnet stack is discoverable", async () => {
-    delete process.env.AGENC_LOCALNET_ENV;
     const logs: string[] = [];
-    // A bare tmp dir: findLocalnetEnv walks up from /tmp and finds nothing.
     const summary = await runDev(scratchProject(), {
       log: (line) => logs.push(line),
     });
@@ -111,7 +114,6 @@ describe("e2e: agenc dev falls back to the in-process litesvm sandbox", () => {
   });
 
   it("--localnet still fails hard with setup instructions when nothing is discoverable", async () => {
-    delete process.env.AGENC_LOCALNET_ENV;
     await expect(
       runDev(scratchProject(), { localnet: true, log: () => {} }),
     ).rejects.toThrow(LocalnetError);
