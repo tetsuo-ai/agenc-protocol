@@ -5456,6 +5456,13 @@ export class AgencWallet {
       if (served < expiry && now >= expiry) return true;
       if (frozen) return age >= (now >= expiry ? FROZEN_SETTLE_RETRY_MS : FROZEN_JOB_MS);
       if (this.#deliveryMoments(job).some(at => at > served && at <= now)) return true;
+      // A late outage can outlast the last scheduled retry. Keep another
+      // chance to decide before the landing margin, for this delivery alone.
+      const left = end * 1000 - this.#chainNowMs();
+      if (!job.result?.verified && !job.deliveryRead?.everReadable &&
+          left <= UNREAD_LAST_TRIES_SECS * 1000 && left > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000) {
+        return age >= Math.min(MARKET_JOB_MS, this.#polls.busyTickMs());
+      }
       return due(IDLE_JOB_MS);
     }
     if (job.autoRefundAt != null && served < job.autoRefundAt && now >= job.autoRefundAt) return true;

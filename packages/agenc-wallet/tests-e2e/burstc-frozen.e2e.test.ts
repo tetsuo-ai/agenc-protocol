@@ -78,6 +78,7 @@ export async function frozenCalls(minutes: number, stacks = false, withFiles = f
   for (let seen = -1; seen !== connection.calls.length;) { seen = connection.calls.length; await new Promise<void>(r => realTimeout(r, 150)); }
   connection.calls.length = 0;
   log.length = 0;
+  events.length = 0;
   const t0 = Date.now();
   await advance(world, minutes * 60_000, () => connection.calls.length);
   return { events, count: connection.calls.length, byMethod: connection.calls.reduce<Record<string, number>>((m, c) => (m[c.method] = (m[c.method] ?? 0) + 1, m), {}), log, t0, job };
@@ -96,7 +97,10 @@ it("a frozen job with required files is read only in the pass", async () => {
   // Every call belongs to a pass (the pass at +240 s and at +540 s): none comes seconds after one.
   const offsets = files.log.map(l => Math.round((l.at - files.t0) / 1000));
   expect(offsets.every(o => [240, 540].some(pass => o >= pass && o <= pass + 2))).toBe(true);
-  expect(files.events).toHaveLength(3);
+  // Startup can emit a different number of coalesced overview notices.
+  // During the measured interval nothing changed and no job was due.
+  expect(files.events).toEqual([]);
+  expect(files.byMethod.readRawAccounts ?? 0).toBe(0);
 }, 600_000);
 
 it("a frozen job with required files still settles by itself when the dispute window ends", async () => {
