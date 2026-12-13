@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { KeyPairSigner } from "@solana/kit";
+import { getAddressDecoder, none, type KeyPairSigner } from "@solana/kit";
+import { USDC } from "../src/token.js";
 import type { Chain } from "../src/chain.js";
 import type { MarketServices } from "../src/services.js";
 import { EarnHost, type EarnExecutor } from "../src/earn.js";
@@ -121,7 +122,7 @@ it("hands the executor only the remaining chain time on the host monotonic clock
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as { executorForTask(...args:unknown[]):Promise<string[]> };
     const start = (await import("@tetsuo-ai/agenc-worker")).monotonicMs();
-    const result = await ctx.executorForTask({creator:"buyer",deadline:0n,rewardAmount:100000000n},"task",undefined,null,null,undefined,undefined,undefined,1030n);
+    const result = await ctx.executorForTask({creator:"buyer",deadline:0n,rewardAmount:100000000n,rewardMint:none()},"task",undefined,null,null,undefined,undefined,undefined,1030n);
     const until = Number(result.at(-1)?.replace("boot:",""));
     expect(until-start).toBeGreaterThanOrEqual(29000);
     expect(until-start).toBeLessThanOrEqual(30100);
@@ -236,7 +237,7 @@ it("hands a local room the agreed outputs even without a reservation or a pinned
   await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
   earn.stopAll?.();
   const ctx = seen.contexts.at(-1) as { executorForTask: (...args: unknown[]) => Promise<string[]> };
-  const task = { creator: "Buyer1111111111111111111111111111111111111", deadline: 99n, rewardAmount: 100_000_000n, requiredCapabilities: 1n };
+  const task = { creator: "Buyer1111111111111111111111111111111111111", deadline: 99n, rewardAmount: 100_000_000n, rewardMint: none(), requiredCapabilities: 1n };
   const address = "Task11111111111111111111111111111111111111";
   const argv = await ctx.executorForTask(task, address, undefined, null, null, "Make the table.",
     [outputAgreementCriterion({ requiredFiles: ["report.csv"], allowTextOnly: false })]);
@@ -253,7 +254,7 @@ it.each([[0n, 90n, "90"], [150n, 90n, "90"], [75n, 90n, "75"]])("binds executor 
   try {
     await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as { executorForTask(...args: unknown[]): Promise<string[]> };
-    const argv = await ctx.executorForTask({creator:"buyer", deadline, rewardAmount:100_000_000n}, "task",
+    const argv = await ctx.executorForTask({creator:"buyer", deadline, rewardAmount:100_000_000n,rewardMint:none()}, "task",
       undefined, null, null, undefined, undefined, undefined, expiry);
     expect(argv.at(-1)).toBe(expected);
   } finally { await earn.stopAll(); }
@@ -267,10 +268,17 @@ it("keeps hand-picked jobs available to a named worker with its own ready sandbo
   try {
     await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
-    const dispatch = vi.fn();
+    const dispatched = vi.fn();
+    const dispatch: import("@tetsuo-ai/agenc-worker").WorkerDispatch = operation => {
+      dispatched();
+      return operation(ctx, { agentId: new Uint8Array(32), agentPda: getAddressDecoder().decode(new Uint8Array(32).fill(3)), registered: true, justRegistered: false }, new AbortController().signal);
+    };
     ctx.log({event:"watch.started"});
     ctx.onWorkerReady!(dispatch, dispatch);
-    expect(earn.workerLane("named")).toBe(dispatch);
+    const chosen = await earn.workerLane("named")(async selected => selected.config.mintCaps);
+    expect(dispatched).toHaveBeenCalledOnce();
+    expect(chosen?.[USDC]?.minRewardAmount).toBe("1");
+    expect(ctx.config.mintCaps).toBeUndefined();
     await expect(ctx.withChosenRoom!(async stop => { await ctx.checkChosenRoom!(stop); return !stop.aborted; })).resolves.toBe(true);
   } finally { await earn.stopAll(); }
 });
@@ -599,7 +607,7 @@ it.each(["job","peer-job"].flatMap(mode=>["outputs","private","revision"].map(ki
   const earn=new EarnHost({dataDir:dir,chain:{clientFor:()=>({}),network:"sandbox"} as never,
     services:{resultUploader:()=>({url:"agenc://test",fetch:vi.fn()}),fileLinkPrefix:"agenc://file/"} as never,
     options:{executor:room,checkExecutionReady:callback,roomWork:()=>({} as never)},log:vi.fn(),notify:vi.fn()});
-  const installed=path.join(earn.stateDir("seller"),"service-bundles",pin.digest);fs.mkdirSync(installed,{recursive:true});
+  const installed=path.join(earn.stateDir("seller"),"service-bundles",pin.digest);fs.mkdirSync(installed,{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(installed,"manifest.json"),manifest);fs.writeFileSync(path.join(installed,"passed.json"),JSON.stringify({passed:true,digest:pin.digest}));
   void earn.start({agentId:"seller",signer:{address:"fixture"} as never,minRewardLamports:0n,specialistTerms:()=>({servicePin:pin})});
   try{
