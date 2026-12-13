@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import { AccountRole, getAddressEncoder, lamports, type Address } from "@solana/kit";
+import { getAddressEncoder, lamports, type Address } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
   facade,
   findAgentPda,
   findClaimPda,
   findTaskJobSpecPda,
+  getRewardMintEncoder,
+  getTokenLedgerEncoder,
   getTaskJobSpecDecoder,
   getTaskClaimDecoder,
   findWorkerCompletionBondPda,
@@ -13,6 +15,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
+import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
 import { parseUsdc, formatMoney } from "../src/client/format.js";
 import {
   allowlist,
@@ -60,16 +63,20 @@ async function balance(owner: Address) {
 }
 async function enable(active = true) {
   const [entry, bump] = await allowlist();
-  const data = Buffer.alloc(67);
-  data.set(createHash("sha256").update("account:RewardMint").digest().subarray(0, 8));
-  data.set(key(USDC), 8);
-  data[40] = 6;
-  data[41] = Number(active);
-  data.writeBigUInt64LE(1_000_000n, 42);
-  data.writeBigUInt64LE(300_000n, 50);
-  data.writeBigUInt64LE(600_000n, 58);
-  data[66] = bump;
-  put(entry, data, program);
+  const data = getRewardMintEncoder().encode({
+    mint: USDC, decimals: 6, enabled: active, bump,
+    minReward: 1_000_000n, minDeposit: 300_000n, minBond: 600_000n,
+  });
+  put(entry, Buffer.from(data), program);
+}
+function emptyLedger(task: Address, creator: Address, deposit: bigint, bond: bigint) {
+  // The program reserves room for twelve credits beyond the encoded vector.
+  const data = Buffer.alloc(733);
+  data.set(getTokenLedgerEncoder().encode({
+    task, mint: USDC, creator, deposit, bond,
+    deposits: Array<Address>(4).fill(SYSTEM_PROGRAM_ADDRESS), sealed: false, credits: [],
+  }));
+  return data;
 }
 async function seed() {
   const mint = Buffer.alloc(82);
@@ -192,18 +199,12 @@ it
       // Thaw the fixture. A permissionless withdrawal pays the original address only.
       await fund(owner, 8_999_999n);
       const { escrow } = await tokenFunds(task);
-      const keys = [book, escrow, vault, USDC, owner, await ata(owner), owner, SPL];
-      const payer = await sandbox.market.fundedSigner();
-      await sandbox.chain.clientFor(payer).send([
-        {
-          programAddress: program,
-          accounts: keys.map((address, i) => ({
-            address,
-            role: [0, 2, 5, 6].includes(i) ? AccountRole.WRITABLE : AccountRole.READONLY,
-          })),
-          data: createHash("sha256").update("global:withdraw_token_credit").digest().subarray(0, 8),
-        },
+      const withdrawal = await facade.withdrawTokenCredit(task, USDC, owner, owner);
+      expect(withdrawal.accounts.map(({ address }) => address)).toEqual([
+        book, escrow, vault, USDC, owner, await ata(owner), owner, SPL,
       ]);
+      const payer = await sandbox.market.fundedSigner();
+      await sandbox.chain.clientFor(payer).send([withdrawal]);
     }
     expect(await balance(owner)).toBe(10_000_000n);
   } else {
@@ -609,12 +610,7 @@ it.each(["approve", "cancel", "bond", "expiry", "ruling"])(
       ...raw,
       data: getTaskEncoder().encode({ ...source, rewardMint: some(USDC) }),
     } as never);
-    const ledger = Buffer.alloc(733);
-    ledger.set(createHash("sha256").update("account:TokenLedger").digest().subarray(0, 8));
-    for (const [i, address] of [task, USDC, source.creator].entries()) ledger.set(key(address!), 8 + 32 * i);
-    ledger.writeBigUInt64LE(300_000n, 104);
-    ledger.writeBigUInt64LE(640_045n, 112);
-    put(book, ledger, program);
+    put(book, emptyLedger(task, source.creator, 300_000n, 640_045n), program);
     await enable(false);
     if (action === "expiry") sandbox.advanceClock(3 * 86400 + 1);
     const show = await wallet.getJob(job.id, true);
@@ -717,12 +713,7 @@ it.skipIf(!("withRewardAccounts" in facade))(
       data: getTaskEncoder().encode({ ...data, rewardAmount: 1_000_001n, rewardMint: some(USDC) }),
     } as never);
     const { book } = await tokenFunds(task);
-    const ledger = Buffer.alloc(733);
-    ledger.set(createHash("sha256").update("account:TokenLedger").digest().subarray(0, 8));
-    for (const [i, address] of [task, USDC, data.creator].entries()) ledger.set(key(address!), 8 + 32 * i);
-    ledger.writeBigUInt64LE(300_011n, 104);
-    ledger.writeBigUInt64LE(600_022n, 112);
-    put(book, ledger, program);
+    put(book, emptyLedger(task, data.creator, 300_011n, 600_022n), program);
     await fund(worker.address as Address, 500_000n);
     await wallet.fundAgent(worker.id, { usdCents: 2000 });
     await wallet.setPolicy(worker.id, {

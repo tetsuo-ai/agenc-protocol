@@ -8,6 +8,7 @@ import {
 import {
   facade,
   CLASSIC_TOKEN_PROGRAM,
+  getRewardMintEncoder,
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   values,
   findAgentPda,
@@ -105,20 +106,18 @@ async function seedRewardToken(
     seed(await facade.rewardAta(owner, mint), data);
   }
   const [entry, bump] = await facade.findRewardMintPda(mint);
-  const data = Buffer.alloc(67);
-  data.set([233, 63, 191, 22, 229, 91, 74, 155, ...encode.encode(mint), 6, 1]);
-  [1_000_000n, 300_000n, 600_000n].forEach((value, i) =>
-    data.writeBigUInt64LE(value, 42 + i * 8),
-  );
-  data[66] = bump;
-  seed(entry, data, AGENC_COORDINATION_PROGRAM_ADDRESS);
+  const setEnabled = (enabled: boolean) => {
+    const data = getRewardMintEncoder().encode({
+      mint, decimals: 6, enabled, bump,
+      minReward: 1_000_000n, minDeposit: 300_000n, minBond: 600_000n,
+    });
+    seed(entry, Uint8Array.from(data), AGENC_COORDINATION_PROGRAM_ADDRESS);
+  };
+  setEnabled(true);
   return {
     mint,
     readAccount: svmReader(svm),
-    disable: () => {
-      data[41] = 0;
-      seed(entry, data, AGENC_COORDINATION_PROGRAM_ADDRESS);
-    },
+    disable: () => setEnabled(false),
   };
 }
 
