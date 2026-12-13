@@ -22,7 +22,12 @@
  * A2 hooks (no claim/submit hook exists in the inventory), so they are done with
  * the SDK as test scaffolding.
  */
+import { address, getAddressEncoder, lamports, type Address } from "@solana/kit";
 import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS,
+  CLASSIC_TOKEN_PROGRAM,
+  USDC_MINT,
+  getRewardMintEncoder,
   facade,
   findAgentPda,
   findTaskPda,
@@ -37,7 +42,7 @@ import type { LocalMarketplace } from "@tetsuo-ai/marketplace-sdk/testing";
 import { QueryClient } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   AgencProvider,
   ReadTransportUnsupportedError,
@@ -124,14 +129,44 @@ function makeWrapper(config: AgencProviderConfig) {
   };
 }
 
-describe("e2e (hooks-only): hire -> review -> accept on the real program", () => {
-  let market: LocalMarketplace;
+/** Seed only the mint, terms and balances. The program creates the listing and settles the job. */
+async function fundUsdc(market: LocalMarketplace, buyer: Address, seller: Address) {
+  const { svm } = market;
+  const mint = address(USDC_MINT);
+  const encode = getAddressEncoder();
+  function put(key: Address, data: Uint8Array, programAddress: Address = address(CLASSIC_TOKEN_PROGRAM)) {
+    const space = BigInt(data.length);
+    svm.setAccount({
+      address: key, data, programAddress, space, executable: false,
+      lamports: lamports(svm.minimumBalanceForRentExemption(space)),
+    });
+  }
+  const bytes = Buffer.alloc(82);
+  bytes.writeBigUInt64LE(20_000_000n, 36);
+  bytes.set([6, 1], 44);
+  put(mint, bytes);
+  for (const owner of [buyer, seller, market.admin.address]) {
+    const data = Buffer.alloc(165);
+    data.set(encode.encode(mint));
+    data.set(encode.encode(owner), 32);
+    data.writeBigUInt64LE(owner === market.admin.address ? 0n : 10_000_000n, 64);
+    data[108] = 1;
+    put(await facade.rewardAta(owner, mint), data);
+  }
+  const [entry, bump] = await facade.findRewardMintPda(mint);
+  put(entry, Uint8Array.from(getRewardMintEncoder().encode({
+    mint, decimals: 6, enabled: true, minReward: 1_000_000n, minDeposit: 300_000n, minBond: 600_000n, bump,
+  })), AGENC_COORDINATION_PROGRAM_ADDRESS);
+  const readAccount: facade.ReadAccountSnapshot = async key => {
+    const account = svm.getAccount(key);
+    return account?.exists ? { owner: account.programAddress, data: Uint8Array.from(account.data) } : null;
+  };
+  return { mint, readAccount };
+}
 
-  beforeAll(async () => {
-    market = await startLocalMarketplace();
-  });
-
-  it("the buyer reads, hires, watches status, and accepts — paying the worker, all via hooks", async () => {
+describe("checkout through the buyer hooks on LiteSVM", () => {
+  it.each(["SOL", "USDC"])("reads, hires and accepts a %s listing and pays the worker", async currency => {
+    const market = await startLocalMarketplace();
     // ---- Scaffolding (SDK directly; NOT the buyer flow under test) ----
     const provider = await market.fundedSigner(); // worker wallet
     const buyer = await market.fundedSigner(); // creator/hiring wallet
@@ -154,7 +189,9 @@ describe("e2e (hooks-only): hire -> review -> accept on the real program", () =>
 
     const listingId = new Uint8Array(32).fill(33);
     const listingSpecHash = new Uint8Array(32).fill(7);
-    const price = 1_000_000n;
+    const token = currency === "USDC" ? await fundUsdc(market, buyer.address, provider.address) : undefined;
+    const funding = token ? { rewardToken: token } : {};
+    const price = token ? 1_000_001n : 1_000_000n;
     await providerClient.createServiceListing({
       providerAgent,
       authority: provider,
@@ -165,7 +202,8 @@ describe("e2e (hooks-only): hire -> review -> accept on the real program", () =>
       specHash: listingSpecHash,
       specUri: "agenc://job-spec/sha256/test",
       price,
-      priceMint: null,
+      priceMint: token?.mint ?? null,
+      ...funding,
       requiredCapabilities: 1n,
       defaultDeadlineSecs: 3600n,
       maxOpenJobs: 0,
@@ -217,6 +255,7 @@ describe("e2e (hooks-only): hire -> review -> accept on the real program", () =>
     await act(async () => {
       hireResult = (await hireHook.current.hire({
         humanless: true,
+        ...funding,
         listing,
         providerAgent,
         taskId,
@@ -265,12 +304,14 @@ describe("e2e (hooks-only): hire -> review -> accept on the real program", () =>
       }),
     ]);
     await providerClient.claimTaskWithJobSpec({
+      ...funding,
       task,
       worker: providerAgent,
       authority: provider,
       jobSpecHash: jobHash,
     });
     await providerClient.submitTaskResult({
+      ...funding,
       task,
       worker: providerAgent,
       authority: provider,
@@ -300,6 +341,7 @@ describe("e2e (hooks-only): hire -> review -> accept on the real program", () =>
     });
     await act(async () => {
       await reviewHook.current.accept({
+        ...funding,
         worker: providerAgent,
         treasury: market.admin.address,
         workerAuthority: provider.address,
@@ -319,6 +361,16 @@ describe("e2e (hooks-only): hire -> review -> accept on the real program", () =>
     );
 
     const workerBalAfter = market.svm.getBalance(provider.address) ?? 0n;
-    expect(workerBalAfter).toBeGreaterThan(workerBalBefore);
+    if (token) {
+      async function balance(owner: Address) {
+        const ata = await facade.rewardAta(owner, token!.mint);
+        return Buffer.from(svmBytes(market, ata)!).readBigUInt64LE(64);
+      }
+      expect(await balance(buyer.address)).toBe(8_999_999n);
+      expect(await balance(provider.address)).toBe(10_990_001n);
+      expect(await balance(market.admin.address)).toBe(10_000n);
+    } else {
+      expect(workerBalAfter).toBeGreaterThan(workerBalBefore);
+    }
   });
 });
