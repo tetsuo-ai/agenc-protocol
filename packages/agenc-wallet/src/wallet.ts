@@ -917,6 +917,7 @@ export class AgencWallet {
   // Two confirmed absences pause only automatic observation, never alter the journal.
   readonly #absent = new Map<string, number>();
   #customInterval = false;
+  #pollEpoch = 0;
   /**
    * Deliveries the wallet could not read, per job and delivery (`#lookKey`), and when it looks for each again by itself
    * (0.1.31): 30 s, doubling, at most an hour, daily after 10 looks that found nothing. Never near a money decision
@@ -5439,6 +5440,10 @@ export class AgencWallet {
     const { visible, looking } = this.#polls.settings;
     const first = Math.min(visible && looking ? MARKET_JOB_MS : IDLE_JOB_MS, this.#firstSightMs(job));
     if (absent) return age >= first;
+    // Keep jobs on common one- and five-minute boundaries even after the
+    // window hides or a separate protection check brings one job forward.
+    const due = (period: number) => age >= period || (now >= this.#pollEpoch &&
+      served < now - (now - this.#pollEpoch) % period);
     const end = job.reviewDeadlineAt;
     const frozen = job.chainStatus === "reject_frozen";
     if ((frozen || job.chainStatus === "pending_validation") && end != null) {
@@ -5448,10 +5453,10 @@ export class AgencWallet {
       if (served < expiry && now >= expiry) return true;
       if (frozen) return age >= (now >= expiry ? FROZEN_SETTLE_RETRY_MS : FROZEN_JOB_MS);
       if (this.#deliveryMoments(job).some(at => at > served && at <= now)) return true;
-      return age >= IDLE_JOB_MS;
+      return due(IDLE_JOB_MS);
     }
     if (job.autoRefundAt != null && served < job.autoRefundAt && now >= job.autoRefundAt) return true;
-    return age >= first;
+    return due(first);
   }
 
   #trackDueSubmissions(): void {
@@ -10226,15 +10231,13 @@ export class AgencWallet {
     const wallets = this.#walletIds();
     const revision = this.#balanceRevision;
     const before = this.#balances;
-    let shared: BalanceSnapshot | undefined;
-    const panel = this.#polls.settings.visible && this.#polls.settings.looking;
-    const balances = !this.#polls.backingOff() && (!only || panel) ? {
+    const balances = !this.#polls.backingOff() ? {
       addresses: wallets.map(wallet => wallet.address),
       accept: (amounts: bigint[]) => {
         // A send, a new agent or a newer overview supersedes this read.
         if (revision !== this.#balanceRevision || before !== this.#balances || this.#balancesReading) return;
-        shared = this.#keepBalances(wallets, amounts);
-        if (this.#historySeen?.key !== balanceKey(shared)) this.#balanceReadDue = true;
+        this.#jobBalances = this.#keepBalances(wallets, amounts);
+        if (this.#historySeen?.key !== balanceKey(this.#jobBalances)) this.#balanceReadDue = true;
       },
     } : undefined;
     const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => ({
@@ -10279,8 +10282,11 @@ export class AgencWallet {
     await this.#watchFrozenWork().catch((error) => {
       this.#log(`turned-down work check: ${describeError(error)}`);
     });
-    const quiet = open.every(job => this.#awaitsDeliveryLook(job)) && this.#frozenWork.size === 0 && !this.#timeCritical();
-    await this.#noticeDepositsIfChanged(quiet, shared).catch((error) => {
+    // A targeted read can run a few seconds before housekeeping. Keep
+    // deposit checks running even if the jobs were already served.
+    const active = Object.values(this.#store.state.jobs).some(job => job.phase === "active" && (this.#absent.get(job.id) ?? 0) < 2);
+    const quiet = !active && open.every(job => this.#awaitsDeliveryLook(job)) && this.#frozenWork.size === 0 && !this.#timeCritical();
+    await this.#noticeDepositsIfChanged(quiet, periodic ? this.#jobBalances : undefined).catch((error) => {
       this.#log(`deposit check: ${describeError(error)}`);
     });
     await this.#refill().catch((error) => {
@@ -10327,6 +10333,7 @@ export class AgencWallet {
 
   #historySeen: { key: string; at: number } | null = null;
   #balancePass: { at: number; wallets: string } | null = null;
+  #jobBalances: BalanceSnapshot | undefined;
   #balanceReadDue = true;
 
   /**
@@ -10344,7 +10351,8 @@ export class AgencWallet {
     if (quiet && !this.#balanceReadDue && last !== null && last.wallets === wallets && now >= last.at && now - last.at < IDLE_BALANCE_PASS_MS &&
         this.#balances?.offline === false && !this.#historyUnfinished()) return;
     this.#balanceReadDue = false;
-    const balances = shared && this.#balances === shared ? shared : await this.#readBalances(true);
+    const balances = shared && this.#balances === shared && now >= shared.at && now - shared.at < MARKET_JOB_MS
+      ? shared : await this.#readBalances(true);
     this.#balancePass = balances.offline ? null : { at: now, wallets };
     const key = balanceKey(balances);
     const seen = this.#historySeen;
@@ -10444,6 +10452,7 @@ export class AgencWallet {
     if (this.#timer !== null || this.#closed) return;
     let lastTickAt = Date.now();
     this.#customInterval = intervalMs !== undefined;
+    this.#pollEpoch = this.#now();
     if (!this.#polls.held()) void this.#tick(true);
     const busy = (): boolean => this.#timeCritical();
     const due = (): boolean => {
