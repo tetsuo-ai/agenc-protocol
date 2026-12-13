@@ -507,9 +507,13 @@ impl<'info> Funds<'info> {
                 return Ok(());
             }
         }
+        // The creator may already have received bond rent by direct
+        // lamport mutation. Passing that wallet to a subsequent CPI would
+        // expose only half of the transfer to the runtime. Collect the ATA
+        // rent in L and close L to the creator after the last CPI.
         close_token_account_account_info(
             &self.vault,
-            creator,
+            &self.record,
             &self.escrow,
             &[b"escrow", self.ledger.task.as_ref(), &[self.bump]],
             &self.program,
