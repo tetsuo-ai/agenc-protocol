@@ -139,7 +139,8 @@ after those constraints. All failures roll back account creation and CPIs.
 Reject wrong program, mint, PDA, ATA, authority or payee. Use existing
 MissingTokenAccounts, InvalidTokenMint, InvalidTokenEscrow,
 InvalidTokenAccountOwner, TokenEscrowFrozen, TokenTransferFailed,
-InvalidDisputeBond and RewardTooSmall errors. A frozen V blocks SPL movement
+InvalidDisputeBond and RewardTooSmall errors. The old TokenMintFreezeAuthorityEnabled
+code stays reserved for wire compatibility. A frozen V blocks SPL movement
 until the mint authority thaws it. No SOL fallback. A missing or frozen
 canonical destination instead records a credit in L, emits TokenCreditDeferred
 and continues the other payments. Never sweep credit, deposit or reserve

@@ -262,11 +262,16 @@ transfer token ownership to the TaskEscrow PDA. Accepting that account at task
 creation makes custody undiscoverable to ATA-deriving clients and can block or
 substitute terminal settlement.
 
-Every token-task ingress, transfer, sweep, and close therefore derives and requires
-the classic Token Program ATA for `(TaskEscrow PDA, reward mint)`. Validation also
-runs inside the lowest-level transfer and close primitives, so a future caller
-cannot bypass the binding by omitting a handler-level check. The mint must pass protocol multisig admission for new tasks. A governed
-mint may have a freeze authority. The custody account must be initialized and unfrozen.
+Every token-task ingress, transfer, sweep and close requires the classic Token
+Program ATA for `(TaskEscrow PDA, reward mint)`. Ingress derives and checks the
+address. The private transfer and close methods require a bound `Funds` value.
+Its constructor validates the task ledger, escrow PDA, canonical vault address,
+mint, authority, account state and token program before any signed movement.
+All payments in that settlement use those same accounts. A caller cannot pass
+a different vault to either method.
+
+The protocol multisig admits mints for new tasks and listings. A governed
+mint may have a freeze authority. The vault must be initialized and unfrozen.
 See [USDC_SPEC.md](USDC_SPEC.md) for removal and deferred payouts.
 
 This deliberately fails closed for any historical task funded into a noncanonical
