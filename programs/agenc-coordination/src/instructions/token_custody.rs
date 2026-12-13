@@ -198,6 +198,22 @@ fn destination_ready(ata: &AccountInfo, wallet: &Pubkey, mint: &Pubkey) -> Resul
     Ok(data.owner == *wallet && !data.is_frozen())
 }
 
+pub(crate) fn settle_claim<'info>(
+    task: &Account<'info, Task>,
+    prefix: &[AccountInfo<'info>],
+    agent: Pubkey,
+    wallet: Pubkey,
+    forfeit: bool,
+    now: i64,
+) -> Result<u64> {
+    let (recipient, dest) = if forfeit {
+        (task.creator, meta(prefix, 5)?)
+    } else {
+        (wallet, meta(prefix, 6)?)
+    };
+    Funds::from_prefix(task, prefix)?.settle_deposit(agent, recipient, dest, now)
+}
+
 pub(crate) struct Funds<'info> {
     pub ledger: TokenLedger,
     record: AccountInfo<'info>,

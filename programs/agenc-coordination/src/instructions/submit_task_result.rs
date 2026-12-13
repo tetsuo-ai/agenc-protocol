@@ -70,8 +70,8 @@ pub struct SubmitTaskResult<'info> {
     pub system_program: Program<'info, System>,
 }
 
-pub fn handler(
-    ctx: Context<SubmitTaskResult>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, SubmitTaskResult<'info>>,
     proof_hash: [u8; HASH_SIZE],
     result_data: Option<[u8; RESULT_DATA_SIZE]>,
 ) -> Result<()> {
@@ -187,7 +187,16 @@ pub fn handler(
     // wallet (a resubmission finds none left). A contest entry keeps its own
     // deposit until its settlement. Full surface only.
     #[cfg(not(feature = "mainnet-canary"))]
-    if !is_contest_configured_task(task) {
+    if task.reward_mint.is_some() {
+        use super::token_custody::{meta, Funds};
+        let r = ctx.remaining_accounts;
+        Funds::from_prefix(task, r)?.settle_deposit(
+            ctx.accounts.worker.key(),
+            ctx.accounts.authority.key(),
+            meta(r, 5)?,
+            clock.unix_timestamp,
+        )?;
+    } else if !is_contest_configured_task(task) {
         refund_claim_deposit(
             &claim.to_account_info(),
             &ctx.accounts.authority.to_account_info(),

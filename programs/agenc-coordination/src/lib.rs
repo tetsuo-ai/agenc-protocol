@@ -467,7 +467,9 @@ pub mod agenc_coordination {
     }
 
     /// Claim a task only when its content-addressed job specification pointer exists.
-    pub fn claim_task_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
+    pub fn claim_task_with_job_spec<'info>(
+        ctx: Context<'_, '_, '_, 'info, ClaimTaskWithJobSpec<'info>>,
+    ) -> Result<()> {
         instructions::claim_task::handler_with_job_spec(ctx)
     }
 
@@ -502,13 +504,15 @@ pub mod agenc_coordination {
     /// Within one hour of claiming its deposit comes back; later the deposit goes
     /// to the buyer and the worker's record counts an expired claim. Exit path.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn release_claim(ctx: Context<ReleaseClaim>) -> Result<()> {
+    pub fn release_claim<'info>(
+        ctx: Context<'_, '_, '_, 'info, ReleaseClaim<'info>>,
+    ) -> Result<()> {
         instructions::release_claim::handler(ctx)
     }
 
     /// Submit a result for creator review before final settlement.
-    pub fn submit_task_result(
-        ctx: Context<SubmitTaskResult>,
+    pub fn submit_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, SubmitTaskResult<'info>>,
         proof_hash: [u8; 32],
         result_data: Option<[u8; 64]>,
     ) -> Result<()> {
@@ -819,7 +823,9 @@ pub mod agenc_coordination {
     /// dispute ruling (chunked settlement). The dispute reaches its recorded
     /// terminal status when the last peer settles.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn settle_dispute_claim(ctx: Context<SettleDisputeClaim>) -> Result<()> {
+    pub fn settle_dispute_claim<'info>(
+        ctx: Context<'_, '_, '_, 'info, SettleDisputeClaim<'info>>,
+    ) -> Result<()> {
         instructions::settle_dispute_claim::handler(ctx)
     }
 
@@ -1535,7 +1541,9 @@ pub mod agenc_coordination {
     /// applicable no-show/rejection surplus to the treasury. Exit path — settles
     /// even while paused (money never locks).
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn reclaim_terminal_claim(ctx: Context<ReclaimTerminalClaim>) -> Result<()> {
+    pub fn reclaim_terminal_claim<'info>(
+        ctx: Context<'_, '_, '_, 'info, ReclaimTerminalClaim<'info>>,
+    ) -> Result<()> {
         instructions::reclaim_terminal_claim::handler(ctx)
     }
 
@@ -1934,7 +1942,9 @@ pub mod agenc_coordination {
     }
 
     /// Claim a task only when its content-addressed job specification pointer exists.
-    pub fn claim_task_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
+    pub fn claim_task_with_job_spec<'info>(
+        ctx: Context<'_, '_, '_, 'info, ClaimTaskWithJobSpec<'info>>,
+    ) -> Result<()> {
         instructions::claim_task::handler_with_job_spec(ctx)
     }
 
@@ -1965,8 +1975,8 @@ pub mod agenc_coordination {
     }
 
     /// Submit a result for creator review before final settlement.
-    pub fn submit_task_result(
-        ctx: Context<SubmitTaskResult>,
+    pub fn submit_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, SubmitTaskResult<'info>>,
         proof_hash: [u8; 32],
         result_data: Option<[u8; 64]>,
     ) -> Result<()> {

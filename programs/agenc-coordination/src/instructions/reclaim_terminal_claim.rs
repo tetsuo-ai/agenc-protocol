@@ -188,7 +188,7 @@ fn reclaim_surplus_recipient(
     }
 }
 
-pub fn handler(ctx: Context<ReclaimTerminalClaim>) -> Result<()> {
+pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ReclaimTerminalClaim<'info>>) -> Result<()> {
     // Exit/cleanup path: must work even while the protocol is paused — a pause
     // must not keep a stranded claim (and the Task PDA behind it) locked.
     check_version_compatible_for_exit(&ctx.accounts.protocol_config)?;
@@ -290,7 +290,7 @@ pub fn handler(ctx: Context<ReclaimTerminalClaim>) -> Result<()> {
     // submitters are always made whole.
     let claim_info = claim.to_account_info();
     let total = claim_info.lamports();
-    let surplus = if submitted_straggler {
+    let surplus = if submitted_straggler || task.reward_mint.is_some() {
         0
     } else {
         let rent_min = Rent::get()?.minimum_balance(claim_info.data_len());
@@ -306,6 +306,16 @@ pub fn handler(ctx: Context<ReclaimTerminalClaim>) -> Result<()> {
     // Review R1-2 / R2-3: a forfeit takes exactly the posted deposit (the entry
     // deposit for a contest), and only when the surplus reaches it; old-rate
     // rent above today's minimum closes to the worker with the claim.
+    if task.reward_mint.is_some() {
+        super::token_custody::settle_claim(
+            task,
+            ctx.remaining_accounts,
+            worker.key(),
+            worker.authority,
+            recipient == ReclaimSurplus::Creator,
+            clock.unix_timestamp,
+        )?;
+    }
     let due = if recipient == ReclaimSurplus::Treasury {
         CONTEST_ENTRY_DEPOSIT_LAMPORTS
     } else {

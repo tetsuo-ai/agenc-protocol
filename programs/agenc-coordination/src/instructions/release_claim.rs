@@ -118,7 +118,7 @@ fn releasable_task_status(status: TaskStatus) -> bool {
     )
 }
 
-pub fn handler(ctx: Context<ReleaseClaim>) -> Result<()> {
+pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ReleaseClaim<'info>>) -> Result<()> {
     check_version_compatible_for_exit(&ctx.accounts.protocol_config)?;
     let now = Clock::get()?.unix_timestamp;
     // Create a missing record first: the create is a CPI, and a CPI made after
@@ -198,7 +198,16 @@ pub fn handler(ctx: Context<ReleaseClaim>) -> Result<()> {
             now,
         )?;
     }
-    if deposit_refunded {
+    if ctx.accounts.task.reward_mint.is_some() {
+        super::token_custody::settle_claim(
+            &ctx.accounts.task,
+            ctx.remaining_accounts,
+            worker_key,
+            ctx.accounts.authority.key(),
+            !deposit_refunded,
+            now,
+        )?;
+    } else if deposit_refunded {
         refund_claim_deposit(
             &claim_info,
             &ctx.accounts.authority.to_account_info(),
