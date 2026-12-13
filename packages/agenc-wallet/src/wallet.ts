@@ -1784,7 +1784,10 @@ export class AgencWallet {
    */
   #postCost(rate: number | null): WalletOverview["postCost"] {
     const cached = this.#postCostCache;
-    if ((cached === null || this.#now() - cached.at >= POST_COST_TTL_MS) && this.#postCostReading === null) {
+    // The posting limit and cancellation record both persist once made.
+    // These are preview costs only. Every binding quote reads them afresh.
+    const permanent = cached && !cached.firstRecordRent && cached.cancellationRent === 0n;
+    if (!permanent && (cached === null || this.#now() - cached.at >= POST_COST_TTL_MS) && this.#postCostReading === null) {
       this.#postCostReading = requestDeposits(this.#chain, this.mainAddress)
         .then((deposits) => {
           this.#postCostCache = { at: this.#now(), ...deposits };
