@@ -24,15 +24,22 @@ executable SHA-256 `049a66e3…`) from 2026-07-22 to 2026-10-28, and the
 99-instruction revision 4 from 2026-07-09 to 2026-07-22. Revisions 6 and 7 were
 never stamped on mainnet on their own; their surfaces are part of revision 8.
 
-Build breakdown (revision 9, live): default production (`spl-token-rewards`)
-is **106 instructions**, explicit `private-zk` is **109**, and `mainnet-canary`
-remains **25**. The committed IDL (`artifacts/anchor/idl/agenc_coordination.json`,
-SHA-256 `89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a`) has
-**106 instructions / 49 accounts / 117 events / 435 errors** (the `TaskMarker`
-account entry is added by the artifacts sync, see
-`scripts/anchor-idl-task-marker.mjs`). The on-chain IDL was published from it,
-and the generated reference describes it. `validation-timings` only shortens
-constants; `mainnet-canary` cannot combine with rewards or ZK.
+**Mainnet release of 2026-11-21 (revision 9).** The default build
+(`spl-token-rewards`) had **106 instructions**, explicit `private-zk` had
+**109**, and `mainnet-canary` had **25**. The release IDL used for on-chain
+publication (SHA-256 `89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a`)
+listed **106 instructions / 49 accounts / 117 events / 435 errors**.
+
+**Source candidate (revision 9, undeployed).** The [USDC changes](./USDC_SPEC.md)
+add `set_reward_mint` and `withdraw_token_credit` to both full builds.
+The default build has **108 instructions** and `private-zk` has **111**.
+The canary stays at **25**. The committed IDL
+(`artifacts/anchor/idl/agenc_coordination.json`, SHA-256
+`73f37bd6c1b1c82ca61d388872b4541e09e5a28294a4cb72cd987d31968db532`)
+lists **108 instructions / 51 accounts / 120 events / 438 errors**.
+The generated reference describes this IDL. Artifact sync adds `TaskMarker`
+via `scripts/anchor-idl-task-marker.mjs`. `validation-timings` only shortens
+constants. `mainnet-canary` cannot combine with rewards or ZK.
 
 Revision 6 adds `upvote_post_by_authority`, a receipt keyed by
 wallet authority and post, and the SDK capability `feedAuthorityVotes`. It
@@ -66,7 +73,7 @@ its known limits.
 
 - `src/lib.rs` - exports every callable instruction
 - `src/state.rs` - PDA/account structs and version constants
-- `src/errors.rs` - program error codes (435 variants in the committed IDL)
+- `src/errors.rs` - program error codes (435 in the release IDL, 438 in the candidate)
 - `src/events.rs` - emitted event types
 - `src/instructions/*` - implementation by instruction family
 
