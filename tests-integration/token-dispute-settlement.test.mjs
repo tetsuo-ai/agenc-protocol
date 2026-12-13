@@ -7,6 +7,7 @@ import { govern, ingress, claimPrefix, custody, ledger, rw } from "./token-task-
 // hidden by an omitted destination.
 
 import test from "node:test";
+import { ComputeBudgetProgram } from "@solana/web3.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
@@ -219,7 +220,7 @@ async function resolveTokenDispute(w, r, approve) {
       bondTreasury: w.admin.publicKey,
       taskSubmission: r.submission, taskValidationConfig: null})
     .remainingAccounts([rw(ledger(r.task))]).instruction();
-  expectOk(send(w.svm, ix, [w.admin]), `token-dispute: resolve (${approve ? "approve" : "reject"})`);
+  expectOk(sendMany(w.svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), ix], [w.admin]), `token-dispute: resolve (${approve ? "approve" : "reject"})`);
 }
 
 test("token dispute Refund: creator receives the non-slash half, then the deferred reserve reaches treasury and both escrows close", async () => {
@@ -408,7 +409,7 @@ test("token dispute expiry: permissionless expiry returns all principal and clos
 
   const crank = Keypair.generate();
   w.svm.airdrop(crank.publicKey, BigInt(10e9));
-  expectOk(send(w.svm, await makeProgram(crank).methods
+  expectOk(sendMany(w.svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), await makeProgram(crank).methods
     .expireDispute()
     .accounts({
       dispute: r.dispute, task: r.task, escrow: r.escrow,
@@ -422,7 +423,7 @@ test("token dispute expiry: permissionless expiry returns all principal and clos
       creatorCompletionBond: r.creatorBond, workerCompletionBond: r.workerBond,
       taskSubmission: r.submission, taskValidationConfig: null, workerStats: agentStatsPda(w.providerAgent), systemProgram: SystemProgram.programId})
     .remainingAccounts([rw(ledger(r.task))])
-    .instruction(), [crank]), "token-dispute: expire");
+    .instruction()], [crank]), "token-dispute: expire");
 
   assertTokenConservation(w, r, {
     creator: REWARD + BOND, worker: DEPOSIT, treasury: 0n, escrow: 0n,

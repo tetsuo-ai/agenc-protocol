@@ -1,10 +1,10 @@
 // Paired worlds for the revision 9 SOL surface and allowlisted classic SPL.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { ComputeBudgetProgram, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
   arr, id32, Keypair, SystemProgram, TOKEN_PROGRAM_ID as P, ASSOCIATED_TOKEN_PROGRAM_ID as X,
-  makeProgram, freshWorld, configureTestMultisig, send, expectFail, expectOk, decode, isClosed,
+  makeProgram, freshWorld, configureTestMultisig, send, sendMany, expectFail, expectOk, decode, isClosed,
   findEvents, tokenAmount, agentStatsPda, creatorStatsPda, disputeBondPda, moderationBlockPda,
   listingModV2Pda, warpSeconds, setSurfaceRevision, seatTestAuthorityResolver,
 } from "./harness.mjs";
@@ -34,7 +34,10 @@ function measure(w, label, result) {
 async function tx(w, label, builder, payer, prefix = [], expected = null, owners = []) {
   const ix = await builder.remainingAccounts([...(w.mint ? prefix : []), ...owners]).instruction();
   w.svm.expireBlockhash();
-  const result = send(w.svm, ix, Array.isArray(payer) ? payer : [payer]);
+  // PDA bumps and the number of SPL legs vary. Leave room for costly rulings and hires.
+  const ixs = w.mint && /^(resolve_|expire_dispute|hire_from_)/.test(label)
+    ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), ix] : [ix];
+  const result = sendMany(w.svm, ixs, Array.isArray(payer) ? payer : [payer]);
   if (expected) return expectFail(result, expected, label);
   return measure(w, label, result);
 }
@@ -110,7 +113,7 @@ function review(w) {
 }
 
 function submit(w) {
-  return tx(w, "submit_task_result", w.providerProg.methods.submitTaskResult(arr(id32()), blank(64, 7))
+  return tx(w, isClosed(w.svm, w.submission) ? "submit_task_result" : "resubmit_task_result", w.providerProg.methods.submitTaskResult(arr(id32()), blank(64, 7))
     .accounts({ ...review(w), worker: w.providerAgent, authority: w.workerAuthority, systemProgram }),
     w.provider, [...w.F, rw(w.W)]);
 }
