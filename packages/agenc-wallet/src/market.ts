@@ -86,7 +86,7 @@ import {
   type TaskSubmission,
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
-import type { Chain } from "./chain.js";
+import type { Chain, RawAccount } from "./chain.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
 import { WalletError } from "./errors.js";
 import type { MarketServices } from "./services.js";
@@ -940,7 +940,7 @@ export async function observeAccounts(chain: Chain, addresses: readonly Address[
   const unique = [...new Set(addresses)];
   // The RPC splits larger requests into separate slots. Keep each job's
   // accounts together, or let its lane read them when it observes the job.
-  if (unique.length < 2 || unique.length > 100) return undefined;
+  if (!unique.length || (fallback && unique.length === 1) || unique.length > 100) return undefined;
   let accounts: Awaited<ReturnType<Chain["readRawAccounts"]>>;
   try {
     accounts = await chain.readRawAccounts(unique);
@@ -970,12 +970,13 @@ const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
  */
 export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
   task: Address; provider: Address | null; frozen?: boolean; checkRecord?: boolean;
-}>, onClock?: (seconds: number) => void) {
+}>, onClock?: (seconds: number) => void, registrations?: ReadonlyMap<Address, RawAccount>) {
   const groups = await Promise.all(jobs.map(async ({ task, provider, frozen = true, checkRecord }) => {
     if (provider === null) return [task];
     const [claim] = await findClaimPda({ task, bidder: provider });
     const [submission] = await findTaskSubmissionPda({ claim });
-    const keys = [task, submission, claim, provider];
+    const keys = [task, submission, claim];
+    if (!registrations?.has(provider)) keys.push(provider);
     if (frozen) keys.push(await facade.findRejectionDisputeBondPda(task));
     if (checkRecord) keys.push(await providerRecordAddress(provider));
     return keys;
@@ -1004,12 +1005,12 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
     }
     return reader;
   }));
-  if (calls.length === 1) return readers[0];
+  if (calls.length === 1 && !registrations?.size) return readers[0];
   const covered = new Map<Address, number>();
   calls.forEach((keys, index) => { for (const key of keys) if (readers[index] !== undefined) covered.set(key, index); });
   return async (key: Address) => {
     const index = covered.get(key);
-    return index === undefined ? chain.readRawAccount(key) : readers[index]!(key);
+    return index === undefined ? registrations?.get(key) ?? chain.readRawAccount(key) : readers[index]!(key);
   };
 }
 

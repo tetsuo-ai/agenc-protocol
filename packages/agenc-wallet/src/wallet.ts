@@ -92,7 +92,7 @@ import { unreadableDeliveryWords } from "./client/types.js";
 import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
-import { isNetworkTrouble, pollRead, scopedChainReads, transferInstruction, type Chain } from "./chain.js";
+import { isNetworkTrouble, pollRead, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
 import { RpcBusyError } from "./rpc-limit.js";
 
 /**
@@ -399,7 +399,8 @@ const OFFLINE_BALANCE_CACHE_MS = 4_000;
 /** The dollar figure beside amounts the panel shows is kept this long. Amounts that bind money never use it. */
 const DISPLAY_RATE_TTL_MS = 5 * 60_000;
 /** An agent's marketplace record, as the overview shows it, is kept this long. */
-const REGISTRATION_CACHE_MS = 5 * 60_000;
+const REGISTRATION_CACHE_MS = 10 * 60_000;
+const CLOCK_OFFSET_MS = 10 * 60_000;
 /** A fresh overview keeps a registration read less than this long ago (focus flicker was 4 reads each time). */
 const FRESH_REGISTRATION_MIN_MS = 30_000;
 /** Minimum gap for a job awaiting its first submission. */
@@ -4484,6 +4485,7 @@ export class AgencWallet {
   }
 
   #recordRefund(jobId: string, signature: string | null, message: string | null): void {
+    this.#forgetWorker(jobId);
     const refunded = this.#store.state.jobs[jobId];
     if (refunded !== undefined) this.#forgetRecordCost(refunded);
     this.#patchJob(jobId, (entry, draft) => {
@@ -4523,6 +4525,7 @@ export class AgencWallet {
   }
 
   #recordPaid(jobId: string, signature: string | null): void {
+    this.#forgetWorker(jobId);
     this.#patchJob(jobId, (entry, draft) => {
       if (entry.outcome === "paid") return;
       entry.phase = "done";
@@ -5093,8 +5096,8 @@ export class AgencWallet {
       // The watch is bookkeeping: a look that finds nothing new tells nobody (the caller announces a change).
       this.#patchJob(job.id, entry => { entry.deliveryRead = next; }, false);
     };
-    // The first look and the first gate of a pass take the pass's own clock sample (the job batch's, never older than 1 s
-    // when taken, see #runTick). The look right before a send and the gate after it read the chain again.
+    // Only the first look and gate can use the estimated chain time.
+    // The look right before a send and the gate after it read the chain again.
     const sampled = async (): Promise<number> => passClock ? (await passClock()).seconds : this.#chain.clusterTime();
     const look = async (shared = false): Promise<ReadCheck> => {
       const at = this.#now();
@@ -5345,7 +5348,7 @@ export class AgencWallet {
    * clock can be off). Asked only when the wallet's clock says it is over. Remembered for the housekeeping rule.
    */
   async #reviewIsOver(jobId: string, deadlineSecs: number, clock: () => Promise<TrackingClock> = () => this.#readTrackingClock()): Promise<boolean> {
-    if (deadlineSecs * 1000 > this.#now()) { this.#reviewEnded.delete(jobId); return false; }
+    if (deadlineSecs * 1000 > this.#chainNowMs()) { this.#reviewEnded.delete(jobId); return false; }
     const over = await clock().then(sample => sample.seconds >= deadlineSecs, () => false);
     if (over) this.#reviewEnded.set(jobId, deadlineSecs); else this.#reviewEnded.delete(jobId);
     return over;
@@ -7114,6 +7117,7 @@ export class AgencWallet {
   }
 
   #recordChanges(jobId: string, signature: string, hashHex: string, note: string, notice?: string) {
+    this.#forgetWorker(jobId);
     this.#patchJob(jobId, (entry, state) => {
       entry.changesRequested = true;
       entry.chainStatus = "in_progress";
@@ -7172,6 +7176,7 @@ export class AgencWallet {
           }
           case "reject": {
             const { signature } = await sendRejectAndFreeze(this.#chain, payer, task, provider, reason.hash, await this.#amountWords(), quote, BigInt(quote.rejectionRent.lamports));
+            this.#forgetWorker(jobId);
             const ownSeller = await this.#ownAgentNameAt(provider);
             this.#forgetRecordCost(job);
             const frozen = await this.#readFreezeBack(task, provider);
@@ -7190,6 +7195,7 @@ export class AgencWallet {
           case "dispute": {
             const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
               quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined);
+            this.#forgetWorker(jobId);
             // rt14-a bug 3: name the person's own agent and what left it, the bond with its deposit.
             this.#store.update(state => {
               this.#note(state, { kind: "note", text: disputeNoteText(state.agents[job.agentId]?.name),
@@ -10035,6 +10041,20 @@ export class AgencWallet {
 
   /** The chain's clock as a pass last read it (0.1.31). */
   #lastChainClock: TrackingClock | null = null;
+  readonly #workerRecords = new Map<Address, { at: number; raw: RawAccount }>();
+
+  #forgetWorker(jobId: string): void {
+    const worker = this.#provider(this.#jobRecord(jobId));
+    if (worker) this.#workerRecords.delete(worker);
+  }
+
+  #estimatedClock(): TrackingClock | null {
+    const sample = this.#lastChainClock;
+    const now = this.#now();
+    if (!sample || now < sample.readAt || now - sample.readAt >= CLOCK_OFFSET_MS) return null;
+    const elapsed = Math.floor((now - sample.readAt) / 1000);
+    return { seconds: sample.seconds + elapsed, readAt: sample.readAt + elapsed * 1000 };
+  }
 
   /**
    * The chain's time now (ms): its clock as last read, moved on by this computer's clock since. A review's time left in
@@ -10043,7 +10063,8 @@ export class AgencWallet {
    */
   #chainNowMs(): number {
     const last = this.#lastChainClock;
-    return last === null ? this.#now() : last.seconds * 1000 + (this.#now() - last.readAt);
+    const now = this.#now();
+    return last === null || last.readAt > now ? now : last.seconds * 1000 + (now - last.readAt);
   }
 
   #tickOnly = false;
@@ -10093,8 +10114,7 @@ export class AgencWallet {
    */
   async #runTick(periodic: boolean, only?: ReadonlySet<string>, ignoreRetryWait = false): Promise<void> {
     // `ignoreRetryWait`: the pass an answered probe asked reads every job, whatever its retry wait.
-    // What overviews kept about registrations stays across passes (0.1.30): it ends after its 5 minutes, when the worker
-    // says its state changed (it registers before it watches), when an agent retires, and for a fresh overview.
+    // Overview registrations survive passes until their TTL or an explicit refresh or state change.
     const startedAt = this.#now();
     // A card past its time is dropped here: it must not keep the busy pace until someone reads the list.
     if (!only) { this.pendingWork(); await this.#refreshWorkQuotes(!periodic); }
@@ -10173,35 +10193,37 @@ export class AgencWallet {
       !job.terms?.contest && !job.fundingUnknown));
     const pass = Symbol();
     for (const job of tracked) this.#observing.set(`job:${job.id}`, pass);
-    // The clock sysvar is read in the same batch as the jobs' accounts (0.1.30): one call, one slot, and the job's steps share
-    // the sample. It is a sample of this pass: the 1 s age rule below still sends a step that asks later to a new read.
-    let batchClock: TrackingClock | null = null;
+    // Cache only successful worker reads. The transaction paths still read
+    // the accounts and chain clock afresh before any automatic decision.
+    const registrations = new Map<Address, RawAccount>();
+    for (const [worker, record] of this.#workerRecords) {
+      if (now < record.at || now - record.at >= REGISTRATION_CACHE_MS) this.#workerRecords.delete(worker);
+      else registrations.set(worker, record.raw);
+    }
+    const onClock = this.#estimatedClock() ? undefined : (seconds: number) => {
+      this.#lastChainClock = { seconds, readAt: this.#now() };
+    };
     const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => ({
       task: job.task as Address, provider: this.#provider(job),
       frozen: job.chainStatus === "reject_frozen",
       checkRecord: job.chainStatus === "pending_validation" && job.providerRecorded !== true,
-    })),
-      seconds => { batchClock = { seconds, readAt: this.#now() }; this.#lastChainClock = batchClock; }));
+    })), onClock, registrations));
     let clock: Promise<TrackingClock> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
-      // `readAt` is when the batch answered; a first step that asks within a second of it takes the sample as it is.
-      clock ??= read.catch(() => undefined).then(() => batchClock ?? this.#readTrackingClock());
-      const previous = clock;
-      const sample = await previous.catch(() => null);
-      // Job lanes may wait for other reads or delivery retrieval. A sample
-      // from another lane must not postpone a deadline that has since passed.
-      const age = sample === null ? Infinity : this.#now() - sample.readAt;
-      if (sample !== null && age >= 0 && age < 1_000) return sample;
-      if (clock === previous) clock = this.#readTrackingClock();
-      return clock!;
+      const estimate = this.#estimatedClock();
+      if (estimate) return estimate;
+      return clock ??= pollRead(() => this.#readTrackingClock());
     } };
     await Promise.all([...reviews, ...open.map(async job => {
       if (!tracked.has(job)) return this.#advance(job.id, false, false, undefined, true);
       // The RPC can stall. Take the lock only after it answers and only if
       // no owner operation or other pass has taken this job in the meantime.
-      await read.catch(() => undefined);
+      const snapshot = await read.catch(() => undefined);
       const key = `job:${job.id}`;
+      const worker = this.#provider(job);
+      const raw = snapshot && worker && !registrations.has(worker) ? await snapshot(worker).catch(() => null) : null;
       if (this.#observing.get(key) !== pass) return;
+      if (worker && raw) this.#workerRecords.set(worker, { at: now, raw });
       this.#observing.delete(key);
       if (!this.#closed) await this.#advance(job.id, false, false, tracking, true);
     })]);
