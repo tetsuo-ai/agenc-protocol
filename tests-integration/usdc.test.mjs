@@ -1,10 +1,10 @@
 // Paired worlds for the revision 9 SOL surface and allowlisted classic SPL.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ComputeBudgetProgram, PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
   arr, id32, Keypair, SystemProgram, TOKEN_PROGRAM_ID as P, ASSOCIATED_TOKEN_PROGRAM_ID as X,
-  makeProgram, freshWorld, configureTestMultisig, send, sendMany, expectFail, expectOk, decode, isClosed,
+  makeProgram, freshWorld, configureTestMultisig, setMultisig, send, expectFail, expectOk, decode, isClosed,
   findEvents, tokenAmount, agentStatsPda, creatorStatsPda, creatorStatsCreationCost, disputeBondPda, moderationBlockPda,
   listingModV2Pda, warpSeconds, setSurfaceRevision, seatTestAuthorityResolver,
 } from "./harness.mjs";
@@ -12,6 +12,7 @@ import {
   ro, rw, derive, ata, entry, ledger, ingress, custody, claimPrefix, amount, makeMint, policyIx,
   govern, fund, freeze, publish,
 } from "./token-task-fixture.mjs";
+import { measureOnly, sendBudgeted, singleSignerFee, uri64 } from "./token-packets.mjs";
 
 const systemProgram = SystemProgram.programId;
 const units = 2_000_000;
@@ -36,10 +37,8 @@ async function tx(w, label, builder, payer, prefix = [], expected = null, owners
   // A crank must make the existing recipient writable to return SOL with a credit.
   if (label === "withdraw_token_credit") ix.keys[4].isWritable = true;
   w.svm.expireBlockhash();
-  // PDA bumps and the number of SPL legs vary. Leave room for costly rulings and hires.
-  const ixs = w.mint && /^(resolve_|expire_dispute|hire_from_|accept_with_fees|cancel_task_multi)/.test(label)
-    ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), ix] : [ix];
-  const result = sendMany(w.svm, ixs, Array.isArray(payer) ? payer : [payer]);
+  const signers = Array.isArray(payer) ? payer : [payer];
+  const result = w.mint ? sendBudgeted(w, label, ix, signers) : send(w.svm, ix, signers);
   if (expected) return expectFail(result, expected, label);
   return measure(w, label, result);
 }
@@ -69,7 +68,10 @@ async function world({ token = true, enable = true, listed = false, bare = false
     listing: null, creatorBond: derive("completion_bond", task, creator),
     workerBond: derive("completion_bond", task, workerAuthority) });
   if (mint) {
-    if (enable) measure(w, "set_reward_mint", await govern(w, mint));
+    if (enable) {
+      const ix = await policyIx(w, mint);
+      measure(w, "set_reward_mint", sendBudgeted(w, "set_reward_mint", ix, w.testMultisig.approvers));
+    }
     w.B = fund(w, mint, w.buyer, units);
     w.W = ata(mint, workerAuthority);
     if (!listed) fund(w, mint, w.provider, starting);
@@ -84,11 +86,28 @@ function create(w, { policy, reward = w.reward, mint = w.mint, vault = w.V, expe
   const now = Number(w.svm.getClock().unixTimestamp);
   return tx(w, "create_task", w.buyerProg.methods
     .createTask(arr(w.taskId), amount(1), commitment(), amount(reward), workers, amount(now + 604800),
-      workers === 1 ? 0 : 1, null, 0, w.mint, null, 0)
+      workers === 1 ? 0 : 1, null, 0, w.mint, w.referrer, w.referrer ? 50 : 0)
     .accounts({ task: w.task, escrow: w.escrow, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
       authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram,
       rewardMint: mint, creatorTokenAccount: w.B, tokenEscrowAta: vault, tokenProgram: mint && P,
       associatedTokenProgram: mint && X }), w.buyer, mint ? [ro(policy ?? entry(w.mint)), rw(w.L)] : [], expected);
+}
+
+async function dependentTask(w, workers = 1) {
+  const token = !!w.mint;
+  const id = id32();
+  const task = derive("task", w.creator, id);
+  const escrow = derive("escrow", task);
+  const vault = token ? ata(w.mint, escrow) : null;
+  if (token) fund(w, w.mint, w.buyer, units);
+  await tx(w, "create_dependent_task", w.buyerProg.methods
+    .createDependentTask(arr(id), amount(1), commitment(), amount(w.reward), workers,
+      amount(Number(w.svm.getClock().unixTimestamp) + 3600), workers === 1 ? 0 : 1, null, 3, 0, w.mint)
+    .accounts({ task, escrow, parentTask: w.task, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
+      authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram, rewardMint: w.mint,
+      creatorTokenAccount: w.B, tokenEscrowAta: vault, tokenProgram: token ? P : null,
+      associatedTokenProgram: token ? X : null }), w.buyer, token ? ingress(w.mint, task) : []);
+  return { task, id, escrow, vault };
 }
 
 async function open(w, opts) {
@@ -108,7 +127,7 @@ function claim(w, { source, expected } = {}) {
     .accounts({ task: w.task, taskJobSpec: w.taskJobSpec, hireRecord: w.hireRecord, legacyListing: null,
       moderationBlock: moderationBlockPda(w.jobHash)[0], claim: w.claim, protocolConfig: w.protocolPda,
       worker: w.providerAgent, authority: w.workerAuthority, systemProgram, workerStats: agentStatsPda(w.providerAgent) }),
-    w.provider, prefix, expected);
+    w.provider, prefix, expected, w.parent ? [ro(w.parent)] : []);
 }
 
 async function addPeer(w, balance = deposit) {
@@ -150,7 +169,8 @@ function settlement(w) {
 function accept(w, { auto = false, payee = w.W, expected, fees = w.fees } = {}) {
   const actor = auto ? w.crank : w.buyer;
   const builder = auto ? makeProgram(actor).methods.autoAcceptTaskResult() : w.buyerProg.methods.acceptTaskResult();
-  return tx(w, auto ? "auto_accept_task_result" : w.listing ? "accept_with_fees" : "accept_task_result",
+  const label = (auto ? "auto_" : "") + (w.listing ? "accept_with_fees" : "accept_task_result");
+  return tx(w, label,
     builder.accounts({ ...settlement(w), authority: actor.publicKey, tokenEscrowAta: w.V,
       workerTokenAccount: payee, treasuryTokenAccount: w.T, rewardMint: w.mint, tokenProgram: w.mint && P }),
     actor, [rw(w.L), ...fees], expected);
@@ -163,15 +183,17 @@ async function close(w) {
   assert.equal(w.svm.getAccount(w.task).data.length, 56);
 }
 
-function cancel(w, workers = []) {
-  const label = workers.length > 1 ? "cancel_task_multi" : workers.length ? "cancel_task_no_show" : "cancel_task";
+function cancel(w, workers = [], trackAgent = false) {
+  const label = w.parent ? "cancel_task_multi_dependent" : trackAgent ? "cancel_task_multi_agent"
+    : workers.length > 1 ? "cancel_task_multi" : workers.length ? "cancel_task_no_show" : "cancel_task";
   return tx(w, label, w.buyerProg.methods.cancelTask().accounts({ task: w.task, escrow: w.escrow,
     authority: w.creator, protocolConfig: w.protocolPda, systemProgram, tokenEscrowAta: w.V, creatorTokenAccount: w.B,
     rewardMint: w.mint, tokenProgram: w.mint && P, creatorCompletionBond: w.creatorBond,
     workerCompletionBond: w.workerBond, workerBondAuthority: w.workerAuthority,
-    creatorAgent: null, agentStats: null, treasury: null, creatorStats: creatorStatsPda(w.creator) }), w.buyer,
+    creatorAgent: trackAgent ? w.buyerAgent : null, agentStats: trackAgent ? agentStatsPda(w.buyerAgent) : null,
+    treasury: null, creatorStats: creatorStatsPda(w.creator) }), w.buyer,
     [rw(w.L), ...workers.map(p => rw(p.W))], null,
-    workers.flatMap(p => [rw(p.claim), rw(p.providerAgent), rw(p.workerAuthority)]));
+    [...(w.parent ? [ro(w.parent)] : []), ...workers.flatMap(p => [rw(p.claim), rw(p.providerAgent), rw(p.workerAuthority)])]);
 }
 
 function reject(w) {
@@ -181,7 +203,7 @@ function reject(w) {
 }
 
 function challenge(w, { source = w.W, expected } = {}) {
-  return tx(w, "dispute_rejection", w.providerProg.methods.disputeRejection(arr(id32()), "agenc://evidence/1")
+  return tx(w, "dispute_rejection", w.providerProg.methods.disputeRejection(arr(id32()), uri64("agenc://evidence/"))
     .accounts({ ...review(w), worker: w.providerAgent, disputeBond: disputeBondPda(w.task),
       creatorStats: creatorStatsPda(w.creator), authority: w.workerAuthority, systemProgram }),
     w.provider, [...w.F, rw(source)], expected);
@@ -193,15 +215,17 @@ async function adjudicate(w, ruling, filed = true) {
   const accounts = { ...settlement(w), disputeBond: disputeBondPda(w.task) };
   if (expired) {
     warpSeconds(w.svm, 3 * 86400 + 1);
-    return tx(w, filed ? "expire_reject_frozen_filed" : "expire_reject_frozen",
+    return tx(w, w.listing ? "expire_reject_frozen_with_fees" : filed ? "expire_reject_frozen_filed" : "expire_reject_frozen",
       makeProgram(w.crank).methods.expireRejectFrozen().accounts({ ...accounts, authority: w.crank.publicKey }),
       w.crank, prefix);
   }
   const approvals = await configureTestMultisig(w);
   const label = ruling ? "resolve_reject_frozen_worker" : "resolve_reject_frozen_buyer";
-  return tx(w, w.listing ? label + "_with_fees" : label,
-    makeProgram(w.admin).methods.resolveRejectFrozen(ruling, arr(id32()), "agenc://ruling/1")
-      .accounts({ ...accounts, authority: w.admin.publicKey }), approvals.approvers, prefix, null, approvals.remainingAccounts);
+  const fees = w.listing ? "_with_fees" : w.referrer ? "_referrer" : "";
+  const distinct = approvals.approvers[0] === w.admin ? "" : "_distinct";
+  return tx(w, label + fees + distinct,
+    makeProgram(approvals.approvers[0]).methods.resolveRejectFrozen(ruling, arr(id32()), uri64("agenc://ruling/"))
+      .accounts({ ...accounts, authority: approvals.approvers[0].publicKey }), approvals.approvers, prefix, null, approvals.remainingAccounts);
 }
 
 function withdrawal(w, wallet) {
@@ -229,7 +253,7 @@ async function listing(w) {
   }
   await tx(w, "create_service_listing", w.providerProg.methods
     .createServiceListing(arr(listingId), blank(32, 1), blank(32, 2), blank(64, 3), arr(w.specHash),
-      "agenc://job-spec/sha256/usdc", amount(w.reward), w.mint, amount(1), amount(3600), 2, w.operator, 100)
+      uri64("agenc://job-spec/sha256/"), amount(w.reward), w.mint, amount(1), amount(3600), 2, w.operator, 100)
     .accounts({ listing: w.listing, providerAgent: w.providerAgent, protocolConfig: w.protocolPda,
       authority: w.workerAuthority, systemProgram }), w.provider,
     w.mint ? [ro(entry(w.mint)), ro(w.mint), rw(w.W), ro(P), ro(X)] : []);
@@ -288,7 +312,7 @@ for (const token of [true, false]) {
     await accept(w);
     if (token) {
       paid(w);
-      assert.equal(rent(w, w.creator) - before, rents - 5000n);
+      assert.equal(rent(w, w.creator) - before, rents - singleSignerFee);
     }
     await close(w);
   });
@@ -523,7 +547,7 @@ async function file(w, resolution, held = deposit) {
   w.dispute = derive("dispute", id);
   w.disputeBond = disputeBondPda(w.dispute);
   await tx(w, "initiate_dispute", w.buyerProg.methods
-    .initiateDispute(arr(id), arr(w.taskId), arr(id32()), resolution, "buyer evidence")
+    .initiateDispute(arr(id), arr(w.taskId), arr(id32()), resolution, uri64("agenc://evidence/"))
     .accounts({ dispute: w.dispute, task: w.task, agent: w.buyerAgent, authorityRateLimit: w.rateLimit,
       protocolConfig: w.protocolPda, initiatorClaim: null, workerAgent: w.providerAgent, workerClaim: w.claim,
       taskSubmission: null, authority: w.creator, systemProgram, disputeBond: w.disputeBond }),
@@ -546,7 +570,7 @@ for (const token of [true, false]) {
 
   test(rail + " direct completion includes deposit", async () => {
     const w = await directTask(token);
-    await tx(w, "complete_task", w.providerProg.methods.completeTask(arr(id32()), null)
+    await tx(w, "complete_task", w.providerProg.methods.completeTask(arr(id32()), blank(64, 7))
       .accounts({ ...settlement(w), authority: w.workerAuthority, tokenEscrowAta: w.V, workerTokenAccount: w.W,
         treasuryTokenAccount: w.T, rewardMint: w.mint, tokenProgram: token ? P : null }), w.provider, [rw(w.L)]);
     if (token) paid(w);
@@ -556,7 +580,8 @@ for (const token of [true, false]) {
     const w = await world({ token, listed: true });
     await listing(w);
     const update = (price, expected) => tx(w, "update_service_listing", w.providerProg.methods
-      .updateServiceListing(amount(price), null, null, null, null, null, null, null, null)
+      .updateServiceListing(amount(price), arr(w.specHash), uri64("agenc://job-spec/sha256/"), blank(64, 4),
+        amount(1), amount(3600), 2, w.operator, 100)
       .accounts({ listing: w.listing, providerAgent: w.providerAgent, protocolConfig: w.protocolPda, authority: w.workerAuthority }),
       w.provider, token ? [ro(entry(w.mint))] : [], expected);
     if (token) await update(999999, "ListingPriceTooLow");
@@ -594,18 +619,18 @@ for (const token of [true, false]) {
       } else {
         const resolverAssignment = await seatTestAuthorityResolver(w);
         await tx(w, "resolve_dispute_" + outcome, makeProgram(w.admin).methods
-          .resolveDispute(outcome !== "deny", arr(id32()), "agenc://ruling/1")
+          .resolveDispute(outcome !== "deny", arr(id32()), uri64("agenc://ruling/"))
           .accounts({ ...common, authority: w.admin.publicKey, resolverAssignment, agentStats: agentStatsPda(w.providerAgent),
             treasuryTokenAccount: null, bondTreasury: w.admin.publicKey }), w.admin, [rw(w.L)]);
         if (outcome === "refund") {
-          await tx(w, "apply_dispute_slash", makeProgram(w.admin).methods.applyDisputeSlash()
+          await tx(w, "apply_dispute_slash", makeProgram(w.crank).methods.applyDisputeSlash()
             .accounts({ ...common, workerAgent: w.providerAgent, workerAuthority: w.workerAuthority, treasury: w.admin.publicKey,
-              authority: w.admin.publicKey, escrow: token ? w.escrow : null, treasuryTokenAccount: w.T,
-              creator: token ? w.creator : null }), w.admin, [rw(w.L), rw(w.W)]);
+              authority: w.crank.publicKey, escrow: token ? w.escrow : null, treasuryTokenAccount: w.T,
+              creator: token ? w.creator : null }), w.crank, [rw(w.L), rw(w.W)]);
         } else if (outcome === "deny") {
-          await tx(w, "apply_initiator_slash", makeProgram(w.admin).methods.applyInitiatorSlash()
+          await tx(w, "apply_initiator_slash", makeProgram(w.crank).methods.applyInitiatorSlash()
             .accounts({ dispute: w.dispute, initiatorAgent: w.buyerAgent, protocolConfig: w.protocolPda,
-              treasury: w.admin.publicKey, authority: w.admin.publicKey }), w.admin);
+              treasury: w.admin.publicKey, authority: w.crank.publicKey }), w.crank);
         }
         if (token) {
           const worker = { complete: 2_000_000n, refund: 0n, split: 1_000_000n, deny: bond }[outcome];
@@ -659,18 +684,7 @@ for (const token of [true, false]) {
   test(rail + " dependent task funds a distinct escrow", async () => {
     const w = await world({ token });
     await create(w);
-    const id = id32();
-    const task = derive("task", w.creator, id);
-    const escrow = derive("escrow", task);
-    const vault = token ? ata(w.mint, escrow) : null;
-    if (token) fund(w, w.mint, w.buyer, units);
-    await tx(w, "create_dependent_task", w.buyerProg.methods
-      .createDependentTask(arr(id), amount(1), commitment(), amount(w.reward), 1,
-        amount(Number(w.svm.getClock().unixTimestamp) + 3600), 0, null, 3, 0, w.mint)
-      .accounts({ task, escrow, parentTask: w.task, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent,
-        authorityRateLimit: w.rateLimit, authority: w.creator, creator: w.creator, systemProgram, rewardMint: w.mint,
-        creatorTokenAccount: w.B, tokenEscrowAta: vault, tokenProgram: token ? P : null,
-        associatedTokenProgram: token ? X : null }), w.buyer, token ? ingress(w.mint, task) : []);
+    const { vault } = await dependentTask(w);
     if (token) {
       assert.equal(bal(w, w.V), BigInt(units));
       assert.equal(bal(w, vault), BigInt(units));
@@ -803,13 +817,13 @@ test("a repeat claimant preserves prior credits through ledger growth and cancel
   freeze(w, w.mint, w.W);
   await release(w, "release_claim_deferred");
   assert.equal(rent(w, w.L), base + topup);
-  assert.equal(rent(w, w.workerAuthority), prior - 10_000n);
+  assert.equal(rent(w, w.workerAuthority), prior - 2n * singleSignerFee);
   await cancel(w);
   assert.equal(bal(w, w.B), BigInt(units));
   assert.equal(bal(w, w.V), deposit * 3n);
   freeze(w, w.mint, w.W, false);
   await withdraw(w, w.workerAuthority);
-  assert.equal(rent(w, w.workerAuthority), prior - 10_000n + topup);
+  assert.equal(rent(w, w.workerAuthority), prior - 2n * singleSignerFee + topup);
   assert.equal(bal(w, w.W), starting);
   assert.ok(isClosed(w.svm, w.V) && isClosed(w.svm, w.L));
 });
@@ -820,7 +834,7 @@ test("frozen buyer receives a later credit without delaying the worker's split p
   freeze(w, w.mint, w.B);
   const resolverAssignment = await seatTestAuthorityResolver(w);
   await tx(w, "resolve_dispute_split_deferred", makeProgram(w.admin).methods
-    .resolveDispute(true, arr(id32()), "agenc://ruling/1")
+    .resolveDispute(true, arr(id32()), uri64("agenc://ruling/"))
     .accounts({ ...disputeAccounts(w), authority: w.admin.publicKey, resolverAssignment,
       agentStats: agentStatsPda(w.providerAgent), treasuryTokenAccount: null, bondTreasury: w.admin.publicKey }),
     w.admin, [rw(w.L)]);
@@ -861,7 +875,7 @@ async function deferredRelease(w) {
   assert.ok(credit.wallet.equals(peer.workerAuthority));
   assert.equal(BigInt(credit.amount.toString()), deposit);
   assert.ok(isClosed(w.svm, peer.claim));
-  const net = before - rent(w, agentStatsPda(peer.providerAgent)) - 10_000n; // two signatures
+  const net = before - rent(w, agentStatsPda(peer.providerAgent)) - 2n * singleSignerFee; // two signatures
   assert.equal(rent(w, peer.workerAuthority), net - topup);
   return { peer, net, topup };
 }
@@ -927,7 +941,7 @@ for (const exit of ["release", "late release", "submit", "cancel"]) {
     const base = rent(w, w.L);
     const before = rent(w, w.workerAuthority);
     await claim(w);
-    const costs = rent(w, agentStatsPda(w.providerAgent)) + 5000n;
+    const costs = rent(w, agentStatsPda(w.providerAgent)) + singleSignerFee;
     assert.ok(rent(w, w.L) > base);
     freeze(w, w.mint, peer.W, false);
     await withdraw(w, peer.workerAuthority);
@@ -938,7 +952,7 @@ for (const exit of ["release", "late release", "submit", "cancel"]) {
       const record = creatorStatsCreationCost(w.svm, w.creator);
       await cancel(w, [w]);
       assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
-      assert.equal(rent(w, w.creator) - prior, base + escrow - record - 5000n);
+      assert.equal(rent(w, w.creator) - prior, base + escrow - record - singleSignerFee);
     } else {
       if (exit === "submit") {
         await submit(w);
@@ -951,7 +965,7 @@ for (const exit of ["release", "late release", "submit", "cancel"]) {
       }
       assert.equal(rent(w, w.L), base);
     }
-    const fee = exit === "cancel" ? 0n : 5000n;
+    const fee = exit === "cancel" ? 0n : singleSignerFee;
     assert.equal(rent(w, w.workerAuthority), before - costs - rent(w, w.claim) - rent(w, w.submission) - fee);
   });
 }
@@ -983,7 +997,7 @@ test("pre-funded growth refunds only the shortfall and a crank must supply a wri
   const record = creatorStatsCreationCost(w.svm, w.creator);
   const escrow = rent(w, w.escrow) + rent(w, w.V);
   await cancel(w);
-  assert.equal(rent(w, w.creator) - prior, initial + subsidy + escrow - record - 5000n);
+  assert.equal(rent(w, w.creator) - prior, initial + subsidy + escrow - record - singleSignerFee);
 });
 
 test("one cancellation returns all four simultaneous growth payments and claim rents", async () => {
@@ -1009,9 +1023,251 @@ test("one cancellation returns all four simultaneous growth payments and claim r
   for (const [i, p] of workers.entries()) {
     assert.ok(isClosed(w.svm, p.claim));
     assert.equal(bal(w, p.W), starting - deposit);
-    assert.equal(rent(w, p.workerAuthority), before[i] - rent(w, agentStatsPda(p.providerAgent)) - 5000n);
+    assert.equal(rent(w, p.workerAuthority), before[i] - rent(w, agentStatsPda(p.providerAgent)) - singleSignerFee);
   }
   assert.equal(bal(w, w.B), BigInt(units) + 4n * deposit);
-  assert.equal(rent(w, w.creator) - prior, base + escrow - record - 5000n);
+  assert.equal(rent(w, w.creator) - prior, base + escrow - record - singleSignerFee);
   assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
 });
+
+// Packet tests use the same accounts and signers for both serializations.
+// Default fixtures alias the treasury and payer. Exercise distinct keys too.
+async function distinctApprovers(w) {
+  const approvers = [w.crank, w.testMultisig.approvers[1]];
+  await setMultisig(w.svm, [...approvers, w.admin].map(p => p.publicKey), 2);
+  w.testMultisig = {
+    approvers,
+    remainingAccounts: approvers.map(signer => ({ ...ro(signer.publicKey), isSigner: true })),
+  };
+  return w.testMultisig;
+}
+
+function addReferral(w) {
+  const referrer = Keypair.generate();
+  w.svm.airdrop(referrer.publicKey, 1_000_000_000n);
+  w.referrer = referrer.publicKey;
+  w.fees = [rw(fund(w, w.mint, referrer, 0))];
+}
+
+for (const feeCount of [0, 1, 2]) {
+  test("v0 frozen ruling with separate treasury and " + feeCount + " fee legs", async () => {
+    const w = await world({ listed: feeCount === 2 });
+    if (feeCount === 2) {
+      await listing(w);
+      await hire(w);
+      await publish(w, w.task, w.jobHash);
+    } else {
+      if (feeCount === 1) addReferral(w);
+      await open(w);
+    }
+    await claim(w);
+    await submit(w);
+    await reject(w);
+    await challenge(w);
+    await distinctApprovers(w);
+    await adjudicate(w, true);
+    assert.ok(w.lookupTable);
+    if (w.operator) assert.equal(bal(w, ata(w.mint, w.operator)), 20_000n);
+    if (w.referrer) assert.equal(bal(w, ata(w.mint, w.referrer)), 10_000n);
+    paid(w, [0n, 10_000n, 30_000n][feeCount]);
+  });
+}
+
+for (const exit of ["auto", "expire", "buyer"]) {
+  test("budgeted two-fee hire with " + exit + " exit", async () => {
+    const w = await world({ listed: true, bare: true });
+    await listing(w);
+    await hire(w);
+    await publish(w, w.task, w.jobHash);
+    await claim(w);
+    await submit(w);
+    if (exit === "auto") {
+      warpSeconds(w.svm, 3600);
+      await accept(w, { auto: true });
+      paid(w, 30_000n);
+    } else {
+      await reject(w);
+      await challenge(w);
+      await adjudicate(w, exit === "expire" ? null : false);
+      assert.equal(bal(w, w.B), BigInt(units) + (exit === "expire" ? 0n : bond));
+      assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+    }
+  });
+}
+
+async function workerFiles(w) {
+  const id = id32();
+  w.dispute = derive("dispute", id);
+  w.disputeBond = disputeBondPda(w.dispute);
+  await tx(w, "initiate_dispute_worker", w.providerProg.methods
+    .initiateDispute(arr(id), arr(w.taskId), arr(id32()), 1, uri64("agenc://evidence/"))
+    .accounts({ dispute: w.dispute, task: w.task, agent: w.providerAgent,
+      authorityRateLimit: derive("authority_rate_limit", w.workerAuthority), protocolConfig: w.protocolPda,
+      initiatorClaim: w.claim, workerAgent: null, workerClaim: null, taskSubmission: w.submission,
+      authority: w.workerAuthority, systemProgram, disputeBond: w.disputeBond }),
+    w.provider, [...w.F, rw(w.W)]);
+  assert.equal(bal(w, w.V), BigInt(units) + bond);
+}
+
+async function seatCrank(w) {
+  const resolver = w.crank.publicKey;
+  const entry = derive("dispute_resolver", resolver);
+  expectOk(send(w.svm, await makeProgram(w.admin).methods.assignDisputeResolver(resolver)
+    .accounts({ protocolConfig: w.protocolPda, disputeResolver: entry, authority: w.admin.publicKey, systemProgram })
+    .remainingAccounts(w.testMultisig.remainingAccounts).instruction(), w.testMultisig.approvers), "seat resolver");
+  return entry;
+}
+
+for (const outcome of ["cancel", "resolver", "multisig", "multisig_referrer", "resolver_referrer"]) {
+  test("budgeted worker-filed collaborative dispute via " + outcome, async () => {
+    const w = await world();
+    if (outcome.endsWith("_referrer")) addReferral(w);
+    await open(w, { workers: 2 });
+    await claim(w);
+    await submit(w);
+    await workerFiles(w);
+    const common = { ...disputeAccounts(w), taskValidationConfig: w.validation, disputeReferrer: w.referrer };
+    if (outcome === "cancel") {
+      await tx(w, "cancel_dispute_worker", w.providerProg.methods.cancelDispute()
+        .accounts({ ...common, authority: w.workerAuthority, respondent: w.creator }),
+        w.provider, [...w.F, rw(w.B), rw(w.W)], null, [rw(w.providerAgent), rw(w.validation)]);
+      assert.equal(bal(w, w.B), bond);
+      return;
+    }
+    const direct = outcome.startsWith("multisig");
+    const { approvers, remainingAccounts } = direct ? await distinctApprovers(w)
+      : { approvers: [w.crank], remainingAccounts: [] };
+    const resolverAssignment = direct ? null : await seatCrank(w);
+    await tx(w, "resolve_dispute_" + outcome, makeProgram(approvers[0]).methods
+      .resolveDispute(true, arr(id32()), uri64("agenc://ruling/"))
+      .accounts({ ...common, authority: approvers[0].publicKey, resolverAssignment, agentStats: agentStatsPda(w.providerAgent),
+        treasuryTokenAccount: null, bondTreasury: w.admin.publicKey }), approvers, [rw(w.L), ...w.fees], null, remainingAccounts);
+    assert.equal(!!w.lookupTable, direct || !!w.referrer);
+    if (w.referrer) assert.equal(bal(w, w.fees[0].pubkey), 10_000n);
+    assert.equal(bal(w, w.W), starting + BigInt(units) - (w.referrer ? 10_000n : 0n));
+    assert.ok(isClosed(w.svm, w.disputeBond) && isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+  });
+}
+
+test("v0 cancellation includes all four workers and creator agent records", async () => {
+  const w = await world();
+  await open(w, { workers: 4 });
+  const workers = [w];
+  for (let i = 1; i < 4; ++i) workers.push(await addPeer(w));
+  for (const p of workers) await claim(p);
+  warpSeconds(w.svm, 604801);
+  await cancel(w, workers, true);
+  assert.ok(w.lookupTable);
+  assert.equal(bal(w, w.B), BigInt(units) + 4n * deposit);
+  assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+});
+
+test("v0 cancellation includes all four workers, the parent and creator agent records", async () => {
+  const parent = await directTask(true);
+  await tx(parent, "complete_task", parent.providerProg.methods.completeTask(arr(id32()), null)
+    .accounts({ ...settlement(parent), authority: parent.workerAuthority, tokenEscrowAta: parent.V,
+      workerTokenAccount: parent.W, treasuryTokenAccount: parent.T, rewardMint: parent.mint, tokenProgram: P }),
+    parent.provider, [rw(parent.L)]);
+  const { task, id, escrow, vault } = await dependentTask(parent, 4);
+  const w = { ...parent, parent: parent.task, task, taskId: id, escrow, V: vault,
+    L: ledger(task), F: custody(parent.mint, task), jobHash: id32(), taskJobSpec: derive("task_job_spec", task),
+    hireRecord: derive("hire", task), claim: derive("claim", task, parent.providerAgent),
+    creatorBond: derive("completion_bond", task, parent.creator),
+    workerBond: derive("completion_bond", task, parent.workerAuthority) };
+  await publish(w, w.task, w.jobHash);
+  const workers = [w];
+  for (let i = 1; i < 4; ++i) workers.push(await addPeer(w));
+  for (const p of workers) await claim(p);
+  warpSeconds(w.svm, 3601);
+  const result = await cancel(w, workers, true);
+  assert.ok(w.lookupTable);
+  assert.equal(findEvents(result, "ClaimDepositSettled").length, 4);
+  assert.equal(bal(w, w.B), BigInt(units) + 4n * deposit);
+  assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+});
+
+test("budgeted orphan cleanup returns validation rent after compaction", async () => {
+  const w = await world();
+  await open(w);
+  await claim(w);
+  await submit(w);
+  await accept(w);
+  await close(w);
+  const before = rent(w, w.creator);
+  const validationRent = rent(w, w.validation);
+  assert.ok(validationRent > 0n);
+  await tx(w, "reclaim_orphan_task_child", makeProgram(w.crank).methods.reclaimOrphanTaskChild()
+    .accounts({ child: w.validation, parentTask: w.task, workerAgent: w.providerAgent,
+      rentRecipient: w.creator, authority: w.crank.publicKey }), w.crank);
+  assert.equal(rent(w, w.creator) - before, validationRent);
+  assert.ok(isClosed(w.svm, w.validation));
+});
+
+test("size retained validation and terminal cleanup wires without opening excluded task modes", async () => {
+  const w = await world();
+  const validator = await addPeer(w);
+  const reviewer = validator.workerAuthority;
+  const methods = validator.providerProg.methods;
+  const validation = await methods.validateTaskResult(true).accounts({
+    ...settlement(w), reviewer, taskAttestorConfig: null, validatorAgent: validator.providerAgent,
+    taskValidationVote: derive("task_validation_vote", w.submission, reviewer),
+    tokenEscrowAta: w.V, workerTokenAccount: w.W, treasuryTokenAccount: w.T, rewardMint: w.mint, tokenProgram: P,
+  }).remainingAccounts([rw(w.L)]).instruction();
+  const terminal = await methods.reclaimTerminalClaim().accounts({
+    ...review(w), authority: reviewer, worker: w.providerAgent, treasury: w.admin.publicKey,
+    rentRecipient: w.workerAuthority, creator: w.creator,
+  }).remainingAccounts([...w.F, rw(w.B), rw(w.W)]).instruction();
+  for (const [label, ix] of [["validate_task_result", validation], ["reclaim_terminal_claim", terminal]]) {
+    measureOnly(w, label, ix, [validator.provider]);
+  }
+});
+
+for (const exit of ["partial completion", "expiry", "slash"]) {
+  test("growth rent clears independently during " + exit, async () => {
+    const w = await world();
+    await create(w, { workers: exit === "partial completion" ? 2 : 1 });
+    await publish(w, w.task, w.jobHash);
+    const { peer } = await deferredRelease({ ...w, validation: null });
+    const base = rent(w, w.L);
+    const before = rent(w, w.workerAuthority);
+    await claim(w);
+    const topup = rent(w, w.L) - base;
+    assert.ok(topup > 0n);
+    freeze(w, w.mint, peer.W, false);
+    await withdraw(w, peer.workerAuthority);
+    let fees = singleSignerFee;
+    if (exit === "partial completion") {
+      await tx(w, "complete_task", w.providerProg.methods.completeTask(arr(id32()), blank(64, 7))
+        .accounts({ ...settlement(w), authority: w.workerAuthority, tokenEscrowAta: w.V,
+          workerTokenAccount: w.W, treasuryTokenAccount: w.T, rewardMint: w.mint, tokenProgram: P }),
+        w.provider, [rw(w.L)]);
+      fees += singleSignerFee;
+      assert.equal(rent(w, w.L), base);
+      assert.equal(bal(w, w.V), BigInt(units / 2));
+    } else {
+      await file(w, 0);
+      const common = disputeAccounts(w);
+      if (exit === "expiry") {
+        warpSeconds(w.svm, 900000);
+        await tx(w, "expire_dispute", makeProgram(w.crank).methods.expireDispute()
+          .accounts({ ...common, authority: w.crank.publicKey }), w.crank, [rw(w.L)]);
+      } else {
+        const { approvers, remainingAccounts } = await distinctApprovers(w);
+        await tx(w, "resolve_dispute_multisig_refund", makeProgram(w.crank).methods
+          .resolveDispute(true, arr(id32()), uri64("agenc://ruling/"))
+          .accounts({ ...common, authority: w.crank.publicKey, resolverAssignment: null,
+            agentStats: agentStatsPda(w.providerAgent), treasuryTokenAccount: null, bondTreasury: w.admin.publicKey }),
+          approvers, [rw(w.L)], null, remainingAccounts);
+        assert.ok(w.lookupTable);
+        assert.equal(rent(w, w.L), base + topup);
+        await tx(w, "apply_dispute_slash", makeProgram(w.crank).methods.applyDisputeSlash()
+          .accounts({ ...common, workerAgent: w.providerAgent, workerAuthority: w.workerAuthority, treasury: w.admin.publicKey,
+            authority: w.crank.publicKey, treasuryTokenAccount: w.T }), w.crank, [rw(w.L), rw(w.W)]);
+        assert.equal(bal(w, w.T), 1_000_000n);
+      }
+      assert.equal(bal(w, w.W), starting);
+      assert.ok(isClosed(w.svm, w.L) && isClosed(w.svm, w.V));
+    }
+    assert.equal(rent(w, w.workerAuthority), before - rent(w, agentStatsPda(w.providerAgent)) - rent(w, w.claim) - fees);
+  });
+}

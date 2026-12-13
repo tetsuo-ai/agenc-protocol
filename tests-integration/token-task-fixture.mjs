@@ -1,4 +1,5 @@
 // Account builders for docs/USDC_SPEC.md. All mints and signers are local fixtures.
+import { sendBudgeted, uri64 } from "./token-packets.mjs";
 import { TransactionInstruction } from "@solana/web3.js";
 import {
   arr, enc, pda, id32, BN, Keypair, SystemProgram, MINT_SIZE,
@@ -74,12 +75,13 @@ export async function publish(w, task, jobHash = id32()) {
   const taskModeration = taskModV2Pda(task, jobHash, w.modAuth.publicKey)[0];
   const taskJobSpec = derive("task_job_spec", task);
   const common = { moderationConfig: w.modCfg, task, taskModeration, moderationAttestor: null, systemProgram: SystemProgram.programId };
-  const moderation = expectOk(send(w.svm, await makeProgram(w.modAuth).methods
+  const submit = (label, ix, signers) => w.mint ? sendBudgeted(w, label, ix, signers) : send(w.svm, ix, signers);
+  const moderation = expectOk(submit("record_task_moderation", await makeProgram(w.modAuth).methods
     .recordTaskModeration(arr(jobHash), 0, 0, amount(0), arr(id32()), arr(id32()), amount(0))
     .accounts({ ...common, moderator: w.modAuth.publicKey, rentPayer: w.modAuth.publicKey })
     .instruction(), [w.modAuth]), "moderate task");
-  const publication = expectOk(send(w.svm, await w.buyerProg.methods
-    .setTaskJobSpec(arr(jobHash), "agenc://job-spec/sha256/usdc", w.modAuth.publicKey)
+  const publication = expectOk(submit("set_task_job_spec", await w.buyerProg.methods
+    .setTaskJobSpec(arr(jobHash), uri64("agenc://job-spec/sha256/"), w.modAuth.publicKey)
     .accounts({ ...common, protocolConfig: w.protocolPda, moderationBlock: moderationBlockPda(jobHash)[0],
       taskJobSpec, creator: w.buyer.publicKey }).instruction(), [w.buyer]), "publish task");
   return { moderation, publication };
