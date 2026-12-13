@@ -25,9 +25,7 @@
 //! Provider auto-claim + the 3-way operator-fee split land in Batch 2 (they need a
 //! `Task` layout migration).
 //!
-//! SOL-only in Batch 1 (token-priced listings are rejected), matching
-//! `create_task`'s default-build posture; token hires arrive with the Batch 2
-//! settlement work.
+//! Token hires use the same governed funding path as direct tasks.
 
 use crate::errors::CoordinationError;
 use crate::events::{ServiceListingHired, TaskCreated};
@@ -55,7 +53,7 @@ use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 
 /// Pure validation of a listing's terms at hire time. Extracted so the
-/// compare-and-swap, state, self-hire, and SOL-only guards are unit-testable and
+/// compare-and-swap, state, self-hire, and price guards are unit-testable and
 /// revert-sensitive (removing any single `require!` turns a test red).
 ///
 /// The price+version compare-and-swap is the anti-rug-pull guard: it rejects a
@@ -91,16 +89,10 @@ pub(crate) fn validate_hire_terms(
         buyer_authority != provider_authority,
         CoordinationError::SelfTaskNotAllowed
     );
-    // Batch 1 is SOL-only (mirrors create_task's default build); token hires arrive
-    // with the Batch 2 operator-split settlement work.
-    require!(
-        listing_price_mint.is_none(),
-        CoordinationError::InvalidTokenMint
-    );
     // Re-assert the listing price floor at hire time so a later MIN_SKILL_PRICE
     // change cannot strand a sub-floor hire.
     require!(
-        listing_price >= MIN_SKILL_PRICE,
+        listing_price_mint.is_some() || listing_price >= MIN_SKILL_PRICE,
         CoordinationError::ListingPriceTooLow
     );
     Ok(())
@@ -402,8 +394,8 @@ pub struct HireFromListing<'info> {
 /// - `task_job_spec_hash`: immutable buyer-specific work instructions. This is
 ///   committed before funds move and later enforced by `set_task_job_spec`.
 #[allow(clippy::too_many_arguments)]
-pub fn handler(
-    ctx: Context<HireFromListing>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, HireFromListing<'info>>,
     task_id: [u8; 32],
     expected_price: u64,
     expected_version: u64,
@@ -437,6 +429,7 @@ pub fn handler(
     let listing_key = listing.key();
     let provider_agent = listing.provider_agent;
     let reward_amount = listing.price;
+    let reward_mint = listing.price_mint;
     let required_capabilities = listing.required_capabilities;
     let listing_spec_hash = listing.spec_hash;
     let listing_deadline_secs = listing.default_deadline_secs;
@@ -544,6 +537,10 @@ pub fn handler(
     let creator_agent = ctx.accounts.creator_agent.as_ref();
 
     // Rate-limit by authority (wallet) to mirror create_task anti-spam.
+    let (ingress, quota) = super::token_custody::split_prefix(
+        ctx.remaining_accounts,
+        if reward_mint.is_some() { 7 } else { 0 },
+    )?;
     check_task_creation_with_optional_quota(
         ctx.accounts.authority_rate_limit.as_mut(),
         ctx.accounts.authority.key(),
@@ -551,7 +548,7 @@ pub fn handler(
         creator_agent.agent_id,
         config,
         &clock,
-        ctx.remaining_accounts,
+        quota,
     )?;
 
     // Initialize task-owned state before the escrow-funding CPI.
@@ -573,8 +570,8 @@ pub fn handler(
         ctx.bumps.task,
         protocol_fee_bps,
         clock.unix_timestamp,
-        0,    // min_reputation: listing hires do not gate on reputation in Batch 1
-        None, // reward_mint: SOL only in Batch 1
+        0, // min_reputation: listing hires do not gate on reputation in Batch 1
+        reward_mint,
     )?;
     // Revision 9 (D): mark the task as manual-validation so submit and accept
     // route through CreatorReview (mirrors the bare-wallet door); the config is
@@ -625,16 +622,32 @@ pub fn handler(
     init_escrow_fields(escrow, task_key, reward_amount, ctx.bumps.escrow);
 
     // Fund escrow from the buyer (SOL).
-    system_program::transfer(
-        CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            system_program::Transfer {
-                from: ctx.accounts.creator.to_account_info(),
-                to: ctx.accounts.escrow.to_account_info(),
-            },
-        ),
-        reward_amount,
-    )?;
+    if reward_mint.is_some() {
+        use super::token_custody::{fund, meta};
+        fund(
+            task,
+            ingress,
+            &ctx.accounts.creator,
+            &escrow.to_account_info(),
+            &ctx.accounts.system_program,
+            meta(ingress, 2)?,
+            meta(ingress, 3)?,
+            meta(ingress, 4)?,
+            meta(ingress, 5)?,
+            meta(ingress, 6)?,
+        )?;
+    } else {
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.creator.to_account_info(),
+                    to: ctx.accounts.escrow.to_account_info(),
+                },
+            ),
+            reward_amount,
+        )?;
+    }
 
     // Protocol + listing bookkeeping.
     let protocol_config = ctx.accounts.protocol_config.as_mut();
@@ -688,7 +701,7 @@ pub fn handler(
         task_type: TaskType::Exclusive as u8,
         deadline,
         min_reputation: 0,
-        reward_mint: None,
+        reward_mint,
         timestamp: clock.unix_timestamp,
     });
     emit!(ServiceListingHired {
@@ -784,9 +797,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_token_priced_listing() {
+    fn token_terms_proceed_to_mint_validation() {
         let (s, p, v, ep, ev, b, pr, _m) = ok_terms();
-        assert!(validate_hire_terms(s, p, v, ep, ev, b, pr, Some(Pubkey::new_unique())).is_err());
+        assert!(validate_hire_terms(s, p, v, ep, ev, b, pr, Some(Pubkey::new_unique())).is_ok());
     }
 
     #[test]

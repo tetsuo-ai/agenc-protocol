@@ -1251,7 +1251,7 @@ pub enum CoordinationError {
     ClaimNotReleasable,
     #[msg("This validation mode is closed for new tasks")]
     ValidationModeClosed,
-    #[msg("Creator review needs a SOL reward and a non-bid task")]
+    #[msg("Creator review cannot be used with bid tasks")]
     CreatorReviewUnsupportedForTask,
     #[msg("Task cannot be compacted yet")]
     TaskNotCompactable,

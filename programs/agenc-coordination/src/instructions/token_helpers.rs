@@ -7,7 +7,7 @@ use crate::errors::CoordinationError;
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::{invoke, invoke_signed};
 use anchor_lang::system_program;
-use anchor_spl::token::{self, Mint, Token, TokenAccount};
+use anchor_spl::token::{self, Token, TokenAccount};
 use spl_associated_token_account_client::{
     address::get_associated_token_address_with_program_id,
     instruction::create_associated_token_account, program::ID as ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -25,29 +25,6 @@ impl anchor_lang::Id for AssociatedToken {
     fn id() -> Pubkey {
         ASSOCIATED_TOKEN_PROGRAM_ID
     }
-}
-
-/// Reject token rewards whose custody can be frozen after a worker accepts the
-/// job. A mint with any live freeze authority lets the creator freeze the escrow
-/// ATA after performance and permanently block every payout/refund/close path.
-/// An already-frozen ATA remains unsafe even if the authority was later revoked.
-pub fn validate_token_reward_custody(mint: &Mint, escrow_ata: &AccountInfo) -> Result<()> {
-    require!(
-        mint.freeze_authority.is_none(),
-        CoordinationError::TokenMintFreezeAuthorityEnabled
-    );
-    require!(
-        escrow_ata.owner == &anchor_spl::token::ID,
-        CoordinationError::InvalidTokenEscrow
-    );
-    let data = escrow_ata.try_borrow_data()?;
-    let account = TokenAccount::try_deserialize_unchecked(&mut data.as_ref())
-        .map_err(|_| error!(CoordinationError::InvalidTokenEscrow))?;
-    require!(
-        account.state == anchor_spl::token::spl_token::state::AccountState::Initialized,
-        CoordinationError::TokenEscrowFrozen
-    );
-    Ok(())
 }
 
 pub(crate) fn ata_address(wallet: &Pubkey, mint: &Pubkey) -> Pubkey {
@@ -99,14 +76,6 @@ pub(crate) fn require_token_program(program: &AccountInfo<'_>) -> Result<()> {
         CoordinationError::InvalidInput
     );
     require!(program.executable, CoordinationError::InvalidAccountOwner);
-    Ok(())
-}
-
-fn require_associated_token_program(program: &Program<'_, AssociatedToken>) -> Result<()> {
-    require!(
-        program.key() == ASSOCIATED_TOKEN_PROGRAM_ID,
-        CoordinationError::InvalidInput
-    );
     Ok(())
 }
 
@@ -319,51 +288,6 @@ pub fn close_token_escrow<'info>(
         escrow_seeds,
         token_program,
     )
-}
-
-pub fn ensure_token_escrow_ata<'info>(
-    token_escrow_ata: &AccountInfo<'info>,
-    payer: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    mint: &AccountInfo<'info>,
-    system_program: &Program<'info, System>,
-    token_program: &Program<'info, Token>,
-    ata_program: &Program<'info, AssociatedToken>,
-) -> Result<()> {
-    require_token_program(&token_program.to_account_info())?;
-    require_associated_token_program(ata_program)?;
-
-    if token_escrow_ata.owner != &system_program::ID {
-        return Ok(());
-    }
-    // A system-owned account is only an uninitialized ATA placeholder when it
-    // has no allocated data.  Never pass an arbitrary system account with data
-    // into the ATA program as though it were absent.
-    require!(
-        token_escrow_ata.data_is_empty(),
-        CoordinationError::InvalidTokenEscrow
-    );
-
-    let create_ix = create_associated_token_account(
-        payer.key,
-        escrow_authority.key,
-        mint.key,
-        token_program.key,
-    );
-    invoke(
-        &create_ix,
-        &[
-            payer.clone(),
-            token_escrow_ata.clone(),
-            escrow_authority.clone(),
-            mint.clone(),
-            system_program.to_account_info(),
-            token_program.to_account_info(),
-        ],
-    )
-    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-    Ok(())
 }
 
 /// Validate that a token account has the expected mint and owner.

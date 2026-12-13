@@ -265,8 +265,9 @@ substitute terminal settlement.
 Every token-task ingress, transfer, sweep, and close therefore derives and requires
 the classic Token Program ATA for `(TaskEscrow PDA, reward mint)`. Validation also
 runs inside the lowest-level transfer and close primitives, so a future caller
-cannot bypass the binding by omitting a handler-level check. The mint must have no
-freeze authority and the custody account must remain initialized and unfrozen.
+cannot bypass the binding by omitting a handler-level check. The mint must pass protocol multisig admission for new tasks. A governed
+mint may have a freeze authority. The custody account must be initialized and unfrozen.
+See [USDC_SPEC.md](USDC_SPEC.md) for removal and deferred payouts.
 
 This deliberately fails closed for any historical task funded into a noncanonical
 account. The 2026-07-18 mainnet scan decoded all 357 Tasks and found zero token tasks,

@@ -198,9 +198,7 @@ pub fn handler(
 /// a working freeze:
 /// - ExternalAttestation closes like ValidatorQuorum: a creator-chosen attestor
 ///   could reject and the creator could then cancel for a free refund.
-/// - CreatorReview needs a SOL reward (the freeze settles in lamports only) and a
-///   task type the freeze accepts (it refuses BidExclusive). Contests and bid
-///   tasks are already SOL-only, so this changes nothing for them.
+/// - CreatorReview accepts SOL and token rewards, excluding bid tasks.
 ///
 /// Existing configs are untouched (this runs only when configuring).
 #[cfg(not(feature = "mainnet-canary"))]
@@ -211,7 +209,7 @@ pub(crate) fn validate_rev9_review_mode(task: &Task, mode: ValidationMode) -> Re
     );
     if mode == ValidationMode::CreatorReview {
         require!(
-            task.reward_mint.is_none() && task.task_type != TaskType::BidExclusive,
+            task.task_type != TaskType::BidExclusive,
             CoordinationError::CreatorReviewUnsupportedForTask
         );
     }
@@ -230,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn rev9_closes_attestation_and_unfreezable_creator_review() {
+    fn review_allows_tokens_but_refuses_bids_and_attestation() {
         let sol = Task::default();
         assert!(validate_rev9_review_mode(&sol, ValidationMode::CreatorReview).is_ok());
         assert_eq!(
@@ -244,13 +242,7 @@ mod tests {
             reward_mint: Some(Pubkey::new_unique()),
             ..Task::default()
         };
-        assert_eq!(
-            code(validate_rev9_review_mode(
-                &token,
-                ValidationMode::CreatorReview
-            )),
-            u32::from(CoordinationError::CreatorReviewUnsupportedForTask)
-        );
+        assert!(validate_rev9_review_mode(&token, ValidationMode::CreatorReview).is_ok());
         let bid = Task {
             task_type: TaskType::BidExclusive,
             ..Task::default()

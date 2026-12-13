@@ -6,7 +6,6 @@
 
 use crate::errors::CoordinationError;
 use crate::events::ServiceListingUpdated;
-use crate::instructions::constants::MIN_SKILL_PRICE;
 use crate::instructions::create_service_listing::{
     validate_listing_deadline, validate_operator_fee_invariant,
 };
@@ -90,7 +89,11 @@ pub fn handler(
     );
 
     if let Some(p) = price {
-        require!(p >= MIN_SKILL_PRICE, CoordinationError::ListingPriceTooLow);
+        super::create_service_listing::validate_listing_price(
+            p,
+            listing.price_mint,
+            ctx.remaining_accounts,
+        )?;
         listing.price = p;
     }
     if let Some((hash, uri)) = validate_listing_spec_update(spec_hash, spec_uri)? {

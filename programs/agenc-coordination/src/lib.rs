@@ -165,8 +165,8 @@ pub mod agenc_coordination {
     /// * `task_type` - 0=exclusive (single worker), 1=collaborative (multi-worker)
     /// * `constraint_hash` - For private tasks: hash of expected output (None for non-private)
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task(
-        ctx: Context<CreateTask>,
+    pub fn create_task<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateTask<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
@@ -261,8 +261,8 @@ pub mod agenc_coordination {
     /// * `dependency_type` - 1=Data, 2=Ordering, 3=Proof
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_dependent_task(
-        ctx: Context<CreateDependentTask>,
+    pub fn create_dependent_task<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateDependentTask<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
@@ -1191,8 +1191,8 @@ pub mod agenc_coordination {
     /// Publish a standing service listing (embeddable marketplace).
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_service_listing(
-        ctx: Context<CreateServiceListing>,
+    pub fn create_service_listing<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateServiceListing<'info>>,
         listing_id: [u8; 32],
         name: [u8; 32],
         category: [u8; 32],
@@ -1278,8 +1278,8 @@ pub mod agenc_coordination {
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
     #[instruction(discriminator = [72, 38, 44, 237, 3, 93, 253, 108])]
-    pub fn hire_from_listing(
-        ctx: Context<HireFromListing>,
+    pub fn hire_from_listing<'info>(
+        ctx: Context<'_, '_, '_, 'info, HireFromListing<'info>>,
         task_id: [u8; 32],
         expected_price: u64,
         expected_version: u64,
@@ -1312,8 +1312,8 @@ pub mod agenc_coordination {
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
     #[instruction(discriminator = [229, 163, 171, 114, 38, 116, 215, 85])]
-    pub fn hire_from_listing_humanless(
-        ctx: Context<HireFromListingHumanless>,
+    pub fn hire_from_listing_humanless<'info>(
+        ctx: Context<'_, '_, '_, 'info, HireFromListingHumanless<'info>>,
         task_id: [u8; 32],
         expected_price: u64,
         expected_version: u64,
@@ -1859,8 +1859,8 @@ pub mod agenc_coordination {
     /// Create a canary task. The handler enforces Exclusive, single-worker,
     /// SOL-only, non-private task creation when `mainnet-canary` is enabled.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task(
-        ctx: Context<CreateTask>,
+    pub fn create_task<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateTask<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
