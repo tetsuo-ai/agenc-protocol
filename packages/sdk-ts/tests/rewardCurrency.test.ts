@@ -3,8 +3,8 @@ import {
   money,
   USDC_MINT,
   tokenTerms,
-  decodeRewardMint,
-  decodeTokenLedger,
+  decodeRewardMintTerms,
+  decodeTokenLedgerTerms,
   tokenLayout,
   tokenLedgerClaimSize,
 } from "../src/rewardCurrency.js";
@@ -34,7 +34,7 @@ describe("reward currency", () => {
     [1000000n, 300000n, 600000n].forEach((v, i) =>
       view.setBigUint64(42 + i * 8, v, true),
     );
-    const read = () => decodeRewardMint(data, key, 253, mint);
+    const read = () => decodeRewardMintTerms(data, key, 253, mint);
     expect(tokenTerms(1000000n, read())).toEqual({
       deposit: 300000n,
       bond: 600000n,
@@ -60,11 +60,11 @@ describe("reward currency", () => {
     data.set([156, 247, 9, 188, 54, 108, 85, 77, ...task, ...mint, ...creator]);
     data[104] = 4;
     data[112] = 9;
-    expect(decodeTokenLedger(data, task, mint, creator)).toEqual({
+    expect(decodeTokenLedgerTerms(data, task, mint, creator)).toEqual({
       deposit: 4n,
       bond: 9n,
     });
-    expect(() => decodeTokenLedger(data, task, creator, mint)).toThrow();
+    expect(() => decodeTokenLedgerTerms(data, task, creator, mint)).toThrow();
     expect(tokenLedgerClaimSize(data)).toBe(733);
     data[249] = 2;
     expect(tokenLedgerClaimSize(data)).toBe(813);

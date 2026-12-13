@@ -1,3 +1,11 @@
+import {
+  getRewardMintDecoder,
+  getRewardMintDiscriminatorBytes,
+  getRewardMintSize,
+  getTokenLedgerDecoder,
+  getTokenLedgerDiscriminatorBytes,
+} from "./generated/index.js";
+
 /** Revision 9 reward units. Symbols are display aliases, never an allowlist. */
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const CLASSIC_TOKEN_PROGRAM =
@@ -67,7 +75,7 @@ export interface RewardMintTerms {
   minDeposit: bigint;
   minBond: bigint;
 }
-export function decodeRewardMint(
+export function decodeRewardMintTerms(
   data: Bytes,
   key: Bytes,
   bump: number,
@@ -75,9 +83,9 @@ export function decodeRewardMint(
 ): RewardMintTerms {
   const decimals = classicMintDecimals(mint);
   if (
-    data.length !== 67 ||
+    data.length !== getRewardMintSize() ||
     key.length !== 32 ||
-    !matches(data, 0, [233, 63, 191, 22, 229, 91, 74, 155]) ||
+    !matches(data, 0, getRewardMintDiscriminatorBytes()) ||
     !matches(data, 8, key) ||
     data[40] !== decimals ||
     data[41] !== 1 ||
@@ -85,10 +93,9 @@ export function decodeRewardMint(
   ) {
     throw new Error("Reward mint is disabled or not on the allowlist");
   }
-  const view = new DataView(Uint8Array.from(data).buffer);
-  const minReward = view.getBigUint64(42, true);
-  const minDeposit = view.getBigUint64(50, true);
-  const minBond = view.getBigUint64(58, true);
+  const { minReward, minDeposit, minBond } = getRewardMintDecoder().decode(
+    Uint8Array.from(data),
+  );
   if (!minReward || !minDeposit || !minBond)
     throw new Error("Invalid reward mint minimums");
   return { decimals, minReward, minDeposit, minBond };
@@ -119,7 +126,7 @@ export function tokenLedgerClaimSize(data: Bytes): number {
   return 733 + count * 40;
 }
 
-export function decodeTokenLedger(
+export function decodeTokenLedgerTerms(
   data: Bytes,
   task: Bytes,
   mint: Bytes,
@@ -127,17 +134,15 @@ export function decodeTokenLedger(
 ) {
   if (
     data.length < 253 ||
-    !matches(data, 0, [156, 247, 9, 188, 54, 108, 85, 77]) ||
+    !matches(data, 0, getTokenLedgerDiscriminatorBytes()) ||
     ![task, mint, creator].every(
       (key, index) => key.length === 32 && matches(data, 8 + index * 32, key),
     )
   ) {
     throw new Error("Invalid token ledger for this task, mint or creator");
   }
-  const view = new DataView(Uint8Array.from(data).buffer);
   tokenLedgerClaimSize(data);
-  const deposit = view.getBigUint64(104, true),
-    bond = view.getBigUint64(112, true);
+  const { deposit, bond } = getTokenLedgerDecoder().decode(Uint8Array.from(data));
   if (!deposit || !bond) throw new Error("Invalid token ledger terms");
   return { deposit, bond };
 }
