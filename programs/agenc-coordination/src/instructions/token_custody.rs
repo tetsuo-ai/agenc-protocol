@@ -166,6 +166,18 @@ fn ledger_address(task: &Pubkey) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[TokenLedger::SEED, task.as_ref()], &crate::ID)
 }
 
+/// A submitted peer already got its deposit back. The last reward can have
+/// closed custody before that peer's claim rent is swept. Only the exact
+/// empty ledger PDA proves there is no token liability left.
+pub(crate) fn has_live_ledger(task: Pubkey, remaining: &[AccountInfo]) -> Result<bool> {
+    let record = meta(remaining, 0)?;
+    require!(
+        record.key() == ledger_address(&task).0,
+        CoordinationError::InvalidTokenLedger
+    );
+    Ok(record.owner != &system_program::ID || !record.data_is_empty())
+}
+
 fn add_credit(ledger: &mut TokenLedger, wallet: Pubkey, amount: u64) -> Result<()> {
     if let Some(credit) = ledger.credits.iter_mut().find(|c| c.wallet == wallet) {
         credit.amount = credit
@@ -601,5 +613,278 @@ mod tests {
         assert!(!destination_ready(&info, &wallet, &mint).unwrap());
         assert!(destination_ready(&info, &Pubkey::new_unique(), &mint).is_err());
         assert!(destination_ready(&info, &wallet, &Pubkey::new_unique()).is_err());
+    }
+
+    use crate::instructions::dispute_bond_helpers::{
+        bond_principal_goes_to_filer, dispute_bond_address, settle_dispute_bond, BondEnding,
+        BondTokens,
+    };
+    use crate::state::DisputeBond;
+    use anchor_lang::solana_program::program_pack::Pack;
+    use anchor_spl::token::spl_token::state::{
+        Account as SplAccount, AccountState, Mint as SplMint,
+    };
+
+    fn info(key: Pubkey, owner: Pubkey, data: Vec<u8>) -> AccountInfo<'static> {
+        AccountInfo::new(
+            Box::leak(Box::new(key)),
+            false,
+            true,
+            Box::leak(Box::new(1)),
+            data.leak(),
+            Box::leak(Box::new(owner)),
+            key == token::ID,
+            0,
+        )
+    }
+
+    fn destination(
+        mint: Pubkey,
+        wallet: Pubkey,
+        state: Option<AccountState>,
+    ) -> AccountInfo<'static> {
+        let address = ata_address(&wallet, &mint);
+        if let Some(state) = state {
+            let mut data = vec![0; SplAccount::LEN];
+            SplAccount::pack(
+                SplAccount {
+                    mint,
+                    owner: wallet,
+                    state,
+                    ..Default::default()
+                },
+                &mut data,
+            )
+            .unwrap();
+            info(address, token::ID, data)
+        } else {
+            info(address, system_program::ID, vec![])
+        }
+    }
+
+    fn custody() -> Box<Funds<'static>> {
+        let task = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let creator = Pubkey::new_unique();
+        let escrow = Pubkey::find_program_address(&[b"escrow", task.as_ref()], &crate::ID).0;
+        let mut data = vec![0; SplMint::LEN];
+        SplMint::pack(
+            SplMint {
+                is_initialized: true,
+                decimals: 6,
+                ..Default::default()
+            },
+            &mut data,
+        )
+        .unwrap();
+        let ledger = TokenLedger {
+            task,
+            mint,
+            creator,
+            deposit: 300_000,
+            bond: 600_000,
+            ..Default::default()
+        };
+        let record = info(
+            ledger_address(&task).0,
+            crate::ID,
+            vec![0; TokenLedger::SIZE],
+        );
+        Funds::bind(
+            ledger,
+            &record,
+            &info(escrow, system_program::ID, vec![]),
+            &destination(mint, escrow, Some(AccountState::Initialized)),
+            &info(mint, token::ID, data),
+            &info(token::ID, system_program::ID, vec![]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn release_delivery_expiry_and_cancel_settle_each_agent_once() {
+        for forfeit in [true, false] {
+            let mut funds = custody();
+            let wallet = if forfeit {
+                funds.ledger.creator
+            } else {
+                Pubkey::new_unique()
+            };
+            let ata = destination(funds.ledger.mint, wallet, None);
+            let worker = Pubkey::new_unique();
+            let peer = Pubkey::new_unique();
+            funds.ledger.deposits[0] = worker;
+            funds.ledger.deposits[1] = peer;
+            assert_eq!(
+                funds.settle_deposit(worker, wallet, &ata, 1).unwrap(),
+                300_000
+            );
+            assert_eq!(funds.settle_deposit(worker, wallet, &ata, 2).unwrap(), 0);
+            let stored: TokenLedger = deserialize_program_account(&funds.record).unwrap();
+            assert!(stored.deposits.contains(&peer));
+            assert!(!stored.deposits.contains(&worker));
+            assert_eq!(stored.credits.len(), 1);
+            assert_eq!(stored.credits[0].wallet, wallet);
+            assert_eq!(stored.credits[0].amount, 300_000);
+        }
+    }
+
+    #[test]
+    fn deferred_operator_referrer_treasury_and_worker_balances_survive_sealing() {
+        let mut funds = custody();
+        let mint = funds.ledger.mint;
+        let creator = info(funds.ledger.creator, system_program::ID, vec![]);
+        let buyer = destination(mint, creator.key(), None);
+        for amount in [20_000, 10_000, 20_000, 1_950_000] {
+            let wallet = Pubkey::new_unique();
+            let ata = destination(mint, wallet, Some(AccountState::Frozen));
+            assert!(funds.pay(wallet, &buyer, amount).is_err());
+            funds.pay(wallet, &ata, amount).unwrap();
+        }
+        funds.finish(&creator, creator.key(), &buyer).unwrap();
+        let stored: TokenLedger = deserialize_program_account(&funds.record).unwrap();
+        assert!(stored.sealed);
+        assert_eq!(stored.credits.len(), 4);
+        assert_eq!(
+            stored.credits.iter().map(|c| c.amount).sum::<u64>(),
+            2_000_000
+        );
+        assert!(funds.post_bond(&creator, &buyer).is_err());
+    }
+
+    #[test]
+    fn token_disputes_route_only_principal_and_return_all_rent_to_filer() {
+        for ending in [
+            BondEnding::FilerUpheld,
+            BondEnding::FilerRejected,
+            BondEnding::Unruled,
+            BondEnding::FilerCancelled,
+        ] {
+            for rejection in [true, false] {
+                let mut funds = custody();
+                let task = funds.ledger.task;
+                let creator = funds.ledger.creator;
+                let worker = Pubkey::new_unique();
+                let subject = if rejection {
+                    task
+                } else {
+                    Pubkey::new_unique()
+                };
+                let (address, bump) = dispute_bond_address(&subject);
+                let (filer, respondent) = if rejection {
+                    (worker, creator)
+                } else {
+                    (creator, worker)
+                };
+                let kind = if rejection {
+                    DisputeBond::KIND_REJECTION
+                } else {
+                    DisputeBond::KIND_TASK_DISPUTE
+                };
+                let mut data = Vec::new();
+                DisputeBond {
+                    subject,
+                    task,
+                    filer,
+                    respondent,
+                    amount: 600_000,
+                    kind,
+                    filed_at: 1,
+                    ruling_deadline: 2,
+                    bump,
+                    _reserved: [0; 24],
+                }
+                .try_serialize(&mut data)
+                .unwrap();
+                let bond = info(address, crate::ID, data);
+                let filer = info(filer, system_program::ID, vec![]);
+                let respondent = info(respondent, system_program::ID, vec![]);
+                let buyer = destination(funds.ledger.mint, creator, None);
+                let worker = destination(funds.ledger.mint, worker, Some(AccountState::Frozen));
+                let tokens = BondTokens {
+                    funds: &mut funds,
+                    buyer: &buyer,
+                    worker: &worker,
+                };
+                let result = settle_dispute_bond(
+                    Some(tokens),
+                    &bond,
+                    &subject,
+                    &task,
+                    kind,
+                    &filer,
+                    &respondent,
+                    ending,
+                    9,
+                )
+                .unwrap();
+                let expected = if bond_principal_goes_to_filer(ending) {
+                    filer.key()
+                } else {
+                    respondent.key()
+                };
+                assert_eq!(result.principal_recipient, expected);
+                assert_eq!(funds.ledger.credits[0].wallet, expected);
+                assert_eq!(funds.ledger.credits[0].amount, 600_000);
+                assert_eq!(
+                    (bond.lamports(), filer.lamports(), respondent.lamports()),
+                    (0, 2, 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn substituted_mint_vault_program_and_record_are_rejected_before_movement() {
+        let funds = custody();
+        let fake = info(Pubkey::new_unique(), token::ID, vec![]);
+        let mut data = vec![0; SplMint::LEN];
+        SplMint::pack(
+            SplMint {
+                is_initialized: true,
+                ..Default::default()
+            },
+            &mut data,
+        )
+        .unwrap();
+        let mint = info(funds.ledger.mint, token::ID, data);
+        let all = [
+            &funds.record,
+            &funds.escrow,
+            &funds.vault,
+            &mint,
+            &funds.program,
+        ];
+        for i in 0..all.len() {
+            let mut supplied = all;
+            supplied[i] = &fake;
+            let [l, e, v, m, p] = supplied;
+            assert!(Funds::bind(funds.ledger.clone(), l, e, v, m, p).is_err());
+        }
+        let frozen = destination(
+            funds.ledger.mint,
+            funds.escrow.key(),
+            Some(AccountState::Frozen),
+        );
+        assert!(Funds::bind(
+            funds.ledger.clone(),
+            &funds.record,
+            &funds.escrow,
+            &frozen,
+            &mint,
+            &funds.program
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn submitted_peer_can_reclaim_rent_only_with_the_closed_ledger_address() {
+        let funds = custody();
+        let task = funds.ledger.task;
+        assert!(has_live_ledger(task, &[funds.record.clone()]).unwrap());
+        let closed = info(funds.record.key(), system_program::ID, vec![]);
+        assert!(!has_live_ledger(task, &[closed.clone()]).unwrap());
+        assert!(has_live_ledger(Pubkey::new_unique(), &[closed]).is_err());
+        assert!(has_live_ledger(task, &[]).is_err());
     }
 }

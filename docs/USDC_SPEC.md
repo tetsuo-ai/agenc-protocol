@@ -36,7 +36,10 @@ the actual entry before offering a currency. No revision probe signals enablemen
   creator Pubkey, deposit u64, bond u64, deposits [Pubkey; 4] (outstanding
   worker agents, default means free), sealed bool, credits Vec<TokenCredit>
   (u32 count then wallet Pubkey and amount u64). Initial allocation 733
-  bytes including room for 12 deferred credits. Ledger holds accounting only.
+  bytes including room for 12 deferred credits. On a new claim with unpaid
+  credits, the claimant tops up any rent shortfall for 40 bytes per
+  outstanding wallet to keep room for further blocked payments. The creator
+  receives the ledger rent on final close. Ledger holds accounting only.
   No existing layout, reserved bytes, or seed changes. No backfill on the
   stated zero-token-task deployment. Claims, disputes and exits read the
   snapshotted terms even if disabled or updated later. Minimums apply per
@@ -86,7 +89,7 @@ SOL volume and rating fee qualification exclude token rewards.
 
 | Instruction | SOL today | Token task and additional metas | Events and checks |
 | --- | --- | --- | --- |
-| create_task, create_dependent_task | Creator funds reward in E | Set reward_mint argument and named create slots. Prefix A, L writable. Fund V, create it if absent. | TaskCreated. Enabled A, correct mint, reward >= min_reward, fee caps. BidTaskSolOnly, ContestSolRewardOnly and private guard unchanged. |
+| create_task, create_dependent_task | Creator funds reward in E | Set reward_mint argument and named create slots. Prefix A, L writable. Fund V, create it if absent. | TaskCreated or DependentTaskCreated. Enabled A, correct mint, reward >= min_reward, fee caps. BidTaskSolOnly, ContestSolRewardOnly and private guard unchanged. |
 | create_task_humanless | SOL direct create | Unchanged, no mint argument. For a service use the hire variant. | TaskCreated |
 | create_service_listing | Price >= MIN_SKILL_PRICE | Set price_mint. Prefix A, M, provider ATA writable, P, X. Provider pays creation. | ServiceListingCreated. Enabled A, price >= min_reward, ListingPriceTooLow. |
 | update_service_listing, set_service_listing_state | Price floor and lifecycle | Price update only takes A. Immutable mint. No extra metas for state or metadata. | ServiceListingUpdated, state event. Recheck enabled and floor on price changes and hires. |
@@ -130,13 +133,20 @@ canonical ATA, optionally preceded by an idempotent ATA creation instruction.
 Pay only that wallet's recorded amount and emit TokenCreditWithdrawn.
 When sealed and empty sweep unsolicited tokens to a checked destination,
 close V by PDA signature and return its rent and ledger rent to creator.
-A zero-credit cleanup call can close a sealed ledger after the last peer.
+A zero-credit cleanup call by any crank naming the creator and B can close
+a sealed ledger after the last peer. A submitted peer may have already
+recovered its deposit. In that case the exact empty L address proves that
+token custody has closed and the claim rent can still be returned.
 
 ## Budget and rollout
 
 Simulate and set compute limits with margin, especially for ATA creation and
 multi-leg settlements. Use a versioned transaction and lookup table if large
 rulings exceed legacy message size. Compare measured LiteSVM token/SOL
-pairs and release SBF size in the job report. Revision 9 is 2183448 bytes.
+pairs and release SBF size in the job report. Legacy message samples with
+one instruction, a short ruling URI, two distinct owner signers including
+the fee payer and both marketplace legs use 1189 of 1232 bytes. The same
+ruling without marketplace fees uses 1059. An agent hire with both fees
+uses 996. Allow for longer URIs, extra signers and compute instructions. Revision 9 is 2183448 bytes.
 Capacity from supplied headroom is 2303608 bytes. Extend before upgrade only
 if the release binary exceeds this. No network operation is part of this job.

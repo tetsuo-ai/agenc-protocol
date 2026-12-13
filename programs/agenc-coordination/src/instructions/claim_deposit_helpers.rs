@@ -20,13 +20,13 @@ use anchor_lang::prelude::*;
 
 /// The worker's share of the reward, in lamports: the whole reward for a
 /// single-worker task, `reward_amount / required_completions` for a
-/// Collaborative task. A token-reward task has no SOL-denominated share (its
-/// reward is in token base units), so it reads as 0 and the SOL floors apply.
+/// Collaborative task. The token ledger handles token-denominated shares.
 /// Integer division rounds down.
 pub fn sol_worker_share_lamports(task: &Task) -> Result<u64> {
-    if task.reward_mint.is_some() {
-        return Ok(0);
-    }
+    require!(
+        task.reward_mint.is_none(),
+        CoordinationError::InvalidTokenMint
+    );
     if task.task_type == TaskType::Collaborative {
         let parts = u64::from(task.required_completions.max(1));
         return task
@@ -220,14 +220,11 @@ mod tests {
             sol_worker_share_lamports(&task(TaskType::Collaborative, 90, 0)).unwrap(),
             90
         );
-        // Token rewards have no SOL share: the floor applies.
+        // A token share must never be priced using the lamport floor.
         let mut token = task(TaskType::Exclusive, 1_000_000_000, 1);
         token.reward_mint = Some(Pubkey::new_unique());
-        assert_eq!(sol_worker_share_lamports(&token).unwrap(), 0);
-        assert_eq!(
-            claim_deposit_lamports(sol_worker_share_lamports(&token).unwrap()).unwrap(),
-            MIN_CLAIM_DEPOSIT_LAMPORTS
-        );
+        assert!(sol_worker_share_lamports(&token).is_err());
+        assert!(posted_claim_deposit_lamports(&token).is_err());
     }
 
     #[test]

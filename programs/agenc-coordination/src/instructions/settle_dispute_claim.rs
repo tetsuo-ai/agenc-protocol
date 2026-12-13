@@ -94,7 +94,9 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, SettleDisputeClaim<'info>>
     let task = ctx.accounts.task.as_mut();
     let task_key = task.key();
     let defendant = dispute.defendant;
-    if task.reward_mint.is_some() {
+    if task.reward_mint.is_some()
+        && super::token_custody::has_live_ledger(task.key(), ctx.remaining_accounts)?
+    {
         use super::token_custody::{meta, Funds};
         // Peer validation below binds the worker and authority. A failure
         // reverts the entire instruction, including this SPL transfer.

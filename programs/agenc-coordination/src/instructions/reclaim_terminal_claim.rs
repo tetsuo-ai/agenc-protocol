@@ -306,7 +306,9 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ReclaimTerminalClaim<'info
     // Review R1-2 / R2-3: a forfeit takes exactly the posted deposit (the entry
     // deposit for a contest), and only when the surplus reaches it; old-rate
     // rent above today's minimum closes to the worker with the claim.
-    if task.reward_mint.is_some() {
+    if task.reward_mint.is_some()
+        && super::token_custody::has_live_ledger(task.key(), ctx.remaining_accounts)?
+    {
         super::token_custody::settle_claim(
             task,
             ctx.remaining_accounts,
@@ -316,7 +318,9 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ReclaimTerminalClaim<'info
             clock.unix_timestamp,
         )?;
     }
-    let due = if recipient == ReclaimSurplus::Treasury {
+    let due = if task.reward_mint.is_some() {
+        0
+    } else if recipient == ReclaimSurplus::Treasury {
         CONTEST_ENTRY_DEPOSIT_LAMPORTS
     } else {
         posted_claim_deposit_lamports(task)?
