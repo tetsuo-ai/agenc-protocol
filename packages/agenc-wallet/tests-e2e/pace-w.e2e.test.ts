@@ -1045,8 +1045,8 @@ it("the call summary names at most 8 most-read addresses, each with its count, a
   const line = calls.take(10);
   const listed = line.split("most read: ")[1]!.split(", ");
   expect(listed).toHaveLength(8);
-  expect(listed[0]).toBe(`${key(11)} 14`);
-  expect(listed[7]).toBe(`${key(4)} 5`);
+  expect(listed[0]).toBe(`${key(11)} 14 (12 single + 2 batched)`);
+  expect(listed[7]).toBe(`${key(4)} 5 (5 single + 0 batched)`);
   expect(line).not.toMatch(/not an address|secret/);
   // Counts start again; a key read once is not listed.
   calls.note("getAccountInfo", key(1));

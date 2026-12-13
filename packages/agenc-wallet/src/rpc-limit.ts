@@ -108,7 +108,7 @@ export const RPC_UNITS: Readonly<Record<string, number>> = {
 export class RpcCallLog {
   #byMethod = new Map<string, number>();
   /** Reads by address, for the summary's most-read list. Capped, so a long scan cannot grow it. */
-  #byKey = new Map<string, number>();
+  #byKey = new Map<string, { single: number; batched: number }>();
   note(method: string, keys?: unknown): void {
     this.#byMethod.set(method || "unknown", (this.#byMethod.get(method || "unknown") ?? 0) + 1);
     // Account reads: the address (getAccountInfo) or each address (getMultipleAccounts). Nothing else is kept.
@@ -116,7 +116,10 @@ export class RpcCallLog {
     for (const key of Array.isArray(keys) ? keys : [keys]) {
       if (typeof key !== "string" || !ADDRESS.test(key)) continue;
       if (!this.#byKey.has(key) && this.#byKey.size >= KEY_LIMIT) continue;
-      this.#byKey.set(key, (this.#byKey.get(key) ?? 0) + 1);
+      const counts = this.#byKey.get(key) ?? { single: 0, batched: 0 };
+      if (method === "getAccountInfo") counts.single++;
+      else counts.batched++;
+      this.#byKey.set(key, counts);
     }
   }
   /** The summary line for the calls since the last one, and a fresh count. */
@@ -129,8 +132,9 @@ export class RpcCallLog {
       return `${method} ${count}`;
     });
     // Only an address read more than once says anything: a burst that repeats.
-    const top = [...this.#byKey].filter(([, count]) => count > 1).sort((a, b) => b[1] - a[1]).slice(0, 8)
-      .map(([key, count]) => `${key} ${count}`);
+    const top = [...this.#byKey].map(([key, { single, batched }]) => ({ key, single, batched, total: single + batched }))
+      .filter(row => row.total > 1).sort((a, b) => b.total - a.total).slice(0, 8)
+      .map(({ key, single, batched, total }) => `${key} ${total} (${single} single + ${batched} batched)`);
     this.#byMethod = new Map();
     this.#byKey = new Map();
     return `rpc in the last ${minutes} min: ${calls} calls (${parts.join(", ") || "none"}), units ${units}` +
