@@ -63,6 +63,8 @@ export type TokenLedger = {
   deposit: bigint;
   bond: bigint;
   deposits: Array<Address>;
+  /** Lamports paid by each corresponding deposit's worker for one extra slot. */
+  depositRent: Array<bigint>;
   sealed: boolean;
   credits: Array<TokenCredit>;
 };
@@ -74,6 +76,8 @@ export type TokenLedgerArgs = {
   deposit: number | bigint;
   bond: number | bigint;
   deposits: Array<Address>;
+  /** Lamports paid by each corresponding deposit's worker for one extra slot. */
+  depositRent: Array<number | bigint>;
   sealed: boolean;
   credits: Array<TokenCreditArgs>;
 };
@@ -89,6 +93,7 @@ export function getTokenLedgerEncoder(): Encoder<TokenLedgerArgs> {
       ["deposit", getU64Encoder()],
       ["bond", getU64Encoder()],
       ["deposits", getArrayEncoder(getAddressEncoder(), { size: 4 })],
+      ["depositRent", getArrayEncoder(getU64Encoder(), { size: 4 })],
       ["sealed", getBooleanEncoder()],
       ["credits", getArrayEncoder(getTokenCreditEncoder())],
     ]),
@@ -106,6 +111,7 @@ export function getTokenLedgerDecoder(): Decoder<TokenLedger> {
     ["deposit", getU64Decoder()],
     ["bond", getU64Decoder()],
     ["deposits", getArrayDecoder(getAddressDecoder(), { size: 4 })],
+    ["depositRent", getArrayDecoder(getU64Decoder(), { size: 4 })],
     ["sealed", getBooleanDecoder()],
     ["credits", getArrayDecoder(getTokenCreditDecoder())],
   ]);

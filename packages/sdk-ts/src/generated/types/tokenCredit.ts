@@ -20,14 +20,25 @@ import {
   type FixedSizeEncoder,
 } from "@solana/kit";
 
-export type TokenCredit = { wallet: Address; amount: bigint };
+export type TokenCredit = {
+  wallet: Address;
+  amount: bigint;
+  /** Exact growth top-up to return to this wallet when the credit clears. */
+  rentLamports: bigint;
+};
 
-export type TokenCreditArgs = { wallet: Address; amount: number | bigint };
+export type TokenCreditArgs = {
+  wallet: Address;
+  amount: number | bigint;
+  /** Exact growth top-up to return to this wallet when the credit clears. */
+  rentLamports: number | bigint;
+};
 
 export function getTokenCreditEncoder(): FixedSizeEncoder<TokenCreditArgs> {
   return getStructEncoder([
     ["wallet", getAddressEncoder()],
     ["amount", getU64Encoder()],
+    ["rentLamports", getU64Encoder()],
   ]);
 }
 
@@ -35,6 +46,7 @@ export function getTokenCreditDecoder(): FixedSizeDecoder<TokenCredit> {
   return getStructDecoder([
     ["wallet", getAddressDecoder()],
     ["amount", getU64Decoder()],
+    ["rentLamports", getU64Decoder()],
   ]);
 }
 

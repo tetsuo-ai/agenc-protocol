@@ -33549,6 +33549,13 @@
           {
             "name": "amount",
             "type": "u64"
+          },
+          {
+            "name": "rent_lamports",
+            "docs": [
+              "Exact growth top-up to return to this wallet when the credit clears."
+            ],
+            "type": "u64"
           }
         ]
       }
@@ -33635,6 +33642,18 @@
             "type": {
               "array": [
                 "pubkey",
+                4
+              ]
+            }
+          },
+          {
+            "name": "deposit_rent",
+            "docs": [
+              "Lamports paid by each corresponding deposit's worker for one extra slot."
+            ],
+            "type": {
+              "array": [
+                "u64",
                 4
               ]
             }

@@ -33555,6 +33555,13 @@ export type AgencCoordination = {
           {
             "name": "amount",
             "type": "u64"
+          },
+          {
+            "name": "rentLamports",
+            "docs": [
+              "Exact growth top-up to return to this wallet when the credit clears."
+            ],
+            "type": "u64"
           }
         ]
       }
@@ -33641,6 +33648,18 @@ export type AgencCoordination = {
             "type": {
               "array": [
                 "pubkey",
+                4
+              ]
+            }
+          },
+          {
+            "name": "depositRent",
+            "docs": [
+              "Lamports paid by each corresponding deposit's worker for one extra slot."
+            ],
+            "type": {
+              "array": [
+                "u64",
                 4
               ]
             }
