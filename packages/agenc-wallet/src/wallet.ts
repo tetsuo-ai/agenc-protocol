@@ -109,7 +109,7 @@ function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
 }
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import { formatMoney } from "./client/format.js";
-import { USDC, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, readToken, tokenInput, tokenRent, tokenEntry } from "./token.js";
+import { USDC, outstandingCredit, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, readToken, tokenInput, tokenRent, tokenEntry } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -1402,7 +1402,7 @@ export class AgencWallet {
   }
 
   #tokenBalance(id: string) {
-    const units = this.#usdc.get(id);
+    const units = this.#balances?.offline ? undefined : this.#usdc.get(id);
     return units === undefined ? null : money(units, null, USDC);
   }
 
@@ -1997,7 +1997,9 @@ export class AgencWallet {
       main: {
         address: this.mainAddress,
         usdcBalance: this.#tokenBalance(MAIN_KEY),
-        usdcHeld: money(this.#heldBy(null,USDC),null,USDC),
+        // Agent-requested hires are counted on the corresponding agent,
+        // even when the owner approved the transfer from the main balance.
+        usdcHeld: money(this.#heldBy("",USDC),null,USDC),
         usdcSpent: money(state.mainUsdcSpent ?? "0",null,USDC),
         balance: money(balances.values.get(MAIN_KEY) ?? 0n, rate),
         // Offline with no figure kept from an earlier read, the 0 above is not known to be the balance.
@@ -4593,7 +4595,7 @@ export class AgencWallet {
       if (signature !== null) entry.signatures.cancel = signature;
       this.#note(draft, {
         kind: "refunded",
-        text: isRequest(entry)
+        text: entry.mint ? `Refund issued for ${entry.title}.` : isRequest(entry)
           ? `${entry.title} was cancelled and the reward came back.`
           : `${entry.title} was cancelled and the price came back.`,
         ...(entry.mint && {mint:entry.mint}),
@@ -6211,8 +6213,11 @@ export class AgencWallet {
     // A chosen step that waits for the network is looked at again until it is known (0.1.23).
     if (jobs.some(entry => entry.sending !== undefined)) this.#watchChosenStep(agentId);
     return jobs.map(job => {
-      const credit = job.mint && this.#store.state.workRecords?.[`earn_${agentId}_${job.task}`]?.usdcEarned;
-      return credit ? {...job,state:"paid" as const,earnedLamports:BigInt(credit)} : job;
+      const saved = this.#store.state.workRecords?.[`earn_${agentId}_${job.task}`];
+      const mint = job.mint ?? saved?.parties?.rewardMint;
+      const credit = mint === USDC && saved?.usdcEarned;
+      if (credit) return {...job,mint,state:"paid" as const,earnedLamports:BigInt(credit)};
+      return mint ? {...job,mint} : job;
     }).map((entry) => ({
       id: `earn_${agentId}_${entry.task}`,
       ...(entry.modelUsage && { modelUsage: entry.modelUsage, settledSellerLamports: entry.earnedLamports?.toString() ?? null }),
@@ -6417,6 +6422,23 @@ export class AgencWallet {
   }
 
   /** The job, refreshed from the chain first when it is still running. */
+  // Only an owner opening a settled job reads deferred credits. No history
+  // scan or timer, and never an automatic paid recovery transaction.
+  async #openedJob(job:JobRecord, isOwner:boolean) {
+    const view = await this.#jobView(job,isOwner);
+    if (!isOwner || !this.#polls.marketVisible || this.#polls.held() || this.#polls.backingOff() ||
+        job.mint !== USDC || !job.task || job.phase !== "done") return view;
+    const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
+    try {
+      const amount = await outstandingCredit(this.#chain,job.task as Address,recipient);
+      if (amount > 0n)
+        view.statusText = `${formatMoney(money(amount,null,USDC))} is still owed to this wallet. Restore access to its USDC account before collecting the credit.`;
+    } catch {
+      view.statusText += " The wallet could not check for a pending USDC credit.";
+    }
+    return view;
+  }
+
   async getJob(jobId: string, isOwner: boolean, agentId?: string): Promise<JobView> {
     if (jobId.startsWith("earn_")) {
       const match = /^earn_(.+)_([1-9A-HJ-NP-Za-km-z]{32,44})$/u.exec(jobId);
@@ -6426,7 +6448,7 @@ export class AgencWallet {
       const found = this.#earnJobs(match[1]!).find((job) => job.id === jobId);
       if (found === undefined) throw new WalletError("NOT_FOUND", "That job does not exist.");
       await this.#workDelivery(found);
-      return this.#jobView(found, isOwner);
+      return this.#openedJob(found, isOwner);
     }
     const job = this.#jobRecord(jobId);
     if (agentId !== undefined && job.agentId !== agentId) {
@@ -6441,7 +6463,7 @@ export class AgencWallet {
     if (job.phase !== "needs_approval" && job.phase !== "declined" && job.phase !== "failed") {
       await this.#advance(jobId, false, isOwner && agentId === undefined ? "owner" : true);
     }
-    return this.#jobView(this.#jobRecord(jobId), isOwner);
+    return this.#openedJob(this.#jobRecord(jobId), isOwner);
   }
 
   async #stagingJournal() {
@@ -8982,7 +9004,7 @@ export class AgencWallet {
           const credited = agent.earn.creditedTasks ??= {};
           if (credited[notice.task]) return;
           credited[notice.task] = true;
-          const mint = notice.mint ?? entry?.mint;
+          const mint = notice.mint ?? entry?.mint ?? draft.workRecords?.[jobId]?.parties?.rewardMint;
           if (mint) {
             agent.usdcEarned = String(BigInt(agent.usdcEarned ?? "0") + notice.earnedLamports);
             ((draft.workRecords ??= {})[jobId] ??= {}).usdcEarned = String(notice.earnedLamports);

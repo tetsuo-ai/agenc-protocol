@@ -324,6 +324,12 @@ export function serviceMintLimits(agent: Pick<EarnAgent,"serviceDeposits">) {
   return { mintCaps:{ [USDC]:{ minRewardAmount:"0", maxRewardAmount:String(maximum), maxSinglePaymentAmount:String(debit) } } };
 }
 
+// An absent mintCaps keeps the worker's SOL minimum in the server query.
+// Retain a zero debit limit during recovery so an old claim can still exit.
+export function scanMintLimits(limits: ReturnType<typeof serviceMintLimits>, unfinished: boolean) {
+  return unfinished || limits.mintCaps[USDC]!.maxRewardAmount !== "0" ? limits : {};
+}
+
 function chosenMintLimits(minimum = 1n) {
   const max = "18446744073709551615";
   return {mintCaps:{ [USDC]:{minRewardAmount:String(minimum),maxRewardAmount:max,maxSinglePaymentAmount:max} }};
@@ -1504,11 +1510,12 @@ export class EarnHost {
       // Whose jobs this run takes. Decided per run, so an own-jobs loop knows
       // every agent the wallet has by now.
       const own = this.ownJobsOnly ? this.#ownAddresses() : null;
+      const { mintCaps: _initialLimits, ...baseConfig } = { ...ctx.config, ...limits };
       const runCtx: WorkerContext = {
         ...ctx,
         config: {
-          ...ctx.config,
-          ...limits,
+          ...baseConfig,
+          ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId)),
           creatorAllowlist: own,
           allowAnyCreator: own === null,
         },
@@ -1599,7 +1606,7 @@ export class EarnHost {
         ? DEFAULT_MAX_REWARD_LAMPORTS
         : this.#options.maxRewardLamports;
     return {
-      ...serviceMintLimits(agent),
+      ...scanMintLimits(serviceMintLimits(agent), this.hasUnfinishedJob(agent.agentId)),
       capabilities: agent.capabilities ?? 1n,
       minRewardLamports: agent.minRewardLamports,
       maxRewardLamports: maxReward,

@@ -139,6 +139,18 @@ export async function tokenRent(
 export async function tokenLedger(chain: Pick<Chain, "readRawAccount">, task: Address, creator: Address) {
   const [key] = await ledger(task);
   const raw = await chain.readRawAccount(key);
+  return ledgerValues(raw, task, creator);
+}
+
+/** A terminal task may have been compacted while a frozen recipient is still owed money. */
+export async function outstandingCredit(chain: Pick<Chain, "readRawAccount">, task: Address, recipient: Address) {
+  const [book] = await ledger(task);
+  const raw = await chain.readRawAccount(book);
+  if (raw === null) return 0n;
+  return ledgerValues(raw, task).credit(recipient);
+}
+
+function ledgerValues(raw: RawAccount | null, task: Address, creator?: Address) {
   if (!raw || raw.owner !== programAddress || raw.data.length < 733 || (raw.data.length - 733) % 40 !== 0)
     throw unavailable();
   const data = Buffer.from(raw.data);
@@ -146,7 +158,7 @@ export async function tokenLedger(chain: Pick<Chain, "readRawAccount">, task: Ad
     !data.subarray(0, 8).equals(discriminator("account:TokenLedger")) ||
     !data.subarray(8, 40).equals(bytes(task)) ||
     !data.subarray(40, 72).equals(bytes(USDC)) ||
-    !data.subarray(72, 104).equals(bytes(creator))
+    (creator !== undefined && !data.subarray(72, 104).equals(bytes(creator)))
   )
     throw unavailable();
   const deposit = data.readBigUInt64LE(104),
@@ -155,6 +167,16 @@ export async function tokenLedger(chain: Pick<Chain, "readRawAccount">, task: Ad
   return {
     deposit,
     bond,
+    credit(recipient: Address) {
+      const expected = bytes(recipient);
+      const n = data.readUInt32LE(249);
+      let total = 0n;
+      for (let i = 0; i < n; i++) {
+        const offset = 253 + i * 40;
+        if (data.subarray(offset, offset + 32).equals(expected)) total += data.readBigUInt64LE(offset + 32);
+      }
+      return total;
+    },
     posted: (worker: Address) => [120, 152, 184, 216].some((i) => data.subarray(i, i + 32).equals(bytes(worker))),
   };
 }

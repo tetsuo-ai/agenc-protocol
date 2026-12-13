@@ -195,6 +195,8 @@ function statusText(
   usdPerSol: number | null,
 ): string {
   const amount = formatMoney(price);
+  if (job.mint === USDC_MINT && job.role === "buying" && status === "refunded")
+    return job.error ?? `Refund issued for ${amount}.`;
   if (job.role === "buying" && status === "delivered" && job.tokenReward && job.mint !== USDC_MINT) {
     return "Delivered. This wallet cannot pay token rewards.";
   }

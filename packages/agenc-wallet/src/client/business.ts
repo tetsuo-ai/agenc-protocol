@@ -2,6 +2,8 @@
 import type { DeliveryFile } from "./delivery-files.js";
 
 export interface JobParties {
+  /** Kept with the verified claim even when the worker later gives it back. */
+  rewardMint?: string;
   creatorWallet: string;
   creatorProfile?: string;
   workerRegistration: string | null;

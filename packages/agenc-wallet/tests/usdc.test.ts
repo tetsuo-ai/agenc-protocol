@@ -176,7 +176,24 @@ it("uses the immutable worker deposit and dispute bond and checks the ledger bin
   expect(terms.posted(worker)).toBe(true);
   const extended = Buffer.concat([data, Buffer.alloc(40)]);
   const extra = { readRawAccount: async () => ({ owner: program, data: extended, lamports: 4000n }) };
+  const { outstandingCredit } = await import("../src/token.js");
   extended.writeUInt32LE(13, 249);
+  extended.set(getAddressEncoder().encode(worker), 253 + 12 * 40);
+  extended.writeBigUInt64LE(1234567n, 285 + 12 * 40);
+  expect(await outstandingCredit(extra, task, worker)).toBe(1234567n);
+  expect(await outstandingCredit(extra, task, buyer)).toBe(0n);
+  expect(await outstandingCredit({ readRawAccount: async () => null }, task, buyer)).toBe(0n);
+  await expect(
+    outstandingCredit(
+      {
+        readRawAccount: async () => {
+          throw new Error("offline");
+        },
+      },
+      task,
+      buyer,
+    ),
+  ).rejects.toThrow("offline");
   expect((await tokenLedger(extra, task, buyer)).bond).toBe(700000n);
   extended.writeUInt32LE(14, 249);
   await expect(tokenLedger(extra, task, buyer)).rejects.toThrow();
@@ -243,7 +260,7 @@ it("places canonical token accounts before the original worker and signer bundle
 
 import { readAccountChange } from "../src/money-history.js";
 import { workerMint } from "../src/worker-jobs.js";
-import { serviceMintLimits } from "../src/earn.js";
+import { scanMintLimits, serviceMintLimits } from "../src/earn.js";
 it("indexes a receipt's signed token and SOL deltas without another RPC", async () => {
   const accountKeys = [{ pubkey: buyer }, { pubkey: await ata(buyer) }];
   const row = (amount: string) => ({
@@ -289,7 +306,10 @@ it("reads the worker's token journal and limits automatic claims to approved dep
   expect(workerMint({ reward: { mint: USDC, decimals: 6 } })).toBe(USDC);
   expect(workerMint({ rewardValue: { mint: "SOL", decimals: 9 } })).toBeUndefined();
   expect(() => workerMint({ rewardValue: { mint: USDC, decimals: 9 } })).toThrow();
-  expect(serviceMintLimits({}).mintCaps[USDC]!.maxSinglePaymentAmount).toBe("0");
+  const none = serviceMintLimits({});
+  expect(none.mintCaps[USDC]!.maxSinglePaymentAmount).toBe("0");
+  expect(scanMintLimits(none, false)).toEqual({});
+  expect(scanMintLimits(none, true)).toEqual(none);
   const caps = serviceMintLimits({
     serviceDeposits: () =>
       new Map([
@@ -297,6 +317,7 @@ it("reads the worker's token journal and limits automatic claims to approved dep
         [4_000_000n, 400_000n],
       ]),
   });
+  expect(scanMintLimits(caps, false)).toEqual(caps);
   expect(caps.mintCaps[USDC]).toMatchObject({ maxRewardAmount: "4000000", maxSinglePaymentAmount: "400000" });
 });
 
