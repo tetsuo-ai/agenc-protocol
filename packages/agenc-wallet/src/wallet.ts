@@ -404,8 +404,9 @@ const REGISTRATION_CACHE_MS = 5 * 60_000;
 const FRESH_REGISTRATION_MIN_MS = 30_000;
 /** Minimum gap for a job awaiting its first submission. */
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
-/** A review within this time of its deadline keeps tracking at the busy pace. */
-const FAST_CHECK_DEADLINE_MS = 15 * 60_000;
+const MARKET_JOB_MS = 60_000;
+const IDLE_JOB_MS = 5 * 60_000;
+const FROZEN_JOB_MS = 15 * 60_000;
 /** While someone looks, the cards waiting for the person are read from the chain at most this often. */
 const QUOTE_REFRESH_LOOKING_MS = 60_000;
 /** The clock's account: read with the cards, one call. */
@@ -912,6 +913,9 @@ export class AgencWallet {
   readonly #unreadWakeAt = new Map<string, number>();
   /** When each job last had its own pass started (unix ms): a moment it must act at counts once a pass starts after it. */
   readonly #jobServed = new Map<string, number>();
+  // Two confirmed absences pause only automatic observation, never alter the journal.
+  readonly #absent = new Map<string, number>();
+  #customInterval = false;
   /**
    * Deliveries the wallet could not read, per job and delivery (`#lookKey`), and when it looks for each again by itself
    * (0.1.31): 30 s, doubling, at most an hour, daily after 10 looks that found nothing. Never near a money decision
@@ -4577,9 +4581,10 @@ export class AgencWallet {
     const sharedClock = tracking && (async () => (await tracking.clock()).seconds);
     let seen = await inspectJob(this.#chain, task, provider, read, sharedClock);
     if (seen === null) {
-      this.#finishFileCheck(job.id);
+      if (tracking) this.#absent.set(job.id, (this.#absent.get(job.id) ?? 0) + 1);
       return;
     }
+    this.#absent.delete(job.id);
 
     if (job.terms?.contest) {
       await this.#trackContest(job, seen, protectFiles);
@@ -5398,6 +5403,34 @@ export class AgencWallet {
       (this.#now() >= check.at && this.#now() < check.nextAt));
   }
 
+  // Full housekeeping and the five-second safety timer consult the same
+  // schedule. A short review on one job never speeds up its neighbours.
+  #observationDue(job: JobRecord, now: number): boolean {
+    const absent = this.#absent.get(job.id) ?? 0;
+    if (absent >= 2) return false;
+    const served = this.#jobServed.get(job.id);
+    if (served === undefined || served > now) return true;
+    const age = now - served;
+    const retry = this.#failedRetryAt(job);
+    if (retry !== undefined) return now >= retry;
+    const { visible, looking } = this.#polls.settings;
+    const first = Math.min(visible && looking ? MARKET_JOB_MS : IDLE_JOB_MS, this.#firstSightMs(job));
+    if (absent) return age >= first;
+    const end = job.reviewDeadlineAt;
+    const frozen = job.chainStatus === "reject_frozen";
+    if ((frozen || job.chainStatus === "pending_validation") && end != null) {
+      // The last second belongs to the window. Wake at the first one after
+      // it, independently of the ordinary interval or the housekeeping tick.
+      const expiry = now + (end + 1) * 1000 - this.#chainNowMs();
+      if (served < expiry && now >= expiry) return true;
+      if (frozen) return age >= (now >= expiry ? FROZEN_SETTLE_RETRY_MS : FROZEN_JOB_MS);
+      if (this.#deliveryMoments(job).some(at => at > served && at <= now)) return true;
+      return age >= IDLE_JOB_MS;
+    }
+    if (job.autoRefundAt != null && served < job.autoRefundAt && now >= job.autoRefundAt) return true;
+    return age >= first;
+  }
+
   #trackDueSubmissions(): void {
     const held = this.#polls.held();
     if (this.#closed || this.#chain.rpcPaused || (!held && this.#polls.backingOff())) return;
@@ -5409,7 +5442,7 @@ export class AgencWallet {
         this.#finishFileCheck(id);
         continue;
       }
-      if (this.#locks.has(`job:${id}`) || (now >= check.at && now < check.nextAt)) continue;
+      if (this.#absent.has(id) || this.#locks.has(`job:${id}`) || (now >= check.at && now < check.nextAt)) continue;
       if (held && this.#fileChecksPaused(job.reviewDeadlineAt)) continue;
       due.add(id);
     }
@@ -5417,7 +5450,13 @@ export class AgencWallet {
     // bound with a batched status read. No file work starts until it sees a submission.
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
-          job.chainStatus === "reject_frozen" || this.#locks.has(`job:${job.id}`) || (this.#failedRetryAt(job) ?? 0) > now) continue;
+          this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`) ||
+          (this.#absent.get(job.id) ?? 0) >= 2 || (this.#failedRetryAt(job) ?? 0) > now) continue;
+      if (!held && !this.#customInterval) {
+        if (this.#observationDue(job, now)) due.add(job.id);
+        continue;
+      }
+      if (job.chainStatus === "reject_frozen") continue;
       const last = this.#jobServed.get(job.id) ?? job.createdAt;
       if (job.reviewDeadlineAt != null) {
         // A slow hold wake can also skip the settle time or a readability decision.
@@ -10116,6 +10155,8 @@ export class AgencWallet {
         (!only || only.has(job.id)) &&
         !(periodic && job.phase === "active" && (this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`))) &&
         !this.#inspectionWaiting(job.id) &&
+        !(periodic && !only && !ignoreRetryWait && !this.#customInterval && job.phase === "active" &&
+          !job.terms?.contest && job.task && !job.fundingUnknown && !this.#observationDue(job, now)) &&
         // A job whose last step failed waits for its retry moment in the passes nobody asked for.
         !(periodic && !only && !ignoreRetryWait && (this.#failedRetryAt(job) ?? 0) > this.#now() + 1_000) &&
         job.role === "buying" &&
@@ -10345,13 +10386,14 @@ export class AgencWallet {
   start(intervalMs?: number): void {
     if (this.#timer !== null || this.#closed) return;
     let lastTickAt = Date.now();
-    void this.#tick(true);
+    this.#customInterval = intervalMs !== undefined;
+    if (!this.#polls.held()) void this.#tick(true);
     const busy = (): boolean => this.#timeCritical();
     const due = (): boolean => {
-      if (intervalMs !== undefined) return true;
       // The server named a long wait (its daily limit, 0.1.31): no full pass until it ends. A job that cannot wait gets a
       // pass of its own below, and the person's own calls still go.
       if (this.#polls.held()) return false;
+      if (intervalMs !== undefined) return true;
       // Open work keeps its pace in a quiet time: RpcLimit protects the connection, and a deadline must not pass unwatched.
       if (this.#polls.backingOff() && !busy()) return false;
       const since = Date.now() - lastTickAt;
@@ -10435,6 +10477,7 @@ export class AgencWallet {
     const now = this.#now();
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest) continue;
+      if ((this.#absent.get(job.id) ?? 0) >= 2) continue;
       let each = this.#polls.idleTickMs();
       if (job.chainStatus === "pending_validation") {
         if (typeof job.reviewDeadlineAt === "number" && job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt) continue;
@@ -10462,15 +10505,9 @@ export class AgencWallet {
     if (calls) this.#log(calls.take(RPC_SUMMARY_MS / 60_000));
   }
 
-  /**
-   * Something that cannot wait for the idle pace: a send in flight, a worker job running, a service being made
-   * ready or checked, a worker quote pending, a funding or settling step, a review deadline within
-   * FAST_CHECK_DEADLINE_MS. Buying jobs that only wait for a review, for hours, are not (their moments are
-   * `#dueJobs`).
-   */
+  /** Funding, cleanup and worker operations still have their own busy pace. */
   #timeCritical(): boolean {
     const state = this.#store.state;
-    const now = this.#now();
     if (this.#reviewSending.size > 0) return true;
     // A card waits for the person: it is read again when they answer, once a minute while someone looks and at the idle
     // pace otherwise. Only a card that runs out before the next wake keeps the busy pace.
@@ -10478,33 +10515,14 @@ export class AgencWallet {
       const soon = monotonicMs() + this.#polls.checkEveryMs();
       for (const { deadline } of this.#workQuotes.values()) if (deadline <= soon) return true;
     }
-    for (const job of Object.values(state.jobs)) if (this.#jobCannotWait(job, now)) return true;
+    for (const job of Object.values(state.jobs)) {
+      if (["cleared", "hiring", "hired"].includes(job.phase)) return true;
+      if (job.phase === "done" && !job.tidied && !this.#awaitsDeliveryLook(job)) return true;
+    }
     return Object.values(state.agents).some((agent) =>
       this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
       agentOffers(agent).some((offer) => offer.status === "getting_ready" || offer.status === "being_checked"),
     );
-  }
-
-  /** One job's part of `#timeCritical`: whether this job keeps the busy pace. */
-  #jobCannotWait(job: JobRecord, now: number): boolean {
-    if (["cleared", "hiring", "hired"].includes(job.phase)) return true;
-    // A finished job with something left to tidy, except a paid one that only waits to look for its delivery again
-    // (0.1.31): that look comes as a pass for it alone (`#dueJobs`), and nothing else is left to do until it is read.
-    if (job.phase === "done" && !job.tidied) return !this.#awaitsDeliveryLook(job);
-    if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest) return false;
-    if (typeof job.reviewDeadlineAt === "number") {
-      const left = job.reviewDeadlineAt * 1000 - now;
-      // Only a delivery still waiting for review has a deadline that counts. A past deadline, a turned-down job on
-      // hold (reject frozen) and a job with changes asked go at the server pace; a new delivery is seen there.
-      if (job.chainStatus !== "pending_validation" || (left <= 0 && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) return false;
-      // Delivered: only the 15 minutes before the review time ends are busy. What the wallet must do before that
-      // (the readability looks, the change request, the turn-down) happens at known moments: `#dueJobs` names them
-      // and a pass for that job alone runs when one has come. File checks run on new submissions and due retries.
-      return left < FAST_CHECK_DEADLINE_MS;
-    }
-    // Not delivered yet: a delivery is first seen within a sixth of the review time (the idle pace when that is
-    // longer). While the server wants no idle passes, this open job keeps its pass: a delivery must not go unseen.
-    return !this.#polls.idlePassAllowed() || this.#polls.idleTickMs() > this.#firstSightMs(job);
   }
 
   /**
@@ -10549,7 +10567,7 @@ export class AgencWallet {
         ids.add(job.id);
         continue;
       }
-      if (job.phase !== "active" || job.terms?.contest) continue;
+      if (job.phase !== "active" || job.terms?.contest || job.chainStatus === "reject_frozen" || this.#absent.has(job.id)) continue;
       let served = this.#jobServed.get(job.id) ?? 0;
       if (served > now) served = 0;
       if (job.chainStatus === "pending_validation" && typeof job.reviewDeadlineAt === "number") {
@@ -10575,10 +10593,10 @@ export class AgencWallet {
    * (2 h before the end), the end of the settle time and the retry of a change request, the retry of a turn-down. The window
    * edges come with two later copies (30 s, 2 min) so a chain clock a little behind the wallet's does not make the
    * pass wait for the next idle one. A delivery seen readable once has none: it stays at the idle pace until its
-   * last 15 minutes.
+   * deadline.
    */
   #deliveryMoments(job: JobRecord): number[] {
-    const end = (job.reviewDeadlineAt ?? 0) * 1000;
+    const end = (job.reviewDeadlineAt ?? 0) * 1000 + (this.#now() - this.#chainNowMs());
     const read = job.deliveryRead;
     if (read?.everReadable) return [];
     const moments: number[] = [];
@@ -10631,6 +10649,7 @@ export class AgencWallet {
     }
     for (const id of this.#reviewEnded.keys()) if (!jobs[id]) this.#reviewEnded.delete(id);
     for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
+    for (const id of this.#absent.keys()) if (jobs[id]?.phase !== "active") this.#absent.delete(id);
     for (const id of this.#jobFailedAt.keys()) if (jobs[id] === undefined) this.#jobFailedAt.delete(id);
     for (const id of this.#lookSubmission.keys()) if (jobs[id] === undefined) this.#lookSubmission.delete(id);
     for (const id of this.#turnDownDeferred.keys()) if (jobs[id]?.chainStatus !== "pending_validation") this.#turnDownDeferred.delete(id);
@@ -10646,7 +10665,9 @@ export class AgencWallet {
         continue;
       }
       if (job.phase !== "active" || job.role !== "buying" || job.terms?.contest || typeof job.reviewDeadlineAt !== "number") continue;
-      if (job.chainStatus !== "pending_validation" || (job.reviewDeadlineAt * 1000 <= now && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
+      if (job.chainStatus !== "pending_validation" || this.#absent.has(job.id) ||
+          (job.reviewDeadlineAt * 1000 <= this.#chainNowMs() && this.#reviewEnded.get(job.id) === job.reviewDeadlineAt)) continue;
+      if (this.#polls.held() && this.#fileChecksPaused(job.reviewDeadlineAt)) continue;
       // A clock set back leaves a served time in the future: it counts as never served.
       let served = this.#jobServed.get(job.id) ?? 0;
       if (served > now) served = 0;

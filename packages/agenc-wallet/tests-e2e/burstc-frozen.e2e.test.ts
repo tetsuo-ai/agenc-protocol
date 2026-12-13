@@ -117,7 +117,7 @@ it("a frozen job with required files still settles by itself when the dispute wi
   expect((await w.wallet.overview()).agents[0]!.held.lamports).toBe("0");
 }, 600_000);
 
-it("a dispute by the provider on a frozen job with required files is seen by the next pass", async () => {
+it("a dispute by the provider on a frozen job with required files is seen at the 15 minute check", async () => {
   const r = await frozenCalls(1, false, true);
   const w = world!;
   const held = await w.wallet.getJob(r.job.id, true);
@@ -125,6 +125,10 @@ it("a dispute by the provider on a frozen job with required files is seen by the
   await w.sandbox.disputeTurnDown({ task: held.task as never, providerAgent: held.provider as never });
   w.sandbox.advanceClock(300);
   await vi.advanceTimersByTimeAsync(300_000);
+  await new Promise<void>(resolve => realTimeout(resolve, 200));
+  expect((await w.wallet.listJobs({ role: "buying" }, true)).find(j => j.id === held.id)?.turnDown?.disputed).toBe(false);
+  w.sandbox.advanceClock(600);
+  await vi.advanceTimersByTimeAsync(600_000);
   await new Promise<void>(resolve => realTimeout(resolve, 50));
   // The wallet's own record, with no look from a person: the pass wrote it.
   expect(((await w.wallet.listJobs({ role: "buying" }, true)) as unknown as Array<{ id: string; turnDown?: { disputed?: boolean } }>).find(j => j.id === r.job.id)?.turnDown?.disputed).toBe(true);

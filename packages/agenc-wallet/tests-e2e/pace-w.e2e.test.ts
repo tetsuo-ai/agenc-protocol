@@ -331,11 +331,11 @@ it("a short review time still gets its delivery seen early, whatever the pace", 
   expect(status).toBe("changes_requested");
 }, 120_000);
 
-it("near a deadline tracking stays busy, but opening Market never repeats a file check", async () => {
+it("a readable delivery near its deadline keeps the same pace without repeating file checks", async () => {
   const near = await tenMinutes(900);
   const far = await tenMinutes(4 * 3600);
   const farQuiet = await tenMinutes(4 * 3600, p => p.set({ looking: false }));
-  expect(near).toBeGreaterThan(far * 3);
+  expect(near).toBeLessThanOrEqual(far + 1);
   expect(farQuiet).toBe(far);
 }, 240_000);
 
@@ -562,12 +562,11 @@ it("a delivery read once, 2 hours before its end and nobody looking, runs idle p
   expect(run.calls).toBeLessThanOrEqual(5);
 }, 240_000);
 
-it("the same readable delivery 10 minutes before its end is busy", async () => {
+it("the same readable delivery 10 minutes before its end gets only scheduled checks", async () => {
   const run = await readableIdle("readable", 11 * 60);
   expect(run.record?.state).toBe("readable");
-  // Thirty tracking passes in ten minutes, without individual five-second file checks.
-  expect(run.calls).toBeGreaterThanOrEqual(30);
-  expect(run.calls).toBeLessThanOrEqual(65);
+  expect(run.calls).toBeGreaterThan(0);
+  expect(run.calls).toBeLessThanOrEqual(5);
 }, 240_000);
 
 it("a delivery that cannot be read, 2 hours before its end, is not busy: only what is due runs", async () => {
