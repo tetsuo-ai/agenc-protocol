@@ -8,7 +8,8 @@ use super::program_account_helpers::{close_program_account, deserialize_program_
 use super::record_account_helpers::create_record_if_missing;
 use super::reward_mint::allowed;
 use super::token_helpers::{
-    ata_address, ensure_ata, require_token_program, validate_token_escrow_account,
+    ata_address, close_token_account_account_info, ensure_ata, require_token_program,
+    transfer_tokens_from_escrow_account_info, validate_token_escrow_account,
     validate_unchecked_token_mint,
 };
 use crate::errors::CoordinationError;
@@ -471,23 +472,15 @@ impl<'info> Funds<'info> {
         }
     }
 
-    // bind validates these private accounts once for every settlement. The
-    // only CPIs here are classic SPL transfers and the final close, so the
-    // mint, program and authority cannot change between payees.
     fn send(&self, ata: &AccountInfo<'info>, amount: u64) -> Result<()> {
-        token::transfer(
-            CpiContext::new_with_signer(
-                self.program.clone(),
-                Transfer {
-                    from: self.vault.clone(),
-                    to: ata.clone(),
-                    authority: self.escrow.clone(),
-                },
-                &[&[b"escrow", self.ledger.task.as_ref(), &[self.bump]]],
-            ),
+        transfer_tokens_from_escrow_account_info(
+            &self.vault,
+            ata,
+            &self.escrow,
             amount,
+            &[b"escrow", self.ledger.task.as_ref(), &[self.bump]],
+            &self.program,
         )
-        .map_err(|_| error!(CoordinationError::TokenTransferFailed))
     }
 
     /// Seal only after reward, bond and any slash have all been accounted for.
@@ -518,16 +511,13 @@ impl<'info> Funds<'info> {
         // lamport mutation. Passing that wallet to a subsequent CPI would
         // expose only half of the transfer to the runtime. Collect the ATA
         // rent in L and close L to the creator after the last CPI.
-        token::close_account(CpiContext::new_with_signer(
-            self.program.clone(),
-            token::CloseAccount {
-                account: self.vault.clone(),
-                destination: self.record.clone(),
-                authority: self.escrow.clone(),
-            },
-            &[&[b"escrow", self.ledger.task.as_ref(), &[self.bump]]],
-        ))
-        .map_err(|_| error!(CoordinationError::TokenTransferFailed))?;
+        close_token_account_account_info(
+            &self.vault,
+            &self.record,
+            &self.escrow,
+            &[b"escrow", self.ledger.task.as_ref(), &[self.bump]],
+            &self.program,
+        )?;
         close_program_account(&self.record, creator)
     }
 }
