@@ -119,16 +119,17 @@ export function sellerProceeds(
   operatorBps: number,
   marketBps: number | null,
   rate: number | null,
+  mint?: string,
 ) {
   const operatorFee = (price * BigInt(operatorBps)) / 10000n;
   const marketFee =
     marketBps === null ? null : (price * BigInt(marketBps)) / 10000n;
   return {
-    marketFee: marketFee === null ? null : money(marketFee, rate),
-    operatorFee: money(operatorFee, rate),
-    sellerNetIfForfeited: marketFee === null ? null : money(price - marketFee, rate),
+    marketFee: marketFee === null ? null : money(marketFee, rate, mint),
+    operatorFee: money(operatorFee, rate, mint),
+    sellerNetIfForfeited: marketFee === null ? null : money(price - marketFee, rate, mint),
     sellerNet:
-      marketFee === null ? null : money(price - operatorFee - marketFee, rate),
+      marketFee === null ? null : money(price - operatorFee - marketFee, rate, mint),
   };
 }
 
@@ -162,6 +163,7 @@ export async function fillCatalogTerms(
       const account = getServiceListingDecoder().decode(raw.data);
       if (
         account.providerAgent !== row.providerAgent ||
+        (account.priceMint.__option === "Some" ? account.priceMint.value : undefined) !== row.mint ||
         account.price !== row.priceLamports ||
         (row.specHashHex !== null &&
           values.bytesToHex(new Uint8Array(account.specHash)) !==

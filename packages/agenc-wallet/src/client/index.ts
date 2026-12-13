@@ -28,7 +28,7 @@ export type {
 export {
   AGENT_METHODS,
   MAX_FRAME_BYTES,
-  type AmountInput,
+  type AmountInput, type PriceInput, type TokenInput,
   type MethodParams,
   type MethodResult,
   type RpcHello,
@@ -47,7 +47,7 @@ export {
   type WalletClientOptions,
 } from "./socket-client.js";
 export {
-  formatDuration,
+  formatDuration, parseUsdc, USDC_MINT, exactAmount,
   formatMoney,
   formatSol,
   formatUsd,

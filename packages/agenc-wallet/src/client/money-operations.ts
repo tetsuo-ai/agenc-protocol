@@ -14,6 +14,8 @@ export interface RatingQuote {
   fee: Money; rent: Money; maximumDebit: Money; expiresAt: number;
 }
 export interface AccountChange {
+  /** Signed change to the canonical token account, separate from the SOL delta. */
+  tokenDelta?: Money;
   signature: string; account: string; delta: string; payerFee: string; at: number | null;
   externalSender: string | null; failed: boolean;
   /** The marketplace step this account's own receipt took, when it paid for one. */
@@ -56,6 +58,6 @@ export interface MoneyMethods {
 
 export interface SellerOperationReceipt {
   quoteId: string; seller: string; offerId: string; listingId: string; listing: string | null; terms: string;
-  metadataHash: string; priceLamports: string; fundedLamports: string; state: PaymentOutcome["state"];
+  metadataHash: string; priceMint?: string; priceDecimals?: number; priceLamports: string; fundedLamports: string; state: PaymentOutcome["state"];
   fundingSignature: string | null; listingSignature: string | null; network: string;
 }

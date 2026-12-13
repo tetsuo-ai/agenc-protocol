@@ -93,7 +93,7 @@ describe("a turned-down job, for the buyer", () => {
       disputable: true,
       disputeEndsAt: (NOW_SECS + 3 * 86_400) * 1000,
       disputed: false,
-      bond: { lamports: "10000000", usdCents: 100 },
+      bond: { mint:null, decimals:9, units:"10000000", lamports: "10000000", usdCents: 100 },
       ifNobodyActs: "buyer_refunded",
       providerSuspended: false,
     });

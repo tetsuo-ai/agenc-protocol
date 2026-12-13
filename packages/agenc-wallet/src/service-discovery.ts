@@ -1,3 +1,4 @@
+import { USDC_MINT } from "./client/format.js";
 import { randomUUID } from "node:crypto";
 import type { ListingTerms } from "./market.js";
 import { isAddress, type Address } from "@solana/kit";
@@ -124,16 +125,16 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
     terms: row.terms,
     details: row.details,
     ...(row.specHashHex && { specHashHex: row.specHashHex }),
-    price: money(row.priceLamports, rate),
+    price: money(row.priceLamports, rate,row.mint),
     ...(row.listingVersion !== undefined && { listingVersion: row.listingVersion }),
     ...(row.maxOpenJobs !== undefined && { maxOpenJobs: row.maxOpenJobs }),
     ...(row.operatorFeeBps !== undefined && row.operator !== undefined && (!row.operatorFeeBps || row.operator) && { operatorFeeBps: row.operatorFeeBps, operator: row.operator ?? null,
-      proceeds: sellerProceeds(row.priceLamports, row.operatorFeeBps, feeBps, rate) }),
+      proceeds: sellerProceeds(row.priceLamports, row.operatorFeeBps, feeBps, rate,row.mint) }),
 
     marketFee:
       feeBps === null
         ? null
-        : { bps: feeBps, amount: money((row.priceLamports * BigInt(feeBps)) / 10_000n, rate) },
+        : { bps: feeBps, amount: money((row.priceLamports * BigInt(feeBps)) / 10_000n, rate,row.mint) },
     rating: listing.rating,
     ratingCount: listing.ratings,
     jobsDone: listing.jobs,
@@ -150,6 +151,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
 
 function selectedOrder(sort: ServiceSort | undefined, a: CatalogRow, b: CatalogRow, trust: (row: CatalogRow) => TrustRecord) {
   if (sort === "price_low" || sort === "price_high") {
+    if (a.mint !== b.mint) return a.mint ? 1 : -1;
     const price = a.priceLamports < b.priceLamports ? -1 : a.priceLamports > b.priceLamports ? 1 : 0;
     return sort === "price_low" ? price : -price;
   }
@@ -199,10 +201,10 @@ const CHAIN_VIEW_MAX = 2_000;
 function withChainTerms(row: CatalogRow, chain: ListingNow, state: ServiceState): CatalogRow | null {
   if (chain.state !== state || chain.providerAgent !== row.providerAgent) return null;
   if (row.specHashHex !== null && chain.specHashHex !== row.specHashHex) return null;
-  if (state === "active" && (chain.tokenPriced || (chain.maxOpenJobs > 0 && chain.openJobs >= chain.maxOpenJobs))) return null;
+  if ((chain.tokenPriced && chain.mint !== USDC_MINT) || (state === "active" && chain.maxOpenJobs > 0 && chain.openJobs >= chain.maxOpenJobs)) return null;
   return {
     ...row,
-    priceLamports: chain.priceLamports,
+    mint: chain.mint, priceLamports: chain.priceLamports,
     listingVersion: chain.version,
     maxOpenJobs: chain.maxOpenJobs,
     deliverySecs: chain.deliverySecs,
@@ -263,7 +265,7 @@ export class ServiceDiscovery {
       rating: null, jobsDone: 0, ...verified?.row,
       listing: terms.listing, providerAgent: terms.providerAgent, name: terms.name, category: terms.category,
       listingVersion: terms.version.toString(), maxOpenJobs: terms.maxOpenJobs, operator: terms.operator, operatorFeeBps: terms.operatorFeeBps,
-      priceLamports: terms.priceLamports, deliverySecs: terms.deliverySecs, specHashHex: hash, ratingCount: terms.ratingCount,
+      mint: terms.mint, priceLamports: terms.priceLamports, deliverySecs: terms.deliverySecs, specHashHex: hash, ratingCount: terms.ratingCount,
     };
     if (row.details !== "ready") row.summary = null;
     const result = serviceView(row, { rate, feeBps, known: { reading: false, record: null }, byProvider: new Map() }, this.source.publicNetwork);
@@ -303,7 +305,8 @@ export class ServiceDiscovery {
     const slice = await this.source.fillTerms(rows.slice(offset, offset + limit));
     const services = slice.map((row) => {
       const view = this.rememberListing(row, context);
-      if (context.rate !== null) view.maxPriceCents = params.maxPriceCents ?? Number(microcents(row.priceLamports, context.rate)) / 1_000_000;
+      if (row.mint && params.maxPriceCents !== undefined) view.maxPriceCents = params.maxPriceCents;
+      if (!row.mint && context.rate !== null) view.maxPriceCents = params.maxPriceCents ?? Number(microcents(row.priceLamports, context.rate)) / 1_000_000;
       return view;
     });
     const selected = slice[0];
@@ -450,7 +453,7 @@ export class ServiceDiscovery {
     const { rows, unchecked } = await this.current(listed,
       distinctOffers([...listed, ...(await this.source.ownServices(listed))], (row) => row), params.state ?? "active",
       (row) => (!exact || row.listing === query) && (provider === undefined || row.providerAgent === provider)
-        && (maxLamports === null || row.priceLamports <= maxLamports));
+        && (maxLamports === null || row.priceLamports <= (row.mint ? priceCeiling(params.maxPriceCents!,1)/1000n : maxLamports)));
     const context = await this.source.context(rows, rate);
     const trustFiltered = minRating !== undefined || minPaidJobs !== undefined;
     let pending = trustFiltered && (context.known.record?.pending ?? 0) > 0;
@@ -458,7 +461,7 @@ export class ServiceDiscovery {
     const matched = rows
       .filter((row) => !exact || row.listing === query)
       .filter((row) => provider === undefined || row.providerAgent === provider)
-      .filter((row) => maxLamports === null || row.priceLamports <= maxLamports)
+      .filter((row) => maxLamports === null || row.priceLamports <= (row.mint ? priceCeiling(params.maxPriceCents!,1)/1000n : maxLamports))
       .filter((row) => {
         if ((row.state ?? "active") !== (params.state ?? "active")) return false;
         if ((category || tag) && row.details === "loading") pending = true;
@@ -515,6 +518,7 @@ export class ServiceDiscovery {
         // A service nobody can read about goes below the ones that say what they do.
         Number(a.row.details === "unavailable") - Number(b.row.details === "unavailable") ||
         compareRecords(recordOf(a.row), recordOf(b.row)) ||
+        (a.row.mint !== b.row.mint ? (a.row.mint ? 1 : -1) : 0) ||
         (a.row.priceLamports < b.row.priceLamports ? -1 : a.row.priceLamports > b.row.priceLamports ? 1 : 0) ||
         (a.row.listing < b.row.listing ? -1 : a.row.listing > b.row.listing ? 1 : 0),
     );

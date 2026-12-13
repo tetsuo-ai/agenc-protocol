@@ -25,7 +25,7 @@ describe("approvals", () => {
     expect(approval).not.toBeNull();
     expect(approval!.kind).toBe("hire");
     expect(approval!.service?.name).toBe("Haiku Writer");
-    expect(approval!.price).toEqual({ lamports: (20n * CENT).toString(), usdCents: 20 });
+    expect(approval!.price).toEqual({ mint: null, decimals: 9, units: (20n * CENT).toString(), lamports: (20n * CENT).toString(), usdCents: 20 });
     expect(BigInt(approval!.fromMain.lamports)).toBeGreaterThan(20n * CENT);
     expect(BigInt(approval!.fees.lamports)).toBeGreaterThan(0n);
     expect(BigInt(approval!.fees.lamports)).toBeLessThan(BigInt(approval!.deposits.lamports));

@@ -28,7 +28,7 @@ describe("buying from an allowance", () => {
 
     const found = (await wallet.find({ query: "haiku" })).services;
     expect(found.map((service) => service.listing)).toEqual([listing]);
-    expect(found[0]!.price).toEqual({ lamports: (20n * CENT).toString(), usdCents: 20 });
+    expect(found[0]!.price).toEqual({ mint: null, decimals: 9, units: (20n * CENT).toString(), lamports: (20n * CENT).toString(), usdCents: 20 });
 
     const { job, approval } = await wallet.hire({
       agentId: agent.id,

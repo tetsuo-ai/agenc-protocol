@@ -579,6 +579,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
               encoding: "base64",
             })
             .send();
+          if (value.length !== Math.min(100, accounts.length - start)) throw new Error("Incomplete account batch.");
           for (const account of value) {
             out.push(
               account === null

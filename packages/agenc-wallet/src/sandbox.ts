@@ -1,3 +1,4 @@
+import { USDC } from "./token.js";
 import { operationTransport } from "./operation-transport.js";
 import type { AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
@@ -290,6 +291,8 @@ interface HouseProvider {
 }
 
 export interface StartSandboxOptions {
+  /** Optional local SBF fixture for integration tests. */
+  programPath?: string;
   /** Keep the sandbox clock in step with the real clock. Default true. */
   followWallClock?: boolean;
   /** Folder for the house providers' ledgers. Default a fresh temp folder. */
@@ -314,6 +317,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   // The sandbox clock starts at the real time either way: the worker runtime
   // compares on-chain deadlines with the machine's clock, as it would live.
   const market = await testing.startLocalMarketplace({
+    ...(options.programPath && { programPath: options.programPath }),
     unixTimestamp: BigInt(Math.floor(Date.now() / 1000)),
   });
   const svm = market.svm;
@@ -411,7 +415,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   // The agent each settled job paid, and the log of the transaction that
   // settled it: the history the live network keeps and litesvm does not.
   const escrowHistory = new Map<Address, {signature: string; logs: readonly string[]}[]>();
-  const frozenReceipts = new Map<Address, { worker: Address; operator?: Address; logs: readonly string[] }>();
+  const frozenReceipts = new Map<Address, { worker: Address; mint?:Address; operator?: Address; logs: readonly string[] }>();
   const settlements = new Map<Address, Settlement>();
   const submissions = new Map<Address, ReviewedDelivery>();
   const reviewEntries = new Map<Address, ReviewAnchor[]>();
@@ -693,7 +697,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       const logs = exit?.logs ?? settledLogs.get(task);
       if (settlement === undefined || logs === undefined) return null;
       const { worker, operator } = settlement;
-      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task));
+      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task), settlement.mint);
       if (facts === null || options?.listing !== true) return facts;
       return { ...facts, listing: hiredListingFromLogs(hireLogs.get(task) ?? [], task, creator, worker) };
     },
@@ -801,7 +805,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         if (info === null) continue;
         const account = getServiceListingDecoder().decode(info.data);
         const state = SERVICE_STATES[Number(account.state)];
-        if (state !== (filters?.state ?? "active") || account.priceMint.__option === "Some") continue;
+        if (state !== (filters?.state ?? "active") || (account.priceMint.__option === "Some" && account.priceMint.value !== USDC)) continue;
         if (state === "active" && account.maxOpenJobs > 0 && account.openJobs >= account.maxOpenJobs) continue;
         // Like the real catalog, only a service that passed the check is shown.
         const [approval] = await findListingModerationPda({
@@ -830,6 +834,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
           // The practice marketplace keeps the words itself; nothing is fetched.
           details: "ready",
           priceLamports: account.price,
+          ...(account.priceMint.__option === "Some" && {mint:account.priceMint.value}),
           // What a buyer is shown of a service's record is read from the
           // chain and weighed by money (records.ts). The listing's own
           // counters are not: its hire count includes hires never paid for.

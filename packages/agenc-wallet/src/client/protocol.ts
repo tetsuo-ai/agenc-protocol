@@ -21,6 +21,8 @@ import type {
 } from "./types.js";
 
 /** An amount a caller names either in US cents or in lamports. */
+export type TokenInput = { mint: string; decimals: number; units: string };
+export type PriceInput = AmountInput | TokenInput;
 export type AmountInput = { usdCents: number } | { lamports: string };
 
 /** The program accepts listing deadlines up to one year. */
@@ -33,7 +35,7 @@ export interface SellerOfferInput {
   setupId?: string;
   name: string;
   summary: string;
-  price: AmountInput;
+  price: PriceInput;
   terms?: Partial<import("./seller-terms.js").SellerTerms>;
   deliverySecs?: number;
 }
@@ -135,6 +137,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       /** Refuse if the service costs more than this. */
       maxPriceCents?: number;
       expectedPriceLamports?: string;
+      expectedMint?: string | null;
       expectedSpecHash?: string;
       /** Existing panel guard when the explicit buyer ceiling is higher than the displayed-price limit. */
       displayedLimitCents?: number;
@@ -166,7 +169,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       /** Required file names and whether a text-only delivery is accepted. Default: text allowed, no required files. */
       outputs?: import("./job-exchange.js").OutputAgreement;
       /** What whoever does it is paid. */
-      reward: AmountInput;
+      reward: PriceInput;
       /** Days to deliver in, 1 to 30. Default 7. Nobody can take it after that. */
       deadlineDays?: number;
       minReputation?: number;
@@ -192,7 +195,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       privateCommitment?:string;
       /** Required file names and whether a text-only delivery is accepted. Default: text allowed, no required files. */
       outputs?: import("./job-exchange.js").OutputAgreement;
-      reward: AmountInput;
+      reward: PriceInput;
       deadlineDays?: number;
       minReputation?: number;
       /** Nonzero unsigned 64-bit mask, encoded as decimal text. */

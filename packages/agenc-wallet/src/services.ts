@@ -57,6 +57,7 @@ export interface CatalogRow {
   /** The provider's own terms, one plain line each. */
   terms: string[];
   details: DetailsState;
+  mint?: string | undefined;
   priceLamports: bigint;
   /** Average rating 1..5, or null when unrated. */
   rating: number | null;

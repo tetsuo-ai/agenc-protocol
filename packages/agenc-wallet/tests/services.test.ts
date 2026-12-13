@@ -152,9 +152,10 @@ describe("the catalog", () => {
       "GET https://agenc.ag/api/listings": ({ url }) => {
         expect(url.searchParams.get("hireable")).toBe("1");
         return json({
-          total: 4,
+          total: 5,
           items: [
             LIVE_ITEM,
+            { ...LIVE_ITEM, pda: MODERATOR, priceMint: PROVIDER },
             { ...LIVE_ITEM, pda: "not an address" },
             { ...LIVE_ITEM, pda: TASK, priceMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
             { ...LIVE_ITEM, pda: PROVIDER, state: 1 },
@@ -166,7 +167,9 @@ describe("the catalog", () => {
     const hosts = fakeHosts({});
     const services = createHostedServices({ fetchImpl: fetch, publicFetcher: hosts.fetcher });
     const rows = await services.listServices();
-    expect(rows).toEqual([
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toEqual({...rows[0], listing:TASK, mint:"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"});
+    expect([rows[0]]).toEqual([
       {
         listing: LISTING,
         listingVersion: "8",

@@ -3,6 +3,7 @@ import type { Chain } from "./chain.js";
 import type { StateStore, WalletState } from "./store.js";
 import { instructionKind, sentKind } from "./sent-records.js";
 
+import { ata, SPL, USDC } from "./token.js";
 import type { AccountChange, HistoryRow } from "./client/money-operations.js";
 export type { AccountChange, HistoryRow } from "./client/money-operations.js";
 interface Backfill { before: string; until?: string; gap?: string }
@@ -43,8 +44,28 @@ export async function readAccountChange(rpc: Rpc<GetTransactionApi>, account: Ad
       if (p.type !== "transfer" || p.info?.destination !== account || String(p.info.lamports) !== String(delta + fee)) return [];
       return p.info.source ? [p.info.source] : [];
     });
+    // Use the two sides already supplied by getTransaction. Missing metadata
+    // never proves that an account was empty, or that a transfer occurred.
+    let tokenDelta: AccountChange["tokenDelta"];
+    if (meta.err === null && meta.preTokenBalances?.length && meta.postTokenBalances?.length &&
+        meta.preTokenBalances.some(row => row.mint === USDC && row.owner === account)) {
+      const key = await ata(account);
+      const tokenIndex = keys!.findIndex(row => row.pubkey === key);
+      const amount = (balances: typeof meta.preTokenBalances) => {
+        const rows = balances?.filter(row => row.accountIndex === tokenIndex);
+        const row = rows?.[0];
+        if (!row || rows?.length !== 1 || row.mint !== USDC || row.owner !== account || row.programId !== SPL ||
+            row.uiTokenAmount.decimals !== 6 || !/^[0-9]{1,20}$/.test(row.uiTokenAmount.amount)) return null;
+        return BigInt(row.uiTokenAmount.amount);
+      };
+      const before = amount(meta.preTokenBalances), after = amount(meta.postTokenBalances);
+      if (tokenIndex >= 0 && before !== null && after !== null && before !== after) {
+        const units = String(after - before);
+        tokenDelta = {mint:USDC,decimals:6,units,lamports:units,usdCents:null};
+      }
+    }
     const step = index === 0 && meta.err === null ? instructionKind(tx!.transaction.message.instructions) : null;
-    return { signature, account, delta: String(delta), payerFee: String(fee), ...(step && { step }),
+    return { signature, account, ...(tokenDelta && {tokenDelta}), delta: String(delta), payerFee: String(fee), ...(step && { step }),
       failed: meta.err !== null, at: tx!.blockTime == null ? null : Number(tx!.blockTime) * 1000,
       externalSender: meta.err === null && credits.length === 1 ? credits[0]! : null };
 }

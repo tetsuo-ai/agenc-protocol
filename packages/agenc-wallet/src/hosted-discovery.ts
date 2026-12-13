@@ -1,3 +1,4 @@
+import { USDC_MINT } from "./client/format.js";
 import type { Address } from "@solana/kit";
 import type { UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { getServiceListingDecoder, getServiceListingDiscriminatorBytes, ListingState } from "@tetsuo-ai/marketplace-sdk";
@@ -42,7 +43,7 @@ interface ListedService {
     | "listing"
     | "providerAgent"
     | "name"
-    | "priceLamports"
+    | "priceLamports" | "mint"
     | "rating"
     | "ratingCount"
     | "jobsDone"
@@ -189,7 +190,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     const price = safeBigInt(item.priceLamports);
     const name = tidyText(item.name, 64);
     if (listing === null || providerAgent === null || price === null || name === null) return null;
-    if (item.priceMint !== null && item.priceMint !== undefined) return null;
+    if (item.priceMint !== null && item.priceMint !== undefined && item.priceMint !== USDC_MINT) return null;
     const stateNumber = SERVICE_STATES.indexOf(state);
     if (item.state !== stateNumber && item.state !== ListingState[stateNumber]) return null;
     if (state === "active" && Number(item.maxOpenJobs) > 0 && Number(item.openJobs) >= Number(item.maxOpenJobs)) return null;
@@ -210,6 +211,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         ...(state === "active" ? {} : { state }),
         providerAgent,
         name,
+        ...(item.priceMint === USDC_MINT && {mint:USDC_MINT}),
         priceLamports: price,
         ...(listingVersion !== null && listingVersion >= 0n && { listingVersion: listingVersion.toString() }),
         ...(Number.isInteger(item.maxOpenJobs) && Number(item.maxOpenJobs) >= 0 && Number(item.maxOpenJobs) <= 65535 && { maxOpenJobs: Number(item.maxOpenJobs) }),
@@ -322,7 +324,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
       const describeMatch = (entry: ListedService): CatalogRow => {
         if ((filters?.listing !== undefined && entry.base.listing !== filters.listing)
           || (filters?.provider !== undefined && entry.base.providerAgent !== filters.provider)
-          || (filters?.maxLamports !== undefined && entry.base.priceLamports > filters.maxLamports)) {
+          || (filters?.maxLamports !== undefined && !entry.base.mint && entry.base.priceLamports > filters.maxLamports)) {
           return describedRow(entry, NO_DETAILS, "unavailable");
         }
         return describe(entry);

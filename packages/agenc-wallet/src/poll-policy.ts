@@ -75,6 +75,12 @@ export class PollPolicy {
     this.#now = now;
   }
 
+  // Unknown presence preserves legacy timers but never enables optional token reads.
+  #marketVisible = false;
+  get marketVisible(): boolean {
+    return this.#marketVisible && this.#settings.visible && this.#settings.looking;
+  }
+
   get settings(): Readonly<PollSettings> {
     return this.#settings;
   }
@@ -96,6 +102,7 @@ export class PollPolicy {
     if ("historySeconds" in input) next.historySeconds = seconds(input.historySeconds, POLL_LIMITS.historySeconds, DEFAULT_POLL_SETTINGS.historySeconds);
     if ("backgroundPolling" in input) next.backgroundPolling = typeof input.backgroundPolling === "boolean" ? input.backgroundPolling : true;
     if ("visible" in input) next.visible = typeof input.visible === "boolean" ? input.visible : true;
+    if ("looking" in input) this.#marketVisible = input.looking === true;
     if ("looking" in input) next.looking = typeof input.looking === "boolean" ? input.looking : true;
     this.#settings = next;
     if (JSON.stringify(next) !== before) for (const listener of this.#listeners) listener();
