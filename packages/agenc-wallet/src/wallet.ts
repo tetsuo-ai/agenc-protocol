@@ -7211,7 +7211,7 @@ export class AgencWallet {
           }
           case "reject": {
             const { signature } = await sendRejectAndFreeze(this.#chain, payer, task, provider, reason.hash, await this.#amountWords(), quote, BigInt(quote.rejectionRent.lamports));
-            this.#forgetWorker(jobId);
+            this.#workerRecords.delete(provider);
             const ownSeller = await this.#ownAgentNameAt(provider);
             this.#forgetRecordCost(job);
             const frozen = await this.#readFreezeBack(task, provider);
@@ -7230,7 +7230,7 @@ export class AgencWallet {
           case "dispute": {
             const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
               quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined);
-            this.#forgetWorker(jobId);
+            this.#workerRecords.delete(provider);
             // rt14-a bug 3: name the person's own agent and what left it, the bond with its deposit.
             this.#store.update(state => {
               this.#note(state, { kind: "note", text: disputeNoteText(state.agents[job.agentId]?.name),
