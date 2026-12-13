@@ -159,13 +159,20 @@ token custody has closed and the claim rent can still be returned.
 
 ## Budget and rollout
 
-Simulate and set compute limits with margin, especially for ATA creation and
-multi-leg settlements. Use a versioned transaction and lookup table if large
-rulings exceed legacy message size. Compare measured LiteSVM token/SOL
-pairs and release SBF size in the job report. Legacy message samples with
-one instruction, a short ruling URI, two distinct owner signers including
-the fee payer and both marketplace legs use 1189 of 1232 bytes. The same
-ruling without marketplace fees uses 1059. An agent hire with both fees
-uses 996. Allow for longer URIs, extra signers and compute instructions. Revision 9 is 2183448 bytes.
-Capacity from supplied headroom is 2303608 bytes. Extend before upgrade only
-if the release binary exceeds this. No network operation is part of this job.
+Simulate with the intended metas. Leave room for address derivations,
+ATA creation and multiple SPL transfers. The paired LiteSVM tests set
+350000 CU on token hires, dispute rulings and general dispute expiry.
+The remaining test transactions use the default limit. Measured consumption varies with the accounts. See the job report for paired results.
+
+The signed legacy packet limit is 1232 bytes. A worker ruling with the short
+URI `agenc://ruling/1`, two owner signers including the payer and both
+marketplace fees uses 1189 bytes. A compute limit instruction raises this
+to **1229 bytes**. Even a priority fee instruction can put it over the limit.
+The same ruling without marketplace fees uses 1059 or 1099 bytes respectively.
+An agent hire with both fees uses 996 or 1036 bytes. Preflight the signed
+size. Use versioned transactions with lookup tables for larger rulings,
+additional signers, priority fees or longer URIs.
+
+Revision 9 is 2183448 bytes. Capacity from supplied headroom is 2303608 bytes.
+Extend before upgrade if the release binary exceeds this capacity.
+No network operation is part of this job.
