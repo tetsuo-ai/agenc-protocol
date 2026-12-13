@@ -1,9 +1,9 @@
 // Money and time, written the way a person says them.
-import type { Money } from "./types.js";
+import type { Money, TokenInput } from "./types.js";
 
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
-export function parseUsdc(text: string): import("./protocol.js").TokenInput | null {
+export function parseUsdc(text: string): TokenInput | null {
   const match = /^(0|[1-9]\d{0,13})(?:\.(\d{1,6}))?$/.exec(text.trim());
   if (!match) return null;
   const amount = BigInt(match[1]! + (match[2] ?? "").padEnd(6, "0"));

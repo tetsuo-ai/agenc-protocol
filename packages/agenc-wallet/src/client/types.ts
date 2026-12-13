@@ -11,6 +11,9 @@ import { DISCOVERY_CAPABILITY, type ServiceState } from "./discovery.js";
 import type { DeliveryFile } from "./delivery-files.js";
 export type Lamports = string;
 
+/** An exact token price. Keep this with Money so browser formatters need no socket types. */
+export type TokenInput = { mint: string; decimals: number; units: string };
+
 /**
  * An amount with its dollar estimate. `usdCents` is null when no trustworthy
  * SOL price is available; show the SOL figure then.

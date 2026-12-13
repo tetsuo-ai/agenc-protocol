@@ -17,12 +17,13 @@ import type {
   JobView,
   JobResult,
   Money,
+  TokenInput,
   WalletOverview,
 } from "./types.js";
 
-/** An amount a caller names either in US cents or in lamports. */
-export type TokenInput = { mint: string; decimals: number; units: string };
+export type { TokenInput } from "./types.js";
 export type PriceInput = AmountInput | TokenInput;
+/** An amount a caller names either in US cents or in lamports. */
 export type AmountInput = { usdCents: number } | { lamports: string };
 
 /** The program accepts listing deadlines up to one year. */

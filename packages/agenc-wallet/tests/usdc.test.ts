@@ -1,6 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, expectTypeOf } from "vitest";
 import { address, getAddressEncoder } from "@solana/kit";
 import { formatMoney, parseUsdc, USDC_MINT } from "../src/client/format.js";
+import type { TokenInput } from "../src/client/index.js";
 import { money, approvalView } from "../src/views.js";
 import { jobIdentity } from "../src/job-terms.js";
 import { ata, checkedBatch, readToken, SPL, tokenInput } from "../src/token.js";
@@ -9,6 +10,7 @@ import type { JobRecord } from "../src/store.js";
 
 describe("USDC", () => {
   it("round trips six places and the full u64 range without a SOL rate", () => {
+    expectTypeOf(parseUsdc).returns.toEqualTypeOf<TokenInput | null>();
     for (const [text, units] of [
       ["0.000001", "1"],
       ["1", "1000000"],
