@@ -1263,4 +1263,10 @@ pub enum CoordinationError {
     InvalidModerationRentPayer,
     #[msg("A listing provider cannot moderate its own listing")]
     ModeratorIsListingProvider,
+    #[msg("Reward mint is missing or disabled")]
+    RewardMintNotAllowed,
+    #[msg("Token ledger does not match the task")]
+    InvalidTokenLedger,
+    #[msg("Token credit is unavailable")]
+    TokenCreditUnavailable,
 }

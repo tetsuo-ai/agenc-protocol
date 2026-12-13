@@ -78,6 +78,17 @@ pub use private_completion_payload::PrivateCompletionPayload;
 pub mod agenc_coordination {
     use super::*;
 
+    /// Admit, update or disable a classic task reward mint by protocol multisig.
+    pub fn set_reward_mint(
+        ctx: Context<SetRewardMint>,
+        enabled: bool,
+        min_reward: u64,
+        min_deposit: u64,
+        min_bond: u64,
+    ) -> Result<()> {
+        reward_mint::set_mint(ctx, enabled, min_reward, min_deposit, min_bond)
+    }
+
     /// Register a new agent on-chain with its capabilities and metadata.
     /// Creates a unique PDA for the agent that serves as its on-chain identity.
     ///

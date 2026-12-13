@@ -1541,3 +1541,14 @@ pub struct CreatorTrackRecordUpdated {
     pub new_value: u64,
     pub timestamp: i64,
 }
+
+#[event]
+pub struct RewardMintUpdated {
+    pub mint: Pubkey,
+    pub decimals: u8,
+    pub enabled: bool,
+    pub min_reward: u64,
+    pub min_deposit: u64,
+    pub min_bond: u64,
+    pub timestamp: i64,
+}

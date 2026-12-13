@@ -4943,3 +4943,21 @@ mod tests {
         );
     }
 }
+
+/// Admission and denomination policy for one classic SPL mint.
+#[account]
+#[derive(Default, InitSpace)]
+pub struct RewardMint {
+    pub mint: Pubkey,
+    pub decimals: u8,
+    pub enabled: bool,
+    pub min_reward: u64,
+    pub min_deposit: u64,
+    pub min_bond: u64,
+    pub bump: u8,
+}
+
+impl RewardMint {
+    pub const SEED: &'static [u8] = b"reward_mint";
+    pub const SIZE: usize = 8 + Self::INIT_SPACE;
+}

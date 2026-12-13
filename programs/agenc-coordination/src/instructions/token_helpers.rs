@@ -50,6 +50,49 @@ pub fn validate_token_reward_custody(mint: &Mint, escrow_ata: &AccountInfo) -> R
     Ok(())
 }
 
+pub(crate) fn ata_address(wallet: &Pubkey, mint: &Pubkey) -> Pubkey {
+    get_associated_token_address_with_program_id(wallet, mint, &token::ID)
+}
+
+pub(crate) fn ensure_ata<'info>(
+    ata: &AccountInfo<'info>,
+    payer: &AccountInfo<'info>,
+    wallet: &AccountInfo<'info>,
+    mint: &AccountInfo<'info>,
+    system: &AccountInfo<'info>,
+    program: &AccountInfo<'info>,
+    associated: &AccountInfo<'info>,
+) -> Result<()> {
+    require_token_program(program)?;
+    require!(
+        system.key() == system_program::ID
+            && associated.key() == ASSOCIATED_TOKEN_PROGRAM_ID
+            && associated.executable,
+        CoordinationError::InvalidInput
+    );
+    require!(
+        ata.key() == ata_address(wallet.key, mint.key) && ata.is_writable,
+        CoordinationError::InvalidTokenEscrow
+    );
+    if ata.owner == &system_program::ID && ata.data_is_empty() {
+        let ix = create_associated_token_account(payer.key, wallet.key, mint.key, program.key);
+        invoke(
+            &ix,
+            &[
+                payer.clone(),
+                ata.clone(),
+                wallet.clone(),
+                mint.clone(),
+                system.clone(),
+                program.clone(),
+                associated.clone(),
+            ],
+        )
+        .map_err(|_| error!(CoordinationError::TokenTransferFailed))?;
+    }
+    validate_unchecked_token_mint(ata, mint.key, wallet.key)
+}
+
 fn require_token_program(program: &AccountInfo<'_>) -> Result<()> {
     require!(
         program.key() == anchor_spl::token::ID,
