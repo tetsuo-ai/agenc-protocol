@@ -7,7 +7,7 @@ use crate::errors::CoordinationError;
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::{invoke, invoke_signed};
 use anchor_lang::system_program;
-use anchor_spl::token::{self, Token, TokenAccount};
+use anchor_spl::token::{self, TokenAccount};
 use spl_associated_token_account_client::{
     address::get_associated_token_address_with_program_id,
     instruction::create_associated_token_account, program::ID as ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -177,137 +177,6 @@ pub(crate) fn close_token_account_account_info<'info>(
     )
     .map_err(|_| CoordinationError::TokenTransferFailed)?;
 
-    Ok(())
-}
-
-/// Transfer tokens from escrow ATA to a recipient ATA using PDA-signed CPI.
-///
-/// # Arguments
-/// * `token_escrow` - The escrow's associated token account (source)
-/// * `recipient_ata` - The recipient's associated token account (destination)
-/// * `escrow_authority` - The escrow PDA that owns the token account
-/// * `amount` - Number of tokens to transfer
-/// * `escrow_seeds` - PDA signer seeds: `[b"escrow", task_key, &[bump]]`
-/// * `token_program` - SPL Token program
-pub fn transfer_tokens_from_escrow<'info>(
-    token_escrow: &mut Account<'info, TokenAccount>,
-    recipient_ata: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    amount: u64,
-    escrow_seeds: &[&[u8]],
-    token_program: &Program<'info, Token>,
-) -> Result<()> {
-    transfer_tokens_from_escrow_account_info(
-        &token_escrow.to_account_info(),
-        recipient_ata,
-        escrow_authority,
-        amount,
-        escrow_seeds,
-        &token_program.to_account_info(),
-    )
-}
-
-/// Close an escrow token account, first sweeping any residual token dust to a
-/// validated destination token account.
-///
-/// This hardens all close paths against unsolicited-token griefing where extra
-/// inbound tokens would otherwise make `close_account` fail and revert the flow.
-pub fn close_token_escrow_account_info<'info>(
-    token_escrow: &mut Account<'info, TokenAccount>,
-    expected_residual_amount: u64,
-    dust_recipient_ata: &AccountInfo<'info>,
-    rent_recipient: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    escrow_seeds: &[&[u8]],
-    token_program: &Program<'info, Token>,
-) -> Result<()> {
-    // Sweep full live balance at close-time, not just caller-computed residuals.
-    // This prevents close-account failures from unsolicited token deposits.
-    let live_balance = token::accessor::amount(&token_escrow.to_account_info())
-        .map_err(|_| CoordinationError::TokenTransferFailed)?;
-    if live_balance != expected_residual_amount {
-        msg!(
-            "token escrow close residual mismatch: expected {}, live {}",
-            expected_residual_amount,
-            live_balance
-        );
-    }
-
-    if live_balance > 0 {
-        transfer_tokens_from_escrow_account_info(
-            &token_escrow.to_account_info(),
-            dust_recipient_ata,
-            escrow_authority,
-            live_balance,
-            escrow_seeds,
-            &token_program.to_account_info(),
-        )?;
-    }
-
-    let remaining_balance = token::accessor::amount(&token_escrow.to_account_info())
-        .map_err(|_| CoordinationError::TokenTransferFailed)?;
-    require!(
-        remaining_balance == 0,
-        CoordinationError::TokenTransferFailed
-    );
-
-    close_token_account_account_info(
-        &token_escrow.to_account_info(),
-        rent_recipient,
-        escrow_authority,
-        escrow_seeds,
-        &token_program.to_account_info(),
-    )
-}
-
-/// Close an escrow token account, returning rent to `rent_recipient` via PDA-signed CPI.
-///
-/// # Arguments
-/// * `token_escrow` - The escrow's associated token account to close
-/// * `residual_amount` - Known residual balance to sweep before close
-/// * `dust_recipient_ata` - Token account that receives any residual token dust
-/// * `rent_recipient` - Account to receive the rent-exempt lamports
-/// * `escrow_authority` - The escrow PDA that owns the token account
-/// * `escrow_seeds` - PDA signer seeds: `[b"escrow", task_key, &[bump]]`
-/// * `token_program` - SPL Token program
-pub fn close_token_escrow<'info>(
-    token_escrow: &mut Account<'info, TokenAccount>,
-    residual_amount: u64,
-    dust_recipient_ata: &AccountInfo<'info>,
-    rent_recipient: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    escrow_seeds: &[&[u8]],
-    token_program: &Program<'info, Token>,
-) -> Result<()> {
-    close_token_escrow_account_info(
-        token_escrow,
-        residual_amount,
-        dust_recipient_ata,
-        rent_recipient,
-        escrow_authority,
-        escrow_seeds,
-        token_program,
-    )
-}
-
-/// Validate that a token account has the expected mint and owner.
-pub fn validate_token_account(
-    token_account: &TokenAccount,
-    expected_mint: &Pubkey,
-    expected_owner: &Pubkey,
-) -> Result<()> {
-    require!(
-        token_account.mint == *expected_mint,
-        CoordinationError::InvalidTokenMint
-    );
-    require!(
-        token_account.owner == *expected_owner,
-        CoordinationError::InvalidTokenEscrow
-    );
-    require!(
-        token_account.state == anchor_spl::token::spl_token::state::AccountState::Initialized,
-        CoordinationError::TokenEscrowFrozen
-    );
     Ok(())
 }
 

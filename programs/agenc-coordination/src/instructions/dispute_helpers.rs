@@ -21,6 +21,54 @@ use crate::state::{
 };
 use anchor_lang::prelude::*;
 
+use super::dispute_bond_helpers::BondTokens;
+use super::token_custody::{meta, named, Funds};
+use anchor_spl::token::{Mint, Token, TokenAccount};
+
+pub(crate) struct DisputeTokens<'info> {
+    pub funds: Box<Funds<'info>>,
+    pub buyer: AccountInfo<'info>,
+    pub worker: AccountInfo<'info>,
+}
+
+impl<'info> DisputeTokens<'info> {
+    #[inline(never)]
+    pub(crate) fn load(
+        task: &Account<'info, Task>,
+        prefix: &[AccountInfo<'info>],
+        escrow: &AccountInfo<'info>,
+        vault: &Option<Account<'info, TokenAccount>>,
+        mint: &Option<Account<'info, Mint>>,
+        program: &Option<Program<'info, Token>>,
+        buyer: &Option<UncheckedAccount<'info>>,
+        worker: &Option<UncheckedAccount<'info>>,
+    ) -> Result<Option<Box<Self>>> {
+        if task.reward_mint.is_none() {
+            return Ok(None);
+        }
+        let funds = Funds::load(
+            task,
+            meta(prefix, 0)?,
+            escrow,
+            &named(vault)?,
+            &named(mint)?,
+            &named(program)?,
+        )?;
+        Ok(Some(Box::new(Self {
+            funds,
+            buyer: named(buyer)?,
+            worker: named(worker)?,
+        })))
+    }
+    pub(crate) fn bond(&mut self) -> BondTokens<'_, 'info> {
+        BondTokens {
+            funds: &mut self.funds,
+            buyer: &self.buyer,
+            worker: &self.worker,
+        }
+    }
+}
+
 /// The marketplace fee terms (operator + referrer snapshots) a dispute exit must
 /// honor. Both legs ride together (P3.6 §3.3: dispute settlements honor the
 /// snapshotted marketplace legs, waive the protocol fee).
@@ -103,13 +151,14 @@ pub(crate) fn resolve_task_marketplace_terms(
 /// `protocol_fee_bps = 0` — it still enforces both per-leg caps and the worker
 /// floor against the gross, with the SAME math the settlement paths use. Absent
 /// legs (default payee / zero bps) are no-ops, so an unreferred, non-hired dispute
-/// is byte-identical to before. Both legs are SOL-only (the snapshots originate
-/// from SOL hires/creates). Emits `OperatorFeePaid` / `ReferrerFeePaid` for each
+/// is byte-identical to before. Both legs use the task denomination. Emits `OperatorFeePaid` / `ReferrerFeePaid` for each
 /// non-zero leg so indexers see dispute-path fee legs like any other settlement.
 /// A leg whose payee cannot be credited above its rent floor is neither
 /// transferred nor counted in the returned total, so it stays with the worker
 /// (`MarketplaceFeeForfeited`, AGNC-02).
 pub(crate) fn pay_dispute_marketplace_legs<'info>(
+    mut tokens: Option<&mut DisputeTokens<'info>>,
+    prefix: &[AccountInfo<'info>],
     terms: &MarketplaceTerms,
     operator: Option<AccountInfo<'info>>,
     referrer: Option<AccountInfo<'info>>,
@@ -160,14 +209,27 @@ pub(crate) fn pay_dispute_marketplace_legs<'info>(
     };
     // Same rent-floor rule as the accept path (AGNC-02): a leg whose payee cannot
     // be credited is not carved, so it stays in the worker's payout.
-    let fees = split_creditable_marketplace_fees(
-        operator.as_ref().map(|op| (op, operator_fee)),
-        referrer.as_ref().map(|rf| (rf, referrer_fee)),
-        &Rent::get()?,
-    );
+    let fees = if tokens.is_some() {
+        super::completion_helpers::CreditableMarketplaceFees {
+            operator_fee,
+            referrer_fee,
+            ..Default::default()
+        }
+    } else {
+        split_creditable_marketplace_fees(
+            operator.as_ref().map(|op| (op, operator_fee)),
+            referrer.as_ref().map(|rf| (rf, referrer_fee)),
+            &Rent::get()?,
+        )
+    };
 
     if let Some(op) = operator.as_ref().filter(|_| fees.operator_fee > 0) {
-        transfer_lamports(escrow, op, fees.operator_fee)?;
+        if let Some(t) = tokens.as_mut() {
+            t.funds
+                .pay(terms.operator, meta(prefix, 1)?, fees.operator_fee)?;
+        } else {
+            transfer_lamports(escrow, op, fees.operator_fee)?;
+        }
         emit!(OperatorFeePaid {
             task_id,
             operator: terms.operator,
@@ -177,7 +239,15 @@ pub(crate) fn pay_dispute_marketplace_legs<'info>(
         });
     }
     if let Some(rf) = referrer.as_ref().filter(|_| fees.referrer_fee > 0) {
-        transfer_lamports(escrow, rf, fees.referrer_fee)?;
+        if let Some(t) = tokens {
+            t.funds.pay(
+                terms.referrer,
+                meta(prefix, 1 + usize::from(operator_active))?,
+                fees.referrer_fee,
+            )?;
+        } else {
+            transfer_lamports(escrow, rf, fees.referrer_fee)?;
+        }
         emit!(ReferrerFeePaid {
             task_id,
             referrer: terms.referrer,

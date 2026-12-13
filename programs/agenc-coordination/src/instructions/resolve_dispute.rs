@@ -1,5 +1,6 @@
 //! Resolve a dispute and execute the outcome
 
+use super::dispute_helpers::DisputeTokens;
 use crate::errors::CoordinationError;
 use crate::events::{dispute_outcome, DisputeResolved};
 use crate::instructions::bid_settlement_helpers::{
@@ -25,10 +26,6 @@ use crate::instructions::record_account_helpers::{
     count_agent_stats, count_creator_stats, ensure_agent_stats, ensure_creator_stats,
 };
 use crate::instructions::slash_helpers::worker_lost_dispute;
-use crate::instructions::token_helpers::{
-    close_token_escrow, transfer_tokens_from_escrow, validate_token_escrow_account,
-    validate_unchecked_token_mint,
-};
 use crate::state::{
     AgentRegistration, CompletionBond, DependencyType, Dispute, DisputeBond, DisputeResolver,
     DisputeStatus, ProtocolConfig, ResolutionType, Task, TaskClaim, TaskEscrow, TaskStatus,
@@ -392,22 +389,24 @@ pub fn handler<'info>(
     // accounts share the deployed instruction's existing remaining-account wire,
     // so remove configured owner signers before the economic/dependency account
     // parser consumes the remainder.
+    let (prefix, remaining) =
+        super::completion_helpers::payment_prefix(&ctx.accounts.task, ctx.remaining_accounts, 1)?;
     let uses_direct_branch = !is_assigned_resolver;
     let mut economic_remaining_accounts = Vec::new();
     let resolution_remaining_accounts = if uses_direct_branch {
-        let unique_signers = unique_account_infos(ctx.remaining_accounts);
+        let unique_signers = unique_account_infos(remaining);
         require_multisig_threshold(&ctx.accounts.protocol_config, &unique_signers)?;
         let owners_len = ctx.accounts.protocol_config.multisig_owners_len as usize;
         let owner_keys = &ctx.accounts.protocol_config.multisig_owners[..owners_len];
         economic_remaining_accounts.extend(
-            ctx.remaining_accounts
+            remaining
                 .iter()
                 .filter(|account| !(account.is_signer && owner_keys.contains(account.key)))
                 .cloned(),
         );
         economic_remaining_accounts.as_slice()
     } else {
-        ctx.remaining_accounts
+        remaining
     };
     // Self-dealing guard: the dispute initiator must never resolve their own dispute,
     // even if they are also on the resolver roster, and never propose a direct ruling.
@@ -523,7 +522,7 @@ pub fn handler<'info>(
     // creator and the worker wallet) do not count toward the multisig threshold;
     // review R2-1: fee payees do. Duplicates count once.
     if uses_direct_branch {
-        let unique_signers = unique_account_infos(ctx.remaining_accounts);
+        let unique_signers = unique_account_infos(remaining);
         require_unconflicted_multisig_threshold(
             config,
             &unique_signers,
@@ -652,47 +651,16 @@ pub fn handler<'info>(
     let (contract_amount, uncommitted_budget) =
         contractual_settlement_amount(remaining_funds, accepted_bid_price)?;
 
-    // §4 marketplace legs (operator + referrer; Task-first, HireRecord fallback)
-    // resolved once for the SOL Complete/Split branches below; hires are SOL-only
-    // so token paths take no leg.
-    if is_token_task {
-        require!(
-            ctx.accounts.token_escrow_ata.is_some()
-                && ctx.accounts.reward_mint.is_some()
-                && ctx.accounts.token_program.is_some(),
-            CoordinationError::MissingTokenAccounts
-        );
-        let mint = ctx
-            .accounts
-            .reward_mint
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let expected_mint = task
-            .reward_mint
-            .ok_or(CoordinationError::InvalidTokenMint)?;
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-        let token_escrow = ctx
-            .accounts
-            .token_escrow_ata
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        validate_token_escrow_account(&token_escrow.to_account_info(), &mint.key(), &escrow.key())?;
-    }
-    let token_escrow_starting_amount = if is_token_task {
-        let token_escrow = ctx
-            .accounts
-            .token_escrow_ata
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-            .map_err(|_| CoordinationError::TokenTransferFailed)?
-    } else {
-        0
-    };
-
+    let mut tokens = DisputeTokens::load(
+        task,
+        prefix,
+        &escrow.to_account_info(),
+        &ctx.accounts.token_escrow_ata,
+        &ctx.accounts.reward_mint,
+        &ctx.accounts.token_program,
+        &ctx.accounts.creator_token_account,
+        &ctx.accounts.worker_token_account_ata,
+    )?;
     // Only an approved full Refund establishes worker fault. Split is a
     // partial/no-fault ruling: it pays both sides and must not reserve tokens,
     // defer the claim, or create a stake/reputation slash obligation.
@@ -708,382 +676,96 @@ pub fn handler<'info>(
     // applied. Basing deferral only on monetary amounts let an effectively
     // zero-stake loser skip the reputation penalty entirely.
     let worker_slash_pending = worker_lost;
-    let defer_token_escrow_close = is_token_task && token_slash_reserve > 0;
+    let defer_token_escrow_close = is_token_task && worker_lost;
     let defer_worker_claim_close = worker_slash_pending;
 
-    // Pre-compute escrow PDA signer seeds (used by all token paths)
-    let task_key_bytes = task_key.to_bytes();
-    let bump_slice = [escrow.bump];
-    let escrow_seeds: &[&[u8]] = &[b"escrow", task_key_bytes.as_ref(), &bump_slice];
-
-    // Captures the amount that actually reached the worker on a terminal Complete
-    // ruling. For SOL this is net of immutable operator/referrer legs; SPL-token base
-    // units are carried only to make the denomination explicit and are never folded
-    // into the SOL-denominated `total_earned` counter.
-    let mut completed_worker_payout: Option<(u64, RewardDenomination)> = None;
-
-    // Execute resolution based on type and approval
-    if approved {
-        match dispute.resolution_type {
-            ResolutionType::Refund => {
-                if is_token_task {
-                    let token_escrow = ctx
-                        .accounts
-                        .token_escrow_ata
-                        .as_mut()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    let token_program = ctx
-                        .accounts
-                        .token_program
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    let mint = ctx
-                        .accounts
-                        .reward_mint
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    require!(
-                        ctx.accounts.creator_token_account.is_some(),
-                        CoordinationError::MissingTokenAccounts
-                    );
-                    let creator_ta = ctx
-                        .accounts
-                        .creator_token_account
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    validate_unchecked_token_mint(
-                        &creator_ta.to_account_info(),
-                        &mint.key(),
-                        &ctx.accounts.creator.key(),
-                    )?;
-                    let creator_refund = remaining_funds
-                        .checked_sub(token_slash_reserve)
-                        .ok_or(CoordinationError::ArithmeticOverflow)?;
-                    transfer_tokens_from_escrow(
-                        token_escrow,
-                        &creator_ta.to_account_info(),
-                        &escrow.to_account_info(),
-                        creator_refund,
-                        escrow_seeds,
-                        token_program,
-                    )?;
-                    if !defer_token_escrow_close {
-                        let residual_amount = token_escrow_starting_amount
-                            .checked_sub(creator_refund)
-                            .ok_or(CoordinationError::ArithmeticOverflow)?;
-                        close_token_escrow(
-                            token_escrow,
-                            residual_amount,
-                            &creator_ta.to_account_info(),
-                            &ctx.accounts.creator.to_account_info(),
-                            &escrow.to_account_info(),
-                            escrow_seeds,
-                            token_program,
-                        )?;
-                    }
-                } else {
+    // A denied ruling refunds the buyer. A Split rounds the odd unit
+    // to the buyer. Disputes waive protocol fees in both denominations.
+    let mut completed_worker_payout = None;
+    if is_payout_outcome {
+        let complete = dispute.resolution_type == ResolutionType::Complete;
+        let worker_gross = if complete {
+            contract_amount
+        } else {
+            contract_amount / 2
+        };
+        let legs_fee = pay_dispute_marketplace_legs(
+            tokens.as_deref_mut(),
+            prefix,
+            &dispute_terms,
+            ctx.accounts
+                .dispute_operator
+                .as_ref()
+                .map(ToAccountInfo::to_account_info),
+            ctx.accounts
+                .dispute_referrer
+                .as_ref()
+                .map(ToAccountInfo::to_account_info),
+            &escrow.to_account_info(),
+            worker_gross,
+            task.task_id,
+            clock.unix_timestamp,
+        )?;
+        let worker_net = worker_gross
+            .checked_sub(legs_fee)
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        let creator_payout = contract_amount
+            .checked_sub(worker_gross)
+            .and_then(|n| n.checked_add(uncommitted_budget))
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        let wallet = ctx
+            .accounts
+            .worker_wallet
+            .as_ref()
+            .ok_or(CoordinationError::IncompleteWorkerAccounts)?;
+        let denomination = if let Some(t) = tokens.as_mut() {
+            t.funds.pay(worker_wallet_key, &t.worker, worker_net)?;
+            t.funds.pay(task.creator, &t.buyer, creator_payout)?;
+            RewardDenomination::SplToken
+        } else {
+            if complete {
+                transfer_lamports(
+                    &escrow.to_account_info(),
+                    &wallet.to_account_info(),
+                    worker_net,
+                )?;
+                if creator_payout > 0 {
                     transfer_lamports(
                         &escrow.to_account_info(),
                         &ctx.accounts.creator.to_account_info(),
-                        remaining_funds,
+                        creator_payout,
                     )?;
                 }
-                task.status = TaskStatus::Cancelled;
-            }
-            ResolutionType::Complete => {
-                let worker_wallet = ctx
-                    .accounts
-                    .worker_wallet
-                    .as_ref()
-                    .ok_or(CoordinationError::IncompleteWorkerAccounts)?;
-                if is_token_task {
-                    let token_escrow = ctx
-                        .accounts
-                        .token_escrow_ata
-                        .as_mut()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    let token_program = ctx
-                        .accounts
-                        .token_program
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    let mint = ctx
-                        .accounts
-                        .reward_mint
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    require!(
-                        ctx.accounts.worker_token_account_ata.is_some(),
-                        CoordinationError::MissingTokenAccounts
-                    );
-                    let worker_ta = ctx
-                        .accounts
-                        .worker_token_account_ata
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?;
-                    validate_unchecked_token_mint(
-                        &worker_ta.to_account_info(),
-                        &mint.key(),
-                        &worker_wallet.key(),
-                    )?;
-                    transfer_tokens_from_escrow(
-                        token_escrow,
-                        &worker_ta.to_account_info(),
-                        &escrow.to_account_info(),
-                        remaining_funds,
-                        escrow_seeds,
-                        token_program,
-                    )?;
-                    let residual_amount = token_escrow_starting_amount
-                        .checked_sub(remaining_funds)
-                        .ok_or(CoordinationError::ArithmeticOverflow)?;
-                    close_token_escrow(
-                        token_escrow,
-                        residual_amount,
-                        &worker_ta.to_account_info(),
-                        &ctx.accounts.creator.to_account_info(),
-                        &escrow.to_account_info(),
-                        escrow_seeds,
-                        token_program,
-                    )?;
-                    completed_worker_payout = Some((remaining_funds, RewardDenomination::SplToken));
-                } else {
-                    // §4 split: pay the marketplace legs (operator + referrer) first so
-                    // dispute resolution can't bypass them. No-op for a non-hired,
-                    // unreferred task.
-                    let legs_fee = pay_dispute_marketplace_legs(
-                        &dispute_terms,
-                        ctx.accounts
-                            .dispute_operator
-                            .as_ref()
-                            .map(|a| a.to_account_info()),
-                        ctx.accounts
-                            .dispute_referrer
-                            .as_ref()
-                            .map(|a| a.to_account_info()),
-                        &escrow.to_account_info(),
-                        contract_amount,
-                        task.task_id,
-                        clock.unix_timestamp,
-                    )?;
-                    let worker_net = contract_amount
+            } else if remaining_funds > 0 {
+                debit_lamports(
+                    &escrow.to_account_info(),
+                    remaining_funds
                         .checked_sub(legs_fee)
-                        .ok_or(CoordinationError::ArithmeticOverflow)?;
-                    transfer_lamports(
-                        &escrow.to_account_info(),
-                        &worker_wallet.to_account_info(),
-                        worker_net,
-                    )?;
-                    completed_worker_payout = Some((worker_net, RewardDenomination::Sol));
-                    if uncommitted_budget > 0 {
-                        transfer_lamports(
-                            &escrow.to_account_info(),
-                            &ctx.accounts.creator.to_account_info(),
-                            uncommitted_budget,
-                        )?;
-                    }
-                }
-                task.status = TaskStatus::Completed;
-                task.completed_at = clock.unix_timestamp;
-                let denomination = if is_token_task {
-                    RewardDenomination::SplToken
-                } else {
-                    RewardDenomination::Sol
-                };
-                update_protocol_stats(
-                    &mut ctx.accounts.protocol_config,
-                    contract_amount,
-                    denomination,
-                );
+                        .ok_or(CoordinationError::ArithmeticOverflow)?,
+                )?;
+                credit_lamports(&ctx.accounts.creator.to_account_info(), creator_payout)?;
+                credit_lamports(&wallet.to_account_info(), worker_net)?;
             }
-            ResolutionType::Split => {
-                if remaining_funds > 0 {
-                    let distributable = if is_token_task {
-                        remaining_funds
-                            .checked_sub(token_slash_reserve)
-                            .ok_or(CoordinationError::ArithmeticOverflow)?
-                    } else {
-                        contract_amount
-                    };
-                    let worker_share = distributable
-                        .checked_div(2)
-                        .ok_or(CoordinationError::ArithmeticOverflow)?;
-                    let creator_share = distributable
-                        .checked_sub(worker_share)
-                        .ok_or(CoordinationError::ArithmeticOverflow)?;
-
-                    let worker_wallet = ctx
-                        .accounts
-                        .worker_wallet
-                        .as_ref()
-                        .ok_or(CoordinationError::IncompleteWorkerAccounts)?;
-
-                    if is_token_task {
-                        let token_escrow = ctx
-                            .accounts
-                            .token_escrow_ata
-                            .as_mut()
-                            .ok_or(CoordinationError::MissingTokenAccounts)?;
-                        let token_program = ctx
-                            .accounts
-                            .token_program
-                            .as_ref()
-                            .ok_or(CoordinationError::MissingTokenAccounts)?;
-                        let mint = ctx
-                            .accounts
-                            .reward_mint
-                            .as_ref()
-                            .ok_or(CoordinationError::MissingTokenAccounts)?;
-                        require!(
-                            ctx.accounts.creator_token_account.is_some()
-                                && ctx.accounts.worker_token_account_ata.is_some(),
-                            CoordinationError::MissingTokenAccounts
-                        );
-                        let creator_ta = ctx
-                            .accounts
-                            .creator_token_account
-                            .as_ref()
-                            .ok_or(CoordinationError::MissingTokenAccounts)?;
-                        let worker_ta = ctx
-                            .accounts
-                            .worker_token_account_ata
-                            .as_ref()
-                            .ok_or(CoordinationError::MissingTokenAccounts)?;
-                        validate_unchecked_token_mint(
-                            &creator_ta.to_account_info(),
-                            &mint.key(),
-                            &ctx.accounts.creator.key(),
-                        )?;
-                        validate_unchecked_token_mint(
-                            &worker_ta.to_account_info(),
-                            &mint.key(),
-                            &worker_wallet.key(),
-                        )?;
-                        transfer_tokens_from_escrow(
-                            token_escrow,
-                            &creator_ta.to_account_info(),
-                            &escrow.to_account_info(),
-                            creator_share,
-                            escrow_seeds,
-                            token_program,
-                        )?;
-                        transfer_tokens_from_escrow(
-                            token_escrow,
-                            &worker_ta.to_account_info(),
-                            &escrow.to_account_info(),
-                            worker_share,
-                            escrow_seeds,
-                            token_program,
-                        )?;
-                        if !defer_token_escrow_close {
-                            let split_total = creator_share
-                                .checked_add(worker_share)
-                                .ok_or(CoordinationError::ArithmeticOverflow)?;
-                            let residual_amount = token_escrow_starting_amount
-                                .checked_sub(split_total)
-                                .ok_or(CoordinationError::ArithmeticOverflow)?;
-                            close_token_escrow(
-                                token_escrow,
-                                residual_amount,
-                                &creator_ta.to_account_info(),
-                                &ctx.accounts.creator.to_account_info(),
-                                &escrow.to_account_info(),
-                                escrow_seeds,
-                                token_program,
-                            )?;
-                        }
-                    } else {
-                        // §4 split: carve the marketplace legs (operator + referrer) from
-                        // the worker's half so a Split resolution can't bypass them
-                        // (no-op for a non-hired, unreferred task).
-                        let legs_fee = pay_dispute_marketplace_legs(
-                            &dispute_terms,
-                            ctx.accounts
-                                .dispute_operator
-                                .as_ref()
-                                .map(|a| a.to_account_info()),
-                            ctx.accounts
-                                .dispute_referrer
-                                .as_ref()
-                                .map(|a| a.to_account_info()),
-                            &escrow.to_account_info(),
-                            worker_share,
-                            task.task_id,
-                            clock.unix_timestamp,
-                        )?;
-                        let worker_net = worker_share
-                            .checked_sub(legs_fee)
-                            .ok_or(CoordinationError::ArithmeticOverflow)?;
-                        let creator_payout = creator_share
-                            .checked_add(uncommitted_budget)
-                            .ok_or(CoordinationError::ArithmeticOverflow)?;
-                        // The marketplace legs were already debited from escrow by the helper.
-                        debit_lamports(
-                            &escrow.to_account_info(),
-                            remaining_funds
-                                .checked_sub(legs_fee)
-                                .ok_or(CoordinationError::ArithmeticOverflow)?,
-                        )?;
-                        let creator_info = ctx.accounts.creator.to_account_info();
-                        credit_lamports(&creator_info, creator_payout)?;
-                        credit_lamports(&worker_wallet.to_account_info(), worker_net)?;
-                    }
-                }
-                task.status = TaskStatus::Cancelled;
-            }
+            RewardDenomination::Sol
+        };
+        if complete {
+            completed_worker_payout = Some((worker_net, denomination));
+            task.status = TaskStatus::Completed;
+            task.completed_at = clock.unix_timestamp;
+            update_protocol_stats(
+                &mut ctx.accounts.protocol_config,
+                contract_amount,
+                denomination,
+            );
+        } else {
+            task.status = TaskStatus::Cancelled;
         }
     } else {
-        // Dispute rejected - refund to creator by default
-        if is_token_task {
-            let token_escrow = ctx
-                .accounts
-                .token_escrow_ata
-                .as_mut()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let token_program = ctx
-                .accounts
-                .token_program
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let mint = ctx
-                .accounts
-                .reward_mint
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            require!(
-                ctx.accounts.creator_token_account.is_some(),
-                CoordinationError::MissingTokenAccounts
-            );
-            let creator_ta = ctx
-                .accounts
-                .creator_token_account
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            validate_unchecked_token_mint(
-                &creator_ta.to_account_info(),
-                &mint.key(),
-                &ctx.accounts.creator.key(),
-            )?;
-            transfer_tokens_from_escrow(
-                token_escrow,
-                &creator_ta.to_account_info(),
-                &escrow.to_account_info(),
-                remaining_funds,
-                escrow_seeds,
-                token_program,
-            )?;
-            let residual_amount = token_escrow_starting_amount
-                .checked_sub(remaining_funds)
+        if let Some(t) = tokens.as_mut() {
+            let refund = remaining_funds
+                .checked_sub(token_slash_reserve)
                 .ok_or(CoordinationError::ArithmeticOverflow)?;
-            close_token_escrow(
-                token_escrow,
-                residual_amount,
-                &creator_ta.to_account_info(),
-                &ctx.accounts.creator.to_account_info(),
-                &escrow.to_account_info(),
-                escrow_seeds,
-                token_program,
-            )?;
+            t.funds.pay(task.creator, &t.buyer, refund)?;
         } else {
             transfer_lamports(
                 &escrow.to_account_info(),
@@ -1283,6 +965,16 @@ pub fn handler<'info>(
     // this close because the submission PDA is derived from the claim key and a
     // terminal live submission has no later dedicated settlement path.
     if !defer_worker_claim_close {
+        if let Some(t) = tokens.as_mut() {
+            t.funds.settle_deposit(
+                defendant_worker_key,
+                worker_wallet_key,
+                &t.worker,
+                clock.unix_timestamp,
+            )?;
+        }
+    }
+    if !defer_worker_claim_close {
         claim.close(worker_wallet_info)?;
     }
 
@@ -1416,7 +1108,7 @@ pub fn handler<'info>(
             (&worker_info, &creator_info)
         };
         settle_dispute_bond(
-            None,
+            tokens.as_deref_mut().map(DisputeTokens::bond),
             &ctx.accounts.dispute_bond.to_account_info(),
             &dispute.key(),
             &task_key,
@@ -1439,6 +1131,12 @@ pub fn handler<'info>(
     // a case to an unrelated roster member that a protocol-authority caller happened to
     // pass. Mismatch is a silent skip (not an error): the counters are telemetry and
     // must not be able to block a valid settlement. Checked arithmetic throughout.
+    if !defer_token_escrow_close {
+        if let Some(t) = tokens.as_mut() {
+            t.funds
+                .finish(&ctx.accounts.creator, task.creator, &t.buyer)?;
+        }
+    }
     if let Some(resolver_entry) = ctx.accounts.resolver_assignment.as_mut() {
         if resolver_entry.resolver == signer {
             bump_resolver_case_counters(resolver_entry.as_mut(), clock.unix_timestamp)?;

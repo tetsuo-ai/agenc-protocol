@@ -13,10 +13,6 @@ use crate::instructions::slash_helpers::{
     apply_reputation_penalty, calculate_approval_percentage, calculate_slash_amount,
     transfer_slash_to_treasury, worker_lost_dispute, SLASH_WINDOW,
 };
-use crate::instructions::token_helpers::{
-    close_token_escrow, transfer_tokens_from_escrow, validate_token_account,
-    validate_token_escrow_account,
-};
 use crate::state::{
     AgentRegistration, Dispute, DisputeStatus, ProtocolConfig, ResolutionType, Task, TaskClaim,
     TaskEscrow,
@@ -143,7 +139,8 @@ pub struct ApplyDisputeSlash<'info> {
 
     /// Treasury token ATA receiving slashed tokens
     #[account(mut)]
-    pub treasury_token_account: Option<Box<Account<'info, TokenAccount>>>,
+    /// CHECK: Bound to the treasury ATA by Funds::pay.
+    pub treasury_token_account: Option<UncheckedAccount<'info>>,
 
     /// SPL mint for task rewards (must match task.reward_mint)
     pub reward_mint: Option<Box<Account<'info, Mint>>>,
@@ -164,7 +161,7 @@ pub struct ApplyDisputeSlash<'info> {
     pub creator: Option<UncheckedAccount<'info>>,
 }
 
-pub fn handler(ctx: Context<ApplyDisputeSlash>) -> Result<()> {
+pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ApplyDisputeSlash<'info>>) -> Result<()> {
     require!(
         ctx.accounts.authority.is_signer,
         CoordinationError::InvalidInput
@@ -320,113 +317,55 @@ pub fn handler(ctx: Context<ApplyDisputeSlash>) -> Result<()> {
     }
 
     if settlement_accounts_provided || token_task_requires_settlement {
+        use super::token_custody::{meta, named, Funds};
         require!(
-            ctx.accounts.escrow.is_some()
-                && ctx.accounts.token_escrow_ata.is_some()
-                && ctx.accounts.treasury_token_account.is_some()
-                && ctx.accounts.reward_mint.is_some()
-                && ctx.accounts.token_program.is_some()
-                && ctx.accounts.creator.is_some(),
-            CoordinationError::MissingTokenAccounts
+            is_token_task && deferred_token_reserve,
+            CoordinationError::InvalidTokenEscrow
         );
-
         let escrow = ctx
             .accounts
             .escrow
             .as_mut()
             .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_escrow = ctx
+        let vault = ctx
             .accounts
             .token_escrow_ata
-            .as_mut()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let treasury_ta = ctx
-            .accounts
-            .treasury_token_account
-            .as_ref()
+            .as_deref()
             .ok_or(CoordinationError::MissingTokenAccounts)?;
         let mint = ctx
             .accounts
             .reward_mint
-            .as_ref()
+            .as_deref()
             .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_program = ctx
-            .accounts
-            .token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let expected_mint = ctx
-            .accounts
-            .task
-            .reward_mint
-            .ok_or(CoordinationError::InvalidTokenMint)?;
-        let token_escrow_starting_amount =
-            anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-                .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-        require!(
-            escrow.task == ctx.accounts.task.key() && ctx.accounts.task.escrow == escrow.key(),
-            CoordinationError::TaskNotFound
-        );
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-        validate_token_escrow_account(&token_escrow.to_account_info(), &mint.key(), &escrow.key())?;
-        validate_token_account(
-            treasury_ta,
-            &mint.key(),
-            &ctx.accounts.protocol_config.treasury,
-        )?;
-
-        let task_key_bytes = ctx.accounts.task.key().to_bytes();
-        let bump_slice = [escrow.bump];
-        let escrow_seeds: &[&[u8]] = &[b"escrow", task_key_bytes.as_ref(), &bump_slice];
-
-        // ResolveDispute leaves only the token slash reserve in escrow ATA.
-        // Settling the slash transfers the full remaining escrow token balance.
-        let token_slash_amount = token_escrow_starting_amount;
-        if token_slash_amount > 0 {
-            transfer_tokens_from_escrow(
-                token_escrow,
-                &treasury_ta.to_account_info(),
-                &escrow.to_account_info(),
-                token_slash_amount,
-                escrow_seeds,
-                token_program,
-            )?;
-        }
-        let residual_amount = token_escrow_starting_amount
-            .checked_sub(token_slash_amount)
-            .ok_or(CoordinationError::ArithmeticOverflow)?;
-
-        // The creator funded the escrow PDA + ATA rent at create_task, so the rent
-        // returns to THEM (matching every other close path); only the slashed
-        // tokens and any griefed dust go to the treasury.
-        let rent_recipient = ctx
-            .accounts
-            .creator
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?
-            .to_account_info();
-        close_token_escrow(
-            token_escrow,
-            residual_amount,
-            &treasury_ta.to_account_info(),
-            &rent_recipient,
+        let creator = named(&ctx.accounts.creator)?;
+        let treasury = named(&ctx.accounts.treasury_token_account)?;
+        let prefix = ctx.remaining_accounts;
+        let mut funds = Funds::load(
+            &ctx.accounts.task,
+            meta(prefix, 0)?,
             &escrow.to_account_info(),
-            escrow_seeds,
-            token_program,
+            &vault.to_account_info(),
+            &mint.to_account_info(),
+            &named(&ctx.accounts.token_program)?,
         )?;
-
+        // Reserve is reward principal only. Deposits, credits and donations
+        // are never used to determine a slash.
+        let reserve = escrow
+            .amount
+            .checked_sub(escrow.distributed)
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        funds.pay(config.treasury, &treasury, reserve)?;
+        funds.settle_deposit(
+            worker_agent.key(),
+            worker_agent.authority,
+            meta(prefix, 1)?,
+            clock.unix_timestamp,
+        )?;
+        funds.finish(&creator, config.treasury, &treasury)?;
         escrow.is_closed = true;
-        escrow.close(rent_recipient)?;
+        escrow.close(creator)?;
     }
 
-    // A zero-lamport slash can still be a real finalization: while the window is
-    // open, `apply_stake_slash` also applies the fixed reputation penalty. Do
-    // not reject that reputation-only path. After the window, `finalize_only`
-    // remains the liveness escape that clears bookkeeping without a late slash.
     require!(
         apply_stake_slash || slash_amount > 0 || token_task_requires_settlement || finalize_only,
         CoordinationError::InvalidSlashAmount

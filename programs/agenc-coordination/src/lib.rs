@@ -837,7 +837,9 @@ pub mod agenc_coordination {
 
     /// Apply slashing to a worker after losing a dispute.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn apply_dispute_slash(ctx: Context<ApplyDisputeSlash>) -> Result<()> {
+    pub fn apply_dispute_slash<'info>(
+        ctx: Context<'_, '_, '_, 'info, ApplyDisputeSlash<'info>>,
+    ) -> Result<()> {
         require!(
             ctx.accounts.authority.is_signer,
             CoordinationError::InvalidInput
