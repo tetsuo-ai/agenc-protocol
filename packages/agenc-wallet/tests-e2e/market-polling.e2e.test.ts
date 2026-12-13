@@ -432,3 +432,23 @@ it("reuses permanent posting records between overviews while direct quotes still
   await w.wallet.quotePost({ request: "Write another report.", reward: { usdCents: 50 } });
   expect(rpc.counts().methods.getAccountInfo).toBeGreaterThan(0);
 }, 60_000);
+
+it("refunds a frozen job just after its dispute window without a panel refresh, then retires it", async () => {
+  const rpc = meter();
+  world = await startWorld({ config: { now: () => Date.now() }, chain: rpc.chain });
+  const w = world;
+  const job = await post(w, "frozen", "frozen", rpc.labels);
+  // Start close enough to expiry that even the first ordinary hidden pass
+  // would be late. Only look at the journal. Opening a job can advance it.
+  w.sandbox.advanceClock(72 * 3600 - 35);
+  await startTimer(w, false);
+  rpc.start();
+  await advance(w, 35);
+  expect(await status(w, job.id)).toBe("in_review");
+  await advance(w, 5);
+  await settle(750);
+  expect(await status(w, job.id)).toBe("refunded");
+  rpc.start();
+  await advance(w, 930);
+  expect((rpc.counts().batched.frozen ?? 0) + (rpc.counts().singles.frozen ?? 0)).toBeLessThanOrEqual(1);
+}, 60_000);
