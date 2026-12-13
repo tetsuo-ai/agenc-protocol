@@ -1323,6 +1323,7 @@ export class AgencWallet {
    */
   async #panelRate(): Promise<number | null> {
     const kept = this.#displayRateKept;
+    if (this.#polls.held()) return kept?.value ?? null;
     if (kept !== null && kept.value !== null && this.#now() - kept.at >= 0 && this.#now() - kept.at < DISPLAY_RATE_TTL_MS) return kept.value;
     const shown = await listingRequest(() => this.#config.prices.solUsd({ display: true })).catch(() => null);
     const value = shown !== null && Number.isFinite(shown) && shown > 0 ? shown : await this.#displayRate();
@@ -1371,9 +1372,10 @@ export class AgencWallet {
 
   /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
   #readBalances(force = false): Promise<BalanceSnapshot> {
-    // In a hold (the daily limit) the last read stands until a send drops it (`#dropBalances`) or the person refreshes.
-    if (!force && this.#balances !== null && ((this.#polls.held() && this.#balances.at > 0) ||
-        this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS))) {
+    // A timer never spends the daily reserve. An explicit refresh can still read.
+    if (!force && this.#polls.held()) return Promise.resolve(this.#balances ?? this.#offlineBalances());
+    if (!force && this.#balances !== null &&
+        this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
       return Promise.resolve(this.#balances);
     }
     // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
@@ -1412,15 +1414,19 @@ export class AgencWallet {
       return this.#keepBalances(wallets, amounts);
     } catch (error) {
       this.#log(`balances unavailable: ${describeError(error)}`);
-      // The last figures seen: from this run, else from the journal.
-      const values = new Map(this.#balances?.values ?? []);
-      for (const [id, lamports] of Object.entries(this.#store.state.lastSeenLamports ?? {})) {
-        if (!values.has(id)) values.set(id, BigInt(lamports));
-      }
-      const last = this.#store.state.lastMainLamports;
-      if (!values.has(MAIN_KEY) && last !== null) values.set(MAIN_KEY, BigInt(last));
-      this.#balances = { at: this.#now(), values, offline: true };
+      return this.#offlineBalances();
     }
+  }
+
+  #offlineBalances(): BalanceSnapshot {
+    // The last figures seen: from this run, else from the journal.
+    const values = new Map(this.#balances?.values ?? []);
+    for (const [id, lamports] of Object.entries(this.#store.state.lastSeenLamports ?? {})) {
+      if (!values.has(id)) values.set(id, BigInt(lamports));
+    }
+    const last = this.#store.state.lastMainLamports;
+    if (!values.has(MAIN_KEY) && last !== null) values.set(MAIN_KEY, BigInt(last));
+    this.#balances = { at: this.#now(), values, offline: true };
     return this.#balances;
   }
 
@@ -1725,6 +1731,7 @@ export class AgencWallet {
    */
   async #serviceCosts(): Promise<ServiceCosts> {
     if (this.#serviceCostLamports === null) {
+      if (this.#polls.held()) return { offer: null, words: null };
       const read = await Promise.all([
         this.#chain.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE),
         approvalCost(this.#chain, "listing"),
@@ -1746,6 +1753,7 @@ export class AgencWallet {
   async #registrationFacts(agent: AgentRecord): Promise<RegistrationFacts | null> {
     const kept = this.#registrations.get(agent.id);
     if (kept !== undefined && (this.#polls.held() || (this.#now() - kept.at >= 0 && this.#now() - kept.at < REGISTRATION_CACHE_MS))) return kept.facts;
+    if (this.#polls.held()) return null;
     const found = await this.#earn.registration(agent.id).catch(() => undefined);
     // A read that failed is not kept. An agent that is not on the marketplace is kept as such until a pass starts,
     // a fresh overview asks, or its balance changes:, where it used to be read again by every overview.
@@ -1766,6 +1774,7 @@ export class AgencWallet {
   /** What a rating costs, read once and remembered. */
   async #ratingCost(): Promise<bigint | null> {
     if (this.#ratingCostLamports === null) {
+      if (this.#polls.held()) return null;
       this.#ratingCostLamports = await ratingCost(this.#chain).catch(() => null);
     }
     return this.#ratingCostLamports;
@@ -1787,7 +1796,7 @@ export class AgencWallet {
     // The posting limit and cancellation record both persist once made.
     // These are preview costs only. Every binding quote reads them afresh.
     const permanent = cached && !cached.firstRecordRent && cached.cancellationRent === 0n;
-    if (!permanent && (cached === null || this.#now() - cached.at >= POST_COST_TTL_MS) && this.#postCostReading === null) {
+    if (!this.#polls.held() && !permanent && (cached === null || this.#now() - cached.at >= POST_COST_TTL_MS) && this.#postCostReading === null) {
       this.#postCostReading = requestDeposits(this.#chain, this.mainAddress)
         .then((deposits) => {
           this.#postCostCache = { at: this.#now(), ...deposits };
@@ -1885,6 +1894,7 @@ export class AgencWallet {
         : (this.#store.state.agents[job.agentId]?.address as Address | undefined);
     if (payer === undefined) return null;
     const cached = this.#recordCosts.get(payer);
+    if (this.#polls.held()) return cached?.lamports ?? null;
     if (cached !== undefined && (cached.lamports === 0n || this.#now() - cached.at < RECORD_COST_TTL_MS)) {
       return cached.lamports;
     }
@@ -1922,7 +1932,7 @@ export class AgencWallet {
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
     const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
-    const [costs] = await Promise.all([this.#serviceCosts(), ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
+    const [costs] = await Promise.all([this.#serviceCosts(), !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
     return {
       businessVersion: 1,
       capabilities: [...WALLET_CAPABILITIES, ...(this.#claimActivity ? ["update-status"] : []),

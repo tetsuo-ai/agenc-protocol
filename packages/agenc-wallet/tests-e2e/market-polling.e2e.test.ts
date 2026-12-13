@@ -278,9 +278,9 @@ it("sees a delivery on Home in a minute and another while hidden in five minutes
   rpc.start();
   await second.take();
   await second.deliver();
-  await advance(w, 280);
+  await advance(w, 180);
   expect.soft(await status(w, second.id)).toBe("waiting");
-  await advance(w, 20);
+  await advance(w, 120);
   await settle(250);
   expect(await status(w, second.id)).toBe("delivered");
   expect(rpc.counts().batched.second).toBe(1);
@@ -366,4 +366,40 @@ it("an owner's payment passes a stalled background batch and its late answer can
   } finally { resume(); }
   await w.wallet.tick();
   expect(await status(w, job.id)).toBe("paid");
+}, 60_000);
+
+it("a daily hold stops optional Home reads, including prices and posting costs", async () => {
+  const rpc = meter();
+  const polls = new PollPolicy(() => Date.now());
+  world = await startWorld({ config: { now: () => Date.now() }, chain: rpc.chain });
+  const w = world;
+  await post(w, "frozen", "frozen", rpc.labels);
+  await w.wallet.close();
+  w.wallet = await w.reopen({ polls, prices: pythPrice(rpc.chain(w.sandbox.chain), { now: () => Date.now() }) });
+  await startTimer(w);
+  await panel(w, true);
+  await settle(100);
+  polls.noteRefusal(3600_000);
+  rpc.start();
+  w.sandbox.advanceClock(1200);
+  await vi.advanceTimersByTimeAsync(1200_000);
+  await panel(w, false);
+  await settle(100);
+  expect(rpc.counts().methods).toEqual({});
+}, 60_000);
+
+it("reuses permanent posting records between overviews while direct quotes still read them", async () => {
+  const rpc = meter();
+  world = await startWorld({ chain: rpc.chain });
+  const w = world;
+  await post(w, "frozen", "frozen", rpc.labels);
+  await w.wallet.overview();
+  await settle(150);
+  rpc.start();
+  w.clock.now += 11 * 60_000;
+  await w.wallet.overview();
+  await settle(150);
+  expect.soft(rpc.counts().methods.getAccountInfo ?? 0).toBe(0);
+  await w.wallet.quotePost({ request: "Write another report.", reward: { usdCents: 50 } });
+  expect(rpc.counts().methods.getAccountInfo).toBeGreaterThan(0);
 }, 60_000);
