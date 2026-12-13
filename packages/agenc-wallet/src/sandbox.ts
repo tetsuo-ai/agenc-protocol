@@ -1,3 +1,4 @@
+import { USDC } from "./token.js";
 import { operationTransport } from "./operation-transport.js";
 import type { AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
@@ -25,6 +26,7 @@ import {
   createTransactionMessage,
   generateKeyPairSigner,
   getCompiledTransactionMessageDecoder,
+  getCompiledTransactionMessageEncoder,
   getBase58Decoder,
   getTransactionEncoder,
   lamports,
@@ -84,6 +86,7 @@ import {
 } from "./chain.js";
 import { contestEvents } from "./contest-history.js";
 import { scopedSendTransport, transportSignal } from "./transport-scope.js";
+import { instructionKind } from "./sent-records.js";
 import { WalletError } from "./errors.js";
 import { prepareOutbox, publishingOutbox } from "./outbox.js";
 import { sendDisputeTurnDown, sendFrozenRuling } from "./market.js";
@@ -94,6 +97,8 @@ import {
   buildJobSpec,
   decodeResultPointer,
   digestFromPointer,
+  inPublishedForm,
+  normalizeJobSpecText,
   sha256Hex,
   type ApprovalPayment,
   type CatalogRow,
@@ -155,6 +160,8 @@ export interface OpenJob {
    * turn-down always counts on the provider's record.
    */
   turnDown(): Promise<void>;
+  /** The house buyer sends the delivery back for changes: the provider delivers again. */
+  requestChanges(): Promise<void>;
   /** True once someone has delivered and the job waits for approval. */
   delivered(): Promise<boolean>;
 }
@@ -284,6 +291,8 @@ interface HouseProvider {
 }
 
 export interface StartSandboxOptions {
+  /** Optional local SBF fixture for integration tests. */
+  programPath?: string;
   /** Keep the sandbox clock in step with the real clock. Default true. */
   followWallClock?: boolean;
   /** Folder for the house providers' ledgers. Default a fresh temp folder. */
@@ -308,6 +317,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   // The sandbox clock starts at the real time either way: the worker runtime
   // compares on-chain deadlines with the machine's clock, as it would live.
   const market = await testing.startLocalMarketplace({
+    ...(options.programPath && { programPath: options.programPath }),
     unixTimestamp: BigInt(Math.floor(Date.now() / 1000)),
   });
   const svm = market.svm;
@@ -405,7 +415,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   // The agent each settled job paid, and the log of the transaction that
   // settled it: the history the live network keeps and litesvm does not.
   const escrowHistory = new Map<Address, {signature: string; logs: readonly string[]}[]>();
-  const frozenReceipts = new Map<Address, { worker: Address; operator?: Address; logs: readonly string[] }>();
+  const frozenReceipts = new Map<Address, { worker: Address; mint?:Address; operator?: Address; logs: readonly string[] }>();
   const settlements = new Map<Address, Settlement>();
   const submissions = new Map<Address, ReviewedDelivery>();
   const reviewEntries = new Map<Address, ReviewAnchor[]>();
@@ -439,7 +449,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   const transport: Transport = {
     ...base,
     getLatestBlockhash: () => base.getLatestBlockhash(),
-    async sendAndConfirm(signedTx) {
+    async sendAndConfirm(signedTx, beforeSend) {
       const signal = transportSignal();
       signal?.throwIfAborted();
       syncClock();
@@ -447,6 +457,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       const payer = message.staticAccounts[0]!;
       const balances = new Map(message.staticAccounts.map(address => [address, BigInt(svm.getBalance(address) ?? 0)]));
       const before = balances.get(payer)!;
+      beforeSend?.();
       const result = await base.sendAndConfirm(signedTx).catch(error => {
         const signature = getSignatureFromTransaction(signedTx);
         const fee = before - BigInt(svm.getBalance(payer) ?? 0);
@@ -471,6 +482,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         const delta = BigInt(svm.getBalance(address) ?? 0n) - balances.get(address)!;
         return delta ? [{ address, lamports: delta.toString() }] : [];
       });
+      const step = instructionKind(("instructions" in message ? message.instructions : [])
+        .map(ix => ({ programId: message.staticAccounts[ix.programAddressIndex], data: ix.data })));
       for (const change of changes) {
         const transfers = ("instructions" in message ? message.instructions : []).filter(ix => message.staticAccounts[ix.programAddressIndex] === SYSTEM_PROGRAM_ADDRESS &&
           ix.data?.length === 12 && Buffer.from(ix.data).readUInt32LE() === 2 && message.staticAccounts[ix.accountIndices?.[1] ?? -1] === change.address);
@@ -479,7 +492,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
           message.staticAccounts[transfer.accountIndices![0]!] : null;
         moneyChanges.unshift({ signature: result.signature, account: change.address, delta: change.lamports,
           payerFee: change.address === payer ? String(BASE_FEE_LAMPORTS * BigInt(Object.keys(signedTx.signatures).length)) : "0",
-          at: Date.now(), failed: false, externalSender: sender ?? null });
+          at: Date.now(), failed: false, externalSender: sender ?? null, ...(step && change.address === payer && { step }) });
       }
       try {
         for (const account of message.staticAccounts) {
@@ -568,13 +581,14 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   const inFlight = new Set<string>();
   const sending = operationTransport(scopedSendTransport({
     ...decorated,
-    async sendAndConfirm(tx) {
+    async sendAndConfirm(tx, beforeSend) {
       const signature = getSignatureFromTransaction(tx);
       inFlight.add(signature);
-      try { return await decorated.sendAndConfirm(tx); }
+      try { beforeSend?.(); return await decorated.sendAndConfirm(tx, beforeSend); }
       finally { inFlight.delete(signature); }
     },
   }));
+  const workOutcome: NonNullable<Chain["automaticClaimOutcome"]> = async ({ signature }) => landedListingSends.has(signature) ? "landed" : failedWorkSends.has(signature) ? "failed" : inFlight.has(signature) ? "pending" : "expired";
   const chain: Chain = {
     network: "sandbox",
     operationBlockhashValid: async hash => hash === svm.latestBlockhash(),
@@ -603,12 +617,17 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         getCompiledTransactionMessageDecoder().decode(saved.messageBytes).lifetimeToken !== svm.latestBlockhash();
     },
     listingSendSettled: async () => true,
-    workOutcome: async ({ signature }) => landedListingSends.has(signature) ? "landed" : failedWorkSends.has(signature) ? "failed" : inFlight.has(signature) ? "pending" : "expired",
+    workOutcome,
+    automaticClaimOutcome: workOutcome,
     async balanceAfter(tx, payer) {
       syncClock();
+      // As an RPC node does with replaceRecentBlockhash: the simulation runs on the newest blockhash, whatever the
+      // transaction carries (0.1.24: a reservation is checked before the blockhash is read, on a placeholder one).
+      const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+      const current = { ...tx, messageBytes: getCompiledTransactionMessageEncoder().encode({ ...message, lifetimeToken: svm.latestBlockhash() }) };
       svm.withSigverify(false);
       try {
-        const result = svm.simulateTransaction(tx);
+        const result = svm.simulateTransaction(current as typeof tx);
         return "postAccounts" in result ? BigInt(result.postAccounts().find(a => a.address === payer)?.lamports ?? 0) : null;
       } finally { svm.withSigverify(true); }
     },
@@ -626,7 +645,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       } finally { svm.withSigverify(true); }
     },
     clientFor: (signer) => createMarketplaceClient({ transport: sending, signer }),
-    sendSigned: (transaction) => sendThroughTransport(sending, transaction),
+    sendSigned: (transaction) => sendThroughTransport(sending, transaction, decorated),
     readAccount: async (account) => readInfo(account)?.data ?? null,
     readRawAccount: async (account) => {
       const info = readInfo(account);
@@ -678,7 +697,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       const logs = exit?.logs ?? settledLogs.get(task);
       if (settlement === undefined || logs === undefined) return null;
       const { worker, operator } = settlement;
-      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task));
+      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task), settlement.mint);
       if (facts === null || options?.listing !== true) return facts;
       return { ...facts, listing: hiredListingFromLogs(hireLogs.get(task) ?? [], task, creator, worker) };
     },
@@ -786,7 +805,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         if (info === null) continue;
         const account = getServiceListingDecoder().decode(info.data);
         const state = SERVICE_STATES[Number(account.state)];
-        if (state !== (filters?.state ?? "active") || account.priceMint.__option === "Some") continue;
+        if (state !== (filters?.state ?? "active") || (account.priceMint.__option === "Some" && account.priceMint.value !== USDC)) continue;
         if (state === "active" && account.maxOpenJobs > 0 && account.openJobs >= account.maxOpenJobs) continue;
         // Like the real catalog, only a service that passed the check is shown.
         const [approval] = await findListingModerationPda({
@@ -815,6 +834,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
           // The practice marketplace keeps the words itself; nothing is fetched.
           details: "ready",
           priceLamports: account.price,
+          ...(account.priceMint.__option === "Some" && {mint:account.priceMint.value}),
           // What a buyer is shown of a service's record is read from the
           // chain and weighed by money (records.ts). The listing's own
           // counters are not: its hire count includes hires never paid for.
@@ -854,7 +874,10 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       return `agenc://job-spec/sha256/${hash.hex}`;
     },
     async publishJobSpec(input) {
-      const spec = buildJobSpec(input);
+      // Practice keeps its compact envelope but publishes the same text as the hosted kit, and, as the hosted
+      // check does, refuses text the kit would publish other than the quote showed it.
+      if (!inPublishedForm(input)) throw new WalletError("NOT_AVAILABLE", "The published brief differs from the quote. Request a new quote.");
+      const spec = buildJobSpec(input, normalizeJobSpecText);
       const hash = await values.canonicalJobSpecHash(spec);
       jobSpecs.set(hash.hex, envelopeBytes(spec, hash.hex));
       return { spec, hashHex: hash.hex, uri: `agenc://job-spec/sha256/${hash.hex}` };
@@ -935,10 +958,17 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         payerSigner,
       );
     },
-    async fetchResult({ proofHashHex, resultData }) {
+    async probeDelivery({ proofHashHex, resultData }) {
       const pointed = digestFromPointer(decodeResultPointer(resultData));
-      if (pointed !== null && pointed !== proofHashHex) return null;
-      const bytes = deliveries.get(proofHashHex);
+      const bytes = pointed !== null && pointed !== proofHashHex ? undefined : deliveries.get(proofHashHex);
+      return bytes === undefined
+        ? { state: "unreadable" as const, reason: "nothing was published for this delivery" }
+        : { state: "readable" as const, reason: "the delivery was read" };
+    },
+    async fetchResult({ proofHashHex, resultData, onMiss }) {
+      const pointed = digestFromPointer(decodeResultPointer(resultData));
+      const bytes = pointed !== null && pointed !== proofHashHex ? undefined : deliveries.get(proofHashHex);
+      if (bytes === undefined) onMiss?.("unpublished");
       return bytes === undefined
         ? null
         : { bytes, uri: null };
@@ -948,8 +978,10 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     },
     // Practice deliveries and their files never leave this process.
     fileLinkPrefix: "agenc://artifact/sha256/",
-    async fetchFile(sha256Hex) {
-      return deliveries.get(sha256Hex) ?? null;
+    async fetchFile(sha256Hex, onMiss) {
+      const bytes = deliveries.get(sha256Hex);
+      if (bytes === undefined) onMiss?.("unpublished");
+      return bytes ?? null;
     },
     resolveAgencUri,
     async postChangeRequest(envelope) {
@@ -1255,6 +1287,17 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
           const record = await facade.missingRecordCost(async key => chain.readRawAccount(key), size => chain.getMinimumBalanceForRentExemption(size),
             { creator: buyer.address, workerAgent: claim.worker });
           await sendRejectAndFreeze(chain, buyer, task, claim.worker, reason, undefined, await practiceDelivery(claim.worker), record.lamports);
+        },
+        async requestChanges() {
+          const { sendChangesRequest } = await import("./market.js");
+          const { getTaskClaimDecoder, getTaskClaimDiscriminatorBytes } = await import("@tetsuo-ai/marketplace-sdk");
+          const claims = await gpa.getProgramAccounts({
+            filters: [{ memcmp: { offset: 0, bytes: Uint8Array.from(getTaskClaimDiscriminatorBytes()) } }],
+          });
+          const claim = claims.map((entry) => getTaskClaimDecoder().decode(entry.data)).find((entry) => entry.task === task);
+          if (claim === undefined) throw new Error("nobody has taken the sandbox job");
+          const reason = (await values.sha256(`house buyer asked for changes on ${task}`)) as Uint8Array;
+          await sendChangesRequest(chain, buyer, task, claim.worker, reason, await practiceDelivery(claim.worker));
         },
       };
     },

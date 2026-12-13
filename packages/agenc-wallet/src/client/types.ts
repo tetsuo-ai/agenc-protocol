@@ -16,6 +16,10 @@ export type Lamports = string;
  * SOL price is available; show the SOL figure then.
  */
 export interface Money {
+  /** Missing fields are native SOL in older journals. The lamports field mirrors units for legacy IPC. */
+  mint?: string | null;
+  decimals?: number;
+  units?: string;
   /** Exact dollars at the saved quote rate when the amount includes a fraction of a cent. */
   quotedUsd?: string;
   lamports: Lamports;
@@ -197,6 +201,10 @@ export interface AgentView {
   address: string;
   /** What the agent can still spend. */
   balance: Money;
+  usdcBalance?: Money | null;
+  usdcHeld?: Money;
+  usdcSpent?: Money;
+  usdcEarned?: Money;
   /**
    * False when the agent's balance has never been read: the network could
    * not be reached and no earlier figure is kept, so `balance` says 0
@@ -216,7 +224,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2"] as const);
 
 export interface WalletOverview {
   /**
@@ -231,6 +239,7 @@ export interface WalletOverview {
    * Clients may ignore this field and any capability they do not recognize.
    */
   capabilities: string[];
+  usdcEnabled?: boolean;
   network: WalletNetwork;
   /**
    * The main balance. Money is added here and handed out to agents. `spent`
@@ -240,6 +249,10 @@ export interface WalletOverview {
   main: {
     address: string;
     balance: Money;
+  usdcBalance?: Money | null;
+  usdcHeld?: Money;
+  usdcSpent?: Money;
+  usdcEarned?: Money;
     /** False when the main balance has never been read; see `AgentView.balanceKnown`. */
     balanceKnown: boolean;
     spent: Money;
@@ -431,6 +444,21 @@ export interface JobResult {
   files: DeliveryFile[];
 }
 
+/**
+ * Why a delivery a provider recorded cannot be read: "unpublished" when no place deliveries are read from has it (a
+ * provider that recorded only its fingerprint, or kept the delivery somewhere else), "unreachable" when that place
+ * could not be reached just now (the wallet looks again by itself), "mismatch" when what came back is not what the
+ * provider recorded.
+ */
+export type DeliveryUnread = "unpublished" | "unreachable" | "mismatch";
+
+/** What a buyer reads about a delivery that cannot be shown (0.1.23: outside workers' deliveries showed only a fingerprint). */
+export const DELIVERY_UNREAD_WORDS: Readonly<Record<DeliveryUnread, string>> = Object.freeze({
+  unpublished: "The provider did not publish this delivery where Market can read it, so it cannot be shown here.",
+  unreachable: "The delivery could not be fetched right now. Market tries again by itself.",
+  mismatch: "What was found for this delivery is not what the provider recorded, so it is not shown.",
+});
+
 export interface JobView {
   parties?: import("./business.js").JobParties;
   contestEntries?: ContestEntry[];
@@ -469,12 +497,54 @@ export interface JobView {
   status: JobStatus;
   /** One plain sentence describing `status`. */
   statusText: string;
+  /**
+   * A working job the owner chose: the step they said yes to (take the job,
+   * submit its room result, give it back), signed once and not yet confirmed
+   * by the network. `statusText` says so, and nothing else is offered for the
+   * job until the network does (0.1.23). A take says so from the moment its
+   * claim is written ahead, before it is signed: only a confirmed claim is a
+   * job taken. Absent otherwise.
+   */
+  sending?: WorkAction;
+  /**
+   * A working job the owner chose whose room result is ready and waits for
+   * their Submit, with no step under way: also while its Submit card is being
+   * quoted again (0.1.23). Absent otherwise.
+   */
+  resultReady?: true;
+  /** Buyer notice about a required delivery file. */
+  requiredFileNotice?: string;
   createdAt: number;
   updatedAt: number;
   task: string | null;
   listing: string | null;
   provider: string | null;
   result: JobResult | null;
+  /**
+   * Why the delivery the provider recorded cannot be read here, while `result` is null (`DELIVERY_UNREAD_WORDS`).
+   * Absent when there is no delivery, when it was read, and while it has not been looked for yet.
+   */
+  deliveryUnread?: DeliveryUnread;
+  /**
+   * What the wallet's looks at a delivery found (0.1.29): "unreadable" when the last look got a definite no (nothing
+   * there, empty, or not its fingerprint), "unknown" when it could not be asked, "readable" when it was read. Absent
+   * until it was looked at, and for a delivery that is not waiting for its buyer.
+   */
+  deliveryRead?: {
+    state: "readable" | "unreadable" | "unknown";
+    checkedAt: number;
+    /** Whether the wallet can turn this delivery down by itself near its review time. */
+    autoTurnDown: boolean;
+    /** The turn-down would exceed the paying agent's daily limit. */
+    waitingForOwner?: true;
+    /**
+     * The setting is on but the review time is too short for the turn-down to open first: if the delivery still
+     * cannot be read, the wallet asks for changes before the time ends. `autoTurnDown` is false then.
+     */
+    asksChanges?: true;
+    /** The wallet turned this delivery down by itself. */
+    turnedDown?: boolean;
+  };
   /** When a delivered job pays out by itself if nobody reviews it. */
   autoApproveAt: number | null;
   /** When a job nobody has started is refunded by itself. */
@@ -550,6 +620,8 @@ export interface ContestEntry {
   hash: string;
   dataHex: string;
   files?: DeliveryFile[];
+  /** Required file names that are absent from this entry or could not be verified. */
+  missingRequiredFiles?: string[];
   textTruncated?: boolean;
   submittedAt: number;
   status: "submitted" | "rejected" | "winner" | "released" | "closed";
@@ -619,9 +691,15 @@ export interface ApprovalView {
   contestOverBudget?: boolean;
   contestOverage?: string;
   contestCosts?: { entryDeposit: Money; entryRent: Money; firstWorkerRecord: Money; registrationRent: Money; registrationStake: Money };
+  /** Maximum two-signature moderation fee included in networkFees. */
+  moderationFee?: Money;
+  /** Priority portion of the five reserved network fees. */
+  maximumPriorityFees?: Money;
   networkFees?: Money;
   retainedRent?: Money;
   cancellationRent?: Money;
+  /** Part of `retainedRent`: the payer's marketplace record, paid on its first job only. */
+  firstRecordRent?: Money;
   /** Maximum marketplace share at settlement, included in the price. */
   marketFee?: { bps: number; amount: Money };
   refundableDeposit?: Money;
@@ -765,4 +843,20 @@ export interface WorkerQuote {
   expiresAt: number;
   charge: Money;
   dailyRemaining: Money;
+  /**
+   * The last signed try of this same step for this job did not go through
+   * (0.1.23): "not_landed" when it never reached the network (nothing was
+   * sent or spent), "failed" when the network refused it (only its fee was
+   * spent). Absent otherwise.
+   */
+  lastTry?: "not_landed" | "failed";
+}
+
+const unreadableBefore = new Intl.DateTimeFormat("en-US", {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+
+/** What the person is told when a delivery cannot be read (job card, chat, notification, activity). `deadlineMs` ends its review time. */
+export function unreadableDeliveryWords(deadlineMs: number): string {
+  return `This delivery can't be read. Turn it down before ${unreadableBefore.format(deadlineMs)} or it is paid automatically.`;
 }

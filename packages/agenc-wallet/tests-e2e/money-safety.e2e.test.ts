@@ -27,12 +27,12 @@ afterEach(async () => {
 async function view(id: string) {
   return (await world!.wallet.overview()).agents.find((a) => a.id === id)!;
 }
-async function live(id: string) {
+async function live(id: string, timeoutMs = 15_000) {
   return eventually(async () => {
     await world!.wallet.tick();
     const a = await view(id);
     return a.earn.offer?.status === "live" ? a : null;
-  }, 15_000);
+  }, timeoutMs);
 }
 function charges(id: string) {
   return JSON.parse(readFileSync(path.join(world!.dataDir, "state.json"), "utf8")).agents[id].refills as {
@@ -317,7 +317,20 @@ describe("selling money safety", () => {
   }, 30_000);
 
   it("takes a cheap own service hire while refusing an equally cheap open job", async () => {
-    world = await startWorld({ earn: EARN });
+    let attempts = 0;
+    // The budgets here (the executor's 10 s, the 15 s and 20 s waits, the 30 s test) were wall-clock windows around a
+    // node child process and a full earn round trip: under a full suite run each can run out while nothing is wrong.
+    // Nothing in this test measures time, so each is 4 times larger. The claim hook's 600 ms stays: it is the point.
+    const slowEarn = { ...EARN, executor: { ...EARN.executor, timeoutMs: 40_000 } };
+    world = await startWorld({ earn: slowEarn, chain: base => ({ ...base, clientFor(signer) {
+      const client = base.clientFor(signer);
+      return Object.create(client, { claimTaskWithJobSpec: { value: async (...args: Parameters<typeof client.claimTaskWithJobSpec>) => {
+        attempts++;
+        // Let a routine listing refresh fire with this admitted claim still in flight.
+        await new Promise(resolve => setTimeout(resolve, 600));
+        return client.claimTaskWithJobSpec(...args);
+      } } }) as typeof client;
+    } }) });
     const { wallet, sandbox } = world;
     const seller = await wallet.createAgent();
     const buyer = await wallet.createAgent();
@@ -325,7 +338,7 @@ describe("selling money safety", () => {
     await wallet.approveEarnFunding((await wallet.quoteEarn(seller.id, small)).quoteId);
     await wallet.setOffer(seller.id, small);
     await wallet.setEarn(seller.id, true, 100);
-    const ready = await live(seller.id);
+    const ready = await live(seller.id, 60_000);
     const open = await sandbox.postOpenJob({
       title: "Cheap open work",
       instructions: "Write one line.",
@@ -341,9 +354,10 @@ describe("selling money safety", () => {
       listing: ready.earn.offer!.listing!,
       request: "Write a line.",
     });
-    await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered");
+    await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered", 80_000);
     expect(await open.delivered()).toBe(false);
-  }, 30_000);
+    expect(attempts).toBe(1);
+  }, 120_000);
 
   it("fails closed when pricing is missing at startup and recovers on a fresh quote", async () => {
     let rate: number | null = null;

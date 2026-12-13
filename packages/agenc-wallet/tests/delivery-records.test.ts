@@ -11,15 +11,19 @@ import { serveWallet } from "../src/server.js";
 import type { Chain } from "../src/chain.js";
 import { EarnHost } from "../src/earn.js";
 import type { JobOnChain } from "../src/market.js";
+import { PollPolicy } from "../src/poll-policy.js";
+import { RpcBusyError } from "../src/rpc-limit.js";
+import { WalletError } from "../src/errors.js";
 import { fixedPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
 import { MAX_WORK_RECORD_CACHE_BYTES, StateStore, type JobRecord } from "../src/store.js";
 import { AgencWallet, type WalletConfig } from "../src/wallet.js";
 
-const mocks = vi.hoisted(() => ({ inspect: vi.fn(), tidy: vi.fn(async () => null) }));
+const mocks = vi.hoisted(() => ({ inspect: vi.fn(), turnDown: vi.fn(), tidy: vi.fn(async () => null) }));
 vi.mock("../src/market.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/market.js")>(),
   inspectJob: mocks.inspect,
+  inspectTurnDown: mocks.turnDown,
   sendTidy: mocks.tidy,
 }));
 const NOW = 1_800_000_000_000;
@@ -34,6 +38,7 @@ afterEach(async () => {
   for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
   vi.restoreAllMocks();
   mocks.inspect.mockReset();
+  mocks.turnDown.mockReset();
   mocks.tidy.mockClear();
 });
 
@@ -54,7 +59,7 @@ function job(patch: Partial<JobRecord> = {}): JobRecord {
 function chainJob(status: JobOnChain["status"] = "pending_validation"): JobOnChain {
   return {
     status, deadline: 0, rewardLamports: 2000000n, workers: 1, completions: 1,
-    activated: true, turnDown: null, closed: false,
+    turnDown: null, closed: false,
     submission: { address: TASK as never, status: status === "completed" ? 2 : 1, proofHashHex: HASH,
       resultData: new TextEncoder().encode("artifact pointer"), reviewDeadlineAt: NOW / 1000 + 86400, submissionCount: 1 },
   };
@@ -114,6 +119,95 @@ function seedWork(dataDir: string, agentId: string, count = 1) {
   saveState(path.join(dataDir, "earn", agentId), state);
 }
 
+const requiredSpec = { acceptance: ["Agreed outputs v1: at least one file; required files: report.txt"] };
+
+describe("required file polling", () => {
+  it("respects a wrapped RPC retry time and the transport pause even without a daily hold", async () => {
+    const f = await fixture([job({ jobSpec: requiredSpec })]);
+    let paused = false;
+    Object.defineProperty(f.chain, "rpcPaused", { get: () => paused });
+    const error = new WalletError("NETWORK", "Offline", { cause: new RpcBusyError(NOW + 90_000) });
+    mocks.inspect.mockRejectedValueOnce(error);
+    await f.wallet.tick();
+    f.clock.now += 89_999;
+    await f.wallet.tick();
+    expect(mocks.inspect).toHaveBeenCalledTimes(1);
+    paused = true;
+    f.clock.now++;
+    await f.wallet.tick();
+    expect(mocks.inspect).toHaveBeenCalledTimes(1);
+    paused = false;
+    await f.wallet.tick();
+    expect(mocks.inspect).toHaveBeenCalledTimes(2);
+  });
+
+  it("backs off a failing job through ten minutes and logs its failure and recovery once", async () => {
+    const good = getAddressDecoder().decode(new Uint8Array(32).fill(2));
+    const f = await fixture([job({ jobSpec: requiredSpec }), job({ id: "other", task: good })]);
+    const failed = [new WalletError("NETWORK", "Offline", { cause: new RpcBusyError(NOW + 10_000) }),
+      new Error("429"), new Error("503"), new Error("timeout"), new Error("unreachable")];
+    let attempts = 0, healthy = 0, restored = false;
+    const { wallet } = f;
+    mocks.inspect.mockImplementation(async (_chain, task) => {
+      if (task === good) { healthy++; return chainJob(); }
+      attempts++;
+      if (!restored) throw failed[(attempts - 1) % failed.length];
+      return { ...chainJob(), status: "open", workers: 0, submission: null };
+    });
+    await wallet.tick();
+    for (const [index, seconds] of [10, 20, 40, 80, 160, 320, 600, 600].entries()) {
+      f.clock.now += seconds * 1000 - 1;
+      await wallet.tick();
+      expect(attempts).toBe(index + 1);
+      f.clock.now++;
+      if (index === 7) restored = true;
+      await wallet.tick();
+      expect(attempts).toBe(index + 2);
+    }
+    expect(healthy).toBe(17);
+    const lines = f.log.mock.calls.map(([line]) => String(line)).filter(line => line.includes("job job_test"));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("RpcBusyError");
+    expect(lines[1]).toContain("8 failed attempts");
+  });
+
+  it("caches a verdict by claim and round across restart, including an identical resubmission", async () => {
+    const file = Buffer.from("Report");
+    const sha = createHash("sha256").update(file).digest("hex");
+    const body = Buffer.from(`Report.\n\n---\nFiles with this delivery:\n1. report.txt (text/plain, 6 bytes)\n   agenc://artifact/sha256/${sha}\n`);
+    const seen = { ...chainJob(), claimGeneration: "1" };
+    seen.submission!.proofHashHex = createHash("sha256").update(body).digest("hex");
+    const f = await fixture([job({ jobSpec: requiredSpec })]);
+    mocks.inspect.mockResolvedValue(seen);
+    f.fetchResult.mockResolvedValue({ bytes: body, uri: URI });
+    const read = vi.fn(async () => file);
+    f.config.services.fetchFile = read;
+    const polls = new PollPolicy(() => f.clock.now);
+    f.config.polls = polls;
+    const wallet = await f.reopen();
+    polls.noteRefusal(6 * 3_600_000);
+    await wallet.tick();
+    polls.noteAnswer(f.clock.now + 1);
+    await wallet.tick();
+    expect(read).not.toHaveBeenCalled();
+    f.clock.now += 6 * 3_600_000;
+    await wallet.tick();
+    await wallet.tick();
+    expect(read).toHaveBeenCalledTimes(1);
+    const reopened = await f.reopen();
+    await reopened.tick();
+    expect(read).toHaveBeenCalledTimes(1);
+    seen.submission!.submissionCount++;
+    await reopened.tick();
+    await reopened.tick();
+    expect(read).toHaveBeenCalledTimes(2);
+    seen.claimGeneration = "2";
+    await reopened.tick();
+    await reopened.tick();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("delivery recovery", () => {
   it.each(["throw", "missing", "empty"])("retries a %s download and persists only the successful result", async (failure) => {
     const f = await fixture();
@@ -152,7 +246,122 @@ describe("delivery recovery", () => {
     mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
     f.chain.findSettledDelivery = vi.fn(async () => ({ worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) }));
     expect(await f.wallet.getJob("job_test", true)).toMatchObject({ status: "paid", result: { text: "Complete work.", uri: URI, verified: true } });
-    expect(f.chain.findSettledDelivery).toHaveBeenCalledWith(TASK, f.wallet.mainAddress);
+    expect(f.chain.findSettledDelivery).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, undefined);
+  });
+
+  it("spaces paid history misses across passes and restarts, then recovers before cleanup", async () => {
+    const f = await fixture([job({ rating: 5, signatures: { accept: "settled" } })]);
+    mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
+    const lookup = vi.fn<NonNullable<Chain["findSettledDelivery"]>>()
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) });
+    f.chain.findSettledDelivery = lookup;
+    await f.wallet.tick();
+    await f.wallet.tick();
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, "settled");
+    const wallet = await f.reopen();
+    for (const [index, minutes] of [5, 10, 20].entries()) {
+      f.clock.now += minutes * 60_000 - 1;
+      await wallet.tick();
+      expect(lookup).toHaveBeenCalledTimes(index + 1);
+      expect(mocks.tidy).not.toHaveBeenCalled();
+      f.clock.now++;
+      await wallet.tick();
+    }
+    expect(lookup).toHaveBeenCalledTimes(4);
+    expect(mocks.tidy).toHaveBeenCalledTimes(1);
+    expect((await wallet.getJob("job_test", true)).result?.verified).toBe(true);
+    expect((await wallet.listActivity()).filter(row => row.text.includes("payment history"))).toHaveLength(1);
+  });
+
+  it.each(["timer", "receipt", "account", "history"])("keeps a ninth paid history miss at nine until reset (%s)", async source => {
+    const reset = Date.UTC(2027, 0, 16);
+    const start = reset - 120 * 60_000;
+    const due = source === "timer" ? reset - 5 * 60_000 : start;
+    const f = await fixture([job({ phase: "done", outcome: "paid", chainStatus: "completed", rating: 5,
+      paidDeliveryRetry: { tries: 9, at: due - 1280 * 60_000, nextAt: due } })]);
+    const polls = new PollPolicy(() => f.clock.now);
+    f.config.polls = polls;
+    f.clock.now = start;
+    const refuse = () => {
+      polls.noteRefusal(reset - f.clock.now);
+      throw new WalletError("NETWORK", "Daily RPC limit reached.");
+    };
+    const file = path.join(f.dataDir, "state.json");
+    if (source === "receipt") {
+      StateStore.open(file, start).update(state => {
+        state.reviewIntents = { job_test: {
+          payer: f.wallet.mainAddress, agentId: null, rate: null, quoteId: "review", action: "approve",
+          createdAt: NOW, hashes: [], confirmed: false, receipt: { signature: "paid", lastValidBlockHeight: "1" },
+        } };
+      });
+      f.chain.reviewSendOutcome = vi.fn(async () => refuse());
+    }
+    const wallet = await f.reopen();
+    mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
+    if (source === "account") mocks.inspect.mockImplementationOnce(async () => refuse());
+    const lookup = vi.fn(async () => {
+      if (f.clock.now < reset) return refuse();
+      return { worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) };
+    });
+    f.chain.findSettledDelivery = lookup;
+    if (source === "timer") {
+      polls.noteRefusal(reset - start);
+      f.clock.now = due - 60_000;
+      vi.useFakeTimers();
+      try {
+        wallet.start();
+        await wallet.tick();
+        f.clock.now = due;
+        await vi.advanceTimersByTimeAsync(60_000);
+      } finally { vi.useRealTimers(); }
+    } else await wallet.tick();
+    expect(polls.held()).toBe(true);
+    expect.soft(mocks.inspect).toHaveBeenCalledTimes(source === "account" || source === "history" ? 1 : 0);
+    expect.soft(lookup).toHaveBeenCalledTimes(source === "history" ? 1 : 0);
+    expect.soft(StateStore.open(file, due).state.jobs.job_test!.paidDeliveryRetry).toMatchObject({ tries: 9, nextAt: reset });
+    expect(mocks.tidy).not.toHaveBeenCalled();
+
+    // A restart forgets the in-memory hold. The saved retry must still wait until midnight.
+    delete f.config.polls;
+    const reopened = await f.reopen();
+    lookup.mockClear();
+    mocks.inspect.mockClear();
+    f.clock.now = reset - 1;
+    await reopened.tick();
+    expect(mocks.inspect).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    f.clock.now = reset;
+    await reopened.tick();
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(f.fetchResult).toHaveBeenCalledOnce();
+    expect(mocks.tidy).toHaveBeenCalledOnce();
+  });
+
+  it("retries a known paid pointer on its storage backoff but defers cleanup during a hold", async () => {
+    const f = await fixture([job({ phase: "done", outcome: "paid", chainStatus: "completed", rating: 5,
+      finalDeliveryChecked: true, deliveryPointer: { hash: HASH, dataBase64: Buffer.from(URI).toString("base64") } })]);
+    const polls = new PollPolicy(() => f.clock.now);
+    f.config.polls = polls;
+    const wallet = await f.reopen();
+    f.fetchResult.mockResolvedValueOnce(null);
+    await wallet.tick();
+    polls.noteRefusal(6 * 3_600_000);
+    f.clock.now += 29_999;
+    await wallet.tick();
+    expect(f.fetchResult).toHaveBeenCalledOnce();
+    f.clock.now++;
+    await wallet.tick();
+    expect(f.fetchResult).toHaveBeenCalledTimes(2);
+    expect(mocks.inspect).not.toHaveBeenCalled();
+    expect(mocks.tidy).not.toHaveBeenCalled();
+    f.clock.now = polls.heldUntil;
+    await wallet.tick();
+    expect(f.fetchResult).toHaveBeenCalledTimes(2);
+    expect(mocks.tidy).toHaveBeenCalledOnce();
   });
 
   it("serves full delivery text over the socket and keeps agent reads scoped", async () => {
@@ -256,10 +465,10 @@ describe("seller records", () => {
     seedWork(f.dataDir, f.agent.id);
     vi.spyOn(EarnHost.prototype, "tidyUp").mockResolvedValue();
     f.clock.now += 100000;
-    mocks.inspect.mockResolvedValue({ ...chainJob("reject_frozen"), turnDown: {
+    mocks.turnDown.mockResolvedValue({
       disputable: true, disputeUntil: NOW / 1000 + 86400, bondLamports: 10000000n,
       rulingUntil: null, disputeOpen: true, providerSuspended: false, expiryDue: null,
-    } });
+    });
     await f.wallet.tick();
     const id = `earn_${f.agent.id}_${TASK}`;
     expect(await f.wallet.getJob(id, true)).toMatchObject({ status: "in_review", updatedAt: f.clock.now });
@@ -308,7 +517,7 @@ describe("seller records", () => {
 });
 
 describe("bounded evidence and offline upgrades", () => {
-  it.each([50, 200])("serves %s large escaped multi-byte seller previews over the socket", async (count) => {
+  const servesLargePreviews = async (count: number) => {
     const f = await fixture([]);
     seedWork(f.dataDir, f.agent.id, count);
     const stateDir = path.join(f.dataDir, "earn", f.agent.id);
@@ -340,7 +549,11 @@ describe("bounded evidence and offline upgrades", () => {
       owner.close();
       await server.close();
     }
-  }, 30_000);
+  };
+  it("serves 50 large escaped multi-byte seller previews over the socket", () => servesLargePreviews(50), 30_000);
+  // The 200 case builds, saves, serves and reopens 200 records of about 54 KB of escaped text each: 7 s alone, and
+  // more than 30 s in a full suite run on a loaded machine. The test checks sizes and truncation, not time.
+  it("serves 200 large escaped multi-byte seller previews over the socket", () => servesLargePreviews(200), 180_000);
 
   it("bounds wallet work caches by bytes and count while retaining pending review metadata", async () => {
     const f = await fixture([]);

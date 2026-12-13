@@ -128,8 +128,10 @@ export function openBackgroundWallet(options: {
    * the socket's folder cannot be checked; this turns it on elsewhere.
    */
   requireServerProof?: boolean;
+  /** Reconnect to an open, authenticated service. Never send the startup secret. */
+  reconnectOnly?: boolean;
 }): Promise<OpenedBackgroundWallet> {
-  const requireProof = options.requireServerProof ?? process.platform === "win32";
+  const requireProof = options.reconnectOnly || (options.requireServerProof ?? process.platform === "win32");
   try {
     assertPrivateSocket(options.socketPath);
   } catch (error) {
@@ -187,6 +189,10 @@ export function openBackgroundWallet(options: {
         }
       }
       if (message.state === "locked") {
+        if (options.reconnectOnly) {
+          finish(new UnlockRefused("The earlier wallet is locked."));
+          return;
+        }
         const startup = options.startup();
         sentOwnerToken = startup.ownerToken;
         send({ type: "unlock", startup });
@@ -231,7 +237,11 @@ export function openBackgroundWallet(options: {
       while (newline !== -1 && !settled) {
         const line = buffered.slice(0, newline);
         buffered = buffered.slice(newline + 1);
-        onLine(line);
+        try {
+          onLine(line);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error("the background wallet reply could not be handled"));
+        }
         newline = buffered.indexOf("\n");
       }
     });

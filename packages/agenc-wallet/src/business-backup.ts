@@ -269,7 +269,10 @@ export function pauseRestoredBusiness(
 ) {
   delete state.setupQuotes;
   const agents = Object.values(state.agents);
-  for (const agent of agents) if (agent.scope) agent.scope = null;
+  for (const agent of agents) {
+    if (agent.earn) delete agent.earn.pendingEnable;
+    if (agent.scope) agent.scope = null;
+  }
   if (
     !(
       hasWork ||

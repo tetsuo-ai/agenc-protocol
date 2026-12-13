@@ -7,7 +7,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { address, type Address, type TransactionSigner } from "@solana/kit";
+import { address, type Address, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   DependencyType,
   findClaimPda,
@@ -15,6 +15,7 @@ import {
   getTaskClaimEncoder,
   getTaskEncoder,
   getTaskJobSpecEncoder,
+  RELEASE_CLAIM_DISCRIMINATOR,
   TaskStatus,
   TaskType,
   values,
@@ -38,8 +39,10 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
-import { SELLER_SETUP_EXIT } from "../src/executor.js";
+import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, SELLER_SETUP_EXIT } from "../src/executor.js";
+import { RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
+import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
 
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const CREATOR = address("7Y9dRMi8ZtyDjLdSpzUCsxDgHooZTfp3RyYs2eZWmL39");
@@ -92,12 +95,12 @@ function taskData(status: TaskStatus, overrides: Partial<TaskArgs> = {}): Uint8A
   );
 }
 
-function claimData(): Uint8Array {
+function claimData(claimedAt = 1_700_000_000n): Uint8Array {
   return new Uint8Array(
     getTaskClaimEncoder().encode({
       task: TASK,
       worker: WORKER,
-      claimedAt: 1_700_000_000n,
+      claimedAt,
       expiresAt: 4_000_000_000n,
       completedAt: 0n,
       proofHash: new Uint8Array(32),
@@ -173,6 +176,7 @@ async function heldJob(options: { task?: Uint8Array; inARow?: number } = {}) {
       executorTimeoutMs: 30_000,
       pollIntervalMs: 15_000,
     },
+    clusterTime: async () => 1_800_000_000,
     client: {} as MarketplaceClient,
     signer: { address: WALLET } as TransactionSigner,
     gpa: { getProgramAccounts: async () => [] } as ProgramAccountsTransport,
@@ -264,6 +268,16 @@ describe("a job whose work keeps failing", () => {
     expect(again).toMatchObject({ status: "skipped", reason: "already-given-up" });
   });
 
+  it("returns an expired chosen claim to its owner in the journal", async () => {
+    const { stateDir, ctx, runs } = await heldJob({ task: taskData(TaskStatus.InProgress, { deadline: 1000n }) });
+    const state = loadState(stateDir);
+    state.openClaim!.chosen = true;
+    saveState(stateDir, state);
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+    expect(loadState(stateDir).openClaim?.ownerDecision).toBe(true);
+    expect(runs()).toBe(0);
+  });
+
   it("is given up at once when the time to deliver has run out", async () => {
     const { stateDir, ctx, runs } = await heldJob({
       task: taskData(TaskStatus.InProgress, { deadline: 1_000n }),
@@ -308,6 +322,78 @@ describe("a job the seller's AI model cannot run (its key was refused)", () => {
 
     for (let poll = 0; poll < 3; poll += 1) await resumeOpenClaim(ctx, agent);
     expect(runs()).toBe(1);
+  });
+});
+
+/**
+ * 0.1.22 B2: a job the person chose (a chat's Take card) whose program exited 78 kept its claim and read
+ * "working" while its free first hour ran out. It is given back by the same rule as a job the worker took itself.
+ */
+describe("a chosen job the seller's AI model cannot run", () => {
+  async function chosenJob(options: { claimedAgo: number; taskType?: TaskType; send?: () => Promise<{ signature: string }> }) {
+    const held = await heldJob(options.taskType === undefined ? {} : { task: taskData(TaskStatus.InProgress, { taskType: options.taskType }) });
+    const state = loadState(held.stateDir);
+    state.openClaim = { ...state.openClaim!, chosen: true };
+    saveState(held.stateDir, state);
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    held.accounts.set(claimPda, claimData(BigInt(1_800_000_000 - options.claimedAgo)));
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => options.send ? options.send() : { signature: "release-sig" });
+    held.ctx.client = { send } as unknown as MarketplaceClient;
+    held.ctx.withChosenRoom = (work) => work(new AbortController().signal);
+    held.ctx.checkChosenRoom = async () => {};
+    held.ctx.config.executor = [process.execPath, "-e", `process.stderr.write("kimi error: provider credits or billing quota exhausted"); process.exit(${SELLER_SETUP_EXIT})`, "{prompt}"];
+    return { ...held, send };
+  }
+
+  it("is given back at once within the claim's first hour, the deposit back, and says why", async () => {
+    const { stateDir, events, runs, send, ctx } = await chosenJob({ claimedAgo: 600 });
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    expect(runs()).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    const sent = send.mock.calls[0]![0];
+    expect(sent.some((ix) => [...(ix.data ?? []).slice(0, 8)].join() === [...RELEASE_CLAIM_DISCRIMINATOR].join())).toBe(true);
+    const state = loadState(stateDir);
+    expect(state.openClaim).toBeNull();
+    expect(state.failedJobs).toEqual([expect.objectContaining({
+      task: TASK, chosen: true, cause: "attempts", attempts: 1, claimReleased: true,
+      reason: `${SELLER_SETUP_FAILURE}; the claim was given back and the deposit came back`,
+    })]);
+    expect(events.find((event) => event.event === "claim.released")).toMatchObject({ task: TASK, depositBack: true, signature: "release-sig" });
+    expect(events.find((event) => event.event === "task.given-up")).toMatchObject({ task: TASK, cause: "attempts" });
+    expect(events.some((event) => event.event === "task.owner-decision")).toBe(false);
+    for (let poll = 0; poll < 3; poll += 1) await resumeOpenClaim(ctx, agent);
+    expect(runs()).toBe(1);
+  });
+
+  it("keeps the claim for its owner past the first hour, sends nothing and never runs it again", async () => {
+    // Claimed an hour and 1 minute ago: the release margin is gone, a release would pay the deposit to the buyer.
+    const { stateDir, events, runs, send, ctx } = await chosenJob({ claimedAgo: Number(values.CLAIM_RELEASE_GRACE_SECS) - RELEASE_LANDING_MARGIN_SECS + 1 });
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    expect(send).not.toHaveBeenCalled();
+    const state = loadState(stateDir);
+    expect(state.failedJobs).toEqual([]);
+    expect(state.openClaim).toMatchObject({ task: TASK, chosen: true, ownerDecision: true, failures: 1,
+      lastFailure: `${SELLER_SETUP_FAILURE}; it is past the claim's first hour, so it was not given back` });
+    expect(events.find((event) => event.event === "task.owner-decision")).toMatchObject({
+      task: TASK, cause: "attempts", attempts: 1, reason: state.openClaim!.lastFailure });
+    for (let poll = 0; poll < 3; poll += 1) expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+    expect(runs()).toBe(1);
+  });
+
+  it("keeps the claim for its owner with why when giving it back fails", async () => {
+    const { stateDir, events, send, ctx } = await chosenJob({ claimedAgo: 600, send: async () => { throw new Error("connect ECONNREFUSED rpc.example"); } });
+    await resumeOpenClaim(ctx, agent);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(loadState(stateDir).openClaim).toMatchObject({ ownerDecision: true, lastFailure: `${SELLER_SETUP_FAILURE}; giving the claim back failed` });
+    expect(events.some((event) => event.event === "claim.release-failed")).toBe(true);
+  });
+
+  it("never gives a contest entry back early", async () => {
+    const { stateDir, send, ctx } = await chosenJob({ claimedAgo: 600, taskType: TaskType.Competitive });
+    await resumeOpenClaim(ctx, agent);
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir).openClaim).toMatchObject({ ownerDecision: true,
+      lastFailure: `${SELLER_SETUP_FAILURE}; a contest or bid claim cannot be given back early` });
   });
 });
 
@@ -707,5 +793,92 @@ describe("several jobs given up in a row", () => {
       reason: "paused-after-failed-jobs",
     });
     expect(clearWorkerPause(stateDir)).toBe(false);
+  });
+});
+
+// 0.1.21 (mainnet and practice 12-01): a chosen job's first room try ended at
+// once because Core refused its first model call before sending anything, and
+// every later try said "This job has no model budget remaining. Previous spend
+// is exhausted or unknown": the round's money was never given back. A try
+// whose room wrote down what it spent (here: nothing) runs again on the same
+// reservation, with the room told to continue it; one whose spend is unknown
+// still does not.
+describe("a Core room try that failed with its spend written down", () => {
+  async function budgetedJob(firstTry: "nothing-spent" | "missing-usage" | "legacy-receipt", exit = MODEL_ADMISSION_RETRY_EXIT) {
+    const held = await heldJob();
+    const { stateDir, ctx } = held;
+    const state = loadState(stateDir);
+    state.openClaim!.modelBudget = { totalCents: 10, remainingCents: 6 };
+    saveState(stateDir, state);
+    const spend = mkdtempSync(path.join(tmpdir(), "agenc-worker-model-spend-"));
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    enrollClaimBudget(spend, WALLET, claim);
+    pinClaim(path.join(spend, WALLET + "-" + claim), "core", 10);
+    const calls: { reservedCents: number | undefined; round: string | undefined; resumeRound: boolean | undefined }[] = [];
+    ctx.modelSpendDir = spend;
+    ctx.modelBudgetForTask = async () => 10;
+    ctx.executorForTask = async (_task, _address, reservedCents, _listing, _metadata, _request, _acceptance, _total, _expires, round, beforeLaunch, _earlier, resumeRound) => {
+      calls.push({ reservedCents, round, resumeRound });
+      beforeLaunch?.();
+      // What Desktop's room writes in the round's ledger: its counts and what Core spent.
+      const ledger = calls.length === 1
+        ? firstTry === "nothing-spent"
+          ? `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:0,calls:0}));` +
+            `fs.writeFileSync(${JSON.stringify(round + ".usage")}, JSON.stringify({reservedCents:6,costUsd:0,modelDispatchesAccounted:true}))`
+          : `fs.writeFileSync(${JSON.stringify(round + ".counts")}, JSON.stringify({tokens:900,calls:1}));` +
+            `fs.writeFileSync(${JSON.stringify(round + ".usage")}, JSON.stringify({reservedCents:6,costUsd:${firstTry === "legacy-receipt" ? 0.002 : null}}))`
+        : "";
+      const message = firstTry === "nothing-spent" ? "Core refused the first model call" : "Core did not report usage for a dispatched call";
+      const end = calls.length === 1
+        ? `process.stderr.write(${JSON.stringify(message)}); process.exit(${exit})`
+        : "process.stdout.write('A friendly line.')";
+      return [process.execPath, "-e", `const fs = require("node:fs"); ${ledger}; ${end}`, "{prompt}"];
+    };
+    return { ...held, calls, ledger: path.join(spend, WALLET + "-" + claim) };
+  }
+
+  it("runs again on the same reservation, and the room is told to continue it", async () => {
+    const { ctx, calls, runs, waitOut, ledger, events } = await budgetedJob("nothing-spent");
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({
+      status: "execution-failed", reason: expect.stringContaining(`exited with code ${MODEL_ADMISSION_RETRY_EXIT}`),
+    });
+    expect(runs()).toBe(1);
+    waitOut();
+    await resumeOpenClaim(ctx, agent);
+    expect(events.filter(event => event.event === "task.execution-failed").map(event => (event as { reason?: string }).reason))
+      .not.toContainEqual(expect.stringMatching(/no model budget remaining/));
+    expect(calls).toEqual([
+      { reservedCents: 6, round: path.join(ledger, "0"), resumeRound: false },
+      { reservedCents: 6, round: path.join(ledger, "0"), resumeRound: true },
+    ]);
+    // No second reservation: the try again holds what the first one was given.
+    expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
+    expect(existsSync(path.join(ledger, "1"))).toBe(false);
+  });
+
+  it("stops a chosen Core claim when its known receipt accompanies the no-fit exit", async () => {
+    const { ctx, stateDir, calls, events } = await budgetedJob("nothing-spent", MODEL_ALLOWANCE_EXHAUSTED_EXIT);
+    const state = loadState(stateDir);
+    ctx.checkChosenRoom = async () => {};
+    ctx.withChosenRoom = async execute => execute(new AbortController().signal);
+    state.openClaim!.chosen = true;
+    saveState(stateDir, state);
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({
+      status: "execution-failed", reason: expect.stringContaining(`exited with code ${MODEL_ALLOWANCE_EXHAUSTED_EXIT}`),
+    });
+    expect(loadState(stateDir).openClaim).toMatchObject({ ownerDecision: true, failures: 1 });
+    expect(calls).toHaveLength(1);
+    expect(events.some(event => event.event === "task.retry-scheduled")).toBe(false);
+  });
+
+  it.each(["missing-usage", "legacy-receipt"] as const)("blocks a same-round retry for %s with calls and tokens left", async firstTry => {
+    const { ctx, calls, waitOut, events } = await budgetedJob(firstTry, 1);
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    waitOut();
+    await resumeOpenClaim(ctx, agent);
+    expect(calls).toHaveLength(1);
+    expect(events.filter(event => event.event === "task.execution-failed").at(-1)).toMatchObject({
+      reason: expect.stringMatching(/no model budget remaining/),
+    });
   });
 });

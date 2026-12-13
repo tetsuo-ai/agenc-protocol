@@ -253,7 +253,7 @@ describe("a wallet backup", () => {
       }),
     ).rejects.toMatchObject({ code: "BUSY" });
     expect(readFileSync(path.join(target.dataDir, "vault.json"), "utf8")).toBe(vaultBefore);
-    expect(readdirSync(target.dataDir).filter((name) => name !== "service.lock").sort()).toEqual(before);
+    expect(readdirSync(target.dataDir).filter((name) => name !== "service.lock" && name !== "service-lock.sqlite").sort()).toEqual(before);
 
     // A link out of the wallet folder is not followed when a backup is made.
     const outside = mkdtempSync(path.join(tmpdir(), "agenc-wallet-outside-"));

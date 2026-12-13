@@ -26,6 +26,7 @@ import { CHILD_SHARE_PREFIX, childSharePayload } from "./client/child-hire.js";
 import type { ApprovalView, JobTerms } from "./client/types.js";
 import { WalletError } from "./errors.js";
 import { sellerProceeds } from "./seller-terms.js";
+import { normalizeJobSpecText } from "./job-spec-text.js";
 import type { MarketServices } from "./services.js";
 import { money } from "./views.js";
 
@@ -85,12 +86,14 @@ export function checkedChildPolicy(value: ChildHirePolicy): ChildHirePolicy {
   };
 }
 export function checkedChildRequest(value: ChildHireRequest): ChildHireRequest {
+  // The public brief as the marketplace will publish it: the card, the buyer's share grant and the supplier's
+  // published brief all carry exactly this text.
+  const brief = typeof value?.brief === "string" ? normalizeJobSpecText(value.brief) : "";
   if (
     !value ||
     Object.keys(value).some((k) => !["listing", "brief", "outputs", "privateCommitment"].includes(k)) ||
-    typeof value.brief !== "string" ||
-    !value.brief.trim() ||
-    value.brief.length > 4000 ||
+    !brief ||
+    brief.length > 4000 ||
     !Array.isArray(value.outputs) ||
     !value.outputs.length ||
     value.outputs.length > 6 ||
@@ -101,7 +104,7 @@ export function checkedChildRequest(value: ChildHireRequest): ChildHireRequest {
     refuseChild("Choose a service, public brief and required outputs.");
   return {
     listing: address(value.listing),
-    brief: value.brief.trim(),
+    brief,
     outputs: [...value.outputs],
     ...(value.privateCommitment && {
       privateCommitment: value.privateCommitment,

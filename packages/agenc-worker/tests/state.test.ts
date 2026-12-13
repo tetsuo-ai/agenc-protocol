@@ -580,3 +580,27 @@ describe("archived job evidence", () => {
     expect(() => readJobEvidence(stateDir, { jobEvidenceRef: "../../outside" })).toThrow();
   });
 });
+
+describe("a chosen step's saved bytes", () => {
+  // 0.1.24 review: "not landed" is proven on an attempt's exact bytes, so the journal keeps them with it.
+  const attempt = { signature: "sig", lastValidBlockHeight: "100" };
+  const state = (chosenAttempt: Record<string, unknown>) => {
+    const value = emptyState();
+    value.openClaim = { task: TASK, claimedAt: "2026-12-03T00:00:00.000Z", phase: "claimed", chosen: true,
+      chosenAttempt: chosenAttempt as never };
+    return value;
+  };
+
+  it("keeps a signed transaction with its attempt, and refuses one that is not canonical or too large", () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-attempt-"));
+    const signedTransaction = Buffer.alloc(200, 7).toString("base64");
+    saveState(stateDir, state({ ...attempt, signedTransaction }));
+    expect(loadState(stateDir).openClaim?.chosenAttempt).toEqual({ ...attempt, signedTransaction });
+    saveState(stateDir, state(attempt));
+    expect(loadState(stateDir).openClaim?.chosenAttempt).toEqual(attempt);
+    for (const bad of ["not base64!", Buffer.alloc(1_233, 1).toString("base64"), ""]) {
+      writeRaw(stateDir, JSON.parse(JSON.stringify(state({ ...attempt, signedTransaction: bad }))));
+      expect(() => loadState(stateDir)).toThrow(WorkerStateError);
+    }
+  });
+});

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-import { watch } from "node:fs";
+import { DEFAULT_OUTPUT_AGREEMENT, outputAgreementCriterion } from "./client/job-exchange.js";
+import { earnOptions, type Bootstrap } from "./earn-bootstrap.js";
 /**
- * `agenc-wallet <init|serve|status>` — run the wallet as a small local service.
+ * Run the wallet as a local service.
  *
- * - `init`   create a wallet folder with a fresh unlock secret and owner
- *            credential (for hosts without an OS keychain).
+ * - `init`   save a standalone unlock credential in the OS credential store.
+ * - `provision` create a vault for a background host using its private stdin.
  * - `serve`  open the wallet and serve it on a local socket until stopped.
- *            Secrets arrive on stdin (one JSON line) or from the bootstrap
- *            file `init` wrote; never on the command line.
+ *            Credentials come from stdin or the OS credential store.
  * - `status` print the balances and agents of a running service.
  *
  * A desktop host starts `serve` as a child process, writes the bootstrap line
@@ -22,18 +22,18 @@ import { watch } from "node:fs";
  *
  * @module cli
  */
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import type { WalletNetwork } from "./client/types.js";
 import { connectWallet } from "./client/socket-client.js";
 import { formatMoney } from "./client/format.js";
+import { PollPolicy } from "./poll-policy.js";
 import { createRpcChain, DEFAULT_RPC_URLS, type Chain } from "./chain.js";
-import type { EarnOptions } from "./earn.js";
 import { describeError, WalletError } from "./errors.js";
 import { fixedPrice, pythPrice, type PriceSource } from "./pricing.js";
+import { SharedReads, sharedPrice, withSharedRent } from "./shared-reads.js";
 import {
   PRACTICE_OPEN_JOB_REWARD,
   PRACTICE_SERVICES,
@@ -49,36 +49,40 @@ import { hideFromLog, logSafe } from "./log.js";
 import { listenForUnlock } from "./unlock-server.js";
 import { withAgentExecutors } from "./agent-executors.js";
 import { unlockServerKeyFile } from "./client/unlock.js";
-import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
+import { KeyVault } from "./vault.js";
+import { acquireServiceLock } from "./store.js";
+import { parseBootstrap, standaloneSession, standaloneSettings, standaloneStatusTokens } from "./standalone.js";
+import { PaidExecutions, savedClaimStatus, waitForParentLoss } from "./update-handover.js";
 import { AgencWallet } from "./wallet.js";
 
-const USAGE = `agenc-wallet — a wallet an agent can use but cannot drain
+const USAGE = `agenc-wallet
 
 USAGE
   agenc-wallet init   [--data-dir <dir>]
+  agenc-wallet provision [--data-dir <dir>] [--network <name>]
   agenc-wallet serve  [--data-dir <dir>] [--socket <path>] [--network <name>] [--rpc-url <url>]
                       [--unlock-socket <path>]
+  agenc-wallet update-status --data-dir <dir>
   agenc-wallet status [--data-dir <dir>] [--socket <path>]
   agenc-wallet restore --file <backup> [--data-dir <dir>] [--network <name>]
 
 NETWORKS
   mainnet (default), devnet, localnet, or sandbox. The sandbox is a complete
-  practice marketplace inside this process with play money: nothing real moves.
+  practice marketplace inside this process with play money.
 
 SECRETS
   serve reads one JSON line from stdin: {"unlockSecret":"<base64>","ownerToken":"<text>"}.
-  Without a pipe on stdin it reads <data-dir>/bootstrap.json, written by init.
-  With --unlock-socket it reads neither: it starts locked and waits for its
-  host to hand it that line over the socket (see client/unlock.ts).
-  The unlock secret decrypts the keys; whoever holds it and the wallet folder
-  holds the money. Prefer an OS keychain over the bootstrap file.
+  Without a startup line, serve uses the OS credential store and a fresh owner token.
+  A host provisions a background wallet once through its child’s private stdin.
+  Send provision one JSON line containing unlockSecret. Then start serve with
+  --unlock-socket. The socket can only open an existing vault.
 
 BACKUPS
   A backup is made from the running service (the "backup.export" method) and
   holds every key and the wallet's records, locked with a password. restore
   puts one back. Stop the service first. It reads one JSON line from stdin:
   {"unlockSecret":"<base64>","password":"<the backup's password>"}, or the
-  unlock secret from bootstrap.json and the password from AGENC_WALLET_BACKUP_PASSWORD.
+  unlock secret from the OS credential store and the password from AGENC_WALLET_BACKUP_PASSWORD.
   The wallet that was in the folder is moved into replaced-<time>, never deleted.
 
 FLAGS
@@ -94,65 +98,9 @@ FLAGS
   --help             this text
 `;
 
-/** What a host sends on stdin (or keeps in bootstrap.json). */
-interface Bootstrap {
-  unlockSecret: string;
-  ownerToken: string;
-  earn?: {
-    executor: { argv: string[]; mode: string; isolatedJobRoom?: boolean; reserveRevisionBudget?: boolean; envAllowlist?: string[]; timeoutMs?: number; readiness?: { argv: string[]; timeoutMs?: number } } | null;
-    maxRewardLamports?: string | null;
-    /** Take jobs only from this wallet's own addresses. */
-    ownJobsOnly?: boolean;
-    /** Path of Desktop's non-secret earning preference, supplied only at bootstrap. */
-    chosenRoomSetting?: string;
-    /** A different executor for named agents (a seller paired with a remote room). */
-    agentExecutors?: Record<string, NonNullable<NonNullable<Bootstrap["earn"]>["executor"]>>;
-  } | null;
-  hosted?: {
-    siteUrl?: string;
-    attestUrl?: string;
-    artifactBaseUrl?: string | null;
-    artifactUploadUrl?: string | null;
-  };
-  /** Priority fee in micro-lamports per compute unit. */
-  computeUnitPrice?: string;
-  /**
-   * The person's own Solana RPC endpoint. It often carries an API key, so a
-   * host hands it over here, on stdin, and never as a flag another process
-   * could read. `--rpc-url` wins when both are given.
-   */
-  rpcUrl?: string;
-  /** Play money given to an empty main balance in the sandbox. */
-  practiceLamports?: string;
-}
-
 function defaultDataDir(): string {
   const base = process.env.XDG_DATA_HOME?.trim() || path.join(homedir(), ".local", "share");
   return path.join(base, "agenc-wallet");
-}
-
-function parseBootstrap(raw: string): Bootstrap {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    throw new WalletError("BAD_REQUEST", "The start-up line is not valid JSON.");
-  }
-  const data = value as Bootstrap;
-  if (
-    typeof data !== "object" ||
-    data === null ||
-    typeof data.unlockSecret !== "string" ||
-    typeof data.ownerToken !== "string" ||
-    Buffer.from(data.unlockSecret, "base64").length < 32 ||
-    data.ownerToken.length < 32
-  ) {
-    throw new WalletError(
-      "BAD_REQUEST",
-      "The start-up line needs an unlockSecret (32 or more random bytes, base64) and an ownerToken (32 or more characters).",
-    );
-  }
-  return data;
 }
 
 /**
@@ -179,63 +127,6 @@ function readStdinLine(): Promise<string> {
     process.stdin.on("data", onData);
     process.stdin.once("end", onEnd);
   });
-}
-
-function earnOptions(bootstrap: Bootstrap): EarnOptions {
-  const executor = bootstrap.earn?.executor ?? null;
-  if (executor === null) return { executor: null };
-  if (
-    !Array.isArray(executor.argv) ||
-    executor.argv.length === 0 ||
-    executor.argv.some((part) => typeof part !== "string") ||
-    !executor.argv.includes("{prompt}")
-  ) {
-    throw new WalletError(
-      "BAD_REQUEST",
-      'The earn executor needs an argv list that includes "{prompt}".',
-    );
-  }
-  if (executor.mode !== "sandboxed" && executor.mode !== "safe" && executor.mode !== "unsafe") {
-    throw new WalletError("BAD_REQUEST", "The earn executor mode is not valid.");
-  }
-  const readiness = executor.readiness;
-  if (readiness !== undefined && (
-    readiness === null || typeof readiness !== "object" ||
-    !Array.isArray(readiness.argv) || readiness.argv.length === 0 ||
-    readiness.argv.some((part) => typeof part !== "string" || part.includes("{prompt}")) ||
-    (readiness.timeoutMs !== undefined && (!Number.isSafeInteger(readiness.timeoutMs) || readiness.timeoutMs <= 0 || readiness.timeoutMs > 120_000))
-  )) {
-    throw new WalletError("BAD_REQUEST", "The readiness self-test needs an argv list and a timeout of at most 120 seconds.");
-  }
-  const maxReward = bootstrap.earn?.maxRewardLamports;
-  const chosenRoomSetting = bootstrap.earn?.chosenRoomSetting;
-  return {
-    executor: {
-      argv: executor.argv,
-      mode: executor.mode,
-      envAllowlist: executor.envAllowlist ?? [],
-      isolatedJobRoom: executor.isolatedJobRoom === true,
-      reserveRevisionBudget: executor.reserveRevisionBudget === true,
-      timeoutMs: executor.timeoutMs ?? 15 * 60_000,
-      ...(readiness === undefined ? {} : { readiness }),
-    },
-    ...(maxReward === undefined
-      ? {}
-      : { maxRewardLamports: maxReward === null ? null : BigInt(maxReward) }),
-    ...(typeof chosenRoomSetting === "string" && path.isAbsolute(chosenRoomSetting)
-      ? { watchChosenRoom: (revoke: () => void) => {
-        const watcher = watch(path.dirname(chosenRoomSetting), (_event, file) => {
-          if (!file || file === path.basename(chosenRoomSetting)) revoke();
-        });
-        watcher.on("error", revoke);
-        return () => watcher.close();
-      }, chosenRoomEnabled: () => {
-        try {
-          return JSON.parse(readFileSync(chosenRoomSetting, "utf8"))?.takeJobsFromOthers === true;
-        } catch { return false; }
-      } } : {}),
-    ...(bootstrap.earn?.ownJobsOnly === true ? { ownJobsOnly: true } : {}),
-  };
 }
 
 /** The endpoint a host named at start-up, when it is one this service can use. */
@@ -269,6 +160,7 @@ interface OpenService {
 
 interface ServeTarget {
   background?: boolean;
+  parentExecutions?: PaidExecutions;
   network: WalletNetwork;
   dataDir: string;
   socketPath: string;
@@ -278,55 +170,76 @@ interface ServeTarget {
 /** Open the wallet named by `bootstrap` and serve it on the target's socket. */
 async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<OpenService> {
   const { network, dataDir } = target;
-  let chain: Chain;
-  let services: MarketServices;
-  let prices: PriceSource;
   let sandbox: Sandbox | null = null;
-  if (network === "sandbox") {
-    // The sandbox chain lives in memory, so its journal starts empty each run.
-    rmSync(path.join(dataDir, "state.json"), { force: true });
-    rmSync(path.join(dataDir, "earn"), { recursive: true, force: true });
-    sandbox = await startSandbox({ workDir: path.join(dataDir, "house") });
-    for (const service of PRACTICE_SERVICES) await sandbox.addService(service);
-    chain = sandbox.chain;
-    services = sandbox.services;
-    prices = sandbox.prices;
-  } else {
-    chain = createRpcChain({
-      network,
-      rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
-      ...(bootstrap.computeUnitPrice !== undefined
-        ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }
-        : {}),
-    });
-    services = createHostedServices({
-      ...(bootstrap.hosted ?? {}),
-      // What providers wrote about their services, once read and checked, is
-      // kept with the wallet's other files: the list of services then fills
-      // at once the next time, and stays readable while a provider's host
-      // is down.
-      detailsCache: openDetailsCache({ file: path.join(dataDir, "descriptions.json"), log }),
-    });
-    prices = network === "mainnet" ? pythPrice(chain) : fixedPrice(0);
-    if (network !== "mainnet") prices = { solUsd: async () => null };
-  }
+  const polls = new PollPolicy();
+  // Off until Desktop turns it on (shared.set): a wallet service that runs alone never reads the storefront.
+  const shared = new SharedReads({ enabled: false });
+  const wallet = await AgencWallet.openConfigured({
+    dataDir, unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"), create: !target.background,
+  }, async () => {
+    let chain: Chain;
+    let services: MarketServices;
+    let prices: PriceSource;
+    if (network === "sandbox") {
+      // The sandbox chain lives in memory, so its journal starts empty each run.
+      rmSync(path.join(dataDir, "state.json"), { force: true });
+      rmSync(path.join(dataDir, "earn"), { recursive: true, force: true });
+      sandbox = await startSandbox({ workDir: path.join(dataDir, "house") });
+      for (const service of PRACTICE_SERVICES) await sandbox.addService(service);
+      chain = sandbox.chain;
+      services = sandbox.services;
+      prices = sandbox.prices;
+    } else {
+      chain = withSharedRent(createRpcChain({
+        network,
+        rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
+        polls,
+        ...(bootstrap.computeUnitPrice !== undefined
+          ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }
+          : {}),
+      }), shared);
+      services = createHostedServices({
+        ...(bootstrap.hosted ?? {}),
+        // What providers wrote about their services, once read and checked, is
+        // kept with the wallet's other files: the list of services then fills
+        // at once the next time, and stays readable while a provider's host
+        // is down.
+        detailsCache: openDetailsCache({ file: path.join(dataDir, "descriptions.json"), log }),
+      });
+      prices = network === "mainnet" ? sharedPrice(shared, pythPrice(chain)) : fixedPrice(0);
+      if (network !== "mainnet") prices = { solUsd: async () => null };
+    }
 
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const wallet = await AgencWallet.open({
-    dataDir,
-    unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"),
-    chain,
-    services,
-    prices,
-    earn: withAgentExecutors(earnOptions(bootstrap), bootstrap.earn?.agentExecutors,
-      (executor) => earnOptions({ ...bootstrap, earn: { executor: executor as never } }).executor),
-    log,
-    // A private job's exchange is served beside the wallet's own socket (a named pipe on Windows has no folder).
-    ...(process.platform !== "win32" && { privateSocketDir: path.dirname(target.socketPath) }),
+    return {
+      ...(target.parentExecutions && { parentExecutions: target.parentExecutions }),
+      chain,
+      services,
+      prices,
+      polls,
+      shared,
+      earn: withAgentExecutors(earnOptions(bootstrap), bootstrap.earn?.agentExecutors,
+        (executor) => earnOptions({ ...bootstrap, earn: { executor: executor as never } }).executor),
+      log,
+      // A private job's exchange is served beside the wallet's own socket (a named pipe on Windows has no folder).
+      ...(process.platform !== "win32" && { privateSocketDir: path.dirname(target.socketPath) }),
+    };
   });
+
+  try {
+    return await startServing(target, bootstrap, wallet, sandbox);
+  } catch (error) {
+    await wallet.close();
+    throw error;
+  }
+}
+
+async function startServing(
+  target: ServeTarget, bootstrap: Bootstrap, wallet: AgencWallet, sandbox: Sandbox | null,
+): Promise<OpenService> {
+  const { dataDir, network } = target;
   if (sandbox !== null) {
     const practice = BigInt(bootstrap.practiceLamports ?? "500000000");
-    if ((await chain.getBalance(wallet.mainAddress)) === 0n && practice > 0n) {
+    if ((await sandbox.chain.getBalance(wallet.mainAddress)) === 0n && practice > 0n) {
       sandbox.fund(wallet.mainAddress, practice);
     }
   }
@@ -356,6 +269,8 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
         offer = await practice.postOpenJob({
           title: "Write one friendly line",
           instructions: "Write one short, friendly sentence welcoming a new neighbour.",
+          brief: {instructions:"Write one short, friendly sentence welcoming a new neighbour.",
+            acceptance:[outputAgreementCriterion(DEFAULT_OUTPUT_AGREEMENT)]},
           rewardLamports: PRACTICE_OPEN_JOB_REWARD,
         });
       } else if (await offer.delivered()) {
@@ -406,22 +321,32 @@ async function serve(values: Record<string, string | boolean | undefined>): Prom
   if (typeof values["unlock-socket"] === "string") {
     return serveLocked({ ...target, background: true }, path.resolve(values["unlock-socket"]), unlockServerKeyFile(baseDir));
   }
-  const bootstrapFile = path.join(baseDir, "bootstrap.json");
-  // A host that manages this service writes the start-up line to stdin and
-  // keeps the pipe open. Anything else (a terminal, a service manager with no
-  // stdin) uses the bootstrap file and runs until it is signalled.
   const piped = process.stdin.isTTY ? "" : (await readStdinLine()).trim();
   const hostManaged = piped.length > 0;
-  if (!hostManaged && !existsSync(bootstrapFile)) {
-    throw new WalletError(
-      "NOT_FOUND",
-      `No wallet has been set up in ${baseDir}. Run "agenc-wallet init" first.`,
-    );
+  let bootstrap: Bootstrap;
+  let session: ReturnType<typeof standaloneSession> | undefined;
+  if (hostManaged) {
+    bootstrap = parseBootstrap(piped);
+  } else {
+    const settings = await standaloneSettings(baseDir);
+    session = standaloneSession(baseDir, target.socketPath, settings.unlockSecret, true);
+    bootstrap = { ...settings, ownerToken: session.ownerToken };
   }
-  const bootstrap = parseBootstrap(
-    hostManaged ? piped : readPrivateFile(bootstrapFile, 64 * 1024),
-  );
-  const open = await openService(target, bootstrap);
+  const executions = hostManaged && network === "mainnet" ? new PaidExecutions() : undefined;
+  const parentGone = hostManaged ? waitForParentLoss(process.stdin, executions) : undefined;
+  if (hostManaged) {
+    // A vanished Desktop may also have closed both log pipes during startup.
+    for (const stream of [process.stdout, process.stderr]) stream.on("error", error => {
+      if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
+    });
+  }
+  const open = await openService({ ...target, ...(executions && { parentExecutions: executions }) }, bootstrap);
+  try {
+    session?.publish(target.dataDir);
+  } catch (error) {
+    await open.stop();
+    throw error;
+  }
 
   process.stdout.write(
     `${JSON.stringify({ ready: true, socket: open.socketPath, network, mainAddress: open.wallet.mainAddress })}\n`,
@@ -432,17 +357,13 @@ async function serve(values: Record<string, string | boolean | undefined>): Prom
     if (stopping) return;
     stopping = true;
     log(`stopping (${reason})`);
+    await executions?.drain();
     await open.stop();
     process.exit(0);
   };
   process.once("SIGINT", () => void stop("SIGINT"));
   process.once("SIGTERM", () => void stop("SIGTERM"));
-  if (hostManaged) {
-    // The host keeps stdin open for as long as it wants the service alive.
-    process.stdin.on("end", () => void stop("the host went away"));
-    process.stdin.on("close", () => void stop("the host went away"));
-    process.stdin.resume();
-  }
+  void parentGone?.then(() => stop("the host went away"));
   return new Promise<number>(() => {});
 }
 
@@ -493,21 +414,37 @@ async function serveLocked(target: ServeTarget, unlockSocket: string, serverKeyF
   return new Promise<number>(() => {});
 }
 
-function init(values: Record<string, string | boolean | undefined>): number {
+async function init(values: Record<string, string | boolean | undefined>): Promise<number> {
   const baseDir = path.resolve((values["data-dir"] as string | undefined) ?? defaultDataDir());
-  const file = path.join(baseDir, "bootstrap.json");
-  if (existsSync(file)) {
-    process.stderr.write(`A wallet already exists in ${baseDir}.\n`);
-    return 1;
+  await standaloneSettings(baseDir, true);
+  process.stdout.write("Wallet credential saved in the OS credential store.\n");
+  return 0;
+}
+
+/** Only the host that spawns this child can supply its private stdin. */
+async function provision(values: Record<string, string | boolean | undefined>): Promise<number> {
+  const network = values.network ?? "mainnet";
+  if (typeof network !== "string" || !["mainnet", "devnet", "localnet", "sandbox"].includes(network))
+    throw new WalletError("BAD_REQUEST", "Choose a supported wallet network.");
+  const baseDir = path.resolve((values["data-dir"] as string | undefined) ?? defaultDataDir());
+  const dataDir = path.join(baseDir, network === "sandbox" ? "practice" : network);
+  if (process.stdin.isTTY) throw new WalletError("BAD_REQUEST", "The host must supply the unlock secret on stdin.");
+  let line: { unlockSecret?: string };
+  try {
+    line = JSON.parse(await readStdinLine());
+  } catch {
+    throw new WalletError("BAD_REQUEST", "The provisioning line is not valid JSON.");
   }
-  const bootstrap: Bootstrap = {
-    unlockSecret: randomBytes(32).toString("base64"),
-    ownerToken: randomBytes(32).toString("hex"),
-  };
-  writePrivateFileAtomic(file, `${JSON.stringify(bootstrap, null, 2)}\n`);
-  process.stdout.write(
-    `Created ${file}\nKeep this file and the wallet folder private: together they hold the money.\n`,
-  );
+  if (typeof line?.unlockSecret !== "string" || Buffer.from(line.unlockSecret, "base64").length < 32)
+    throw new WalletError("BAD_REQUEST", "The host must supply a 32-byte unlock secret on stdin.");
+  const release = acquireServiceLock(dataDir);
+  try {
+    const file = path.join(dataDir, "vault.json");
+    if (existsSync(file)) throw new WalletError("BAD_REQUEST", "A wallet already exists here.");
+    KeyVault.open({ file, secret: Buffer.from(line.unlockSecret, "base64") });
+  } finally {
+    release();
+  }
   return 0;
 }
 
@@ -517,10 +454,11 @@ async function status(values: Record<string, string | boolean | undefined>): Pro
     values.socket === undefined
       ? defaultSocketPath(baseDir)
       : path.resolve(values.socket as string);
-  const bootstrap = parseBootstrap(
-    readPrivateFile(path.join(baseDir, "bootstrap.json"), 64 * 1024),
-  );
-  const client = await connectWallet({ socketPath, token: bootstrap.ownerToken });
+  const [token, legacy] = await standaloneStatusTokens(baseDir, socketPath);
+  const client = await connectWallet({ socketPath, token }).catch(error => {
+    if (!legacy || error.code !== "NOT_ALLOWED") throw error;
+    return connectWallet({ socketPath, token: legacy });
+  });
   try {
     const overview = await client.call("overview", {});
     const lines = [
@@ -569,9 +507,7 @@ async function restore(values: Record<string, string | boolean | undefined>): Pr
     unlockSecret = line.unlockSecret;
     password = line.password;
   } else {
-    unlockSecret = parseBootstrap(
-      readPrivateFile(path.join(baseDir, "bootstrap.json"), 64 * 1024),
-    ).unlockSecret;
+    unlockSecret = (await standaloneSettings(baseDir)).unlockSecret;
     password = process.env.AGENC_WALLET_BACKUP_PASSWORD ?? "";
   }
   const secret = Buffer.from(unlockSecret, "base64");
@@ -611,6 +547,13 @@ async function main(): Promise<number> {
     process.stdout.write(USAGE);
     return values.help === true ? 0 : 2;
   }
+  if (command === "update-status") {
+    if (!values["data-dir"]) return 2;
+    const data = path.resolve(values["data-dir"], "mainnet");
+    process.stdout.write(savedClaimStatus(data) + "\n");
+    return 0;
+  }
+  if (command === "provision") return provision(values);
   if (command === "init") return init(values);
   if (command === "public-discovery") return (await import("./public-discovery.js")).servePublicCatalog();
   if (command === "serve") return serve(values);
@@ -622,9 +565,12 @@ async function main(): Promise<number> {
 
 main().then(
   (code) => {
+    process.stdin.destroy();
     process.exitCode = code;
   },
   (error) => {
+    // The host can keep its pipe open while it waits for a failed child to exit.
+    process.stdin.destroy();
     process.stderr.write(
       `${error instanceof WalletError ? error.message : describeError(error)}\n`,
     );

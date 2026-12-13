@@ -1,15 +1,27 @@
 // How the wallet talks to a Solana endpoint that turns away anyone who asks
-// too fast: it keeps to the endpoint's pace, and waits out a "too many
-// requests" instead of failing what it was doing.
-import { describe, expect, it } from "vitest";
+// too fast: it keeps to the endpoint's pace, and after a "too many requests"
+// pauses every call before anything is asked again (0.1.20).
+import { describe, expect, it, vi } from "vitest";
 import {
+  appendTransactionMessageInstruction,
+  createTransactionMessage,
+  compileTransaction,
+  address,
+  type SignatureBytes,
   getAddressDecoder,
+  getBase64EncodedWireTransaction,
+  getSignatureFromTransaction,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
   SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
   SolanaError,
   type RpcTransport,
 } from "@solana/kit";
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
-import { createRpcChain, isNetworkTrouble, politeTransport } from "../src/chain.js";
+import { createRpcChain, isNetworkTrouble, limitedTransport, UnsentSends } from "../src/chain.js";
+import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
+import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
 
 function refused(status: number, retryAfter?: string): SolanaError {
@@ -73,10 +85,15 @@ function setup(script: Array<number | "ok"> = []) {
   return { starts, base, options, call, run };
 }
 
+/** A limit on the stand-still clock of `setup`. */
+function limited(options: ReturnType<typeof setup>["options"], pace: Partial<ConstructorParameters<typeof RpcLimit>[0]> = {}) {
+  return new RpcLimit({ ratePerSecond: Infinity, burst: 1, now: options.now, sleep: options.sleep, ...pace });
+}
+
 describe("a paced endpoint", () => {
   it("starts requests a set time apart, in the order they were made", async () => {
     const { starts, base, options, call, run } = setup();
-    const transport = politeTransport(base, { minGapMs: 280, ...options });
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example", 280)));
 
     const answers = await run(Promise.all([1, 2, 3, 4].map((id) => call(transport, id))));
 
@@ -91,75 +108,158 @@ describe("a paced endpoint", () => {
 
   it("does not hold anything back when no pace is set", async () => {
     const { starts, base, options, call, run } = setup();
-    const transport = politeTransport(base, { minGapMs: 0, ...options });
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example")));
     await run(Promise.all([1, 2, 3].map((id) => call(transport, id))));
     expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
+  });
+
+  // W1 (0.1.20): AgenC's connection admits 2 calls a second with a burst of 30. The
+  // wallet sent its calls unpaced: 60 calls at once were 30 refusals.
+  it("keeps AgenC's connection to a burst of 20, then 1.5 calls a second", async () => {
+    const { starts, base, options, call, run } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
+    await run(Promise.all(Array.from({ length: 50 }, (_, id) => call(transport, id))));
+    const at = starts.map((entry) => entry.at);
+    expect(at.slice(0, 20).every((time) => time === 0)).toBe(true);
+    for (let i = 20; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeCloseTo(1000 / 1.5, 0);
+    // Under the connection's own limit at every moment: at most 30 + 2 a second.
+    for (const time of at) expect(at.filter((t) => t <= time).length).toBeLessThanOrEqual(30 + 2 * time / 1000 + 1e-9);
+  });
+
+  it("is the pace a connection gets from its host", () => {
+    expect(rpcLimitFor("marketplace.agenc.tech")).toEqual({ ratePerSecond: 1.5, burst: 20 });
+    expect(rpcLimitFor("api.mainnet-beta.solana.com").ratePerSecond).toBeCloseTo(1000 / 280);
+    expect(rpcLimitFor("rpc.example").ratePerSecond).toBe(Infinity);
+    expect(rpcLimitFor("marketplace.agenc.tech", 0).ratePerSecond).toBe(Infinity);
   });
 });
 
 describe("an endpoint that is too busy", () => {
-  it("is asked again after a growing wait, and the answer comes through", async () => {
-    const { starts, base, options, call, run } = setup([429, 429, 503, "ok"]);
-    const transport = politeTransport(base, { minGapMs: 0, ...options });
+  it.each([[true, 300], [true, 30], [false, 300]] as const)(
+    "distinguishes a marketplace daily refusal (daily %s, %i seconds to reset)", async (daily, seconds) => {
+      const reset = Date.UTC(2026, 11, 13);
+      let now = reset - seconds * 1000 + 500;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const error = daily
+        ? { code: "MARKETPLACE_RPC_DAILY_LIMIT_REACHED", scope: "client", resetAt: new Date(reset).toISOString() }
+        : { code: "MARKETPLACE_RPC_RATE_LIMITED" };
+      // Both proxy responses carry daily counters. Kit passes just the status and headers to the limiter.
+      vi.stubGlobal("fetch", vi.fn()
+        .mockResolvedValueOnce(Response.json({ error }, { status: 429, headers: {
+          "Retry-After": daily ? String(seconds) : "2",
+          "X-AgenC-Rpc-Daily-Limit": "50000",
+          "X-AgenC-Rpc-Daily-Remaining": "0",
+          "X-AgenC-Rpc-Daily-Reset": String(reset / 1000),
+        } }))
+        .mockResolvedValueOnce(Response.json({ jsonrpc: "2.0", id: 2, result: { context: { slot: 1 }, value: 42 } })));
+      try {
+        const polls = new PollPolicy();
+        const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", polls });
+        const account = address("11111111111111111111111111111111");
+        await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
+        expect(polls.backingOff()).toBe(true);
+        if (seconds > 120) {
+          now += 120_000;
+          expect(chain.rpcPaused).toBe(false);
+          await expect(chain.getBalance(account)).resolves.toBe(42n);
+        }
+        expect(polls.held()).toBe(daily);
+        expect(polls.backingOff()).toBe(daily);
+        if (daily) expect(polls.heldUntil).toBe(reset);
+        now = reset;
+        expect(polls.backingOff()).toBe(false);
+      } finally {
+        clock.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    });
 
-    expect(await run(call(transport, 7))).toEqual({ result: 7 });
-
-    // 0.5 s, 1 s, then 2 s.
-    expect(starts.map((entry) => entry.at)).toEqual([0, 500, 1_500, 3_500]);
+  // W1 (0.1.20): a refused call was asked again up to six times (0.5 s, 1 s, 2 s...), and
+  // the layers above asked again too. Now nothing is asked again here, and the whole
+  // connection pauses: 15 s, doubling to 2 minutes.
+  it("is not asked again by this layer: the refusal goes to the caller, once", async () => {
+    const { starts, base, options, call, run } = setup([429]);
+    const transport = limitedTransport(base, limited(options));
+    const error = await run(call(transport, 7)).then(() => null, (cause: unknown) => cause);
+    expect(isNetworkTrouble(error)).toBe(true);
+    expect(starts).toEqual([{ id: 7, at: 0 }]);
   });
 
-  it("is given the time it asks for", async () => {
+  it("pauses everything 15 s after a refusal, doubling on each refusal that follows, up to 2 minutes", async () => {
+    const { starts, base, options, call, run } = setup([429, 429, 503, 429, 429, 429, "ok", 429]);
+    const limit = limited(options, { maxWaitMs: Infinity });
+    const transport = limitedTransport(base, limit);
+    for (let id = 1; id <= 8; id++) await run(call(transport, id)).catch(() => null);
+    expect(starts.map((entry) => entry.at)).toEqual([
+      0, 15_000, 45_000, 105_000, 225_000, 345_000, 465_000,
+      // An answer came between: the next refusal starts again at 15 s.
+      465_000,
+    ]);
+    expect(limit.pausedUntil).toBe(480_000);
+    expect(limit.counts).toMatchObject({ sent: 8, refused: 7, pauses: 7 });
+  });
+
+  it("is given the time it asks for, up to 2 minutes", async () => {
     const { starts, base, options, call, run } = setup();
     let first = true;
     const picky = (async (config: { payload: unknown }) => {
       if (first) {
         first = false;
-        throw refused(429, "3");
+        throw refused(429, "30");
       }
       return base(config as never);
     }) as unknown as RpcTransport;
-    const transport = politeTransport(picky, { minGapMs: 0, ...options });
-
-    await run(call(transport, 1));
-
-    expect(starts).toEqual([{ id: 1, at: 3_000 }]);
+    const transport = limitedTransport(picky, limited(options, { maxWaitMs: Infinity }));
+    await run(call(transport, 1)).catch(() => null);
+    await run(call(transport, 2));
+    expect(starts).toEqual([{ id: 2, at: 30_000 }]);
   });
 
-  it("makes every other request wait as well, so it is not asked ten times at once", async () => {
-    const { starts, base, options, call, run } = setup([429, "ok", "ok", "ok"]);
-    const transport = politeTransport(base, { minGapMs: 100, ...options });
-
-    await run(Promise.all([1, 2, 3].map((id) => call(transport, id))));
-
-    // The first try is refused at 0. Nothing else goes out before the wait is
-    // over, and then everything keeps its pace.
-    expect(starts[0]).toEqual({ id: 1, at: 0 });
-    for (const later of starts.slice(1)) expect(later.at).toBeGreaterThanOrEqual(500);
-    const times = starts.slice(1).map((entry) => entry.at).sort((a, b) => a - b);
-    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(100);
-    expect(times[2]! - times[1]!).toBeGreaterThanOrEqual(100);
-    expect(new Set(starts.slice(1).map((entry) => entry.id))).toEqual(new Set([1, 2, 3]));
+  it("makes every other call wait as well, then keeps the pace with an empty bucket", async () => {
+    const { starts, base, options, call, run } = setup([429]);
+    const transport = limitedTransport(base, limited(options, { ...rpcLimitFor("marketplace.agenc.tech"), maxWaitMs: Infinity }));
+    const results = await run(Promise.all([1, 2, 3, 4].map((id) => call(transport, id).catch(() => null))));
+    // The first is refused at 0 and not asked again. The other three were queued in the
+    // same burst; they already went out with it, so only calls made later wait.
+    expect(results[0]).toBeNull();
+    const later = await run(Promise.all([5, 6, 7].map((id) => call(transport, id))));
+    expect(later.map((answer) => answer.result)).toEqual([5, 6, 7]);
+    const times = starts.filter((entry) => (entry.id as number) >= 5).map((entry) => entry.at);
+    expect(times[0]).toBeGreaterThanOrEqual(15_000);
+    expect(times[1]! - times[0]!).toBeCloseTo(1000 / 1.5, 0);
+    expect(times[2]! - times[1]!).toBeCloseTo(1000 / 1.5, 0);
   });
 
-  it("gives up after a few tries and says why", async () => {
-    const { starts, base, options, call, run } = setup(Array.from({ length: 20 }, () => 429 as const));
-    const transport = politeTransport(base, { minGapMs: 0, retries: 3, ...options });
+  it("refuses at once, unsent, a read while a pause has more than 10 s to go; a send waits", async () => {
+    const { starts, base, options, run } = setup([429]);
+    const transport = limitedTransport(base, limited(options));
+    const ask = (id: number, method: string) => transport({ payload: { id, method } } as never) as Promise<{ result: number }>;
+    await run(ask(1, "getBalance")).catch(() => null);
+    const read = await run(ask(2, "getBalance")).then(() => null, (cause: unknown) => cause);
+    expect(read).toBeInstanceOf(RpcBusyError);
+    expect(isNetworkTrouble(read)).toBe(true);
+    expect(await run(ask(3, "sendTransaction"))).toEqual({ result: 3 });
+    expect(starts).toEqual([{ id: 1, at: 0 }, { id: 3, at: 15_000 }]);
+  });
 
-    const error = await run(call(transport, 1)).then(
-      () => null,
-      (cause: unknown) => cause,
-    );
-
-    expect(starts).toHaveLength(4);
-    expect(isNetworkTrouble(error)).toBe(true);
+  it("does not lengthen the pause for a refusal of a call sent before it began", async () => {
+    const { starts, base, options, call, run } = setup([429, 429, 429]);
+    const limit = limited(options, { maxWaitMs: Infinity });
+    const transport = limitedTransport(base, limit);
+    await run(Promise.all([1, 2, 3].map((id) => call(transport, id).catch(() => null))));
+    expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
+    expect(limit.pausedUntil).toBe(15_000);
+    expect(limit.counts.pauses).toBe(1);
   });
 
   it("passes a plain no straight through", async () => {
     for (const status of [400, 401, 403, 500]) {
       const { starts, base, options, call, run } = setup([status]);
-      const transport = politeTransport(base, { minGapMs: 0, ...options });
+      const limit = limited(options);
+      const transport = limitedTransport(base, limit);
       await expect(run(call(transport, 1))).rejects.toBeInstanceOf(SolanaError);
       expect(starts).toHaveLength(1);
+      expect(limit.pausedUntil).toBe(Number.NEGATIVE_INFINITY);
     }
   });
 });
@@ -238,4 +338,143 @@ describe("reading many accounts", () => {
       lamports: 7n,
     });
   });
+});
+
+// W2 (0.1.20): a listing send cancelled while it waited for its turn at the limit never
+// left the wallet. Its outcome is known at once, not unknown until its blockhash expires.
+describe("a send that never left the wallet", () => {
+  function fixtureTransfer() {
+    const payer = address("11111111111111111111111111111111");
+    const message = pipe(
+      createTransactionMessage({ version: 0 }),
+      (m) => setTransactionMessageFeePayer(payer, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: "11111111111111111111111111111111" as never, lastValidBlockHeight: 100n }, m),
+      (m) => appendTransactionMessageInstruction({ programAddress: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", data: new Uint8Array([1]) } as never, m),
+    );
+    // The transport identifies copies by their wire signature. It never authenticates the fixture.
+    const tx = { ...compileTransaction(message), signatures: { [payer]: new Uint8Array(64).fill(7) as SignatureBytes } };
+    return { wire: getBase64EncodedWireTransaction(tx), signature: getSignatureFromTransaction(tx) };
+  }
+
+  function chainWith(answers: (method: string, params: unknown[]) => unknown, pauseMs = 60_000) {
+    const methods: string[] = [];
+    const transport = (async (config: { payload: { id: unknown; method: string; params: unknown[] } }) => {
+      methods.push(config.payload.method);
+      const result = answers(config.payload.method, config.payload.params);
+      if (result instanceof Error) throw result;
+      return { jsonrpc: "2.0", id: config.payload.id, result };
+    }) as unknown as RpcTransport;
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs });
+    const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport, limit });
+    return { chain, methods, rpc: chain.gpa as unknown as { sendTransaction(wire: string, config: object): { send(o: object): Promise<unknown> }; getBalance(a: string): { send(): Promise<unknown> } } };
+  }
+
+  it("retains a missing automatic claim past confirmed expiry until finalized history proves absence", async () => {
+    const { signature, wire } = fixtureTransfer();
+    let height = 100;
+    const { chain } = chainWith((method, params) => {
+      if (method === "getSignatureStatuses") return { context: { slot: 200 }, value: [null] };
+      if (method === "getEpochInfo") {
+        // The SDK omits the default finalized commitment on the wire.
+        const commitment = (params[0] as { commitment?: string } | undefined)?.commitment ?? "finalized";
+        return { absoluteSlot: 200, blockHeight: commitment === "finalized" ? height : 250 };
+      }
+      if (method === "isBlockhashValid") return { context: { slot: 200 }, value: false };
+      if (method === "getSignaturesForAddress") return [{ slot: 1, signature: "older" }];
+      if (method === "getBlock") return { blockHeight: 1 };
+      throw new Error(method);
+    });
+    const receipt = { signature, lastValidBlockHeight: "200", signedTransaction: wire };
+    expect(await chain.automaticClaimOutcome!(receipt)).toBe("pending");
+    height = 210;
+    expect(await chain.automaticClaimOutcome!({ signature })).toBe("pending");
+    expect(await chain.automaticClaimOutcome!({ signature, lastValidBlockHeight: "200" })).toBe("pending");
+    expect(await chain.automaticClaimOutcome!(receipt)).toBe("expired");
+  });
+
+  it("is known never to have landed when it was cancelled before its turn", async () => {
+    let refuse = true;
+    const { chain, methods, rpc } = chainWith((method) => {
+      if (refuse) { refuse = false; return refused(429); }
+      return method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] } : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1 };
+    });
+    // A refusal: the connection pauses for a minute.
+    await expect(rpc.getBalance("11111111111111111111111111111111").send()).rejects.toBeTruthy();
+    const { wire, signature } = fixtureTransfer();
+    const cancel = new AbortController();
+    const sending = rpc.sendTransaction(wire, { encoding: "base64" }).send({ abortSignal: cancel.signal });
+    setTimeout(() => cancel.abort(new DOMException("Listing transport timed out", "TimeoutError")), 20);
+    await expect(sending).rejects.toBeTruthy();
+    expect(methods).toEqual(["getBalance"]);
+    const receipt = { signature, lastValidBlockHeight: "100" };
+    expect(await chain.listingSendOutcome!(receipt)).toBe("failed");
+    expect(await chain.sendNeverLands!(receipt)).toBe(true);
+    // Answered from what the wallet knows: nothing was asked.
+    expect(methods).toEqual(["getBalance"]);
+  });
+
+  // Round 2 (review 31): the same signed bytes are sent more than once (an owner
+  // operation's retry, the worker's claim resend). A resend that gives up says nothing
+  // about the first send, which went out.
+  it("is not taken for never sent when an earlier send of the same bytes went out", async () => {
+    let refuseNext = false;
+    const { chain, methods, rpc } = chainWith((method) => {
+      if (refuseNext) { refuseNext = false; return refused(429); }
+      if (method === "sendTransaction") return new Error("socket hang up");
+      return method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] }
+        : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1, transactionCount: 1 };
+    }, 300);
+    const { wire, signature } = fixtureTransfer();
+    // Handed to the connection: its outcome is unknown.
+    await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({})).rejects.toBeTruthy();
+    // A refusal pauses the connection; the resend of the same bytes is cancelled while it waits.
+    refuseNext = true;
+    await expect(rpc.getBalance("11111111111111111111111111111111").send()).rejects.toBeTruthy();
+    const cancel = new AbortController();
+    const resend = rpc.sendTransaction(wire, { encoding: "base64" }).send({ abortSignal: cancel.signal });
+    setTimeout(() => cancel.abort(new DOMException("Listing transport timed out", "TimeoutError")), 20);
+    await expect(resend).rejects.toBeTruthy();
+    expect(methods).toEqual(["sendTransaction", "getBalance"]);
+    // Still unknown: the chain is asked, and no proof of a send that never landed is made up.
+    const receipt = { signature, lastValidBlockHeight: "100" };
+    // The chain is asked once the pause is over; it has not seen the send, which is not proof.
+    expect(await chain.listingSendOutcome!(receipt)).toBe("pending");
+    expect(await chain.sendNeverLands!(receipt)).toBe(false);
+    expect(methods.slice(0, 4)).toEqual(["sendTransaction", "getBalance", "getSignatureStatuses", "getEpochInfo"]);
+  });
+
+  it("forgets nothing handed when a later resend of other bytes gives up", () => {
+    const unsent = new UnsentSends();
+    unsent.handed("S");
+    unsent.gaveUp("S");
+    expect(unsent.neverSent("S")).toBe(false);
+    expect(unsent.dispatched("S")).toBe(true);
+    unsent.gaveUp("T");
+    expect(unsent.neverSent("T")).toBe(true);
+    expect(unsent.dispatched("T")).toBe(false);
+    unsent.handed("T");
+    unsent.gaveUp("T");
+    expect(unsent.neverSent("T")).toBe(false);
+  });
+
+  it("stays unknown once it was handed to the connection, until the chain says otherwise", async () => {
+    const { chain, methods, rpc } = chainWith((method) => method === "sendTransaction" ? new Error("socket hang up")
+      : method === "getSignatureStatuses" ? { context: { slot: 1 }, value: [null] }
+      : { absoluteSlot: 1, blockHeight: 1, epoch: 1, slotIndex: 1, slotsInEpoch: 1, transactionCount: 1 });
+    const { wire, signature } = fixtureTransfer();
+    await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({})).rejects.toBeTruthy();
+    expect(await chain.listingSendOutcome!({ signature, lastValidBlockHeight: "100" })).toBe("pending");
+    expect(methods).toEqual(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
+  });
+});
+
+it("a poll cannot reserve the next send slot and a refused poll still starts a pause", async () => {
+  let now = 0;
+  const limit = new RpcLimit({ ratePerSecond: 1, burst: 1, now: () => now, sleep: async ms => { now += ms; } });
+  await limit.run(async () => 1);
+  await expect(limit.run(async () => 2, { wait: "poll" })).rejects.toBeInstanceOf(RpcBusyError);
+  expect(await limit.run(async () => now, { wait: "always" })).toBe(1000);
+  now = 2000;
+  await expect(limit.run(async () => { throw refused(429); }, { wait: "poll" })).rejects.toBeInstanceOf(SolanaError);
+  expect(limit.paused).toBe(true);
 });

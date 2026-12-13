@@ -1,6 +1,7 @@
 import { WalletError } from "./errors.js";
 import { OUTPUT_AGREEMENT_CRITERION, type OutputAgreement } from "./client/job-exchange.js";
 import { CHILD_SHARE_PREFIX } from "./client/child-hire.js";
+import { normalizeJobSpecText } from "./job-spec-text.js";
 
 export const PRIVATE_CRITERION = "Private input handoff v1: ";
 export const CHILD_CRITERION = "Allow one seller-funded supplier under policy ";
@@ -50,9 +51,43 @@ export async function purchaseAdmission(input: PurchaseAttachments, source: Appr
 
 /** Text only the wallet writes: private input, supplier policy and the buyer's share grant. */
 export const CHILD_SHARE_MESSAGE = "agenc.child-share.v1";
-const RESERVED = [PRIVATE_CRITERION, CHILD_CRITERION, CHILD_SHARE_PREFIX, CHILD_SHARE_MESSAGE].map(m => m.trim().toLowerCase());
+
+/**
+ * Text as the marketplace publishes it (`normalizeJobSpecText`), spaces run together, in lower case. The reserved
+ * lines are looked for in this form: a full-width colon or letter folds into the real marker once published
+ * ("Private input handoff v1：" reads "Private input handoff v1:"), and a public job would then carry a private input
+ * or a second agreement of outputs that nobody approved.
+ */
+function plainText(value: string) {
+  return normalizeJobSpecText(value).replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Each reserved line, as people read its name in a refusal (no trailing space), and in its compared form. */
+const reserved = (line: string) => ({ name: line.trim(), plain: plainText(line) });
+const RESERVED = [PRIVATE_CRITERION, CHILD_CRITERION, CHILD_SHARE_PREFIX, CHILD_SHARE_MESSAGE].map(reserved);
+/** Checks that start with one of these lines are only ever the wallet's own (the agreed outputs are added after). */
+const WALLET_CHECKS = [PRIVATE_CRITERION, CHILD_CRITERION, OUTPUT_AGREEMENT_CRITERION].map(reserved);
+
+/** The name of the reserved line `value` holds, or looks like once published, else null. */
+function reservedLine(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const plain = plainText(value);
+  return RESERVED.find(marker => plain.includes(marker.plain))?.name ?? null;
+}
+
 export function reservedPurchaseText(value: unknown) {
-  return typeof value === "string" && RESERVED.some(marker => value.replace(/\s+/g, " ").toLowerCase().includes(marker));
+  return reservedLine(value) !== null;
+}
+
+/**
+ * The refusal of text that holds a reserved line, or a look-alike of one (a full-width colon or letter), in plain
+ * words: which line and where, so the person can reword it (0.1.23: "Agreed outputs v1：..." read "Use the approved
+ * private input or supplier selection for these criteria."). As strict as before: only the words changed.
+ */
+function reservedRefusal(where: "check" | "request" | "brief", line: string): WalletError {
+  return new WalletError("BAD_REQUEST", where === "check"
+    ? `One of the checks looks like a line AgenC reserves (${line}). Reword that check.`
+    : `The ${where} looks like it has a line AgenC reserves (${line}). Reword that part.`);
 }
 
 /** A share grant is the buyer's separate signed approval, delivered through the order exchange. Caller-written
@@ -60,15 +95,22 @@ export function reservedPurchaseText(value: unknown) {
 export function refuseReservedPurchase(input: Record<string, unknown>) {
   for (const key of ["shareGrant", "share_grant", "childShare", "child_share", "childShareGrant", "child_share_grant"])
     if (Object.hasOwn(input, key)) throw new WalletError("BAD_REQUEST", "Approve shared files for a supplier in Market. They cannot be part of an order.");
+  for (const where of ["request", "brief"] as const) {
+    const line = reservedLine(input[where]);
+    if (line !== null) throw reservedRefusal(where, line);
+  }
   const acceptance = Array.isArray(input.acceptance) ? input.acceptance : [];
-  if (reservedPurchaseText(input.request) || reservedPurchaseText(input.brief) || acceptance.some(reservedPurchaseText))
-    throw new WalletError("BAD_REQUEST", "Use the approved private input or supplier selection for these criteria.");
+  for (const check of acceptance) {
+    const line = reservedLine(check);
+    if (line !== null) throw reservedRefusal("check", line);
+  }
 }
 
 export function purchaseCriteria(criteria: string[], admission: PurchaseAdmission) {
-  if (criteria.some(line => line.startsWith(PRIVATE_CRITERION) || line.startsWith(CHILD_CRITERION) || reservedPurchaseText(line) ||
-      line.startsWith(OUTPUT_AGREEMENT_CRITERION)))
-    throw new WalletError("BAD_REQUEST", "Use the approved private input or supplier selection for these criteria.");
+  for (const check of criteria) {
+    const line = reservedLine(check) ?? WALLET_CHECKS.find(marker => plainText(check).startsWith(marker.plain))?.name ?? null;
+    if (line !== null) throw reservedRefusal("check", line);
+  }
   const lines = [...criteria];
   if (admission.privateInputs) lines.push(PRIVATE_CRITERION + admission.privateInputs.commitment);
   if (admission.childPolicyDigest) lines.push(CHILD_CRITERION + admission.childPolicyDigest);

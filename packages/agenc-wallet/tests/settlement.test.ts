@@ -328,6 +328,25 @@ describe("delivery recovery after automatic payment", () => {
     ]).encode({ taskId, worker, proofHash, resultData, rewardPaid: 1900000n, timestamp: 1n })),
   );
 
+  it("checks a known settlement first, then skips that signature in the fallback scan", async () => {
+    const reads: string[] = [];
+    const rpc: SettlementHistoryRpc = {
+      getSignaturesForAddress: () => ({ send: async () => {
+        reads.push("history");
+        return [{ signature: "wrong", err: null }, { signature: "settled", err: null }];
+      } }),
+      getTransaction: signature => ({ send: async () => {
+        reads.push(signature);
+        return paidAnswer(byProgram(completed()));
+      } }),
+    };
+    expect(await readSettledDelivery(rpc, PAID_TASK, BUYER, "settled")).toMatchObject({ worker: WORKER });
+    expect(reads).toEqual(["settled"]);
+    reads.length = 0;
+    expect(await readSettledDelivery(rpc, PAID_TASK, BUYER, "wrong")).toMatchObject({ worker: WORKER });
+    expect(reads).toEqual(["wrong", "history", "settled"]);
+  });
+
   it("recovers a commitment from the matching successful settlement transaction", async () => {
     const rpc: SettlementHistoryRpc = {
       getSignaturesForAddress: () => ({ send: async () => [{ signature: "settled", err: null }] }),

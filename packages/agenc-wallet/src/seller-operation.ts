@@ -3,7 +3,7 @@ import { agentOffers, type AgentRecord } from "./store.js";
 
 export interface SellerOperation {
   network: string; quoteId: string; seller: string; offerId: string; listingId: string; listing: string | null;
-  terms: string; metadataHash: string; priceLamports: string; fundedLamports: string;
+  terms: string; metadataHash: string; priceMint?: string; priceDecimals?: number; priceLamports: string; fundedLamports: string;
   state: "pending" | "confirmed" | "failed"; fundingSignature: string | null; listingSignature: string | null;
 }
 declare module "./seller-decision.js" { interface SellerDecision { network?: string } }
@@ -14,6 +14,7 @@ function describe(agent: AgentRecord, decision: SellerDecision, state: SellerOpe
   const offer = decision.effect.offer;
   return { network: decision.network, quoteId: decision.quoteId, seller: agent.address, offerId: offer.id, listingId: offer.listingIdHex,
     listing: offer.listing, terms: decision.action, metadataHash: offer.specHashHex, priceLamports: offer.priceLamports,
+    ...(offer.mint && {priceMint:offer.mint, priceDecimals:6}),
     fundedLamports: amount, state, fundingSignature: signature, listingSignature: offer.signatures.create ?? null };
 }
 

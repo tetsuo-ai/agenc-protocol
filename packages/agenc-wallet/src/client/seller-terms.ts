@@ -36,6 +36,9 @@ export interface SellerFundingRows {
   alreadyStaked?: Money;
   lockedStake: Money;
   claimDeposits: Money;
+  usdcDeposits?: Money;
+  usdcAvailable?: Money;
+  usdcAccountRent?: Money;
   registrationRent: Money;
   listingRent: Money;
   moderationRent: Money;

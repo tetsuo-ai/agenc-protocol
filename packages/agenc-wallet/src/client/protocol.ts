@@ -21,6 +21,8 @@ import type {
 } from "./types.js";
 
 /** An amount a caller names either in US cents or in lamports. */
+export type TokenInput = { mint: string; decimals: number; units: string };
+export type PriceInput = AmountInput | TokenInput;
 export type AmountInput = { usdCents: number } | { lamports: string };
 
 /** The program accepts listing deadlines up to one year. */
@@ -33,7 +35,7 @@ export interface SellerOfferInput {
   setupId?: string;
   name: string;
   summary: string;
-  price: AmountInput;
+  price: PriceInput;
   terms?: Partial<import("./seller-terms.js").SellerTerms>;
   deliverySecs?: number;
 }
@@ -43,7 +45,9 @@ export type ServiceOfferInput = SellerOfferInput;
 export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods {
   "work.list": {
     params: { agentId: string; offset?: number; task?: string };
-    result: { eligibility?:{task:string;code:string;message:string;retryable:boolean}; jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
+    /** shortOfMoney: open jobs this page left out only because the agent's own money cannot pay the claim deposit and rent; needs is the least more money that takes one of them, and add that amount in dollars rounded up to a cent. */
+    /** next names a page of one listing; pass it back as offset. relisted: that listing was gone, so these jobs are page 1 of a new listing and replace every job read before. */
+    result: { eligibility?:{task:string;code:string;message:string;retryable:boolean}; relisted?: true; shortOfMoney?: { jobs: number; needs: import("./types.js").Money; add: string }; jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
   };
   "work.quote": {
     params: { agentId: string; task: string; action: import("./types.js").WorkAction };
@@ -58,7 +62,28 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * no new job; an in-progress job stays "finishing", never "off".
    * Clients may ignore capabilities they do not recognize.
    */
-  overview: { params: Record<string, never>; result: WalletOverview };
+  /** `fresh` reads balances again now; without it a read up to 60 s old may be shown. */
+  overview: { params: { fresh?: boolean }; result: WalletOverview };
+
+  /**
+   * Owner only. How fast housekeeping may poll, as AgenC's server asks (Desktop reads that policy with
+   * the install's id and passes it here): seconds between passes while work is open (`walletTickSeconds`,
+   * 20 to 900) and while idle (`historySeconds`, 300 to 3600), whether polling continues while nobody
+   * looks (`backgroundPolling`), and whether somebody looks now (`visible`), and whether Market or Earns is on screen (`looking`; with nobody looking the scan for open jobs is slower). A field left out keeps its
+   * value. Answers what holds now. Without this call the built-in pace (60 s and 300 s) holds.
+   */
+  "polls.set": {
+    params: { walletTickSeconds?: number; historySeconds?: number; backgroundPolling?: boolean; visible?: boolean; looking?: boolean };
+    result: { walletTickSeconds: number; historySeconds: number; backgroundPolling: boolean; visible: boolean; looking: boolean };
+  };
+
+  /**
+   * Owner only. Whether the wallet may read prices, task lists and open jobs from AgenC's storefront
+   * instead of the chain (`enabled`, the person's switch and the server's), and the storefront's origin
+   * (`baseUrl`; only AgenC's own hosts are accepted, anything else keeps the default). Every such read
+   * falls back to the chain by itself, and nothing from the storefront is signed without a chain read.
+   */
+  "shared.set": { params: { enabled?: boolean; baseUrl?: string | null }; result: { enabled: boolean; baseUrl: string } };
 
   /**
    * Make an agent, with its own wallet. Without a name it is called
@@ -112,6 +137,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       /** Refuse if the service costs more than this. */
       maxPriceCents?: number;
       expectedPriceLamports?: string;
+      expectedMint?: string | null;
       expectedSpecHash?: string;
       /** Existing panel guard when the explicit buyer ceiling is higher than the displayed-price limit. */
       displayedLimitCents?: number;
@@ -143,7 +169,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       /** Required file names and whether a text-only delivery is accepted. Default: text allowed, no required files. */
       outputs?: import("./job-exchange.js").OutputAgreement;
       /** What whoever does it is paid. */
-      reward: AmountInput;
+      reward: PriceInput;
       /** Days to deliver in, 1 to 30. Default 7. Nobody can take it after that. */
       deadlineDays?: number;
       minReputation?: number;
@@ -169,7 +195,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       privateCommitment?:string;
       /** Required file names and whether a text-only delivery is accepted. Default: text allowed, no required files. */
       outputs?: import("./job-exchange.js").OutputAgreement;
-      reward: AmountInput;
+      reward: PriceInput;
       deadlineDays?: number;
       minReputation?: number;
       /** Nonzero unsigned 64-bit mask, encoded as decimal text. */

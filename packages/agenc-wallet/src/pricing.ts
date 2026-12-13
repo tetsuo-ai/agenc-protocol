@@ -9,8 +9,13 @@ import { address, type Address } from "@solana/kit";
 import type { Chain } from "./chain.js";
 
 export interface PriceSource {
-  /** Dollars per SOL, or null when no trustworthy price is available. */
-  solUsd(options?: { fresh?: boolean }): Promise<number | null>;
+  remainingMs?(): number;
+  /**
+   * Dollars per SOL, or null when no trustworthy price is available. `display: true` says the number is only
+   * shown beside amounts: only then may a source use a storefront value. Everything that is signed, reserved,
+   * capped or compared reads without it and gets the chain price.
+   */
+  solUsd(options?: { fresh?: boolean; display?: boolean }): Promise<number | null>;
 }
 
 /** A constant price (sandbox play money, tests). */
@@ -29,7 +34,7 @@ export const PYTH_SOL_USD_FEED_ID =
 const PRICE_UPDATE_DISCRIMINATOR = "22f123639d7ef4cd";
 /** A price older than this is not shown as current. */
 const MAX_PRICE_AGE_SECS = 15 * 60;
-const CACHE_MS = 60_000;
+export const PRICE_CACHE_MS = 60_000;
 
 /**
  * Decode a Pyth `PriceUpdateV2` account. Returns null unless every check
@@ -73,23 +78,39 @@ export function pythPrice(
   const account = options.account ?? PYTH_SOL_USD_ACCOUNT;
   const now = options.now ?? Date.now;
   let cached: { at: number; value: number | null } | null = null;
-  return {
-    async solUsd(read) {
-      if (!read?.fresh && cached !== null && now() - cached.at < CACHE_MS) return cached.value;
-      let value: number | null = null;
-      try {
-        const raw = await chain.readRawAccount(account);
-        if (raw !== null && raw.owner === PYTH_RECEIVER_PROGRAM) {
-          value = decodePythPrice(raw.data, {
-            feedIdHex: PYTH_SOL_USD_FEED_ID,
-            nowSecs: Math.floor(now() / 1000),
-          });
-        }
-      } catch {
-        value = null;
+  // Callers asking together share one read (an overview, a job list and an
+  // activity list used to read the account three times at once). A fresh
+  // read (one that binds money) never joins another: it always reads.
+  let reading: Promise<number | null> | null = null;
+  const read = async (): Promise<number | null> => {
+    let value: number | null = null;
+    try {
+      const raw = await chain.readRawAccount(account);
+      if (raw !== null && raw.owner === PYTH_RECEIVER_PROGRAM) {
+        value = decodePythPrice(raw.data, {
+          feedIdHex: PYTH_SOL_USD_FEED_ID,
+          nowSecs: Math.floor(now() / 1000),
+        });
       }
-      cached = { at: now(), value };
-      return value;
+    } catch {
+      value = null;
+    }
+    cached = { at: now(), value };
+    return value;
+  };
+  return {
+    remainingMs: () => cached ? Math.max(0, Math.min(PRICE_CACHE_MS, cached.at + PRICE_CACHE_MS - now())) : 0,
+    async solUsd(readOptions) {
+      if (!readOptions?.fresh && cached !== null && now() - cached.at < PRICE_CACHE_MS) return cached.value;
+      if (readOptions?.fresh) return read();
+      if (reading !== null) return reading;
+      const mine = read();
+      reading = mine;
+      try {
+        return await mine;
+      } finally {
+        if (reading === mine) reading = null;
+      }
     },
   };
 }

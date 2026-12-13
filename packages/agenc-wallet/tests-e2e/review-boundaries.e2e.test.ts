@@ -6,6 +6,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import type { WalletState } from "../src/store.js";
+import { PollPolicy } from "../src/poll-policy.js";
 import { HAIKU, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 
 import { reviewRpc } from "./review-rpc.js";
@@ -43,6 +44,16 @@ it("refuses a cancel clicked after delivery and reads current terms while histor
   expect(history).not.toHaveBeenCalled();
   expect(await world.wallet.reviewRecord(job.id)).toMatchObject({ termsAvailable: true, historyAvailable: false });
 }, 15000);
+
+it("shows the maximum priority fee inside a buyer decision quote", async () => {
+  let maximum = 5_000n;
+  world = await startWorld({ chain: base => ({ ...base, get transferFeeLamports() { return maximum; } }) });
+  const job = await hire((await buyer()).id);
+  await world.sandbox.workOnce();
+  maximum = 55_000n;
+  const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  expect(quote).toMatchObject({ canPay: true, fee: { lamports: "55000" }, maximumPriorityFee: { lamports: "50000" } });
+});
 
 it("reports public evidence and an unsent rejection after the balance drops", async () => {
   world = await startWorld({ services: (services, sandbox) => ({ ...services,
@@ -102,7 +113,7 @@ it("uses the quoted rent shortfall and fee when the payer has exactly the displa
   expect(state().agents[agent.id]!.refills.filter(r => r.id?.startsWith("review:")).map(r => r.lamports)).toEqual([quote.rejectionTotal.lamports]);
 });
 
-it("preflights allowance before publication and serializes concurrent decisions for the same payer", async () => {
+it("preflights money before publication and serializes concurrent decisions for the same payer", async () => {
   const published = vi.fn();
   world = await startWorld({ services: base => ({ ...base, postChangeRequest: async (...args) => {
     published(); return base.postChangeRequest!(...args);
@@ -111,13 +122,18 @@ it("preflights allowance before publication and serializes concurrent decisions 
   const jobs = [await hire(agent.id), await hire(agent.id, await world.sandbox.addService({ ...HAIKU, name: "Second writer" }))];
   await world.sandbox.workOnce();
   await Promise.all(jobs.map(job => world.wallet.getJob(job.id, true)));
-  const approve = async (id: string) => world.wallet.confirmReview(id, await world.wallet.draftReview(id, "reject", "A line is missing."), true);
+  const turnDown = async (id: string) => world.wallet.confirmReview(id, await world.wallet.draftReview(id, "reject", "A line is missing."), true);
+  // The person's yes covers a turn-down above the agent's daily amount (rt12-a bug 1), but never money the agent does not have.
   await world.wallet.setPolicy(agent.id, { askAboveCents: 500, refill: { ...REVIEW_ALLOWANCE, enabled: false } });
-  await expect(approve(jobs[0]!.id)).rejects.toThrow(/allowance/);
-  expect(published).not.toHaveBeenCalled();
   // Different providers share one creator record. Both first-turn-down quotes include its rent.
   const total = (await world.wallet.reviewRecord(jobs[0]!.id)).quote!.rejectionTotal;
-  await world.wallet.setPolicy(agent.id, { askAboveCents: 500, refill: { ...REVIEW_ALLOWANCE, perDayCents: Math.ceil(Number(total.lamports) / 100000 + state().agents[agent.id]!.jobSpends!.reduce((sum, row) => sum + Number(row.microcents) / 1_000_000, 0)) } });
+  const svm = world.sandbox.market.svm;
+  const payer = () => svm.getAccount(address(agent.address))!;
+  svm.setAccount({ ...payer(), lamports: BigInt(total.lamports) - 1n } as never);
+  await expect(turnDown(jobs[0]!.id)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect(published).not.toHaveBeenCalled();
+  // Enough for one of the two: only one is sent, and it is charged once.
+  svm.setAccount({ ...payer(), lamports: BigInt(total.lamports) } as never);
   const drafts = await Promise.all(jobs.map(job => world.wallet.draftReview(job.id, "reject", "A line is missing.")));
   const outcomes = await Promise.allSettled(jobs.map((job, i) => world.wallet.confirmReview(job.id, drafts[i]!, true)));
   expect(outcomes.filter(result => result.status === "fulfilled")).toHaveLength(1);
@@ -198,7 +214,10 @@ it("filters contest, multi-worker and token actions using the submitted job's ch
   expect((await world.wallet.reviewRecord(job.id)).resubmitBy).toBe(Number(held.expiresAt) * 1000);
 });
 
-it.each((["before signing", "after signing"] as const).flatMap(stage =>
+// 0.1.24 (review): a decision reads the delivery before its blockhash is read, no longer in its signer, where those
+// reads aged the blockhash. A delivery changed before that read is refused with nothing sent; one changed after it,
+// while the blockhash is read or once signed, is refused on chain by the decision's signed guards.
+it.each((["before its read", "while its blockhash is read", "after signing"] as const).flatMap(stage =>
   (["approve", "reject", "change"] as const).map(action => ({ action, stage }))
 ))("refuses a changed delivery $stage for $action", async ({ action, stage }) => {
   let replace: (() => void) | undefined;
@@ -206,7 +225,7 @@ it.each((["before signing", "after signing"] as const).flatMap(stage =>
   world = await startWorld({ transport: base => ({ ...base,
     async getLatestBlockhash() {
       const latest = await base.getLatestBlockhash();
-      if (stage === "before signing") replace?.();
+      if (stage === "while its blockhash is read") replace?.();
       return latest;
     },
     async sendAndConfirm(tx) { sends++; if (stage === "after signing") replace?.(); return base.sendAndConfirm(tx); },
@@ -229,9 +248,168 @@ it.each((["before signing", "after signing"] as const).flatMap(stage =>
     svm.setAccount({ ...original, data: getTaskSubmissionEncoder().encode({ ...account, ...change }) } as never);
   };
   const before = sends;
+  if (stage === "before its read") replace();
   await expect(draft ? world.wallet.confirmReview(job.id, draft, true) : world.wallet.approveJob(job.id, undefined, true, undefined, quote.id))
-    .rejects.toThrow(/delivery changed/i);
-  expect(sends - before).toBe(stage === "before signing" ? 0 : 1);
-  if (stage === "before signing") expect(state().reviewIntents?.[job.id]?.receipt).toBeUndefined();
+    // A change before the decision is sent is caught by its quote check or its own read, in their words.
+    .rejects.toThrow(/delivery.{0,40}changed/i);
+  expect(sends - before).toBe(stage === "before its read" ? 0 : 1);
+  if (stage === "before its read") expect(state().reviewIntents?.[job.id]?.receipt).toBeUndefined();
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
+});
+
+it.each([true, false])("keeps a landed turn-down charged through missing history (success seen %s)", async seen => {
+  let loseReply = false, missing = true, statusVisible = seen;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Turn-down reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base,
+      // Two absent statuses past the last valid height give "expired" even on a lagging node.
+      async reviewSendOutcome(receipt) { return statusVisible ? base.reviewSendOutcome!(receipt) : "expired"; },
+      async reviewDebit(signature, payer) { return missing ? null : base.reviewDebit!(signature, payer); },
+    }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
+  const before = await world.balance(agent.address);
+  loseReply = true;
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/job record/);
+  const debit = before - await world.balance(agent.address);
+  expect(debit).toBeGreaterThan(world.sandbox.chain.transferFeeLamports);
+  const intent = () => state().reviewIntents![job.id]!;
+  const signature = intent().receipt!.signature;
+  const charged = () => state().agents[agent.id]!.refills.filter(row => row.signature === signature).map(row => row.lamports);
+  expect(charged()).toEqual([String(debit)]);
+  const room = async () => (await world.wallet.quoteEarn(agent.id)).dailyRemaining.lamports;
+  const reserved = await room();
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  statusVisible = false;
+  world.clock.now += 120_000;
+  world.sandbox.advanceClock(120);
+  await world.wallet.tick();
+  expect.soft(await room()).toBe(reserved);
+  expect(charged()).toEqual([String(debit)]);
+  expect(intent().receipt?.signature).toBe(signature);
+  if (seen) expect(intent().confirmed).toBe(true);
+  statusVisible = true;
+  missing = false;
+  world.clock.now += 300_000;
+  world.sandbox.advanceClock(300);
+  await world.wallet.tick();
+  expect(intent()).toMatchObject({ confirmed: true, reconciled: true });
+  expect(charged()).toEqual([String(debit)]);
+});
+
+it("releases a dropped review only after the saved transaction cannot land", async () => {
+  let drop = false;
+  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    if (drop) { drop = false; throw new Error("Dropped before dispatch"); }
+    return base.sendAndConfirm(tx, guard);
+  } }) });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
+  drop = true;
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/job record/);
+  const signature = state().reviewIntents![job.id]!.receipt!.signature;
+  const charged = () => state().agents[agent.id]!.refills.some(row => row.signature === signature);
+  await world.wallet.tick();
+  expect(charged()).toBe(true);
+  world.sandbox.market.expireBlockhash();
+  world.clock.now += 60_000;
+  await world.wallet.tick();
+  expect(charged()).toBe(false);
+  expect(state().reviewIntents![job.id]!.receipt).toBeUndefined();
+});
+
+it("backs off a missing approval debit across restarts and waits out the daily hold", async () => {
+  let loseReply = false, missing = true, debits = 0, statuses = 0;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Approval reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base,
+      async reviewSendOutcome(receipt) { statuses++; return base.reviewSendOutcome!(receipt); },
+      async reviewDebit(signature, payer) { debits++; return missing ? null : base.reviewDebit!(signature, payer); },
+    }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  loseReply = true;
+  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/job record/);
+  const pass = async (seconds: number) => {
+    world.clock.now += seconds * 1000;
+    world.sandbox.advanceClock(seconds);
+    await world.wallet.tick();
+  };
+  await pass(0);
+  expect(state().jobs[job.id]?.outcome).toBe("paid");
+  await pass(20);
+  await world.wallet.close();
+  const polls = new PollPolicy(() => world.clock.now);
+  world.wallet = await world.reopen({ polls });
+  await pass(20);
+  expect({ statuses, debits }).toEqual({ statuses: 1, debits: 1 });
+  expect(state().agents[agent.id]!.refills.filter(row => row.id?.startsWith("review:"))).toHaveLength(1);
+  await pass(20);
+  expect(debits).toBe(2);
+  await pass(60);
+  expect(debits).toBe(2);
+  polls.noteRefusal(6 * 3_600_000);
+  missing = false;
+  await pass(60);
+  expect(debits).toBe(2);
+  await pass(6 * 3600);
+  await pass(60);
+  expect(debits).toBe(3);
+  expect(state().reviewIntents?.[job.id]).toMatchObject({ confirmed: true, reconciled: true });
+});
+
+it("reconciles a lost approval reply on a paid job without opening the review record", async () => {
+  let loseReply = false, pending = true, checks = 0;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const result = await base.sendAndConfirm(tx, guard);
+      if (loseReply) { loseReply = false; throw new Error("Approval reply lost"); }
+      return result;
+    } }),
+    chain: base => ({ ...base, async reviewSendOutcome(receipt) {
+      checks++;
+      return pending ? "pending" : base.reviewSendOutcome!(receipt);
+    } }),
+  });
+  const agent = await buyer();
+  const job = await hire(agent.id);
+  await world.sandbox.workOnce();
+  await world.wallet.getJob(job.id, true);
+  const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  loseReply = true;
+  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/job record/);
+  const afterPayment = await world.balance(agent.address);
+  await world.wallet.tick();
+  expect(state().jobs[job.id]?.outcome).toBe("paid");
+  expect(state().reviewIntents?.[job.id]?.confirmed).toBe(false);
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  pending = false;
+  checks = 0;
+  world.clock.now += 60_000;
+  world.sandbox.advanceClock(60);
+  await world.wallet.tick();
+  await world.wallet.tick();
+  expect(state().reviewIntents?.[job.id]).toMatchObject({ confirmed: true, reconciled: true });
+  expect(checks).toBe(1);
+  expect(state().agents[agent.id]!.refills.filter(row => row.id?.startsWith("review:")).map(row => row.lamports)).toEqual(["5000"]);
+  expect(await world.balance(agent.address)).toBe(afterPayment);
 });

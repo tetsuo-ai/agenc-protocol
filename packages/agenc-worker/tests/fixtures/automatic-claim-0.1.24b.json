@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "agentIdHex": null,
+  "openClaim": {
+    "task": "F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc",
+    "claimedAt": "2026-07-18T00:00:00.000Z",
+    "phase": "claiming",
+    "claimTransactionSignature": "HJHxkb69tBTJnfXsv4zb5ugKeBHrVhuwrhZdo1dE8P5NCJfnJrh9T2RQCdvUfaouVgnLuuuRAJWKzp7WypwTpKF"
+  },
+  "totalEarnedBaseline": "0",
+  "submissions": []
+}

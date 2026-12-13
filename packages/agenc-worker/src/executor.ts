@@ -55,6 +55,10 @@ const BASE_ENV_ALLOWLIST = ["LANG", "LC_ALL", "LC_CTYPE", "TZ"] as const;
  * worker gives such a job up at once and gives the claim back where it can.
  */
 export const SELLER_SETUP_EXIT = 78;
+/** The Core room proved its last attempt was unsent and saved a lower output ceiling. */
+export const MODEL_ADMISSION_RETRY_EXIT = 79;
+/** Core could not admit even the smallest output ceiling, or the allocation is empty. */
+export const MODEL_ALLOWANCE_EXHAUSTED_EXIT = 80;
 
 export class ExecutorError extends Error {
   override name = "ExecutorError";
@@ -171,7 +175,7 @@ function isolatedEnvironment(
   return env;
 }
 
-function executablePath(command: string): string | null {
+export function executablePath(command: string): string | null {
   const candidates: string[] = [];
   if (path.isAbsolute(command) || command.includes("/") || command.includes("\\")) {
     candidates.push(path.resolve(command));
@@ -361,16 +365,17 @@ export async function runExecutor(options: {
       cleaned = true;
       rmSync(scratchDir, { recursive: true, force: true });
     };
+    const walletRoom = !unsafe && (argv[2] === "job" || argv[2] === "self-test") && process.platform !== "win32";
     const child = spawn(resolvedCommand, args, {
       shell: false, // NEVER a shell — see the module invariants.
       // stderr is task-influenced too. Drain it through a hard cap instead of
       // inheriting it into an operator terminal or an unbounded service log.
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: walletRoom ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       ...(unsafe
         ? {}
         : {
             cwd: scratchDir!,
-            env: { ...isolatedEnvironment(scratchDir!, options.envAllowlist ?? []), AGENC_JOB_REVIEW_INPUTS: options.reviewInputs?.length ? "1" : "0" },
+            env: { ...isolatedEnvironment(scratchDir!, options.envAllowlist ?? []), ...(walletRoom && { AGENC_JOB_WALLET_PID: String(process.pid) }), AGENC_JOB_REVIEW_INPUTS: options.reviewInputs?.length ? "1" : "0" },
             detached: process.platform !== "win32",
           }),
     });
@@ -390,6 +395,12 @@ export async function runExecutor(options: {
     }, timeoutMs);
     let grace: ReturnType<typeof setTimeout> | null = null;
     const onAbort = (): void => {
+      if (signal?.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
+        failure = new ExecutorError("The job deadline passed.", { exitCode: null, signal: null, reason: "timeout" });
+        clearTimeout(timer);
+        killExecutor(child);
+        return;
+      }
       if (failure === null) {
         failure = new ExecutorError("executor was stopped", {
           exitCode: null,
@@ -406,7 +417,7 @@ export async function runExecutor(options: {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout!.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes > maxStdoutBytes) {
         if (failure === null) {
@@ -421,7 +432,7 @@ export async function runExecutor(options: {
       chunks.push(chunk);
     });
 
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr!.on("data", (chunk: Buffer) => {
       stderrBytes += chunk.length;
       if (stderrBytes > maxStderrBytes) {
         if (failure === null) {

@@ -8,8 +8,14 @@ import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES } from "
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewQuote } from "./client/reviews.js";
 import { WalletError } from "./errors.js";
 import { disputeDeposit, readProgramAccount, readSubmission, readTask, readTurnDownOnChain, snapshotReader } from "./market.js";
-import { publishReviewBytes, type MarketServices } from "./services.js";
+import { publishReviewBytes, type MarketServices, type PublishOptions } from "./services.js";
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
+import { USDC, tokenLedger } from "./token.js";
 import { money } from "./views.js";
+
+/** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
+ * two. From the third delivery on, a job can only be accepted or turned down. */
+export const MAX_REVISION_ROUNDS = 3;
 
 export function reviewNote(input: unknown): string {
   if (typeof input !== "string" || !input.trim() || input.trim().length > 2000) {
@@ -29,7 +35,7 @@ export function reviewAttachments(input: unknown, task: string): ReviewAttachmen
   }
 }
 
-export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void) {
+export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void, options: PublishOptions & { trusted?: readonly string[] } = {}) {
   const attachments = [...review.attachments];
   const files = review.files ?? [];
   if (!Array.isArray(files) || files.length + attachments.length > 8) throw new WalletError("BAD_REQUEST", "Attach up to eight files.");
@@ -50,6 +56,12 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
     const name = url.hash.slice(1);
     if (!name || !url.pathname.endsWith("/" + file.hash)) continue;
     if (!deliveryFileType(name)) throw new WalletError("BAD_REQUEST", "That file name or type is unsupported.");
+    // A file this wallet recorded as published for this decision needs no read of its public address: the record
+    // was written after the upload, and a read can only meet a cached 404 (0.1.30).
+    if (options.trusted?.includes(file.hash)) {
+      names.push(name);
+      continue;
+    }
     const bytes = await services.fetchFile(file.hash);
     if (!bytes || createHash("sha256").update(bytes).digest("hex") !== file.hash || deliveryFileProblem(name, bytes)) {
       throw new WalletError("BAD_REQUEST", "The referenced input file could not be verified.");
@@ -63,10 +75,8 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
     if (!services.fileLinkPrefix) throw new WalletError("NOT_AVAILABLE", "File storage is unavailable.");
     const hash = createHash("sha256").update(file.bytes).digest("hex");
     publishing(hash);
-    const existing = await services.fetchFile(hash).catch(() => null);
-    if (!existing || createHash("sha256").update(existing).digest("hex") !== hash) {
-      await publishReviewBytes(services, signer, file.bytes);
-    }
+    // Upload first: a read of the public address before it can leave a cached 404 at the store.
+    await publishReviewBytes(services, signer, file.bytes, options);
     publishing(hash, true);
     attachments.push({ uri: services.fileLinkPrefix + hash + "#" + encodeURIComponent(file.name), hash });
   }
@@ -112,12 +122,13 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   const pending = buying && held && !held.isCompleted && held.task === task && held.worker === provider && account.status === TaskStatus.PendingValidation && submission.account.status === SubmissionStatus.Submitted;
   const now = pending ? await chain.clusterTime() : null;
   const reviewOpen = now !== null && now <= Number(submission.account.reviewDeadlineAt);
-  // The wallet's settlement builder supplies native reward accounts only.
-  const canPay = reviewOpen && account.rewardMint.__option === "None";
+  const mint = account.rewardMint.__option === "Some" ? account.rewardMint.value : undefined;
+  const supported = !mint || mint === USDC;
+  const canPay = reviewOpen && supported;
   if (reviewOpen) {
-    if (account.taskType === TaskType.Exclusive && account.rewardMint.__option === "None") actions.push("reject");
+    if (supported && account.taskType === TaskType.Exclusive) actions.push("reject");
     if (!(account.taskType === TaskType.Competitive && account.reserved[0]! >= 1) &&
-        submission.account.submissionCount < 3) actions.push("change");
+        submission.account.submissionCount < MAX_REVISION_ROUNDS) actions.push("change");
   }
   if (!buying && account.status === TaskStatus.RejectFrozen) {
     const frozen = await readTurnDownOnChain(chain, task, provider);
@@ -131,19 +142,20 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   ]);
   if (!terms || terms.mode !== ValidationMode.CreatorReview || terms.task !== task ||
       Buffer.from(account.constraintHash).toString() !== "agenc-manual-validation-v2-seed!") return { quote, resubmitBy, lastRevision, frozenDelivery };
-  const bond = values.disputeBondForTask(account);
+  const bond = mint === USDC ? (await tokenLedger(chain,task,account.creator)).bond : mint ? 0n : values.disputeBondForTask(account);
   const deliveryHash = Buffer.from(submission.account.proofHash).toString("hex");
   const reviewEndsAt = Number(submission.account.reviewDeadlineAt) * 1000;
   const reviewWindowSeconds = Number(terms.reviewWindowSecs);
   // A released and retaken claim reopens round one at the same addresses. The
   // generation tells the claims apart and the decision asserts it.
   const claimGeneration = Buffer.from(account.reserved).readBigUInt64LE(3).toString();
-  const id = createHash("sha256").update(JSON.stringify([jobId, task, provider, funding, actions, deliveryHash, submission.account.submissionCount, claimGeneration,
+  const id = createHash("sha256").update(JSON.stringify([jobId, task, provider, ...(mint ? [mint] : []), funding, actions, deliveryHash, submission.account.submissionCount, claimGeneration,
     reviewEndsAt, reviewWindowSeconds, String(held?.expiresAt), String(account.deadline), String(record.lamports), String(disputeRent), String(bond), String(chain.transferFeeLamports)])).digest("hex");
-  quote = { ...funding, ...(buying && { submissionBound: true }), id, actions, deliveryHash, submissionCount: submission.account.submissionCount, claimGeneration, canPay, reviewEndsAt, reviewWindowSeconds, bond: money(bond, rate), fee: money(chain.transferFeeLamports, rate),
+  quote = { ...funding, ...(buying && { submissionBound: true }), id, actions, deliveryHash, submissionCount: submission.account.submissionCount, claimGeneration, canPay, reviewEndsAt, reviewWindowSeconds, bond: money(bond, rate,mint), fee: money(chain.transferFeeLamports, rate),
+    ...(chain.transferFeeLamports > BASE_FEE_LAMPORTS && { maximumPriorityFee: money(chain.transferFeeLamports - BASE_FEE_LAMPORTS, rate) }),
     estimatedResubmitBy: due === null || now === null ? null : Math.max(due, now + Math.max(86400, reviewWindowSeconds)) * 1000,
     rejectionTotal: money(chain.transferFeeLamports + record.lamports, rate),
-    disputeTotal: money(chain.transferFeeLamports + bond + disputeRent, rate),
+    disputeTotal: money(chain.transferFeeLamports + (mint ? 0n : bond) + disputeRent, rate),
     rejectionRent: money(record.lamports, rate), disputeRent: money(disputeRent, rate) };
   return { quote, resubmitBy, lastRevision, frozenDelivery };
 }

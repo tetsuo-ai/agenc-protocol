@@ -9,6 +9,7 @@ import {
   isSolanaError,
   SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
   SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
 } from "@solana/kit";
 import * as generatedErrors from "../generated/errors/agencCoordination.js";
@@ -335,6 +336,58 @@ export function isBlockhashExpiredError(error: unknown): boolean {
 }
 
 /**
+ * What a node's simulation said when it refused a transaction before
+ * broadcast (a `-32002` preflight failure), for the error's message: its
+ * transaction or instruction error and the compute units it used, for
+ * example `Computational budget exceeded (instruction #4); 600000 compute
+ * units`. Kit's own message for the refusal is only "Transaction simulation
+ * failed", so without this a log said nothing about why. Null when the
+ * failure was not such a refusal or the node said nothing more.
+ */
+function describePreflightRefusal(error: unknown): string | null {
+  for (const link of causeChain(error)) {
+    if (
+      !isSolanaError(
+        link,
+        SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+      )
+    ) {
+      continue;
+    }
+    const context = link.context as { err?: unknown; unitsConsumed?: unknown };
+    const parts: string[] = [];
+    const cause = (link as { cause?: unknown }).cause;
+    // Kit names the failing instruction in an instruction error's own message.
+    if (cause instanceof Error && cause.message) {
+      parts.push(cause.message);
+    } else if (context.err != null) {
+      try {
+        parts.push(
+          typeof context.err === "string"
+            ? context.err
+            : (JSON.stringify(context.err, (_key, value: unknown) =>
+                typeof value === "bigint" ? value.toString() : value,
+              ) ?? String(context.err)),
+        );
+      } catch {
+        parts.push(String(context.err));
+      }
+    }
+    const units = context.unitsConsumed;
+    if (
+      typeof units === "bigint" ||
+      (typeof units === "number" && Number.isFinite(units))
+    ) {
+      parts.push(`${units} compute units`);
+    }
+    return parts.length > 0
+      ? parts.join("; ").slice(0, MAX_CLASSIFIED_ERROR_TEXT_CHARS)
+      : null;
+  }
+  return null;
+}
+
+/**
  * Look up the generated human-readable message for a code, returning `null`
  * when the generated table is unavailable (production builds strip it) or the
  * code is unknown. Never throws — the generated lookup touches `process.env`,
@@ -410,7 +463,8 @@ export function toAgencError(
       ? `${label}: ${generatedMessage}`
       : `AgenC program error ${code} (0x${code.toString(16)})${errorName ? `: ${errorName}` : ""}`;
   } else if (error instanceof Error && error.message) {
-    message = `Transaction failed: ${error.message}`;
+    const refusal = describePreflightRefusal(error);
+    message = `Transaction failed: ${error.message}${refusal === null ? "" : `: ${refusal}`}`;
   } else {
     message = "Transaction failed";
   }

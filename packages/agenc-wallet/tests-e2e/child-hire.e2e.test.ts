@@ -23,7 +23,8 @@ async function parent(options?: ChildFixtureOptions) {
   return fixture;
 }
 it("separates two escrows, recovers the same owner decision, imports only verified bytes and pays the child when the parent fails", async () => {
-  const { grant, request, seller, buyer, job } = await parent();
+  const { grant, request: draft, seller, buyer, job } = await parent();
+  const request = { ...draft, brief: "Supply the ﬁrst report…" };
   let wallet = world.wallet;
   const before = await world.balance(seller.address);
   const parentBalance = await world.balance(buyer.address);
@@ -546,7 +547,7 @@ it("rejects a matching public criterion before calling private staging", async (
       },
       async (o) => (world = await startWorld(o)),
     ),
-  ).rejects.toThrow(/approved private input/);
+  ).rejects.toThrow("One of the checks looks like a line AgenC reserves (Share the approved input with supplier under grant). Reword that check.");
 }, 90000);
 
 it("keeps another child's review SOL when the owner reclaims a specific amount", async () => {

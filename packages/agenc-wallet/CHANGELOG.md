@@ -5,9 +5,39 @@ All notable changes to `@tetsuo-ai/agenc-wallet` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this package follows [Semantic Versioning](https://semver.org/).
 
+## 0.1.29 (unreleased)
+
+- A delivery on a job the person posted is now looked at for whether it can be read: the store's address or the
+  https pointer must return content, and its SHA-256 must match the recorded fingerprint. Only 404, 410, an empty
+  body or a fingerprint mismatch count as unreadable; a lost connection, a timeout or a 5xx is unknown and never
+  counted against the delivery (`probeDelivery`, `src/delivery-readability.ts`).
+- An unreadable delivery is warned about at once (job view `deliveryRead`, an activity note, an inbox event
+  `unreadable`) and looked at again after 10 minutes, an hour, then every hour.
+- New setting `jobs.unreadableSetting` (on by default): with it on, a delivery that was unreadable on two looks 30
+  minutes or more apart, never readable, whose review time ends within 3 hours, is turned down by the wallet with
+  the note "The delivery could not be read.", through the same send as the person's turn-down.
+- The address kept for a decision's published note (the evidence address of a dispute) is now the https address of the
+  store when there is one, so a reviewer can open it.
+
 ## 0.1.0 - unreleased
 
 First version. Not published.
+
+- One limit for every Solana call of the wallet on its connection
+  (`RpcLimit`, `limitedTransport`): on AgenC's connection at most 1.5 calls
+  a second with a burst of 20, below its 2 a second with a burst of 30. A
+  refusal (429 or 503) pauses every call for 15 s, doubling on each refusal
+  that follows to 2 minutes; a refused call is not asked again by the
+  connection layer (the caller's next pass asks again), and a read made
+  while the pause has more than 10 s to go fails at once, unsent
+  (`RpcBusyError`, network trouble). Sends and their status checks wait.
+  Confirmations are polled every 2 s. Replaces `politeTransport`.
+
+- A listing send cancelled while it still waited for its turn at the limit
+  is known not to have left the wallet: its outcome is settled at once
+  instead of after its blockhash expires (`UnsentSends`). A signature handed
+  to the connection once in the run is never taken for never sent, also when
+  a later resend of the same bytes gives up.
 
 - `AgentView.balanceKnown` and `WalletOverview.main.balanceKnown` say
   whether a balance was ever read. Offline the wallet still shows the last

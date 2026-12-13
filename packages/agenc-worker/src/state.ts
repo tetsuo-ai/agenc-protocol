@@ -86,7 +86,12 @@ export type OpenClaim = {
   /** An owner release was sent or may have been sent. Hold work until reconciled. */
   releaseRequestedAt?: string;
   ownerDecision?: true;
-  chosenAttempt?: { signature: string; lastValidBlockHeight: string; cleanup?: true; delivery?: SubmissionIntent };
+  /**
+   * A chosen Submit or Give back's signed attempt. `signedTransaction` (0.1.24): its exact bytes, saved before
+   * dispatch. `claimGeneration` (0.1.24): a Submit's claim, by the job's claim generation when it was quoted.
+   */
+  chosenAttempt?: { signature: string; lastValidBlockHeight: string; cleanup?: true; delivery?: SubmissionIntent; signedTransaction?: string;
+    claimGeneration?: string };
   /** A selected claim holds the room output for owner approval. */
   chosen?: true;
   jobEvidence?: JobEvidence;
@@ -101,6 +106,7 @@ export type OpenClaim = {
   /** Ambiguous claim transaction signature, when the SDK surfaced one. */
   claimTransactionSignature?: string;
   claimLastValidBlockHeight?: string;
+  claimSignedTransaction?: string;
   /** Rejected submission_count already acknowledged as request_changes. */
   revisionSubmissionCount?: number;
   /** Required exactly for `executed` and `uploading`. */
@@ -303,6 +309,14 @@ function decimal(value: unknown, label: string): string {
   return parsed;
 }
 
+/** A signed wire transaction, canonical base64 of at most a transaction's 1,232 bytes. */
+function signedWire(value: unknown, label: string): string {
+  const parsed = nonempty(value, label);
+  const bytes = Buffer.from(parsed, "base64");
+  if (bytes.length > 1_232 || bytes.toString("base64") !== parsed) fail(`${label} must be a signed transaction in canonical base64`);
+  return parsed;
+}
+
 function hash(value: unknown, label: string): string {
   const parsed = string(value, label);
   if (!HASH_HEX.test(parsed))
@@ -472,7 +486,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
       "jobEvidence",
       "jobEvidenceRef",
       "modelBudget",
-      "claimTransactionSignature", "claimLastValidBlockHeight",
+      "claimTransactionSignature", "claimLastValidBlockHeight", "claimSignedTransaction",
       "revisionSubmissionCount",
       "execution",
       "submission",
@@ -490,10 +504,12 @@ function openClaim(value: unknown, label: string): OpenClaim {
   let chosenAttempt: OpenClaim["chosenAttempt"];
   if (parsed.chosenAttempt !== undefined) {
     const attempt = record(parsed.chosenAttempt, label);
-    exactKeys(attempt, label, ["signature", "lastValidBlockHeight"], ["delivery", "cleanup"]);
+    exactKeys(attempt, label, ["signature", "lastValidBlockHeight"], ["delivery", "cleanup", "signedTransaction", "claimGeneration"]);
     chosenAttempt = { signature: nonempty(attempt.signature, label), lastValidBlockHeight: decimal(attempt.lastValidBlockHeight, label),
       ...(attempt.cleanup !== undefined && { cleanup: onlyTrue(attempt.cleanup, label) }),
-      ...(attempt.delivery !== undefined && { delivery: submissionIntent(attempt.delivery, label) }) };
+      ...(attempt.delivery !== undefined && { delivery: submissionIntent(attempt.delivery, label) }),
+      ...(attempt.signedTransaction !== undefined && { signedTransaction: signedWire(attempt.signedTransaction, `${label}.signedTransaction`) }),
+      ...(attempt.claimGeneration !== undefined && { claimGeneration: decimal(attempt.claimGeneration, `${label}.claimGeneration`) }) };
   }
   const phase = parsed.phase;
   if (
@@ -543,6 +559,7 @@ function openClaim(value: unknown, label: string): OpenClaim {
     ...(parsed.releaseRequestedAt !== undefined ? { releaseRequestedAt: iso(parsed.releaseRequestedAt, `${label}.releaseRequestedAt`) } : {}),
     ...(parsed.chosen !== undefined ? { chosen: onlyTrue(parsed.chosen, `${label}.chosen`) } : {}),
     phase,
+    ...(parsed.claimSignedTransaction !== undefined && { claimSignedTransaction: signedWire(parsed.claimSignedTransaction, label) }),
     ...(parsed.claimLastValidBlockHeight !== undefined && { claimLastValidBlockHeight: decimal(parsed.claimLastValidBlockHeight, label) }),
     ...(claimTransactionSignature !== undefined
       ? { claimTransactionSignature }
@@ -890,6 +907,12 @@ function migrateLegacyState(value: unknown): WorkerState {
   });
 }
 
+/** The 0.1.24b timeout journal. It fences the task across restarts without a live send to drain. */
+export function isSignatureOnlyAutomaticClaim(claim: OpenClaim | null): boolean {
+  return claim?.phase === "claiming" && !claim.chosen && !!claim.claimTransactionSignature &&
+    claim.claimLastValidBlockHeight === undefined && claim.claimSignedTransaction === undefined;
+}
+
 /** Fresh empty state. */
 export function emptyState(): WorkerState {
   return {
@@ -1196,6 +1219,16 @@ function archiveJobEvidence(stateDir: string, state: WorkerState): void {
   }
 }
 
+/** A wallet can fence the first claim write and publish completion only after fsync. */
+type BeforeWorkerSave = (agent: string, next: WorkerState) => () => void;
+const observers = new Map<string, BeforeWorkerSave>();
+
+export function observeWorkerSaves(root: string, before: BeforeWorkerSave): () => void {
+  if (observers.has(root)) throw new Error("Worker journals are already observed.");
+  observers.set(root, before);
+  return () => { observers.delete(root); };
+}
+
 /** Persist validated state atomically and durably. */
 export function saveState(stateDir: string, state: WorkerState): void {
   const validated = currentState(state);
@@ -1235,8 +1268,10 @@ export function saveState(stateDir: string, state: WorkerState): void {
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
+    const committed = observers.get(path.dirname(stateDir))?.(path.basename(stateDir), validated);
     renameSync(tmp, target);
     fsyncSync(directoryFd);
+    committed?.();
   } catch (error) {
     if (fd !== null) closeSync(fd);
     try {

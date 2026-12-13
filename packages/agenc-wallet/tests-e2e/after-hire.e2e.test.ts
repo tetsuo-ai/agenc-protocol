@@ -1,5 +1,5 @@
 import { chmodSync, cpSync, mkdtempSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { address } from "@solana/kit";
 import type { WalletState } from "../src/store.js";
@@ -65,7 +65,7 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
       return { stdout: Buffer.from(reviewInputs![0]!.bytes), exitCode: 0 };
     }, executor: { argv: [process.execPath, "-e",
       "process.stdout.write('First delivery')", "{prompt}"],
-      mode: "sandboxed", isolatedJobRoom: true, reserveRevisionBudget: true, envAllowlist: [], timeoutMs: 10000 }, pollIntervalMs: 100 },
+      mode: "sandboxed", jobRoom: true, isolatedJobRoom: true, reserveRevisionBudget: true, envAllowlist: [], timeoutMs: 10000 }, pollIntervalMs: 100 },
   });
   const { wallet } = world;
   const buyer = await wallet.createAgent("Buyer");
@@ -75,6 +75,9 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   await wallet.fundAgent(buyer.id, { usdCents: 500 });
   await setEarnWithApproval(wallet, seller.id, true, 10);
   const { job } = await wallet.post({ agentId: buyer.id, request: "Use the supplied text.", reward: { usdCents: 50 } });
+  // With housekeeping stopped, a local submission must update the buyer's
+  // job before the buyer opens it or next polls for review.
+  await eventually(async () => (await wallet.listJobs({ role: "buying" }, true)).find(row => row.id === job.id)?.status === "delivered");
   const delivery = await eventually(async () => {
     const current = await wallet.getJob(job.id, true);
     return current.result?.text === "First delivery" && current;
@@ -83,7 +86,8 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   expect(sellerJob.task).toBe(delivery.task);
   // A second owner session holds a signed decision for the first submission.
   const peerDir = mkdtempSync(join(tmpdir(), "review-peer-"));
-  cpSync(world.dataDir, peerDir, { recursive: true });
+  // The other device gets wallet data. Process locks belong to the source device.
+  cpSync(world.dataDir, peerDir, { recursive: true, filter: file => !["service.lock", "service-lock.sqlite"].includes(basename(file)) });
   chmodSync(join(peerDir, "earn", seller.id), 0o700);
   const lateDir = mkdtempSync(join(tmpdir(), "review-late-"));
   cpSync(peerDir, lateDir, { recursive: true });
@@ -157,6 +161,10 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   } else {
     const draft = await wallet.draftReview(job.id, action, freshNote);
     await wallet.confirmReview(job.id, draft, true);
+    if (action === "reject") {
+      const state = JSON.parse(readFileSync(join(world.dataDir, "state.json"), "utf8")) as WalletState;
+      expect(state.workRecords?.[sellerJob.id]?.turnDown).toMatchObject({ disputable: true, disputeOpen: true });
+    }
   }
   const reviewed = { submissionCount: 2, deliveryHash: second.result!.hash };
   history.pruneSubmissions();
@@ -207,7 +215,8 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
         ["change", due], ["reject", expect.any(Number)], ["dispute", expect.any(Number)],
       ]);
       expect(late.entries.find(entry => entry.action === "reject")?.appliedDelivery).toEqual(reviewed);
-      expect(late.entries.at(-1)).toMatchObject({ evidenceUri: expect.stringMatching(/^agenc:/), note: dispute.note });
+      // 0.1.29: the evidence address is the store's own https address when the network has one, so a reviewer can open it.
+      expect(late.entries.at(-1)).toMatchObject({ evidenceUri: expect.stringMatching(/^https:\/\/read\.invalid\/artifacts\/[0-9a-f]{64}$/), note: dispute.note });
     }
     history.pruneSubmissions();
     const unavailable = await lateReader.reviewRecord(sellerJob.id);

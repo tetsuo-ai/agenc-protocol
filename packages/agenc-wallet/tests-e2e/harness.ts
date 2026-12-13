@@ -71,6 +71,7 @@ export interface World {
 
 export async function startWorld(options: {
   mainLamports?: bigint;
+  programPath?: string;
   transport?: StartSandboxOptions["transport"];
   earn?: EarnOptions;
   /** Disable the fixture host self-test to exercise the configured probe. */
@@ -80,9 +81,9 @@ export async function startWorld(options: {
   services?: (services: MarketServices, sandbox: Sandbox) => MarketServices;
   config?: Partial<WalletConfig>;
 } = {}): Promise<World> {
-  const sandbox: Sandbox = await startSandbox({ followWallClock: false, transport: base => {
+  const sandbox: Sandbox = await startSandbox({ ...(options.programPath && {programPath:options.programPath}), followWallClock: false, transport: base => {
     const decorated = options.transport?.(base) ?? base;
-    return { ...decorated, async sendAndConfirm(tx) {
+    return { ...decorated, async sendAndConfirm(tx,guard) {
       const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
       if (msg.version === 0) for (const ix of msg.instructions) {
         if (msg.staticAccounts[ix.programAddressIndex] !== lighthouse.LIGHTHOUSE) continue;
@@ -99,7 +100,7 @@ export async function startWorld(options: {
           expect.soft(account.exists ? account.programAddress : "11111111111111111111111111111111").not.toBe(lighthouse.LIGHTHOUSE);
         }
       }
-      return decorated.sendAndConfirm(tx);
+      return decorated.sendAndConfirm(tx,guard);
     } };
   } });
   const listing = await sandbox.addService(HAIKU);

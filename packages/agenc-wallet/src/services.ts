@@ -1,6 +1,6 @@
 import { ExchangeRelay } from "./exchange-relay.js";
 import { briefDeliverable as jobDeliverable, parseJobBrief } from "@tetsuo-ai/agenc-worker";
-import type { JobTerms } from "./client/types.js";
+import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./client/types.js";
 // Everything the wallet needs from OUTSIDE the chain, behind one interface:
 // the catalog of services, moderation attestations, job-spec hosting and
 // delivery storage. The hosted implementation talks to the public AgenC
@@ -11,13 +11,15 @@ import type { JobTerms } from "./client/types.js";
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { createPublicUriFetcher, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { MISSING_STATUSES, probeCandidates, type ReadState } from "./delivery-readability.js";
+import { createPublicUriFetcher, JobSpecError, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
 import type { DetailsCache } from "./listing-details.js";
 import { hostedDiscovery } from "./hosted-discovery.js";
 import { requestJson, record, safeAddress, tidyText } from "./hosted-http.js";
+import { isJobSpecText } from "./job-spec-text.js";
 import type { ServiceState } from "./client/discovery.js";
 export { tidyText } from "./hosted-http.js";
 
@@ -55,6 +57,7 @@ export interface CatalogRow {
   /** The provider's own terms, one plain line each. */
   terms: string[];
   details: DetailsState;
+  mint?: string | undefined;
   priceLamports: bigint;
   /** Average rating 1..5, or null when unrated. */
   rating: number | null;
@@ -68,7 +71,16 @@ export interface CatalogRow {
   specHashHex: string | null;
 }
 
+/** Apply the requested margin to the simulation, then cap the supplied unit
+ * price against that limit before the moderator signs the payment. */
+export interface ModerationBudgetRequest {
+  computeUnitPriceMicroLamports: string;
+  marginPercent: number;
+  maxPriorityFeeLamports: string;
+}
+
 export interface AttestTaskInput {
+  computeBudget?: ModerationBudgetRequest;
   task: Address;
   jobSpecHashHex: string;
   jobSpec: Record<string, unknown>;
@@ -79,6 +91,7 @@ export interface AttestTaskInput {
 }
 
 export interface AttestListingInput {
+  computeBudget?: ModerationBudgetRequest;
   listing: Address;
   /** The canonical hash of `spec`, as committed in the listing on-chain. */
   specHashHex: string;
@@ -101,7 +114,10 @@ export interface PublishListingInput {
 
 export interface PublishJobInput {
   terms?: JobTerms;
-  /** The name of the service being hired, or a posted request's own short title. */
+  /**
+   * The name of the service being hired, or a posted request's own short title. This, the request and every check
+   * are in the form the marketplace publishes them (`normalizeJobSpecText`), as the wallet quoted them.
+   */
   title: string;
   /** What the buyer wants done, in their words. */
   request: string;
@@ -195,11 +211,12 @@ export interface MarketServices {
   /**
    * Fetch a delivery. `resultData` is the 64-byte pointer the provider
    * recorded with the job. Returns bytes only when they hash to
-   * `proofHashHex`; otherwise null.
+   * `proofHashHex`; otherwise null, after telling `onMiss` why when asked.
    */
   fetchResult(input: {
     proofHashHex: string;
     resultData: Uint8Array;
+    onMiss?: (why: DeliveryMiss) => void;
   }): Promise<{ bytes: Uint8Array; uri: string | null } | null>;
   /** Delivery publishing for an agent that earns, or null when unavailable. */
   resultUploader(signer: KeyPairSigner): ResultUploader | null;
@@ -212,11 +229,24 @@ export interface MarketServices {
   /**
    * A file that came with a delivery, by its sha-256. The bytes are checked
    * against it; anything else, and a file that cannot be had, is null. The
-   * file is always fetched from this network's own delivery store, never
-   * from an address a delivery names.
+   * file is fetched by hash from the configured store and registry, never
+   * from an address a delivery names. A null result without an explicit
+   * reason is inconclusive.
    */
-  fetchFile(sha256Hex: string): Promise<Uint8Array | null>;
+  fetchFile(sha256Hex: string, onMiss?: (why: DeliveryMiss) => void): Promise<Uint8Array | null>;
+  /**
+   * One read of a file by its sha-256 that tells apart what answered (0.1.30): the bytes (checked against the hash),
+   * the store saying it has no such file (404, 410), other bytes, and a store that could not be asked (5xx, 429, a
+   * lost connection, a timeout, a file over the size cap). Used only by the read-back of published evidence.
+   */
+  probeFile?(sha256Hex: string, timeoutMs: number): Promise<FileProbe>;
   fetchReviewEvidence?(uri: string, hash: string): Promise<Uint8Array | null>;
+  /**
+   * Whether a delivery can be read, decided on what each place answered (0.1.29): only a definite answer (404, 410,
+   * an empty body, a fingerprint that does not match) is "unreadable"; a lost connection, a timeout or a 5xx is
+   * "unknown". Absent where there is no delivery store to ask (a practice network).
+   */
+  probeDelivery?(input: { proofHashHex: string; resultData: Uint8Array }): Promise<{ state: ReadState; reason: string }>;
   /** Resolver for `agenc://` job-spec addresses the earn side may meet. */
   resolveAgencUri?: UriFetcher;
   /**
@@ -225,23 +255,130 @@ export interface MarketServices {
    * when the network has no message host, and asking for changes is then
    * unavailable.
    */
-  postChangeRequest?(envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner): Promise<void>;
+  postChangeRequest?(envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, options?: PublishOptions): Promise<void>;
   /** The message host the earn side reads change requests from. */
   taskThreadTransport?: ReturnType<typeof taskThread.createContentTransport>;
 }
 
-/** Check the public read path before committing a fingerprint or referencing a file. */
-export async function publishReviewBytes(services: MarketServices, signer: KeyPairSigner, bytes: Uint8Array): Promise<string> {
+/** What one read of a published file found (see `MarketServices.probeFile`). */
+export type FileProbe =
+  | { state: "found"; bytes: Uint8Array }
+  | { state: "missing" }
+  | { state: "other" }
+  | { state: "unreachable" };
+
+/** Set on an upload answer the store confirmed: its sha256, byte count and public address are ours (0.1.30). */
+export const STORE_CONFIRMED_HEADER = "x-agenc-store-confirmed";
+
+/**
+ * One time budget for every read-back of one decision. It counts only re-reading: the waits between reads and the
+ * reads after the first one of each item. Upload time and each item's first read do not count.
+ */
+export interface ReadBackBudget {
+  ms: number;
+  usedMs: number;
+}
+
+export function newReadBackBudget(ms = READ_BACK_TOTAL_MS): ReadBackBudget {
+  return { ms, usedMs: 0 };
+}
+
+/** What one read of a file may take: 3 s, and 1 s more for every 64 KiB of the file (3 s for a note, 7 s for 256 KiB). */
+export function readTimeoutMs(size: number): number {
+  return READ_BACK_READ_MS + 1000 * Math.floor(size / 65_536);
+}
+
+export interface PublishOptions {
+  log?: (line: string) => void;
+  /** Shared by every item of one decision; one is made for a call that has none. */
+  budget?: ReadBackBudget;
+  /** Told when an item is published: whether its public copy was read back (false: the store confirmed it only). */
+  published?: (hash: string, readBack: boolean) => void;
+}
+
+async function probeOnce(services: MarketServices, hash: string, timeoutMs: number): Promise<FileProbe> {
+  if (services.probeFile) return services.probeFile(hash, timeoutMs).catch((): FileProbe => ({ state: "unreachable" }));
+  // A store without a probe: a miss is a miss, bytes that do not match are other bytes.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const bytes = await Promise.race([
+      services.fetchFile(hash),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+    if (!bytes) return { state: "missing" };
+    return sha256Hex(bytes) === hash ? { state: "found", bytes } : { state: "other" };
+  } catch {
+    return { state: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Publish bytes and check the public read path before committing a fingerprint or referencing a file.
+ * The upload goes first: a GET of a file's public address before its upload can leave a cached 404 at the store's
+ * edge for minutes. An upload that fails is then checked against the store (exactly these bytes there means
+ * published). After an upload the store confirmed, the read-back forgives only "the store says not found" (its
+ * public copy may not be served yet); other bytes and a store that cannot be asked fail. The upload is never
+ * repeated, and every read-back of one decision shares one time budget.
+ */
+export async function publishReviewBytes(
+  services: MarketServices,
+  signer: KeyPairSigner,
+  bytes: Uint8Array,
+  options: PublishOptions = {},
+): Promise<string> {
   const uploader = services.resultUploader(signer);
   if (!uploader) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
   const hash = sha256Hex(bytes);
-  const response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
-  const published = response.ok ? await services.fetchFile(hash) : null;
-  if (!published || sha256Hex(published) !== hash) {
-    throw new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  const failed = new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  const budget = options.budget ?? newReadBackBudget();
+  const readTimeout = readTimeoutMs(bytes.length);
+  let response: Response | null = null;
+  let thrown: unknown = null;
+  try {
+    response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
+  } catch (error) {
+    thrown = error;
   }
-  return hash;
+  if (!response?.ok) {
+    // The upload route may be down or busy while the store has the file: a resend still works.
+    const there = await probeOnce(services, hash, readTimeout);
+    if (there.state === "found") {
+      options.published?.(hash, true);
+      return hash;
+    }
+    if (thrown !== null) throw thrown;
+    throw failed;
+  }
+  const confirmed = response.headers.get(STORE_CONFIRMED_HEADER) === "1";
+  let last = await probeOnce(services, hash, readTimeout);
+  for (let attempt = 0; ; attempt += 1) {
+    if (last.state === "found") {
+      options.published?.(hash, true);
+      return hash;
+    }
+    if (last.state === "other") throw failed;
+    // A retry (its wait and a read that may take its whole timeout) starts only if the budget can hold it, so a
+    // store that never answers ends after the first read's timeout plus the budget at most.
+    const wait = READ_BACK_WAITS_MS[attempt];
+    if (wait === undefined || budget.usedMs + wait + readTimeout > budget.ms) break;
+    const started = Date.now();
+    await new Promise<void>(resolve => setTimeout(resolve, wait));
+    last = await probeOnce(services, hash, readTimeout);
+    budget.usedMs += Math.max(Date.now() - started, 0);
+  }
+  if (confirmed && last.state === "missing") {
+    options.log?.(`evidence ${hash}: the store confirmed the upload, its public copy is not served yet`);
+    options.published?.(hash, false);
+    return hash;
+  }
+  throw failed;
 }
+
+const READ_BACK_WAITS_MS = [500, 1000, 2000, 4000];
+const READ_BACK_TOTAL_MS = 10_000;
+const READ_BACK_READ_MS = 3000;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -260,11 +397,30 @@ export function decodeResultPointer(resultData: Uint8Array): string {
   }
 }
 
+/** Why a delivery could not be read (`fetchResult`'s `onMiss`), as `JobView.deliveryUnread` says it. */
+export type DeliveryMiss = DeliveryUnread;
+
+/**
+ * A read of a whole delivery that found nothing, in plain words: a delivery that is not where Market reads deliveries
+ * from, or not what its provider recorded, is not "try again" (0.1.23).
+ */
+export function deliveryMissError(why: DeliveryMiss | undefined): WalletError {
+  return why === "unpublished" || why === "mismatch"
+    ? new WalletError("NOT_FOUND", DELIVERY_UNREAD_WORDS[why])
+    : new WalletError("NETWORK", "The delivery could not be fetched right now. Try again in a moment.");
+}
+
 /** The sha-256 hex a result pointer names, when it names one. */
 export function digestFromPointer(pointer: string): string | null {
   if (HEX64.test(pointer)) return pointer;
   const hexUri = /^agenc:\/\/(?:result|artifact)\/sha256\/([0-9a-f]{64})$/.exec(pointer);
   if (hexUri) return hexUri[1]!;
+  // The AgenC kit's pointer: the digest as 43 base64url characters (32 bytes).
+  const kit = /^artifact:sha256:([A-Za-z0-9_-]{43})$/.exec(pointer);
+  if (kit) {
+    const bytes = Buffer.from(kit[1]!, "base64url");
+    return bytes.length === 32 ? bytes.toString("hex") : null;
+  }
   const compact = /^ag:\/\/a\/([A-Za-z0-9_-]{43})$/.exec(pointer);
   if (compact) {
     const bytes = Buffer.from(compact[1]!, "base64url");
@@ -315,6 +471,14 @@ export interface HostedServicesOptions {
    * deliveries are then shown only when the provider recorded an https link.
    */
   artifactBaseUrl?: string | null;
+  /**
+   * Marketplace registry the AgenC kit publishes deliveries to, read only: a delivery with sha-256 `h` is served at
+   * `<base>/<h>`. It can only find a delivery (bytes that match the fingerprint); every other answer is ignored.
+   * Null or unset: deliveries are read exactly as without it.
+   */
+  artifactRegistryUrl?: string | null;
+  /** Control files per delivery store address; defaults to `FIXED_STORE_OBJECTS` (tests give their own). */
+  fixedStoreObjects?: Readonly<Record<string, readonly string[]>>;
   /**
    * Endpoint that stores a delivery for the earn side (signed upload).
    * Leave unset to deliver by fingerprint only.
@@ -386,6 +550,18 @@ export function artifactUploadMessage(sha256: string, wallet: string, ts: number
   return `agenc.ag artifact upload\nsha256: ${sha256}\nwallet: ${wallet}\nts: ${ts}`;
 }
 
+/**
+ * Three small deliveries that are in the production store today. A wallet that just started has no object of its
+ * own to check the store with, so it asks for these; they must stay in the store (replace a name if one is removed).
+ */
+export const FIXED_STORE_OBJECTS: Readonly<Record<string, readonly string[]>> = {
+  "https://hppmdbethfb8gze5.public.blob.vercel-storage.com": [
+    "4d0cf2451fb9354840a3f2fbff71574986aa92b46d7838128b216155d301a671",
+    "1645eb0827baa100385f5ae60b0cad8d6585a2587661302ac4d19b23ebf635b9",
+    "d67e6f5ab86006c33ab0005ec201ab9aa9b47a0f552350e989295eb18664c4c1",
+  ],
+};
+
 /** Marketplace services backed by the public AgenC endpoints. */
 export function createHostedServices(options: HostedServicesOptions = {}): MarketServices {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -394,6 +570,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   const attestUrl = trimBase(options.attestUrl ?? DEFAULT_ATTEST_URL, "attestation service");
   const artifactBaseUrl =
     options.artifactBaseUrl == null ? null : trimBase(options.artifactBaseUrl, "delivery store");
+  const artifactRegistryUrl =
+    options.artifactRegistryUrl == null ? null : trimBase(options.artifactRegistryUrl, "delivery registry");
   const artifactUploadUrl =
     options.artifactUploadUrl == null
       ? null
@@ -404,6 +582,58 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       : trimBase(options.specUploadUrl ?? `${siteUrl}/api/jobspecs`, "description store");
   const publicFetcher =
     options.publicFetcher ?? createPublicUriFetcher({ maxBytes: MAX_RESULT_BYTES });
+
+  // The control for "the store says not found": one object this wallet put in the delivery store, or read from it
+  // and checked against its fingerprint. A store that answers for that object has not lost its files. (A job
+  // description is not used: it lives at the job-spec address, not in the delivery store.) Kept for this process.
+  let knownInStore: string | null = null;
+  const ownStoreFetcher: UriFetcher = async (uri) => {
+    const bytes = await publicFetcher(uri);
+    const hash = artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/artifacts/`) ? uri.slice(`${artifactBaseUrl}/artifacts/`.length) : "";
+    if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;
+    return bytes;
+  };
+  // Only an explicit 404 or 410 establishes absence. The downloader also uses JobSpecError for the size cap.
+  const readFileAt = async (fetcher: UriFetcher, uri: string, hash: string, timeoutMs?: number): Promise<FileProbe> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const read = fetcher(uri);
+      const bytes = timeoutMs === undefined ? await read : await Promise.race([
+        read,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("read timed out")), timeoutMs); }),
+      ]);
+      if (bytes.length > MAX_RESULT_BYTES) return { state: "unreachable" };
+      return sha256Hex(bytes) === hash ? { state: "found", bytes } : { state: "other" };
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      if (!(error instanceof JobSpecUnreachableError) && typeof status === "number" && MISSING_STATUSES.includes(status)) {
+        return { state: "missing" };
+      }
+      return { state: "unreachable" };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const probeFile = async (hash: string, timeoutMs?: number): Promise<FileProbe> => {
+    if (artifactBaseUrl === null || !HEX64.test(hash)) return { state: "unreachable" };
+    return readFileAt(ownStoreFetcher, `${artifactBaseUrl}/artifacts/${hash}`, hash, timeoutMs);
+  };
+  const readRegistry = (hash: string) => artifactRegistryUrl === null ? null
+    : readFileAt(publicFetcher, `${artifactRegistryUrl}/${hash}`, hash);
+  const storeControl = async (): Promise<boolean> => {
+    if (artifactBaseUrl === null) return false;
+    // An object this process knows is the only control: if it is gone, the answer is no.
+    const names = knownInStore !== null ? [knownInStore] : ((options.fixedStoreObjects ?? FIXED_STORE_OBJECTS)[artifactBaseUrl] ?? []);
+    for (const hash of names) {
+      try {
+        const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${hash}`);
+        if (bytes.length > 0 && sha256Hex(bytes) === hash) return true;
+      } catch {
+        // try the next name
+      }
+    }
+    return false;
+  };
 
   let info: { at: number; moderator: Address } | null = null;
 
@@ -503,9 +733,9 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     ...discovery,
     exchangeRelay: new ExchangeRelay(new URL(siteUrl).origin, fetchImpl),
     ...(artifactBaseUrl !== null && artifactUploadUrl !== null ? {
-      async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner) {
+      async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, options?: PublishOptions) {
         const data = new TextEncoder().encode(taskThread.canonicalEnvelopeJson(taskThread.assertTaskThreadEnvelope(envelope)));
-        await publishReviewBytes(this, signer, data);
+        await publishReviewBytes(this, signer, data, options);
       },
     } : {}),
     async fetchReviewEvidence(uri, hash) {
@@ -575,30 +805,43 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
 
     async publishJobSpec(input) {
       // Plain fields. The marketplace turns them into the full request a
-      // worker reads, and says what that request hashes to.
+      // worker reads, and says what that request hashes to. The wallet quoted
+      // them in the form the kit publishes, so the brief it publishes must
+      // equal them, character for character; text in another form (a quote
+      // from before that, a caller that skipped it) is not even uploaded.
+      if (!inPublishedForm(input)) throw new WalletError("NOT_AVAILABLE", BRIEF_DIFFERS);
+      const title = jobTitle(input);
+      const { request } = input;
+      const needsDetails = request.length > JOB_SUMMARY_MAX;
+      const deliverables = [jobDeliverable(input.terms)];
       const published = await publish(
         input.signer,
         {
-          title: jobTitle(input),
-          summary: input.request,
-          ...(input.request.length > JOB_SUMMARY_MAX ? { details: input.request } : {}),
+          title,
+          summary: request,
+          ...(needsDetails ? { details: request } : {}),
           ...(input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
-          deliverables: [jobDeliverable(input.terms)],
+          deliverables,
         },
         "The marketplace would not publish this request.",
       );
-      if (input.terms) {
-        const spec = published.payload;
-        let brief;
-        try { brief = parseJobBrief(spec); }
-        catch (cause) { throw new WalletError("NOT_AVAILABLE", "The published brief conflicts with the quote.", { cause }); }
-        const description = brief.request;
-        if (spec.title !== jobTitle(input) || description !== input.request ||
-            spec.shortDescription !== input.request.slice(0, JOB_SUMMARY_MAX) ||
-            JSON.stringify(brief.acceptance) !== JSON.stringify(input.acceptance) ||
-            JSON.stringify(spec.deliverables) !== JSON.stringify([jobDeliverable(input.terms)])) {
-          throw new WalletError("NOT_AVAILABLE", "The published brief differs from the quote. Request a new quote.");
-        }
+      const spec = published.payload;
+      let brief;
+      try {
+        brief = parseJobBrief(spec);
+      } catch (cause) {
+        throw new WalletError("NOT_AVAILABLE", "The published brief conflicts with the quote.", { cause });
+      }
+      // Exactly what the card showed: never compared folded, since any text that folds to it would pass.
+      if (
+        spec.title !== title ||
+        brief.request !== request ||
+        spec.shortDescription !== request.slice(0, JOB_SUMMARY_MAX) ||
+        spec.fullDescription !== (needsDetails ? request : null) ||
+        JSON.stringify(brief.acceptance) !== JSON.stringify(input.acceptance) ||
+        JSON.stringify(spec.deliverables) !== JSON.stringify(deliverables)
+      ) {
+        throw new WalletError("NOT_AVAILABLE", BRIEF_DIFFERS);
       }
       return { spec: published.payload, hashHex: published.hashHex, uri: published.uri };
     },
@@ -614,6 +857,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
             spec: input.spec,
             specUri: input.specUri,
             payer: input.payer,
+            ...(input.computeBudget && { computeBudget: input.computeBudget }),
           },
         },
         { timeoutMs: 120_000, maxBytes: 64 * 1024 },
@@ -661,6 +905,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
             spec: input.jobSpec,
             specUri: input.jobSpecUri,
             payer: input.payer,
+            ...(input.computeBudget && { computeBudget: input.computeBudget }),
           },
         },
         { timeoutMs: 120_000, maxBytes: 64 * 1024 },
@@ -694,7 +939,26 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       );
     },
 
-    async fetchResult({ proofHashHex, resultData }) {
+    async probeDelivery({ proofHashHex, resultData }) {
+      const pointer = decodeResultPointer(resultData);
+      const candidates: string[] = [];
+      if (/^https:\/\//.test(pointer)) candidates.push(pointer);
+      const digest = digestFromPointer(pointer);
+      if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
+        candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
+      }
+      const registryAsk = artifactRegistryUrl !== null && (digest === null || digest === proofHashHex);
+      // No place to ask: a delivery that names none, in a network with a store, was published nowhere. Without a store
+      // there is nothing to say either way.
+      const nothingToAsk = artifactBaseUrl === null
+        ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
+        : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
+      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, ownStoreFetcher, nothingToAsk,
+        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`), storeControl,
+        registryAsk && HEX64.test(proofHashHex) ? [`${artifactRegistryUrl}/${proofHashHex}`] : []);
+    },
+
+    async fetchResult({ proofHashHex, resultData, onMiss }) {
       if (!HEX64.test(proofHashHex)) return null;
       const pointer = decodeResultPointer(resultData);
       const candidates: string[] = [];
@@ -703,32 +967,46 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
         candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
       }
+      // Why nothing came back: every place said it has no such delivery (or there was none to ask), some place
+      // could not be reached, or what came back is not what the provider recorded.
+      let why: DeliveryMiss = "unpublished";
       for (const uri of candidates) {
         try {
-          const bytes = await publicFetcher(uri);
+          const bytes = await ownStoreFetcher(uri);
           if (bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === proofHashHex) {
             return { bytes, uri };
           }
-        } catch {
-          // Try the next place; a miss is not an error.
+          if (why !== "unreachable") why = "mismatch";
+        } catch (error) {
+          // Try the next place; a miss is not an error. Only a place that answered it has no such delivery (a 404)
+          // says it is not there: anything else may be there once the place answers.
+          if (!(error instanceof JobSpecError) || error instanceof JobSpecUnreachableError) why = "unreachable";
         }
       }
+      // The registry can only find the delivery; a miss there never changes why.
+      if (artifactRegistryUrl !== null && (digest === null || digest === proofHashHex)) {
+        const found = await readRegistry(proofHashHex);
+        if (found?.state === "found" && found.bytes.length > 0) return { bytes: found.bytes, uri: `${artifactRegistryUrl}/${proofHashHex}` };
+      }
+      onMiss?.(why);
       return null;
     },
 
     fileLinkPrefix:
       artifactBaseUrl === null || artifactUploadUrl === null ? null : `${artifactBaseUrl}/artifacts/`,
 
-    async fetchFile(sha256Hex) {
-      if (artifactBaseUrl === null || !HEX64.test(sha256Hex)) return null;
-      try {
-        const bytes = await publicFetcher(`${artifactBaseUrl}/artifacts/${sha256Hex}`);
-        return bytes.length <= MAX_RESULT_BYTES && sha256Hex === createHash("sha256").update(bytes).digest("hex")
-          ? bytes
-          : null;
-      } catch {
-        return null;
-      }
+    probeFile,
+
+    async fetchFile(hash, onMiss) {
+      if (!HEX64.test(hash)) return null;
+      const store = await probeFile(hash);
+      if (store.state === "found") return store.bytes;
+      const registry = await readRegistry(hash);
+      if (registry?.state === "found") return registry.bytes;
+      // A verified copy wins. Otherwise every configured source must have answered before a paid review.
+      if (store.state === "unreachable" || registry?.state === "unreachable") onMiss?.("unreachable");
+      else onMiss?.(store.state === "other" || registry?.state === "other" ? "mismatch" : "unpublished");
+      return null;
     },
 
     resultUploader(signer) {
@@ -768,11 +1046,16 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (stored?.sha256 !== digest) {
           return new Response(null, { status: 502 });
         }
+        // The route's answer is proof when it names our hash, our length and our public address (0.1.30). A uri or
+        // byte count that differs or is missing is no proof, and nothing more: it never fails an upload.
+        const address = artifactBaseUrl === null ? null : `${artifactBaseUrl}/artifacts/${digest}`;
+        const proven = address !== null && stored.bytes === raw.length && stored.uri === address;
+        knownInStore = digest;
         // The worker runtime wants exactly `{ "uri": ... }`. The delivery is
         // addressed by its fingerprint; the store keeps it at that address.
         return new Response(
           JSON.stringify({ uri: `agenc://result/sha256/${digest}` }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          { status: 200, headers: { "content-type": "application/json", ...(proven ? { [STORE_CONFIRMED_HEADER]: "1" } : {}) } },
         );
       };
       return { url: artifactUploadUrl, fetch: upload };
@@ -783,16 +1066,26 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
 /** The marketplace keeps this much of a request as its summary; the rest goes in the details. */
 const JOB_SUMMARY_MAX = 240;
 
+export { normalizeJobSpecText } from "./job-spec-text.js";
+
+const BRIEF_DIFFERS = "The published brief differs from the quote. Request a new quote.";
+
+/**
+ * Whether every field of a brief is already in the form the marketplace kit
+ * publishes it (`normalizeJobSpecText`), so that it publishes them unchanged.
+ */
+export function inPublishedForm(input: Pick<PublishJobInput, "terms" | "title" | "request" | "acceptance" | "listing">): boolean {
+  return [jobTitle(input), input.request, ...input.acceptance, jobDeliverable(input.terms)].every(isJobSpecText);
+}
+
 /** A hire is titled after the service; a posted request carries its own title. */
 function jobTitle(input: { title: string; listing: Address | null }): string {
   return input.listing === null ? input.title : `Hire: ${input.title}`;
 }
 
 /**
- * A job's request in a plain shape, for a marketplace that has no publisher
- * of its own (the practice one). Deterministic for the same inputs. On a real
- * network the request is published through {@link MarketServices.publishJobSpec}
- * and the marketplace's own shape is used instead.
+ * A job's request in a plain shape, for a draft or the practice marketplace.
+ * On the hosted marketplace, publishJobSpec returns the kit's own shape.
  */
 export function buildJobSpec(input: {
   terms?: JobTerms;
@@ -801,13 +1094,13 @@ export function buildJobSpec(input: {
   acceptance: readonly string[];
   /** Null for a request posted for anyone to take. */
   listing: Address | null;
-}): Record<string, unknown> {
+}, normalizeText: (text: string) => string = (text) => text): Record<string, unknown> {
   return {
     kind: "agenc.marketplace.jobSpec",
-    title: jobTitle(input),
-    instructions: input.request,
-    ...(input.acceptance.length > 0 ? { acceptance: [...input.acceptance] } : {}),
-    deliverable: jobDeliverable(input.terms),
+    title: normalizeText(jobTitle(input)),
+    instructions: normalizeText(input.request),
+    ...(input.acceptance.length > 0 ? { acceptance: input.acceptance.map(normalizeText) } : {}),
+    deliverable: normalizeText(jobDeliverable(input.terms)),
     ...(input.listing !== null ? { sourceListing: input.listing } : {}),
   };
 }

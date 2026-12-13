@@ -76,6 +76,17 @@ export function pendingJobAction(
   return null;
 }
 
+/**
+ * A delivery that cannot be read is its own event beside "review": the person is told at once, and again an hour
+ * before it is paid by itself (0.1.29).
+ */
+export function unreadableAction(job: JobRecord, now: number): JobAction | null {
+  const last = job.deliveryRead?.checks.at(-1);
+  if (job.role !== "buying" || jobStatus(job) !== "delivered" || job.terms?.contest || last?.state !== "unreadable" ||
+      !job.deliveryPointer || !job.deliveryRead?.key.startsWith(`${job.deliveryPointer.hash}:`)) return null;
+  return action(job, "unreadable", job.reviewDeadlineAt == null ? null : job.reviewDeadlineAt * 1000, now);
+}
+
 /** Recompute only the live event for each job. A new submission gets a new id.
  * Missing several reminder thresholds produces just the latest reminder. */
 export function projectInbox(
@@ -87,7 +98,7 @@ export function projectInbox(
   const dismissed = new Set(saved.filter((a) => a.dismissed).map((a) => a.id));
   const knownJobs = new Set(jobs.map((job) => job.id));
   const live = jobs
-    .flatMap((job) => pendingJobAction(job, now) ?? [])
+    .flatMap((job) => [pendingJobAction(job, now), unreadableAction(job, now)].flatMap((row) => row ?? []))
     .concat(additional);
   const actions: SavedAction[] = live.map((row) => ({
     ...row,

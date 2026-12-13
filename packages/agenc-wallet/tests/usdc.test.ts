@@ -1,0 +1,356 @@
+import { describe, it, expect } from "vitest";
+import { address, getAddressEncoder } from "@solana/kit";
+import { formatMoney, parseUsdc, USDC_MINT } from "../src/client/format.js";
+import { money, approvalView } from "../src/views.js";
+import { jobIdentity } from "../src/job-terms.js";
+import { ata, checkedBatch, readToken, SPL, tokenInput } from "../src/token.js";
+import { buildJobQuote } from "../src/job-quote.js";
+import type { JobRecord } from "../src/store.js";
+
+describe("USDC", () => {
+  it("round trips six places and the full u64 range without a SOL rate", () => {
+    for (const [text, units] of [
+      ["0.000001", "1"],
+      ["1", "1000000"],
+      ["18446744073709.551615", "18446744073709551615"],
+    ] as const) {
+      expect(parseUsdc(text)).toEqual({ mint: USDC_MINT, decimals: 6, units });
+      expect(formatMoney(money(units, 137, USDC_MINT))).toBe(text + " USDC");
+    }
+  });
+  it("refuses ambiguous, noncanonical and overflowing inputs", () => {
+    for (const text of ["0", "1.0000001", "18446744073709.551616", "1e3", "-1", "0x101", "1.2.3"])
+      expect(parseUsdc(text)).toBeNull();
+    for (const extra of [
+      { decimals: 9 },
+      { mint: "bad" },
+      { units: "01" },
+      { lamports: "1" },
+      { usdCents: 1 },
+      { units: 1000000 },
+    ])
+      expect(() => tokenInput({ ...parseUsdc("1")!, ...extra })).toThrow();
+    expect(jobIdentity({ request: "a", reward: parseUsdc("1")! }, true)).not.toBe(
+      jobIdentity({ request: "a", reward: { lamports: "1000000" } }, true),
+    );
+  });
+  it("splits token price and protocol share from SOL costs", () => {
+    const { approval } = buildJobQuote(
+      { id: "j", mint: USDC_MINT, priceLamports: "1023456", kind: "request" } as JobRecord,
+      {
+        approvalId: "a",
+        payer: "main",
+        service: null,
+        protocolFeeBps: 500,
+        rate: 100,
+        now: 0,
+        expiresAt: 1,
+        deposits: { total: 99999999n, kept: 5n, networkFees: 10n, cancellationRent: 0n },
+      },
+    );
+    const view = approvalView(approval, "Alice", 4);
+    expect(formatMoney(view.price)).toBe("1.023456 USDC");
+    expect(formatMoney(view.marketFee!.amount)).toBe("0.051172 USDC");
+    expect(view.total).toEqual(view.deposits);
+    expect(view.fromMain).toEqual(view.deposits);
+  });
+  it("validates classic accounts, missing replies and frozen accounts", async () => {
+    const owner = address("11111111111111111111111111111111");
+    const data = Buffer.alloc(165);
+    data.set(getAddressEncoder().encode(address(USDC_MINT)));
+    data.set(getAddressEncoder().encode(owner), 32);
+    data.writeBigUInt64LE(1234567n, 64);
+    data[108] = 1;
+    const raw = { owner: SPL, lamports: 42n, data };
+    expect(readToken(raw, owner)).toBe(1234567n);
+    expect(readToken(null, owner)).toBe(0n);
+    expect(() => readToken({ ...raw, owner }, owner)).toThrow();
+    expect(() => readToken(raw, address(USDC_MINT))).toThrow();
+    data[108] = 2;
+    expect(() => readToken(raw, owner)).toThrow();
+    expect(await ata(owner)).not.toBe(await ata(SPL));
+    for (const rows of [[], new Array(1), [undefined]]) expect(() => checkedBatch(rows, 1)).toThrow();
+  });
+});
+
+import { workerJob, quoteTransfers, quotedTransfers } from "../src/worker-jobs.js";
+import { jobPayCents } from "../src/earn.js";
+import {
+  workerMetas,
+  tokenFunds,
+  payeeTokens,
+  tokenCancel,
+  ingress,
+  prefix,
+  ledger,
+  USDC,
+  tokenLedger,
+} from "../src/token.js";
+import { AccountRole } from "@solana/kit";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS as program } from "@tetsuo-ai/marketplace-sdk";
+import { createHash } from "node:crypto";
+
+const buyer = address("11111111111111111111111111111111");
+const task = address("SysvarC1ock11111111111111111111111111111111");
+const worker = program;
+it("keeps the worker model budget, claim collateral and refunds independent of SOL rent", () => {
+  expect(jobPayCents(1_009_999n, 123, USDC)).toBe(100);
+  const details = {
+    rewardMint: USDC,
+    worker,
+    buyer,
+    reward: "1000001",
+    payout: "950001",
+    deposit: "300000",
+    claimAccount: "claim",
+    escrowAccount: "escrow",
+    task,
+    recordAccount: "record",
+    submissionAccount: "submission",
+  };
+  const open = {
+    ...details,
+    specHash: "abc",
+    rent: "100",
+    recordRent: "0",
+    feeReserve: "5000",
+    futureRent: "0",
+    simulation: {
+      fee: "5000",
+      changes: [
+        { address: worker, delta: "-5100" },
+        { address: "claim", delta: "100" },
+      ],
+    },
+  } as never;
+  const job = workerJob(open, 123, 5000n);
+  expect(formatMoney(job.reward)).toBe("1.000001 USDC");
+  expect(formatMoney(job.deposit)).toBe("0.3 USDC");
+  const { flows, charge } = quoteTransfers(open, "claim", 123);
+  expect(charge.lamports).toBe("5100");
+  expect(flows.find((f) => f.amount.mint)?.amount.units).toBe("300000");
+  const larger = {
+    ...details,
+    simulation: {
+      fee: "5000",
+      changes: [
+        { address: worker, delta: "-5300" },
+        { address: "claim", delta: "100" },
+        { address: "ledger", delta: "200" },
+      ],
+    },
+  };
+  expect(quoteTransfers(larger as never, "claim", 123, "ledger").charge.units).toBe("5300");
+  expect(() => quoteTransfers(larger as never, "claim", 123, "unbound")).toThrow();
+  expect(quotedTransfers(flows)).not.toBe(
+    quotedTransfers(flows.map((f) => ({ ...f, amount: { ...f.amount, mint: null } }))),
+  );
+  for (const action of ["submit", "release"] as const) {
+    const held = {
+      ...details,
+      depositReturns: false,
+      [action]: {
+        fee: "5000",
+        changes: [
+          { address: worker, delta: "-4900" },
+          { address: "claim", delta: "-100" },
+        ],
+      },
+    };
+    const transfers = quoteTransfers(held as never, action, 123);
+    expect(transfers.charge.lamports).toBe("5000");
+    expect(transfers.flows.find((f) => f.amount.mint)?.to).toBe(action === "release" ? buyer : worker);
+  }
+});
+
+it("uses the immutable worker deposit and dispute bond and checks the ledger binding", async () => {
+  const data = Buffer.alloc(733);
+  data.set(createHash("sha256").update("account:TokenLedger").digest().subarray(0, 8));
+  for (const [i, key] of [task, USDC, buyer].entries()) data.set(getAddressEncoder().encode(key!), 8 + 32 * i);
+  data.writeBigUInt64LE(344444n, 104);
+  data.writeBigUInt64LE(700000n, 112);
+  data.set(getAddressEncoder().encode(worker), 120);
+  const chain = { readRawAccount: async () => ({ owner: program, data, lamports: 4000n }) };
+  const terms = await tokenLedger(chain, task, buyer);
+  expect(terms).toMatchObject({ deposit: 344444n, bond: 700000n });
+  expect(terms.posted(worker)).toBe(true);
+  const extended = Buffer.concat([data, Buffer.alloc(40)]);
+  const extra = { readRawAccount: async () => ({ owner: program, data: extended, lamports: 4000n }) };
+  const { outstandingCredit } = await import("../src/token.js");
+  extended.writeUInt32LE(13, 249);
+  extended.set(getAddressEncoder().encode(worker), 253 + 12 * 40);
+  extended.writeBigUInt64LE(1234567n, 285 + 12 * 40);
+  expect(await outstandingCredit(extra, task, worker)).toBe(1234567n);
+  expect(await outstandingCredit(extra, task, buyer)).toBe(0n);
+  expect(await outstandingCredit({ readRawAccount: async () => null }, task, buyer)).toBe(0n);
+  await expect(
+    outstandingCredit(
+      {
+        readRawAccount: async () => {
+          throw new Error("offline");
+        },
+      },
+      task,
+      buyer,
+    ),
+  ).rejects.toThrow("offline");
+  expect((await tokenLedger(extra, task, buyer)).bond).toBe(700000n);
+  extended.writeUInt32LE(14, 249);
+  await expect(tokenLedger(extra, task, buyer)).rejects.toThrow();
+  await expect(tokenLedger(chain, task, SPL)).rejects.toThrow();
+  data[40] = data[40]! ^ 1;
+  await expect(tokenLedger(chain, task, buyer)).rejects.toThrow();
+});
+
+it("places canonical token accounts before the original worker and signer bundles", async () => {
+  const { funds, book, vault, escrow } = await tokenFunds(task);
+  const workerAta = await ata(worker),
+    buyerAta = await ata(buyer);
+  const write = AccountRole.WRITABLE;
+  expect(funds.map((f) => f.address)).toEqual([book, escrow, vault, USDC, SPL]);
+  expect(funds.map((f) => f.role)).toEqual([write, 0, write, 0, 0]);
+  const ix = {
+    programAddress: program,
+    accounts: [
+      { address: task, role: 0 },
+      { address: buyer, role: 2 },
+    ],
+  } as const;
+  const create = await ingress(ix, buyer, task);
+  expect(create.accounts!.slice(-6, -2).map((f) => f.address)).toEqual([book, USDC, buyerAta, vault]);
+  expect((await ingress(ix, worker)).accounts!.at(-3)?.address).toBe(workerAta);
+  for (const action of ["claim", "submit", "dispute", "settle", "release"] as const) {
+    const extra = await workerMetas(action, task, worker, buyer);
+    expect(extra.slice(0, 5)).toEqual(funds);
+    expect(extra[5]).toEqual({ address: action === "release" ? buyerAta : workerAta, role: write });
+    expect(extra).toHaveLength(action === "claim" || action === "release" ? 7 : 6);
+  }
+  const payout = await payeeTokens(
+    task,
+    { creator: buyer, operatorFeeBps: 20, operator: buyer, referrerFeeBps: 2, referrer: worker } as never,
+    worker,
+    SPL,
+  );
+  expect(payout.named).toMatchObject({
+    rewardMint: USDC,
+    tokenProgram: SPL,
+    tokenEscrowAta: vault,
+    workerTokenAccount: workerAta,
+    treasuryTokenAccount: await ata(SPL),
+  });
+  expect(payout.completion.map((f) => f.address)).toEqual([book, buyerAta, workerAta]);
+  expect(prefix(ix, payout.frozen, 1).accounts?.map((f) => f.address)).toEqual([
+    task,
+    book,
+    escrow,
+    vault,
+    USDC,
+    SPL,
+    buyerAta,
+    workerAta,
+    await ata(SPL),
+    buyerAta,
+    workerAta,
+    buyer,
+  ]);
+  const cancel = await tokenCancel(task, buyer, worker);
+  expect(cancel.remaining.map((f) => f.address)).toEqual([(await ledger(task))[0], workerAta]);
+  expect(cancel.named.creatorTokenAccount).toBe(buyerAta);
+});
+
+import { readAccountChange } from "../src/money-history.js";
+import { workerMint } from "../src/worker-jobs.js";
+import { scanMintLimits, serviceMintLimits } from "../src/earn.js";
+it("indexes a receipt's signed token and SOL deltas without another RPC", async () => {
+  const accountKeys = [{ pubkey: buyer }, { pubkey: await ata(buyer) }];
+  const row = (amount: string) => ({
+    accountIndex: 1,
+    mint: USDC,
+    owner: buyer,
+    programId: SPL,
+    uiTokenAmount: { amount, decimals: 6 },
+  });
+  const meta = {
+    err: null,
+    fee: 5000n,
+    preBalances: [701000n],
+    postBalances: [696000n],
+    preTokenBalances: [row("9007199254740993")],
+    postTokenBalances: [row("9007199253740992")],
+  };
+  const get = () =>
+    readAccountChange(
+      {
+        getTransaction: () => ({
+          send: async () => ({
+            meta,
+            transaction: { signatures: ["sig"], message: { instructions: [], accountKeys } },
+          }),
+        }),
+      } as never,
+      buyer,
+      "sig" as never,
+    );
+  const receipt = await get();
+  expect(receipt?.delta).toBe("-5000");
+  expect(formatMoney(receipt!.tokenDelta!)).toBe("-1.000001 USDC");
+  meta.postTokenBalances = [];
+  expect((await get())?.tokenDelta).toBeUndefined();
+  meta.postTokenBalances = [row("25")];
+  accountKeys[1]!.pubkey = worker;
+  expect((await get())?.tokenDelta).toBeUndefined();
+});
+
+it("reads the worker's token journal and limits automatic claims to approved deposits", () => {
+  expect(workerMint({ rewardValue: { mint: USDC, decimals: 6, amount: "4000000" } })).toBe(USDC);
+  expect(workerMint({ reward: { mint: USDC, decimals: 6 } })).toBe(USDC);
+  expect(workerMint({ rewardValue: { mint: "SOL", decimals: 9 } })).toBeUndefined();
+  expect(() => workerMint({ rewardValue: { mint: USDC, decimals: 9 } })).toThrow();
+  const none = serviceMintLimits({});
+  expect(none.mintCaps[USDC]!.maxSinglePaymentAmount).toBe("0");
+  expect(scanMintLimits(none, false)).toEqual({});
+  expect(scanMintLimits(none, true)).toEqual(none);
+  const review = { settled: false, rewardValue: { mint: USDC, decimals: 6, amount: "1000001" } };
+  expect(scanMintLimits(none, false, [review])).toEqual(none);
+  expect(scanMintLimits(none, false, [{ ...review, settled: true }])).toEqual({});
+  expect(scanMintLimits(none, false, [{ settled: false }])).toEqual({});
+  const caps = serviceMintLimits({
+    serviceDeposits: () =>
+      new Map([
+        [1_000_000n, 300_000n],
+        [4_000_000n, 400_000n],
+      ]),
+  });
+  expect(scanMintLimits(caps, false)).toEqual(caps);
+  expect(caps.mintCaps[USDC]).toMatchObject({ maxRewardAmount: "4000000", maxSinglePaymentAmount: "400000" });
+});
+
+it("binds a recovered listing receipt to its currency before publication", async () => {
+  const { sellerReceipt } = await import("../src/seller-operation.js");
+  const offer = { id: "offer", mint: USDC, priceLamports: "1000001", signatures: {} };
+  const decision = { network: "local", quoteId: "quote", effect: { offer } };
+  const pending = { operation: { kind: "funding", decision, lamports: "5000" }, signature: "sig" };
+  const agent = { address: worker, earn: { pendingListingSends: [pending] } };
+  expect(sellerReceipt(agent as never, "quote")).toMatchObject({
+    priceMint: USDC,
+    priceDecimals: 6,
+    priceLamports: "1000001",
+    fundedLamports: "5000",
+  });
+});
+
+it("refuses a seller split which silently converts the fee to SOL", async () => {
+  const { admitQuotedService } = await import("../src/service-economics.js");
+  const price = { mint: USDC, lamports: "1000000" };
+  const split = {
+    listingVersion: "1",
+    price,
+    operator: null,
+    operatorFeeBps: 0,
+    marketplaceFeeBps: 500,
+    operatorFee: { mint: USDC, lamports: "0" },
+    minimumSellerNet: { mint: USDC, lamports: "950000" },
+  };
+  expect(admitQuotedService(split, 150).sellerNetLamports).toBe(950000n);
+  expect(() => admitQuotedService({ ...split, operatorFee: { lamports: "0" } }, 150)).toThrow();
+});

@@ -28,20 +28,27 @@ export async function settledDeliveryFromLogs(
 
 /** Only successful, matching settlements and program-authenticated logs count. */
 export async function readSettledDelivery(
-  rpc: SettlementHistoryRpc, task: Address, creator: Address,
+  rpc: SettlementHistoryRpc, task: Address, creator: Address, knownSignature?: string,
 ): Promise<SettledDelivery | null> {
-  const history = await rpc.getSignaturesForAddress(task, { limit: 100, commitment: "confirmed" }).send();
-  for (const entry of history) {
-    if (typeof entry.signature !== "string" || entry.err !== null) continue;
-    const transaction = await rpc.getTransaction(entry.signature, {
+  const read = async (signature: string) => {
+    const transaction = await rpc.getTransaction(signature, {
       commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
     }).send();
-    const worker = settlementWorkerIn(transaction, task, entry.signature);
-    if (worker === null) continue;
+    const worker = settlementWorkerIn(transaction, task, signature);
+    if (worker === null) return null;
     const logs = (transaction as { meta?: { logMessages?: unknown } }).meta?.logMessages;
-    if (!Array.isArray(logs) || !logs.every((line) => typeof line === "string")) continue;
-    const delivery = await settledDeliveryFromLogs(logs, task, creator, worker);
-    if (delivery !== null) return delivery;
+    if (!Array.isArray(logs) || !logs.every((line) => typeof line === "string")) return null;
+    return settledDeliveryFromLogs(logs, task, creator, worker);
+  };
+  if (knownSignature) {
+    const delivery = await read(knownSignature);
+    if (delivery) return delivery;
+  }
+  const history = await rpc.getSignaturesForAddress(task, { limit: 100, commitment: "confirmed" }).send();
+  for (const entry of history) {
+    if (typeof entry.signature !== "string" || entry.err !== null || entry.signature === knownSignature) continue;
+    const delivery = await read(entry.signature);
+    if (delivery) return delivery;
   }
   return null;
 }

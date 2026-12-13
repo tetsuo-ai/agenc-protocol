@@ -2,12 +2,14 @@
 import { WalletError } from "./errors.js";
 
 export interface ServiceEconomicsInput {
+  mint?: string | undefined;
   priceLamports: bigint;
   marketFeeBps: number | null;
   operatorFeeBps: number;
   referrerFeeBps?: number;
   usdPerSol: number | null;
   minimumMarginCents?: number;
+  minimumModelCents?: number;
   modelCapCents?: number;
 }
 
@@ -27,9 +29,11 @@ export function serviceEconomics(input: ServiceEconomicsInput) {
   const [digits, exponent = "0"] = String(usdPerSol).split("e");
   const [whole, fraction = ""] = digits!.split(".");
   const places = fraction.length - Number(exponent);
-  const rate = BigInt(whole + fraction) * 10n ** BigInt(Math.max(-places, 0));
-  const divisor = 10_000_000n * 10n ** BigInt(Math.max(places, 0));
-  const target = ((BigInt(margin) + 1n) * divisor + rate - 1n) / rate;
+  const rate = input.mint ? 1n : BigInt(whole + fraction) * 10n ** BigInt(Math.max(-places, 0));
+  const divisor = input.mint ? 10_000n : 10_000_000n * 10n ** BigInt(Math.max(places, 0));
+  const minimum = input.minimumModelCents ?? 1;
+  if (!Number.isSafeInteger(minimum) || minimum < 1 || minimum > cap) throw new WalletError('NOT_AVAILABLE','The model allowance cannot fund the first turn.');
+  const target = ((BigInt(margin) + BigInt(minimum)) * divisor + rate - 1n) / rate;
   const fees = BigInt(marketFeeBps + operatorFeeBps + referrer);
   const net = (price: bigint) => price - price * BigInt(marketFeeBps) / 10000n - price * BigInt(operatorFeeBps) / 10000n - price * BigInt(referrer) / 10000n;
   // The two independent rounding points can coincide and drop net by a lamport.
@@ -38,8 +42,9 @@ export function serviceEconomics(input: ServiceEconomicsInput) {
   let minimumPriceLamports = target > 3n ? (target - 3n) * 10000n / (10000n - fees) : 1n;
   while (net(minimumPriceLamports) < target) minimumPriceLamports++;
   const sellerNetLamports = net(priceLamports);
+  if (minimum > 1 && sellerNetLamports < target) throw new WalletError('NOT_AVAILABLE','The current service price cannot fund its first turn.');
   if (sellerNetLamports < target)
-    throw new WalletError("BAD_REQUEST", `This price leaves less than one cent for the job after fees and margin. The minimum is ${minimumPriceLamports} lamports at the current rate.`);
+    throw Object.assign(new WalletError("BAD_REQUEST", input.mint ? "Raise the USDC price to cover fees and the model budget." : `This price leaves less than one cent for the job after fees and margin. The minimum is ${minimumPriceLamports} lamports at the current rate.`), { name: "ExecutorBudgetError" });
   const available = sellerNetLamports * rate / divisor - BigInt(margin);
   return { minimumPriceLamports, sellerNetLamports, modelBudgetCents: Number(available < BigInt(cap) ? available : BigInt(cap)) };
 }
@@ -48,12 +53,14 @@ export function serviceEconomics(input: ServiceEconomicsInput) {
  * binds version and recipient. Here an inconsistent split cannot fund a job. */
 export function admitQuotedService(quote: {
   listingVersion: string; operator: string | null; operatorFeeBps: number; marketplaceFeeBps: number;
-  price: { lamports: string }; minimumSellerNet: { lamports: string }; operatorFee: { lamports: string };
+  price: { lamports: string; mint?:string | null }; minimumSellerNet: { lamports: string; mint?:string | null }; operatorFee: { lamports: string; mint?:string | null };
 }, usdPerSol: number | null, limits: { minimumMarginCents?: number; modelCapCents?: number } = {}) {
   const price = BigInt(quote.price.lamports);
-  const result = serviceEconomics({ ...limits, usdPerSol, priceLamports: price,
+  const result = serviceEconomics({ ...limits, mint:quote.price.mint ?? undefined, usdPerSol, priceLamports: price,
     marketFeeBps: quote.marketplaceFeeBps, operatorFeeBps: quote.operatorFeeBps });
   if (!quote.listingVersion || (quote.operatorFeeBps > 0 && !quote.operator) ||
+      (quote.minimumSellerNet.mint ?? null) !== (quote.price.mint ?? null) ||
+      (quote.operatorFee.mint ?? null) !== (quote.price.mint ?? null) ||
       BigInt(quote.operatorFee.lamports) !== price * BigInt(quote.operatorFeeBps) / 10000n ||
       BigInt(quote.minimumSellerNet.lamports) !== result.sellerNetLamports)
     throw new WalletError("PRICE_CHANGED", "The listing payout changed. Review a fresh quote.");

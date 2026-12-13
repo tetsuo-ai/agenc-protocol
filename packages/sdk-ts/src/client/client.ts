@@ -15,11 +15,14 @@ import {
   assertIsTransactionMessageWithinSizeLimit,
   assertIsTransactionWithinSizeLimit,
   address,
+  compileTransaction,
   compressTransactionMessageUsingAddressLookupTables,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
   getSignatureFromTransaction,
+  getSignersFromTransactionMessage,
+  signTransactionWithSigners,
   pipe,
   setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash,
@@ -31,6 +34,11 @@ import {
   type TransactionSigner,
 } from "@solana/kit";
 import * as facade from "../facade/index.js";
+import {
+  admittedSigners,
+  signerChecksBeforeBlockhash,
+  type BlockhashFreeChecks,
+} from "./admitted-signers.js";
 import {
   getSetComputeUnitLimitInstruction,
   getSetComputeUnitPriceInstruction,
@@ -44,6 +52,7 @@ import {
 import {
   createRpcTransport,
   isRetrySafePreBroadcastFailure,
+  type LatestBlockhash,
   type RpcTransportRpc,
   type RpcTransportSubscriptions,
   type SignedTransaction,
@@ -72,6 +81,15 @@ export const DEFAULT_COMMITMENT: Commitment = "confirmed";
 
 const MAX_ADDRESS_LOOKUP_TABLES_PER_SEND = 16;
 const MAX_ADDRESSES_PER_LOOKUP_TABLE = 256;
+
+/**
+ * The lifetime of the message a signer checks before the blockhash is read
+ * (see `signerChecksBeforeBlockhash`). That message is never signed or sent.
+ */
+const PLACEHOLDER_LIFETIME: LatestBlockhash = Object.freeze({
+  blockhash: "11111111111111111111111111111111" as LatestBlockhash["blockhash"],
+  lastValidBlockHeight: 0n,
+});
 
 function snapshotLookupTableAddresses(
   value: readonly Address[],
@@ -182,6 +200,10 @@ export type SendResult = TransportSendResult;
 
 /** Per-call overrides for {@link MarketplaceClient.send}. */
 export interface SendOptions {
+  /** Host admission must still be valid at signing and before handing this transaction to transport. */
+  assertAuthorized?: (boundary: "sign" | "send", signature?: string) => void;
+  /** Persist the exact signed bytes and blockhash lifetime before dispatch. */
+  onSigned?: (transaction: SignedTransaction) => void;
   /** Set to `false` to omit ALL compute-budget instructions for this call. */
   computeBudget?: false;
   /**
@@ -260,6 +282,16 @@ export type MarketplaceClientConfig = MarketplaceClientConnectionConfig & {
    * a single facade instruction actually consumes.
    */
   computeUnitPrice?: bigint | number;
+  /**
+   * Size and price each send from its complete instruction list before reading
+   * its blockhash. When configured, this policy owns both budget instructions.
+   */
+  estimateComputeBudget?: (
+    instructions: readonly Instruction[],
+    lookupTables?: AddressesByLookupTableAddress,
+  ) => Promise<{ computeUnitLimit: number; computeUnitPrice: bigint }>;
+  /** Set to false to prevent fresh signatures on retries, including per-call retry overrides. */
+  allowResign?: boolean;
   /** Proven-pre-broadcast blockhash-expiry retry bound. Defaults to 3. */
   maxRetries?: number;
   /**
@@ -309,9 +341,9 @@ export interface MarketplaceClient {
   /**
    * Assemble, sign, submit, and confirm a transaction from instructions.
    *
-   * Compute-budget instructions are prepended per the client config (override
-   * or disable per call via `options`). On a proven pre-broadcast blockhash
-   * expiry the client re-fetches the blockhash, RE-SIGNS, and resends, up to
+   * A configured estimator sets both compute-budget instructions. Otherwise
+   * per-call options override the client's budget defaults. With automatic
+   * re-signing enabled, a proven pre-broadcast blockhash expiry retries up to
    * `maxRetries` times. Any other failure — including blockhash fetch/signing
    * errors and outcome-ambiguous post-broadcast expiry — rejects with an
    * {@link AgencError} (the original error is preserved as `cause`).
@@ -602,6 +634,8 @@ export function createMarketplaceClient(
   const defaultComputeUnitLimit =
     config.computeUnitLimit ?? DEFAULT_COMPUTE_UNIT_LIMIT;
   const defaultComputeUnitPrice = config.computeUnitPrice;
+  const estimateComputeBudget = config.estimateComputeBudget;
+  const allowResign = config.allowResign !== false;
   const defaultMaxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
   const defaultReferrer =
     config.referrer === undefined
@@ -806,13 +840,13 @@ export function createMarketplaceClient(
     let allInstructions: readonly Instruction[];
     try {
       allInstructions = canonicalizeInstructionSigners(
-        [...computeBudgetInstructions(options), ...instructions],
+        estimateComputeBudget ? instructions : [...computeBudgetInstructions(options), ...instructions],
         signer,
       );
     } catch (error) {
       throw toAgencError(error);
     }
-    const maxRetries = options?.maxRetries ?? defaultMaxRetries;
+    const maxRetries = allowResign ? options?.maxRetries ?? defaultMaxRetries : 0;
     const lookupTableAddresses = snapshotLookupTableAddresses(
       options?.addressLookupTableAddresses ?? [],
       "MarketplaceClient.send: addressLookupTableAddresses",
@@ -835,6 +869,18 @@ export function createMarketplaceClient(
         throw toAgencError(error);
       }
     }
+    if (estimateComputeBudget) {
+      try {
+        const budget = await estimateComputeBudget(allInstructions, lookupTables);
+        allInstructions = [
+          getSetComputeUnitLimitInstruction(budget.computeUnitLimit),
+          getSetComputeUnitPriceInstruction(budget.computeUnitPrice),
+          ...allInstructions,
+        ];
+      } catch (error) {
+        throw toAgencError(error);
+      }
+    }
     let attempt = 0;
     for (;;) {
       // Pre-submission steps (blockhash fetch, assembly, signing) are wrapped
@@ -843,38 +889,67 @@ export function createMarketplaceClient(
       // these hydrate with `signature: null`.
       let signedTransaction: SignedTransaction;
       try {
-        const latestBlockhash = await transport.getLatestBlockhash();
-        const uncompressedMessage = pipe(
-          createTransactionMessage({ version: 0 }),
-          (m) => setTransactionMessageFeePayerSigner(signer, m),
-          (m) =>
-            setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
-          (m) => appendTransactionMessageInstructions(allInstructions, m),
-        );
-        const message =
-          lookupTables === undefined
-            ? uncompressedMessage
+        const build = (lifetime: LatestBlockhash) => {
+          const uncompressed = pipe(
+            createTransactionMessage({ version: 0 }),
+            (m) => setTransactionMessageFeePayerSigner(signer, m),
+            (m) => setTransactionMessageLifetimeUsingBlockhash(lifetime, m),
+            (m) => appendTransactionMessageInstructions(allInstructions, m),
+          );
+          return lookupTables === undefined
+            ? uncompressed
             : compressTransactionMessageUsingAddressLookupTables(
-                uncompressedMessage,
+                uncompressed,
                 lookupTables,
               );
+        };
+        // Checks a signer makes against the chain run on the same message with
+        // a placeholder lifetime, before the blockhash is read, so their reads
+        // never age it (see `signerChecksBeforeBlockhash`).
+        const placeholder = build(PLACEHOLDER_LIFETIME);
+        const checking = getSignersFromTransactionMessage(placeholder).filter(
+          (candidate) =>
+            typeof (candidate as Partial<BlockhashFreeChecks>)[
+              signerChecksBeforeBlockhash
+            ] === "function",
+        ) as unknown as BlockhashFreeChecks[];
+        if (checking.length > 0) {
+          const provisional = compileTransaction(placeholder);
+          for (const candidate of checking) {
+            await candidate[signerChecksBeforeBlockhash](provisional);
+          }
+        }
+        const latestBlockhash = await transport.getLatestBlockhash();
+        const message = build(latestBlockhash);
         // Reject an impossible wire before invoking any wallet capability. The
         // v0 compiler accounts for signatures, compact lengths, and lookup-table
         // references exactly; legacy/v0 transactions are capped at 1,232 bytes.
         assertIsTransactionMessageWithinSizeLimit(message);
         // RE-SIGNED on every attempt: the message embeds the freshly fetched
         // blockhash, so a retry is a new signature over a new lifetime.
-        signedTransaction = (await signTransactionMessageWithSigners(
-          message,
-        )) as SignedTransaction;
+        const admit = options?.assertAuthorized;
+        signedTransaction = (await (admit
+          ? signTransactionWithSigners(
+              admittedSigners(getSignersFromTransactionMessage(message), () => admit("sign")),
+              compileTransaction(message),
+            )
+          : signTransactionMessageWithSigners(message))) as SignedTransaction;
         // Defense in depth at the transport seam. Signing must not be able to
         // turn a size-checked message into an oversized wire transaction.
         assertIsTransactionWithinSizeLimit(signedTransaction);
+        options?.onSigned?.(signedTransaction);
       } catch (error) {
         throw toAgencError(error);
       }
+      const guard = options?.assertAuthorized;
+      const beforeSend = guard && (() => {
+        const signature = getSignatureFromTransaction(signedTransaction);
+        try { guard("send", signature); }
+        catch (cause) { throw new AgencError("The signed transaction was withheld.", { signature, cause }); }
+      });
+      beforeSend?.();
       try {
-        const result = await transport.sendAndConfirm(signedTransaction);
+        const result = await transport.sendAndConfirm(signedTransaction, beforeSend);
         return validateTransportSendResult(signedTransaction, result);
       } catch (error) {
         const expired = isBlockhashExpiredError(error);

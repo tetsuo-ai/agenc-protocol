@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { startSandbox } from "../src/sandbox.js";
 import { AgencWallet } from "../src/wallet.js";
+import coffeeBrief from "../tests/fixtures/hosted-coffee-brief.json";
 import { confirmDecision, confirmPayout, CENT, SOL, eventually, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
@@ -92,6 +93,31 @@ function losesTheFirstAnswer(state: { lost: number; blindReads: number }) {
 }
 
 describe("posting a request", () => {
+  it("posts the long coffee brief with the same normalized text as the hosted kit", async () => {
+    world = await startWorld();
+    const { wallet, sandbox } = world;
+    const { input, payload } = coffeeBrief;
+    const posted = await approvedPost(wallet, {
+      request: input.request,
+      acceptance: input.acceptance,
+      reward: { usdCents: 30 },
+    });
+    const title = "Write a short beginner guide to brewing coffee at home...";
+    expect(posted).toMatchObject({ title, status: "waiting" });
+
+    const [pointer] = await findTaskJobSpecPda({ task: posted.task as Address });
+    const pinned = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+    const bytes = await sandbox.services.resolveAgencUri!(pinned.jobSpecUri);
+    const published = JSON.parse(new TextDecoder().decode(bytes));
+    expect(published.payload).toMatchObject({
+      title,
+      instructions: payload.fullDescription,
+      acceptance: [...payload.acceptanceCriteria, expect.stringContaining("Agreed outputs")],
+    });
+    const hash = values.bytesToHex(new Uint8Array(pinned.jobSpecHash));
+    expect((await values.canonicalJobSpecHash(published.payload)).hex).toBe(hash);
+  });
+
   it("posts from the main balance; a stranger takes it, delivers, and is paid on approval", async () => {
     world = await startWorld();
     const { wallet, sandbox } = world;
@@ -108,7 +134,7 @@ describe("posting a request", () => {
       provider: null,
       status: "waiting",
     });
-    expect(posted.price).toEqual({ lamports: (30n * CENT).toString(), usdCents: 30 });
+    expect(posted.price).toEqual({ mint: null, decimals: 9, units: (30n * CENT).toString(), lamports: (30n * CENT).toString(), usdCents: 30 });
     expect(posted.statusText).toMatch(/^Waiting for someone to take it\. If nobody does, it is cancelled and the reward comes back in 7 days\.$/);
     expect(posted.canRefund).toBe(true);
     // While it runs, what left the balance is the reward plus exactly what
@@ -342,7 +368,7 @@ describe("posting a request", () => {
     const big = await wallet.post({ agentId: agent.id, request: "A sonnet about rain.", reward: { usdCents: 600 } });
     expect(big.job.status).toBe("needs_approval");
     expect(big.approval).toMatchObject({ kind: "request", service: null, request: "A sonnet about rain.", agentName: "My assistant" });
-    expect(big.approval!.price).toEqual({ lamports: (600n * CENT).toString(), usdCents: 600 });
+    expect(big.approval!.price).toEqual({ mint: null, decimals: 9, units: (600n * CENT).toString(), lamports: (600n * CENT).toString(), usdCents: 600 });
     expect(BigInt(big.approval!.fees.lamports)).toBeGreaterThan(0n);
     expect(BigInt(big.approval!.fromMain.lamports)).toBeGreaterThan(600n * CENT);
     expect(await world.balance(wallet.mainAddress)).toBe(mainBefore);
@@ -365,7 +391,9 @@ describe("posting a request", () => {
       return job.status === "delivered" ? job : null;
     });
     expect(delivered.canRefund).toBe(false);
-    await expect(wallet.refundJob(big.job.id, false, agent.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    // A delivery waits for review: the refusal says so (0.1.23 keeps these words only where there is one).
+    await expect(wallet.refundJob(big.job.id, false, agent.id)).rejects.toMatchObject({ code: "NOT_ALLOWED",
+      message: "Review the current delivery and confirm this decision in Market." });
     await expect(wallet.approveJob(big.job.id, 5, false, agent.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
     const paid = await confirmPayout(wallet, big.job.id, 5);
     expect(paid.status).toBe("paid");

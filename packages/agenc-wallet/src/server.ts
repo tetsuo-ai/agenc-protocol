@@ -8,7 +8,8 @@ import { runMarketTool, MARKET_TOOLS } from "./client/tools.js";
 // The binding comes from the credential, never from a request argument.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { tmpdir } from "node:os";
-import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { clearStoppedSocket } from "./socket-path.js";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
 import {
@@ -23,7 +24,8 @@ import {
   type WalletMethod,
 } from "./client/protocol.js";
 import { createLineReader, WalletClientError, type WalletClient } from "./client/socket-client.js";
-import { describeError, toWalletErrorShape, WalletError } from "./errors.js";
+import { toWalletErrorShape, WalletError } from "./errors.js";
+import { describeSendFailure } from "./send-refusal.js";
 import type { AgencWallet } from "./wallet.js";
 
 import { AssignedRooms } from "./assigned-room.js";
@@ -249,10 +251,18 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       book().proposed(g.connectionId,g.jobId,g.payer);
       return {draft};
     },
-    overview: () => wallet.overview(),
+    overview: (p) => wallet.overview({ fresh: p?.fresh === true }),
+    "polls.set": async (p, session) => {
+      if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the polling pace.");
+      return { ...wallet.setPolls(object(p ?? {})) };
+    },
+    "shared.set": async (p, session) => {
+      if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the shared reads.");
+      return wallet.setShared(object(p ?? {})) ?? { enabled: false, baseUrl: "" };
+    },
     "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
-    "work.pending": async () => wallet.pendingWork(),
+    "work.pending": () => wallet.readPendingWork(),
     "work.decide": (p) => wallet.decideWork(text(p.id, "quote"), p.approve === true),
     "work.choose": async (p) => wallet.chooseWork(text(p.agentId, "agent"), p.manual),
     "agents.create": (params) =>
@@ -404,7 +414,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
   return table;
 }
 
-function prepareSocketPath(socketPath: string): void {
+async function prepareSocketPath(socketPath: string): Promise<void> {
   if (process.platform === "win32") return;
   if (!path.isAbsolute(socketPath)) {
     throw new WalletError("INTERNAL", "The wallet's socket needs an absolute path.");
@@ -429,12 +439,7 @@ function prepareSocketPath(socketPath: string): void {
       "The wallet's socket folder must be private to you. Fix its permissions first.",
     );
   }
-  if (existsSync(socketPath)) {
-    if (!lstatSync(socketPath).isSocket()) {
-      throw new WalletError("INTERNAL", "Something else is in the way of the wallet's socket.");
-    }
-    unlinkSync(socketPath);
-  }
+  await clearStoppedSocket(socketPath);
 }
 
 /** Start serving `wallet` on `socketPath`. */
@@ -448,7 +453,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
   const table = handlers(options.wallet, grants, options);
   const agentMethods = new Set<string>(AGENT_METHODS);
   const sockets = new Set<Socket>();
-  prepareSocketPath(options.socketPath);
+  await prepareSocketPath(options.socketPath);
 
   function authenticate(hello: RpcHello): Session | string {
     if (typeof hello.token !== "string") return "The wallet did not accept that credential.";
@@ -640,8 +645,9 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             ) => Promise<unknown>;
             respond({ id: request.id, ok: true, result: await handler(params, activeSession) });
           } catch (error) {
-            if (!(error instanceof WalletError)) log(`${method}: ${describeError(error)}`);
-            else if (error.cause !== undefined) log(`${method}: ${describeError(error)}`);
+            // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
+            // buyer decision or worker step says why. Never an error's own words, which can carry a credential.
+            if (!(error instanceof WalletError) || error.cause !== undefined) log(`${method}: ${describeSendFailure(error)}`);
             respond({ id: request.id, ok: false, error: toWalletErrorShape(error) });
           } finally {
             inFlight -= 1;
@@ -670,7 +676,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     if (grants) {
       // The broker's client checks the broker's signature before it proves
       // anything (`ConnectionGrants.challenge`), on Windows too.
-      prepareSocketPath(brokerPath);
+      await prepareSocketPath(brokerPath);
       const broker = createServer(socket => accept(socket,true));
       await listenLocal(broker, brokerPath);
       closeBroker = () => { broker.close(); };
@@ -687,16 +693,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
       closeBroker?.();
       return new Promise<void>((resolve) => {
         for (const socket of sockets) socket.destroy();
-        server.close(() => {
-          if (process.platform !== "win32") {
-            try {
-              unlinkSync(options.socketPath);
-            } catch {
-              // Already gone.
-            }
-          }
-          resolve();
-        });
+        server.close(() => resolve());
       });
     },
   };

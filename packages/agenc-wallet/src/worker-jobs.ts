@@ -2,7 +2,23 @@ import { address } from "@solana/kit";
 import { chosenReleaseWindow, type HeldWork, type OpenWork } from "@tetsuo-ai/agenc-worker";
 import type { WorkerJobView, WorkAction } from "./client/types.js";
 import { WalletError } from "./errors.js";
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { money } from "./views.js";
+import { USDC_MINT } from "./client/format.js";
+
+/** Pre-upgrade journals and chosen-work records have no rewardMint. */
+export function workerMint(row: unknown): string | undefined {
+  if (!row || typeof row !== "object") return undefined;
+  const { rewardValue, reward, rewardMint } = row as {
+    rewardValue?: { mint:string; decimals:number }; reward?: unknown; rewardMint?: string | null;
+  };
+  const value = rewardValue ?? (reward && typeof reward === "object" && "mint" in reward ? reward : undefined);
+  const mint = value?.mint ?? rewardMint;
+  if (!mint || mint === "SOL") return undefined;
+  if (mint !== USDC_MINT || (value && (!("decimals" in value) || value.decimals !== 6)))
+    throw new WalletError("NOT_AVAILABLE","This job uses an unsupported currency.");
+  return mint;
+}
 
 export function workAddress(task: string) {
   try { return address(task); }
@@ -33,6 +49,7 @@ export function releaseQuoteLifetime(job: WorkerJobView, now: number) {
 }
 
 export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bigint, action?: WorkAction): WorkerJobView {
+  const mint = workerMint(job);
   const open = "specHash" in job;
   const simulation = open ? job.simulation : action === "submit" ? job.submit : job.release ?? job.submit;
   const fee = simulation ? BigInt(simulation.fee) : defaultFee;
@@ -40,8 +57,8 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
   return {
     ...(!open && job.ownerDecision && { ownerDecision: true }),
     ...(!open && job.cleanup && { cleanup: true, cleanupRecipient: job.cleanupRecipient }),
-    task: job.task, title: job.title, reward: money(job.reward, rate), payout: money(job.payout, rate),
-    deposit: money(job.deposit, rate), deadline: job.deadline, reviewSeconds: job.reviewSeconds,
+    task: job.task, title: job.title, reward: money(job.reward, rate, mint), payout: money(job.payout, rate, mint),
+    deposit: money(job.deposit, rate, mint), deadline: job.deadline, reviewSeconds: job.reviewSeconds,
     request: open ? job.request : "", criteria: open ? job.criteria : [], brief: open ? job.brief : "",
     buyer: job.buyer, treasury: job.treasury, worker: job.worker, selectionDeadline: job.selectionDeadline, direct: job.direct,
     rent: money(open ? job.rent : 0n, rate), recordRent: money(open ? job.recordRent : 0n, rate),
@@ -58,7 +75,8 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
 }
 
 /** Itemize transfers and check that they explain every simulated account delta. */
-export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rate: number) {
+export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rate: number, ledgerAddress?: string) {
+  const mint = workerMint(job);
   const sim = "simulation" in job ? job.simulation : action === "submit" ? job.submit : job.release;
   if (!sim) throw new WalletError("NOT_AVAILABLE", "The network could not verify the transaction.");
   const flows: { label: string; from: string; to: string; amount: ReturnType<typeof money> }[] = [];
@@ -72,40 +90,72 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
     changes.set(to, change(to) - amount);
   };
   const fee = BigInt(sim.fee);
-  transfer("Network fee", job.worker, "Network", fee);
+  const priority = fee > BASE_FEE_LAMPORTS ? fee - BASE_FEE_LAMPORTS : 0n;
+  transfer("Network fee", job.worker, "Network", fee - priority);
+  transfer("Priority fee", job.worker, "Network", priority);
   if (action === "claim") {
-    transfer("Claim deposit", job.worker, job.claimAccount, BigInt(job.deposit));
+    if (mint && ledgerAddress) transfer("Token ledger rent", job.worker, ledgerAddress, change(ledgerAddress));
+    if (mint) flows.push({label:"Claim deposit",from:job.worker,to:job.escrowAccount,amount:money(job.deposit,null,mint)});
+    else transfer("Claim deposit", job.worker, job.claimAccount, BigInt(job.deposit));
     transfer("Claim rent", job.worker, job.claimAccount, change(job.claimAccount));
   } else {
     const recipient = action === "release" && "depositReturns" in job
       ? job.cleanupRecipient ?? (job.depositReturns ? job.worker : job.buyer) : job.worker;
-    if (action === "release" && "cleanup" in job && job.cleanup)
+    if (!mint && action === "release" && "cleanup" in job && job.cleanup)
       transfer("Cleanup reward", job.escrowAccount, job.worker, -change(job.escrowAccount));
     const leaving = -change(job.claimAccount);
     const deposit = leaving < BigInt(job.deposit) ? leaving : BigInt(job.deposit);
-    transfer("Claim deposit returned or paid", job.claimAccount, recipient, deposit);
+    if (mint) {
+      if (BigInt(job.deposit) > 0n) flows.push({label:"Claim deposit returned or paid",from:job.escrowAccount,to:recipient,amount:money(job.deposit,null,mint)});
+    } else transfer("Claim deposit returned or paid", job.claimAccount, recipient, deposit);
     transfer("Claim rent and remaining balance returned", job.claimAccount, job.worker, -change(job.claimAccount));
   }
   transfer("Worker record rent", job.worker, job.recordAccount, change(job.recordAccount));
   transfer("Submission rent", job.worker, job.submissionAccount, change(job.submissionAccount));
   transfer("Submission rent returned", job.submissionAccount, job.worker, -change(job.submissionAccount));
   if (job.direct && action === "submit") {
+    if (mint) flows.push({label:"Worker payout",from:job.escrowAccount,to:job.worker,amount:money(job.payout,null,mint)});
     for (const [recipient, amount] of changes) {
       if (amount > 0n) transfer(recipient === job.worker ? "Worker payout" : "Escrow payment", job.escrowAccount, recipient, amount);
     }
   }
   if ([...changes].some(([account, amount]) => account !== "Network" && amount !== 0n))
     throw new WalletError("NOT_AVAILABLE", "The wallet could not account for every transfer.");
-  const charge = flows.filter(row => row.from === job.worker).reduce((sum, row) => sum + BigInt(row.amount.lamports), 0n);
+  const charge = flows.filter(row => !row.amount.mint && row.from === job.worker).reduce((sum, row) => sum + BigInt(row.amount.lamports), 0n);
   return { flows, balances: sim.changes.map(row => ({ account: row.address, net: money(row.delta, rate) })), charge: money(charge, rate) };
 }
 
 
+/**
+ * What a yes to a work quote holds the wallet to: the job as the chain and the
+ * spec say it, never a figure that only follows the dollar price. A take's
+ * model allowance is the reward in cents at the current price, so it moves
+ * with every price read; the reward itself stays in the terms (0.1.21: one
+ * price read between the quote and the yes refused every yes).
+ */
 export function workAuthorizationTerms(job: OpenWork | HeldWork, action: WorkAction): string {
   if (action === "release" && "release" in job) {
-    // Whether a separate delivery is possible has no bearing on a refund.
-    const { submit, canSubmit, ...releaseTerms } = job;
+    // Whether a separate delivery is possible has no bearing on a refund, and
+    // neither has what the room did meanwhile: a result that landed, the
+    // worker handing the decision to the owner after its last try, or the
+    // time a correction would have had (practice 12-01: the room's third try
+    // landed between the card and the yes, and the yes was refused).
+    const { submit, canSubmit, resultHash, resultBytes, preview, ownerDecision, correctionEndsAt, ...releaseTerms } = job;
     return JSON.stringify(releaseTerms);
   }
+  if ("modelBudgetCents" in job) {
+    const { modelBudgetCents, ...takeTerms } = job;
+    return JSON.stringify(takeTerms);
+  }
   return JSON.stringify(job);
+}
+
+/**
+ * The transfers a quote showed, as the chain moves them: what, from whom, to
+ * whom, the currency and how many base units. Their dollar figures follow the price, which is
+ * read again for the yes, so they are left out; a different lamport amount,
+ * account or transfer is still a different quote.
+ */
+export function quotedTransfers(flows: readonly { label: string; from: string; to: string; amount: { lamports: string; mint?:string | null } }[]): string {
+  return JSON.stringify(flows.map(flow => [flow.label, flow.from, flow.to, flow.amount.mint ?? null, flow.amount.lamports]));
 }

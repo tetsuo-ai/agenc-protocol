@@ -1,3 +1,4 @@
+import { USDC_MINT } from "./client/format.js";
 import type { Address } from "@solana/kit";
 import type { UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { getServiceListingDecoder, getServiceListingDiscriminatorBytes, ListingState } from "@tetsuo-ai/marketplace-sdk";
@@ -9,7 +10,13 @@ import { SERVICE_STATES, type ServiceState } from "./client/discovery.js";
 import { createPagedIndex, type ReadJson } from "./paged-index.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const CATALOG_TTL_MS = 60_000;
+/**
+ * How long the marketplace's list of services is kept before it is read
+ * again. The site keeps the list 30 s at its edge, so reading it more often
+ * gains little; keeping it a minute on top of that made a service put on offer
+ * show on the Hire list up to a minute later than the site had it (0.1.23).
+ */
+const CATALOG_TTL_MS = 20_000;
 
 const CATALOG_PAGE_SIZE = 100;
 /** How long a provider's list of finished jobs is kept before it is read again. */
@@ -36,7 +43,7 @@ interface ListedService {
     | "listing"
     | "providerAgent"
     | "name"
-    | "priceLamports"
+    | "priceLamports" | "mint"
     | "rating"
     | "ratingCount"
     | "jobsDone"
@@ -82,8 +89,11 @@ function explorerTerms(listing: Record<string, unknown>, terms: Record<string, u
   try {
     if (typeof listing.accountData !== "string") throw new Error("Missing listing bytes");
     const bytes = Buffer.from(listing.accountData, "base64");
+    // Listing accounts are allocated for the longest fields, so the encoded struct may end
+    // before the account does (697 bytes on mainnet, often 544 of them used). The spare
+    // space is ignored; the discriminator and a complete decode are still required.
     const [account, end] = getServiceListingDecoder().read(bytes, 0);
-    if (end !== bytes.length || !getServiceListingDiscriminatorBytes().every((byte, i) => bytes[i] === byte)) {
+    if (end > bytes.length || !getServiceListingDiscriminatorBytes().every((byte, i) => bytes[i] === byte)) {
       throw new Error("Invalid listing account");
     }
     return {
@@ -180,7 +190,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     const price = safeBigInt(item.priceLamports);
     const name = tidyText(item.name, 64);
     if (listing === null || providerAgent === null || price === null || name === null) return null;
-    if (item.priceMint !== null && item.priceMint !== undefined) return null;
+    if (item.priceMint !== null && item.priceMint !== undefined && item.priceMint !== USDC_MINT) return null;
     const stateNumber = SERVICE_STATES.indexOf(state);
     if (item.state !== stateNumber && item.state !== ListingState[stateNumber]) return null;
     if (state === "active" && Number(item.maxOpenJobs) > 0 && Number(item.openJobs) >= Number(item.maxOpenJobs)) return null;
@@ -201,6 +211,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         ...(state === "active" ? {} : { state }),
         providerAgent,
         name,
+        ...(item.priceMint === USDC_MINT && {mint:USDC_MINT}),
         priceLamports: price,
         ...(listingVersion !== null && listingVersion >= 0n && { listingVersion: listingVersion.toString() }),
         ...(Number.isInteger(item.maxOpenJobs) && Number(item.maxOpenJobs) >= 0 && Number(item.maxOpenJobs) <= 65535 && { maxOpenJobs: Number(item.maxOpenJobs) }),
@@ -313,7 +324,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
       const describeMatch = (entry: ListedService): CatalogRow => {
         if ((filters?.listing !== undefined && entry.base.listing !== filters.listing)
           || (filters?.provider !== undefined && entry.base.providerAgent !== filters.provider)
-          || (filters?.maxLamports !== undefined && entry.base.priceLamports > filters.maxLamports)) {
+          || (filters?.maxLamports !== undefined && !entry.base.mint && entry.base.priceLamports > filters.maxLamports)) {
           return describedRow(entry, NO_DETAILS, "unavailable");
         }
         return describe(entry);

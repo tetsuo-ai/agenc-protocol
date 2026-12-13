@@ -2,10 +2,11 @@ import { listingMessageText } from "./client/listing-exchange.js";
 import type { PurchaseAttachments } from "./purchase-admission.js";
 import { facade } from "@tetsuo-ai/marketplace-sdk";
 import { createHash } from "node:crypto";
-import type { AmountInput } from "./client/protocol.js";
+import type { PriceInput } from "./client/protocol.js";
 import type { JobTerms } from "./client/types.js";
 import { WalletError } from "./errors.js";
 
+import { normalizeJobSpecText } from "./job-spec-text.js";
 import { tidyText } from "./services.js";
 
 /** Checks a delivery has to pass, as a buyer wrote them: at most 8 lines of 300 characters. */
@@ -21,6 +22,19 @@ export function checkedAcceptance(list: readonly string[] | undefined): string[]
     throw new WalletError("BAD_REQUEST", "Use at most 8 checks.");
   }
   return acceptance;
+}
+
+/**
+ * The checks as the marketplace will publish them (`normalizeJobSpecText`), which is how the wallet checks them for
+ * its own lines, quotes them and shows them on the card. A call's identity keeps `checkedAcceptance`.
+ */
+export function publishedAcceptance(list: readonly string[] | undefined): string[] {
+  return checkedAcceptance(list).map((item) => {
+    const line = normalizeJobSpecText(item);
+    if (line.length === 0) throw new WalletError("BAD_REQUEST", "A check cannot be empty.");
+    if (line.length > 300) throw new WalletError("BAD_REQUEST", "Use up to 300 characters per check.");
+    return line;
+  });
 }
 
 export interface TermsInput extends PurchaseAttachments {
@@ -73,13 +87,13 @@ export function resolveJobTerms(input: TermsInput, clock: number, defaultReview:
 }
 
 /** Use the caller's amount and clock choice so a retry survives rate and clock changes. */
-export function jobIdentity(input: TermsInput & { request: string; acceptance?: string[]; listing?: string; listingAgreement?: import("./client/listing-exchange.js").ListingAgreement; expectedPriceLamports?: string; expectedSpecHash?: string; reward?: AmountInput; maxPriceCents?: number }, quoteOnly: boolean, acceptanceFormat: "normalized" | "raw" = "normalized"): string {
+export function jobIdentity(input: TermsInput & { request: string; acceptance?: string[]; listing?: string; listingAgreement?: import("./client/listing-exchange.js").ListingAgreement; expectedPriceLamports?: string; expectedMint?: string | null; expectedSpecHash?: string; reward?: PriceInput; maxPriceCents?: number }, quoteOnly: boolean, acceptanceFormat: "normalized" | "raw" = "normalized"): string {
   if (typeof input.request !== "string") throw new WalletError("BAD_REQUEST", "Describe the work.");
   const reward = input.reward;
   if (reward !== undefined && (typeof reward !== "object" || reward === null || ("usdCents" in reward && "lamports" in reward))) {
     throw new WalletError("BAD_REQUEST", "Choose one amount for the reward.");
   }
-  const amount = reward && ("usdCents" in reward ? ["usdCents", reward.usdCents] : ["lamports", reward.lamports]);
+  const amount = reward && ("mint" in reward ? [reward.mint, reward.decimals, reward.units] : "usdCents" in reward ? ["usdCents", reward.usdCents] : ["lamports", reward.lamports]);
   return createHash("sha256").update(JSON.stringify([
     quoteOnly, input.request.trim(), acceptanceFormat === "raw" ? input.acceptance ?? [] : checkedAcceptance(input.acceptance), input.listing, amount, input.maxPriceCents,
     input.deadline, input.deadline === undefined && !input.listing ? input.deadlineDays ?? 7 : input.deadlineDays,
@@ -90,6 +104,7 @@ export function jobIdentity(input: TermsInput & { request: string; acceptance?: 
     ...(input.listingAgreement ? ["inquiry", input.listingAgreement.question?.signature, input.listingAgreement.reply?.signature, input.listingAgreement.selected,
       listingMessageText(input.listingAgreement.question.message), listingMessageText(input.listingAgreement.reply.message)] : []),
     ...(input.contestEntries === undefined ? [] : ["contest", input.contestEntries]),
+    ...(input.expectedMint ? ["mint", input.expectedMint] : []),
     ...(input.expectedPriceLamports || input.expectedSpecHash ? [input.expectedPriceLamports, input.expectedSpecHash] : []),
   ])).digest("hex");
 }

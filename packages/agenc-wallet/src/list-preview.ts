@@ -49,6 +49,7 @@ export function jobListPreview(job: JobView): JobView {
       request: text(job.request),
       acceptance: previewArray(job.acceptance.map(text), budget),
       statusText: text(job.statusText),
+      ...(job.requiredFileNotice && { requiredFileNotice: text(job.requiredFileNotice) }),
       receiptUrl: link(job.receiptUrl),
       error: job.error === null ? null : text(job.error),
       result,

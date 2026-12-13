@@ -2,6 +2,9 @@ import { tokenInput, workerTerms } from "./token-reward.js";
 import { money } from "@tetsuo-ai/marketplace-sdk";
 // The picker and the executor use the same verified spec, policy filters and claim instruction.
 import { unwrapOption, type Address } from "@solana/kit";
+import { join } from "node:path";
+import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
+import { requireClaimExecutor } from "./revision-budget.js";
 import {
   lighthouse, facade, findClaimPda, findWorkerStatsPda, findEscrowPda, findProtocolConfigPda, findTaskSubmissionPda,
   findTaskValidationConfigPda, getAgentRegistrationDecoder, getProtocolConfigDecoder,
@@ -9,8 +12,8 @@ import {
   directClaimState, listDirectClaimableTasks, SubmissionStatus, TaskStatus, TaskType, ValidationMode, values, type Task,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
-  FEE_HEADROOM_LAMPORTS, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate,
-  readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS,
+  FEE_HEADROOM_LAMPORTS, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
+  readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
@@ -18,8 +21,14 @@ import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } f
 import { decodeHostedBrief } from "./hosted-brief.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
 import { resultDataFromHashHex, resultPlaceholderUri, uploadResult } from "./result.js";
+import { redactSensitiveText } from "./redact.js";
 
 export type WorkerAction = "claim" | "submit" | "release";
+
+function checkResultExecutor(ctx: WorkerContext, claim: Address): void {
+  if (ctx.modelSpendDir && ctx.executorIdentity)
+    requireClaimExecutor(join(ctx.modelSpendDir, ctx.signer.address + "-" + claim), ctx.executorIdentity(),false,ctx.executorProgram?.());
+}
 
 async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, data: Task, claimed = false) {
   const [validation] = await findTaskValidationConfigPda({ task });
@@ -45,6 +54,7 @@ async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
   const [claimAccount] = await findClaimPda({ task, bidder: agent.agentPda });
   return {
     claimAccount, recordAccount: (await findWorkerStatsPda({ worker: agent.agentPda }))[0],
+    taskGeneration: taskClaimGeneration(data),
     escrowAccount: (await findEscrowPda({ task }))[0],
     submissionAccount: (await findTaskSubmissionPda({ claim: claimAccount }))[0],
     task, reward: data.rewardAmount.toString(), payout: payout.toString(),
@@ -63,6 +73,14 @@ function candidate(task: Address, data: Task) {
 }
 
 async function openTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, facts: VerifiedCandidate, reservedCents?: number) {
+  const terms = await openTermsOrShort(ctx, agent, task, facts, reservedCents);
+  return terms && "shortLamports" in terms ? null : terms;
+}
+
+/** A job this agent could take but for its own money: what taking it needs beyond the agent's balance. */
+type ShortOfMoney = { shortLamports: bigint };
+
+async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Address, facts: VerifiedCandidate, reservedCents?: number) {
   if (facts.isHire || facts.task.creator === ctx.signer.address || !ctx.simulateWork) return null;
   const details = await taskTerms(ctx, agent, task, facts.task);
   if (!details) return null;
@@ -70,17 +88,25 @@ async function openTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
   const ix = await facade.claimTaskWithJobSpec({ ...tokenInput(ctx, unwrapOption(facts.task.rewardMint)), task, worker: agent.agentPda, authority: ctx.signer,
     jobSpecHash: facts.spec.jobSpecHash, ...(parentTask && { parentTask }) });
   const [simulation, rents, recordRent, modelBudgetCents] = await Promise.all([
-    ctx.simulateWork(ix), readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption!),
+    ctx.simulateWork(ix, [assertTaskClaimGeneration(task, facts.task)]), readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption!),
     workerRecordShortfall(ctx, agent), reservedCents ?? ctx.modelBudgetForTask?.(facts.task, task),
   ]);
-  if (!simulation || !modelBudgetCents || !Number.isSafeInteger(modelBudgetCents) || modelBudgetCents <= 0) return null;
+  if (!modelBudgetCents || !Number.isSafeInteger(modelBudgetCents) || modelBudgetCents <= 0) return null;
   const depositLamports = details.depositValue.mint === "SOL" ? BigInt(details.deposit) : 0n;
-  const claimRent = BigInt(simulation.changes.find(c => c.address === details.claimAccount)?.delta ?? 0) - depositLamports;
   const submissionRent = details.direct ? 0n : rents.submission;
+  const balance = await ctx.getBalance!(ctx.signer.address);
+  if (!simulation) {
+    // A claim the agent cannot pay for does not simulate: name what it needs from the claim account's rent.
+    const estimate = claimFundingRequirement({ claim: rents.claim, submission: submissionRent }, {
+      depositLamports, recordRentLamports: recordRent,
+    });
+    return balance < estimate ? { shortLamports: estimate - balance } satisfies ShortOfMoney : null;
+  }
+  const claimRent = BigInt(simulation.changes.find(c => c.address === details.claimAccount)?.delta ?? 0) - depositLamports;
   const required = claimFundingRequirement({ claim: claimRent, submission: submissionRent }, {
     depositLamports, recordRentLamports: recordRent,
   });
-  if (await ctx.getBalance!(ctx.signer.address) < required) return null;
+  if (balance < required) return { shortLamports: required - balance } satisfies ShortOfMoney;
   const brief = decodeHostedBrief(facts.spec.content);
   return {
     ...details, title: jobTitle(facts.spec.content) ?? "Open job", request: brief.request, criteria: brief.acceptance, brief: brief.raw,
@@ -101,18 +127,67 @@ const eligibilityReasons = {
   reputation: ["This worker's current reputation is below the task minimum.", false],
   registration: ["Register this worker before requesting a claim.", false],
   held: ["Finish or release the worker's current job before choosing another.", true],
+  funds: ["This worker's own money cannot cover the claim deposit and rent for this task. Give the agent money in Market, then list again.", false],
   policy: ["This task does not meet the worker's verified job or spending requirements.", false],
   unavailable: ["Market could not verify this task or simulate the claim. Try again.", true],
+  released: ["This agent gave this job back, so it cannot take the same job again.", false],
+  room: ["The selected room cannot take this job.", true],
 } as const;
 
-export function workEligibility(task: string, code: keyof typeof eligibilityReasons) {
+export function workEligibility(task: string, code: keyof typeof eligibilityReasons, reason?: string) {
   const [message, retryable] = eligibilityReasons[code];
-  return { task, code, message, retryable };
+  return { task, code, message: reason ?? message, retryable };
+}
+
+/** What a person reads of the room's refusal: its own sentence (its terms, its budget), never a program's exit line. */
+function roomWords(reason: string): string | undefined {
+  return /^executor\b/i.test(reason.trim()) ? undefined : reason;
+}
+
+/**
+ * A chosen take the room refused before anything was signed: its check, its terms or its budget (0.1.23: a take the
+ * room's check stopped read "could not confirm"). The wallet answers it as a refusal, in these words.
+ */
+export class ChosenWorkRefused extends Error {
+  override name = "ChosenWorkRefused";
+  constructor(message: string, readonly retryable: boolean) {
+    super(message);
+  }
+}
+
+/**
+ * A chosen take that ended before its claim was handed to the network: nothing was sent and nothing was spent.
+ * 0.1.23 (owner's mainnet test, 2026-12-03): such a take read "The worker could not confirm the claim. Refresh the
+ * jobs list." and the reason it stopped was dropped. Its message keeps that reason for the log only; the wallet says
+ * it in plain words and offers the take again.
+ */
+export class ChosenTakeNotSent extends Error {
+  override name = "ChosenTakeNotSent";
+  constructor(readonly reason: string) {
+    super(`The claim was not sent: ${reason}`);
+  }
+}
+
+/** The jobs list's words for a job that cannot be taken now (`inspect`), as a refusal of the take. */
+function notTakeable(code: keyof typeof eligibilityReasons): ChosenWorkRefused {
+  const [message, retryable] = eligibilityReasons[code];
+  return new ChosenWorkRefused(message, retryable);
 }
 
 async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
-  const refused = (code: keyof typeof eligibilityReasons) => ({ job: null, eligibility: workEligibility(task, code) });
+  const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason) });
+  // The room's own words when it refused this job (its tools, model budget or image).
+  const roomRefusal = () => {
+    const cached = cachedJobRefusal(ctx,task,true);
+    return cached && (cached.retryable ? refused("room", roomWords(cached.reason)) : refused("expired"));
+  };
   try {
+    // Given back by hand, or by the worker when the job could not run here (its AI model's key, credits or login).
+    if (loadState(ctx.stateDir).failedJobs.some(job => job.task === task &&
+      (job.cause === "released" || (job.cause === "attempts" && job.claimReleased)))) return refused("released");
+    if (ctx.localExecutorReady?.() === false) return refused("room", LOCAL_ROOM_NOT_READY);
+    const refusal = roomRefusal();
+    if (refusal) return refusal;
     const read = await readTaskAccount(ctx, task);
     if (read.kind !== "task") return refused(read.kind);
     const now = await ctx.clusterTime!();
@@ -128,84 +203,139 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     if (reputation < read.task.minReputation) return refused("reputation");
     let verified: VerifiedCandidate | undefined;
     const outcome = await processCandidate({ ...ctx, dryRun: true }, agent, candidate(task, read.task), { inspect: facts => { verified = facts; } });
-    if (!verified) {
+    if (!verified || outcome.status !== "dry-run") {
+      const refusal = roomRefusal();
+      if (refusal) return refusal;
+      // The room's check refused it (a failed self-test, a room that cannot start): the room's words, never a failed
+      // read's (0.1.23: T10 read "could not verify this task" while the room's check said why). Its own sentence for
+      // people is the host's to say: what it found is kept outside the wallet.
+      if (outcome.status === "skipped" && outcome.room) return refused("room");
       return refused(outcome.status === "skipped" && (outcome.retryable || /error|unreachable/i.test(outcome.reason)) ? "unavailable" : "policy");
     }
     if (verified.isHire || read.task.creator === ctx.signer.address) return refused("policy");
-    const job = await openTerms(ctx, agent, task, verified);
+    const job = await openTermsOrShort(ctx, agent, task, verified);
+    if (job && "shortLamports" in job) return { ...refused("funds"), shortLamports: job.shortLamports };
     return job ? { job, eligibility: workEligibility(task, "available") } : refused("unavailable");
   } catch {
     return refused("unavailable");
   }
 }
 
-type Page = { addresses: Address[]; index: number; agent: Address; dir: string; created: number };
-const pages = new Map<number, Page>();
-let cursor = 0;
+// Each listing is kept by a generation, and `next` names it: generation * 2^20 + index.
+// An offset 0 call opens a new generation and leaves the older ones alone, so a chat's
+// page 2 never reads a list Market or another chat made since (review 0.1.17 money 8,
+// MAJOR 1). A listing lives 5 minutes after its last read. A position whose listing is
+// gone (expired, a wallet restart, another worker's, or one a chat made up) lists again
+// from the start and says `relisted`, so the chat drops what it had. A new listing is
+// never read at an old index.
+type Listing = { key: string; addresses: Address[]; used: number };
+const listings = new Map<number, Listing>();
+const PAGE_SPAN = 2 ** 20;
+const LISTING_TTL_MS = 300000;
+const LISTINGS_PER_WORKER = 4;
+const LISTINGS_MAX = 128;
+let generation = 0;
+
+/** Jobs left out of a page only because the agent's own money cannot pay to take them. */
+export type ShortOfMoneyJobs = { jobs: number; neededLamports: string };
 
 export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, offset: number, task?: Address) {
   if (task) {
     const exact = await inspect(ctx, agent, task);
-    return { jobs: exact.job ? [exact.job] : [], next: null, eligibility: exact.eligibility };
+    return { jobs: exact.job ? [exact.job] : [], next: null, eligibility: exact.eligibility,
+      ...("shortLamports" in exact && { shortOfMoney: { jobs: 1, neededLamports: exact.shortLamports!.toString() } }) };
   }
   const now = Date.now();
-  for (const [key, page] of pages) if (page.created < now - 300000) pages.delete(key);
-  let page = pages.get(offset);
-  if (!offset) {
+  for (const [gen, entry] of listings) if (entry.used < now - LISTING_TTL_MS) listings.delete(gen);
+  const key = `${ctx.stateDir}\n${agent.agentPda}`;
+  const gen = Math.floor(offset / PAGE_SPAN);
+  const kept = offset ? listings.get(gen) : undefined;
+  let page = kept?.key === key ? kept : undefined;
+  const start = page ? offset % PAGE_SPAN : 0;
+  const relisted = offset !== 0 && !page;
+  let current = gen;
+  if (!page) {
     const rows = await listDirectClaimableTasks(ctx.gpa, { capabilities: ctx.config.capabilities,
       nowUnixTimestamp: BigInt(await ctx.clusterTime!()), deadlineSafetySeconds: 0n });
     rows.sort((a, b) => (unwrapOption(a.account.rewardMint) ?? "").localeCompare(unwrapOption(b.account.rewardMint) ?? "") || (a.account.rewardAmount === b.account.rewardAmount ? a.address.localeCompare(b.address, "en")
       : a.account.rewardAmount > b.account.rewardAmount ? -1 : 1));
-    page = { addresses: rows.map(r => r.address), index: 0, dir: ctx.stateDir, agent: agent.agentPda, created: now };
+    page = { key, addresses: rows.slice(0, PAGE_SPAN - 1).map(r => r.address), used: now };
+    current = ++generation;
+    const own = [...listings].filter(([, entry]) => entry.key === key);
+    for (const [old] of own.slice(0, Math.max(0, own.length - LISTINGS_PER_WORKER + 1))) listings.delete(old);
+    if (listings.size >= LISTINGS_MAX) listings.delete(listings.keys().next().value!);
+    listings.set(current, page);
   }
-  if (!page || page.dir !== ctx.stateDir || page.agent !== agent.agentPda) throw new Error("Refresh the jobs list for a new page.");
+  page.used = now;
   const jobs: OpenWork[] = [];
-  let index = page.index;
+  let index = Math.min(start, page.addresses.length);
+  let shortJobs = 0;
+  let needed: bigint | null = null;
   // Leave room in the wallet's 1 MiB frame for prices and the response envelope.
   let bytes = 0;
   pageRows: while (jobs.length < 10 && index < page.addresses.length) {
     const batch = page.addresses.slice(index, index + Math.min(4, 10 - jobs.length));
     const results = await Promise.all(batch.map(address => inspect(ctx, agent, address)));
-    for (const { job } of results) {
+    for (const result of results) {
+      const { job } = result;
       if (job !== null) {
         const size = Buffer.byteLength(JSON.stringify(job));
         if (jobs.length && bytes + size > 800 * 1024) break pageRows;
         jobs.push(job);
         bytes += size;
+      } else if ("shortLamports" in result) {
+        shortJobs++;
+        if (needed === null || result.shortLamports! < needed) needed = result.shortLamports!;
       }
       index++;
     }
   }
-  if (index === page.addresses.length) return { jobs, next: null };
-  if (pages.size >= 128) pages.delete(pages.keys().next().value!);
-  pages.set(++cursor, { ...page, index });
-  return { jobs, next: cursor };
+  const shortOfMoney: ShortOfMoneyJobs | undefined = needed === null ? undefined : { jobs: shortJobs, neededLamports: needed.toString() };
+  return { jobs, next: index >= page.addresses.length ? null : current * PAGE_SPAN + index,
+    ...(relisted && { relisted: true as const }), ...(shortOfMoney && { shortOfMoney }) };
 }
 
 export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal, task: Address,
-  authorize: (job: OpenWork) => Promise<void>) {
+  authorize: (job: OpenWork, readCurrent: () => Promise<OpenWork | null>) => Promise<void | (() => void)>,
+  reachedTransport?: () => boolean) {
   const read = await readTaskAccount(ctx, task);
-  if (read.kind !== "task" || !ctx.withChosenRoom) throw new Error("This job is unavailable.");
+  if (read.kind !== "task") throw notTakeable(read.kind);
+  if (!ctx.withChosenRoom) throw new Error("This job is unavailable.");
   const result = await ctx.withChosenRoom(room => processCandidate({ ...ctx, signal: room }, agent, candidate(task, read.task), {
-    signal, authorizeChosen: async (facts, budget) => {
+    signal, ...(reachedTransport && { reachedChosenTransport: reachedTransport }), authorizeChosen: async (facts, budget) => {
       const job = await openTerms(ctx, agent, task, facts, budget);
       if (!job) throw new Error("The chosen job changed.");
-      await authorize(job);
+      return authorize(job, async () => {
+        const current = await readTaskAccount(ctx, task);
+        if (current.kind !== "task") return null;
+        return openTerms(ctx, agent, task, { ...facts, task: current.task }, budget);
+      });
     },
   }));
-  if (result.status !== "held") throw new Error("The worker could not confirm the claim. Refresh the jobs list.");
-  // Leave the two buyer-requested revision slices intact. A crash before this
-  // write simply leaves this older claim without a pre-submission repair.
-  const state = loadState(ctx.stateDir);
-  const marker = state.openClaim;
-  const budget = marker?.modelBudget;
-  if (marker?.chosen && marker.task === task && marker.phase === "claimed" && ctx.reviewRoom && ctx.modelSpendDir &&
-      budget && budget.remainingCents >= 2) {
-    const heldBack = Math.max(1, Math.floor(budget.remainingCents / 4));
-    budget.remainingCents -= heldBack;
-    budget.correctionCents = heldBack;
-    saveState(ctx.stateDir, state);
+  // The room refused it before anything was signed: in the words the jobs list gives (`inspect`).
+  if (result.status === "skipped" && result.room) {
+    const cached = cachedJobRefusal(ctx, task, true);
+    const [roomRefused, retryable] = eligibilityReasons.room;
+    throw new ChosenWorkRefused((cached?.retryable && roomWords(cached.reason)) || (result.reason === LOCAL_ROOM_NOT_READY ? result.reason : roomRefused), retryable);
   }
+  if (result.status === "held") return;
+  // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
+  if (result.status === "skipped" && result.reason === "no-longer-open") {
+    const code = await takeableNow(ctx, task).catch(() => null);
+    if (code !== null && code !== "available") throw notTakeable(code);
+  }
+  const reason = redactSensitiveText("reason" in result ? result.reason : result.status);
+  // Nothing was handed to the network (the wallet's record of the send says so): the take can be offered again.
+  if (reachedTransport?.() === false) throw new ChosenTakeNotSent(reason);
+  // It was handed over and its outcome is not known here: the wallet settles it from its one signed attempt.
+  throw new Error(`The worker could not confirm the claim: ${reason}`);
+}
+
+/** Whether a job can be taken directly now, as the jobs list reads it (`inspect`). */
+async function takeableNow(ctx: WorkerContext, task: Address): Promise<keyof typeof eligibilityReasons> {
+  const read = await readTaskAccount(ctx, task);
+  if (read.kind !== "task") return read.kind;
+  return directClaimState(read.task, BigInt(await ctx.clusterTime!()));
 }
 
 type Terms = NonNullable<Awaited<ReturnType<typeof taskTerms>>>;
@@ -231,12 +361,19 @@ function releaseInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms
  * dispute flag (set, a late release refunds the worker). The quote was
  * computed from exactly these values.
  */
-export interface ReleaseState { claimedAt: string; claimLamports: string; rentTerms: string; disputeOffset: number; disputeFlag: number }
+export interface ReleaseState { claimLamports: string; rentTerms: string; disputeOffset: number; disputeFlag: number }
 
 function le64(value: bigint) {
   const bytes = Buffer.alloc(8);
   bytes.writeBigUInt64LE(value);
   return bytes;
+}
+
+function heldClaimGuards(task: Address, data: Task, claim: Address, claimedAt: bigint) {
+  return [
+    assertTaskClaimGeneration(task, data),
+    lighthouse.assertBytes(claim, 8 + 32 + 32, le64(claimedAt)),
+  ];
 }
 
 function rentMinimum(terms: Buffer, space: number) {
@@ -251,7 +388,6 @@ function releaseGuards(window: ReturnType<typeof chosenReleaseWindow> | null, st
   if (!window || !state) return [];
   return [
     window.phase === "early" ? lighthouse.assertClockBefore(window.resumeAt) : lighthouse.assertClockAtLeast(window.resumeAt),
-    lighthouse.assertBytes(accounts.claimAccount, 8 + 32 + 32, le64(BigInt(state.claimedAt))),
     lighthouse.assertLamports(accounts.claimAccount, BigInt(state.claimLamports)),
     lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(state.rentTerms, "hex")),
     lighthouse.assertBytes(accounts.task, state.disputeOffset, Buffer.from([state.disputeFlag])),
@@ -300,7 +436,7 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
       // Transactions assert these Rent bytes, so the quote must use them too.
       if (rentMinimum(rentTerms, data.length) !== rent) throw new Error("The current rent settings could not be verified.");
       const encoded = getTaskEncoder().encode(read.task);
-      releaseState = { claimedAt: claim.claimedAt.toString(), claimLamports: balance.toString(), rentTerms: rentTerms.toString("hex"),
+      releaseState = { claimLamports: balance.toString(), rentTerms: rentTerms.toString("hex"),
         disputeOffset: encoded.length - 32 - 2 - 16 + 13, disputeFlag: read.task.reserved[13] ?? 0 };
     }
   }
@@ -312,12 +448,15 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const noPendingSend = !marker.chosenAttempt && !marker.releaseRequestedAt;
   const idle = noPendingSend && (marker.phase === "claimed" || marker.phase === "executed");
   const canDeliver = !cleanup && idle && marker.execution && (terms.deadline === 0 || now <= terms.deadline);
-  const room = ctx.checkChosenRoom !== undefined;
+  let room = ctx.checkChosenRoom !== undefined;
+  try { checkResultExecutor(ctx, claimPda); } catch { room = false; }
   const enoughTime = now + RELEASE_LANDING_MARGIN_SECS < expiresAt;
+  const claimGuards = heldClaimGuards(task, read.task, claimPda, claim.claimedAt);
+  const guards = [...claimGuards, ...releaseGuards(terms.contest || cleanup ? null : window, releaseState, terms)];
   const [release, submit] = await Promise.all([
-    noPendingSend && cleanup && (live || terminal) ? ctx.simulateWork(await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal)) :
-      idle && !terms.contest && enoughTime ? ctx.simulateWork(await releaseInstruction(ctx, agent, terms), releaseGuards(window, releaseState, terms)) : null,
-    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, marker.execution!.resultHashHex)) : null,
+    noPendingSend && cleanup && (live || terminal) ? ctx.simulateWork(await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal), guards) :
+      idle && !terms.contest && enoughTime ? ctx.simulateWork(await releaseInstruction(ctx, agent, terms), guards) : null,
+    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, marker.execution!.resultHashHex), claimGuards) : null,
   ]);
   // Expiry can return the deposit to the worker (for example after a dispute),
   // or pay the buyer or contest treasury. Use the simulated movement.
@@ -339,14 +478,23 @@ export type HeldWork = NonNullable<Awaited<ReturnType<typeof heldWork>>>;
 export type { WorkSimulation };
 
 export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal,
-  task: Address, action: "submit" | "release", authorize: (job: HeldWork) => Promise<void>,
+  task: Address, action: "submit" | "release", authorize: (job: HeldWork, readCurrent: () => Promise<HeldWork | null>) => Promise<void | (() => void)>,
   prepare: (intent?: SubmissionIntent) => void) {
   const held = await heldWork(ctx, agent);
   if (held?.task !== task || !(action === "submit" ? held.canSubmit : held.canRelease))
     throw new Error("This action is no longer available for this claim.");
   const read = await readTaskAccount(ctx, task);
-  if (read.kind !== "task") throw new Error("The job has ended.");
-  await authorize(held);
+  if (read.kind !== "task" || taskClaimGeneration(read.task) !== held.taskGeneration)
+    throw new Error("The selected claim changed. Review a new quote.");
+  const quote = await authorize(held, () => heldWork(ctx, agent));
+  const generation = ctx.admissionGeneration?.();
+  const assertAuthorized = () => {
+    signal.throwIfAborted();
+    if (quote) quote();
+    if (action === "submit") checkResultExecutor(ctx, held.claimAccount);
+    if (action === "submit" && (ctx.admissionGeneration?.() !== generation || ctx.chosenRoomCurrent?.() === false))
+      throw new Error("This claim's room changed.");
+  };
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   let ix;
@@ -364,7 +512,11 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
       : await releaseInstruction(ctx, agent, held);
   }
   signal.throwIfAborted();
-  const guards = action === "release" && !held.cleanup ? releaseGuards(held.releaseWindow, held.releaseState, held) : [];
-  await ctx.client.send([...guards, ix], { maxRetries: 0 });
-  await resumeOpenClaim(ctx, agent);
+  const guards = [
+    ...heldClaimGuards(task, read.task, held.claimAccount, BigInt(held.claimedAt)),
+    ...(action === "release" ? releaseGuards(held.releaseWindow, held.releaseState, held) : []),
+  ];
+  const { signature } = await ctx.client.send([...guards, ix], { maxRetries: 0, assertAuthorized });
+  // Confirmed: landed, with no second status read a busy connection could refuse (review of 0.1.24).
+  await resumeOpenClaim(ctx, agent, signature);
 }

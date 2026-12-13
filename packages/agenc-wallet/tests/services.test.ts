@@ -15,13 +15,19 @@ import {
   buildListingSpec,
   createHostedServices,
   decodeResultPointer,
+  deliveryMissError,
   digestFromPointer,
   jobSpecHash,
+  normalizeJobSpecText,
   sha256Hex,
   specUploadMessage,
   tidyText,
 } from "../src/services.js";
+import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
+import { DELIVERY_UNREAD_WORDS } from "../src/client/types.js";
 import { openDetailsCache } from "../src/listing-details.js";
+import { requestTitle } from "../src/wallet.js";
+import coffeeBrief from "./fixtures/hosted-coffee-brief.json";
 
 const MODERATOR = "13tuj7ELwtHmeR22kvaSaa2pKqSscyoHtQBF65aHuo6v";
 const LISTING = "AuvhnvakgqfJaBt5CSEnYZGsZYJt5LmCpanZDCWbf9hE";
@@ -146,9 +152,10 @@ describe("the catalog", () => {
       "GET https://agenc.ag/api/listings": ({ url }) => {
         expect(url.searchParams.get("hireable")).toBe("1");
         return json({
-          total: 4,
+          total: 5,
           items: [
             LIVE_ITEM,
+            { ...LIVE_ITEM, pda: MODERATOR, priceMint: PROVIDER },
             { ...LIVE_ITEM, pda: "not an address" },
             { ...LIVE_ITEM, pda: TASK, priceMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
             { ...LIVE_ITEM, pda: PROVIDER, state: 1 },
@@ -160,7 +167,9 @@ describe("the catalog", () => {
     const hosts = fakeHosts({});
     const services = createHostedServices({ fetchImpl: fetch, publicFetcher: hosts.fetcher });
     const rows = await services.listServices();
-    expect(rows).toEqual([
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toEqual({...rows[0], listing:TASK, mint:"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"});
+    expect([rows[0]]).toEqual([
       {
         listing: LISTING,
         listingVersion: "8",
@@ -487,7 +496,10 @@ describe("the catalog", () => {
  * exact bytes, a listing's stated hash re-derived, a job's plain fields
  * turned into the marketplace's own request shape.
  */
-function specStore(seen: { uploads: unknown[] } = { uploads: [] }): Route {
+function specStore(
+  seen: { uploads: unknown[] } = { uploads: [] },
+  kitPayload?: Record<string, unknown>,
+): Route {
   return async ({ init }) => {
     const headers = new Headers(init?.headers);
     if (!/^application\/json\b/i.test(headers.get("content-type") ?? "")) {
@@ -523,19 +535,22 @@ function specStore(seen: { uploads: unknown[] } = { uploads: [] }): Route {
       if ((await jobSpecHash(payload)).hex !== stated) {
         return json({ error: "Listing job spec payload hash does not match envelope integrity." }, 400);
       }
+    } else if (kitPayload !== undefined) {
+      payload = kitPayload;
     } else {
-      const description = String(parsed.summary ?? parsed.description ?? parsed.title ?? "").trim();
+      const normalize = (text: string) => text.normalize("NFKC").trim();
+      const description = normalize(parsed.summary ?? parsed.description ?? parsed.title ?? "");
       if (!description) {
         return json({ error: "Job spec needs a non-empty title, summary, or description string." }, 400);
       }
       payload = {
         schemaVersion: 1,
         kind: "agenc.marketplace.jobSpec",
-        title: String(parsed.title ?? description.slice(0, 96)),
+        title: normalize(parsed.title ?? description.slice(0, 96)),
         shortDescription: description.slice(0, 240),
-        fullDescription: parsed.details ?? null,
-        acceptanceCriteria: parsed.acceptance ?? [],
-        deliverables: parsed.deliverables ?? [],
+        fullDescription: parsed.details === undefined ? null : normalize(parsed.details),
+        acceptanceCriteria: (parsed.acceptance ?? []).map(normalize),
+        deliverables: (parsed.deliverables ?? []).map(normalize),
         constraints: null,
         attachments: [],
         execution: { sandbox: "default" },
@@ -557,6 +572,74 @@ function specStore(seen: { uploads: unknown[] } = { uploads: [] }): Route {
 }
 
 describe("publishing", () => {
+  it("publishes the coffee brief, quoted in the kit's form, exactly as the kit does, and uploads nothing in another form", async () => {
+    // The fixture is buildMarketplaceJobSpecPayload's output from the site's vendored kit for the raw input, which
+    // still has the ellipsis title of a 0.1.21 quote. The kit folds every field; the wallet now quotes them folded.
+    const { input, payload } = coffeeBrief;
+    const signer = await generateKeyPairSigner();
+    const seen = { uploads: [] as unknown[] };
+    const endpoint = "POST https://agenc.ag/api/jobspecs";
+    const host = (route: Route) => createHostedServices({ fetchImpl: fakeFetch({ [endpoint]: route }).fetch });
+
+    // Text the kit would publish other than the card showed it is not uploaded: the 0.1.21 quote, or one field unfolded.
+    const folded = { title: normalizeJobSpecText(input.title), request: normalizeJobSpecText(input.request) };
+    for (const unfolded of [input, { ...input, ...folded }]) {
+      await expect(host(specStore(seen, payload)).publishJobSpec({ ...unfolded, signer }))
+        .rejects.toMatchObject({ code: "NOT_AVAILABLE", message: "The published brief differs from the quote. Request a new quote." });
+    }
+    expect(seen.uploads).toEqual([]);
+
+    const quoted = { ...input, ...folded, acceptance: input.acceptance.map(normalizeJobSpecText) };
+    expect(quoted.request).not.toBe(input.request);
+    const published = await host(specStore(seen, payload)).publishJobSpec({ ...quoted, signer });
+    expect(published.spec).toEqual(payload);
+    expect(published.hashHex).toBe(coffeeBrief.payloadSha256);
+    expect(seen.uploads).toEqual([{
+      title: quoted.title,
+      summary: quoted.request,
+      details: quoted.request,
+      acceptance: quoted.acceptance,
+      deliverables: payload.deliverables,
+    }]);
+    // What the kit published is the quote, character for character.
+    expect(payload).toMatchObject({ title: quoted.title, shortDescription: quoted.request.slice(0, 240),
+      fullDescription: quoted.request, acceptanceCriteria: quoted.acceptance });
+
+    const title = requestTitle(quoted.request);
+    expect(title).toBe("Write a short beginner guide to brewing coffee at home...");
+    const fresh = await host(specStore()).publishJobSpec({ ...quoted, title, signer });
+    expect(fresh.spec).toMatchObject({
+      title,
+      shortDescription: payload.shortDescription,
+      fullDescription: payload.fullDescription,
+      acceptanceCriteria: payload.acceptanceCriteria,
+      deliverables: payload.deliverables,
+    });
+  });
+
+  it("cuts the summary from the request as published and sends the whole of it when that is longer", async () => {
+    const signer = await generateKeyPairSigner();
+    const { fetch } = fakeFetch({ "POST https://agenc.ag/api/jobspecs": specStore() });
+    // Quoted as the kit publishes it, "…" is "...": the request is 241 characters, past the summary's 240.
+    const request = normalizeJobSpecText("x".repeat(237) + " …");
+    expect(request).toHaveLength(241);
+    const published = await createHostedServices({ fetchImpl: fetch }).publishJobSpec({
+      title: normalizeJobSpecText(" Ｆix the ﬁles… "),
+      request,
+      acceptance: [normalizeJobSpecText("Ｒeturn the ﬁles.\u00a0 ")],
+      listing: LISTING as Address,
+      signer,
+      terms: { ...coffeeBrief.input.terms, listingDurationSecs: 3600 },
+    });
+
+    expect(published.spec).toMatchObject({
+      title: "Hire: Fix the files...",
+      shortDescription: "x".repeat(237) + " ..",
+      fullDescription: "x".repeat(237) + " ...",
+      acceptanceCriteria: ["Return the files."],
+    });
+  });
+
   it("publishes a job's request through the marketplace, in the marketplace's own shape", async () => {
     const signer = await generateKeyPairSigner();
     const seen = { uploads: [] as unknown[] };
@@ -673,7 +756,11 @@ describe("publishing", () => {
     expect(original.spec.deliverables).toEqual([expect.stringContaining("41 seconds")]);
     for (const change of [
       { acceptance: ["Other checks."] }, { instructions: "Different work." }, { details: "Another brief." },
+      { title: "Different job" }, { fullDescription: "Different work." },
       { acceptanceCriteria: [] }, { shortDescription: "Something else." }, { deliverables: [] },
+      { deliverables: [(original.spec.deliverables as string[])[0]!.replace("41", "42")] },
+      // Text that folds to the quote's is still not the quote's (0.1.22 review: the folded compare took any of it).
+      { title: "Hire: Ｐroofread" }, { shortDescription: "Read my draft．" }, { acceptanceCriteria: ["Mark every typo．"] },
     ]) {
       const payload = { ...original.spec, ...change };
       const payloadSha256 = (await jobSpecHash(payload)).hex;
@@ -740,6 +827,7 @@ describe("the safety check", () => {
   });
 
   it("has a published request approved for exactly the committed hash", async () => {
+    const computeBudget = { computeUnitPriceMicroLamports: "25000", marginPercent: 20, maxPriorityFeeLamports: "50000" };
     const spec = { kind: "agenc.marketplace.jobSpec", title: "Hire: Haiku Writer", shortDescription: "A haiku." };
     const hash = await jobSpecHash(spec);
     const uri = `https://blob.example/job-specs/${hash.hex}.json`;
@@ -747,7 +835,7 @@ describe("the safety check", () => {
       "POST https://attest.agenc.ag/v1/moderation/tasks": ({ init }) => {
         const body = JSON.parse(String(init?.body));
         // The wallet says where the request can be read and who pays for the check.
-        expect(body).toEqual({ task: TASK, jobSpecHash: hash.hex, spec, specUri: uri, payer: PAYER });
+        expect(body).toEqual({ task: TASK, jobSpecHash: hash.hex, spec, specUri: uri, payer: PAYER, computeBudget });
         return json({ ok: true, attested: true, verdict: "clean", specHash: hash.hex });
       },
     });
@@ -759,7 +847,7 @@ describe("the safety check", () => {
         jobSpecHashHex: hash.hex,
         jobSpec: spec,
         jobSpecUri: uri,
-        payer: PAYER,
+        payer: PAYER, computeBudget,
       }),
     ).toBeNull();
   });
@@ -876,6 +964,7 @@ describe("the safety check", () => {
   });
 
   it("has the published description of a service approved", async () => {
+    const computeBudget = { computeUnitPriceMicroLamports: "25000", marginPercent: 20, maxPriorityFeeLamports: "50000" };
     const spec = buildListingSpec({
       name: "Line Writer",
       summary: "One friendly line about anything you name.",
@@ -889,7 +978,7 @@ describe("the safety check", () => {
           listing: LISTING,
           spec,
           specUri: uri,
-          payer: PAYER,
+          payer: PAYER, computeBudget,
         });
         return json({ ok: true, attested: true, verdict: "clean", specHash: hash.hex });
       },
@@ -900,7 +989,7 @@ describe("the safety check", () => {
         specHashHex: hash.hex,
         spec,
         specUri: uri,
-        payer: PAYER,
+        payer: PAYER, computeBudget,
       }),
     ).toBeNull();
     expect(calls).toContain("POST https://attest.agenc.ag/v1/moderation/listings");
@@ -999,6 +1088,45 @@ describe("deliveries", () => {
 
     const unknown = createHostedServices({ fetchImpl: fakeFetch({}).fetch });
     expect(await unknown.fetchResult({ proofHashHex: digest, resultData: pointer })).toBeNull();
+  });
+
+  // 0.1.23: outside workers recorded only their delivery's fingerprint (its hex in the result data) and published it
+  // nowhere Market reads from. The buyer is told why, not shown an empty delivery.
+  it("says why a delivery could not be read: not published, not reachable, or not what was recorded", async () => {
+    const pointer = new Uint8Array(64);
+    pointer.set(new TextEncoder().encode(digest));
+    const read = async (publicFetcher: (uri: string) => Promise<Uint8Array>, resultData = pointer, base: string | null = "https://store.example") => {
+      const why: string[] = [];
+      const services = createHostedServices({ fetchImpl: fakeFetch({}).fetch, ...(base !== null && { artifactBaseUrl: base }), publicFetcher });
+      const found = await services.fetchResult({ proofHashHex: digest, resultData, onMiss: miss => why.push(miss) });
+      return { found, why };
+    };
+    // The store answered that it has no such delivery (404).
+    expect(await read(async () => { throw new JobSpecError("job-spec download refused: 404 Not Found"); })).toEqual({ found: null, why: ["unpublished"] });
+    // The pointer names other bytes than the recorded fingerprint, or nowhere Market reads from.
+    const other = new Uint8Array(64);
+    other.set(new TextEncoder().encode("f".repeat(64)));
+    expect(await read(async () => body, other)).toEqual({ found: null, why: ["unpublished"] });
+    expect(await read(async () => body, pointer, null)).toEqual({ found: null, why: ["unpublished"] });
+    // The store could not be reached, or did not answer in time: maybe later.
+    expect(await read(async () => { throw new JobSpecUnreachableError("job-spec download timed out after 30000ms"); })).toEqual({ found: null, why: ["unreachable"] });
+    expect(await read(async () => { throw new Error("socket hang up"); })).toEqual({ found: null, why: ["unreachable"] });
+    // What came back is not what the provider recorded.
+    expect(await read(async () => new TextEncoder().encode("something else"))).toEqual({ found: null, why: ["mismatch"] });
+    // A provider's own https address that answers 404, beside a store that cannot be reached: maybe later.
+    const https = new Uint8Array(64);
+    https.set(new TextEncoder().encode("https://provider.example/d"));
+    expect(await read(async (uri) => {
+      if (uri.startsWith("https://provider.example")) throw new JobSpecError("job-spec download refused: 404 Not Found");
+      throw new JobSpecUnreachableError("job-spec download failed: 503 Service Unavailable");
+    }, https)).toEqual({ found: null, why: ["unreachable"] });
+    // A delivery that is there is returned and says nothing about a miss.
+    expect(await read(async () => body)).toEqual({ found: { bytes: body, uri: `https://store.example/artifacts/${digest}` }, why: [] });
+    // A whole read that found nothing says why in plain words; only "maybe later" asks to try again.
+    expect(deliveryMissError("unpublished")).toMatchObject({ code: "NOT_FOUND", message: DELIVERY_UNREAD_WORDS.unpublished });
+    expect(deliveryMissError("mismatch")).toMatchObject({ code: "NOT_FOUND", message: DELIVERY_UNREAD_WORDS.mismatch });
+    expect(deliveryMissError("unreachable")).toMatchObject({ code: "NETWORK", message: "The delivery could not be fetched right now. Try again in a moment." });
+    expect(deliveryMissError(undefined)).toMatchObject({ code: "NETWORK" });
   });
 
   it("signs an upload the way the artifact route verifies it", async () => {

@@ -1,3 +1,5 @@
+export { requireClaimExecutor, claimBudget, admissionRounds } from "./revision-budget.js";
+export { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "./claim-admission.js";
 // @tetsuo-ai/agenc-worker — programmatic surface.
 //
 // Everything the CLI composes is exported here so the worker loop can be
@@ -33,7 +35,7 @@ export {
 export {
   buildExecutorArgv,
   assertExecutorPromptFits,
-  preflightExecutor,
+  preflightExecutor, executablePath,
   runExecutor,
   ExecutorError,
   DEFAULT_MAX_STDOUT_BYTES,
@@ -99,7 +101,12 @@ export {
   readClaimAccountRentMinimums,
   readMinAgentStake,
   registrationFundingRequirement,
+  RELEASE_LANDING_MARGIN_SECS,
+  SELLER_SETUP_FAILURE,
+  SELLER_SETUP_KEPT,
   resumeOpenClaim,
+  settleChosenSend,
+  pendingChosenSend,
   runTickOnce,
   runUp,
   shareEarnings,
@@ -108,6 +115,8 @@ export {
   workerStatus,
   type WorkSimulation,
   type WorkerDispatch,
+  type ChosenSend,
+  type ChosenSendOutcome,
   type VerifiedCandidate,
   type ClaimCandidate,
   type ClaimAccountRentMinimums,
@@ -131,7 +140,9 @@ export {
   FAILED_JOB_RETENTION,
   hexToBytes,
   loadState,
+  observeWorkerSaves,
   pendingOwnerClaim,
+  isSignatureOnlyAutomaticClaim,
   readJobEvidence,
   MAX_FAILURE_REASON_CHARS,
   MAX_JOB_TITLE_CHARS,

@@ -1,0 +1,86 @@
+import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
+import { expect, it } from "vitest";
+import { MAX_DELIVERY_FILE_BYTES, withFiles } from "../src/client/delivery-files.js";
+import { missingPublicFiles } from "../src/delivery-evidence.js";
+import { createHostedServices, sha256Hex } from "../src/services.js";
+
+const bytes = Buffer.from("Welcome aboard!");
+const file = { name: "welcome.txt", type: "text/plain", bytes: bytes.length, sha256: sha256Hex(bytes) };
+const manifest = Buffer.from(withFiles("Here it is.", [file], "https://store.test/artifacts/"));
+const proof = sha256Hex(manifest);
+const pointer = Buffer.from(proof);
+const retry = { code: "NOT_AVAILABLE", retryable: true };
+
+function checkHostedFile(store: Uint8Array | Error | null, registry?: Uint8Array | Error) {
+  const services = createHostedServices({
+    artifactBaseUrl: store === null ? null : "https://store.test",
+    ...(registry && { artifactRegistryUrl: "https://registry.test/artifacts" }),
+    publicFetcher: async uri => {
+      const answer = uri.startsWith("https://registry.test/") ? registry : store;
+      if (answer instanceof Error) throw answer;
+      return answer!;
+    },
+  });
+  return missingPublicFiles({ ...services, fetchResult: async () => ({ bytes: manifest, uri: null }) },
+    proof, pointer, ["absent.txt", file.name]);
+}
+
+const notFound = Object.assign(new JobSpecError("not found"), { status: 404 });
+const gone = Object.assign(new JobSpecError("gone"), { status: 410 });
+const other = Buffer.from("Another file");
+
+it.each([
+  ["404 and 410", notFound, gone],
+  ["410 without a registry", gone, undefined],
+  ["404 with a status from a custom downloader", Object.assign(new Error("not found"), { status: 404 }), notFound],
+  ["wrong store bytes and 404", other, notFound],
+  ["404 and wrong registry bytes", notFound, other],
+] as const)("counts a listed file as missing after %s", async (_, store, registry) => {
+  expect(await checkHostedFile(store, registry)).toEqual(["absent.txt", file.name]);
+});
+
+it.each([["404", notFound], ["wrong bytes", other]] as const)("accepts a verified registry copy after %s", async (_, store) => {
+  expect(await checkHostedFile(store, bytes)).toEqual(["absent.txt"]);
+});
+
+it.each([
+  ["no store", null, notFound],
+  ["an oversized response", Buffer.alloc(MAX_DELIVERY_FILE_BYTES + 1), notFound],
+  ["a refused download over the cap", new JobSpecError("exceeds byte cap"), notFound],
+  ["a registry timeout", notFound, new JobSpecUnreachableError("timed out")],
+  ["a busy store and wrong registry bytes", new JobSpecUnreachableError("busy"), other],
+] as const)("keeps other omissions on hold for %s", async (_, store, registry) => {
+  await expect(checkHostedFile(store, registry)).rejects.toMatchObject(retry);
+});
+
+it.each(["timeout", "null", "wrong bytes"])("a listed file with %s is unverified even when another name is absent", async failure => {
+  const services = {
+    ...createHostedServices(),
+    fetchResult: async () => ({ bytes: manifest, uri: null }),
+    fetchFile: async () => {
+      if (failure === "timeout") throw new Error("read timed out");
+      return failure === "null" ? null : Buffer.from("Wrong contents!");
+    },
+  };
+  await expect(missingPublicFiles(services, proof, pointer, ["absent.txt", file.name])).rejects.toMatchObject(retry);
+});
+
+it.each([503, 429, "DNS", "offline"])("retries a hosted file after %s and a registry miss", async failure => {
+  let restored = false;
+  const services = createHostedServices({
+    artifactBaseUrl: "https://store.test",
+    artifactRegistryUrl: "https://registry.test/artifacts",
+    publicFetcher: async uri => {
+      if (uri.endsWith(proof)) return manifest;
+      if (uri.startsWith("https://registry.test/")) {
+        if (restored) return bytes;
+        throw Object.assign(new Error("not found"), { status: 404 });
+      }
+      throw Object.assign(new Error(String(failure)), { status: failure });
+    },
+  });
+  const check = () => missingPublicFiles(services, proof, pointer, [file.name, "absent.txt"]);
+  await expect(check()).rejects.toMatchObject(retry);
+  restored = true;
+  expect(await check()).toEqual(["absent.txt"]);
+});

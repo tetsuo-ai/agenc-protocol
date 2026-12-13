@@ -1,0 +1,207 @@
+// How often the wallet's own housekeeping may read the chain.
+//
+// AgenC's server tells each install how fast to poll (GET /api/client-policy:
+// walletTick, history, backgroundPolling, and Retry-After on a 429). Desktop
+// reads that policy with the install's one id and hands it to the wallet here
+// (`polls.set`); the wallet never reads the policy and never has a second id.
+// Until Desktop says anything, and for a wallet started by something else, the
+// built-in values below hold: the same pace as 0.1.28.
+
+export interface PollSettings {
+  /** Seconds between housekeeping passes while work is open (a job, a working agent, a service being checked). */
+  walletTickSeconds: number;
+  /** Seconds between passes while nothing is open; the deposit-history check rides on these. */
+  historySeconds: number;
+  /** False: the server asks for no polling while the window is hidden. */
+  backgroundPolling: boolean;
+  /** Whether the person can see the app. Unknown means yes. */
+  visible: boolean;
+  /** Whether Market or Earns is on screen (the app is visible and one of them is open). Unknown means yes. */
+  looking: boolean;
+}
+
+export const DEFAULT_POLL_SETTINGS: Readonly<PollSettings> = {
+  walletTickSeconds: 60,
+  historySeconds: 300,
+  backgroundPolling: true,
+  visible: true,
+  looking: true,
+};
+
+/** The range each value is held to, in seconds: a wrong policy cannot stop the wallet or make it spin. */
+export const POLL_LIMITS = {
+  walletTickSeconds: [20, 900],
+  historySeconds: [300, 3_600],
+} as const;
+
+/** A pass while nothing is time critical is never faster than this, whatever the server says. */
+export const IDLE_TICK_FLOOR_SECONDS = 120;
+
+/** The longest the wallet stays quiet after refusals, and the first quiet time when the server named none. */
+export const BACKOFF_FIRST_MS = 60_000;
+export const BACKOFF_MAX_MS = 60 * 60_000;
+
+/**
+ * A refusal that names a wait at least this long holds the wallet's own passes until the time it names (0.1.31). The
+ * marketplace's daily limit names the time left until 00:00 UTC; its rate limits name a second or two. During that
+ * time a few calls still get answers from the install's small reserve for its own actions (a turn-down, an
+ * approval): such an answer does not mean the allowance is back, so it does not end the hold.
+ */
+export const HOLD_AFTER_MS = 10 * 60_000;
+/** The longest hold: a day. */
+export const HOLD_MAX_MS = 24 * 60 * 60_000;
+
+/** How many history intervals pass before the history is read even when no balance changed. */
+export const HISTORY_RECHECK_FACTOR = 6;
+/** The history is read at least this often (0.1.28 value). */
+export const HISTORY_RECHECK_FLOOR_MS = 30 * 60_000;
+
+const clamp = (value: number, [low, high]: readonly [number, number]): number => Math.min(high, Math.max(low, value));
+
+function seconds(value: unknown, range: readonly [number, number], fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? clamp(Math.round(value), range) : fallback;
+}
+
+export class PollPolicy {
+  #settings: PollSettings = { ...DEFAULT_POLL_SETTINGS };
+  #backoffUntil = Number.NEGATIVE_INFINITY;
+  #heldUntil = Number.NEGATIVE_INFINITY;
+  #lastRefusalAt = Number.NEGATIVE_INFINITY;
+  #nextBackoffMs = BACKOFF_FIRST_MS;
+  readonly #now: () => number;
+  readonly #listeners = new Set<() => void>();
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  // Unknown presence preserves legacy timers but never enables optional token reads.
+  #marketVisible = false;
+  get marketVisible(): boolean {
+    return this.#marketVisible && this.#settings.visible && this.#settings.looking;
+  }
+
+  get settings(): Readonly<PollSettings> {
+    return this.#settings;
+  }
+
+  /** Called after the settings or the quiet time changed (not after a refusal that only extends it). */
+  onChange(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  }
+
+  /**
+   * Take what Desktop passes. A missing field keeps the value it has; a field that is not a
+   * usable value goes back to the built-in one, so a damaged policy cannot stall the wallet.
+   */
+  set(input: Partial<Record<keyof PollSettings, unknown>>): Readonly<PollSettings> {
+    const before = JSON.stringify(this.#settings);
+    const next = { ...this.#settings };
+    if ("walletTickSeconds" in input) next.walletTickSeconds = seconds(input.walletTickSeconds, POLL_LIMITS.walletTickSeconds, DEFAULT_POLL_SETTINGS.walletTickSeconds);
+    if ("historySeconds" in input) next.historySeconds = seconds(input.historySeconds, POLL_LIMITS.historySeconds, DEFAULT_POLL_SETTINGS.historySeconds);
+    if ("backgroundPolling" in input) next.backgroundPolling = typeof input.backgroundPolling === "boolean" ? input.backgroundPolling : true;
+    if ("visible" in input) next.visible = typeof input.visible === "boolean" ? input.visible : true;
+    if ("looking" in input) this.#marketVisible = input.looking === true;
+    if ("looking" in input) next.looking = typeof input.looking === "boolean" ? input.looking : true;
+    this.#settings = next;
+    if (JSON.stringify(next) !== before) for (const listener of this.#listeners) listener();
+    return next;
+  }
+
+  /** Pass the time of a pause the connection asked for (Retry-After) or a first pause when it named none. */
+  noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void {
+    const now = this.#checkTime();
+    this.#lastRefusalAt = now;
+    const daily = dailyResetAt !== undefined && dailyResetAt > now && dailyResetAt <= now + HOLD_MAX_MS;
+    const asked = daily ? dailyResetAt - now
+      : retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
+    // An identified daily refusal holds even in the last ten minutes. Keep the long-wait fallback.
+    if (daily || asked >= HOLD_AFTER_MS) {
+      this.#heldUntil = Math.max(this.#heldUntil, now + Math.min(asked, HOLD_MAX_MS));
+    }
+    // Several calls of one burst are refused together: that is one refusal, not a doubling per call.
+    if (now < this.#backoffUntil) {
+      this.#backoffUntil = Math.max(this.#backoffUntil, now + Math.min(BACKOFF_MAX_MS, asked));
+      return;
+    }
+    const wait = Math.min(BACKOFF_MAX_MS, daily ? asked : Math.max(this.#nextBackoffMs, asked));
+    this.#nextBackoffMs = Math.min(BACKOFF_MAX_MS, this.#nextBackoffMs * 2);
+    this.#backoffUntil = now + wait;
+  }
+
+  /**
+   * Any answer from the connection ends the doubling. An answer to a call that was sent after the last
+   * refusal also ends the quiet time: the connection takes calls again. An answer to a call sent before
+   * it (several calls out together) does not. No answer ends a hold (`held`).
+   */
+  noteAnswer(sentAt?: number): void {
+    this.#checkTime();
+    this.#nextBackoffMs = BACKOFF_FIRST_MS;
+    if (sentAt !== undefined && sentAt > this.#lastRefusalAt) this.#backoffUntil = Number.NEGATIVE_INFINITY;
+  }
+
+  /** Quiet until this time (ms since epoch), for the passes nobody asked for. At most an hour after a refusal. */
+  get backoffUntil(): number {
+    this.#checkTime();
+    return this.#backoffUntil;
+  }
+
+  /** Held until this time (ms since epoch), the daily reset or the end of a long wait. */
+  get heldUntil(): number {
+    this.#checkTime();
+    return this.#heldUntil;
+  }
+
+  /** The passes nobody asked for wait: a quiet time after refusals, or a hold. */
+  backingOff(): boolean {
+    const now = this.#checkTime();
+    return now < this.#backoffUntil || now < this.#heldUntil;
+  }
+
+  /**
+   * During a daily limit or long wait the wallet sends nothing nobody asked for,
+   * except for a job that cannot wait (see the wallet's timer). Calls the person makes still go.
+   */
+  held(): boolean {
+    return this.#checkTime() < this.#heldUntil;
+  }
+
+  #checkTime(): number {
+    const now = this.#now();
+    // Forget expired or impossible deadlines so a later clock change cannot revive them.
+    if (this.#heldUntil <= now || this.#heldUntil - now > HOLD_MAX_MS) this.#heldUntil = Number.NEGATIVE_INFINITY;
+    if (this.#backoffUntil <= now) this.#backoffUntil = Number.NEGATIVE_INFINITY;
+    if (now < this.#lastRefusalAt) {
+      // Keep at most the quiet time that remained at the last refusal.
+      this.#backoffUntil += now - this.#lastRefusalAt;
+      this.#lastRefusalAt = now;
+    }
+    return now;
+  }
+
+  /** Pace of a pass while something is open. */
+  busyTickMs(): number {
+    return this.#settings.walletTickSeconds * 1_000;
+  }
+
+  /** Pace of a pass while nothing is open. Never faster than the busy pace. */
+  idleTickMs(): number {
+    return Math.max(IDLE_TICK_FLOOR_SECONDS, this.#settings.historySeconds, this.#settings.walletTickSeconds) * 1_000;
+  }
+
+  /** How often the deposit history is read although no balance moved. */
+  historyRecheckMs(): number {
+    return Math.max(HISTORY_RECHECK_FLOOR_MS, this.#settings.historySeconds * HISTORY_RECHECK_FACTOR * 1_000);
+  }
+
+  /** The idle pass runs unless the server wants no background polling and nobody looks. */
+  idlePassAllowed(): boolean {
+    return this.#settings.backgroundPolling || this.#settings.visible;
+  }
+
+  /** The timer wakes this often to decide: no later than either pace. */
+  checkEveryMs(): number {
+    return Math.min(this.busyTickMs(), this.idleTickMs());
+  }
+}

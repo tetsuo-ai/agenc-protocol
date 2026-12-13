@@ -42,6 +42,9 @@ describe("money arriving in the main balance", () => {
     expect(kinds).toContain("tidied");
     // Its deposits did come back to the main balance...
     expect(await world.balance(wallet.mainAddress)).toBeGreaterThan(beforeTidy);
+    // ...and the line that says so names what came back (rt10: "Collected the deposits" had no amount).
+    const tidied = (await wallet.listActivity()).find((entry) => entry.kind === "tidied")!;
+    expect(BigInt(tidied.amount!.lamports)).toBe(await world.balance(wallet.mainAddress) - beforeTidy);
     // ...and that is not money arriving.
     expect(await arrivals(world)).toEqual(["Money arrived in your balance."]);
     // A minute later they are counted in.
@@ -51,6 +54,8 @@ describe("money arriving in the main balance", () => {
 
     // Money sent in from outside still is.
     sandbox.fund(wallet.mainAddress, 1n * SOL);
+    // 0.1.30: an idle pass reads the balances at most every 30 minutes; the window shown asks for the next pass to.
+    await wallet.overview({ fresh: true });
     await wallet.tick();
     expect(await arrivals(world)).toEqual([
       "Money arrived in your balance.",
@@ -95,6 +100,8 @@ describe("money arriving in the main balance", () => {
 
     // Money sent in from outside still is news.
     sandbox.fund(wallet.mainAddress, 1n * SOL);
+    // 0.1.30: an idle pass reads the balances at most every 30 minutes; the window shown asks for the next pass to.
+    await wallet.overview({ fresh: true });
     await wallet.tick();
     expect(await arrivals(world)).toEqual([
       "Money arrived in your balance.",

@@ -190,8 +190,8 @@ describe("the job list a panel reads", () => {
     expect(opened.readsOf(opened.records.agent)).toBe(1);
     expect(opened.readsOf(opened.records.main)).toBe(1);
 
-    // Within the minute the answer is kept: the next refresh asks nothing.
-    opened.clock.now += MINUTE - 1;
+    // Within five minutes the answer is kept: the next refresh asks nothing.
+    opened.clock.now += 5 * MINUTE - 1;
     expect(costs(await opened.list())).toEqual(expected);
     expect(opened.reads()).toBe(2);
   });
@@ -202,8 +202,8 @@ describe("the job list a panel reads", () => {
     // The balance's first turn-down or cancel started its record.
     opened.start(opened.records.main);
 
-    // A missing record is asked for again after a minute.
-    opened.clock.now += MINUTE;
+    // A missing record is asked for again after five minutes (0.1.29 mktvis: it was a minute).
+    opened.clock.now += 5 * MINUTE;
     expect(costs(await opened.list())).toEqual({
       job_delivered: RECORD_COST,
       job_starting: RECORD_COST,
@@ -214,7 +214,7 @@ describe("the job list a panel reads", () => {
     expect(opened.readsOf(opened.records.agent)).toBe(2);
 
     // A record is never removed: the balance's is not asked for again.
-    opened.clock.now += MINUTE;
+    opened.clock.now += 5 * MINUTE;
     await opened.list();
     expect(opened.readsOf(opened.records.main)).toBe(2);
     expect(opened.readsOf(opened.records.agent)).toBe(3);

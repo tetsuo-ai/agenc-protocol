@@ -2,12 +2,12 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { Address } from "@solana/kit";
 import { getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, SubmissionStatus, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
-import { deliveryFileProblem, deliveryFileType, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
+import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import type { DeliveryBinding, DeliveryChunkAck, EvidenceChunk, OutputAgreement } from "./client/job-exchange.js";
 import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
 import { digest, type ExchangeJournal, type PrivateBundle } from "./private-inputs.js";
-import type { MarketServices } from "./services.js";
+import type { DeliveryMiss, MarketServices } from "./services.js";
 
 const CHUNK = 24 * 1024;
 const unavailable = (): never => { throw new WalletError("NOT_AVAILABLE", "The current delivery could not be verified. Retry before the review deadline.", { retryable: true }); };
@@ -17,6 +17,42 @@ export interface Evidence {
   text: string;
   files: DeliveryFile[];
   parts: Map<string, Buffer>;
+}
+
+async function verifiedFile(services: MarketServices, file: DeliveryFile, local?: Uint8Array) {
+  let missing = false;
+  const bytes = local ?? await services.fetchFile(file.sha256, why => {
+    missing = why === "unpublished" || why === "mismatch";
+  }).catch(unavailable);
+  if (!bytes) return missing ? null : unavailable();
+  // Only bytes bound to the committed hash can prove the listed size or file kind wrong.
+  if (bytes.length > MAX_DELIVERY_FILE_BYTES || digest(bytes) !== file.sha256) return unavailable();
+  return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : null;
+}
+
+/** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
+export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
+  onMiss?: (why: DeliveryMiss) => void, checked?: Map<string, boolean>) {
+  const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
+  if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
+  let raw: string;
+  try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
+  const { files } = splitDelivery(raw);
+  const listed = files.filter(file => required.includes(file.name));
+  const missing = await Promise.all(listed.map(async file => {
+    // Only background retries supply this map. A throw leaves this attachment inconclusive.
+    const key = JSON.stringify([file.name, file.sha256, file.bytes]);
+    const verified = checked?.get(key) ?? !!await verifiedFile(services, file);
+    checked?.set(key, verified);
+    return verified ? null : file.name;
+  }));
+  return required.filter(name => !listed.some(file => file.name === name) || missing.includes(name));
+}
+
+export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {
+  if (missing.length) {
+    throw new WalletError("NOT_ALLOWED", `This delivery is missing ${missing.join(", ")}. ${next}`);
+  }
 }
 
 export async function currentSubmission(chain: Chain, task: Address, worker: Address, buyer: Address) {
@@ -32,7 +68,7 @@ export async function currentSubmission(chain: Chain, task: Address, worker: Add
 }
 
 export async function verifiedEvidence(current: Awaited<ReturnType<typeof currentSubmission>>, services: MarketServices,
-  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean): Promise<Evidence> {
+  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, allowIncomplete = false): Promise<Evidence> {
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
@@ -50,12 +86,12 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
     files = bundle.files.map(f => ({ name: f.name, sha256: f.sha256, bytes: f.bytes, type: deliveryFileType(f.name) ?? "" }));
     for (const file of bundle.files) parts.set(file.name, Buffer.from(file.base64, "base64"));
   }
-  if ((!text.trim() && !files.length) || (!agreement.allowTextOnly && !files.length) ||
-      agreement.requiredFiles.some(name => !files.some(file => file.name === name)) ||
+  if ((!text.trim() && !files.length) || (!allowIncomplete && ((!agreement.allowTextOnly && !files.length) ||
+      agreement.requiredFiles.some(name => !files.some(file => file.name === name)))) ||
       new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   for (const file of files) {
-    const bytes = parts.get(file.name) ?? await services.fetchFile(file.sha256).catch(() => null);
-    if (!bytes || bytes.length !== file.bytes || digest(bytes) !== file.sha256 || deliveryFileProblem(file.name, bytes)) return unavailable();
+    const bytes = await verifiedFile(services, file, parts.get(file.name));
+    if (!bytes) return unavailable();
     parts.set(file.name, Buffer.from(bytes));
   }
   parts.set("text", Buffer.from(text));

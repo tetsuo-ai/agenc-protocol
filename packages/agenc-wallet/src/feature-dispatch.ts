@@ -62,6 +62,7 @@ export function featureRoutes(
       featureCall(wallet, "jobInbox", s.agentId ?? undefined),
     "jobs.dismiss": (p, s) =>
       featureCall(wallet, "dismissJobAction", p.id, s.agentId ?? undefined),
+    "jobs.unreadableSetting": (p) => featureCall(wallet, "turnDownUnreadableSetting", p.on, true),
     "work.inspect": (p) =>
       featureCall(
         wallet,

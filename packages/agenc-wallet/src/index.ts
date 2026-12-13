@@ -16,6 +16,7 @@ export {
   type RawAccount,
   type RpcChainOptions,
 } from "./chain.js";
+export { RpcBusyError, RpcLimit, type RpcLimitOptions } from "./rpc-limit.js";
 export {
   buildJobSpec,
   createHostedServices,

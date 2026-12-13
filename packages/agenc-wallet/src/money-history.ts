@@ -1,7 +1,9 @@
 import type { Address, GetSignaturesForAddressApi, GetTransactionApi, Rpc, Signature } from "@solana/kit";
 import type { Chain } from "./chain.js";
 import type { StateStore, WalletState } from "./store.js";
+import { instructionKind, sentKind } from "./sent-records.js";
 
+import { ata, SPL, USDC } from "./token.js";
 import type { AccountChange, HistoryRow } from "./client/money-operations.js";
 export type { AccountChange, HistoryRow } from "./client/money-operations.js";
 interface Backfill { before: string; until?: string; gap?: string }
@@ -42,7 +44,28 @@ export async function readAccountChange(rpc: Rpc<GetTransactionApi>, account: Ad
       if (p.type !== "transfer" || p.info?.destination !== account || String(p.info.lamports) !== String(delta + fee)) return [];
       return p.info.source ? [p.info.source] : [];
     });
-    return { signature, account, delta: String(delta), payerFee: String(fee),
+    // Use the two sides already supplied by getTransaction. Missing metadata
+    // never proves that an account was empty, or that a transfer occurred.
+    let tokenDelta: AccountChange["tokenDelta"];
+    if (meta.err === null && meta.preTokenBalances?.length && meta.postTokenBalances?.length &&
+        meta.preTokenBalances.some(row => row.mint === USDC && row.owner === account)) {
+      const key = await ata(account);
+      const tokenIndex = keys!.findIndex(row => row.pubkey === key);
+      const amount = (balances: typeof meta.preTokenBalances) => {
+        const rows = balances?.filter(row => row.accountIndex === tokenIndex);
+        const row = rows?.[0];
+        if (!row || rows?.length !== 1 || row.mint !== USDC || row.owner !== account || row.programId !== SPL ||
+            row.uiTokenAmount.decimals !== 6 || !/^[0-9]{1,20}$/.test(row.uiTokenAmount.amount)) return null;
+        return BigInt(row.uiTokenAmount.amount);
+      };
+      const before = amount(meta.preTokenBalances), after = amount(meta.postTokenBalances);
+      if (tokenIndex >= 0 && before !== null && after !== null && before !== after) {
+        const units = String(after - before);
+        tokenDelta = {mint:USDC,decimals:6,units,lamports:units,usdCents:null};
+      }
+    }
+    const step = index === 0 && meta.err === null ? instructionKind(tx!.transaction.message.instructions) : null;
+    return { signature, account, ...(tokenDelta && {tokenDelta}), delta: String(delta), payerFee: String(fee), ...(step && { step }),
       failed: meta.err !== null, at: tx!.blockTime == null ? null : Number(tx!.blockTime) * 1000,
       externalSender: meta.err === null && credits.length === 1 ? credits[0]! : null };
 }
@@ -57,8 +80,20 @@ export function classifyChange(state: WalletState, change: AccountChange, own: R
     if (effect) return { ...change, jobId: job.id, kind: effect === "close" ? "rent" :
       effect === "cancel" || (effect === "settle" && job.outcome === "refunded") ? "refund" :
       effect === "accept" || effect === "settle" ? "settlement" : effect === "hire" ? "job funding" :
-      effect === "approval" ? "job check" : effect === "rate" ? "rating" : "job update" };
+      effect === "approval" ? "job check" : effect === "rate" ? "rating" :
+      // rt16-b 5: a turn-down read "Job update", the words of a hire's other job updates.
+      effect === "reject" ? "turn-down" : "job update" };
   }
+  // What the wallet sent itself (rt11): a funding to an agent, a worker's claim, delivery or release.
+  const sent = sentKind(state, change.signature);
+  if (sent) return { ...change, ...sent };
+  // A service's own sends (rt8-b: offer setup read "Other change"): its listing, its changes, its safety check.
+  for (const agent of Object.values(state.agents)) {
+    for (const offer of agent.earn.offers ?? []) {
+      if (Object.values(offer.signatures ?? {}).includes(change.signature)) return { ...change, kind: "service setup" };
+    }
+  }
+  if (change.step) return { ...change, kind: change.step };
   if (change.externalSender && !own.has(change.externalSender)) return { ...change, kind: "deposit" };
   if (change.externalSender)
     return { ...change, kind: "transfer" };

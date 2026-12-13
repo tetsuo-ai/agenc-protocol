@@ -1,6 +1,27 @@
 // Money and time, written the way a person says them.
 import type { Money } from "./types.js";
 
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+export function parseUsdc(text: string): import("./protocol.js").TokenInput | null {
+  const match = /^(0|[1-9]\d{0,13})(?:\.(\d{1,6}))?$/.exec(text.trim());
+  if (!match) return null;
+  const amount = BigInt(match[1]! + (match[2] ?? "").padEnd(6, "0"));
+  if (amount === 0n || amount > 0xffffffffffffffffn) return null;
+  return { mint: USDC_MINT, decimals: 6, units: amount.toString() };
+}
+
+export function exactAmount(amount: Money): string {
+  const token = amount.mint != null;
+  if (token && (amount.mint !== USDC_MINT || amount.decimals !== 6)) return "Unsupported token";
+  const places = token ? 6 : 9;
+  const raw = amount.units ?? amount.lamports;
+  const digits = raw.replace(/^-/, "").padStart(places + 1, "0");
+  const fraction = digits.slice(-places).replace(/0+$/, "");
+  return (raw.startsWith("-") ? "-" : "") + digits.slice(0, -places) +
+    (fraction ? "." + fraction : "") + (token ? " USDC" : " SOL");
+}
+
 const LAMPORTS_PER_SOL = 1_000_000_000n;
 
 /** "$1.42", "$0.05", "less than $0.01". */
@@ -39,6 +60,7 @@ export function formatSol(lamports: string | bigint): string {
 
 /** Dollars when a price is known, SOL otherwise. */
 export function formatMoney(money: Money): string {
+  if (money.mint != null) return exactAmount(money);
   return money.usdCents === null ? formatSol(money.lamports) : formatUsd(money.usdCents);
 }
 

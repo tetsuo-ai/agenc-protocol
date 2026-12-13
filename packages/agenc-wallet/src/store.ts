@@ -9,7 +9,8 @@ import type { JobTerms } from "./client/types.js";
 // service, which task address, what price) is written BEFORE any transaction
 // is sent, so after a restart the service can look at the chain and finish or
 // fail the job instead of guessing.
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import type {
   ActivityKind,
@@ -22,7 +23,7 @@ import { WalletError } from "./errors.js";
 import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
 
 export const STATE_VERSION = 1;
-const MAX_STATE_BYTES = 32 * 1024 * 1024;
+export const MAX_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_ACTIVITY = 1_000;
 const MAX_FINISHED_JOBS = 500;
 export const MAX_WORK_RECORD_CACHE_BYTES = 4 * 1024 * 1024;
@@ -36,6 +37,10 @@ const MAX_WORK_RECORDS = 1_000;
  * in line one step at a time, so a crash between steps loses nothing.
  */
 export interface OfferRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
+  /** Maximum USDC claim deposit per hire shown in the approved funding quote. */
+  depositUnits?: string;
   /** Until live, reconciliation cannot debit the owner again for this approved offer. */
   fundingConfirmed?: true;
   terms?: import("./client/seller-terms.js").SellerTerms;
@@ -82,12 +87,24 @@ export interface OfferRecord {
    * payment that may still be on its way is not made a second time.
    */
   approvalAttemptAt?: number | null;
+  /**
+   * Until when the safety check's result is read every few seconds: the first
+   * minutes after the listing was created or the check was first asked.
+   */
+  checkFastUntil?: number;
   /** Completed intent during an interrupted pass. Cleared after the full pass. */
   reconciledForLive?: boolean;
+  /**
+   * `error` is a listing step that needs a person (the room or the agent cannot serve it).
+   * The step is still retried, and the error is cleared once a later step succeeds.
+   */
+  stepBlocked?: true;
   signatures: { create?: string; update?: string; state?: string; approval?: string };
 }
 
 export interface AgentRecord {
+  usdcEarned?: string;
+  usdcSpent?: string;
   id: string;
   name: string;
   /**
@@ -111,6 +128,16 @@ export interface AgentRecord {
   /** Set by a restore: until then the ledger may miss spends made after the backup. */
   allowanceUnknownUntil?: number;
   earn: {
+    /** Latest owner choice, also fences an older funding receipt. */
+    preferenceId?: string;
+    pendingEnable?: {
+      disabled?: true;
+      minPayCents?: number;
+      fundingQuoteId?: string;
+      approval?: NonNullable<WalletState["setupQuotes"]>[string];
+      manual?: true;
+      offer?: { input: import("./client/protocol.js").SellerOfferInput; offerId?: string };
+    };
     chooseOpenJobs?: boolean;
     enabled: boolean;
     minPayCents: number;
@@ -182,7 +209,16 @@ export interface ContestRegistration {
 }
 
 export interface JobRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
   parties?: import("./client/business.js").JobParties;
+  /**
+   * A worker's chosen job only, read from its journal and never saved here
+   * (0.1.23): the step the owner said yes to that waits for the network, and
+   * whether its room result waits for the owner's Submit.
+   */
+  workSending?: "claim" | "submit" | "release" | "cleanup";
+  workResultReady?: true;
   contestRegistration?: ContestRegistration;
   contestEntries?: Array<import("./client/types.js").ContestEntry & { commitment?: string; observedEvent?: boolean; eventId?: string }>;
   contestQuote?: import("./client/types.js").ContestQuote;
@@ -213,7 +249,7 @@ export interface JobRecord {
   /** Costs and expiry of the exact quote authorized for this job. */
   ownerApproved?: boolean;
   approvalId?: string;
-  approvedCosts?: { rentTerms?: string; networkFees?: string; cancellationRent?: string; total: string; kept: string; protocolFeeBps: number; expiresAt: number };
+  approvedCosts?: { moderationFee?: string; rentTerms?: string; networkFees?: string; cancellationRent?: string; total: string; kept: string; protocolFeeBps: number; expiresAt: number };
   revisionDeadlines?: Record<string, number>;
   reviewDraft?: import("./client/reviews.js").ReviewDraft;
   id: string;
@@ -299,11 +335,21 @@ export interface JobRecord {
   providerGaveBack?: boolean;
   outcome: "paid" | "refunded" | "problem" | null;
   changesRequested: boolean;
+  /** Background evidence only. A payment must still verify the current submission afresh. */
+  requiredFileVerdict?: { key: string; missing: string[] | null; reason?: string };
+  requiredFileWarning?: { key: string; text: string };
+  requiredFileChange?: string;
   result: JobResult | null;
   /** Durable download pointer, retained even when a fetch fails or the job is paid. */
   deliveryPointer?: { hash: string; dataBase64: string };
+  /** Why the delivery at `deliveryPointer` (this hash) could not be read the last time it was looked for. */
+  deliveryMiss?: { hash: string; why: import("./client/types.js").DeliveryUnread };
+  /** The reads of the delivery at `deliveryPointer` made to tell the person when it cannot be read (0.1.29). */
+  deliveryRead?: import("./delivery-readability.js").ReadWatch;
   /** The pointer was authenticated against the final paid commitment. */
   finalDeliveryChecked?: boolean;
+  /** A closed submission whose payment event has not been recovered yet. Times in ms. */
+  paidDeliveryRetry?: { tries: number; at: number; nextAt: number };
 
   /**
    * Whether the provider has a marketplace record of turn-downs, read while
@@ -385,14 +431,19 @@ export interface JobRecord {
 }
 
 export interface ApprovalRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
   contestOverBudget?: boolean;
   contestOverage?: string;
   entryRentLamports?: string;
   workerRecordLamports?: string;
   contestRegistration?: ContestRegistration;
+  moderationFee?: string;
   networkFees?: string;
   retainedRent?: string;
   cancellationRent?: string;
+  /** Part of `retainedRent`: the payer's marketplace record, paid on its first job only. */
+  firstRecordRent?: string;
   protocolFeeBps?: number;
   terms?: JobTerms;
   acceptance?: string[];
@@ -418,6 +469,8 @@ export interface ApprovalRecord {
 }
 
 export interface ActivityRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
   id: string;
   ts: number;
   kind: ActivityKind;
@@ -429,11 +482,13 @@ export interface ActivityRecord {
 }
 
 export interface WalletState extends ChildHireState {
+  /** Turn down a delivery that cannot be read, by itself, near its review time. On unless false (0.1.29). */
+  turnDownUnreadable?: boolean;
   moneyArchiveId?: string;
   contestRegistrations?: Record<string, ContestRegistration>;
   actionInbox?: import("./action-inbox.js").SavedAction[];
   businessRecovery?: { restoredAt: number; requiresConsent: boolean; sellers?: string[] };
-  setupQuotes?: Record<string, { quote: import("./client/types.js").EarnFundingQuote; action: string; before: string; offers: OfferRecord[] }>;
+  setupQuotes?: Record<string, { quote: import("./client/types.js").EarnFundingQuote; chainExpires?: number; action: string; before: string; offers: OfferRecord[] }>;
   version: number;
   createdAt: number;
   agents: Record<string, AgentRecord>;
@@ -442,10 +497,16 @@ export interface WalletState extends ChildHireState {
   reviewIntents?: Record<string, {
     payer: string; agentId: string | null; rate: number | null; reconciled?: boolean;
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
-    quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; confirmed: boolean;
+    quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; /** Published, but only confirmed by the store, not read back (0.1.30). */ unread?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;
+    /** Background receipt checks back off across restarts. A new review replaces this intent. */
+    receiptRetry?: { tries: number; at: number; nextAt: number };
+    /** The note and files of the decision, saved when its evidence is ready to publish, so one that was not sent can go again as it was. */
+    review?: { note: string; attachments: import("./client/reviews.js").ReviewAttachment[] };
+    automaticChange?: { note: string; notice: string; claimGeneration?: string; attempted?: boolean };
   }>;
   workRecords?: Record<string, {
+    usdcEarned?: string;
     parties?: import("./client/business.js").JobParties;
     /** The parties were read after the task or claim closed, or the job ended. Lists stop re-reading them. */
     partiesFinal?: boolean;
@@ -458,6 +519,10 @@ export interface WalletState extends ChildHireState {
     updatedAt?: number;
     reviewDeadlineAt?: number;
     turnDown?: JobRecord["turnDown"];
+    /** The stars the buyer gave this job, as last read from the chain, so lists show them too (rt8-a). */
+    servedRating?: number;
+    /** No more stars can come: they were read, or the task closed without any. Lists stop reading. */
+    servedRatingFinal?: boolean;
   }>;
 
   /** Final keyed outcomes outlive the activity feed and finished-job list. */
@@ -473,6 +538,7 @@ export interface WalletState extends ChildHireState {
    * posted from it. What agents pay is counted on each agent.
    */
   mainSpentLamports?: string;
+  mainUsdcSpent?: string;
   /**
    * The last balance read for each wallet (the main one and every agent's),
    * by id. Only for showing something true when the network cannot be reached.
@@ -553,6 +619,24 @@ function prune(state: WalletState): void {
   }
 }
 
+function busy(): WalletError {
+  return new WalletError("BUSY", "The wallet is already open in another program on this computer.");
+}
+
+/** Keep SQLite's OS file lock until close. Never unlink the database inode. */
+export function acquireDirectoryLock(directory: string, name: string): () => void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(path.join(directory, name));
+  try {
+    db.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+  } catch (error) {
+    db.close();
+    if ((error as { errcode?: number }).errcode === 5) throw busy();
+    throw error;
+  }
+  return () => db.close();
+}
+
 function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -562,57 +646,66 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
-/** Folders this process already has open (a pid check cannot see those). */
-const heldHere = new Set<string>();
-
-/** Take the one-service-per-folder lock. Returns the release function. */
-export function acquireServiceLock(directory: string): () => void {
-  const file = path.join(directory, "service.lock");
-  if (heldHere.has(file)) {
-    throw new WalletError(
-      "BUSY",
-      "The wallet is already open in another program on this computer.",
-    );
-  }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+/** Called under the SQLite lock. Old wallets use wx and publish their PID in a separate write. */
+function prepareServiceLockDirectory(lock: string): void {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const fd = openSync(file, "wx", 0o600);
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      let released = false;
-      heldHere.add(file);
-      return () => {
-        if (released) return;
-        released = true;
-        heldHere.delete(file);
-        try {
-          unlinkSync(file);
-        } catch {
-          // Already removed.
-        }
-      };
+      mkdirSync(lock, { mode: 0o700 });
+      return;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let owner = Number.NaN;
-      try {
-        owner = Number(readFileSync(file, "utf8").trim());
-      } catch {
-        // Unreadable lock: treat as stale below.
-      }
-      if (Number.isSafeInteger(owner) && owner > 0 && owner !== process.pid && processIsAlive(owner)) {
-        throw new WalletError(
-          "BUSY",
-          "The wallet is already open in another program on this computer.",
-        );
-      }
-      try {
-        unlinkSync(file);
-      } catch {
-        // Lost a race with another starter; the retry settles it.
-      }
     }
+    const observed = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!observed) continue;
+    if (observed.isDirectory()) return;
+    if (!observed.isFile() || attempt !== 0) throw busy();
+
+    // Match the shipped 0.1.25 PID check, including empty and unreadable files.
+    let owner = Number.NaN;
+    try { owner = Number(readFileSync(lock, "utf8").trim()); } catch { /* stale */ }
+    if (Number.isSafeInteger(owner) && owner > 0 && owner !== process.pid && processIsAlive(owner)) throw busy();
+    const current = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!current) continue;
+    if (current.dev !== observed.dev || current.ino !== observed.ino || current.ctimeNs !== observed.ctimeNs) throw busy();
+    try { unlinkSync(lock); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw busy(); }
   }
-  throw new WalletError("BUSY", "The wallet is already open in another program on this computer.");
+  throw busy();
+}
+
+/** Legacy processes only unlink regular PID files. A directory fences even a delayed legacy unlink. */
+export function acquireServiceLock(directory: string): () => void {
+  const lock = path.join(directory, "service.lock");
+  const file = path.join(lock, "pid");
+  const release = acquireDirectoryLock(directory, "service-lock.sqlite");
+  let fd: number;
+  try {
+    prepareServiceLockDirectory(lock);
+    // Only the SQLite owner can write inside this directory, including after a crash.
+    writePrivateFileAtomic(file, String(process.pid));
+    fd = openSync(file, "r");
+  } catch (error) {
+    release();
+    throw error;
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      const owned = fstatSync(fd, { bigint: true });
+      const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (current?.dev === owned.dev && current.ino === owned.ino && readFileSync(fd, "utf8") === String(process.pid)) {
+        unlinkSync(file);
+        // A crash mid-publication can leave a temporary file. The directory remains safe to reuse.
+        try { rmdirSync(lock); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error; }
+      }
+    } finally {
+      closeSync(fd);
+      release();
+    }
+  };
 }
 
 export class StateStore {

@@ -1,3 +1,4 @@
+import { approvalFeeLimit } from "./approval.js";
 import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // Chain-facing marketplace steps for the buyer side: read a listing, resolve
 // the moderation gate, hire, activate, review, cancel, tidy up.
@@ -8,10 +9,10 @@ import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // intent before and outcome after, which is what makes the whole purchase
 // resumable after a crash without ever paying twice: a task address is fixed
 // by (buyer, random task id), and the program creates it at most once.
-import { claimGeneration, decisionAssertions, hireCostAssertions, laterRentWithinApproval, recordCostGuards, type BoundDelivery } from "./money-assertions.js";
+import { claimGeneration, decisionAssertions, hireCostAssertions, laterRentWithinApproval, readHireRent, recordCostGuards, type BoundDelivery } from "./money-assertions.js";
 import { reviewMemo } from "./review-memo.js";
 import { withListingOperation } from "./transport-scope.js";
-import { address, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionPartialSigner, type TransactionSigner } from "@solana/kit";
+import { address, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgentStatus,
@@ -85,8 +86,9 @@ import {
   type TaskSubmission,
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
-import type { Chain } from "./chain.js";
-import { SYSTEM_PROGRAM_ADDRESS } from "./chain.js";
+import { USDC, tokenEntry, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
+import type { Chain, RawAccount } from "./chain.js";
+import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
 import { WalletError } from "./errors.js";
 import type { MarketServices } from "./services.js";
 import type { ChainTaskStatus } from "./store.js";
@@ -115,6 +117,8 @@ function startsWith(data: Uint8Array, prefix: ArrayLike<number>): boolean {
   return true;
 }
 
+type AccountSnapshotReader = Chain["readRawAccount"];
+
 /**
  * Read and decode one program account. Returns null when the account is
  * absent, owned by another program, closed (tombstoned) or of another type.
@@ -124,8 +128,9 @@ export async function readProgramAccount<T>(
   account: Address,
   discriminator: ArrayLike<number>,
   decode: (data: Uint8Array) => T,
+  read?: AccountSnapshotReader,
 ): Promise<T | null> {
-  const info = await chain.readAccountInfo(account);
+  const info = read ? await read(account) : await chain.readAccountInfo(account);
   if (info === null) return null;
   if (info.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS) return null;
   if (!startsWith(info.data, discriminator)) return null;
@@ -136,24 +141,24 @@ export async function readProgramAccount<T>(
   }
 }
 
-export async function readListing(chain: Chain, listing: Address): Promise<ServiceListing | null> {
-  return readProgramAccount(chain, listing, getServiceListingDiscriminatorBytes(), (data) =>
-    getServiceListingDecoder().decode(data),
+export async function readListing(chain: Chain, listing: Address, read?: AccountSnapshotReader): Promise<ServiceListing | null> {
+  return readProgramAccount(chain, listing, getServiceListingDiscriminatorBytes(),
+    data => getServiceListingDecoder().decode(data), read,
   );
 }
 
-export async function readTask(chain: Chain, task: Address): Promise<Task | null> {
-  return readProgramAccount(chain, task, getTaskDiscriminatorBytes(), (data) =>
-    getTaskDecoder().decode(data),
+export async function readTask(chain: Chain, task: Address, read?: AccountSnapshotReader): Promise<Task | null> {
+  return readProgramAccount(chain, task, getTaskDiscriminatorBytes(), data => getTaskDecoder().decode(data), read,
   );
 }
 
 export async function readAgent(
   chain: Chain,
   agent: Address,
+  read?: AccountSnapshotReader,
 ): Promise<AgentRegistration | null> {
-  return readProgramAccount(chain, agent, getAgentRegistrationDiscriminatorBytes(), (data) =>
-    getAgentRegistrationDecoder().decode(data),
+  return readProgramAccount(chain, agent, getAgentRegistrationDiscriminatorBytes(),
+    data => getAgentRegistrationDecoder().decode(data), read,
   );
 }
 
@@ -189,6 +194,7 @@ function bytesEqual(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
 
 /** Listing terms as a buyer needs them, read fresh from the chain. */
 export interface ListingTerms {
+  mint?: string;
   maxOpenJobs: number;
   operator: Address | null;
   operatorFeeBps: number;
@@ -212,14 +218,17 @@ export async function readHireableListing(
   listing: Address,
   busyWords?: (maxOpenJobs: number) => string,
 ): Promise<ListingTerms> {
-  const account = await readListing(chain, listing);
+  return hireableListingTerms(listing, await readListing(chain, listing), busyWords);
+}
+
+export function hireableListingTerms(listing: Address, account: ServiceListing | null, busyWords?: (maxOpenJobs: number) => string): ListingTerms {
   if (account === null) {
     throw new WalletError("NOT_FOUND", "That service does not exist.");
   }
   if (Number(account.state) !== LISTING_STATE_ACTIVE) {
     throw new WalletError("NOT_AVAILABLE", "That service is not taking jobs right now.");
   }
-  if (account.priceMint.__option === "Some") {
+  if (account.priceMint.__option === "Some" && account.priceMint.value !== USDC) {
     throw new WalletError("NOT_AVAILABLE", "That service is priced in a token this wallet does not pay with yet.");
   }
   if (account.maxOpenJobs > 0 && account.openJobs >= account.maxOpenJobs) {
@@ -245,6 +254,7 @@ export async function readHireableListing(
     maxOpenJobs: account.maxOpenJobs,
     operator: isDefaultAddress(account.operator) ? null : account.operator,
     operatorFeeBps: account.operatorFeeBps,
+    ...(account.priceMint.__option === "Some" && {mint:account.priceMint.value}),
     priceLamports: account.price,
     version: account.version,
     specHash: new Uint8Array(account.specHash),
@@ -299,10 +309,13 @@ function recordIsUsable(
   );
 }
 
-async function candidateModerators(
+/** The marketplace's moderation root and the approvers whose records count, as read once. */
+export type ListingModerators = { root: ModerationRoot; candidates: Address[] };
+
+export async function candidateModerators(
   chain: Chain,
   services: MarketServices,
-): Promise<{ root: ModerationRoot; candidates: Address[] }> {
+): Promise<ListingModerators> {
   const root = await readModerationRoot(chain);
   const trusted = await services.trustedModerators();
   const candidates = [root.authority, ...trusted.filter((entry) => entry !== root.authority)];
@@ -329,8 +342,10 @@ export async function findListingGate(
   chain: Chain,
   services: MarketServices,
   terms: Pick<ListingTerms, "listing" | "specHash" | "providerAgent">,
+  /** Moderators read a moment ago, so repeated reads skip the root's account. */
+  moderators?: ListingModerators,
 ): Promise<GateAccounts | null> {
-  const { root, candidates } = await candidateModerators(chain, services);
+  const { root, candidates } = moderators ?? await candidateModerators(chain, services);
   if (!root.enabled) return { moderator: root.authority, moderatorIsAttestor: false };
   const nowSecs = await chain.clusterTime();
   for (const moderator of candidates) {
@@ -480,14 +495,16 @@ async function jobDeposits(
   // The marketplace keeps one record per paying wallet of how often it posts:
   // made, and kept, on that wallet's first job of either kind.
   const [rateLimit] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: payer });
+  let firstRecordRent = 0n;
   if ((await chain.readAccountInfo(rateLimit)) === null) {
     const once = await rent(getAuthorityRateLimitSize());
     total += once;
     kept += once;
+    firstRecordRent = once;
   }
   const cancellationRent = await creatorRecordCost(chain, payer, rent);
-  const networkFees = jobNetworkFees(chain.transferFeeLamports);
-  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent };
+  const networkFees = jobNetworkFees(chain);
+  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
 }
 
 /**
@@ -585,6 +602,7 @@ function gateArgs(gate: GateAccounts): { moderator: Address; moderatorIsAttestor
 }
 
 export interface HireIntent {
+  mint?: string;
   listing: Address;
   providerAgent: Address;
   taskId: Uint8Array;
@@ -618,7 +636,8 @@ export async function sendHire(
     ...gateArgs(gate),
     ...(gate.record !== undefined ? { listingModeration: gate.record } : {}),
   });
-  return (await chain.clientFor(buyer).send([...guards, ix])).signature;
+  const hire = intent.mint ? await ingress(ix,buyer.address,await taskAddressFor(buyer.address,intent.taskId)) : ix;
+  return (await chain.clientFor(buyer).send([...guards, hire])).signature;
 }
 
 /**
@@ -629,11 +648,11 @@ export async function hireLanded(
   chain: Chain,
   buyer: Address,
   task: Address,
-  intent: Pick<HireIntent, "listing" | "priceLamports" | "jobSpecHash">,
+  intent: Pick<HireIntent, "mint" | "listing" | "priceLamports" | "jobSpecHash">,
 ): Promise<boolean> {
   const account = await readTask(chain, task);
   if (account === null) return false;
-  if (account.creator !== buyer || account.rewardAmount !== intent.priceLamports) {
+  if (taskMint(account) !== intent.mint || account.creator !== buyer || account.rewardAmount !== intent.priceLamports) {
     throw new WalletError("INTERNAL", "A job on the marketplace does not match the wallet's records.");
   }
   const hire = await readHireRecord(chain, task);
@@ -656,6 +675,7 @@ export async function hireLanded(
 // door a wallet with no registered agent uses.
 
 export interface RequestIntent {
+  mint?: string;
   maxEntries?: number;
   minReputation: number;
   requiredCapabilities: bigint;
@@ -685,8 +705,7 @@ export async function sendRequest(
   intent: RequestIntent,
 ): Promise<string> {
   const client = chain.clientFor(creator);
-  const result = await client.send([
-    await facade.createTaskHumanless({
+  const ix = await facade.createTaskHumanless({
       creator,
       taskId: intent.taskId,
       requiredCapabilities: intent.requiredCapabilities,
@@ -695,8 +714,9 @@ export async function sendRequest(
       deadline: intent.deadline,
       minReputation: intent.minReputation,
       reviewWindowSecs: intent.reviewWindowSecs,
-    }),
-  ]);
+    });
+  const create = intent.mint ? await ingress(ix, creator.address, await taskAddressFor(creator.address, intent.taskId), 7) : ix;
+  const result = await client.send([create]);
   return result.signature;
 }
 
@@ -709,14 +729,14 @@ export async function requestLanded(
   chain: Chain,
   creator: Address,
   task: Address,
-  intent: Pick<RequestIntent, "rewardLamports" | "jobSpecHash" | "minReputation" | "requiredCapabilities" | "deadline" | "maxEntries">,
+  intent: Pick<RequestIntent, "mint" | "rewardLamports" | "jobSpecHash" | "minReputation" | "requiredCapabilities" | "deadline" | "maxEntries">,
 ): Promise<boolean> {
   const account = await readTask(chain, task);
   if (account === null) return false;
   const mismatch = (): never => {
     throw new WalletError("INTERNAL", "A job on the marketplace does not match the wallet's records.");
   };
-  if (account.creator !== creator || account.rewardAmount !== intent.rewardLamports ||
+  if (taskMint(account) !== intent.mint || account.creator !== creator || account.rewardAmount !== intent.rewardLamports ||
       account.minReputation !== intent.minReputation || account.requiredCapabilities !== intent.requiredCapabilities ||
       account.deadline !== intent.deadline || account.maxWorkers !== (intent.maxEntries ?? 1) ||
       Number(account.taskType) !== (intent.maxEntries === undefined ? 0 : 2)) mismatch();
@@ -829,15 +849,17 @@ export interface TurnDownOnChain {
 }
 
 export interface JobOnChain {
+  /** A worker can give up a claim and take the same task again between observations. */
+  claimGeneration?: string;
   status: ChainTaskStatus;
   /** Closed markers no longer carry the reward mint. */
   tokenReward?: boolean;
+  mint?: string;
   /** Unix seconds; 0 when the task has no deadline. */
   deadline: number;
   rewardLamports: bigint;
   workers: number;
   completions: number;
-  activated: boolean;
   submission: {
     address: Address;
     status: SubmissionStatus;
@@ -856,23 +878,44 @@ export interface JobOnChain {
   closed: boolean;
 }
 
-/** Read a turned-down job's turn-down, or null when the job is not frozen. */
+/** Undefined means the task could not be read, so keep any known turn-down. */
+export async function inspectTurnDown(
+  chain: Chain, task: Address, provider: Address, read?: AccountSnapshotReader, clock?: () => Promise<number>,
+) {
+  const seen = await facade.readTask(read ?? snapshotReader(chain), task);
+  if (seen.kind === "missing") return undefined;
+  return seen.kind === "task" && seen.task.status === TaskStatus.RejectFrozen
+    ? readTurnDownOnChain(chain, task, provider, read, clock, seen.task) : null;
+}
+
+/**
+ * Read a turned-down job's turn-down, or null when the job is not frozen.
+ * `read` and `clock` let a pass that already read the accounts and the clock
+ * for many jobs share them. A decision to send never passes them.
+ */
 export async function readTurnDownOnChain(
   chain: Chain,
   task: Address,
   providerAgent: Address,
+  read?: AccountSnapshotReader,
+  clock?: () => Promise<number>,
+  account?: Task,
 ): Promise<TurnDownOnChain | null> {
-  const turnDown = await facade.readTurnDown(snapshotReader(chain), {
+  const turnDown = await facade.readTurnDown(read ?? snapshotReader(chain), {
     task,
     worker: providerAgent,
   });
   if (turnDown === null) return null;
-  const stage = facade.turnDownStage(turnDown, await chain.clusterTime());
-  const agent = await readAgent(chain, providerAgent);
+  const source = account ?? await readTask(chain,task,read);
+  if (!source) throw new WalletError("NETWORK","The job terms could not be verified.");
+  const bond = taskMint(source)
+    ? (await tokenLedger(read ? {readRawAccount: read} : chain,task,source.creator)).bond : turnDown.bondToDispute;
+  const stage = facade.turnDownStage(turnDown, await (clock ? clock() : chain.clusterTime()));
+  const agent = await readAgent(chain, providerAgent, read);
   return {
     disputable: turnDown.disputable,
     disputeUntil: Number(turnDown.reviewDeadlineAt),
-    bondLamports: turnDown.bondToDispute,
+    bondLamports: bond,
     rulingUntil: turnDown.dispute === null ? null : Number(turnDown.dispute.rulingDeadline),
     disputeOpen: stage === "dispute_window",
     providerSuspended: agent !== null && Number(agent.status) === AgentStatus.Suspended,
@@ -889,6 +932,7 @@ export async function readSubmission(
   chain: Chain,
   task: Address,
   providerAgent: Address,
+  read?: AccountSnapshotReader,
 ): Promise<{ address: Address; claim: Address; account: TaskSubmission } | null> {
   const [claim] = await findClaimPda({ task, bidder: providerAgent });
   const [submission] = await findTaskSubmissionPda({ claim });
@@ -897,9 +941,102 @@ export async function readSubmission(
     submission,
     getTaskSubmissionDiscriminatorBytes(),
     (data) => getTaskSubmissionDecoder().decode(data),
+    read,
   );
   if (account === null || account.task !== task) return null;
   return { address: submission, claim, account };
+}
+
+/** A fresh account batch for one observation pass. Background callers can opt out of single reads on failure. */
+export async function observeAccounts(chain: Chain, addresses: readonly Address[], fallback = true): Promise<AccountSnapshotReader | undefined> {
+  const unique = [...new Set(addresses)];
+  // The RPC splits larger requests into separate slots. Keep each job's
+  // accounts together, or let its lane read them when it observes the job.
+  if (!unique.length || (fallback && unique.length === 1) || unique.length > 100) return undefined;
+  let accounts: Awaited<ReturnType<Chain["readRawAccounts"]>>;
+  try {
+    accounts = await chain.readRawAccounts(unique);
+    if (accounts.length !== unique.length || unique.some((_, i) => accounts[i] === undefined)) {
+      throw new WalletError("NETWORK", "The network returned an incomplete batch.");
+    }
+  } catch (error) {
+    // The RPC chain wraps transport failures in NETWORK. Adapters may pass through a status or a timeout.
+    // Keep individual reads for a local account error so one bad account cannot stall unrelated jobs.
+    const status = (error as { status?: number } | null)?.status;
+    const network = chain.rpcPaused || (error instanceof WalletError && error.code === "NETWORK") ||
+      isNetworkTrouble(error) || status === 429 || (status !== undefined && status >= 500) ||
+      (error instanceof Error && /\b(429|5\d\d|timeout|timed out|unreachable|offline)\b/i.test(error.message));
+    if (fallback || !network) return undefined;
+    return async () => { throw error; };
+  }
+  const batch = new Map(unique.map((key, index) => [key, accounts[index]!]));
+  return async key => batch.has(key) ? batch.get(key)! : chain.readRawAccount(key);
+}
+
+const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
+
+/**
+ * The accounts of the jobs one pass tracks, in as few reads as the endpoint allows. With `onClock` the clock sysvar rides in
+ * the first of those reads: the clock and the accounts come from one slot, and the pass needs no read of its own for the
+ * clock (0.1.30). `onClock` gets the chain's seconds once, when the batch that held the clock has answered.
+ */
+export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
+  task: Address; provider: Address | null; mint?: string; frozen?: boolean; checkRecord?: boolean;
+}>, onClock?: (seconds: number) => void, registrations?: ReadonlyMap<Address, RawAccount | null>,
+  balances?: { addresses: Address[]; accept: (values: bigint[], rows: (RawAccount | null)[]) => void }) {
+  const groups = await Promise.all(jobs.map(async ({ task, provider, mint, frozen = true, checkRecord }) => {
+    if (provider === null) return [task];
+    const [claim] = await findClaimPda({ task, bidder: provider });
+    const [submission] = await findTaskSubmissionPda({ claim });
+    const keys = [task, submission, claim];
+    if (!registrations?.has(provider)) keys.push(provider);
+    if (frozen && mint) keys.push((await ledger(task))[0], USDC);
+    if (frozen) keys.push(await facade.findRejectionDisputeBondPda(task));
+    if (checkRecord) keys.push(await providerRecordAddress(provider));
+    return keys;
+  })).catch(() => null);
+  if (groups === null) return undefined;
+  // Whole jobs fill each call (at most 100 keys), so one job's accounts come from one slot.
+  const calls: Address[][] = [];
+  let used = new Set<Address>();
+  for (const group of groups) {
+    const fresh = group.filter(key => !used.has(key));
+    if (used.size + fresh.length > 100 && used.size > 0) { calls.push([...used]); used = new Set(); }
+    for (const key of group) used.add(key);
+  }
+  if (used.size > 0) calls.push([...used]);
+  // The endpoint takes at most 100 keys in one batch: a full first call keeps the clock for its own read.
+  const withClock = onClock !== undefined && calls.length > 0 && calls[0]!.length < 100;
+  if (withClock) calls[0]!.push(CLOCK_SYSVAR_KEY);
+  // Only piggyback balances if the entire set fits. Never split a job or
+  // make an additional call for a panel read.
+  const balanceIndex = balances ? calls.findIndex(keys => keys.length + balances.addresses.length <= 100) : -1;
+  if (balances && balanceIndex >= 0) calls[balanceIndex]!.push(...balances.addresses);
+  // The clock is handed on when the call that carried it answers, not when the last call does: a later call that waits
+  // in the limiter's queue would otherwise stamp an old clock as new.
+  const readers = await Promise.all(calls.map(async (keys, index) => {
+    const reader = await observeAccounts(chain, keys, false);
+    if (index === 0 && withClock && reader !== undefined) {
+      // A failed batch has no clock sample.
+      const clock = await reader(CLOCK_SYSVAR_KEY).catch(() => null);
+      if (clock !== null && clock.data.length >= 40) onClock!(Number(Buffer.from(clock.data).readBigInt64LE(32)));
+    }
+    if (balances && index === balanceIndex && reader) {
+      const rows = await Promise.all(balances.addresses.map(reader)).catch(() => null);
+      if (rows && rows.every(row => row === null || typeof row.lamports === "bigint")) {
+        balances.accept(rows.map(row => row?.lamports ?? 0n), rows);
+      }
+    }
+    return reader;
+  }));
+  if (calls.length === 1 && !registrations?.size) return readers[0];
+  const covered = new Map<Address, number>();
+  calls.forEach((keys, index) => { for (const key of keys) if (readers[index] !== undefined) covered.set(key, index); });
+  return async (key: Address) => {
+    const index = covered.get(key);
+    if (index !== undefined) return readers[index]!(key);
+    return registrations?.has(key) ? registrations.get(key)! : chain.readRawAccount(key);
+  };
 }
 
 export async function settledOperatorPayment(chain: Chain, task: Address) {
@@ -931,18 +1068,25 @@ export async function inspectJob(
   chain: Chain,
   task: Address,
   providerAgent: Address | null,
+  read?: AccountSnapshotReader,
+  clock?: () => Promise<number>,
 ): Promise<JobOnChain | null> {
-  const read = await facade.readTask(snapshotReader(chain), task);
-  if (read.kind === "missing") return null;
-  if (read.kind === "closed") {
-    const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent);
+  const raw = await (read ?? snapshotReader(chain))(task);
+  const taskRead = facade.decodeTaskAccount(raw);
+  if (taskRead.kind === "missing") {
+    // Only an explicit null can retire a background watch. A wrong owner
+    // or an empty account says nothing about a marketplace task.
+    if (raw !== null && read) throw new WalletError("NETWORK", "The job account could not be verified.");
+    return null;
+  }
+  if (taskRead.kind === "closed") {
+    const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent, read);
     return {
-      status: read.status,
+      status: taskRead.status,
       deadline: 0,
       rewardLamports: 0n,
       workers: 0,
       completions: 0,
-      activated: false,
       submission:
         submission === null
           ? null
@@ -958,24 +1102,25 @@ export async function inspectJob(
       closed: true,
     };
   }
-  const account = read.task;
+  const account = taskRead.task;
   const status = STATUS_NAMES[Number(account.status)];
   if (status === undefined) {
     throw new WalletError("INTERNAL", "The marketplace reported a job state this wallet does not know.");
   }
-  const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent);
+  const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent, read);
   const turnDown =
     status === "reject_frozen" && providerAgent !== null
-      ? await readTurnDownOnChain(chain, task, providerAgent)
+      ? await readTurnDownOnChain(chain, task, providerAgent, read, clock, account)
       : null;
   return {
     status,
     deadline: Number(account.deadline),
     rewardLamports: account.rewardAmount,
+    ...(account.rewardMint.__option === "Some" && {mint:account.rewardMint.value}),
     tokenReward: account.rewardMint.__option === "Some",
+    claimGeneration: claimGeneration(account),
     workers: account.currentWorkers,
     completions: account.completions,
-    activated: await isActivated(chain, task),
     submission:
       submission === null
         ? null
@@ -1026,32 +1171,20 @@ async function sendBuyerDecision(
 ) {
   const [claim] = await findClaimPda({ task, bidder: provider });
   const [submission] = await findTaskSubmissionPda({ claim });
-  const account = await readTask(chain, task);
+  // The delivery is read again here, after uploads and quotes, and before the decision's blockhash is read: no
+  // longer in the signer (0.1.24), where these reads aged the blockhash (a turn-down on mainnet, 2026-12-03, never
+  // landed). A scope's own last checks (an automatic change request's) run after these reads, then the blockhash.
+  // The signed guards still refuse, on chain, a delivery that changes after this read.
+  const [current, account] = await Promise.all([readSubmission(chain, task, provider).then(found => found?.account), readTask(chain, task)]);
   if (!account) throw new WalletError("NOT_FOUND", "That job no longer exists.");
+  if (!current || claimGeneration(account) !== expected.claimGeneration || current.claim !== claim || current.worker !== provider || current.status !== SubmissionStatus.Submitted ||
+      current.submissionCount !== expected.submissionCount || values.bytesToHex(Uint8Array.from(current.proofHash)) !== expected.deliveryHash) {
+    throw new WalletError("NOT_ALLOWED", "The delivery changed before signing. Open the new delivery and review it again.");
+  }
   // Cost checks come first. The receipt reader expects the three decision
   // guards immediately before the memo.
   const guards = [...costGuards, ...decisionAssertions(task, account, submission, expected)];
-  let refusal: WalletError | undefined;
-  // The SDK obtains a fresh lifetime and assembles the message before calling
-  // this signer. Keep the claim read here, after uploads, quotes and RPC setup.
-  const signer: TransactionPartialSigner = {
-    address: payer.address,
-    async signTransactions(transactions, config) {
-      const [current, now] = await Promise.all([readSubmission(chain, task, provider).then(found => found?.account), readTask(chain, task)]);
-      if (!current || !now || claimGeneration(now) !== expected.claimGeneration || current.claim !== claim || current.worker !== provider || current.status !== SubmissionStatus.Submitted ||
-          current.submissionCount !== expected.submissionCount || values.bytesToHex(Uint8Array.from(current.proofHash)) !== expected.deliveryHash) {
-        refusal = new WalletError("NOT_ALLOWED", "The delivery changed before signing. Open the new delivery and review it again.");
-        throw refusal;
-      }
-      return payer.signTransactions(transactions, config);
-    },
-  };
-  try {
-    return await chain.clientFor(signer, { review: true }).send([...guards, reviewMemo(action, claim, expected), ix], { maxRetries: 0 });
-  } catch (error) {
-    // The SDK wraps errors raised by a signer.
-    throw refusal ?? error;
-  }
+  return chain.clientFor(payer, { review: true }).send([...guards, reviewMemo(action, claim, expected), ix], { maxRetries: 0 });
 }
 
 /** Accept the delivery: releases the held price to the provider. */
@@ -1081,7 +1214,9 @@ export async function sendApproval(
     task,
     workerAuthority: payees.workerAuthority,
   });
+  const tokens = taskMint(account) && await payeeTokens(task,account,payees.workerAuthority,payees.treasury);
   const ix = await facade.acceptTaskResult({
+    ...tokens?.named,
     task,
     worker: providerAgent,
     creator: buyer,
@@ -1093,7 +1228,7 @@ export async function sendApproval(
     ...(payees.operator !== null ? { operator: payees.operator } : {}),
     ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
   });
-  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "approve", ix, expected);
+  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "approve", tokens ? prefix(ix,tokens.completion) : ix, expected);
   return result.signature;
 }
 
@@ -1105,10 +1240,12 @@ export async function sendChangesRequest(
   providerAgent: Address,
   changesHash: Uint8Array,
   expected: BoundDelivery,
+  before?: number,
 ): Promise<string> {
   const [claim] = await findClaimPda({ task, bidder: providerAgent });
   const ix = await facade.requestChanges({ task, claim, creator: buyer, changesHash });
-  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "change", ix, expected);
+  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "change", ix, expected,
+    before === undefined ? [] : [lighthouse.assertClockBefore(before)]);
   return result.signature;
 }
 
@@ -1153,8 +1290,9 @@ export async function providerRecordAddress(providerAgent: Address): Promise<Add
  * claim is older has none; a turn-down then starts it, paid by the buyer. A
  * record is never removed.
  */
-export async function providerHasRecord(chain: Chain, providerAgent: Address): Promise<boolean> {
-  const info = await chain.readAccountInfo(await providerRecordAddress(providerAgent));
+export async function providerHasRecord(chain: Chain, providerAgent: Address, read?: AccountSnapshotReader): Promise<boolean> {
+  const key = await providerRecordAddress(providerAgent);
+  const info = read ? await read(key) : await chain.readAccountInfo(key);
   return (
     info !== null &&
     info.owner === AGENC_COORDINATION_PROGRAM_ADDRESS &&
@@ -1218,7 +1356,7 @@ export async function sendFrozenExpiry(
 ): Promise<{ signature: string; paidProvider: boolean }> {
   const account = await readTask(chain, task);
   if (account === null) throw new WalletError("NOT_FOUND", "That job no longer exists.");
-  const turnDown = await readTurnDownOnChain(chain, task, providerAgent);
+  const turnDown = await readTurnDownOnChain(chain, task, providerAgent, undefined, undefined, account);
   if (turnDown === null || turnDown.expiryDue === null) {
     throw new WalletError("NOT_ALLOWED", "This turned-down job cannot be settled yet.");
   }
@@ -1228,8 +1366,8 @@ export async function sendFrozenExpiry(
   const [claim] = await findClaimPda({ task, bidder: providerAgent });
   const [hireRecord] = await findHireRecordPda({ task });
   const client = chain.clientFor(sender);
-  const result = await client.send([
-    await facade.expireRejectFrozen({
+  const tokens = taskMint(account) && await payeeTokens(task,account,payees.workerAuthority,payees.treasury);
+  const ix = await facade.expireRejectFrozen({
       task,
       claim,
       worker: providerAgent,
@@ -1240,9 +1378,25 @@ export async function sendFrozenExpiry(
       hireRecord,
       ...(payees.operator !== null ? { operator: payees.operator } : {}),
       ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
-    }),
-  ]);
+    });
+  const result = await client.send([tokens ? prefix(ix,tokens.frozen,19) : ix]);
   return { signature: result.signature, paidProvider: turnDown.expiryDue === "pays_provider" };
+}
+
+/**
+ * What the dispute's bond account costs at send time, priced from the Rent bytes the transaction then asserts
+ * (0.1.24, as a turn-down's records are): a Rent change before it lands fails the transaction instead of costing
+ * more than was read. Lamports already sitting at the bond's address are asserted too, as they lower the cost.
+ */
+export async function disputeCost(chain: Chain, task: Address): Promise<{ lamports: bigint; guards: Instruction[] }> {
+  const [rent, bond] = await Promise.all([readHireRent(chain), facade.findRejectionDisputeBondPda(task)]);
+  const account = await chain.readRawAccount(bond);
+  const minimum = rent.minimumBalance(getDisputeBondSize());
+  const guards: Instruction[] = [lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(rent.hex, "hex"))];
+  if (account && (account.data.length || account.owner !== "11111111111111111111111111111111")) return { lamports: minimum, guards };
+  const held = account?.lamports ?? 0n;
+  if (held > 0n) guards.push(lighthouse.assertLamportsAtLeast(bond, held));
+  return { lamports: minimum > held ? minimum - held : 0n, guards };
 }
 
 export async function disputeDeposit(chain: Chain, task: Address): Promise<bigint> {
@@ -1270,11 +1424,13 @@ export async function sendDisputeTurnDown(
   providerAgent: Address,
   words: AmountWords = SOL_AMOUNT_WORDS,
   evidence?: { hash: Uint8Array; uri: string },
-): Promise<{ signature: string; bondLamports: bigint }> {
+  /** The total the person approved (the quote's bond, deposit and fee). A higher current cost is refused. */
+  approvedLamports?: bigint,
+): Promise<{ signature: string; bondLamports: bigint; depositLamports: bigint }> {
   await chain.assertSigningRevision?.();
   const account = await readTask(chain, task);
   if (account === null) throw new WalletError("NOT_FOUND", "That job no longer exists.");
-  const turnDown = await readTurnDownOnChain(chain, task, providerAgent);
+  const turnDown = await readTurnDownOnChain(chain, task, providerAgent, undefined, undefined, account);
   if (turnDown === null || !turnDown.disputable) {
     throw new WalletError("NOT_ALLOWED", "This job has no turn-down that can be disputed.");
   }
@@ -1294,27 +1450,35 @@ export async function sendDisputeTurnDown(
   if (submission === null) {
     throw new WalletError("NOT_FOUND", "The turned-down delivery could not be found.");
   }
-  const bondRent = await disputeDeposit(chain, task);
-  const needed = turnDown.bondLamports + bondRent + chain.transferFeeLamports;
+  const cost = await disputeCost(chain, task);
+  const bondRent = cost.lamports;
+  const mint = taskMint(account);
+  if (mint && readToken(await chain.readRawAccount(await ata(provider.address)),provider.address) < turnDown.bondLamports)
+    throw new WalletError("NOT_ENOUGH_MONEY","Add USDC to the worker balance for the dispute bond.");
+  const needed = (mint ? 0n : turnDown.bondLamports) + bondRent + chain.transferFeeLamports;
+  // Never more than the approved quote (0.1.24): the deposit is read again here, and the Rent it was priced at is
+  // asserted in the transaction.
+  if (approvedLamports !== undefined && needed > approvedLamports) {
+    throw new WalletError("PRICE_CHANGED", "This now costs more than you approved. Open the job and review it again.");
+  }
   const balance = await chain.getBalance(provider.address);
   if (balance < needed) {
     throw new WalletError(
       "NOT_ENOUGH_MONEY",
-      `Disputing this turn-down needs ${words.cost(needed)}: the bond of ${words.cost(turnDown.bondLamports)}, a deposit of ${words.cost(bondRent)} that comes back, and network fees. Add at least ${words.add(needed - balance)} and try again.`,
+      mint ? "Add a little SOL to the worker balance for fees and rent." : `Disputing this turn-down needs ${words.cost(needed)}: the bond of ${words.cost(turnDown.bondLamports)}, a deposit of ${words.cost(bondRent)} that comes back, and network fees. Add at least ${words.add(needed - balance)} and try again.`,
     );
   }
   const client = chain.clientFor(provider);
-  const result = await client.send([
-    await facade.disputeRejection({
+  const ix = await facade.disputeRejection({
       task,
       worker: providerAgent,
       creator: account.creator,
       authority: provider,
       evidenceHash: evidence?.hash ?? new Uint8Array(submission.account.proofHash),
       evidenceUri: evidence?.uri ?? "",
-    }),
-  ], { maxRetries: 0 });
-  return { signature: result.signature, bondLamports: turnDown.bondLamports };
+    });
+  const result = await client.send([...cost.guards, mint ? prefix(ix,await workerMetas("dispute",task,provider.address)) : ix], { maxRetries: 0 });
+  return { signature: result.signature, bondLamports: turnDown.bondLamports, depositLamports: bondRent };
 }
 
 /**
@@ -1348,8 +1512,8 @@ export async function sendFrozenRuling(
     ruling: payProvider ? "pay_provider" : "refund_buyer",
   });
   const client = chain.clientFor(reviewer);
-  const result = await client.send([
-    await facade.resolveRejectFrozen({
+  const tokens = taskMint(account) && await payeeTokens(task,account,payees.workerAuthority,payees.treasury);
+  const ix = await facade.resolveRejectFrozen({
       task,
       claim,
       worker: providerAgent,
@@ -1364,8 +1528,8 @@ export async function sendFrozenRuling(
       multisigSigners: [...reviewers],
       ...(payees.operator !== null ? { operator: payees.operator } : {}),
       ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
-    }),
-  ]);
+    });
+  const result = await client.send([tokens ? prefix(ix,tokens.frozen,19) : ix]);
   return result.signature;
 }
 
@@ -1397,11 +1561,14 @@ export async function sendCancel(
   );
   const client = chain.clientFor(buyer);
   if (Number(account.status) === TaskStatus.Open && account.currentWorkers === 0) {
-    const result = await client.cancelTask({
+    const token = taskMint(account) && await tokenCancel(task,buyer.address);
+    const input = {
+      ...token?.named,
       task,
       authority: buyer,
       workerBondAuthority: buyer.address,
-    });
+    };
+    const result = token ? await client.send([prefix(await facade.cancelTask(input),token.remaining,16)]) : await client.cancelTask(input);
     return result.signature;
   }
   if (Number(account.status) === TaskStatus.InProgress && account.completions === 0) {
@@ -1412,13 +1579,16 @@ export async function sendCancel(
     const worker = providerAgent as Address;
     const [claim] = await findClaimPda({ task, bidder: worker });
     const config = await readProtocolConfig(chain);
-    const result = await client.cancelTask({
+    const token = taskMint(account) && await tokenCancel(task,buyer.address,agent.authority);
+    const input = {
+      ...token?.named,
       task,
       authority: buyer,
       workerBondAuthority: agent.authority,
       workerAccounts: [{ claim, workerAgent: worker, workerAuthority: agent.authority }],
       treasury: config.treasury,
-    });
+    };
+    const result = token ? await client.send([prefix(await facade.cancelTask(input),token.remaining,16)]) : await client.cancelTask(input);
     return result.signature;
   }
   throw new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
@@ -1622,6 +1792,7 @@ export async function listingAddressFor(
 }
 
 export interface ListingOffer {
+  mint?: string;
   terms: import("./client/seller-terms.js").SellerTerms;
   providerAgent: Address;
   listingId: Uint8Array;
@@ -1644,8 +1815,10 @@ export async function sendCreateListing(
   chain: Chain,
   provider: KeyPairSigner,
   offer: ListingOffer,
+  assertAuthorized?: () => void,
 ): Promise<string> {
-  const result = await chain.clientFor(provider).createServiceListing({
+  if (offer.mint) await tokenEntry(chain, provider.address, offer.priceLamports, true);
+  const input = {
     providerAgent: offer.providerAgent,
     authority: provider,
     listingId: offer.listingId,
@@ -1655,13 +1828,24 @@ export async function sendCreateListing(
     specHash: offer.specHash,
     specUri: offer.specUri,
     price: offer.priceLamports,
-    priceMint: null,
+    priceMint: offer.mint ? USDC : null,
     requiredCapabilities: BigInt(offer.terms.servicePin?.capabilities ?? "1"),
     defaultDeadlineSecs: BigInt(offer.deliverySecs),
     maxOpenJobs: offer.terms.maxOpenJobs,
     operator: offer.terms.operator ? address(offer.terms.operator) : null,
     operatorFeeBps: offer.terms.operatorFeeBps,
-  });
+  };
+  const client = chain.clientFor(provider);
+  const options = assertAuthorized ? {assertAuthorized} : undefined;
+  if (offer.mint) {
+    // The round SDK supplies these remaining accounts itself.
+    const nativeSupport = "withRewardAccounts" in facade;
+    const ix = await facade.createServiceListing({ ...input,
+      ...(nativeSupport && { rewardToken: { mint: USDC, readAccount: snapshotReader(chain) } }),
+    });
+    return (await client.send([nativeSupport ? ix : await ingress(ix,provider.address)], options)).signature;
+  }
+  const result = await client.createServiceListing(input,options);
   return result.signature;
 }
 
@@ -1673,14 +1857,16 @@ export async function sendUpdateListing(
     listing: Address;
     providerAgent: Address;
     priceLamports: bigint;
+    mint?: string;
     terms: ListingOffer["terms"];
     spec: { hash: Uint8Array; uri: string } | null;
     deliverySecs?: number | undefined;
   },
+  assertAuthorized?: () => void,
 ): Promise<string> {
   return withListingOperation({ kind: "update", listings: [input.listing], lamports: "0" }, async () => {
-    const result = await chain.clientFor(provider).send([
-      await facade.updateServiceListing({
+    if (input.mint) await tokenEntry(chain,provider.address,input.priceLamports,true);
+    const ix = await facade.updateServiceListing({
         listing: input.listing,
         providerAgent: input.providerAgent,
         authority: provider,
@@ -1694,8 +1880,8 @@ export async function sendUpdateListing(
         maxOpenJobs: input.terms.maxOpenJobs,
         operator: input.terms.operator ? address(input.terms.operator) : SYSTEM_PROGRAM_ADDRESS,
         operatorFeeBps: input.terms.operatorFeeBps,
-      }),
-    ]);
+      });
+    const result = await chain.clientFor(provider).send([input.mint ? await tokenPriceUpdate(ix) : ix],assertAuthorized ? {assertAuthorized} : undefined);
     return result.signature;
   });
 }
@@ -1708,8 +1894,9 @@ export async function sendListingState(
   chain: Chain,
   provider: KeyPairSigner,
   input: { listing: Address; providerAgent: Address; state: "Active" | "Paused" | "Retired" },
+  assertAuthorized?: () => void,
 ): Promise<string> {
-  const sent = await sendListingStates(chain, provider, input.providerAgent, [input.listing], input.state);
+  const sent = await sendListingStates(chain, provider, input.providerAgent, [input.listing], input.state,assertAuthorized);
   return sent.get(input.listing)!;
 }
 
@@ -1731,6 +1918,7 @@ export async function sendListingStates(
   providerAgent: Address,
   listings: readonly Address[],
   state: "Active" | "Paused" | "Retired",
+  assertAuthorized?: () => void,
 ): Promise<Map<Address, string>> {
   const sent = new Map<Address, string>();
   for (let start = 0; start < listings.length; start += LISTINGS_PER_TRANSACTION) {
@@ -1739,7 +1927,7 @@ export async function sendListingStates(
       batch.map((listing) => facade.setServiceListingState({ listing, authority: provider, providerAgent, state })),
     );
     const signature = await withListingOperation({ kind: "state", state, listings: batch, lamports: "0" },
-      async () => (await chain.clientFor(provider).send(instructions)).signature);
+      async () => (await chain.clientFor(provider).send(instructions,assertAuthorized ? {assertAuthorized} : undefined)).signature);
     for (const listing of batch) sent.set(listing, signature);
   }
   return sent;

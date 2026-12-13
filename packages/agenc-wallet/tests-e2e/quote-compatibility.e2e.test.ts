@@ -9,6 +9,18 @@ import { startWorld, type World } from "./harness.js";
 let world: World;
 afterEach(async () => { await world?.wallet.close(); });
 
+it("shows the priority fees reserved for posting before approval", async () => {
+  world = await startWorld({ chain: base => ({
+    ...base, transferFeeLamports: 55_000n,
+    computeBudgetFor: async () => { throw new Error("Opening the quote must not dispatch the payment."); },
+  }) });
+  const result = await world.wallet.quotePost({ request: "Write a poem.", reward: { usdCents: 30 } });
+  expect(result.approval).toMatchObject({
+    networkFees: { lamports: "280000" }, maximumPriorityFees: { lamports: "250000" },
+    moderationFee: { lamports: "60000" },
+  });
+});
+
 it("keeps an unreadable current description out of the saved approval", async () => {
   const stale = "Words from the former listing.";
   world = await startWorld({ services(base) {

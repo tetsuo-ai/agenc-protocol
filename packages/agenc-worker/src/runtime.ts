@@ -1,5 +1,11 @@
 import { checkTokenDebit, rewardLimits, tokenInput, workerTerms } from "./token-reward.js";
-import { money, facade } from "@tetsuo-ai/marketplace-sdk";
+import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, claimSignatureJournal, ExecutorCapabilityError } from "./claim-admission.js";
+import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
+import { sendClaimOperation } from "./claim-operation.js";
+import { requiresExtraRoom } from "./public-job.js";
 import { parseJobBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
 // worker never holds more than one open claim) → verify the job spec against
@@ -15,12 +21,15 @@ import { parseJobBrief } from "./job-brief.js";
 import {
   address,
   unwrapOption,
+  getBase64EncodedWireTransaction,
   type Address,
   type TransactionSigner,
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgencError,
+  facade,
+  money,
   findAgentPda,
   findClaimPda,
   findHireRecordPda,
@@ -38,7 +47,8 @@ import {
   getTaskSubmissionDecoder,
   isTaskStateDirectlyClaimable,
   listOpenTasks,
-  listPinnedJobSpecTasks,
+  listPinnedJobSpecHashes,
+  lighthouse,
   settlementReceiptUrl,
   SubmissionStatus,
   taskThread,
@@ -46,13 +56,14 @@ import {
   TaskType,
   watchClaimableTasks,
   type MarketplaceClient,
+  type SignedTransaction,
   type ProgramAccountsSource,
   type Task,
   type TaskClaim,
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { claimBudget, budgetForRevision, enrollClaimBudget, spendClaimRound } from "./revision-budget.js";
+import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import type { AccountInfoReader } from "./account-reader.js";
 import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
@@ -60,6 +71,7 @@ import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } fr
 import {
   assertExecutorPromptFits,
   ExecutorError,
+  MODEL_ALLOWANCE_EXHAUSTED_EXIT,
   SELLER_SETUP_EXIT,
   preflightExecutor,
   runExecutor,
@@ -86,6 +98,7 @@ import {
   hexToBytes,
   loadState,
   pendingOwnerClaim,
+  isSignatureOnlyAutomaticClaim,
   MAX_JOB_TITLE_CHARS,
   MAX_UNSETTLED_SUBMISSIONS,
   newAgentId,
@@ -101,6 +114,7 @@ import {
 } from "./state.js";
 import { formatDiagnosticError, redactSensitiveText } from "./redact.js";
 import {
+  claimChainTime,
   clusterNowSeconds,
   readTaskAccount,
   runUpkeep,
@@ -109,6 +123,9 @@ import {
 } from "./upkeep.js";
 
 /** One structured log event (a JSON line in the CLI). */
+/** The exact 32 bytes a Task Validation V2 review task carries as its constraint hash. */
+const MANUAL_VALIDATION_SENTINEL = new TextEncoder().encode("agenc-manual-validation-v2-seed!");
+
 export type WorkerLogEvent = { event: string } & Record<string, unknown>;
 /** Settlement events may replay after a crash. Persist consumers synchronously
  * and deduplicate settlement.observed by task before returning. */
@@ -199,8 +216,17 @@ export type WorkerContext = {
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
-  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
+  /** Older automatic claim receipts may contain only a signature. Absence needs finalized proof. */
+  automaticClaimOutcome?: (receipt: { signature: string; lastValidBlockHeight?: string; signedTransaction?: string }) => Promise<ChosenSendOutcome>;
+  /** A chosen step's send, as the network tells it. A Submit or Give back's receipt carries its saved bytes (0.1.24). */
+  chosenOutcome?: (receipt: { signature: string; lastValidBlockHeight: string; signedTransaction?: string }) => Promise<"pending" | "landed" | "failed" | "expired">;
   roomWork?: RoomWork;
+  /** Chain facts that let a saved signed operation be resent while valid, or replaced once it can never land. */
+  operationLifetime?: {
+    allowsSavedMessage?(tx: Pick<SignedTransaction, "messageBytes">): boolean;
+    blockhashValid(blockhash: string): Promise<boolean>;
+    neverLanded(receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }): Promise<boolean>;
+  };
   chooseOpenJobs?: () => boolean;
   checkChosenRoom?: (signal?: AbortSignal) => Promise<void>;
   /** Signing + sending (the hot wallet is this client's signer/fee payer). */
@@ -209,8 +235,14 @@ export type WorkerContext = {
   signer: TransactionSigner;
   /** getProgramAccounts read source (kit Rpc, indexer transport, or a test sim). */
   gpa: ProgramAccountsSource;
+  /** The read source for the watcher's sweeps only, when the host answers them from a cache (the wallet does). Default: `gpa`. */
+  watchGpa?: ProgramAccountsSource;
+  /** Pause automatic candidates, including queued jobs and retries. Accepted work keeps running. */
+  discoveryHeld?: () => boolean;
   /** Raw single-account reader. */
   readAccount: AccountReader;
+  /** Optional confirmed snapshot of several protocol accounts, in request order. */
+  readAccounts?: (accounts: readonly Address[]) => Promise<Array<Uint8Array | null>>;
   /**
    * Optional owner/executable-aware reader. The CLI always wires this; legacy
    * embedders may omit it and retain the historical bytes-only contract.
@@ -273,7 +305,9 @@ export type WorkerContext = {
   acceptServiceHiresBelowMinReward?: boolean;
   /** Trusted host hook. Called before claiming and before every execution, including recovery. */
   /** `acceptance` is the verified spec's criteria, including the wallet's agreed-outputs line. */
-  executorForTask?: (task: Task, address: Address, reservedCents?: number, listing?: Address | null, listingMetadata?: Uint8Array | null, request?: string, acceptance?: readonly string[], budgetTotalCents?: number) => Promise<string[]>;
+  executorForTask?: (task: Task, address: Address, reservedCents?: number, listing?: Address | null, listingMetadata?: Uint8Array | null, request?: string, acceptance?: readonly string[], budgetTotalCents?: number, claimExpires?: bigint, claimRound?: string, beforeLaunch?: () => void, earlierDeadlineMs?:number, resumeRound?: boolean) => Promise<string[]>;
+  /** The wallet can validate the live claim clock before it commits the round. */
+  reserveAtLaunch?: boolean;
   /** Whole-job model authorization, fixed before claiming and persisted across revisions. */
   reserveRevisionBudget?: boolean;
   /** Only the isolated job-room adapter supplies its input validator. */
@@ -283,6 +317,7 @@ export type WorkerContext = {
   };
   /** Kept outside the wallet backup and restore set. */
   modelSpendDir?: string;
+  modelBudgetCeiling?: (task: Task, listingMetadata: Uint8Array | null) => number | undefined;
   modelBudgetForTask?: (task: Task, address: Address, listingMetadata?: Uint8Array | null) => Promise<number>;
   /** Wallet-local authority over canonical listing addresses. Rechecked before the claim journal. */
   admitsListing?: (listing: Address) => boolean;
@@ -291,7 +326,31 @@ export type WorkerContext = {
    * before every fresh claim, before its WAL or transaction. Throw to defer.
    * Receives no buyer text. Recovery and settlement remain available.
    */
-  checkExecutionReady?: (input: { task: Address; listing?: Address; signal?: AbortSignal }) => Promise<void>;
+  checkTextRevision?: (delivery:{previous:{proofHashHex:string;resultData:Uint8Array}} | {output:Buffer}) => Promise<void>;
+  chosenRoomCurrent?: () => boolean;
+  assertNewClaimsOpen?: () => void;
+  beginPaidExecution?: (recovering?: string) => () => void;
+  claimDispatched?: (signature: string) => boolean;
+  admissionGeneration?: () => string;
+  executorIdentity?: () => string;
+  localExecutorReady?: () => boolean;
+  expiringExecutorLogin?: () => boolean;
+  chosenCorrectionFits?: (acceptance: readonly string[]) => boolean;
+  roundCapacity?: (acceptance: readonly string[]) => {calls:number; tokens:number} | undefined;
+  executorProgram?: () => string | undefined;
+  capabilityRefusals?: Map<Address, string>;
+  candidateHashes?: Map<Address,string>;
+  candidateScan?: number;
+  refusals?: Map<string,{hash:string; snapshot?:string | undefined; scan?:number; generation:string; reason:string; expires?:number; retryAt?:number; unchanged:()=>boolean}>;
+  /** Synchronous local revision. Checking a refused job must not fetch the price again. */
+  quoteLifetimeMs?: () => number;
+  allowanceGeneration?: (task:Task, metadata:Uint8Array|null, lastBudget?:number)=>string;
+  revisionRefusals?: Map<Address,string>;
+  budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
+  checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; listing?: Address; signal?: AbortSignal; creator?: Address;
+    privateInputs?: boolean; listingMetadata?: Uint8Array | null; requiredCapabilities?: bigint;
+    revision?: boolean; reviewAttachments?: number; extraRoomFeatures?: boolean;
+    acceptance?: readonly string[]; promptBytes?: number; firstRoundCents?: number; laterRoundCents?: readonly number[]; loginThroughMs?: number; deadlineMs?: number; reviewFiles?: number; policyOnly?:boolean; preview?:boolean }) => Promise<void | (() => void)>;
 };
 
 /** Owner operations run on the watcher's serialized lane, with its real context. */
@@ -788,6 +847,7 @@ export async function ensureRegistered(
 /** A sweep candidate: an Open + job-spec-pinned task that passed local filters. */
 export type ClaimCandidate = {
   task: Address;
+  jobSpecHash?:string;
   creator: Address;
   rewardAmount: bigint;
   /** `null` for SOL; non-null SPL rewards are deliberately unsupported. */
@@ -857,8 +917,9 @@ export async function listClaimCandidates(
     listOpenTasks(ctx.gpa, {
       capabilities: ctx.config.capabilities,
     }),
-    listPinnedJobSpecTasks(ctx.gpa),
+    listPinnedJobSpecHashes(ctx.gpa),
   ]);
+  observeCandidateScan(ctx, new Set(open.map(row => row.address)), pinned);
   const candidates: ClaimCandidate[] = [];
   for (const { address, account } of open) {
     if (account.status !== TaskStatus.Open) continue; // defensive
@@ -866,6 +927,7 @@ export async function listClaimCandidates(
     const candidate: ClaimCandidate = {
       task: address,
       creator: account.creator,
+      jobSpecHash:pinned.get(address)!,
       rewardAmount: account.rewardAmount,
       rewardMint: unwrapOption(account.rewardMint),
       requiredCapabilities: account.requiredCapabilities,
@@ -885,12 +947,20 @@ export async function listClaimCandidates(
   return candidates;
 }
 
+function observeCandidateScan(ctx: WorkerContext, open: ReadonlySet<Address>, pins: ReadonlyMap<Address,string>) {
+  ctx.candidateScan = (ctx.candidateScan ?? 0) + 1;
+  ctx.candidateHashes = new Map(Array.from(pins).filter(([task])=>open.has(task)));
+  if (ctx.refusals)
+    for (const key of ctx.refusals.keys()) if (!open.has(key.split("/")[0] as Address)) ctx.refusals.delete(key);
+}
+
 /** Outcome of attempting one candidate. */
 export type ProcessOutcome =
   | { status: "submitted"; task: Address; record: SubmissionRecord }
   | { status: "held"; task: Address }
   | { status: "dry-run"; task: Address }
-  | { status: "skipped"; task: Address; reason: string; retryable?: boolean }
+  /** `room`: the room refused the job (its check, its terms or its budget), not a read that failed. */
+  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true }
   | { status: "claim-failed"; task: Address; reason: string }
   | { status: "execution-failed"; task: Address; reason: string };
 
@@ -1209,6 +1279,8 @@ export function giveUpJob(
   if (marker.chosen && !details.claimReleased && details.cause === "attempts") {
     state.openClaim = { ...marker, ownerDecision: true, lastFailure: reason };
     saveState(ctx.stateDir, state);
+    // Nothing more runs for it: its claim waits for the owner, who is told why.
+    ctx.log({ event: "task.owner-decision", task: job.task, cause: job.cause, attempts: job.attempts, reason });
     return job;
   }
   state.openClaim = null;
@@ -1264,6 +1336,7 @@ function noteJobFailure(
   options: {
     finishedWork?: boolean;
     rewardAmount?: bigint;
+    noRetry?: true;
     /** The work itself ran and failed (see `giveUpJob`). */
     ranWork?: true;
   } = {},
@@ -1278,7 +1351,7 @@ function noteJobFailure(
     ctx.config.maxJobAttempts ?? DEFAULT_MAX_JOB_ATTEMPTS,
   );
   const line = reasonLine(reason);
-  if (failures >= maxAttempts && options.finishedWork !== true) {
+  if (options.noRetry || (failures >= maxAttempts && options.finishedWork !== true)) {
     giveUpJob(ctx, state, { ...marker, failures, lastFailure: line }, {
       cause: "attempts",
       reason: line,
@@ -1418,7 +1491,7 @@ async function releaseWithinGraceIfUnfetchable(
     return false;
   }
   try {
-    const signature = await sendReleaseClaim(ctx, agent, task, decodedTask);
+    const signature = await sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n);
     const state = loadState(ctx.stateDir);
     if (state.openClaim?.task === task) {
       giveUpJob(ctx, state, state.openClaim, {
@@ -1442,11 +1515,37 @@ async function releaseWithinGraceIfUnfetchable(
 }
 
 /**
- * A job the seller's setup cannot run (`SELLER_SETUP_EXIT`: its AI model
- * refused its key). It is given up at once, and the claim is given back while
- * that is still free (within its first hour), so the buyer is not left
- * waiting on a job nobody can do; later than that the claim stays until it
- * can be released, as for any job given up.
+ * The start of the reason a job is given up for when the seller's setup
+ * cannot run it (`SELLER_SETUP_EXIT`). The wallet words such a job from it.
+ */
+export const SELLER_SETUP_FAILURE = "the seller's AI model could not run this job, so it was not tried again";
+
+/**
+ * Why a chosen claim whose job the seller's setup could not run was kept for
+ * its owner instead of given back, as the end of its reason. The wallet tells
+ * the owner what giving it back does from these.
+ */
+export const SELLER_SETUP_KEPT = {
+  /** Its first hour, less the time a release needs to land, was over: a release pays the deposit to the buyer. */
+  late: "; it is past the claim's first hour, so it was not given back",
+  /** The release was refused or did not land. */
+  failed: "; giving the claim back failed",
+  /** Contest and bid claims are never released early. */
+  contest: "; a contest or bid claim cannot be given back early",
+} as const;
+
+/**
+ * A job the seller's setup cannot run (`SELLER_SETUP_EXIT`: no key for its AI
+ * model, a refused key or login, an account with no credits left, no model
+ * it may use). It is given up at once, and the claim is given back while
+ * that is still free (within its first hour, less the time a release needs
+ * to land), so the buyer is not left waiting on a job nobody can do. A
+ * chosen claim is given back by the same rule (0.1.22 B2: one stayed held,
+ * shown as working, while its free hour ran out). Later than that an
+ * automatic job's claim stays until it can be released, as for any job given
+ * up, and a chosen one stays held for its owner, with why: giving it back
+ * then pays the deposit to the buyer, so that is the owner's decision.
+ * Contest and bid claims cannot be given back early.
  */
 async function giveUpForSellerSetup(
   ctx: WorkerContext,
@@ -1458,26 +1557,32 @@ async function giveUpForSellerSetup(
   if (marker === null || marker.task !== task) return;
   const failed: OpenClaim = { ...marker, ranWork: true, failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
-  const why = "the seller's AI model could not run this job, so it was not tried again";
   let released = false;
+  /** Why a chosen claim was not given back, for its owner's record. */
+  let kept = "";
   // The task as read before the claim may still say Open: the claim itself decides.
-  if (!ctx.dryRun && !marker.chosen &&
-      decodedTask.taskType !== TaskType.Competitive && decodedTask.taskType !== TaskType.BidExclusive) {
+  if (decodedTask.taskType === TaskType.Competitive || decodedTask.taskType === TaskType.BidExclusive) {
+    kept = SELLER_SETUP_KEPT.contest;
+  } else if (!ctx.dryRun) {
     try {
       const claim = await readClaim(ctx, agent, task);
       const now = claim === null ? 0 : await clusterNowSeconds(ctx);
       if (claim !== null && Number(claim.claimedAt) + Number(values.CLAIM_RELEASE_GRACE_SECS) - now >= RELEASE_LANDING_MARGIN_SECS) {
-        const signature = await sendReleaseClaim(ctx, agent, task, decodedTask);
+        const signature = await sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n);
         released = true;
         ctx.log({ event: "claim.released", task, how: "released", signature, depositBack: true });
+      } else if (claim !== null) {
+        kept = SELLER_SETUP_KEPT.late;
       }
     } catch (error) {
+      kept = SELLER_SETUP_KEPT.failed;
       ctx.log({ event: "claim.release-failed", task, reason: redactSensitiveText(formatDiagnosticError(error)) });
     }
   }
   giveUpJob(ctx, loadState(ctx.stateDir), failed, {
     cause: "attempts",
-    reason: released ? `${why}; the claim was given back and the deposit came back` : why,
+    reason: released ? `${SELLER_SETUP_FAILURE}; the claim was given back and the deposit came back`
+      : marker.chosen ? SELLER_SETUP_FAILURE + kept : SELLER_SETUP_FAILURE,
     rewardAmount: decodedTask.rewardAmount.toString(),
     claimReleased: released,
   });
@@ -1535,6 +1640,21 @@ export function clearWorkerPause(stateDir: string): boolean {
   } finally {
     releaseLock();
   }
+}
+
+/**
+ * A chosen Submit's delivery on chain (0.1.24): pending, accepted, or already
+ * sent back for changes after it landed. The count rules out an earlier round.
+ */
+function isMatchingDeliveredSubmission(
+  submission: TaskSubmission,
+  intent: SubmissionIntent,
+  priorRevisionSubmissionCount?: number,
+): boolean {
+  return (
+    submission.status !== SubmissionStatus.Idle &&
+    submissionMatchesIntent(submission, intent, priorRevisionSubmissionCount)
+  );
 }
 
 /** Pending/accepted means the submission transaction definitively landed. */
@@ -1803,7 +1923,28 @@ async function submitPreparedResult(
   saveState(ctx.stateDir, broadcastingState);
   const intent = broadcastingMarker.submission;
   try {
-    const { signature } = await ctx.client.submitTaskResult(
+    let assertAuthorized: (() => void) | undefined;
+    if (ctx.clusterTime || ctx.executorIdentity || ctx.config.executor.includes("{jobDeadline}")) {
+      const live = await readClaim(ctx,agent,task);
+      const terms = await readTask(ctx,task);
+      if (!ctx.clusterTime || !live || !terms) throw new Error("The claim clock is unavailable.");
+      const end = await chainDeadline(ctx.clusterTime,ctx.config.executorTimeoutMs,terms.deadline,live.expiresAt);
+      const generation = ctx.admissionGeneration?.();
+      const [account] = await findClaimPda({task,bidder:agent.agentPda});
+      if (ctx.modelSpendDir && ctx.executorIdentity?.() === "core") {
+        const dir=join(ctx.modelSpendDir,ctx.signer.address+"-"+account);
+        if (isReleasedClaimRound(dir) && !existsSync(join(dir,"admission")) &&
+            await ctx.roomWork?.verifySavedOutput?.(task,account,intent.resultHashHex)) pinClaim(dir,"core",0);
+      }
+      assertAuthorized = () => {
+        // A completed delivery drains after the seller turns off new claims.
+        if (ctx.executorIdentity && ctx.modelSpendDir) requireClaimExecutor(join(ctx.modelSpendDir,ctx.signer.address+"-"+account),ctx.executorIdentity(),false,ctx.executorProgram?.());
+        if (monotonicMs() >= end || ctx.admissionGeneration?.() !== generation) throw new Error("The claim admission changed.");
+      };
+    }
+    assertAuthorized?.();
+    const signature = await sendClaimOperation(ctx, agent.agentPda, task,
+      `submit-${broadcastingMarker.revisionSubmissionCount ?? 0}`, intent.resultHashHex, options => ctx.client.submitTaskResult(
       {
         ...tokenInput(ctx, (broadcastingMarker.rewardValue?.mint as Address | undefined) ?? null),
         task,
@@ -1812,8 +1953,8 @@ async function submitPreparedResult(
         proofHash: hexToBytes(intent.resultHashHex),
         resultData: resultDataFromHashHex(intent.resultHashHex),
       },
-      { maxRetries: 0 },
-    );
+      options,
+    ), assertAuthorized, intent.transactionSignature);
     const record = commitSubmission(ctx, task, intent, { signature });
     return { status: "submitted", task, record };
   } catch (error) {
@@ -1942,8 +2083,18 @@ async function continueExecutedResult(
   return submitPreparedResult(ctx, agent, task, intent);
 }
 
+function revisionAdmission(ctx: WorkerContext, marker: NonNullable<ReturnType<typeof loadState>["openClaim"]>, hash?:string) {
+  return JSON.stringify([hash,marker.revisionSubmissionCount,marker.modelBudget,ctx.admissionGeneration?.(),ctx.executorIdentity?.()]);
+}
+
 /** Execute once, persist stdout immediately, then upload/submit from the WAL. */
-async function executeAndSubmit(
+async function executeAndSubmit(...args: Parameters<typeof runAndSaveResult>): Promise<ProcessOutcome> {
+  const checkpoint = args[0].beginPaidExecution?.(args[2]);
+  try { return await runAndSaveResult(...args); }
+  finally { checkpoint?.(); }
+}
+
+async function runAndSaveResult(
   ctx: WorkerContext,
   agent: WorkerAgent,
   task: Address,
@@ -1952,6 +2103,8 @@ async function executeAndSubmit(
   verified: VerifiedJobSpec,
   reviewInputs?: ReviewInputFile[],
   serviceMetadata?: Uint8Array | null,
+  revisionHash?: string,
+  reviewAttachments = 0,
 ): Promise<ProcessOutcome> {
   // Retain what the seller agreed to before running the work. This survives
   // submission, settlement, and removal of the public job-spec account.
@@ -1966,6 +2119,8 @@ async function executeAndSubmit(
   const binding = { task, seller: agent.agentPda, deadline: decodedTask.deadline, spec: payload, privateInputs, listingMetadata: serviceMetadata ?? null,
     listing: (evidenceState.openClaim?.listing as Address | undefined) ?? null };
   let stdout: Buffer;
+  let watch: ReturnType<typeof setInterval> | undefined;
+  let activeModelRound: { directory: string; round: number } | undefined;
   try {
     // A queued recovery tick can drain after shutdown. Cancellation must not
     // turn an already-spent reservation into an additional failed attempt.
@@ -1973,6 +2128,49 @@ async function executeAndSubmit(
       throw new ExecutorError("executor was stopped before it started", {
         exitCode: null, signal: null, reason: "aborted",
       });
+    }
+    const [claimAddress] = await findClaimPda({task, bidder:agent.agentPda});
+    const currentExecutor = ctx.executorIdentity?.();
+    const liveClaim = await readClaim(ctx,agent,task);
+    if (!liveClaim) throw new Error("The worker could not verify its claim.");
+    const cutoff = await chainDeadline(ctx.clusterTime ?? (()=>claimChainTime(ctx.readAccount)),
+      ctx.config.executorTimeoutMs,decodedTask.deadline,liveClaim.expiresAt);
+    const expired = new AbortController();
+    const running = ctx.signal ? AbortSignal.any([ctx.signal,expired.signal]) : expired.signal;
+    const expireIfDue = () => {
+      if (monotonicMs() >= cutoff) expired.abort(new DOMException("The claim expired.", "TimeoutError"));
+    };
+    const checkTime = () => { expireIfDue(); running.throwIfAborted(); };
+    watch = setInterval(expireIfDue, 100);
+    let justReserved: number | undefined;
+    let executionGuard: () => void = checkTime;
+    let checkCompleted: () => void = checkTime;
+    if (currentExecutor && ctx.modelSpendDir) {
+      const ledger = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
+      const checkPin = () => requireClaimExecutor(ledger, ctx.executorIdentity!(), privateInputs,ctx.executorProgram?.());
+      try {
+        checkPin();
+        const marker = evidenceState.openClaim;
+        if (ctx.roundCapacity && (marker?.modelBudget?.remainingCents ?? 0) > 0) {
+          const capacity = ctx.roundCapacity(brief.acceptance);
+          if (capacity) requireRoundCapacity(join(ctx.modelSpendDir!, ctx.signer.address + "-" + claimAddress), capacity);
+        }
+        const deadlineMs = cutoff;
+        const ready = await ctx.checkExecutionReady?.({task,creator:decodedTask.creator,privateInputs,claimCounts:()=>claimModelCounts(ledger,justReserved),
+          requiredCapabilities:decodedTask.requiredCapabilities,acceptance:brief.acceptance,listingMetadata:serviceMetadata ?? null,
+          ...(binding.listing && {listing:binding.listing}),reviewFiles:reviewInputs?.length ?? 0,
+          revision:!!revisionHash,reviewAttachments,extraRoomFeatures:requiresExtraRoom(decodedTask,payload),
+          ...(marker?.modelBudget?.remainingCents && {firstRoundCents:marker.modelBudget.remainingCents}),
+          promptBytes:Buffer.byteLength(JSON.stringify(prompt)),deadlineMs,...(ctx.signal && {signal:ctx.signal})});
+        // Turning off discovery lets an admitted job finish on its original program.
+        checkCompleted = () => { checkTime(); checkPin(); };
+        executionGuard = () => { checkCompleted(); if (ready) ready(); };
+      } catch (error) {
+        ctx.log({event:"task.execution-not-ready",task,reason:formatDiagnosticError(error)});
+        if (evidenceState.openClaim?.revisionSubmissionCount && error instanceof Error && ["ExecutorBudgetError","ExecutorCapabilityError"].includes(error.name))
+          (ctx.revisionRefusals ??= new Map()).set(task,revisionAdmission(ctx,evidenceState.openClaim,revisionHash));
+        return {status:"held",task};
+      }
     }
     const questions = await ctx.roomWork?.questions?.(binding);
     if (questions && await waitForRoomAnswer(ctx.stateDir, task, questions)) return { status: "held", task };
@@ -1983,11 +2181,39 @@ async function executeAndSubmit(
       // No new executor or model authorization. The host joins the original run.
       if (!evidenceState.openClaim?.modelBudget || evidenceState.openClaim.modelBudget.remainingCents !== 0)
         throw new Error("There is no previously reserved room run to resume.");
-      const result = await turn.resume();
+      let until: number | undefined;
+      if (ctx.config.executor[2] === "job" || ctx.config.executor.includes("{jobDeadline}")) {
+        const claim = await readClaim(ctx,agent,task);
+        if (!claim || !ctx.clusterTime) throw new Error("The claim clock is unavailable.");
+        until = await chainDeadline(ctx.clusterTime,ctx.config.executorTimeoutMs,decodedTask.deadline,claim.expiresAt);
+      }
+      if (privateInputs && ctx.modelSpendDir && currentExecutor === "core") {
+        // Every supported legacy private room used Core. Restore only its saved run.
+        const dir = join(ctx.modelSpendDir,ctx.signer.address+"-"+claimAddress);
+        if (!existsSync(join(dir,"admission"))) {
+          enrollClaimBudget(ctx.modelSpendDir,ctx.signer.address,claimAddress);
+          pinClaim(dir,"core",0);
+        }
+      }
+      executionGuard?.();
+      const round = ctx.modelSpendDir && join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress,
+        String(evidenceState.openClaim.revisionSubmissionCount ?? 0));
+      const result = await turn.resume(Math.min(until ?? cutoff,cutoff),running,round);
+      checkTime();
       if (result.state === "parked") return { status: "held", task };
       stdout = result.stdout;
     } else {
+      let claimExpires: bigint | undefined;
+      let claimRound: string | undefined;
+      if (ctx.executorForTask && ctx.config.executor.some(part => part === "{jobExpires}" || part === "{jobDeadline}")) {
+        const liveClaim = await readClaim(ctx, agent, task);
+        if (!liveClaim) throw new Error("The wallet could not confirm this worker's claim expiry.");
+        claimExpires = liveClaim.expiresAt;
+      }
       let reservedCents: number | undefined;
+      /** This run continues a round that already ran (`resumableClaimRound`): no new reservation. */
+      let resumeRound = false;
+      let commitRound: (() => void) | undefined;
       /** The whole job's model budget, of which this run holds `reservedCents` (the rest waits for revisions). */
       let budgetTotalCents: number | undefined;
       if (ctx.modelBudgetForTask !== undefined) {
@@ -1997,30 +2223,57 @@ async function executeAndSubmit(
         // Legacy/incomplete attempts have unknown spend. Never replenish them.
         reservedCents = marker.modelBudget?.remainingCents ?? 0;
         budgetTotalCents = marker.modelBudget?.totalCents;
+        const round = marker.revisionSubmissionCount ?? 0;
+        // A try that failed with its spend written down (a Core room round: what Core spent, or that it
+        // sent no model call) is tried again on the same reservation, never on a new one.
+        if (reservedCents <= 0 && ctx.modelSpendDir) {
+          const again = resumableClaimRound(join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress), round);
+          if (again !== null) { reservedCents = again; resumeRound = true; }
+        }
         if (reservedCents <= 0) throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
         if (ctx.modelSpendDir) {
-          const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
-          spendClaimRound(ctx.modelSpendDir, ctx.signer.address, claim, marker.revisionSubmissionCount ?? 0);
+          const directory = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
+          activeModelRound = { directory, round };
+          claimRound = join(directory, String(round));
         }
-        marker.modelBudget = { ...marker.modelBudget!, remainingCents: 0 };
-        // Reserve before starting the host. Without an authenticated usage receipt,
-        // success, failure, timeout and interruption all consume the reservation.
-        saveState(ctx.stateDir, state);
+        let committed = false;
+        commitRound = () => {
+          if (committed) return;
+          executionGuard?.();
+          ctx.signal?.throwIfAborted();
+          if (ctx.modelSpendDir && !resumeRound) {
+            spendClaimRound(ctx.modelSpendDir,ctx.signer.address,claimAddress,round,reservedCents,ctx.roundCapacity?.(brief.acceptance));
+            justReserved = round;
+          }
+          marker.modelBudget = { ...marker.modelBudget!, remainingCents:0 };
+          saveState(ctx.stateDir,state);
+          committed = true;
+        };
       }
       const execute = reviewInputs === undefined ? runExecutor : ctx.reviewRoom?.execute;
       if (!execute) throw new Error("This revision needs an isolated job room.");
       const executeTurn = turn?.state === "ready" ? turn.execute : execute;
+      if (!ctx.reserveAtLaunch) commitRound?.();
+      const argv = ctx.executorForTask === undefined ? ctx.config.executor : await ctx.executorForTask(decodedTask, task, reservedCents, (evidenceState.openClaim?.listing as Address | undefined) ?? null, serviceMetadata, brief.request, brief.acceptance, budgetTotalCents, claimExpires, claimRound, commitRound, undefined, resumeRound);
+      commitRound?.();
+      executionGuard();
       const result = await executeTurn({
-        argv: ctx.executorForTask === undefined ? ctx.config.executor : await ctx.executorForTask(decodedTask, task, reservedCents, (evidenceState.openClaim?.listing as Address | undefined) ?? null, serviceMetadata, brief.request, brief.acceptance, budgetTotalCents),
+        argv,
         prompt,
         ...(reviewInputs?.length ? { reviewInputs } : {}),
-        timeoutMs: ctx.config.executorTimeoutMs,
+        timeoutMs: Math.max(1,cutoff-monotonicMs()),
         envAllowlist: ctx.config.executorEnvAllowlist,
         unsafeInheritProcessContext: ctx.config.executorMode === "unsafe",
-        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        signal: running,
       });
+      checkTime();
       if ("state" in result && result.state === "parked") return { status: "held", task };
       stdout = result.stdout;
+    }
+    checkCompleted();
+    if (revisionHash) {
+      await ctx.checkTextRevision?.({output:stdout});
+      checkCompleted();
     }
     // B binds the v2 pointer to the claim generation; v1 remains for earlier rooms.
     if (privateInputs && (stdout.length !== "agenc.private-output.v1:".length + 64 || !/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(stdout.toString("utf8"))))
@@ -2039,9 +2292,17 @@ async function executeAndSubmit(
       await giveUpForSellerSetup(ctx, agent, task, decodedTask);
       return { status: "execution-failed", task, reason };
     }
-    noteJobFailure(ctx, task, reason, { rewardAmount: decodedTask.rewardAmount, ranWork: true });
+    const noCallFits = error instanceof ExecutorError && error.detail.reason === "exit" &&
+      error.detail.exitCode === MODEL_ALLOWANCE_EXHAUSTED_EXIT && activeModelRound !== undefined &&
+      resumableClaimRound(activeModelRound.directory, activeModelRound.round) !== null;
+    // A reduced-ceiling refusal uses the ordinary retry and reservation checks.
+    noteJobFailure(ctx, task, reason, {
+      rewardAmount: decodedTask.rewardAmount,
+      ranWork: true,
+      ...(noCallFits && { noRetry: true }),
+    });
     return { status: "execution-failed", task, reason };
-  }
+  } finally { clearInterval(watch); }
 
   const resultBytes = new Uint8Array(stdout);
   const execution: ExecutionIntent = {
@@ -2099,6 +2360,9 @@ async function listingMetadataForTask(
   return verified.content;
 }
 
+/** A priced room (a connected agent's) whose login or image is not ready: no job can start in it. */
+export const LOCAL_ROOM_NOT_READY = "The selected room needs its login or image.";
+
 /**
  * Attempt ONE candidate end-to-end: re-read + re-filter → verify job spec →
  * claim → execute → submit. Job-spec/claim failures are per-candidate (the
@@ -2106,17 +2370,58 @@ async function listingMetadataForTask(
  * claim ends the tick (the worker holds that claim until resolved).
  * options.signal stops fresh claims without aborting a job already claimed.
  */
+export function cachedJobRefusal(ctx:WorkerContext,task:Address,chosen:boolean,hint?:string) {
+  const key = task+(chosen ? "/chosen" : "/automatic");
+  const prior = ctx.refusals?.get(key);
+  if (!prior) return undefined;
+  const observed = ctx.candidateHashes?.get(task) ?? hint;
+  if (prior.generation === (ctx.admissionGeneration?.() ?? "configured") &&
+      (!observed || observed === prior.hash || (observed === prior.snapshot && (ctx.candidateScan ?? 0) === prior.scan)) &&
+      (prior.retryAt === undefined || monotonicMs() < prior.retryAt) && prior.unchanged()) {
+    if (prior.expires !== undefined && monotonicMs() >= prior.expires)
+      return {status:"skipped" as const,task,reason:"The job deadline passed."};
+    return {status:"skipped" as const,task,reason:prior.reason,retryable:true,room:true as const};
+  }
+  ctx.refusals!.delete(key);
+  return undefined;
+}
+
+interface CandidateOptions {
+  signal?: AbortSignal;
+  inspect?: (facts: VerifiedCandidate) => void;
+  reachedChosenTransport?: () => boolean;
+  authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void | (() => void)>;
+}
+
 export async function processCandidate(
   ctx: WorkerContext,
   agent: WorkerAgent,
   candidate: ClaimCandidate,
-  options: {
-    signal?: AbortSignal;
-    inspect?: (facts: VerifiedCandidate) => void;
-    authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void>;
-  } = {},
+  options: CandidateOptions = {},
 ): Promise<ProcessOutcome> {
+  let checkpoint: (() => void) | undefined;
+  const beforeClaim = () => { if (!options.authorizeChosen) checkpoint = ctx.beginPaidExecution?.(); };
+  try { return await processAdmittedCandidate(ctx, agent, candidate, options, beforeClaim); }
+  finally { checkpoint?.(); }
+}
+
+async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, candidate: ClaimCandidate,
+  options: CandidateOptions, beforeClaim: () => void): Promise<ProcessOutcome> {
   const task = candidate.task;
+  const generation = ctx.admissionGeneration?.() ?? "configured";
+  if (ctx.localExecutorReady?.() === false)
+    return {status:"skipped", task, reason:LOCAL_ROOM_NOT_READY, retryable:true, room:true};
+  const refused = ctx.refusals ??= new Map();
+  const chosen = !!(options.authorizeChosen || options.inspect);
+  const scan = ctx.candidateScan ?? 0;
+  const observedHash = ctx.candidateHashes?.get(task) ?? candidate.jobSpecHash;
+  const cached = cachedJobRefusal(ctx,task,chosen,observedHash);
+  if (cached) return cached;
+  const [claimAddress] = await findClaimPda({task, bidder:agent.agentPda});
+  const journal = claimSignatureJournal(ctx.modelSpendDir ?? ctx.stateDir, ctx.signer.address, task, claimAddress);
+  const executor = ctx.executorIdentity?.();
+  const program = ctx.executorProgram?.();
+  if (journal.exists() && !options.inspect && !options.authorizeChosen) return {status:"skipped",task,reason:"A previous signature needs reconciliation."};
   const state = loadState(ctx.stateDir);
   const verdict = passesLocalFilters(ctx, state, candidate);
   if (!verdict.ok) {
@@ -2125,7 +2430,6 @@ export async function processCandidate(
   }
 
   const decodedTask = await readTask(ctx, task);
-  const chosen = options.authorizeChosen !== undefined || options.inspect !== undefined;
   if (decodedTask === null || (chosen
     ? !isTaskStateDirectlyClaimable(decodedTask, BigInt(await clusterNowSeconds(ctx)))
     : decodedTask.status !== TaskStatus.Open)) {
@@ -2168,6 +2472,9 @@ export async function processCandidate(
   if (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)) {
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
+  // submit_task_result requires the manual-validation sentinel for every task type, so an automatic claim of any other task could not be submitted.
+  if (!chosen && !hireBinding.isHire && !MANUAL_VALIDATION_SENTINEL.every((byte,i)=>decodedTask.constraintHash[i]===byte))
+    return {status:"skipped",task,reason:"Automatic work requires buyer review."};
   if (!chosen && !hireBinding.isHire && ctx.chooseOpenJobs?.()) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
@@ -2235,18 +2542,16 @@ export async function processCandidate(
 
   const verifiedSpec = JSON.parse(new TextDecoder().decode(verified.content));
   const privateInputs = needsPrivateRoom(verifiedSpec);
-  if (privateInputs && !ctx.roomWork) return { status: "skipped", task, reason: "A verified private room is required." };
-  try {
+  const admitExchange = async () => {
+    if (privateInputs && !ctx.roomWork) throw new ExecutorCapabilityError("A verified private room is required.");
     // The production guest dedicates its read-only inbox to the verified
     // private manifest. A scripted bundle needs that inbox for its own assets.
     if (privateInputs && listingMetadata &&
         JSON.parse(new TextDecoder().decode(listingMetadata)).custom?.listingMetadata?.fulfilment?.servicePin)
-      return { status: "skipped", task, reason: "This service cannot combine a pinned script and private attachments." };
+      throw new ExecutorCapabilityError("This service cannot combine a pinned script and private attachments.");
     await ctx.roomWork?.admit({ task, seller: agent.agentPda, deadline: decodedTask.deadline,
       listing: hireBinding.listing, spec: verifiedSpec, privateInputs, listingMetadata });
-  } catch {
-    return { status: "skipped", task, reason: "The room cannot fulfil the verified job terms.", retryable: true };
-  }
+  };
   let tokenTerms;
   try {
     tokenTerms = await workerTerms(ctx, task, decodedTask);
@@ -2260,7 +2565,8 @@ export async function processCandidate(
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
 
-  if (ctx.dryRun) {
+  if (ctx.dryRun && !options.inspect && !ctx.checkExecutionReady && !ctx.clusterTime) {
+    try { await admitExchange(); } catch (error) { return {status:"skipped",task,reason:formatDiagnosticError(error)}; }
     ctx.log({
       event: "task.would-claim",
       task,
@@ -2282,17 +2588,104 @@ export async function processCandidate(
   // A depleted recurring worker can still reconcile and submit an already
   // landed claim, but cannot begin another lifecycle it cannot fund through
   // submission.
+  let assertAdmission: () => void;
+  let admissionsClosed = false;
+  let budget: number | undefined;
+  let expires: number | undefined;
+  let priced = false;
+  // Set while the host's room check runs: what it throws is the room's refusal of this job, not a failed read.
+  let roomCheck = false;
+  const acceptance = parseJobBrief(verifiedSpec).acceptance;
+  const correct = !!(chosen && ctx.reviewRoom && ctx.modelSpendDir && ctx.chosenCorrectionFits?.(acceptance) !== false);
   try {
-    await ctx.checkExecutionReady?.({
-      task,
+    const reserveRevisions = ctx.reserveRevisionBudget === true && decodedTask.taskType === TaskType.Exclusive;
+    const rounds = (total: number) => admissionRounds(total, reserveRevisions, correct);
+    let deadlineMs: number | undefined;
+    let loginThroughMs: number | undefined;
+    if (ctx.expiringExecutorLogin?.() && !ctx.clusterTime) throw new ExecutorCapabilityError("The login needs a verified chain clock.");
+    if (ctx.clusterTime || ctx.config.executor.includes("{jobDeadline}")) {
+      if (!ctx.clusterTime) throw new Error("The chain clock is unavailable.");
+      let timeout = ctx.config.executorTimeoutMs;
+      if (decodedTask.deadline === 0n) {
+        const [pda] = await findProtocolConfigPda();
+        const data = await ctx.readAccount(pda);
+        if (!data) throw new Error("The claim duration is unavailable.");
+        const duration = getProtocolConfigDecoder().decode(data).maxClaimDuration;
+        if (duration <= 0n) throw new Error("The claim duration is unavailable.");
+        timeout = Math.min(timeout, Number(duration) * 1000);
+      }
+      const start=monotonicMs(), chainNow=await ctx.clusterTime();
+      deadlineMs=deadlineFromChain(start,chainNow,timeout,decodedTask.deadline);
+      if (ctx.expiringExecutorLogin?.()) {
+        // The chain may extend a reviewed claim while it awaits the buyer. A finite bearer cannot cover it.
+        if (reserveRevisions && !decodedTask.constraintHash.every(byte => byte === 0))
+          throw new ExecutorCapabilityError("This login cannot cover the buyer's revision window.");
+        if (decodedTask.deadline <= 0n) throw new ExecutorCapabilityError("This login needs a fixed job deadline.");
+        const end = Number(decodedTask.deadline);
+        loginThroughMs = Math.max(end * 1000, Date.now() + (end - chainNow) * 1000);
+        if (!Number.isSafeInteger(loginThroughMs)) throw new ExecutorCapabilityError("The job has no verified login window.");
+      }
+      if (decodedTask.deadline > 0n) expires=start+1000*(Number(decodedTask.deadline)-chainNow)-999;
+    }
+    const requirements = {
+      task, creator: decodedTask.creator, privateInputs, listingMetadata, requiredCapabilities: decodedTask.requiredCapabilities,
+      extraRoomFeatures:requiresExtraRoom(decodedTask,verifiedSpec),
+      acceptance, ...(loginThroughMs !== undefined && {loginThroughMs}), promptBytes: Buffer.byteLength(JSON.stringify(prompt)),
+      ...(deadlineMs !== undefined && {deadlineMs}),
       ...(hireBinding.listing && { listing: hireBinding.listing }),
       ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
-    });
-    if (ctx.signal?.aborted) throw new Error("Worker is stopping.");
+    };
+    if (ctx.modelBudgetCeiling && ctx.checkExecutionReady) {
+      budget = ctx.modelBudgetCeiling(decodedTask, listingMetadata);
+      roomCheck = true;
+      await ctx.checkExecutionReady({...requirements, preview:true, policyOnly:true, ...(budget !== undefined && rounds(budget))});
+      roomCheck = false;
+    }
+    budget = undefined;
+    priced = true;
+    budget = await ctx.modelBudgetForTask?.(decodedTask, task, listingMetadata);
+    if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0))
+      throw Object.assign(new Error("This job has no valid model budget."),{name:"ExecutorBudgetError"});
+    roomCheck = true;
+    const guard = await ctx.checkExecutionReady?.({...requirements, preview:ctx.dryRun === true,
+      ...(budget !== undefined && rounds(budget))});
+    roomCheck = false;
+    // The budget was priced at this rate: signing at another one is a different offer.
+    const pricedGeneration = budget !== undefined ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) : undefined;
+    assertAdmission = () => {
+      try { ctx.assertNewClaimsOpen?.(); }
+      catch (error) { admissionsClosed = true; throw error; }
+      options.signal?.throwIfAborted();
+      ctx.signal?.throwIfAborted();
+      if ((ctx.admissionGeneration?.() ?? "configured") !== generation ||
+          (deadlineMs !== undefined && monotonicMs() >= deadlineMs) ||
+          (options.authorizeChosen && ctx.chosenRoomCurrent?.() === false) ||
+          (!hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) ||
+          (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)))
+        throw new Error("The claim admission changed.");
+      // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
+      if (pricedGeneration !== undefined && ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) !== pricedGeneration)
+        throw new Error("The claim admission changed: the price its budget was set at moved.");
+      if (guard) guard();
+    };
+    await admitExchange();
+    if (ctx.dryRun) return {status:"dry-run",task};
+    await ctx.executorForTask?.(decodedTask, task, undefined, hireBinding.listing, listingMetadata);
   } catch (error) {
     const reason = formatDiagnosticError(error);
+    const kept = error instanceof Error && (["ExecutorBudgetError","ExecutorCapabilityError","RoomImageError"].includes(error.name) ||
+        (error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === SELLER_SETUP_EXIT));
+    if (kept) {
+      const current = () => error.name === "ExecutorBudgetError" ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) ?? "" : "";
+      const allowance = current();
+      const quoteMs = priced && error.name === "ExecutorBudgetError" ? ctx.quoteLifetimeMs?.() : undefined;
+      refused.set(task+(chosen?"/chosen":"/automatic"),{hash:bytesToHex(new Uint8Array(verified.jobSpecHash)),snapshot:observedHash,scan,generation,reason,
+        ...(expires !== undefined && {expires}), ...(quoteMs !== undefined && {retryAt:monotonicMs()+quoteMs}),unchanged:()=>current()===allowance});
+    }
     ctx.log({ event: "task.execution-not-ready", task, reason });
-    return { status: "skipped", task, reason, retryable: true };
+    // The room refused this job (its check, its terms or its budget), as opposed to a read that failed: chosen
+    // work says so in the room's words (`inspect` and `takeOpenWork` in chosen.ts), never "could not verify".
+    return { status: "skipped", task, reason, retryable: true, ...((kept || roomCheck || error instanceof ExecutorError) && { room: true as const }) };
   }
   try {
     let topUp = 0n;
@@ -2318,20 +2711,6 @@ export async function processCandidate(
     });
     return { status: "skipped", task, reason: error.message, retryable: true };
   }
-  // A missing host spending limit must stop the claim as well as execution.
-  let budget: number | undefined;
-  try {
-    budget = await ctx.modelBudgetForTask?.(decodedTask, task, listingMetadata);
-    await ctx.executorForTask?.(decodedTask, task, undefined, hireBinding.listing, listingMetadata);
-  } catch (error) {
-    const reason = formatDiagnosticError(error);
-    ctx.log({ event: "task.execution-not-ready", task, reason });
-    return { status: "skipped", task, reason, retryable: true };
-  }
-  if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0)) {
-    throw new Error("This job has no valid model budget.");
-  }
-
   // Discovery can stop during either asynchronous funding check above.
   // Once the claim is sent, only ctx.signal may stop its execution.
   if (options.signal?.aborted || ctx.signal?.aborted) {
@@ -2340,7 +2719,11 @@ export async function processCandidate(
 
   if (options.authorizeChosen) {
     if (!ctx.checkExecutionReady || !ctx.checkChosenRoom || ctx.config.executorMode !== "sandboxed") throw new Error("The job room is unavailable.");
-    await options.authorizeChosen(facts, budget);
+    const quote = await options.authorizeChosen(facts, budget);
+    if (quote) {
+      const room = assertAdmission;
+      assertAdmission = () => { room(); quote(); };
+    }
   } else if (!hireBinding.isHire && ctx.chooseOpenJobs?.()) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
@@ -2350,6 +2733,11 @@ export async function processCandidate(
   if (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)) {
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
+  try { assertAdmission?.(); }
+  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true }; }
+  // One parent-loss checkpoint covers the first dispatch, confirmation,
+  // execution and durable submission. Recovery takes its own checkpoint.
+  beforeClaim();
   const claimStartedAt = new Date().toISOString();
   // Write-ahead marker: if the process dies anywhere after this point, startup
   // reconciles the canonical claim PDA before considering another task.
@@ -2365,7 +2753,7 @@ export async function processCandidate(
     ...(tokenTerms && { rewardValue: tokenTerms.reward }),
     phase: "claiming",
     ...(options.authorizeChosen ? { chosen: true } : {}),
-    ...(budget !== undefined ? { modelBudget: claimBudget(budget, ctx.reserveRevisionBudget === true && decodedTask.taskType === TaskType.Exclusive) } : {}),
+    ...(budget !== undefined ? { modelBudget: claimBudget(budget, ctx.reserveRevisionBudget === true && decodedTask.taskType === TaskType.Exclusive, correct) } : {}),
     ...labels,
   };
   if (budget !== undefined && ctx.modelSpendDir) {
@@ -2375,23 +2763,62 @@ export async function processCandidate(
   saveState(ctx.stateDir, claimingState);
 
   const parentTask = reboundCandidate.parentTask ?? null;
+  let reservedSignature = false, recordedSignature = false, createdPin = false;
+  let claimReceipt: { claimLastValidBlockHeight: string; claimSignedTransaction: string } | undefined;
+  let passedSendGuard = false;
+  let vetoBeforeDispatch = false;
+  const authorize = (boundary: "sign" | "send", signature?: string) => {
+    if (boundary === "send" && signature && reservedSignature && !recordedSignature) {
+      journal.signed(signature);
+      if (claimReceipt) {
+        const pending = loadState(ctx.stateDir);
+        if (pending.openClaim?.task !== task) throw new Error("The claim changed before dispatch.");
+        pending.openClaim.claimTransactionSignature = signature;
+        Object.assign(pending.openClaim, claimReceipt);
+        saveState(ctx.stateDir, pending);
+      }
+      recordedSignature = true;
+    }
+    try { assertAdmission(); }
+    catch (error) {
+      // A guard can run several times, including on a rebroadcast. Only the
+      // first veto or the transport's own dispatch record proves nothing left.
+      vetoBeforeDispatch = admissionsClosed && (!passedSendGuard || (!!signature && ctx.claimDispatched?.(signature) === false));
+      throw error;
+    }
+    if (boundary === "send") passedSendGuard = true;
+    if (boundary === "sign" && !reservedSignature) {
+      journal.reserve();
+      reservedSignature = true;
+      try {
+        if (executor && ctx.modelSpendDir) createdPin = pinClaim(join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress),executor,budget,program);
+        assertAdmission();
+      } catch (error) { journal.clearUnsigned(createdPin); reservedSignature=false; throw error; }
+    }
+  };
   try {
-    const { signature } = await ctx.client.claimTaskWithJobSpec(
-      {
-        ...tokenInput(ctx, reboundCandidate.rewardMint),
-        task,
-        worker: agent.agentPda,
-        authority: ctx.signer,
-        // Assignment is guarded by the moderation BLOCK floor for the exact
-        // content we just fetched and verified.
-        jobSpecHash: verified.jobSpecHash,
-        ...(parentTask !== null ? { parentTask } : {}),
-        ...(hireBinding.legacyListing !== null
-          ? { legacyListing: hireBinding.legacyListing }
-          : {}),
-      },
-      { maxRetries: 0 },
-    );
+    const input = {
+      ...tokenInput(ctx, reboundCandidate.rewardMint),
+      task,
+      worker: agent.agentPda,
+      authority: ctx.signer,
+      // Assignment is guarded by the moderation BLOCK floor for the exact
+      // content we just fetched and verified.
+      jobSpecHash: verified.jobSpecHash,
+      ...(parentTask !== null ? { parentTask } : {}),
+      ...(hireBinding.legacyListing !== null ? { legacyListing: hireBinding.legacyListing } : {}),
+    };
+    const sendOptions = { maxRetries: 0, assertAuthorized: authorize,
+      ...(!options.authorizeChosen && (ctx.automaticClaimOutcome || ctx.chosenOutcome) && {
+        onSigned: (tx: SignedTransaction) => {
+          claimReceipt = { claimLastValidBlockHeight: String(tx.lifetimeConstraint.lastValidBlockHeight),
+            claimSignedTransaction: getBase64EncodedWireTransaction(tx) };
+        },
+      }),
+    };
+    const { signature } = options.authorizeChosen
+      ? await ctx.client.send([assertTaskClaimGeneration(task, decodedTask), await facade.claimTaskWithJobSpec(input)], sendOptions)
+      : await ctx.client.claimTaskWithJobSpec(input, sendOptions);
     const claimedState = loadState(ctx.stateDir);
     claimedState.openClaim = {
       task: task as string,
@@ -2401,6 +2828,10 @@ export async function processCandidate(
       ...labels,
     };
     saveState(ctx.stateDir, claimedState);
+    if (executor && ctx.modelSpendDir && !reservedSignature) {
+      pinClaim(join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress),executor,budget,program);
+    }
+    if (reservedSignature || ctx.modelSpendDir) journal.confirmed(signature);
     ctx.log({ event: "task.claimed", task, signature, parentTask, ...labels });
   } catch (error) {
     const reason = redactSensitiveText(
@@ -2408,6 +2839,17 @@ export async function processCandidate(
         ? `${error.errorName ?? "AgencError"}: ${error.message}`
         : formatDiagnosticError(error),
     );
+    // The chosen wallet records its receipt before handing the transaction to
+    // the network. A veto before that point must never adopt an unrelated claim.
+    if (vetoBeforeDispatch || options.reachedChosenTransport?.() === false) {
+      if (reservedSignature) journal.clearUnsigned(createdPin);
+      const state = loadState(ctx.stateDir);
+      if (state.openClaim?.task === task) {
+        state.openClaim = null;
+        saveState(ctx.stateDir, state);
+      }
+      return { status: "claim-failed", task, reason };
+    }
     const ambiguousSignature =
       error instanceof AgencError && error.signature !== null
         ? error.signature
@@ -2419,11 +2861,14 @@ export async function processCandidate(
         saveState(ctx.stateDir, pending);
       }
     }
+    if (options.authorizeChosen && error instanceof AgencError &&
+        error.logs.some(line => line.startsWith(`Program ${lighthouse.LIGHTHOUSE} failed:`))) throw error;
     try {
       const claim = await readClaim(ctx, agent, task);
       if (claim !== null) {
         // The write landed but the transport threw before returning its
         // signature. Promote the WAL marker and continue exactly once.
+        if (reservedSignature) journal.confirmed(ambiguousSignature);
         const recoveredState = loadState(ctx.stateDir);
         recoveredState.openClaim = {
           task: task as string,
@@ -2443,7 +2888,7 @@ export async function processCandidate(
           parentTask,
         });
       } else if (loadState(ctx.stateDir).openClaim?.claimLastValidBlockHeight) {
-        // A chosen claim reached the signed send boundary. Only its receipt
+        // The claim reached the signed send boundary. Only its receipt
         // can distinguish a rejection from a delayed broadcast.
         return { status: "execution-failed", task, reason };
       } else if (
@@ -2480,7 +2925,192 @@ export async function processCandidate(
   }
 
   if (options.authorizeChosen) return { status: "held", task };
-  return executeAndSubmit(ctx, agent, task, decodedTask, prompt, verified, undefined, listingMetadata);
+  return runAndSaveResult(ctx, agent, task, decodedTask, prompt, verified, undefined, listingMetadata);
+}
+
+/** What the network says of a chosen step's one signed attempt. */
+export type ChosenSendOutcome = "landed" | "failed" | "expired" | "pending";
+
+/** A chosen job's step the owner said yes to, and its one signed attempt (0.1.23). */
+export type ChosenSend = {
+  action: "claim" | "submit" | "release";
+  /** A release that closes a claim that expired. */
+  cleanup?: true;
+  receipt: { signature: string; lastValidBlockHeight: string };
+};
+
+/**
+ * The chosen step this journal waits on, or null: a Submit or Give back whose
+ * attempt is kept in `chosenAttempt`, or a Take job whose claim was signed and
+ * handed over (its receipt on the "claiming" marker). Nothing else is offered
+ * for the job while one waits. Reads the journal only.
+ */
+export function pendingChosenSend(marker: OpenClaim | null): ChosenSend | null {
+  if (!marker?.chosen) return null;
+  const attempt = marker.chosenAttempt;
+  if (attempt) {
+    return { action: attempt.delivery ? "submit" : "release", ...(attempt.cleanup && { cleanup: true as const }),
+      receipt: { signature: attempt.signature, lastValidBlockHeight: attempt.lastValidBlockHeight } };
+  }
+  if (marker.phase === "claiming" && marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
+    return { action: "claim", receipt: { signature: marker.claimTransactionSignature, lastValidBlockHeight: marker.claimLastValidBlockHeight } };
+  }
+  return null;
+}
+
+/**
+ * Whether the buyer already accepted this Submit's delivery (review of 0.1.24).
+ * Acceptance closes the claim and the delivery's accounts, and a status read
+ * past the blockhash can say nothing of the send. A single-worker job still
+ * tells it: completed on this claim (its claim generation) with this
+ * delivery's result. A contest or a collaborative job never says whose
+ * delivery it took, so nothing is inferred there. Null when the job cannot be
+ * read: no evidence.
+ */
+async function acceptedDelivery(
+  ctx: WorkerContext,
+  task: Address,
+  receipt: NonNullable<OpenClaim["chosenAttempt"]>,
+): Promise<boolean | null> {
+  if (receipt.delivery === undefined || receipt.claimGeneration === undefined) return false;
+  try {
+    const read = await readTaskAccount(ctx, task);
+    return read.kind === "task" && read.task.taskType === TaskType.Exclusive && read.task.maxWorkers === 1 &&
+      read.task.status === TaskStatus.Completed && taskClaimGeneration(read.task) === receipt.claimGeneration &&
+      Buffer.from(read.task.result).equals(Buffer.from(resultDataFromHashHex(receipt.delivery.resultHashHex)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A chosen Submit or Give back's one signed attempt, settled from what the
+ * network says of it, as reconciliation always has: landed is recorded as a
+ * confirmed send is (the delivery, or the job given back), failed or expired
+ * clears the attempt so the step can be offered again, and pending keeps it.
+ * A delivery the chain holds landed, whatever a status read missed or could
+ * not read. A Give back is settled from its status only: a claim that is not
+ * seen can be one a lagging read misses (review of 0.1.24). `confirmed`: the
+ * signature the network just confirmed for this send, landed with no second
+ * read (review of 0.1.24). Never signs.
+ */
+async function settleChosenAttempt(
+  ctx: WorkerContext,
+  state: WorkerState,
+  marker: OpenClaim,
+  decodedTask: Task | null,
+  submission: OnChainSubmission | null,
+  confirmed?: string,
+): Promise<{ outcome: ChosenSendOutcome; result: ProcessOutcome | null }> {
+  const task = marker.task as Address;
+  const receipt = marker.chosenAttempt!;
+  // A status that cannot be read (a 429) is no answer, and what the step changed on chain still is (review of 0.1.24).
+  let outcome: Awaited<ReturnType<NonNullable<WorkerContext["chosenOutcome"]>>> | undefined;
+  if (confirmed === receipt.signature) outcome = "landed";
+  else try { outcome = await ctx.chosenOutcome?.(receipt); } catch { outcome = undefined; }
+  // Also while its status still says pending or cannot be read, and for a delivery the buyer already sent back for
+  // changes (review of 0.1.24).
+  if (outcome !== "landed" && outcome !== "failed" && receipt.delivery && submission !== null &&
+      isMatchingDeliveredSubmission(submission.account, receipt.delivery, marker.revisionSubmissionCount)) outcome = "landed";
+  // Before an expiry clears a Submit and its delivery: one the buyer already accepted landed, and its payout is
+  // tracked; a read that fails keeps it pending (review of 0.1.24).
+  if (outcome === "expired" && receipt.delivery) {
+    const accepted = await acceptedDelivery(ctx, task, receipt);
+    if (accepted !== false) outcome = accepted ? "landed" : "pending";
+  }
+  if (!outcome || outcome === "pending") return { outcome: "pending", result: { status: "held", task } };
+  if (outcome === "landed") {
+    if (receipt.delivery) {
+      const record = commitSubmission(ctx, task, receipt.delivery, { signature: receipt.signature });
+      return { outcome, result: { status: "submitted", task, record } };
+    }
+    giveUpJob(ctx, state, marker, { cause: receipt.cleanup ? "expired" : "released",
+      reason: receipt.cleanup ? "The owner closed the expired claim." : "The worker gave the job back.", claimReleased: true,
+      ...(decodedTask && { rewardAmount: decodedTask.rewardAmount.toString() }) });
+    ctx.log({ event: "claim.released", task, how: receipt.cleanup ? "expired" : "released", signature: receipt.signature });
+    return { outcome, result: null };
+  }
+  delete marker.chosenAttempt;
+  saveState(ctx.stateDir, state);
+  ctx.log({ event: "chosen.attempt-ended", task, action: receipt.delivery ? "submit" : "release",
+    ...(receipt.cleanup && { cleanup: true }), outcome, signature: receipt.signature });
+  return { outcome, result: { status: "held", task } };
+}
+
+/**
+ * A claim signed and handed over with its block height, settled the same
+ * way. Its claim on chain is a landed claim: the job is held as a confirmed
+ * claim leaves it, for the room to start. Failed or expired with no claim on
+ * chain clears the marker: the job was never taken. Otherwise it waits.
+ * Never signs and never starts the room.
+ */
+async function settleClaimAttempt(
+  ctx: WorkerContext,
+  agent: WorkerAgent,
+  state: WorkerState,
+  marker: OpenClaim,
+  claim: TaskClaim | null,
+): Promise<ChosenSendOutcome> {
+  const task = marker.task as Address;
+  if (claim !== null) {
+    if (ctx.modelSpendDir) {
+      const [account] = await findClaimPda({ task, bidder: agent.agentPda });
+      claimSignatureJournal(ctx.modelSpendDir, ctx.signer.address, task, account).confirmed(marker.claimTransactionSignature);
+    }
+    state.openClaim = { ...marker, phase: "claimed" };
+    saveState(ctx.stateDir, state);
+    ctx.log({ event: "task.claimed", task, signature: marker.claimTransactionSignature ?? null,
+      ...(marker.title !== undefined && { title: marker.title }), ...(marker.listing !== undefined && { listing: marker.listing }) });
+    return "landed";
+  }
+  const signature = marker.claimTransactionSignature!;
+  const height = marker.claimLastValidBlockHeight;
+  const outcome = marker.chosen
+    ? height && await ctx.chosenOutcome?.({ signature, lastValidBlockHeight: height })
+    : await ctx.automaticClaimOutcome?.({ signature, ...(height && { lastValidBlockHeight: height }),
+        ...(marker.claimSignedTransaction && { signedTransaction: marker.claimSignedTransaction }) });
+  if (!outcome || outcome === "pending" || outcome === "landed") return "pending";
+  // It can never land, so the job may be taken again: its signature reservation goes (0.1.23). A journal that cannot
+  // be read keeps it, as before: the marker is cleared all the same.
+  const [account] = await findClaimPda({ task, bidder: agent.agentPda });
+  try {
+    claimSignatureJournal(ctx.modelSpendDir ?? ctx.stateDir, ctx.signer.address, task, account).clearNeverLanded(marker.claimTransactionSignature!);
+  } catch (error) {
+    ctx.log({ event: "chosen.claim-journal-kept", task, reason: formatDiagnosticError(error) });
+  }
+  state.openClaim = null;
+  saveState(ctx.stateDir, state);
+  ctx.log({ event: marker.chosen ? "chosen.attempt-ended" : "task.claim-failed", task, action: "claim", outcome, signature: marker.claimTransactionSignature });
+  return outcome;
+}
+
+/**
+ * What became of a chosen step whose send ended without an answer (0.1.23:
+ * on mainnet a Submit expired unconfirmed, and nothing said so). Settles its
+ * one signed attempt as reconciliation does (see `settleChosenAttempt` and
+ * `settleChosenClaim`) and says how: "landed" (applied as a confirmed send),
+ * "expired" (known not landed: its blockhash expired and the signature is not
+ * on chain) or "failed" (refused on chain), both cleared so the step can be
+ * offered again, or "pending" (kept: it can still land). Null when no chosen
+ * step waits. Never signs, never sends again and never starts the room.
+ */
+export async function settleChosenSend(
+  ctx: WorkerContext,
+  agent: WorkerAgent,
+): Promise<(Omit<ChosenSend, "receipt"> & { outcome: ChosenSendOutcome }) | null> {
+  const state = loadState(ctx.stateDir);
+  const marker = state.openClaim;
+  const send = pendingChosenSend(marker);
+  if (send === null || marker === null) return null;
+  const task = marker.task as Address;
+  const step = { action: send.action, ...(send.cleanup && { cleanup: true as const }) };
+  if (send.action === "claim") {
+    return { ...step, outcome: await settleClaimAttempt(ctx, agent, state, marker, await readClaim(ctx, agent, task)) };
+  }
+  // A read that fails is no evidence, and the status is still read (review of 0.1.24: a 429 here ended the check).
+  const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
+    readSubmission(ctx, agent, task).catch(() => null)]);
+  return { ...step, outcome: (await settleChosenAttempt(ctx, state, marker, decodedTask, submission)).outcome };
 }
 
 /**
@@ -2491,6 +3121,8 @@ export async function processCandidate(
 export async function resumeOpenClaim(
   ctx: WorkerContext,
   agent: WorkerAgent,
+  /** The signature of a chosen step the network just confirmed (see `settleChosenAttempt`). */
+  confirmed?: string,
 ): Promise<ProcessOutcome | null> {
   const state = loadState(ctx.stateDir);
   if (state.openClaim === null) {
@@ -2512,32 +3144,24 @@ export async function resumeOpenClaim(
   }
   let marker = state.openClaim;
   const task = marker.task as Address;
+  // The shipped signature-only journal is already durable. Promote it before doing any work,
+  // so a wallet handing over can fence this transition just like a newly discovered job.
+  if (isSignatureOnlyAutomaticClaim(marker)) {
+    const outcome = await settleClaimAttempt(ctx, agent, state, marker, await readClaim(ctx, agent, task));
+    return outcome === "failed" || outcome === "expired" ? null : { status: "held", task };
+  }
+  // A chosen action gets exactly one signed attempt. Reconciliation never signs. A read that fails is no evidence,
+  // and its status is still read (review of 0.1.24: restart's reads could end it first).
+  if (marker.chosen && marker.chosenAttempt) {
+    const [decodedTask, submission] = await Promise.all([readTask(ctx, task).catch(() => null),
+      readSubmission(ctx, agent, task).catch(() => null)]);
+    return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
+  }
   const [claim, decodedTask, submission] = await Promise.all([
     readClaim(ctx, agent, task),
     readTask(ctx, task),
     readSubmission(ctx, agent, task),
   ]);
-
-  // A chosen action gets exactly one signed attempt. Reconciliation never signs.
-  if (marker.chosen && marker.chosenAttempt) {
-    const receipt = marker.chosenAttempt;
-    const outcome = await ctx.chosenOutcome?.(receipt);
-    if (!outcome || outcome === "pending") return { status: "held", task };
-    if (outcome === "landed") {
-      if (receipt.delivery) {
-        const record = commitSubmission(ctx, task, receipt.delivery, { signature: receipt.signature });
-        return { status: "submitted", task, record };
-      }
-      giveUpJob(ctx, state, marker, { cause: receipt.cleanup ? "expired" : "released",
-        reason: receipt.cleanup ? "The owner closed the expired claim." : "The worker gave the job back.", claimReleased: true,
-        ...(decodedTask && { rewardAmount: decodedTask.rewardAmount.toString() }) });
-      ctx.log({ event: "claim.released", task, how: receipt.cleanup ? "expired" : "released", signature: receipt.signature });
-      return null;
-    }
-    delete marker.chosenAttempt;
-    saveState(ctx.stateDir, state);
-    return { status: "held", task };
-  }
 
   if (marker.chosen && marker.releaseRequestedAt && !ctx.dryRun) {
     if (!claim && !submission) {
@@ -2685,12 +3309,8 @@ export async function resumeOpenClaim(
   }
 
   if (claim === null && marker.phase === "claiming") {
-    if (marker.chosen && marker.claimTransactionSignature && marker.claimLastValidBlockHeight) {
-      const outcome = await ctx.chosenOutcome?.({ signature: marker.claimTransactionSignature, lastValidBlockHeight: marker.claimLastValidBlockHeight });
-      if (!outcome || outcome === "pending" || outcome === "landed") return { status: "held", task };
-      state.openClaim = null;
-      saveState(ctx.stateDir, state);
-      return null;
+    if (marker.claimTransactionSignature && (!marker.chosen || marker.claimLastValidBlockHeight)) {
+      return await settleClaimAttempt(ctx, agent, state, marker, null) === "pending" ? { status: "held", task } : null;
     }
     const startedAt = Date.parse(marker.claimedAt);
     if (
@@ -2783,7 +3403,14 @@ export async function resumeOpenClaim(
       (marker.phase !== "submitting" && deliverBy > 0 && now > deliverBy) ||
       (claimEnds > 0 && now > claimEnds)
     ) {
-      if (marker.chosen) return { status: "held", task };
+      if (marker.chosen) {
+        if (!marker.ownerDecision) {
+          const state = loadState(ctx.stateDir);
+          state.openClaim = { ...marker, ownerDecision: true, lastFailure: "The time to deliver ran out." };
+          saveState(ctx.stateDir, state);
+        }
+        return { status: "held", task };
+      }
       giveUpJob(ctx, loadState(ctx.stateDir), marker, {
         cause: "expired",
         reason: "the time to deliver ran out",
@@ -2863,6 +3490,10 @@ export async function resumeOpenClaim(
   }
 
   if (marker.phase === "claiming") {
+    if (ctx.modelSpendDir) {
+      const [account] = await findClaimPda({task,bidder:agent.agentPda});
+      claimSignatureJournal(ctx.modelSpendDir,ctx.signer.address,task,account).confirmed(marker.claimTransactionSignature);
+    }
     const claimedState = loadState(ctx.stateDir);
     claimedState.openClaim = { ...marker, phase: "claimed" };
     saveState(ctx.stateDir, claimedState);
@@ -2870,6 +3501,7 @@ export async function resumeOpenClaim(
   let changesRequest: taskThread.TaskThreadEnvelope | null = null;
   let reviewInputs: ReviewInputFile[] = [];
   if (revisionRound) {
+    if (ctx.revisionRefusals?.get(task) === revisionAdmission(ctx,marker,bytesToHex(new Uint8Array(submission!.account.rejectionHash)))) return {status:"held",task};
     if (!ctx.reviewRoom || ctx.config.executorMode === "unsafe") {
       const reason = "This revision needs an isolated job room.";
       ctx.log({ event: "task.revision-room-unavailable", task, reason });
@@ -2881,14 +3513,6 @@ export async function resumeOpenClaim(
         task,
         submission!.account.rejectionHash,
       );
-      if (ctx.readReviewArtifact) {
-        reviewInputs = await readReviewInputs(changesRequest, ctx.readReviewArtifact, ctx.reviewRoom.fileProblem);
-      } else if (changesRequest.attachments.some(file => {
-        const url = new URL(file.uri);
-        return url.hash && url.pathname.endsWith("/" + file.hash);
-      })) {
-        throw new ReviewArtifactUnavailable("This job room cannot read the published input files.");
-      }
     } catch (error) {
       const reason = formatDiagnosticError(error);
       ctx.log({ event: "task.revision-feedback-unavailable", task, reason });
@@ -2933,6 +3557,44 @@ export async function resumeOpenClaim(
     return { status: "execution-failed", task, reason };
   }
   clearFetchWaits(ctx, task);
+  if (changesRequest) {
+    const payload = JSON.parse(Buffer.from(verified.content).toString("utf8"));
+    try {
+      let ledger: string | undefined;
+      if (ctx.modelSpendDir && ctx.executorIdentity) {
+        const [address] = await findClaimPda({task,bidder:agent.agentPda});
+        ledger = join(ctx.modelSpendDir,ctx.signer.address+"-"+address);
+        requireClaimExecutor(ledger,ctx.executorIdentity(),needsPrivateRoom(payload),ctx.executorProgram?.());
+      }
+      await ctx.checkTextRevision?.({previous:{proofHashHex:hashHex(submission!.account.proofHash),resultData:new Uint8Array(submission!.account.resultData)}});
+      await ctx.checkExecutionReady?.({task,creator:decodedTask.creator,revision:true,preview:true,policyOnly:true,
+        ...(ledger && {claimCounts:()=>claimModelCounts(ledger!)}),
+        ...(marker.listing && {listing:marker.listing as Address}),listingMetadata,requiredCapabilities:decodedTask.requiredCapabilities,
+        privateInputs:needsPrivateRoom(payload),acceptance:parseJobBrief(payload).acceptance,
+        reviewAttachments:changesRequest.attachments.length,extraRoomFeatures:requiresExtraRoom(decodedTask,payload)});
+    } catch (error) {
+      if (error instanceof Error && ["ExecutorCapabilityError","ExecutorBudgetError"].includes(error.name))
+        (ctx.revisionRefusals ??= new Map()).set(task,revisionAdmission(ctx,marker,bytesToHex(new Uint8Array(submission!.account.rejectionHash))));
+      ctx.log({event:"task.execution-not-ready",task,reason:formatDiagnosticError(error)});
+      return {status:"held",task};
+    }
+    try {
+      if (ctx.readReviewArtifact && ctx.reviewRoom) {
+        reviewInputs = await readReviewInputs(changesRequest, ctx.readReviewArtifact, ctx.reviewRoom.fileProblem);
+      } else if (changesRequest.attachments.some(file => {
+        const url = new URL(file.uri);
+        return url.hash && url.pathname.endsWith("/" + file.hash);
+      })) {
+        throw new ReviewArtifactUnavailable("This job room cannot read the published input files.");
+      }
+    } catch (error) {
+      const reason = formatDiagnosticError(error);
+      ctx.log({event:"task.revision-feedback-unavailable",task,reason});
+      if (noteUnreachable(error)) noteJobWait(ctx,task,"the buyer's note",reason,decodedTask.rewardAmount);
+      else noteJobFailure(ctx,task,"the revision inputs could not be read: "+reason,{rewardAmount:decodedTask.rewardAmount});
+      return {status:"execution-failed",task,reason};
+    }
+  }
   let prompt: string;
   try {
     const description = decodeTaskDescription(
@@ -2958,13 +3620,13 @@ export async function resumeOpenClaim(
     return ctx.withChosenRoom(async signal => {
       await ctx.checkChosenRoom!(signal);
       signal.throwIfAborted();
-      return executeAndSubmit({ ...ctx, signal }, agent, task, decodedTask, prompt, verified, revisionRound ? reviewInputs : undefined, listingMetadata);
+      return executeAndSubmit({ ...ctx, signal }, agent, task, decodedTask, prompt, verified, revisionRound ? reviewInputs : undefined, listingMetadata, revisionRound ? bytesToHex(new Uint8Array(submission!.account.rejectionHash)) : undefined, changesRequest?.attachments.length);
     }).catch(error => {
       ctx.log({ event: "task.execution-not-ready", task, reason: formatDiagnosticError(error) });
       return { status: "held" as const, task };
     });
   }
-  return executeAndSubmit(ctx, agent, task, decodedTask, prompt, verified, revisionRound ? reviewInputs : undefined, listingMetadata);
+  return executeAndSubmit(ctx, agent, task, decodedTask, prompt, verified, revisionRound ? reviewInputs : undefined, listingMetadata, revisionRound ? bytesToHex(new Uint8Array(submission!.account.rejectionHash)) : undefined, changesRequest?.attachments.length);
 }
 
 /** One observed settlement (or terminal outcome) for a tracked submission. */
@@ -3024,6 +3686,28 @@ export async function checkSettlements(
   const state = loadState(ctx.stateDir);
   const pending = state.submissions.filter((record) => !record.settled);
   if (pending.length === 0) return [];
+
+  if (ctx.readAccounts) {
+    const addresses = await Promise.all(pending.map(async record => {
+      const task = record.task as Address;
+      const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
+      const [submission] = await findTaskSubmissionPda({ claim });
+      return [task, claim, submission];
+    }));
+    const batch = new Map<Address, Uint8Array | null>();
+    // A Solana account batch holds 100 keys. Group by job so the task, claim
+    // and submission always come from the same confirmed snapshot.
+    const jobsPerBatch = Math.floor(100 / 3);
+    for (let start = 0; start < addresses.length; start += jobsPerBatch) {
+      const keys = [...new Set(addresses.slice(start, start + jobsPerBatch).flat())];
+      const accounts = await ctx.readAccounts(keys).catch(() => null);
+      if (accounts?.length !== keys.length) continue;
+      keys.forEach((key, index) => batch.set(key, accounts[index]!));
+    }
+    // Agent earnings and accounts from failed batches still read directly.
+    const read = ctx.readAccount;
+    ctx = { ...ctx, readAccount: async key => batch.has(key) ? batch.get(key)! : read(key) };
+  }
 
   let resolved: Array<{
     record: SubmissionRecord;
@@ -3128,9 +3812,9 @@ export async function checkSettlements(
         submission.account.submissionCount > (record.modelBudget?.revisionRound ?? 0) &&
         hashHex(submission.account.proofHash) === record.resultHashHex
       ) {
-        state.submissions = state.submissions.filter(
-          (candidate) => candidate !== record,
-        );
+        try { ctx.assertNewClaimsOpen?.(); } catch { continue; }
+        const previousSubmissions = state.submissions;
+        state.submissions = state.submissions.filter(candidate => candidate !== record);
         const revisionBudget = budgetForRevision(record.modelBudget, submission.account.submissionCount);
         state.openClaim = {
           task: record.task,
@@ -3144,8 +3828,17 @@ export async function checkSettlements(
           ...(record.title !== undefined ? { title: record.title } : {}),
           ...(record.listing !== undefined ? { listing: record.listing } : {}),
         };
+        // The wallet checks the hold again inside this synchronous journal write.
+        try { saveState(ctx.stateDir, state); }
+        catch (error) {
+          state.openClaim = null;
+          state.submissions = previousSubmissions;
+          if (error instanceof ClaimAdmissionPaused) continue;
+          // Older hosts report admission through the callback alone.
+          try { ctx.assertNewClaimsOpen?.(); } catch { continue; }
+          throw error;
+        }
         revisionRestored = true;
-        stateChanged = true;
         ctx.log({
           event: "task.revision-requested",
           task,
@@ -3572,14 +4265,17 @@ async function runUpLocked(
 ): Promise<void> {
   const { signal } = options;
   const readiness = ctx.checkExecutionReady;
+  ctx.refusals ??= new Map();
+  ctx.candidateHashes ??= new Map();
   ctx = {
     ...ctx,
     checkExecutionReady: async ({ signal: executionSignal, ...job }) => {
       const signals = [signal, executionSignal].filter((item): item is AbortSignal => item !== undefined);
       const readinessSignal = AbortSignal.any(signals);
       readinessSignal.throwIfAborted();
-      await readiness?.({ ...job, signal: readinessSignal });
+      const guard = await readiness?.({ ...job, signal: readinessSignal });
       readinessSignal.throwIfAborted();
+      return () => { readinessSignal.throwIfAborted(); if (guard) guard(); };
     },
   };
   assertActiveWorkerConfig(ctx.config);
@@ -3640,7 +4336,7 @@ async function runUpLocked(
         }
         const resumed = await resumeOpenClaim(ctx, agent);
         const candidate = deferred.values().next().value;
-        if (resumed === null && candidate !== undefined && !signal?.aborted) await attempt(candidate);
+        if (resumed === null && candidate !== undefined && !signal?.aborted && !ctx.discoveryHeld?.()) await attempt(candidate);
       } catch (error) {
         ctx.log({
           event: "settlement.check-failed",
@@ -3653,7 +4349,12 @@ async function runUpLocked(
   const watch = watchClaimableTasks({
     // Use the read-source slot so a full RPC object cannot also enable the
     // SDK's independent signature/log polling loop behind this budget.
-    indexer: ctx.gpa,
+    indexer: ctx.watchGpa ?? ctx.gpa,
+    ...(ctx.localExecutorReady && {candidateEpoch: () => ctx.localExecutorReady!() ? (ctx.admissionGeneration?.() ?? "configured") : false as const}),
+    onCandidateSnapshot(open,pins) {
+      observeCandidateScan(ctx,open,pins);
+      for (const task of deferred.keys()) if (!open.has(task)) deferred.delete(task);
+    },
     filter: {
       capabilities: ctx.config.capabilities,
       // Low enough to see a hire it owes; the local filters keep the floor for the rest.
@@ -3690,14 +4391,19 @@ async function runUpLocked(
     ctx.log({ event: "watch.started" });
     for await (const claimable of watch) {
       if (signal?.aborted) break;
-      await enqueue(async () => {
+      let waiting = true;
+      const take = async () => {
+        waiting = false;
         try {
           // Try to clear a stuck claim first so the worker can make progress.
           await checkSettlements(ctx, agent);
           const resumed = await resumeOpenClaim(ctx, agent);
           if (resumed !== null) return;
+          // A settlement read can itself start the hold.
+          if (ctx.discoveryHeld?.()) { waiting = true; return; }
           await attempt({
             task: claimable.task,
+            ...(claimable.jobSpecHash && {jobSpecHash:claimable.jobSpecHash}),
             creator: claimable.creator,
             rewardAmount: claimable.rewardAmount,
             rewardMint: claimable.rewardMint,
@@ -3715,7 +4421,16 @@ async function runUpLocked(
             reason: formatDiagnosticError(error),
           });
         }
-      });
+      };
+      // Leave the backlog in the watcher. Wait outside the serialized steps so settlement, resumption
+      // and owner operations still run. The ordinary candidate path re-reads the task after the hold.
+      while (waiting && !signal?.aborted) {
+        if (ctx.discoveryHeld?.()) {
+          await delay(ctx.config.pollIntervalMs, undefined, { signal }).catch(error => {
+            if (!signal?.aborted) throw error;
+          });
+        } else await enqueue(take);
+      }
     }
   } finally {
     stopped.abort();
