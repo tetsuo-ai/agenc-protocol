@@ -10208,7 +10208,9 @@ export class AgencWallet {
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
         (!only || only.has(job.id)) &&
-        !(periodic && job.phase === "active" && (this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`))) &&
+        // An answered probe can override a failure wait. It cannot revive a confirmed absence.
+        !(periodic && job.phase === "active" && ((this.#absent.get(job.id) ?? 0) >= 2 ||
+          this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`))) &&
         !this.#inspectionWaiting(job.id) &&
         !(periodic && !only && !ignoreRetryWait && !this.#customInterval && job.phase === "active" &&
           !job.terms?.contest && job.task && !job.fundingUnknown && !this.#observationDue(job, now)) &&

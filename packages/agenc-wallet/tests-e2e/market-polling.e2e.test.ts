@@ -339,8 +339,17 @@ it("rechecks an absent task once, excludes failed batches and lets an owner refr
   let key: Address | undefined;
   let attempts = 0;
   let offline = true;
-  world = await startWorld({ config: { now: () => Date.now() }, chain: base => ({
+  const polls = new PollPolicy(() => Date.now());
+  let probes = 0;
+  world = await startWorld({ config: { polls, now: () => Date.now() }, chain: base => ({
     ...base,
+    async clusterTime() {
+      if (polls.backingOff()) {
+        probes++;
+        polls.noteAnswer(Date.now());
+      }
+      return base.clusterTime();
+    },
     async readRawAccounts(keys, slot) {
       if (offline && key && keys.includes(key)) {
         attempts++;
@@ -352,11 +361,18 @@ it("rechecks an absent task once, excludes failed batches and lets an owner refr
   }) });
   const w = world;
   const job = await post(w, "open", "missing", new Map());
+  await post(w, "open", "live", new Map());
   key = job.task;
   await startTimer(w);
   await advance(w, 910);
   expect.soft(attempts).toBe(3);
   expect(await status(w, job.id)).toBe("waiting");
+  // A different job can end a rate-limit pause. The recovery pass
+  // must still leave a confirmed absent task alone.
+  polls.noteRefusal(60_000);
+  await advance(w, 10);
+  expect(probes).toBe(1);
+  expect.soft(attempts).toBe(3);
   offline = false;
   await job.take();
   expect((await w.wallet.getJob(job.id, true)).status).toBe("working");
