@@ -790,9 +790,7 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
     "utf8",
   );
   const names = deriveFullProgramInstructionNames(source);
-  // Revision 9: dispute_rejection and release_claim are new; hire_from_listing
-  // v3 replaces v2 under the same name.
-  assert.equal(names.length, 106);
+  assert.equal(names.length, 108);
   assert.ok(names.includes("dispute_rejection"));
   assert.ok(names.includes("release_claim"));
   assert.ok(names.includes("reclaim_orphan_task_child"));
@@ -808,12 +806,15 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
   const privateNames = deriveProgramInstructionNames(source, {
     privateZk: true,
   });
-  assert.equal(privateNames.length, 109);
+  assert.equal(privateNames.length, 111);
   assert.ok(privateNames.includes("complete_task_private"));
-  assert.equal(
-    deriveProgramInstructionNames(source, { mainnetCanary: true }).length,
-    25,
-  );
+  const canary = deriveProgramInstructionNames(source, { mainnetCanary: true });
+  assert.equal(canary.length, 25);
+  for (const name of ["set_reward_mint", "withdraw_token_credit"]) {
+    assert.ok(names.includes(name), `default missing ${name}`);
+    assert.ok(privateNames.includes(name), `private-zk missing ${name}`);
+    assert.ok(!canary.includes(name), `unexpected canary instruction ${name}`);
+  }
 
   const cargo = readFileSync(
     new URL("../programs/agenc-coordination/Cargo.toml", import.meta.url),
