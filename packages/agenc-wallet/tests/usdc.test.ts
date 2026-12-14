@@ -404,3 +404,47 @@ it("keeps a deferred deposit and its reserved rent out of the worker's spendable
   ]);
   expect(charge.units).toBe("5350");
 });
+
+it.each(["entry", "mint", "source", "none"])("checks the executable flag on USDC reads (%s)", async (flag) => {
+  const { createRpcChain } = await import("../src/chain.js");
+  const { allowlist, tokenEntry } = await import("../src/token.js");
+  const { getRewardMintEncoder } = await import("@tetsuo-ai/marketplace-sdk");
+  const [entry, bump] = await allowlist();
+  const source = await ata(buyer);
+  const policy = getRewardMintEncoder().encode({
+    mint: USDC, decimals: 6, enabled: true, minReward: 1_000_000n, minDeposit: 300_000n,
+    minBond: 600_000n, bump,
+  });
+  const mint = Buffer.alloc(82);
+  mint.set([6, 1], 44);
+  const balance = Buffer.alloc(165);
+  balance.set(getAddressEncoder().encode(USDC));
+  balance.set(getAddressEncoder().encode(buyer), 32);
+  balance.writeBigUInt64LE(1_000_001n, 64);
+  balance[108] = 1;
+  const row = (name: string, data: Uint8Array) => ({
+    data: [Buffer.from(data).toString("base64"), "base64"], owner: name === "entry" ? program : SPL,
+    executable: name === flag, lamports: 5_000_000, rentEpoch: 0, space: data.length,
+  });
+  const chain = createRpcChain({
+    network: "localnet", rpcUrl: "http://127.0.0.1", minRequestGapMs: 0,
+    transport: async ({ payload }) => {
+      const { id, method, params } = payload as { id: string; method: string; params: unknown[] };
+      const token = row("source", balance);
+      if (method === "getMultipleAccounts") expect(params[0]).toEqual([entry, USDC, source]);
+      else {
+        expect(method).toBe("getAccountInfo");
+        expect(params[0]).toBe(source);
+      }
+      const value = method === "getMultipleAccounts"
+        ? [row("entry", Uint8Array.from(policy)), row("mint", mint), token] : token;
+      return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value } } as never;
+    },
+  });
+  const admission = tokenEntry(chain, buyer, 1_000_001n);
+  if (flag === "none") await expect(admission).resolves.toMatchObject({ balance: 1_000_001n });
+  else await expect(admission).rejects.toMatchObject({ code: "NETWORK" });
+  const raw = await chain.readRawAccount(source);
+  if (flag === "source") expect(() => readToken(raw, buyer)).toThrow();
+  else expect(readToken(raw, buyer)).toBe(1_000_001n);
+});
