@@ -163,6 +163,12 @@ type Wire = {
   readonly data: ReadonlyUint8Array;
 };
 
+function requiredAddress(value: Address | undefined, role: string): Address {
+  if (!value || value === programAddress)
+    throw new Error("Missing reward account for " + role);
+  return value;
+}
+
 /** Read the encoded argument after the builder has detached mutable inputs. */
 function creation(kind: Kind, data: ReadonlyUint8Array) {
   if (kind === "create_service_listing") {
@@ -214,13 +220,19 @@ export async function withRewardAccounts<T extends Wire>(
   }
   const names = slots[kind].split(" ");
   const accounts: AccountMeta[] = [...ix.accounts];
+  // Optional IDL accounts still occupy their positions with a program placeholder.
+  for (const [index, name] of names.entries()) {
+    if (!accounts[index]?.address) throw new Error("Missing reward account for " + name);
+  }
   const get = (name: string) => accounts[names.indexOf(name)]?.address;
-  const task = get("task");
-  const creator = get("creator");
-  const authority = get("authority");
+  const required = (name: string) => requiredAddress(get(name), name);
+  const authority = names.includes("authority") ? required("authority") : undefined;
+  const task = names.includes("task") ? required("task") : undefined;
+  if (names.includes("escrow") && kind !== "close_task" && kind !== "apply_dispute_slash")
+    required("escrow");
   const hiring =
     kind === "hire_from_listing" || kind === "hire_from_listing_humanless";
-  let buyer = creator;
+  let buyer = get("creator");
   let operator: Address | undefined, referrer: Address | undefined;
   let amount = fresh?.amount;
   if (fresh) {
@@ -229,7 +241,7 @@ export async function withRewardAccounts<T extends Wire>(
   } else if (hiring || kind === "update_service_listing") {
     const bytes = await owned(
       read,
-      get("listing"),
+      required("listing"),
       programAddress,
       "Missing service listing",
     );
@@ -253,7 +265,8 @@ export async function withRewardAccounts<T extends Wire>(
       if (amount !== listing.price) throw new Error("Listing price changed");
     }
   } else {
-    const current = decodeTaskAccount(await read(task));
+    const taskAddress = requiredAddress(task, "task");
+    const current = decodeTaskAccount(await read(taskAddress));
     if (
       current.kind !== "task" ||
       unwrapOption(current.task.rewardMint) !== mint
@@ -267,13 +280,15 @@ export async function withRewardAccounts<T extends Wire>(
     ) {
       throw new Error("Bid and contest tasks require SOL");
     }
+    buyer = requiredAddress(live.creator, "creator");
     if (kind === "claim_task_with_job_spec" || kind === "dispute_rejection" || kind === "initiate_dispute") {
-      const terms = await readTaskTokenTerms(read, task, live);
+      const terms = await readTaskTokenTerms(read, taskAddress, live);
       if (terms.sealed) throw new Error("Token ledger is sealed");
       const purpose = kind === "claim_task_with_job_spec" ? "deposit" : "bond";
-      await requireTokenPayment(read, authority, mint, terms[purpose], purpose, terms.decimals);
+      await requireTokenPayment(
+        read, requiredAddress(authority, "authority"), mint, terms[purpose], purpose, terms.decimals,
+      );
     }
-    buyer = live.creator;
     if (live.operatorFeeBps > 0) operator = live.operator;
     if (live.referrerFeeBps > 0) referrer = live.referrer;
   }
@@ -281,21 +296,28 @@ export async function withRewardAccounts<T extends Wire>(
     const entry = await readRewardMint(read, mint);
     tokenTerms(amount, entry);
     if (kind !== "create_service_listing" && kind !== "update_service_listing")
-      await requireTokenPayment(read, creator, mint, amount, "reward", entry.decimals);
+      await requireTokenPayment(
+        read, requiredAddress(buyer, "creator"), mint, amount, "reward", entry.decimals,
+      );
   }
   const escrow = task ? (await findEscrowPda({ task }))[0] : undefined;
+  // A missing worker slot must never redirect payment to the caller.
+  const workerRole = ["workerAuthority", "workerWallet", "rentRecipient"].find(
+    (role) => names.includes(role),
+  );
   const worker =
     kind === "cancel_dispute"
       ? authority === buyer
         ? get("respondent")
         : authority
-      : (get("workerAuthority") ??
-        get("workerWallet") ??
-        get("rentRecipient") ??
-        authority);
-  // Cancel bundles end in (claim, agent, authority), after an optional parent.
+      : workerRole
+        ? get(workerRole)
+        : authority;
+  // Only the optional parent is readonly. Each worker supplies three writable metas.
   const tail = accounts.slice(names.length);
-  const workers = kind === "cancel_task" ? Math.floor(tail.length / 3) : 0;
+  const firstWorker = tail[0]?.role === AccountRole.READONLY ? 1 : 0;
+  const workers = kind === "cancel_task" ? (tail.length - firstWorker) / 3 : 0;
+  if (!Number.isInteger(workers)) throw new Error("Incomplete cancellation worker triple");
   const owners: Record<string, Address | undefined> = {
     tokenEscrowAta: escrow,
     creatorTokenAccount: buyer,
@@ -307,19 +329,23 @@ export async function withRewardAccounts<T extends Wire>(
     operatorTokenAccount: operator,
     referrerTokenAccount: referrer,
   };
-  for (let n = 0; n < workers; ++n)
-    owners["workerTokenAccount" + n] =
-      tail[tail.length - 1 - (workers - n - 1) * 3].address;
+  for (let n = 0; n < workers; ++n) {
+    const index = firstWorker + n * 3;
+    owners["workerTokenAccount" + n] = requiredAddress(
+      tail[index + 2]?.address, "cancellation worker " + n,
+    );
+  }
+  if (tail.some((meta) => !meta?.address)) throw new Error("Missing remaining reward account");
   const key = async (role: string): Promise<Address> => {
     switch (role) {
       case "escrow":
-        return escrow!;
+        return requiredAddress(escrow, "escrow");
       case "creator":
-        return buyer;
+        return requiredAddress(buyer, "creator");
       case "rewardMintEntry":
         return (await findRewardMintPda(mint))[0];
       case "tokenLedger":
-        return (await findTokenLedgerPda(task))[0];
+        return (await findTokenLedgerPda(requiredAddress(task, "task")))[0];
       case "rewardMint":
         return mint;
       case "tokenProgram":
