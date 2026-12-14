@@ -68,6 +68,7 @@ export type ClaimableTaskFilter = {
   capabilities?: bigint;
   /** Keep only tasks whose `rewardAmount >= minReward` (lamports / token base units). */
   minReward?: bigint;
+  rewardMint?: Address | null;
   /** Keep only tasks created by this wallet (`Task.creator`). */
   creator?: Address;
 };
@@ -439,6 +440,7 @@ function matchesFilter(
     creator: Address;
     requiredCapabilities: bigint;
     rewardAmount: bigint;
+    rewardMint: Address | null;
   },
 ): boolean {
   if (filter === undefined) return true;
@@ -452,6 +454,7 @@ function matchesFilter(
   ) {
     return false;
   }
+  if ((filter.minReward !== undefined || filter.rewardMint !== undefined) && facts.rewardMint !== (filter.rewardMint ?? null)) return false;
   if (filter.minReward !== undefined && facts.rewardAmount < filter.minReward) {
     return false;
   }
@@ -849,6 +852,7 @@ export function watchClaimableTasks(
             creator,
             requiredCapabilities,
             rewardAmount,
+            rewardMint: unwrapOption(data.rewardMint),
           })
         ) {
           continue;
@@ -861,6 +865,7 @@ export function watchClaimableTasks(
               await listDirectClaimableTasks(catchUpSource, {
                 capabilities: filter?.capabilities,
                 minReward: filter?.minReward,
+                rewardMint: filter?.rewardMint,
                 creator: filter?.creator ?? creator,
                 deadlineSafetySeconds: effectiveDeadlineSafetySeconds,
               })
@@ -951,6 +956,7 @@ export function watchClaimableTasks(
               {
                 capabilities: filter?.capabilities,
                 minReward: filter?.minReward,
+                rewardMint: filter?.rewardMint,
                 creator: filter?.creator,
                 deadlineSafetySeconds: effectiveDeadlineSafetySeconds,
               },

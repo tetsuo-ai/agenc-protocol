@@ -4,7 +4,7 @@ import { MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownCanOpenFirst } from "./
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
-import { formatMoney, formatUsd, formatWait } from "./client/format.js";
+import { USDC_MINT, formatMoney, formatUsd, formatWait } from "./client/format.js";
 import type {
   ActivityView,
   ApprovalView,
@@ -16,9 +16,11 @@ import { SOL_AMOUNT_WORDS, type AmountWords } from "./market.js";
 import { lamportsToCents } from "./pricing.js";
 import type { ActivityRecord, ApprovalRecord, JobRecord } from "./store.js";
 
-export function money(lamports: bigint | string, usdPerSol: number | null): Money {
+export function money(lamports: bigint | string, usdPerSol: number | null, mint?: string | null): Money {
   const value = typeof lamports === "bigint" ? lamports : BigInt(lamports);
-  return { lamports: value.toString(), usdCents: lamportsToCents(value, usdPerSol) };
+  const units = value.toString();
+  if (mint != null) return { mint, decimals: mint === USDC_MINT ? 6 : 0, units, lamports: units, usdCents: null };
+  return { mint: null, decimals: 9, units, lamports: units, usdCents: lamportsToCents(value, usdPerSol) };
 }
 
 /**
@@ -106,7 +108,7 @@ function workingTurnDownText(job: JobRecord, now: number, usdPerSol: number | nu
         : "The buyer turned this down and nobody disputed it in time, so the price goes back to the buyer.";
     }
     if (turnDown.disputeOpen) {
-      const bond = formatMoney(money(turnDown.bondLamports, usdPerSol));
+      const bond = formatMoney(money(turnDown.bondLamports, usdPerSol, job.mint));
       return `The buyer turned this down. You can dispute that for a bond of ${bond}. The time to dispute it ends ${formatWait(turnDown.disputeUntil * 1000, now)}. If you do not dispute it, the price goes back to the buyer.`;
     }
     return "The buyer turned this down and nobody disputed it in time, so the price goes back to the buyer.";
@@ -153,7 +155,7 @@ function turnDownView(job: JobRecord, usdPerSol: number | null): NonNullable<Job
       disputable: true,
       disputeEndsAt: turnDown.disputeUntil * 1000,
       disputed: turnDown.rulingUntil !== null,
-      bond: money(turnDown.bondLamports, usdPerSol),
+      bond: money(turnDown.bondLamports, usdPerSol, job.mint),
       ifNobodyActs: "buyer_refunded",
       providerSuspended: turnDown.providerSuspended === true,
     };
@@ -193,7 +195,9 @@ function statusText(
   usdPerSol: number | null,
 ): string {
   const amount = formatMoney(price);
-  if (job.role === "buying" && status === "delivered" && job.tokenReward) {
+  if (job.mint === USDC_MINT && job.role === "buying" && status === "refunded")
+    return job.error ?? `Refund issued for ${amount}.`;
+  if (job.role === "buying" && status === "delivered" && job.tokenReward && job.mint !== USDC_MINT) {
     return "Delivered. This wallet cannot pay token rewards.";
   }
   if (
@@ -339,14 +343,14 @@ export function jobView(
   },
 ): JobView {
   const status = jobStatus(job);
-  const price = money(job.priceLamports, context.usdPerSol);
+  const price = money(job.priceLamports, context.usdPerSol, job.mint ?? (job.tokenReward ? "unknown" : null));
   const buying = job.role === "buying";
   const kind = job.kind ?? "hire";
   // Only a hired service can be rated: a rating is kept on its listing.
   const canRate = buying && kind === "hire" && status === "paid" && job.rating === null && !job.tidied;
   // Turning a delivery down is a person's call.
   const page = job.terms?.contest ? contestPage(job) : null;
-  const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && !job.tokenReward;
+  const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && (!job.tokenReward || job.mint === USDC_MINT);
   const requiredFileNotice = status === "changes_requested" ? job.requiredFileChange
     : status === "delivered" ? job.requiredFileWarning?.text : undefined;
   const waitingForOwner = buying && status === "delivered" && !job.result?.verified &&
@@ -382,7 +386,7 @@ export function jobView(
     task: job.task,
     listing: job.listing || null,
     provider: job.providerAgent || null,
-    ...(job.modelUsage && { modelUsage: job.modelUsage, settledSellerCredit: job.settledSellerLamports == null ? null : money(job.settledSellerLamports, context.usdPerSol) }),
+    ...(job.modelUsage && { modelUsage: job.modelUsage, settledSellerCredit: job.settledSellerLamports == null ? null : money(job.settledSellerLamports, context.usdPerSol, job.mint) }),
     ...(job.parties && { parties: { ...job.parties } }),
     // A delivery saved before files could come with one has no list.
     // A verified earlier revision is not evidence of the paid commitment.
@@ -402,7 +406,7 @@ export function jobView(
       },
     }),
     autoApproveAt:
-      !job.terms?.contest && !job.tokenReward && status === "delivered" && job.reviewDeadlineAt !== null ? job.reviewDeadlineAt * 1000 : null,
+      !job.terms?.contest && (!job.tokenReward || job.mint === USDC_MINT) && status === "delivered" && job.reviewDeadlineAt !== null ? job.reviewDeadlineAt * 1000 : null,
     autoRefundAt: !job.terms?.contest && status === "waiting" ? job.autoRefundAt : null,
     reviewEndsAt:
       status === "in_review" && job.reviewDeadlineAt !== null ? job.reviewDeadlineAt * 1000 : null,
@@ -418,7 +422,7 @@ export function jobView(
       revision9TurnDown(job)!.disputeOpen &&
       revision9TurnDown(job)!.providerSuspended !== true,
     approvalInMarket: buying && job.payer !== "agent",
-    canApprove: !job.terms?.contest && buying && status === "delivered" && !job.tokenReward,
+    canApprove: !job.terms?.contest && buying && status === "delivered" && (!job.tokenReward || job.mint === USDC_MINT),
     // Without a way to deliver the words, asking for changes would send a
     // delivery back with a request the provider can never read.
     canAskChanges: !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
@@ -483,6 +487,7 @@ export function approvalView(
     const exact = usdPerSol === null ? undefined : fractionalQuoteUsd(BigInt(lamports), usdPerSol);
     return exact === undefined ? amount : { ...amount, quotedUsd: exact };
   };
+  const principal = (units: string | bigint) => approval.mint ? money(units, null, approval.mint) : quotedMoney(units);
   return {
     ...(approval.contestOverage && { contestOverage: approval.contestOverage }),
     ...(approval.contestOverBudget && { contestOverBudget: true }),
@@ -496,7 +501,7 @@ export function approvalView(
     ...(approval.terms && { terms: structuredClone(approval.terms), acceptance: [...(approval.acceptance ?? [])] }),
     ...(approval.protocolFeeBps !== undefined && { marketFee: {
       bps: approval.protocolFeeBps,
-      amount: quotedMoney(BigInt(approval.priceLamports) * BigInt(approval.protocolFeeBps) / 10_000n),
+      amount: principal(BigInt(approval.priceLamports) * BigInt(approval.protocolFeeBps) / 10_000n),
     } }),
     ...(approval.maxPriceCents !== undefined && { maxPriceCents: approval.maxPriceCents }),
     ...(approval.moderationFee !== undefined && { moderationFee: quotedMoney(approval.moderationFee) }),
@@ -516,8 +521,8 @@ export function approvalView(
       kind === "request" || approval.service === null ? null : savedService(approval.service, usdPerSol),
     request: approval.request,
     refundableDeposit: quotedMoney(BigInt(approval.depositsLamports) - BigInt(approval.keptLamports)),
-    total: quotedMoney(BigInt(approval.priceLamports) + BigInt(approval.depositsLamports)),
-    price: quotedMoney(approval.priceLamports),
+    total: quotedMoney((approval.mint ? 0n : BigInt(approval.priceLamports)) + BigInt(approval.depositsLamports)),
+    price: principal(approval.priceLamports),
     deposits: quotedMoney(approval.depositsLamports),
     fees: quotedMoney(BigInt(approval.keptLamports) - BigInt(approval.contestRegistration?.rent ?? 0) - BigInt(approval.contestRegistration?.stake ?? 0)),
     fromMain: quotedMoney(approval.fromMainLamports),
@@ -532,7 +537,7 @@ export function activityView(record: ActivityRecord, usdPerSol: number | null): 
     ts: record.ts,
     kind: record.kind,
     text: record.text,
-    amount: record.lamports === null ? null : money(record.lamports, usdPerSol),
+    amount: record.lamports === null ? null : money(record.lamports, usdPerSol, record.mint),
     agentId: record.agentId,
     jobId: record.jobId,
     signature: record.signature,

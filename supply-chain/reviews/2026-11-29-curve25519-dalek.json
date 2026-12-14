@@ -1,0 +1,44 @@
+{
+  "advisory": "RUSTSEC-2026-0620",
+  "source": "https://rustsec.org/advisories/RUSTSEC-2026-0620.html",
+  "upstream": "https://github.com/dalek-cryptography/curve25519-dalek/issues/934",
+  "reviewedOn": "2026-11-29",
+  "expiresOn": "2026-12-20",
+  "tracking": "CARGO-VULN-001",
+  "owners": [
+    "@7etsuo",
+    "@signerless"
+  ],
+  "package": "curve25519-dalek@4.1.3",
+  "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+  "lockfile": "programs/agenc-coordination/Cargo.lock",
+  "trigger": "RustSec published the advisory on 2026-11-29 (advisory-db commit ab9242e9d6). cargo-audit --deny warnings then failed on the program lock in the scheduled Rust Supply Chain run on main (run 46293986678, 0fbbe0f) and on PR #363 (run 46293098334, 08514ee). cargo-deny reports the same single finding. The fuzz and zkvm locks pass both tools.",
+  "advisoryFacts": [
+    "Category crypto-failure, affected arch x86_64, patched >= 5.1.0, unaffected < 1.1.0.",
+    "The bug is in F51x4Unreduced::negate_lazy of the AVX-512 (IFMA) backend: a scalar multiplication involving an attacker-chosen Edwards or Ristretto point can give a wrong result. Upstream states that the serial, fiat and simd (AVX2) backends are unaffected and that vector backends are used only by scalar-multiplication operations.",
+    "For 4.0.0 to 4.1.3 the AVX-512 backend is used only when the crate is compiled with a nightly compiler and the CPU has avx512ifma and avx512vl (run-time selection). The listed workaround for these versions is to compile on stable or force the serial backend."
+  ],
+  "assessment": [
+    "Exact package: the program lock pins curve25519-dalek 4.1.3 with the checksum above. The SHA-256 of the cached crate archive equals that checksum, and the source facts below were read from that archive. The fuzz and zkvm locks contain no curve25519-dalek.",
+    "Source of 4.1.3: build.rs emits cfg(nightly) only when rustc_version reports the Nightly channel, and chooses the simd backend only for 64-bit x86_64 unless a curve25519_dalek_backend cfg overrides it. The AVX-512 module backend::vector::ifma is #[cfg(nightly)], and every AVX-512 dispatch in backend/mod.rs is #[cfg(all(curve25519_dalek_backend = \"simd\", nightly))]. A stable compiler therefore never compiles the affected code; run-time selection can only reach the AVX2 or serial backends.",
+    "Dependents (cargo tree --locked --all-features --target all -i curve25519-dalek@4.1.3): solana-pubkey 2.4.0, solana-zk-sdk 2.3.13, solana-curve25519 2.3.13 and spl-token-confidential-transfer-proof-generation 0.4.1. The first three depend on it only under cfg(not(target_os = \"solana\")).",
+    "On-chain program: the SBF build targets target_os = \"solana\" and does not compile curve25519-dalek at all, and the advisory's affected arch is x86_64. IDL Drift run 46293098395 (PR #363 at 08514ee) shows its SBF release build compiling solana-pubkey 2.4.0 without curve25519-dalek. No deployed program code depends on this crate.",
+    "Host builds: every Rust build here uses a pinned stable compiler. rust-toolchain.toml pins 1.85.0, and every workflow that installs Rust pins 1.85.0, except compatibility.yml, which pins 1.82.0 and runs cargo +1.82.0 check only. No workflow, script or Cargo config sets a nightly toolchain, a curve25519_dalek_backend cfg, an AVX-512 target feature or target-cpu=native, and the repository has no .cargo config file.",
+    "IDL build: anchor build compiles the host IDL test binary with the idl-build feature, which enables anchor-spl/token_2022 and so the Token-2022 and ZK crates above. The anchor build step of run 46293098395 synced only the 1.85.0 toolchain, and the anchor-cli 0.32.1 binary contains no +nightly default. That binary only prints the IDL.",
+    "Reachability in test builds: for the default, validation-timings, private-zk and mainnet-canary feature sets that CI tests, cargo tree finds no solana-zk-sdk, solana-curve25519 or confidential-transfer crate. The only user is solana-pubkey's bytes_are_curve_point, which calls CompressedEdwardsY::decompress: serial field arithmetic and no scalar multiplication, so even an AVX-512 build would not run the affected code there.",
+    "Guard: validateStableRustBuilds in scripts/check-rust-supply-chain-policy.mjs now fails the required Rust policy check if any rust-toolchain file stops pinning an exact stable release, or if any workflow, the root package.json or a .cargo config selects nightly, a curve25519_dalek_backend cfg, an AVX-512 target feature or target-cpu=native. The exception is also bound to the exact package, checksum and lockfile, and is limited to a 30-day review window.",
+    "Residual: a developer who builds this graph on a nightly compiler for x86_64 and runs it on an AVX-512 IFMA CPU would get the affected backend in local host test binaries. Those binaries reach only point decompression, or IDL serialization with idl-build. This review accepts that residual for local development builds; it does not assert that the crate has no other defects."
+  ],
+  "upgradePath": [
+    "curve25519-dalek 5.1.0, published 2026-11-29, is the only patched release. 4.2.0 is yanked and no 4.x patch exists.",
+    "The locked dependents require ^4.1.3, and so do the newest solana-zk-sdk (8.1.0) and solana-curve25519 (4.0.1) on crates.io as of 2026-11-29. No lockfile-only update can reach 5.1.0, and an upgrade would change the Anchor and Solana graph the on-chain program is built from. That is out of scope here: the program is not rebuilt, upgraded or redeployed."
+  ],
+  "verificationCommands": [
+    "cargo tree --manifest-path programs/agenc-coordination/Cargo.toml --locked --all-features --target all -i curve25519-dalek@4.1.3",
+    "cargo tree --manifest-path programs/agenc-coordination/Cargo.toml --locked -i solana-zk-sdk",
+    "cargo tree --manifest-path programs/agenc-coordination/Cargo.toml --locked --features idl-build -i solana-zk-sdk",
+    "node --test scripts/rust-supply-chain-policy.test.mjs",
+    "node scripts/check-rust-supply-chain-policy.mjs --run-tools"
+  ],
+  "removalCondition": "Remove this exception when the Anchor and Solana graph resolves curve25519-dalek >= 5.1.0 or no longer resolves 4.1.3. Re-review before 2026-12-20 if that is still unavailable, and immediately if any Rust build here moves to a nightly compiler or selects an AVX-512 or backend override; never extend it only to make CI green."
+}

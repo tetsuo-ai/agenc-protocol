@@ -12,9 +12,9 @@ export function sameFundingLamports(approved: Rows, fresh: Rows): boolean {
   const names = keys(approved);
   if (JSON.stringify(names) !== JSON.stringify(keys(fresh))) return false;
   return names.every((key) => {
-    const a = (approved as unknown as Record<string, { lamports?: unknown } | undefined>)[key];
-    const b = (fresh as unknown as Record<string, { lamports?: unknown } | undefined>)[key];
-    return typeof a?.lamports === "string" && a.lamports === b?.lamports;
+    const a = (approved as unknown as Record<string, { lamports?: unknown; mint?:string } | undefined>)[key];
+    const b = (fresh as unknown as Record<string, { lamports?: unknown; mint?:string } | undefined>)[key];
+    return typeof a?.lamports === "string" && a.lamports === b?.lamports && a.mint === b.mint;
   });
 }
 

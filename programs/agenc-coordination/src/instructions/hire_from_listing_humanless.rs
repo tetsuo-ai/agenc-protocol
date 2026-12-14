@@ -12,7 +12,7 @@
 //!
 //! This closes the visitor-pays loop: a plain human wallet hires a specific listing,
 //! the agent does the work, the human reviews, and settlement runs the 3-way split
-//! (worker / AgenC protocol / operator). Additive + SOL-only + single-worker
+//! (worker / AgenC protocol / operator). Single-worker
 //! Exclusive (v1). Rate-limited on the wallet pubkey (no agent identity).
 
 use crate::errors::CoordinationError;
@@ -160,8 +160,8 @@ pub struct HireFromListingHumanless<'info> {
 /// - `review_window_secs`: CreatorReview review window for the forced validation config.
 /// - `task_job_spec_hash`: immutable buyer-specific work instructions committed
 ///   before the escrow transfer and enforced when the task is activated.
-pub fn handler(
-    ctx: Context<HireFromListingHumanless>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, HireFromListingHumanless<'info>>,
     task_id: [u8; 32],
     expected_price: u64,
     expected_version: u64,
@@ -189,13 +189,14 @@ pub fn handler(
     let listing_key = listing.key();
     let provider_agent = listing.provider_agent;
     let reward_amount = listing.price;
+    let reward_mint = listing.price_mint;
     let required_capabilities = listing.required_capabilities;
     let listing_spec_hash = listing.spec_hash;
     let listing_deadline_secs = listing.default_deadline_secs;
     let listing_operator = listing.operator;
     let listing_operator_fee_bps = listing.operator_fee_bps;
 
-    // Anti-rug compare-and-swap + state/self-hire/SOL-only guards (the buyer authority
+    // Anti-rug compare-and-swap + state and self-hire guards (the buyer authority
     // is the human wallet; self-hire is still checked against the listing authority).
     validate_hire_terms(
         listing.state,
@@ -280,6 +281,10 @@ pub fn handler(
     let protocol_fee_bps = config.protocol_fee_bps;
 
     // Wallet-scoped rate limit (agent_id = 0 ⇒ keyed by the wallet, no agent).
+    let (ingress, quota) = super::token_custody::split_prefix(
+        ctx.remaining_accounts,
+        if reward_mint.is_some() { 7 } else { 0 },
+    )?;
     check_task_creation_with_optional_quota(
         ctx.accounts.authority_rate_limit.as_mut(),
         ctx.accounts.creator.key(),
@@ -287,7 +292,7 @@ pub fn handler(
         [0u8; 32],
         config,
         &clock,
-        ctx.remaining_accounts,
+        quota,
     )?;
 
     let escrow_key = ctx.accounts.escrow.key();
@@ -308,8 +313,8 @@ pub fn handler(
         ctx.bumps.task,
         protocol_fee_bps,
         clock.unix_timestamp,
-        0,    // min_reputation
-        None, // reward_mint: SOL only
+        0, // min_reputation
+        reward_mint,
     )?;
     // Mark the task as manual-validation so submit/accept route through CreatorReview
     // (mirrors configure_task_validation); the TaskValidationConfig is pinned below.
@@ -354,17 +359,26 @@ pub fn handler(
     let escrow = ctx.accounts.escrow.as_mut();
     init_escrow_fields(escrow, task_key, reward_amount, ctx.bumps.escrow);
 
-    // Fund escrow from the human buyer (SOL).
-    system_program::transfer(
-        CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            system_program::Transfer {
-                from: ctx.accounts.creator.to_account_info(),
-                to: ctx.accounts.escrow.to_account_info(),
-            },
-        ),
-        reward_amount,
-    )?;
+    if reward_mint.is_some() {
+        super::token_custody::fund_from_prefix(
+            task,
+            ingress,
+            &ctx.accounts.creator,
+            &escrow.to_account_info(),
+            &ctx.accounts.system_program,
+        )?;
+    } else {
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.creator.to_account_info(),
+                    to: ctx.accounts.escrow.to_account_info(),
+                },
+            ),
+            reward_amount,
+        )?;
+    }
 
     let protocol_config = ctx.accounts.protocol_config.as_mut();
     increment_total_tasks(protocol_config)?;
@@ -412,7 +426,7 @@ pub fn handler(
         task_type: TaskType::Exclusive as u8,
         deadline,
         min_reputation: 0,
-        reward_mint: None,
+        reward_mint,
         timestamp: clock.unix_timestamp,
     });
     emit!(ServiceListingHired {

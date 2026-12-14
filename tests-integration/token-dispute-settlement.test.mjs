@@ -1,3 +1,4 @@
+import { govern, ingress, claimPrefix, custody, ledger, rw } from "./token-task-fixture.mjs";
 // Compiled LiteSVM coverage for every SPL-token dispute settlement branch.
 //
 // These tests execute target/deploy/agenc_coordination.so. They deliberately use an
@@ -6,6 +7,7 @@
 // hidden by an omitted destination.
 
 import test from "node:test";
+import { ComputeBudgetProgram } from "@solana/web3.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
@@ -21,6 +23,8 @@ import {
 } from "./harness.mjs";
 
 const REWARD = 5_000_001n;
+const DEPOSIT = 500_000n;
+const BOND = 600_000n;
 const SLASH_PERCENTAGE = 50n; // freshWorld's ProtocolConfig fixture
 const REFUND_SLASH_RESERVE = (REWARD * SLASH_PERCENTAGE) / 100n;
 
@@ -53,8 +57,8 @@ function assertTokenConservation(w, r, expected, label) {
   assert.deepEqual(actual, expected, `${label}: exact token distribution`);
   assert.equal(
     actual.creator + actual.worker + actual.treasury + actual.escrow,
-    REWARD,
-    `${label}: every reward token is accounted for`,
+    REWARD + BOND + DEPOSIT,
+    `${label}: reward, deposit and bond are accounted for`,
   );
 }
 
@@ -92,9 +96,11 @@ async function setupTokenDispute(w, resolutionType) {
     createAssociatedTokenAccountInstruction(w.admin.publicKey, creatorAta, w.buyer.publicKey, mint.publicKey),
     createAssociatedTokenAccountInstruction(w.admin.publicKey, workerAta, w.provider.publicKey, mint.publicKey),
     createAssociatedTokenAccountInstruction(w.admin.publicKey, treasuryAta, w.admin.publicKey, mint.publicKey),
-    createMintToInstruction(mint.publicKey, creatorAta, w.admin.publicKey, Number(REWARD)),
+    createMintToInstruction(mint.publicKey, creatorAta, w.admin.publicKey, REWARD + BOND),
+    createMintToInstruction(mint.publicKey, workerAta, w.admin.publicKey, DEPOSIT),
   ], [w.admin]), "token-dispute: create and fund settlement ATAs");
 
+  await govern(w, mint.publicKey);
   const taskId = id32();
   const [task] = pda([enc("task"), w.buyer.publicKey.toBuffer(), Buffer.from(taskId)]);
   const [escrow] = pda([enc("escrow"), task.toBuffer()]);
@@ -118,6 +124,7 @@ async function setupTokenDispute(w, resolutionType) {
       tokenEscrowAta: escrowAta, tokenProgram: TOKEN_PROGRAM_ID,
       associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
     })
+    .remainingAccounts(ingress(mint.publicKey, task))
     .instruction(), [w.buyer]), "token-dispute: create token task");
 
   const jobHash = id32();
@@ -153,6 +160,7 @@ async function setupTokenDispute(w, resolutionType) {
       protocolConfig: w.protocolPda, worker: w.providerAgent,
       authority: w.provider.publicKey, systemProgram: SystemProgram.programId,
     })
+    .remainingAccounts(claimPrefix(mint.publicKey, task, w.provider.publicKey))
     .instruction(), [w.provider]), "token-dispute: claim task");
 
   const disputeId = id32();
@@ -169,6 +177,7 @@ async function setupTokenDispute(w, resolutionType) {
       workerAgent: w.providerAgent, workerClaim: claim, taskSubmission: null,
       authority: w.buyer.publicKey, systemProgram: SystemProgram.programId,
     })
+    .remainingAccounts([...custody(mint.publicKey, task), rw(creatorAta)])
     .instruction(), [w.buyer]), "token-dispute: initiate dispute");
 
   const [submission] = pda([enc("task_submission"), claim.toBuffer()]);
@@ -186,7 +195,7 @@ async function setupTokenDispute(w, resolutionType) {
     hireRecord, taskJobSpec, creatorBond, workerBond,
   };
   assertTokenConservation(w, result, {
-    creator: 0n, worker: 0n, treasury: 0n, escrow: REWARD,
+    creator: 0n, worker: 0n, treasury: 0n, escrow: REWARD + BOND + DEPOSIT,
   }, "setup");
   assert.ok(decode(w.svm, "Task", task).status.Disputed !== undefined, "setup: task Disputed");
   return result;
@@ -210,8 +219,8 @@ async function resolveTokenDispute(w, r, approve) {
       creatorCompletionBond: r.creatorBond, workerCompletionBond: r.workerBond,
       bondTreasury: w.admin.publicKey,
       taskSubmission: r.submission, taskValidationConfig: null})
-    .instruction();
-  expectOk(send(w.svm, ix, [w.admin]), `token-dispute: resolve (${approve ? "approve" : "reject"})`);
+    .remainingAccounts([rw(ledger(r.task))]).instruction();
+  expectOk(sendMany(w.svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), ix], [w.admin]), `token-dispute: resolve (${approve ? "approve" : "reject"})`);
 }
 
 test("token dispute Refund: creator receives the non-slash half, then the deferred reserve reaches treasury and both escrows close", async () => {
@@ -220,9 +229,9 @@ test("token dispute Refund: creator receives the non-slash half, then the deferr
 
   await resolveTokenDispute(w, r, true);
 
-  const creatorRefund = REWARD - REFUND_SLASH_RESERVE;
+  const creatorRefund = REWARD - REFUND_SLASH_RESERVE + BOND;
   assertTokenConservation(w, r, {
-    creator: creatorRefund, worker: 0n, treasury: 0n, escrow: REFUND_SLASH_RESERVE,
+    creator: creatorRefund, worker: 0n, treasury: 0n, escrow: REFUND_SLASH_RESERVE + DEPOSIT,
   }, "Refund after ruling");
   assert.ok(!isClosed(w.svm, r.escrowAta), "Refund: token ATA remains live only for the deferred slash reserve");
   const pendingEscrow = decode(w.svm, "TaskEscrow", r.escrow);
@@ -243,10 +252,11 @@ test("token dispute Refund: creator receives the non-slash half, then the deferr
       rewardMint: r.mint, tokenProgram: TOKEN_PROGRAM_ID,
       creator: w.buyer.publicKey,
     })
+    .remainingAccounts([rw(ledger(r.task)), rw(r.workerAta)])
     .instruction(), [w.admin]), "token-dispute: apply deferred Refund slash");
 
   assertTokenConservation(w, r, {
-    creator: creatorRefund, worker: 0n,
+    creator: creatorRefund, worker: DEPOSIT,
     treasury: REFUND_SLASH_RESERVE, escrow: 0n,
   }, "Refund finalized");
   assert.ok(isClosed(w.svm, r.escrowAta), "Refund: token escrow ATA closed by slash finalizer");
@@ -282,10 +292,10 @@ test("upgrade compatibility: deployed token Split finalizes its historical slash
   assert.ok(!isClosed(w.svm, r.claim), "deployed Split retained the losing claim");
   assert.ok(!isClosed(w.svm, r.escrowAta), "deployed Split retained its token slash reserve");
   assertTokenConservation(w, r, {
-    creator: REWARD - REFUND_SLASH_RESERVE,
+    creator: REWARD - REFUND_SLASH_RESERVE + BOND,
     worker: 0n,
     treasury: 0n,
-    escrow: REFUND_SLASH_RESERVE,
+    escrow: REFUND_SLASH_RESERVE + DEPOSIT,
   }, "deployed Split before finalizer");
 
   expectOk(send(w.svm, await makeProgram(w.admin).methods
@@ -299,11 +309,11 @@ test("upgrade compatibility: deployed token Split finalizes its historical slash
       rewardMint: r.mint, tokenProgram: TOKEN_PROGRAM_ID,
       creator: w.buyer.publicKey,
     })
-    .instruction(), [w.admin]), "finalize deployed token Split");
+    .remainingAccounts([rw(ledger(r.task)), rw(r.workerAta)]).instruction(), [w.admin]), "finalize deployed token Split");
 
   assertTokenConservation(w, r, {
-    creator: REWARD - REFUND_SLASH_RESERVE,
-    worker: 0n,
+    creator: REWARD - REFUND_SLASH_RESERVE + BOND,
+    worker: DEPOSIT,
     treasury: REFUND_SLASH_RESERVE,
     escrow: 0n,
   }, "deployed Split finalized");
@@ -325,7 +335,7 @@ test("token dispute Complete: worker receives the full reward and treasury recei
   await resolveTokenDispute(w, r, true);
 
   assertTokenConservation(w, r, {
-    creator: 0n, worker: REWARD, treasury: 0n, escrow: 0n,
+    creator: BOND, worker: REWARD + DEPOSIT, treasury: 0n, escrow: 0n,
   }, "Complete");
   assertDrainedTokenEscrow(w, r, "Complete");
   assert.ok(decode(w.svm, "Task", r.task).status.Completed !== undefined, "Complete: task Completed");
@@ -359,7 +369,7 @@ test("token dispute Split: odd reward rounds one token to creator, pays both par
   const workerShare = REWARD / 2n;
   const creatorShare = REWARD - workerShare;
   assertTokenConservation(w, r, {
-    creator: creatorShare, worker: workerShare, treasury: 0n, escrow: 0n,
+    creator: creatorShare + BOND, worker: workerShare + DEPOSIT, treasury: 0n, escrow: 0n,
   }, "Split");
   assertDrainedTokenEscrow(w, r, "Split");
   assert.ok(decode(w.svm, "Task", r.task).status.Cancelled !== undefined, "Split: task Cancelled");
@@ -375,7 +385,7 @@ test("token dispute rejected: creator receives the full reward and no token or c
   await resolveTokenDispute(w, r, false);
 
   assertTokenConservation(w, r, {
-    creator: REWARD, worker: 0n, treasury: 0n, escrow: 0n,
+    creator: REWARD, worker: DEPOSIT + BOND, treasury: 0n, escrow: 0n,
   }, "Rejected");
   assertDrainedTokenEscrow(w, r, "Rejected");
   assert.ok(decode(w.svm, "Task", r.task).status.Cancelled !== undefined, "Rejected: task Cancelled");
@@ -399,7 +409,7 @@ test("token dispute expiry: permissionless expiry returns all principal and clos
 
   const crank = Keypair.generate();
   w.svm.airdrop(crank.publicKey, BigInt(10e9));
-  expectOk(send(w.svm, await makeProgram(crank).methods
+  expectOk(sendMany(w.svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 350_000 }), await makeProgram(crank).methods
     .expireDispute()
     .accounts({
       dispute: r.dispute, task: r.task, escrow: r.escrow,
@@ -411,11 +421,12 @@ test("token dispute expiry: permissionless expiry returns all principal and clos
       workerTokenAccountAta: r.workerAta, rewardMint: r.mint,
       tokenProgram: TOKEN_PROGRAM_ID,
       creatorCompletionBond: r.creatorBond, workerCompletionBond: r.workerBond,
-      taskSubmission: r.submission, taskValidationConfig: null, workerStats: agentStatsPda(w.providerAgent)})
-    .instruction(), [crank]), "token-dispute: expire");
+      taskSubmission: r.submission, taskValidationConfig: null, workerStats: agentStatsPda(w.providerAgent), systemProgram: SystemProgram.programId})
+    .remainingAccounts([rw(ledger(r.task))])
+    .instruction()], [crank]), "token-dispute: expire");
 
   assertTokenConservation(w, r, {
-    creator: REWARD, worker: 0n, treasury: 0n, escrow: 0n,
+    creator: REWARD + BOND, worker: DEPOSIT, treasury: 0n, escrow: 0n,
   }, "Expiry");
   assert.ok(isClosed(w.svm, r.escrowAta), "Expiry: token escrow ATA closed");
   assert.ok(isClosed(w.svm, r.escrow), "Expiry: TaskEscrow PDA closed");

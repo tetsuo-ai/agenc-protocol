@@ -211,16 +211,13 @@ AGENC_EXPLORER_RPC_E2E=1 SOLANA_VERIFY_BIN=/absolute/path/to/pinned/solana-verif
   node --test scripts/explorer-metadata.rpc.test.mjs
 ```
 
-The download pins the revision-8 payload, and the drill first checks that the
-release ELF is its exact prefix. Since the 2026-11-21 upgrade the live payload is
-revision 9's (`5d1ff9c6…`), so the download fails closed and the workflow fails
-on every branch until the drill is rebound with the record update. It is not a
-required check. The real PMP, Squads and Otter programs
-then execute the complete path: real 2-of-3 multisig creation, funded buffer
-upload/handoff, exact unsigned export through Squads CPI, one-approval and
-outsider failures, byte-for-byte readback, exact buffer-rent refund, replay
-rejection, stale verification-PDA creation and its approved update to the
-revision-8 commit. The old commit is a deliberate prior-state fixture created by
+The download checks the revision-9 program, deployment slot and upgrade vault.
+It verifies the release ELF, its zero padding and both payload hashes against
+the deployment recorded in `MAINNET_MAINLINE.md`. The disposable validator uses
+the existing revision-8 security document for the record creation test. The
+drill checks two-owner approval, buffer upload and rent refund, byte-for-byte
+readback, rejection of replay and unauthorized execution, and the update of a
+stale verification PDA to the revision-9 source commit. The old commit is a deliberate prior-state fixture created by
 transactions. Only Squads' **global fee/config** account is copied at genesis;
 its rent epoch is set to local epoch zero because web3 cannot represent
 `u64::MAX` exactly. No multisig, proposal, buffer or metadata lifecycle account

@@ -1251,7 +1251,7 @@ pub enum CoordinationError {
     ClaimNotReleasable,
     #[msg("This validation mode is closed for new tasks")]
     ValidationModeClosed,
-    #[msg("Creator review needs a SOL reward and a non-bid task")]
+    #[msg("Creator review cannot be used with bid tasks")]
     CreatorReviewUnsupportedForTask,
     #[msg("Task cannot be compacted yet")]
     TaskNotCompactable,
@@ -1263,4 +1263,10 @@ pub enum CoordinationError {
     InvalidModerationRentPayer,
     #[msg("A listing provider cannot moderate its own listing")]
     ModeratorIsListingProvider,
+    #[msg("Reward mint is missing or disabled")]
+    RewardMintNotAllowed,
+    #[msg("Token ledger does not match the task")]
+    InvalidTokenLedger,
+    #[msg("Token credit is unavailable")]
+    TokenCreditUnavailable,
 }

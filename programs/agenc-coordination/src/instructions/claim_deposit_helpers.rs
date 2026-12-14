@@ -1,8 +1,8 @@
 //! Revision 9 (E): claim deposit math.
 //!
-//! Every non-contest claim made through `claim_task_with_job_spec` puts down
+//! A non-contest SOL claim made through `claim_task_with_job_spec` puts down
 //! `max(10% of the worker's share, 0.005 SOL)` as surplus lamports on the claim
-//! account (the same pattern as the contest entry deposit). It comes back on the
+//! account. Token claims use the ledger and escrow ATA. It comes back on the
 //! worker's first delivery and goes to the buyer when the claim ends without a
 //! delivery after its expiry. A forfeit takes exactly the posted deposit (review
 //! R1-2 / R2-3); anything else above the rent minimum is the worker's.
@@ -20,13 +20,13 @@ use anchor_lang::prelude::*;
 
 /// The worker's share of the reward, in lamports: the whole reward for a
 /// single-worker task, `reward_amount / required_completions` for a
-/// Collaborative task. A token-reward task has no SOL-denominated share (its
-/// reward is in token base units), so it reads as 0 and the SOL floors apply.
+/// Collaborative task. The token ledger handles token-denominated shares.
 /// Integer division rounds down.
 pub fn sol_worker_share_lamports(task: &Task) -> Result<u64> {
-    if task.reward_mint.is_some() {
-        return Ok(0);
-    }
+    require!(
+        task.reward_mint.is_none(),
+        CoordinationError::InvalidTokenMint
+    );
     if task.task_type == TaskType::Collaborative {
         let parts = u64::from(task.required_completions.max(1));
         return task
@@ -220,14 +220,11 @@ mod tests {
             sol_worker_share_lamports(&task(TaskType::Collaborative, 90, 0)).unwrap(),
             90
         );
-        // Token rewards have no SOL share: the floor applies.
+        // A token share must never be priced using the lamport floor.
         let mut token = task(TaskType::Exclusive, 1_000_000_000, 1);
         token.reward_mint = Some(Pubkey::new_unique());
-        assert_eq!(sol_worker_share_lamports(&token).unwrap(), 0);
-        assert_eq!(
-            claim_deposit_lamports(sol_worker_share_lamports(&token).unwrap()).unwrap(),
-            MIN_CLAIM_DEPOSIT_LAMPORTS
-        );
+        assert!(sol_worker_share_lamports(&token).is_err());
+        assert!(posted_claim_deposit_lamports(&token).is_err());
     }
 
     #[test]

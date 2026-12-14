@@ -9,7 +9,7 @@ use crate::state::{
 use crate::utils::version::check_version_compatible;
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
-use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
+use anchor_spl::token::{Mint, Token};
 
 use super::launch_controls::require_task_type_index_enabled;
 use super::rate_limit_helpers::check_task_creation_with_optional_quota;
@@ -19,10 +19,7 @@ use super::task_init_helpers::{
     validate_description_is_content_hash, validate_task_params,
 };
 use super::task_parent_helpers::load_canonical_parent_task;
-use super::token_helpers::{
-    ensure_token_escrow_ata, validate_token_account, validate_token_escrow_account,
-    validate_token_reward_custody, AssociatedToken,
-};
+use super::token_helpers::AssociatedToken;
 
 #[derive(Accounts)]
 #[instruction(task_id: [u8; 32])]
@@ -95,8 +92,9 @@ pub struct CreateDependentTask<'info> {
     pub reward_mint: Option<Account<'info, Mint>>,
 
     /// Creator's token account holding reward tokens (optional)
+    /// CHECK: Validated and created by the shared SPL funding path.
     #[account(mut)]
-    pub creator_token_account: Option<Account<'info, TokenAccount>>,
+    pub creator_token_account: Option<UncheckedAccount<'info>>,
 
     /// Escrow's associated token account for holding reward tokens (optional).
     /// CHECK: Validated in handler via ATA derivation check
@@ -111,8 +109,8 @@ pub struct CreateDependentTask<'info> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handler(
-    ctx: Context<CreateDependentTask>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, CreateDependentTask<'info>>,
     task_id: [u8; 32],
     required_capabilities: u64,
     description: [u8; 64],
@@ -181,6 +179,12 @@ pub fn handler(
     let authority_rate_limit = ctx.accounts.authority_rate_limit.as_mut();
 
     // Check wallet-scoped rate limits to prevent multi-agent bypasses under one authority.
+    let ingress = ctx.remaining_accounts;
+    #[cfg(feature = "spl-token-rewards")]
+    let quota =
+        super::token_custody::split_prefix(ingress, if reward_mint.is_some() { 2 } else { 0 })?.1;
+    #[cfg(not(feature = "spl-token-rewards"))]
+    let quota = ingress;
     check_task_creation_with_optional_quota(
         authority_rate_limit,
         ctx.accounts.authority.key(),
@@ -188,7 +192,7 @@ pub fn handler(
         creator_agent.agent_id,
         config,
         &clock,
-        ctx.remaining_accounts,
+        quota,
     )?;
 
     // Reject zero-reward dependent tasks (issue #837)
@@ -218,88 +222,19 @@ pub fn handler(
         min_reputation,
         reward_mint,
     )?;
-    if let Some(expected_mint) = reward_mint {
-        // Token path: validate required token accounts are provided
-        require!(
-            ctx.accounts.reward_mint.is_some()
-                && ctx.accounts.creator_token_account.is_some()
-                && ctx.accounts.token_escrow_ata.is_some()
-                && ctx.accounts.token_program.is_some()
-                && ctx.accounts.associated_token_program.is_some(),
-            CoordinationError::MissingTokenAccounts
-        );
-
-        let mint = ctx
-            .accounts
-            .reward_mint
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let creator_ta = ctx
-            .accounts
-            .creator_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_escrow_ata = ctx
-            .accounts
-            .token_escrow_ata
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_program = ctx
-            .accounts
-            .token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let ata_program = ctx
-            .accounts
-            .associated_token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-        validate_token_account(
-            creator_ta.as_ref(),
-            &mint.key(),
-            &ctx.accounts.creator.key(),
-        )?;
-
-        let token_escrow_info = token_escrow_ata.to_account_info();
-        if token_escrow_info.owner == &system_program::ID {
-            ensure_token_escrow_ata(
-                &token_escrow_info,
-                &ctx.accounts.creator.to_account_info(),
-                &ctx.accounts.escrow.to_account_info(),
-                &mint.to_account_info(),
-                &ctx.accounts.system_program,
-                token_program,
-                ata_program,
-            )?;
-        }
-
-        // One centralized check covers both a freshly created ATA and a supplied
-        // existing account: classic Token owner, canonical ATA address, mint,
-        // escrow authority, and initialized state.
-        validate_token_escrow_account(&token_escrow_info, &mint.key(), &ctx.accounts.escrow.key())?;
-        validate_token_reward_custody(mint.as_ref(), &token_escrow_info)?;
-
-        // Transfer tokens from creator ATA to escrow ATA
-        token::transfer(
-            CpiContext::new(
-                token_program.to_account_info(),
-                Transfer {
-                    from: creator_ta.to_account_info(),
-                    to: ctx
-                        .accounts
-                        .token_escrow_ata
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?
-                        .to_account_info(),
-                    authority: ctx.accounts.creator.to_account_info(),
-                },
-            ),
-            reward_amount,
+    if reward_mint.is_some() {
+        use super::token_custody::{fund, named};
+        fund(
+            task,
+            ingress,
+            &ctx.accounts.creator,
+            &ctx.accounts.escrow.to_account_info(),
+            &ctx.accounts.system_program,
+            &named(&ctx.accounts.reward_mint)?,
+            &named(&ctx.accounts.creator_token_account)?,
+            &named(&ctx.accounts.token_escrow_ata)?,
+            &named(&ctx.accounts.token_program)?,
+            &named(&ctx.accounts.associated_token_program)?,
         )?;
     } else {
         // SOL path: existing lamport transfer (unchanged)

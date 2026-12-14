@@ -1,13 +1,14 @@
 // Use the decimal values that crossed the RPC boundary. Binary floating point
 // can buy an extra lamport at a ceiling, even when both inputs look integral.
 import type { Chain } from "./chain.js";
+import { trimTrailingZeros } from "./client/format.js";
 import { APPROVAL_FEE_LAMPORTS, BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { approvalFeeLimit } from "./approval.js";
 import { WalletError } from "./errors.js";
 import { childHolds } from "./child-hire-store.js";
 import type { AgentRecord, JobRecord } from "./store.js";
 
-export type JobDeposits = { total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
+export type JobDeposits = { creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
   firstRecordRent?: bigint; moderationFee?: bigint };
 const SINGLE_SIGNATURE_STEPS = 4n;
@@ -41,7 +42,7 @@ export function fractionalQuoteUsd(lamports: bigint, usdPerSol: number): string 
   const numerator = lamports * rate;
   const denominator = 1_000_000_000n * scale;
   if ((numerator * 100n) % denominator === 0n) return undefined;
-  const fraction = (numerator % denominator).toString().padStart(denominator.toString().length - 1, "0").replace(/0+$/, "");
+  const fraction = trimTrailingZeros((numerator % denominator).toString().padStart(denominator.toString().length - 1, "0"));
   return (numerator / denominator).toString() + "." + fraction;
 }
 

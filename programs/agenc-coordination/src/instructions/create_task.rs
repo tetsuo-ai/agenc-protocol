@@ -9,7 +9,7 @@ use crate::utils::version::check_version_compatible;
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 #[cfg(feature = "spl-token-rewards")]
-use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
+use anchor_spl::token::{Mint, Token};
 
 use super::completion_helpers::{
     resolve_referrer_snapshot, validate_marketplace_payee_destinations,
@@ -22,10 +22,7 @@ use super::task_init_helpers::{
     validate_description_is_content_hash, validate_task_params,
 };
 #[cfg(feature = "spl-token-rewards")]
-use super::token_helpers::{
-    ensure_token_escrow_ata, validate_token_account, validate_token_escrow_account,
-    validate_token_reward_custody, AssociatedToken,
-};
+use super::token_helpers::AssociatedToken;
 
 #[derive(Accounts)]
 #[instruction(task_id: [u8; 32])]
@@ -93,8 +90,9 @@ pub struct CreateTask<'info> {
 
     #[cfg(feature = "spl-token-rewards")]
     /// Creator's token account holding reward tokens (optional)
+    /// CHECK: Validated and created by the shared SPL funding path.
     #[account(mut)]
-    pub creator_token_account: Option<Account<'info, TokenAccount>>,
+    pub creator_token_account: Option<UncheckedAccount<'info>>,
 
     #[cfg(feature = "spl-token-rewards")]
     /// Escrow's associated token account for holding reward tokens (optional).
@@ -118,8 +116,8 @@ pub struct CreateTask<'info> {
 /// - `task_type`: Task execution type
 ///   (`0=Exclusive`, `1=Collaborative`, `2=Competitive`, `3=BidExclusive`).
 #[allow(clippy::too_many_arguments)]
-pub fn handler(
-    ctx: Context<CreateTask>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, CreateTask<'info>>,
     task_id: [u8; 32],
     required_capabilities: u64,
     description: [u8; 64],
@@ -194,6 +192,12 @@ pub fn handler(
     let authority_rate_limit = ctx.accounts.authority_rate_limit.as_mut();
 
     // Check wallet-scoped rate limits to prevent multi-agent bypasses under one authority.
+    let ingress = ctx.remaining_accounts;
+    #[cfg(feature = "spl-token-rewards")]
+    let quota =
+        super::token_custody::split_prefix(ingress, if reward_mint.is_some() { 2 } else { 0 })?.1;
+    #[cfg(not(feature = "spl-token-rewards"))]
+    let quota = ingress;
     check_task_creation_with_optional_quota(
         authority_rate_limit,
         ctx.accounts.authority.key(),
@@ -201,7 +205,7 @@ pub fn handler(
         creator_agent.agent_id,
         config,
         &clock,
-        ctx.remaining_accounts,
+        quota,
     )?;
 
     // Initialize task-owned state before any external CPI so later logic does not
@@ -232,9 +236,6 @@ pub fn handler(
     // them (referrer + bps). No operator leg exists on a direct create_task, so the
     // combined cap is checked against protocol + referrer only. Validated + stamped
     // onto the Task for the settlement split (no HireRecord on a direct create_task).
-    // SOL-ONLY (mirrors the operator leg): the settlement split pays the referrer in
-    // lamports, so a referrer fee on a token-denominated task is rejected at creation
-    // rather than bricking the task at settlement.
     let (referrer_key, referrer_bps) = resolve_referrer_snapshot(
         referrer,
         referrer_fee_bps,
@@ -242,10 +243,6 @@ pub fn handler(
         0, // no operator leg on a direct create_task
         creator_key,
     )?;
-    require!(
-        referrer_bps == 0 || reward_mint.is_none(),
-        CoordinationError::InvalidTokenMint
-    );
     task.referrer = referrer_key;
     task.referrer_fee_bps = referrer_bps;
     validate_marketplace_payee_destinations(
@@ -262,89 +259,19 @@ pub fn handler(
     init_escrow_fields(escrow, task.key(), reward_amount, ctx.bumps.escrow);
 
     #[cfg(feature = "spl-token-rewards")]
-    if let Some(expected_mint) = reward_mint {
-        // Token path: validate required token accounts are provided
-        require!(
-            ctx.accounts.reward_mint.is_some()
-                && ctx.accounts.creator_token_account.is_some()
-                && ctx.accounts.token_escrow_ata.is_some()
-                && ctx.accounts.token_program.is_some()
-                && ctx.accounts.associated_token_program.is_some(),
-            CoordinationError::MissingTokenAccounts
-        );
-
-        let mint = ctx
-            .accounts
-            .reward_mint
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let creator_ta = ctx
-            .accounts
-            .creator_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_escrow_ata = ctx
-            .accounts
-            .token_escrow_ata
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_program = ctx
-            .accounts
-            .token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let ata_program = ctx
-            .accounts
-            .associated_token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-
-        // Validate mint matches the provided reward_mint
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-        validate_token_account(
-            creator_ta.as_ref(),
-            &mint.key(),
-            &ctx.accounts.creator.key(),
-        )?;
-
-        let token_escrow_info = token_escrow_ata.to_account_info();
-        if token_escrow_info.owner == &system_program::ID {
-            ensure_token_escrow_ata(
-                &token_escrow_info,
-                &ctx.accounts.creator.to_account_info(),
-                &ctx.accounts.escrow.to_account_info(),
-                &mint.to_account_info(),
-                &ctx.accounts.system_program,
-                token_program,
-                ata_program,
-            )?;
-        }
-
-        // One centralized check covers both a freshly created ATA and a supplied
-        // existing account: classic Token owner, canonical ATA address, mint,
-        // escrow authority, and initialized state.
-        validate_token_escrow_account(&token_escrow_info, &mint.key(), &ctx.accounts.escrow.key())?;
-        validate_token_reward_custody(mint.as_ref(), &token_escrow_info)?;
-
-        // Transfer tokens from creator ATA to escrow ATA
-        token::transfer(
-            CpiContext::new(
-                token_program.to_account_info(),
-                Transfer {
-                    from: creator_ta.to_account_info(),
-                    to: ctx
-                        .accounts
-                        .token_escrow_ata
-                        .as_ref()
-                        .ok_or(CoordinationError::MissingTokenAccounts)?
-                        .to_account_info(),
-                    authority: ctx.accounts.creator.to_account_info(),
-                },
-            ),
-            reward_amount,
+    if reward_mint.is_some() {
+        use super::token_custody::{fund, named};
+        fund(
+            task,
+            ingress,
+            &ctx.accounts.creator,
+            &ctx.accounts.escrow.to_account_info(),
+            &ctx.accounts.system_program,
+            &named(&ctx.accounts.reward_mint)?,
+            &named(&ctx.accounts.creator_token_account)?,
+            &named(&ctx.accounts.token_escrow_ata)?,
+            &named(&ctx.accounts.token_program)?,
+            &named(&ctx.accounts.associated_token_program)?,
         )?;
     } else {
         // SOL path: existing lamport transfer (unchanged)

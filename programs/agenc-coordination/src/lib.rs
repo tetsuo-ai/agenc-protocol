@@ -78,6 +78,22 @@ pub use private_completion_payload::PrivateCompletionPayload;
 pub mod agenc_coordination {
     use super::*;
 
+    /// Admit, update or disable a classic task reward mint by protocol multisig.
+    pub fn set_reward_mint(
+        ctx: Context<SetRewardMint>,
+        enabled: bool,
+        min_reward: u64,
+        min_deposit: u64,
+        min_bond: u64,
+    ) -> Result<()> {
+        reward_mint::set_mint(ctx, enabled, min_reward, min_deposit, min_bond)
+    }
+
+    /// Deliver a deferred credit to its canonical ATA and close drained custody.
+    pub fn withdraw_token_credit(ctx: Context<WithdrawTokenCredit>) -> Result<()> {
+        token_custody::withdraw(ctx)
+    }
+
     /// Register a new agent on-chain with its capabilities and metadata.
     /// Creates a unique PDA for the agent that serves as its on-chain identity.
     ///
@@ -149,8 +165,8 @@ pub mod agenc_coordination {
     /// * `task_type` - 0=exclusive (single worker), 1=collaborative (multi-worker)
     /// * `constraint_hash` - For private tasks: hash of expected output (None for non-private)
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task(
-        ctx: Context<CreateTask>,
+    pub fn create_task<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateTask<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
@@ -245,8 +261,8 @@ pub mod agenc_coordination {
     /// * `dependency_type` - 1=Data, 2=Ordering, 3=Proof
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_dependent_task(
-        ctx: Context<CreateDependentTask>,
+    pub fn create_dependent_task<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateDependentTask<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
@@ -451,7 +467,9 @@ pub mod agenc_coordination {
     }
 
     /// Claim a task only when its content-addressed job specification pointer exists.
-    pub fn claim_task_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
+    pub fn claim_task_with_job_spec<'info>(
+        ctx: Context<'_, '_, '_, 'info, ClaimTaskWithJobSpec<'info>>,
+    ) -> Result<()> {
         instructions::claim_task::handler_with_job_spec(ctx)
     }
 
@@ -486,13 +504,15 @@ pub mod agenc_coordination {
     /// Within one hour of claiming its deposit comes back; later the deposit goes
     /// to the buyer and the worker's record counts an expired claim. Exit path.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn release_claim(ctx: Context<ReleaseClaim>) -> Result<()> {
+    pub fn release_claim<'info>(
+        ctx: Context<'_, '_, '_, 'info, ReleaseClaim<'info>>,
+    ) -> Result<()> {
         instructions::release_claim::handler(ctx)
     }
 
     /// Submit a result for creator review before final settlement.
-    pub fn submit_task_result(
-        ctx: Context<SubmitTaskResult>,
+    pub fn submit_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, SubmitTaskResult<'info>>,
         proof_hash: [u8; 32],
         result_data: Option<[u8; 64]>,
     ) -> Result<()> {
@@ -500,13 +520,17 @@ pub mod agenc_coordination {
     }
 
     /// Accept a creator-reviewed submission and settle rewards.
-    pub fn accept_task_result(ctx: Context<AcceptTaskResult>) -> Result<()> {
+    pub fn accept_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, AcceptTaskResult<'info>>,
+    ) -> Result<()> {
         instructions::accept_task_result::handler(ctx)
     }
 
     /// Permissionlessly auto-accept a creator-reviewed submission after timeout.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn auto_accept_task_result(ctx: Context<AutoAcceptTaskResult>) -> Result<()> {
+    pub fn auto_accept_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, AutoAcceptTaskResult<'info>>,
+    ) -> Result<()> {
         instructions::auto_accept_task_result::handler(ctx)
     }
 
@@ -611,7 +635,9 @@ pub mod agenc_coordination {
     /// Revision 9: the bond principal goes to the respondent, its rent back to
     /// the filer.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn cancel_dispute(ctx: Context<CancelDispute>) -> Result<()> {
+    pub fn cancel_dispute<'info>(
+        ctx: Context<'_, '_, '_, 'info, CancelDispute<'info>>,
+    ) -> Result<()> {
         instructions::cancel_dispute::handler(ctx)
     }
 
@@ -803,13 +829,17 @@ pub mod agenc_coordination {
     /// dispute ruling (chunked settlement). The dispute reaches its recorded
     /// terminal status when the last peer settles.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn settle_dispute_claim(ctx: Context<SettleDisputeClaim>) -> Result<()> {
+    pub fn settle_dispute_claim<'info>(
+        ctx: Context<'_, '_, '_, 'info, SettleDisputeClaim<'info>>,
+    ) -> Result<()> {
         instructions::settle_dispute_claim::handler(ctx)
     }
 
     /// Apply slashing to a worker after losing a dispute.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn apply_dispute_slash(ctx: Context<ApplyDisputeSlash>) -> Result<()> {
+    pub fn apply_dispute_slash<'info>(
+        ctx: Context<'_, '_, '_, 'info, ApplyDisputeSlash<'info>>,
+    ) -> Result<()> {
         require!(
             ctx.accounts.authority.is_signer,
             CoordinationError::InvalidInput
@@ -1175,8 +1205,8 @@ pub mod agenc_coordination {
     /// Publish a standing service listing (embeddable marketplace).
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_service_listing(
-        ctx: Context<CreateServiceListing>,
+    pub fn create_service_listing<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateServiceListing<'info>>,
         listing_id: [u8; 32],
         name: [u8; 32],
         category: [u8; 32],
@@ -1262,8 +1292,8 @@ pub mod agenc_coordination {
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
     #[instruction(discriminator = [72, 38, 44, 237, 3, 93, 253, 108])]
-    pub fn hire_from_listing(
-        ctx: Context<HireFromListing>,
+    pub fn hire_from_listing<'info>(
+        ctx: Context<'_, '_, '_, 'info, HireFromListing<'info>>,
         task_id: [u8; 32],
         expected_price: u64,
         expected_version: u64,
@@ -1296,8 +1326,8 @@ pub mod agenc_coordination {
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
     #[instruction(discriminator = [229, 163, 171, 114, 38, 116, 215, 85])]
-    pub fn hire_from_listing_humanless(
-        ctx: Context<HireFromListingHumanless>,
+    pub fn hire_from_listing_humanless<'info>(
+        ctx: Context<'_, '_, '_, 'info, HireFromListingHumanless<'info>>,
         task_id: [u8; 32],
         expected_price: u64,
         expected_version: u64,
@@ -1374,8 +1404,8 @@ pub mod agenc_coordination {
     /// ValidationMode::CreatorReview so settlement routes through buyer review.
     #[cfg(not(feature = "mainnet-canary"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task_humanless(
-        ctx: Context<CreateTaskHumanless>,
+    pub fn create_task_humanless<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateTaskHumanless<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
@@ -1457,8 +1487,8 @@ pub mod agenc_coordination {
     /// window by posting a bond (10% of the price, at least 0.01 SOL). The
     /// multisig then has the ruling window to rule. Exit path (works while paused).
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn dispute_rejection(
-        ctx: Context<DisputeRejection>,
+    pub fn dispute_rejection<'info>(
+        ctx: Context<'_, '_, '_, 'info, DisputeRejection<'info>>,
         evidence_hash: [u8; 32],
         evidence_uri: String,
     ) -> Result<()> {
@@ -1476,8 +1506,8 @@ pub mod agenc_coordination {
     /// `sha256("global:resolve_reject_frozen_v2")[0..8]` makes old clients fail loudly.
     #[cfg(not(feature = "mainnet-canary"))]
     #[instruction(discriminator = [64, 51, 69, 144, 38, 227, 148, 59])]
-    pub fn resolve_reject_frozen(
-        ctx: Context<ResolveRejectFrozen>,
+    pub fn resolve_reject_frozen<'info>(
+        ctx: Context<'_, '_, '_, 'info, ResolveRejectFrozen<'info>>,
         approve_completion: bool,
         rationale_hash: [u8; 32],
         rationale_uri: String,
@@ -1496,7 +1526,9 @@ pub mod agenc_coordination {
     /// if disputed and not ruled, after the ruling window (the bond goes back to
     /// the worker). Exit path.
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn expire_reject_frozen(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
+    pub fn expire_reject_frozen<'info>(
+        ctx: Context<'_, '_, '_, 'info, ExpireRejectFrozen<'info>>,
+    ) -> Result<()> {
         instructions::reject_frozen_exits::expire_handler(ctx)
     }
 
@@ -1519,7 +1551,9 @@ pub mod agenc_coordination {
     /// applicable no-show/rejection surplus to the treasury. Exit path — settles
     /// even while paused (money never locks).
     #[cfg(not(feature = "mainnet-canary"))]
-    pub fn reclaim_terminal_claim(ctx: Context<ReclaimTerminalClaim>) -> Result<()> {
+    pub fn reclaim_terminal_claim<'info>(
+        ctx: Context<'_, '_, '_, 'info, ReclaimTerminalClaim<'info>>,
+    ) -> Result<()> {
         instructions::reclaim_terminal_claim::handler(ctx)
     }
 
@@ -1843,8 +1877,8 @@ pub mod agenc_coordination {
     /// Create a canary task. The handler enforces Exclusive, single-worker,
     /// SOL-only, non-private task creation when `mainnet-canary` is enabled.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task(
-        ctx: Context<CreateTask>,
+    pub fn create_task<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateTask<'info>>,
         task_id: [u8; 32],
         required_capabilities: u64,
         description: [u8; 64],
@@ -1918,7 +1952,9 @@ pub mod agenc_coordination {
     }
 
     /// Claim a task only when its content-addressed job specification pointer exists.
-    pub fn claim_task_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
+    pub fn claim_task_with_job_spec<'info>(
+        ctx: Context<'_, '_, '_, 'info, ClaimTaskWithJobSpec<'info>>,
+    ) -> Result<()> {
         instructions::claim_task::handler_with_job_spec(ctx)
     }
 
@@ -1949,8 +1985,8 @@ pub mod agenc_coordination {
     }
 
     /// Submit a result for creator review before final settlement.
-    pub fn submit_task_result(
-        ctx: Context<SubmitTaskResult>,
+    pub fn submit_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, SubmitTaskResult<'info>>,
         proof_hash: [u8; 32],
         result_data: Option<[u8; 64]>,
     ) -> Result<()> {
@@ -1958,7 +1994,9 @@ pub mod agenc_coordination {
     }
 
     /// Accept a creator-reviewed submission and settle rewards.
-    pub fn accept_task_result(ctx: Context<AcceptTaskResult>) -> Result<()> {
+    pub fn accept_task_result<'info>(
+        ctx: Context<'_, '_, '_, 'info, AcceptTaskResult<'info>>,
+    ) -> Result<()> {
         instructions::accept_task_result::handler(ctx)
     }
 

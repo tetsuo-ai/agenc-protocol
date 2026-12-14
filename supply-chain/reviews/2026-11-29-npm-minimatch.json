@@ -1,0 +1,38 @@
+{
+  "advisory": "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+  "cve": "CVE-2026-118764",
+  "reviewedAt": "2026-11-29T19:45:00Z",
+  "expiresAt": "2026-12-20T00:00:00Z",
+  "owner": "protocol maintainers",
+  "record": "supply-chain/npm-advisory-reviews.json",
+  "previousReview": "The first bounded review (6eced69, reviewed 2026-11-15T11:15:00Z, expired 2026-11-29T11:15:00Z). The scheduled Supply Chain run on main (0fbbe0f) failed on that expiry at 2026-11-29T16:58Z.",
+  "package": {
+    "name": "minimatch",
+    "version": "9.0.9",
+    "root": ".",
+    "node": "node_modules/minimatch",
+    "integrity": "sha512-OBwBN9AL4dqmETlpS2zasx+vTeWclWzkblfZk7KTA5j3jeOONz/tRCnZomUyvNg83wL5Zv9Ss6HMJXAgL8R2Yg==",
+    "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-9.0.9.tgz",
+    "dev": true
+  },
+  "advisoryFacts": "Read again through the GitHub advisory API on 2026-11-29: medium severity, CWE-405, published 2026-10-30, last updated 2026-11-04, not withdrawn. Vulnerable range >= 7.0.0, < 11.0.1; first patched release 11.0.1. A caller who can supply a glob pattern can make minimatch's preprocessing generate extra pattern entries that are then compared pairwise, using excessive CPU and memory.",
+  "method": [
+    "Root package-lock.json on main 0fbbe0f (SHA-256 e6b3a1dfbeeb3df7ee80c42c463be788914be84347a5c1c7d69354494df2be57): exactly one minimatch node, node_modules/minimatch 9.0.9, dev: true, with the same registry URL and integrity as the expired review. Its only dependent is typedoc 0.28.13 (dev), which requires ^9.0.5. rel/0.1.17 (08514ee) changes no package.json or package-lock.json, so the same archive is in that tree.",
+    "npm registry and GitHub on 2026-11-29: the newest typedoc is still 0.28.20 (published 2026-07-05) and requires minimatch ^10.2.5; typedoc's default branch still declares 0.28.20 with ^10.2.5. minimatch 9.0.9 is still the newest 9.x and 10.2.6 the newest 10.x, both inside the vulnerable range; the newest release is 11.0.9. No typedoc release accepts a patched minimatch.",
+    "The only fix npm audit offers is a semver-major downgrade to typedoc 0.23.25 and typedoc-plugin-markdown 3.17.1. typedoc 0.23.25 supports TypeScript 4.6 to 4.9 only, the repository uses TypeScript 5.9.3, and typedoc-plugin-markdown 4.9.0 requires typedoc 0.28.x, so that downgrade is not usable.",
+    "Exposure is unchanged. typedoc runs only through the manual docs:api scripts of packages/sdk-ts, packages/marketplace-mcp and packages/marketplace-tools, with committed configuration whose entry point is src/index.ts. No workflow runs typedoc and no repository code imports minimatch, so no untrusted glob input reaches it.",
+    "node scripts/audit-all-npm-locks.mjs with npm 11.18.0 at 2026-11-29T19:58:13Z, with this renewed record: accepted. The root full audit reports 3 moderate packages, all one chain from this advisory (minimatch 9.0.9, then typedoc 0.28.13 and typedoc-plugin-markdown 4.9.0 through it), covered by this one exact review. Every other full audit and all six runtime (--omit=dev) audits report 0 findings.",
+    "node --test scripts/audit-all-npm-locks.test.mjs: 8 of 8 pass."
+  ],
+  "lockSha256": {
+    ".": "e6b3a1dfbeeb3df7ee80c42c463be788914be84347a5c1c7d69354494df2be57",
+    "tests-integration": "b9c5657e18bcff49072e4ee17989dcaa7d316def511cac5b0a10634a5504a915",
+    "packages/marketplace-react/examples/marketplace-starter": "fb25929a429305cd4a75cb5451f51d394d6953dfc4c85b9c9ef36fb4f0d50db4",
+    "packages/marketplace-react/test/playwright": "f226b60d9e1d64c24bed6bcd8d295f5dc9d447acb4ab4373e1f5700406568142",
+    "packages/marketplace-react/test-apps/checkout": "dd77d5b3aa33dc4251226a7d6b472a94cbbbab0c5e624904f462a0f7c3ac3ba7",
+    "packages/marketplace-react/test-apps/next-ssr": "764c564095dedd28cc3313ac51b88e095f205e59c1ec4c4f73a5b879fa0afa58"
+  },
+  "decision": "Renew the exact development-only review without changing any lockfile. The expiry is 2026-12-20T00:00:00Z, the same instant as the RUSTSEC-2025-0141 and RUSTSEC-2026-0620 Rust exceptions, so one review before that date covers every time-boxed advisory exception.",
+  "notChanged": "No npm override that forces minimatch 11 under typedoc 0.28.13: it is outside typedoc's declared range, would rewrite the root lock and is not tested against typedoc's glob handling.",
+  "removalCondition": "Remove this review when a typedoc release that accepts minimatch >= 11.0.1 is adopted, or when the root lock no longer contains minimatch 9.0.9. Re-review before 2026-12-20T00:00:00Z otherwise; never extend it only to make CI green."
+}

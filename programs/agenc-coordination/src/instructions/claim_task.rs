@@ -159,7 +159,9 @@ pub fn handler(_ctx: Context<ClaimTask>) -> Result<()> {
     Err(error!(CoordinationError::TaskJobSpecRequired))
 }
 
-pub fn handler_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
+pub fn handler_with_job_spec<'info>(
+    ctx: Context<'_, '_, '_, 'info, ClaimTaskWithJobSpec<'info>>,
+) -> Result<()> {
     validate_job_spec_pointer(ctx.accounts.task_job_spec.as_ref())?;
 
     #[cfg(not(feature = "mainnet-canary"))]
@@ -185,11 +187,17 @@ pub fn handler_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
     // Completed. Otherwise the creator can cancel the parent after assignment,
     // make completion impossible, then forfeit the trapped worker's bond as a
     // supposed no-show. Parent lives in remaining_accounts[0] for Proof tasks.
-    validate_task_dependency_for_assignment(
-        ctx.accounts.task.as_ref(),
-        ctx.remaining_accounts,
-        ctx.program_id,
+    let remaining = ctx.remaining_accounts;
+    #[cfg(feature = "spl-token-rewards")]
+    let (token, remaining) = super::token_custody::split_prefix(
+        remaining,
+        if ctx.accounts.task.reward_mint.is_some() {
+            7
+        } else {
+            0
+        },
     )?;
+    validate_task_dependency_for_assignment(ctx.accounts.task.as_ref(), remaining, ctx.program_id)?;
 
     let task_key = ctx.accounts.task.key();
     let worker_key = ctx.accounts.worker.key();
@@ -245,17 +253,30 @@ pub fn handler_with_job_spec(ctx: Context<ClaimTaskWithJobSpec>) -> Result<()> {
     // the canary keeps today's behavior.
     #[cfg(not(feature = "mainnet-canary"))]
     if !is_contest_configured_task(&ctx.accounts.task) {
-        let deposit = claim_deposit_lamports(sol_worker_share_lamports(&ctx.accounts.task)?)?;
-        anchor_lang::system_program::transfer(
-            CpiContext::new(
-                ctx.accounts.system_program.to_account_info(),
-                anchor_lang::system_program::Transfer {
-                    from: ctx.accounts.authority.to_account_info(),
-                    to: ctx.accounts.claim.to_account_info(),
-                },
-            ),
-            deposit,
-        )?;
+        let deposit = if ctx.accounts.task.reward_mint.is_some() {
+            use super::token_custody::{meta, Funds};
+            Funds::from_prefix(&ctx.accounts.task, token)?.claim(
+                worker_key,
+                &ctx.accounts.authority,
+                meta(token, 5)?,
+                meta(token, 3)?,
+                &ctx.accounts.system_program,
+                meta(token, 6)?,
+            )?
+        } else {
+            let deposit = claim_deposit_lamports(sol_worker_share_lamports(&ctx.accounts.task)?)?;
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.to_account_info(),
+                    anchor_lang::system_program::Transfer {
+                        from: ctx.accounts.authority.to_account_info(),
+                        to: ctx.accounts.claim.to_account_info(),
+                    },
+                ),
+                deposit,
+            )?;
+            deposit
+        };
         emit!(ClaimDepositPosted {
             task: task_key,
             claim: ctx.accounts.claim.key(),

@@ -195,9 +195,12 @@ describe("listingToAgentCard", () => {
   });
 
   it("prices in the SPL mint when priceMint is set", () => {
-    const card = listingToAgentCard(
-      decodedFrom(makeFixture({ priceMint: PRICE_MINT })),
-    );
+    const decoded = decodedFrom(makeFixture({ priceMint: PRICE_MINT }));
+    expect(() => listingToAgentCard(decoded)).toThrow(/decimals/);
+    const card = listingToAgentCard(decoded, { priceDecimals: 6 });
+    expect(card.price.decimals).toBe(6);
+    expect(card.price.display).toContain(PRICE_MINT);
+    expect(card.hire.priceMint).toBe(PRICE_MINT);
     expect(card.price.native).toBe(false);
     expect(card.price.denomination).toBe(PRICE_MINT);
   });
@@ -246,6 +249,16 @@ describe("listingToAgentCard", () => {
 });
 
 describe("indexerListingToAgentCard", () => {
+  it("uses indexed decimals only for the decoded mint", () => {
+    const decoded = decodedFrom(makeFixture({ priceMint: PRICE_MINT }));
+    const from = (mint: string) => indexerListingToAgentCard({
+      pda: LISTING_PDA, accountData: "",
+      decoded: { priceValue: { mint, decimals: 4 } }
+    } as unknown as IndexerListing, () => decoded);
+    expect(from(PRICE_MINT).price.display).toBe("100 " + PRICE_MINT);
+    expect(() => from(LISTING_PDA)).toThrow(/decimals/);
+  });
+
   it("decodes the indexer accountData and carries its metadata signals", () => {
     const args = makeFixture();
     const accountBytes = getServiceListingEncoder().encode(args);

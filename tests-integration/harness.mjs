@@ -9,6 +9,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { LiteSVM, FailedTransactionMetadata } from "litesvm";
+import { SolMirror } from "./sol-parity.mjs";
 import anchorPkg from "@coral-xyz/anchor";
 const { Program, AnchorProvider, BN, Wallet, BorshCoder } = anchorPkg;
 import { Connection, Keypair, PublicKey, Transaction, SystemProgram } from "@solana/web3.js";
@@ -587,8 +588,10 @@ export async function injectBidMarketplace(svm, admin, { minBond = 100_000 } = {
 }
 
 /// Build a fully wired world ready to hire: protocol + moderation config + agents + listing.
-export async function freshWorld({ price = 1_000_000, maxOpenJobs = 0, capabilities = 1, moderationEnabled, operator = null, operatorFeeBps = 0 } = {}) {
-  const svm = new LiteSVM();
+export async function freshWorld({ price = 1_000_000, maxOpenJobs = 0, capabilities = 1, moderationEnabled,
+  operator = null, operatorFeeBps = 0, compareSol = true, registrationStake = 0 } = {}) {
+  const baseline = compareSol && process.env.AGENC_SOL_BASELINE_SO;
+  const svm = baseline ? new SolMirror(baseline) : new LiteSVM();
   svm.addProgramFromFile(PID, SO);
 
   // litesvm's clock starts at unixTimestamp 0, which makes claim.claimed_at 0 —
@@ -621,7 +624,7 @@ export async function freshWorld({ price = 1_000_000, maxOpenJobs = 0, capabilit
     send(
       svm,
       await providerProg.methods
-        .registerAgent(arr(providerAgentId), new BN(capabilities), "http://provider.test", null, new BN(0))
+      .registerAgent(arr(providerAgentId), new BN(capabilities), "http://provider.test", null, new BN(registrationStake))
         .accounts({ agent: providerAgent, protocolConfig: protocolPda, authority: provider.publicKey, systemProgram: SystemProgram.programId })
         .instruction(),
       [provider],
@@ -635,7 +638,7 @@ export async function freshWorld({ price = 1_000_000, maxOpenJobs = 0, capabilit
     send(
       svm,
       await buyerProg.methods
-        .registerAgent(arr(buyerAgentId), new BN(capabilities), "http://buyer.test", null, new BN(0))
+      .registerAgent(arr(buyerAgentId), new BN(capabilities), "http://buyer.test", null, new BN(registrationStake))
         .accounts({ agent: buyerAgent, protocolConfig: protocolPda, authority: buyer.publicKey, systemProgram: SystemProgram.programId })
         .instruction(),
       [buyer],

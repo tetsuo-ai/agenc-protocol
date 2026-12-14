@@ -790,9 +790,7 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
     "utf8",
   );
   const names = deriveFullProgramInstructionNames(source);
-  // Revision 9: dispute_rejection and release_claim are new; hire_from_listing
-  // v3 replaces v2 under the same name.
-  assert.equal(names.length, 106);
+  assert.equal(names.length, 108);
   assert.ok(names.includes("dispute_rejection"));
   assert.ok(names.includes("release_claim"));
   assert.ok(names.includes("reclaim_orphan_task_child"));
@@ -808,12 +806,15 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
   const privateNames = deriveProgramInstructionNames(source, {
     privateZk: true,
   });
-  assert.equal(privateNames.length, 109);
+  assert.equal(privateNames.length, 111);
   assert.ok(privateNames.includes("complete_task_private"));
-  assert.equal(
-    deriveProgramInstructionNames(source, { mainnetCanary: true }).length,
-    25,
-  );
+  const canary = deriveProgramInstructionNames(source, { mainnetCanary: true });
+  assert.equal(canary.length, 25);
+  for (const name of ["set_reward_mint", "withdraw_token_credit"]) {
+    assert.ok(names.includes(name), `default missing ${name}`);
+    assert.ok(privateNames.includes(name), `private-zk missing ${name}`);
+    assert.ok(!canary.includes(name), `unexpected canary instruction ${name}`);
+  }
 
   const cargo = readFileSync(
     new URL("../programs/agenc-coordination/Cargo.toml", import.meta.url),
@@ -829,6 +830,18 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
     "initialize_zk_config",
     "update_zk_image_id",
   ]);
+  const frozenCanary = JSON.parse(
+    readFileSync(new URL("./canary-idl-baseline.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual([...surfaces.canary].sort(), Object.keys(frozenCanary).sort());
+  assert.throws(
+    () =>
+      assertProgramSurfaceReleasePolicy(
+        source.replace("pub fn set_reward_mint", "fn set_reward_mint"),
+        cargo,
+      ),
+    /production Rust surface must be exactly 108 instructions, found 107/,
+  );
   assert.throws(
     () =>
       assertProductionCargoFeaturePolicy(
@@ -838,6 +851,29 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
         ),
       ),
     /must be exactly \[spl-token-rewards\]/,
+  );
+
+  const { instructions } = JSON.parse(
+    readFileSync(
+      new URL("../artifacts/anchor/idl/agenc_coordination.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(
+    assertIdlMatchesProgramInstructions(instructions, surfaces.production),
+    { sourceCount: 108, idlCount: 108 },
+  );
+  const missing = instructions.filter((ix) => ix.name !== "set_reward_mint");
+  assert.throws(
+    () => assertIdlMatchesProgramInstructions(missing, surfaces.production),
+    /missing_in_idl=\[set_reward_mint\]/,
+  );
+  const substituted = instructions.map((ix) =>
+    ix.name === "withdraw_token_credit" ? { ...ix, name: "stale_ix" } : ix,
+  );
+  assert.throws(
+    () => assertIdlMatchesProgramInstructions(substituted, surfaces.production),
+    /missing_in_idl=\[withdraw_token_credit\] extra_in_idl=\[stale_ix\]/,
   );
 
   assert.deepEqual(

@@ -1,5 +1,5 @@
 import { ClaimAdmissionPaused } from "../src/claim-admission.js";
-import { findWorkerStatsPda } from "@tetsuo-ai/marketplace-sdk";
+import { findWorkerStatsPda, signerChecksBeforeBlockhash, toAgencError, type BlockhashFreeChecks } from "@tetsuo-ai/marketplace-sdk";
 import { mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -346,6 +346,111 @@ async function attemptFreshClaimWithHireSnapshot(
 }
 
 describe("fresh-claim funding shortfall", () => {
+  it("rechecks the automatic token claim against the live ledger, fees, payment limit and record", async () => {
+    const { getAddressEncoder, createNoopSigner } = await import("@solana/kit");
+    const { USDC_MINT, CLASSIC_TOKEN_PROGRAM, facade, getTokenLedgerEncoder } = await import("@tetsuo-ai/marketplace-sdk");
+    const stateDir = mkdtempSync(path.join(tmpdir(), "worker-token-funding-"));
+    const payload = { title:"direct task", summary:"worker funds" };
+    const digest = await values.canonicalJobSpecHash(payload);
+    const mint = address(USDC_MINT);
+    const [spec] = await findTaskJobSpecPda({ task: TASK });
+    const [record] = await findWorkerStatsPda({ worker: WORKER });
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const [book] = await facade.findTokenLedgerPda(TASK);
+    const source = await facade.rewardAta(WALLET,mint);
+    const currency = Buffer.alloc(82);
+    currency[44] = 6;
+    currency[45] = 1;
+    const token = Buffer.alloc(165);
+    token.set(getAddressEncoder().encode(mint));
+    token.set(getAddressEncoder().encode(WALLET),32);
+    token[108] = 1;
+    token.writeBigUInt64LE(420000n,64);
+    const ledger = Buffer.alloc(861);
+    ledger.set(getTokenLedgerEncoder().encode({
+      task:TASK, mint, creator:CREATOR, deposit:420000n, bond:600000n,
+      deposits:[PARENT,PARENT,PARENT,PARENT], depositRent:[0n,0n,0n,0n], sealed:false,
+      credits:[{wallet:CREATOR,amount:1n,rentLamports:0n}],
+    }));
+    const accounts = new Map<Address,Uint8Array>([
+      [TASK, taskData(TaskStatus.Open,{rewardMint:mint,dependsOn:null,dependencyType:DependencyType.None})],
+      [book,ledger],[source,token],[mint,currency],[record,Buffer.alloc(0)],
+      [spec,Uint8Array.from(getTaskJobSpecEncoder().encode({
+        task:TASK,creator:CREATOR,jobSpecHash:digest.bytes,jobSpecUri:SPEC_URI,
+        createdAt:1n,updatedAt:1n,bump:248,reserved:new Uint8Array(7),
+      }))],
+    ]);
+    const send = vi.fn(async () => { throw new AgencError("end of fixture", {signature:null}); });
+    const events: WorkerLogEvent[] = [];
+    const ctx = context(stateDir,accounts,{send},events);
+    ctx.signer = createNoopSigner(WALLET);
+    const cap = {minRewardAmount:"1000000",maxRewardAmount:"9000000",maxSinglePaymentAmount:"420000"};
+    ctx.config.mintCaps = { [mint]:cap };
+    ctx.fetchUri = async () => Buffer.from(JSON.stringify({
+      integrity:{algorithm:"sha256",canonicalization:"json-stable-v1",payloadHash:digest.hex},payload,
+    }));
+    let recordPaid = 1000000n;
+    let budget = 3160256n + 2790960n + FEE_HEADROOM_LAMPORTS;
+    ctx.getBalance = async key => key === WALLET ? budget : key === book ? 7094064n : key === record ? recordPaid : 0n;
+    ctx.getMinimumBalanceForRentExemption = async size => BigInt(size + 128)*6960n;
+    ctx.readAccountInfo = async key => accounts.has(key) ? {
+      executable:false, data:accounts.get(key)!, lamports:await ctx.getBalance!(key),
+      owner:key === source || key === mint ? address(CLASSIC_TOKEN_PROGRAM) :
+        key === record ? PARENT : AGENC_COORDINATION_PROGRAM_ADDRESS,
+    } : null;
+    const run = () => processCandidate(ctx,agent,{
+      task:TASK,creator:CREATOR,rewardMint:mint,rewardAmount:REWARD,requiredCapabilities:1n,parentTask:null,
+    });
+    let mutate = () => {};
+    ctx.simulateWork = async () => {
+      mutate();
+      return {fee:"5350",baseFee:"5000",changes:[
+        {address:book,delta:"123456"},{address:WALLET,delta:"-3165606"},
+        {address:record,delta:"733040"},{address:claim,delta:"2303760"},
+      ]};
+    };
+    budget--;
+    expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/ledger growth 123456/)});
+    expect(events.find(row => row.event === "task.funding-short")).toMatchObject({shortfallLamports:"1"});
+    budget++;
+    mutate = () => { ledger[317] = 2; };
+    expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/ledger changed/)});
+    mutate = () => { recordPaid--; };
+    expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/costs changed/)});
+    recordPaid++;
+    mutate = () => { cap.maxSinglePaymentAmount = "419999"; };
+    expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/payment cap/)});
+    cap.maxSinglePaymentAmount = "420000";
+    mutate = () => { token.writeBigUInt64LE(419999n,64); };
+    expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/deposit.*USDC.*SOL/)});
+    token.writeBigUInt64LE(420000n,64);
+    mutate = () => {};
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir).openClaim).toBeNull();
+    let beforeSigning = () => {};
+    ctx.tokenClaimClient = (signer, fee) => ({
+      async send() {
+        expect(fee).toBe(5350n);
+        beforeSigning();
+        try {
+          const checked = signer as TransactionSigner & BlockhashFreeChecks;
+          await checked[signerChecksBeforeBlockhash]({} as never);
+        } catch (error) { throw toAgencError(error); }
+        return send();
+      },
+    } as unknown as MarketplaceClient);
+    beforeSigning = () => { budget--; };
+    expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/insufficient funds/)});
+    budget++;
+    expect(loadState(stateDir).openClaim).toBeNull();
+    beforeSigning = () => { ledger[317] = 3; };
+    expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/ledger changed/)});
+    expect(send).not.toHaveBeenCalled();
+    beforeSigning = () => {};
+    await run();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("skips a job it cannot fund as retryable, names the shortfall and sends nothing", async () => {
     const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-funding-short-"));
     const payload = { title: "direct task", summary: "underfunded seller" };

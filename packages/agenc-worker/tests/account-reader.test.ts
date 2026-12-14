@@ -40,6 +40,7 @@ describe("Solana CLI account-reader adapter", () => {
     await expect(readers.readAccountInfo(ACCOUNT)).resolves.toEqual({
       data: new Uint8Array(),
       owner: SYSTEM_PROGRAM,
+      lamports: 1n,
       executable: false,
     });
     await expect(readers.readAccount(ACCOUNT)).resolves.toEqual(
@@ -135,6 +136,7 @@ describe("Solana CLI account-reader adapter", () => {
     {
       data: ["not base64!", "base64"],
       owner: SYSTEM_PROGRAM,
+      lamports: 1n,
       executable: false,
     },
   ])("rejects malformed RPC account info %#", async (value) => {

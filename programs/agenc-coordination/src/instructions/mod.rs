@@ -458,3 +458,12 @@ pub use vote_proposal::*;
 #[cfg(not(feature = "mainnet-canary"))]
 #[allow(ambiguous_glob_reexports)]
 pub use withdraw_reputation_stake::*;
+
+#[cfg(feature = "spl-token-rewards")]
+pub mod reward_mint;
+#[cfg(feature = "spl-token-rewards")]
+pub use reward_mint::*;
+#[cfg(feature = "spl-token-rewards")]
+pub mod token_custody;
+#[cfg(feature = "spl-token-rewards")]
+pub use token_custody::*;

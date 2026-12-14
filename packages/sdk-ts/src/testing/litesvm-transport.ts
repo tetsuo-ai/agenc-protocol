@@ -4,6 +4,7 @@
 // "confirm" is simply the send result.
 import type { LiteSVM } from "litesvm";
 import { getBase58Decoder } from "@solana/kit";
+import { ADDRESS_LOOKUP_TABLE_DISCRIMINATOR, ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableDecoder } from "@solana-program/address-lookup-table";
 import type { Transport } from "../client/index.js";
 import { loadLiteSvmPeer } from "./litesvm-peer.js";
 
@@ -35,8 +36,41 @@ export function createLiteSvmTransport(svm: LiteSVM): Transport {
         lastValidBlockHeight: 0xffff_ffff_ffff_ffffn,
       };
     },
-    async sendAndConfirm(signedTx) {
+    async resolveAddressLookupTables(keys) {
+      return Object.fromEntries(keys.map(key => {
+        const account = svm.getAccount(key);
+        if (!account.exists || account.programAddress !== ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS)
+          throw new Error("Missing or invalid address lookup table.");
+        const data = getAddressLookupTableDecoder().decode(account.data);
+        if (data.discriminator !== ADDRESS_LOOKUP_TABLE_DISCRIMINATOR)
+          throw new Error("Uninitialized address lookup table.");
+        return [key, data.addresses];
+      }));
+    },
+    async getRewardLookupAccounts(table, protocol) {
+      const read = (address: typeof table) => {
+        const account = svm.getAccount(address);
+        return account.exists ? account : null;
+      };
+      return { slot: svm.getClock().slot, table: read(table), protocol: read(protocol) };
+    },
+    async simulateTransaction(tx) {
+      // Synchronous critical section. Actual dispatch always verifies signatures.
+      svm.withSigverify(false);
+      try {
+        const result = svm.simulateTransaction(tx);
+        return {
+          err: "err" in result ? String(result.err()) : null,
+          unitsConsumed: result.meta().computeUnitsConsumed(),
+          logs: result.meta().logs(),
+        };
+      } finally {
+        svm.withSigverify(true);
+      }
+    },
+    async sendAndConfirm(signedTx, beforeSend) {
       const { FailedTransactionMetadata } = await loadLiteSvmPeer();
+      beforeSend?.();
       const result = svm.sendTransaction(signedTx);
       if (result instanceof FailedTransactionMetadata) {
         const logs = result.meta().logs();

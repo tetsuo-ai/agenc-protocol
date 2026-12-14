@@ -1,0 +1,91 @@
+{
+  "advisory": "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+  "previousReview": "supply-chain/reviews/2026-11-29-npm-minimatch.json",
+  "reviewedAt": "2026-12-04T19:20:00Z",
+  "expiresAt": "2027-01-03T00:00:00Z",
+  "owner": "protocol maintainers",
+  "package": {
+    "name": "minimatch",
+    "version": "9.0.9",
+    "root": ".",
+    "node": "node_modules/minimatch",
+    "integrity": "sha512-OBwBN9AL4dqmETlpS2zasx+vTeWclWzkblfZk7KTA5j3jeOONz/tRCnZomUyvNg83wL5Zv9Ss6HMJXAgL8R2Yg==",
+    "severity": "moderate",
+    "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-9.0.9.tgz",
+    "dev": true
+  },
+  "finding": "The GitHub advisory covers minimatch >=7.0.0 and <11.0.1. An untrusted glob pattern can cause excessive CPU and memory use.",
+  "assessment": [
+    "The root lock contains one minimatch node. Its only parent is TypeDoc 0.28.13. The registry archive matches the lock SHA-512. The three docs:api scripts run TypeDoc for local API documentation. The repository has no production minimatch import.",
+    "The registry lists 0.28.20 as the latest stable TypeDoc. All published stable 0.28.x releases require ^9.0.5, ^10.2.4 or ^10.2.5. The latest 9.x and 10.x minimatch releases are 9.0.9 and 10.2.6. Both are affected.",
+    "npm audit suggests downgrading TypeDoc to 0.23.25 and typedoc-plugin-markdown to 3.17.1. That TypeDoc release supports TypeScript 4.6 to 4.9. The root locks TypeScript 5.9.3 and the current Markdown plugin requires TypeDoc 0.28.x."
+  ],
+  "verificationCommand": "node scripts/audit-all-npm-locks.mjs --output npm-audit-evidence.json",
+  "npmVersion": "11.18.0",
+  "observedAt": "2026-12-04T19:21:55.425Z",
+  "lockAudits": [
+    {
+      "root": ".",
+      "lockSha256": "e6b3a1dfbeeb3df7ee80c42c463be788914be84347a5c1c7d69354494df2be57",
+      "fullAffectedPackages": 5,
+      "runtimeAffectedPackages": 2
+    },
+    {
+      "root": "tests-integration",
+      "lockSha256": "b9c5657e18bcff49072e4ee17989dcaa7d316def511cac5b0a10634a5504a915",
+      "fullAffectedPackages": 1,
+      "runtimeAffectedPackages": 1
+    },
+    {
+      "root": "packages/marketplace-react/examples/marketplace-starter",
+      "lockSha256": "fb25929a429305cd4a75cb5451f51d394d6953dfc4c85b9c9ef36fb4f0d50db4",
+      "fullAffectedPackages": 1,
+      "runtimeAffectedPackages": 1
+    },
+    {
+      "root": "packages/marketplace-react/test/playwright",
+      "lockSha256": "f226b60d9e1d64c24bed6bcd8d295f5dc9d447acb4ab4373e1f5700406568142",
+      "fullAffectedPackages": 1,
+      "runtimeAffectedPackages": 0
+    },
+    {
+      "root": "packages/marketplace-react/test-apps/checkout",
+      "lockSha256": "dd77d5b3aa33dc4251226a7d6b472a94cbbbab0c5e624904f462a0f7c3ac3ba7",
+      "fullAffectedPackages": 1,
+      "runtimeAffectedPackages": 1
+    },
+    {
+      "root": "packages/marketplace-react/test-apps/next-ssr",
+      "lockSha256": "764c564095dedd28cc3313ac51b88e095f205e59c1ec4c4f73a5b879fa0afa58",
+      "fullAffectedPackages": 1,
+      "runtimeAffectedPackages": 1
+    }
+  ],
+  "auditResult": "The reviewed minimatch advisory appears only in the root full scan, via TypeDoc and its Markdown plugin. The gate exited 1. Eleven of twelve scans failed on the additional findings below. The Playwright runtime scan passed.",
+  "additionalFindings": [
+    {
+      "advisory": "GHSA-c859-jr93-m5j4",
+      "scope": "Root development minimatch 9.0.9",
+      "firstPatched": "11.0.8"
+    },
+    {
+      "advisory": "GHSA-ghv9-86vm-4v8m",
+      "scope": "Root runtime cross-spawn 7.0.6",
+      "firstPatched": "7.1.0"
+    },
+    {
+      "advisory": "GHSA-m6qr-m48x-3xhh",
+      "scope": "Root runtime cross-spawn 7.0.6",
+      "firstPatched": "7.1.0"
+    },
+    {
+      "advisory": "GHSA-37g9-w4hg-h9qr",
+      "scope": "ws in all six full scans and five runtime scans",
+      "firstPatched": [
+        "7.5.14",
+        "8.23.0"
+      ]
+    }
+  ],
+  "removalCondition": "Remove this review when the supported docs toolchain drops this archive or resolves a patched minimatch. Reassess immediately if the package becomes a runtime dependency or processes external glob patterns."
+}

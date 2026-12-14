@@ -70,22 +70,29 @@ describe("the shared scan", () => {
     let held = true;
     const worker = { ...stand({ urgent: true }), held: () => held };
     const s = source(worker);
-    expect((await sweep(s)).open).toEqual([]);
+    await expect(sweep(s)).rejects.toThrow("Discovery paused");
     expect(chain.calls).toEqual([]);
     held = false;
     expect((await sweep(s)).open).toEqual(["a", "b"]);
     chain.calls.length = 0;
     held = true;
     clock.now += MIN;
-    expect((await sweep(s)).open).toEqual([]);
+    await expect(sweep(s)).rejects.toThrow("Discovery paused");
     clock.now += 60 * MIN;
-    expect((await sweep(s)).pinned).toEqual([]);
+    await expect(sweep(s)).rejects.toThrow("Discovery paused");
     expect(chain.calls).toEqual([]);
     await s.getProgramAccounts({ filters: [{ dataSize: 10 }] });
     expect(chain.calls).toEqual(["fallback"]);
     held = false;
     chain.state.open.push("c");
     expect((await sweep(s)).open).toEqual(["a", "b", "c"]);
+  });
+
+  it("does not publish an empty snapshot when the hold begins during a sweep", async () => {
+    const { chain, source } = setup();
+    const s = source({ ...stand(), held: () => chain.calls.includes("rows:pins") });
+    await expect(sweep(s)).rejects.toThrow("Discovery paused");
+    expect(chain.calls.at(-1)).toBe("rows:pins");
   });
 
   it("reads everything the first time, then asks only two key sets while nothing changed", async () => {

@@ -80,8 +80,11 @@ export function reviewAnchor(ix: SentInstruction, logs: readonly string[], signa
         Buffer.from(event.data.evidenceHash).equals(Buffer.from(parsed.data.evidenceHash))) {
       const deposit = costs.balanceChange(parsed.accounts.disputeBond.address);
       const bond = event.data.bondAmount;
+      // The token prefix follows nine named accounts. Only the SOL bond
+      // account holds both collateral and rent.
+      const nativeBond = ix.accounts.length >= 15 ? 0n : bond;
       return { ...common, action: "dispute", evidenceUri: parsed.data.evidenceUri, hash: Buffer.from(event.data.evidenceHash).toString("hex"),
-        deadline: Number(event.data.rulingDeadline) * 1000, bondLamports: bond, rentLamports: deposit !== null && deposit >= bond ? deposit - bond : null };
+        deadline: Number(event.data.rulingDeadline) * 1000, bondLamports: bond, rentLamports: deposit !== null && deposit >= nativeBond ? deposit - nativeBond : null };
     }
   }
   return null;

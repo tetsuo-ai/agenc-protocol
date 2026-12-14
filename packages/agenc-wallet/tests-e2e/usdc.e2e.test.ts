@@ -1,0 +1,1354 @@
+import { createHash } from "node:crypto";
+import { getCompiledTransactionMessageDecoder, getAddressEncoder, lamports, type Address } from "@solana/kit";
+import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS as program,
+  AgencError, failedTokenPayment, toAgencError, facade,
+  findAgentPda, findWorkerStatsPda, findProtocolConfigPda,
+  findClaimPda,
+  findTaskJobSpecPda,
+  getRewardMintEncoder,
+  getTokenLedgerEncoder,
+  getTaskJobSpecDecoder,
+  getTaskClaimDecoder,
+  findWorkerCompletionBondPda,
+  values,
+} from "@tetsuo-ai/marketplace-sdk";
+import { uploadResult } from "@tetsuo-ai/agenc-worker";
+import { afterEach, expect, it } from "vitest";
+import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
+import { transactionAccounts } from "../src/work-simulation.js";
+import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { parseUsdc, formatMoney } from "../src/client/format.js";
+import {
+  allowlist,
+  ASSOCIATED,
+  ata,
+  outstandingCredit,
+  payeeTokens,
+  prefix,
+  readToken,
+  SPL,
+  tokenFunds,
+  USDC,
+  workerMetas,
+} from "../src/token.js";
+import { readProtocolConfig, readTask, sendDisputeTurnDown } from "../src/market.js";
+import { claimTrace } from "./claim-trace.js";
+import { approvedPost, confirmDecision, confirmPayout, startWorld, type World } from "./harness.js";
+
+const programPath = process.env.AGENC_USDC_PROGRAM;
+const input = { request: "Write a short report on salt water.", reward: parseUsdc("1.000001")! };
+let world: World;
+afterEach(async () => {
+  await world?.wallet.close();
+});
+const key = (address: Address) => getAddressEncoder().encode(address);
+function put(address: Address, data: Buffer, programAddress: Address = SPL, funded = 5_000_000n) {
+  world.sandbox.market.svm.setAccount({
+    address,
+    data: Uint8Array.from(data),
+    programAddress,
+    lamports: lamports(funded),
+    executable: false,
+    space: BigInt(data.length),
+  });
+}
+async function fund(owner: Address, units: bigint, state = 1) {
+  const account = Buffer.alloc(165);
+  account.set(key(USDC));
+  account.set(key(owner), 32);
+  account.writeBigUInt64LE(units, 64);
+  account[108] = state;
+  put(await ata(owner), account);
+}
+async function balance(owner: Address) {
+  return readToken(await world.sandbox.chain.readRawAccount(await ata(owner)), owner);
+}
+async function enable(active = true) {
+  const [entry, bump] = await allowlist();
+  const data = getRewardMintEncoder().encode({
+    mint: USDC, decimals: 6, enabled: active, bump,
+    minReward: 1_000_000n, minDeposit: 300_000n, minBond: 600_000n,
+  });
+  put(entry, Buffer.from(data), program);
+}
+function emptyLedger(task: Address, creator: Address, deposit: bigint, bond: bigint) {
+  // The program reserves room for twelve credits beyond the encoded vector.
+  const data = Buffer.alloc(861);
+  data.set(getTokenLedgerEncoder().encode({
+    task, mint: USDC, creator, deposit, bond,
+    depositRent: [0n, 0n, 0n, 0n], deposits: Array<Address>(4).fill(SYSTEM_PROGRAM_ADDRESS), sealed: false, credits: [],
+  }));
+  return data;
+}
+async function seed() {
+  const mint = Buffer.alloc(82);
+  mint[44] = 6;
+  mint[45] = 1;
+  mint.writeBigUInt64LE(100_000_000n, 36);
+  mint.writeUInt32LE(1, 46);
+  mint.set(key(program), 50);
+  put(USDC, mint);
+  await enable();
+  const owner = world.wallet.mainAddress as Address;
+  await fund(owner, 10_000_000n);
+  await fund((await readProtocolConfig(world.sandbox.chain)).treasury, 0n);
+  return owner;
+}
+
+it("reads the entry, mint and ATA in the visible balance batch and skips them while hidden", async () => {
+  let reads = 0;
+  world = await startWorld({
+    chain: (chain) => ({
+      ...chain,
+      async readRawAccounts(keys, slot) {
+        if (keys.includes(USDC)) {
+          expect(keys).toContain(await ata(world.wallet.mainAddress as Address));
+          expect(keys).toContain((await allowlist())[0]);
+          reads++;
+        }
+        return chain.readRawAccounts(keys, slot);
+      },
+    }),
+  });
+  await seed();
+  world.wallet.setPolls({ visible: false, looking: false });
+  await world.wallet.overview({ fresh: true });
+  expect(reads).toBe(0);
+  world.wallet.setPolls({ visible: true, looking: true });
+  const overview = await world.wallet.overview({ fresh: true });
+  expect(overview.usdcEnabled).toBe(true);
+  expect(formatMoney(overview.main.usdcBalance!)).toBe("10 USDC");
+  expect(reads).toBe(1);
+});
+
+it.each(["missing", "frozen", "disabled", "short", "rpc"])(
+  "does not spend when a quoted currency becomes %s",
+  async (problem) => {
+    let approved = false,
+      sends = 0;
+    world = await startWorld({
+      transport: (base) => ({
+        ...base,
+        async sendAndConfirm(tx, guard) {
+          if (approved) sends++;
+          return base.sendAndConfirm(tx, guard);
+        },
+      }),
+      chain: (chain) => ({
+        ...chain,
+        async readRawAccounts(keys, slot) {
+          if (approved && keys.includes(USDC)) {
+            if (problem === "short") return [null];
+            if (problem === "rpc") throw new Error("fixture unavailable");
+            if (problem === "missing") return keys.map(() => null);
+          }
+          return chain.readRawAccounts(keys, slot);
+        },
+      }),
+    });
+    const owner = await seed();
+    const { approval } = await world.wallet.quotePost(input);
+    expect(formatMoney(approval!.price)).toBe("1.000001 USDC");
+    expect(approval!.total!.mint).toBeNull();
+    if (problem === "frozen") await fund(owner, 10_000_000n, 2);
+    if (problem === "disabled") await enable(false);
+    approved = true;
+    const result = await world.wallet.decideApproval(approval!.id, true).catch(() => null);
+    expect(result?.status).not.toBe("open");
+    expect(sends).toBe(0);
+  },
+);
+
+it("refuses unsupported denominations, a missing source and prices below the governed minimum", async () => {
+  world = await startWorld();
+  const owner = await seed();
+  await expect(world.wallet.quotePost({ ...input, reward: parseUsdc("0.999999")! })).rejects.toThrow();
+  await expect(world.wallet.quotePost({ ...input, reward: { ...input.reward, mint: SPL } })).rejects.toThrow();
+  await fund(owner, 1n);
+  await expect(world.wallet.quotePost(input)).rejects.toThrow(/USDC/);
+});
+
+// Never send a token transaction through the revision 9 SOL-only test asset.
+it.skipIf(!programPath).each(["short", "logged", "unrelated", "unknown", "lost reply"])(
+  "reconciles a %s reward payment without a second debit", async scenario => {
+    let owner: Address | undefined;
+    let sends = 0;
+    world = await startWorld({programPath:programPath!, transport: base => ({
+      ...base, async sendAndConfirm(tx, guard) {
+        if (!owner || !getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts.includes(USDC))
+          return base.sendAndConfirm(tx, guard);
+        sends++;
+        if (sends === 1) {
+          if (scenario === "short") await fund(owner, 1_000_000n);
+          if (scenario === "logged") throw new AgencError("Transfer failed", { code: 1, logs: [
+            `Program ${program} invoke [1]`, "Program log: Instruction: CreateTaskHumanless",
+            `Program ${SPL} invoke [2]`, "Program log: Instruction: Transfer", "Program log: Error: insufficient funds",
+            `Program ${SPL} failed: custom program error: 0x1`, `Program ${program} failed: custom program error: 0x1`,
+          ] });
+          if (scenario === "unrelated") throw new AgencError("Other transfer", {code:1, logs:[]});
+          if (scenario === "unknown") throw new AgencError("No reply", {signature:"unknown"});
+        }
+        try {
+          const receipt = await base.sendAndConfirm(tx,guard);
+          if (scenario === "lost reply") throw new AgencError("No reply", {signature:receipt.signature});
+          return receipt;
+        } catch (error) {
+          if (scenario === "short") {
+            const failure = toAgencError(error);
+            expect(failure.code).toBe(1);
+            // The bundled VM Token program omits the Transfer instruction label.
+            expect(failedTokenPayment(failure)).toBeNull();
+          }
+          throw error;
+        }
+      },
+    })});
+    owner = await seed();
+    const {wallet, sandbox} = world;
+    const sol = () => sandbox.chain.getBalance(owner!);
+    const before = await sol();
+    if (scenario === "short") {
+      await fund(owner, 1_000_000n);
+      await expect(wallet.quotePost(input)).rejects.toThrow(/reward.*USDC.*SOL/i);
+      expect(await sol()).toBe(before);
+      expect(sends).toBe(0);
+      await fund(owner, 1_000_001n);
+    }
+    const job = await approvedPost(wallet, input);
+    await wallet.tick();
+    const current = await wallet.getJob(job.id, true);
+    expect(sends).toBe(1);
+    if (scenario === "short") {
+      expect(current.statusText).toMatch(/SOL fee/);
+      expect(current.statusText).not.toContain("USDC balance");
+      expect(before - await sol()).toBe(5000n);
+      expect(await balance(owner)).toBe(1_000_000n);
+      await fund(owner,1_000_001n);
+      sandbox.market.svm.expireBlockhash();
+      await approvedPost(wallet,input);
+      expect(sends).toBe(2);
+      expect(await balance(owner)).toBe(0n);
+      console.log("PAYMENT", JSON.stringify({purpose:"reward",local:"0",failureFee:"5000",retry:"1000001"}));
+    } else {
+      expect(await balance(owner)).toBe(scenario === "lost reply" ? 8_999_999n : 10_000_000n);
+      if (scenario === "unrelated") {
+        expect(current.statusText).toMatch(/SOL fee/);
+        expect(current.statusText).not.toMatch(/USDC balance|Nothing was spent/);
+      }
+      if (scenario === "logged") expect(current.statusText).toMatch(/USDC balance.*SOL fee/);
+      if (scenario === "unknown") expect(current.status).not.toBe("failed");
+    }
+  },
+);
+
+it
+  .skipIf(!programPath)
+  .each([
+    "cancel",
+    "frozen refund",
+    "release",
+    "no-show",
+    "accept",
+    "auto",
+    "ruling",
+    "worker wins",
+    "expire",
+    "no ruling",
+    "partial records",
+  ])("settles a local USDC request through %s", async (exit) => {
+  let race: {payer:Address, short:bigint} | undefined;
+  let sends = 0;
+  world = await startWorld({ programPath: programPath!, transport: base => ({
+    ...base, async sendAndConfirm(tx,guard) {
+      sends++;
+      if (race) await fund(race.payer,race.short);
+      return base.sendAndConfirm(tx,guard);
+    },
+  }) });
+  const { wallet, sandbox } = world;
+  const owner = await seed();
+  const job = await approvedPost(wallet, input);
+  const task = job.task as Address;
+  const { vault, book } = await tokenFunds(task);
+  expect(await balance(owner)).toBe(8_999_999n);
+  await enable(false);
+  if (exit === "cancel" || exit === "frozen refund") {
+    if (exit === "frozen refund") await fund(owner, 8_999_999n, 2);
+    expect((await wallet.refundJob(job.id, true)).status).toBe("refunded");
+    if (exit === "frozen refund") {
+      wallet.setPolls({ visible: true, looking: true });
+      expect(await outstandingCredit(sandbox.chain, task, owner)).toBe(1_000_001n);
+      expect((await wallet.getJob(job.id, true)).statusText).toContain("1.000001 USDC is still owed");
+      // Thaw the fixture. A permissionless withdrawal pays the original address only.
+      await fund(owner, 8_999_999n);
+      const { escrow } = await tokenFunds(task);
+      const withdrawal = await facade.withdrawTokenCredit(task, USDC, owner, owner);
+      expect(withdrawal.accounts.map(({ address }) => address)).toEqual([
+        book, escrow, vault, USDC, owner, await ata(owner), owner, SPL,
+      ]);
+      const payer = await sandbox.market.fundedSigner();
+      await sandbox.chain.clientFor(payer).send([withdrawal]);
+    }
+    expect(await balance(owner)).toBe(10_000_000n);
+  } else {
+    const authority = await sandbox.market.fundedSigner();
+    await fund(authority.address, 2_000_000n);
+    const client = sandbox.chain.clientFor(authority);
+    const agentId = values.randomId32();
+    await client.registerAgent({
+      authority,
+      agentId,
+      capabilities: 1n,
+      endpoint: "https://worker.invalid",
+      metadataUri: null,
+      stakeAmount: 10_000_000n,
+    });
+    const [worker] = await findAgentPda({ agentId });
+    const [claim] = await findClaimPda({ task, bidder: worker });
+    const [pointer] = await findTaskJobSpecPda({ task });
+    const spec = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
+    const pay = async (purpose: "deposit" | "bond", units: bigint, send: () => Promise<unknown>) => {
+      const payer = authority.address;
+      const sol = () => sandbox.chain.getBalance(payer);
+      const starting = await balance(payer);
+      if (exit === "ruling") {
+        const before = await sol();
+        const count = sends;
+        await fund(payer, units - 1n);
+        await expect(send()).rejects.toThrow(new RegExp(purpose + ".*USDC.*SOL", "i"));
+        expect(sends).toBe(count);
+        expect(await sol()).toBe(before);
+        await fund(payer, units);
+        race = { payer, short: units - 1n };
+        const failed = await send().catch(error => error);
+        race = undefined;
+        expect(failed).toMatchObject({code:1});
+        expect(failedTokenPayment(failed as AgencError)).toBeNull();
+        expect(sends).toBe(count + 1);
+        expect(before - await sol()).toBe(5000n);
+        expect(await balance(payer)).toBe(units - 1n);
+        sandbox.market.svm.expireBlockhash();
+        await fund(payer, starting);
+      }
+      const before = await sol();
+      await send();
+      expect(await balance(payer)).toBe(starting - units);
+      if (exit === "ruling") console.log("PAYMENT", JSON.stringify({
+        purpose,local:"0",failureFee:"5000",retry:String(units),retrySol:String(before - await sol()),
+      }));
+    };
+    await pay("deposit",300000n, () => client.claimTaskWithJobSpec({
+      task, worker, authority, jobSpecHash: Uint8Array.from(spec.jobSpecHash),
+      rewardToken: {mint:USDC,readAccount:sandbox.chain.readRawAccount},
+    }));
+    expect(await balance(authority.address)).toBe(1_700_000n);
+    const { treasury } = await readProtocolConfig(sandbox.chain);
+    if (exit === "release" || exit === "no-show") {
+      const [workerCompletionBond] = await findWorkerCompletionBondPda({ task, workerAuthority: authority.address });
+      const noShow = exit === "no-show";
+      if (noShow) {
+        const { expiresAt } = getTaskClaimDecoder().decode((await sandbox.chain.readAccount(claim))!);
+        sandbox.advanceClock(Number(expiresAt) - (await sandbox.chain.clusterTime()) + 1);
+      }
+      const leave = noShow
+        ? await facade.expireClaim({
+            authority,
+            task,
+            worker,
+            treasury,
+            creator: owner,
+            rentRecipient: authority.address,
+            workerCompletionBond,
+          })
+        : await facade.releaseClaim({ task, worker, creator: owner, authority });
+      await client.send([prefix(leave, await workerMetas("release", task, authority.address, owner))]);
+      expect(await balance(authority.address)).toBe(noShow ? 1_700_000n : 2_000_000n);
+      await wallet.getJob(job.id, true);
+      await wallet.refundJob(job.id, true);
+      expect(await balance(owner)).toBe(noShow ? 10_300_000n : 10_000_000n);
+    } else {
+      const deliver = async (version: number) => {
+        const body = Buffer.from("The report on salt water. Version " + version);
+        const uploader = sandbox.services.resultUploader(authority)!;
+        await uploadResult({ uploaderUrl: uploader.url, body, fetchImpl: uploader.fetch! });
+        const submit = await facade.submitTaskResult({
+          task,
+          worker,
+          claim,
+          authority,
+          proofHash: createHash("sha256").update(body).digest(),
+          resultData: new Uint8Array(64).fill(version),
+        });
+        await client.send([prefix(submit, await workerMetas("submit", task, authority.address))]);
+        expect(await balance(authority.address)).toBe(2_000_000n);
+        await wallet.getJob(job.id, true);
+      };
+      await deliver(1);
+      if (exit === "auto") {
+        sandbox.advanceClock(72 * 3600 + 1);
+        const tokens = await payeeTokens(task, (await readTask(sandbox.chain, task))!, authority.address, treasury);
+        const settle = await facade.autoAcceptTaskResult({
+          task,
+          worker,
+          treasury,
+          creator: owner,
+          workerAuthority: authority.address,
+          authority,
+          ...tokens.named,
+        });
+        await client.send([prefix(settle, tokens.completion)]);
+        expect(await balance(authority.address)).toBe(2_950_001n);
+      } else if (exit === "accept") {
+        await confirmDecision(wallet, job.id, "change");
+        await deliver(2);
+        await confirmPayout(wallet, job.id);
+        expect(await balance(authority.address)).toBe(2_950_001n);
+      } else {
+        await confirmDecision(wallet, job.id, "reject");
+        if (exit !== "expire") {
+          await pay("bond",600000n, () => sendDisputeTurnDown(sandbox.chain, authority, task, worker));
+          expect(await balance(authority.address)).toBe(1_400_000n);
+          if (exit === "partial records") {
+            const { findCreatorStatsPda } = await import("@tetsuo-ai/marketplace-sdk");
+            const { sendFrozenExpiry } = await import("../src/market.js");
+            sandbox.advanceClock(3 * 86400 + 1);
+            const [workerStats] = await findWorkerStatsPda({worker});
+            const [creatorStats] = await findCreatorStatsPda({authority:owner});
+            const crank = await sandbox.market.fundedSigner();
+            put(workerStats,Buffer.alloc(0),SYSTEM_PROGRAM_ADDRESS,1000000n);
+            put(creatorStats,Buffer.alloc(0),SYSTEM_PROGRAM_ADDRESS,1500000n);
+            const debit = 733040n + 288720n + 5000n;
+            put(crank.address,Buffer.alloc(0),SYSTEM_PROGRAM_ADDRESS,debit-1n);
+            const count = sends;
+            await expect(sendFrozenExpiry(sandbox.chain,crank,task,worker)).rejects.toThrow(/SOL/);
+            expect(sends).toBe(count);
+            put(crank.address,Buffer.alloc(0),SYSTEM_PROGRAM_ADDRESS,debit);
+            await sendFrozenExpiry(sandbox.chain,crank,task,worker);
+            expect(await sandbox.chain.getBalance(crank.address)).toBe(0n);
+            console.log("EXPIRY",JSON.stringify({creator:"288720",worker:"733040",fee:"5000",debit:String(debit)}));
+          } else if (exit === "no ruling") sandbox.advanceClock(3 * 86400 + 1);
+          else await sandbox.ruleOnTurnedDown({ task, providerAgent: worker, payProvider: exit === "worker wins" });
+        } else sandbox.advanceClock(3 * 86400 + 1);
+        await wallet.tick();
+        expect(await balance(owner)).toBe(
+          exit === "worker wins" ? 8_999_999n : exit === "ruling" ? 10_600_000n : 10_000_000n,
+        );
+        expect(await balance(authority.address)).toBe(
+          exit === "worker wins" ? 2_950_001n : exit === "ruling" ? 1_400_000n : 2_000_000n,
+        );
+      }
+    }
+  }
+  await wallet.tick();
+  expect(await sandbox.chain.readRawAccount(vault)).toBeNull();
+  expect(await sandbox.chain.readRawAccount(book)).toBeNull();
+});
+
+it("quotes a listing with no provider ATA, separating account rent and the per-slot token deposits", async () => {
+  world = await startWorld({
+    earn: {
+      executor: {
+        argv: [process.execPath, "-e", "process.stdout.write('Done')", "{prompt}"],
+        mode: "sandboxed",
+        envAllowlist: [],
+        timeoutMs: 30000,
+      },
+    },
+  });
+  await seed();
+  const seller = await world.wallet.createAgent("Writer");
+  const offer = {
+    name: "Salt report",
+    summary: "One page on salt water.",
+    price: input.reward,
+    terms: { maxOpenJobs: 2 },
+  };
+  const quote = await world.wallet.quoteEarn(seller.id, offer);
+  expect(formatMoney(quote.offerPrice!)).toBe("1.000001 USDC");
+  expect(formatMoney(quote.sellerFunding!.usdcDeposits!)).toBe("0.6 USDC");
+  expect(quote.sellerFunding!.claimDeposits.lamports).toBe("0");
+  expect(quote.sellerFunding!.usdcAccountRent!.lamports).toBe(
+    String(await world.sandbox.chain.getMinimumBalanceForRentExemption(165)),
+  );
+  expect(formatMoney(quote.proceeds!.sellerNet!)).toBe("0.950001 USDC");
+  const providerAta = await ata(seller.address as Address);
+  for (const [paid, due] of [[1_000_000n, 1_039_280n], [2_039_280n, 0n]] as const) {
+    world.sandbox.market.svm.setAccount({ address: providerAta, data: new Uint8Array(),
+      lamports:lamports(paid), programAddress:SYSTEM_PROGRAM_ADDRESS, executable:false, space:0n });
+    const updated = await world.wallet.quoteEarn(seller.id, offer);
+    expect(updated.sellerFunding!.usdcAccountRent!.lamports).toBe(String(due));
+  }
+  await enable(false);
+  await expect(world.wallet.quoteEarn(seller.id, offer)).rejects.toThrow();
+});
+
+it("binds the buyer's approval to both listing price and mint, including agent hires", async () => {
+  const { getServiceListingDecoder, getServiceListingEncoder } = await import("@tetsuo-ai/marketplace-sdk");
+  const { some } = await import("@solana/kit");
+  world = await startWorld();
+  await seed();
+  const { wallet, listing, sandbox } = world;
+  const raw = sandbox.market.svm.getAccount(listing);
+  if (!raw.exists) throw new Error("No listing");
+  const account = getServiceListingDecoder().decode(raw.data);
+  const bytes = getServiceListingEncoder().encode({ ...account, price: 1_000_001n, priceMint: some(USDC) });
+  sandbox.market.svm.setAccount({ ...raw, data: Uint8Array.from(bytes), space: BigInt(bytes.length) });
+  const agent = await wallet.createAgent("Buyer");
+  const buy = { agentId: agent.id, listing, request: "Write a haiku about salt.", expectedPriceLamports: "1000001" };
+  await expect(wallet.hire(buy, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const found = (await wallet.find({ query: "haiku" })).services.find((row) => row.listing === listing);
+  expect(found?.price.mint).toBe(USDC);
+  const { job, approval } = await wallet.hire({ ...buy, expectedMint: USDC }, true);
+  expect(formatMoney(job.price)).toBe("1.000001 USDC");
+  expect(approval!.price.mint).toBe(USDC);
+  expect(approval!.service!.price.mint).toBe(USDC);
+  expect(approval!.total!.mint).toBeNull();
+  sandbox.market.svm.setAccount(raw);
+  const result = await wallet.decideApproval(approval!.id, true).catch(() => null);
+  expect(result?.task).toBeFalsy();
+});
+
+it("posts a USDC request with buyer review in one humanless instruction", async () => {
+  const { getTransactionEncoder, getCompiledTransactionMessageDecoder } = await import("@solana/kit");
+  const { getCreateTaskHumanlessInstructionDataDecoder } = await import("@tetsuo-ai/marketplace-sdk");
+  let size = 0;
+  let captured: ReturnType<ReturnType<typeof getCompiledTransactionMessageDecoder>["decode"]> | undefined;
+  world = await startWorld({
+    transport: (base) => ({
+      ...base,
+      async sendAndConfirm(tx, guard) {
+        const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+        if (message.staticAccounts.includes(USDC)) {
+          size = getTransactionEncoder().encode(tx).length;
+          captured = message;
+          throw new Error("Stopped before the SOL-only fixture.");
+        }
+        return base.sendAndConfirm(tx, guard);
+      },
+    }),
+  });
+  const owner = await seed();
+  const { approval } = await world.wallet.quotePost(input);
+  await world.wallet.decideApproval(approval!.id, true).catch(() => null);
+  expect(captured).toBeDefined();
+  const msg = captured!;
+  if (!("instructions" in msg)) throw new Error("Unsupported message format.");
+  expect(size).toBeLessThanOrEqual(1232);
+  const instructions = msg.instructions.filter((ix) => msg.staticAccounts[ix.programAddressIndex] === program);
+  expect(instructions).toHaveLength(1);
+  const create = instructions[0]!;
+  const keys = create.accountIndices!.map((i) => msg.staticAccounts[i]);
+  expect(keys.slice(7, 14)).toEqual([
+    (await allowlist())[0],
+    (await tokenFunds(keys[0]!)).book,
+    USDC,
+    await ata(owner),
+    await ata(keys[1]!),
+    SPL,
+    ASSOCIATED,
+  ]);
+  const data = getCreateTaskHumanlessInstructionDataDecoder().decode(create.data!);
+  expect(data.rewardAmount).toBe(1000001n);
+  expect(data.reviewWindowSecs).toBeGreaterThan(0n);
+  console.log("USDC humanless create bytes", size);
+});
+
+it("constructs token listing and edited price instructions without creating payee accounts on read", async () => {
+  const { sendCreateListing, sendUpdateListing } = await import("../src/market.js");
+  const { DEFAULT_SELLER_TERMS: terms } = await import("../src/client/seller-terms.js");
+  world = await startWorld();
+  await seed();
+  const provider = await world.sandbox.market.fundedSigner();
+  const agentId = values.randomId32();
+  const [providerAgent] = await findAgentPda({ agentId });
+  const instructions: import("@solana/kit").Instruction[] = [];
+  const chain = {
+    ...world.sandbox.chain,
+    clientFor: () => ({
+      send: async (ix: import("@solana/kit").Instruction[]) => {
+        instructions.push(...ix);
+        return { signature: "fixture" };
+      },
+    }),
+  } as unknown as typeof world.sandbox.chain;
+  const termsInput = { providerAgent, priceLamports: 1000001n, mint: USDC, terms };
+  await sendCreateListing(chain, provider, {
+    ...termsInput,
+    listingId: values.randomId32(),
+    specHash: values.randomId32(),
+    name: "Summary",
+    specUri: "https://writer.invalid/spec",
+    category: "other",
+    deliverySecs: 86400,
+  });
+  const accounts = instructions[0]!.accounts!.map((a) => a.address);
+  expect(accounts.slice(5, 9)).toEqual([(await allowlist())[0], USDC, await ata(provider.address), SPL]);
+  expect(await chain.readRawAccount(await ata(provider.address))).toBeNull();
+  const update = { ...termsInput, listing: accounts[0]!, spec: null };
+  await sendUpdateListing(chain, provider, update);
+  expect(instructions[1]!.accounts?.at(-1)?.address).toBe((await allowlist())[0]);
+  await enable(false);
+  await expect(sendUpdateListing(chain, provider, update)).rejects.toThrow();
+  expect(instructions).toHaveLength(2);
+});
+
+it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", async () => {
+  const { getServiceListingDecoder, getServiceListingEncoder } = await import("@tetsuo-ai/marketplace-sdk");
+  const { getCompiledTransactionMessageDecoder, some } = await import("@solana/kit");
+  let keys: readonly (Address | undefined)[] = [];
+  world = await startWorld({
+    transport: (base) => ({
+      ...base,
+      async sendAndConfirm(tx, guard) {
+        const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+        if (message.staticAccounts.includes(USDC)) {
+          if (!("instructions" in message)) throw new Error("Unsupported message format.");
+          const hire = message.instructions.find((ix) => message.staticAccounts[ix.programAddressIndex] === program)!;
+          keys = hire.accountIndices!.map((index) => message.staticAccounts[index]);
+          throw new Error("Stopped before the SOL-only fixture.");
+        }
+        return base.sendAndConfirm(tx, guard);
+      },
+    }),
+  });
+  const owner = await seed();
+  const { wallet, listing, sandbox } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  const raw = sandbox.market.svm.getAccount(listing);
+  if (!raw.exists) throw new Error("No listing");
+  const bytes = getServiceListingEncoder().encode({
+    ...getServiceListingDecoder().decode(raw.data),
+    price: 1000001n,
+    priceMint: some(USDC),
+  });
+  sandbox.market.svm.setAccount({ ...raw, data: Uint8Array.from(bytes), space: BigInt(bytes.length) });
+  const { approval } = await wallet.hire(
+    {
+      agentId: buyer.id,
+      listing,
+      request: "Write a short poem about the coast.",
+      expectedMint: USDC,
+      expectedPriceLamports: "1000001",
+    },
+    true,
+  );
+  await wallet.decideApproval(approval!.id, true).catch(() => null);
+  expect(keys.length).toBeGreaterThan(16);
+  const { book, vault } = await tokenFunds(keys[0]!);
+  expect(keys.slice(-7, -1)).toEqual([(await allowlist())[0], book, USDC, await ata(owner), vault, SPL]);
+});
+
+it.skipIf(!programPath).each([
+  ["lists, hires, delivers and pays a USDC service through the wallet worker", "ready"],
+  ["waits for collection of a deferred USDC seller payment", "frozen"],
+  ["clears the automatic claim journal on an admission veto after SDK simulation", "veto"],
+  ["quotes a single partial provider ATA across two new USDC listings", "quote"],
+] as const)(
+  "%s",
+  async (_, state) => {
+    const { eventually } = await import("./harness.js");
+    const trace = claimTrace("automatic", state === "veto");
+    world = await startWorld({
+      programPath: programPath!,
+      ...trace.hooks,
+      earn: {
+        assertNewClaimsOpen: trace.admission,
+        executor: {
+          argv: [process.execPath, "-e", "process.stdout.write('A short report about salt water.')", "{prompt}"],
+          mode: "sandboxed",
+          envAllowlist: [],
+          timeoutMs: 30000,
+        },
+        pollIntervalMs: 150,
+      },
+    });
+    const { wallet } = world;
+    const creator = await seed();
+    const seller = await wallet.createAgent("Writer");
+    const buyer = await wallet.createAgent("Buyer");
+    const offer = {
+      name: "Salt report",
+      summary: "One page on salt water.",
+      price: input.reward,
+      enableEarns: true as const,
+      setupId: "usdc-test",
+    };
+    const old = await wallet.quoteEarn(seller.id, offer);
+    put(await ata(seller.address as Address), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+    await expect(wallet.setOffer(seller.id, offer, undefined, old.quoteId)).rejects.toThrow();
+    const funding = await wallet.quoteEarn(seller.id, offer);
+    expect(funding.sellerFunding!.usdcAccountRent!.lamports).toBe("1039280");
+    await wallet.setOffer(seller.id, offer, undefined, funding.quoteId);
+    const listing = await eventually(async () => {
+      await wallet.tick();
+      const row = (await wallet.overview()).agents.find((a) => a.id === seller.id)?.earn.offer;
+      return row?.status === "live" && row.listing;
+    });
+    const provider = seller.address as Address;
+    expect(await world.sandbox.chain.readRawAccount(await ata(provider))).not.toBeNull();
+    if (state === "quote") {
+      // The old offer needs a replacement listing. The second offer shares its ATA.
+      const { getServiceListingDecoder, getServiceListingEncoder, ListingState } = await import("@tetsuo-ai/marketplace-sdk");
+      const { svm } = world.sandbox.market;
+      const raw = svm.getAccount(listing as Address);
+      if (!raw.exists) throw new Error("Missing first listing");
+      const bytes = getServiceListingEncoder().encode({
+        ...getServiceListingDecoder().decode(raw.data), state: ListingState.Retired,
+      });
+      svm.setAccount({ ...raw, data: Uint8Array.from(bytes) });
+      put(await ata(provider), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+      const both = await wallet.quoteEarn(seller.id, { ...offer, name: "Second report", setupId: "second" });
+      expect(both.sellerFunding!.usdcAccountRent!.lamports).toBe("1039280");
+      expect(both.sellerFunding!.listingRent.lamports).toBe(String(2 * 5_742_000 + 1_039_280));
+      return;
+    }
+    trace.watch(world.dataDir, seller.id);
+    await fund(provider, 1_000_000n);
+    const { approval } = await wallet.hire(
+      { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
+      true,
+    );
+    const before = await world.balance(provider);
+    const job = await wallet.decideApproval(approval!.id, true);
+    if (state === "veto") {
+      await eventually(async () => trace.refused());
+      expect(await balance(provider)).toBe(1_000_000n);
+      expect(await world.balance(provider)).toBe(before);
+      return;
+    }
+    await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered");
+    expect(await balance(provider)).toBe(1_000_000n);
+    trace.verify();
+    if (state === "frozen") await fund(provider, 1_000_000n, 2);
+    await confirmPayout(wallet, job.id);
+    if (state === "frozen") {
+      const task = job.task as Address;
+      const sellerJob = "earn_" + seller.id + "_" + task;
+      const { chain, market } = world.sandbox;
+      const open = () => wallet.getJob(sellerJob, true);
+      wallet.setPolls({ visible: true, looking: true });
+      const pending = await eventually(async () => {
+        const view = await open();
+        return view.statusText.includes("still owed") && view;
+      });
+      expect(await outstandingCredit(chain, task, provider)).toBe(950_001n);
+      expect(pending.status).toBe("problem");
+      expect((await wallet.overview()).agents.find(a => a.id === seller.id)?.usdcEarned?.units).toBe("0");
+      await fund(provider, 1_000_000n);
+      const crank = await market.fundedSigner();
+      const before = await chain.getBalance(crank.address);
+      await chain.clientFor(crank).send([await facade.withdrawTokenCredit(task, USDC, creator, provider)]);
+      expect(before - await chain.getBalance(crank.address)).toBe(5_000n);
+      expect(await outstandingCredit(chain, task, provider)).toBe(0n);
+      expect((await open()).status).toBe("paid");
+      expect((await open()).price.units).toBe("950001");
+    }
+    expect(await balance(provider)).toBe(1_950_001n);
+    await eventually(
+      async () =>
+        (await wallet.overview({ fresh: true })).agents.find((a) => a.id === seller.id)?.usdcEarned?.units === "950001",
+    );
+  },
+  60000,
+);
+
+// Use the SOL fixture to reach the lifecycle state, then replace only the
+// reward accounts. Simulate, sign and execute each exit against the VM.
+it.each(["approve", "cancel", "bond", "expiry", "ruling"])(
+  "signs a USDC %s with canonical payees",
+  async (action) => {
+    const { generateKeyPairSigner, some } = await import("@solana/kit");
+    const { getTaskEncoder } = await import("@tetsuo-ai/marketplace-sdk");
+    const { readAgent } = await import("../src/market.js");
+    const { REVIEW_ALLOWANCE } = await import("./harness.js");
+    const table = (await generateKeyPairSigner()).address;
+    let metas: Address[] = [];
+    let loadedMint = false;
+    world = await startWorld({
+      rewardLookupTable: { address: table, mint: USDC },
+      transport: (base) => ({
+        ...base,
+        async sendAndConfirm(tx, guard) {
+          const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+          const lookups = message.version === 0 ? message.addressTableLookups : undefined;
+          const keys = transactionAccounts(tx, lookups?.length
+            ? await base.resolveAddressLookupTables!(lookups.map(t => t.lookupTableAddress)) : undefined);
+          const result = await base.sendAndConfirm(tx, guard);
+          if (message.version === 0) {
+            const current = message.instructions.find(ix =>
+              keys[ix.programAddressIndex] === program && ix.accountIndices?.some(i => keys[i] === USDC));
+            if (current) {
+              metas = current.accountIndices!.map(i => keys[i]!);
+              loadedMint = !message.staticAccounts.includes(USDC);
+            }
+          }
+          return result;
+        },
+      }),
+    });
+    const { wallet, sandbox, listing } = world;
+    const buyer = await wallet.createAgent("Buyer");
+    await wallet.setPolicy(buyer.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+    await wallet.fundAgent(buyer.id, { usdCents: 500 });
+    const { job } = await wallet.hire({ agentId: buyer.id, listing, request: "Write a haiku." });
+    if (action !== "cancel") {
+      await sandbox.workOnce();
+      await wallet.getJob(job.id, true);
+      if (action !== "approve") await confirmDecision(wallet, job.id, "reject");
+    }
+    const task = job.task as Address;
+    const worker = job.provider as Address;
+    const source = (await readTask(sandbox.chain, task))!;
+    const provider = (await readAgent(sandbox.chain, worker))!.authority;
+    const { treasury } = await readProtocolConfig(sandbox.chain);
+    await seed();
+    await fund(source.creator, 9_000_000n);
+    await fund(provider, 90_000_000n);
+    const { vault, book, escrow } = await tokenFunds(task);
+    // A distinct operator pushes the multisig ruling above the inline limit.
+    const operator = (await generateKeyPairSigner()).address;
+    if (action === "ruling") await fund(operator, 0n);
+    const raw = sandbox.market.svm.getAccount(task)!;
+    if (!raw.exists) throw new Error("Expected a funded task.");
+    sandbox.market.svm.setAccount({
+      ...raw,
+      data: getTaskEncoder().encode({
+        ...source, rewardMint: some(USDC), ...(action === "ruling" && { operator, operatorFeeBps: 100 }),
+      }),
+    } as never);
+    const [protocol] = await findProtocolConfigPda();
+    put(table, Buffer.from(getAddressLookupTableEncoder().encode({
+      addresses: [protocol, SYSTEM_PROGRAM_ADDRESS, SPL, USDC, treasury, await ata(treasury)],
+      authority: null, deactivationSlot: 0xffff_ffff_ffff_ffffn,
+      lastExtendedSlot: 0n, lastExtendedSlotStartIndex: 0,
+    })), ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS);
+    sandbox.market.svm.warpToSlot(2n);
+    await fund(escrow, source.rewardAmount);
+    put(book, emptyLedger(task, source.creator, 300_000n, 640_045n), program, 6_883_440n);
+    await enable(false);
+    if (action === "ruling") await sandbox.disputeTurnDown({ task, providerAgent: worker });
+    if (action === "expiry") sandbox.advanceClock(3 * 86400 + 1);
+    const show = await wallet.getJob(job.id, true);
+    expect(show.price.mint).toBe(USDC);
+    const overview = await wallet.overview();
+    expect(overview.main.usdcHeld?.units).toBe("0");
+    expect(overview.agents.find((agent) => agent.id === buyer.id)?.usdcHeld?.units).toBe(String(source.rewardAmount));
+    if (action === "approve") {
+      const record = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+      expect(record.quote?.bond).toMatchObject({ units: "640045", mint: USDC });
+      await confirmPayout(wallet, job.id);
+    } else if (action === "cancel") await wallet.refundJob(job.id, true);
+    else if (action === "ruling")
+      await sandbox.ruleOnTurnedDown({ task, providerAgent: worker, payProvider: true });
+    else if (action === "bond") await sandbox.disputeTurnDown({ task, providerAgent: worker });
+    else await wallet.tick();
+    if (action === "ruling") {
+      expect(loadedMint).toBe(true);
+      expect(metas).toContain(await ata(operator));
+      expect(await balance(operator)).toBe(source.rewardAmount / 100n);
+    }
+    expect(metas).toContain(book);
+    expect(metas).toContain(vault);
+    expect(metas).toContain(SPL);
+    if (action === "cancel") expect(metas).toContain(await ata(source.creator));
+    else expect(metas).toContain(await ata(provider));
+    if (action === "expiry" || action === "ruling")
+      expect(metas.slice(19, 27)).toEqual([
+        book,
+        escrow,
+        vault,
+        USDC,
+        SPL,
+        await ata(source.creator),
+        await ata(provider),
+        await ata(treasury),
+      ]);
+    if (action === "approve") expect(metas).toContain(await ata(treasury));
+  },
+  15000,
+);
+
+it.skipIf(!("withRewardAccounts" in facade))(
+  "quotes a chosen worker's USDC deposit and blocks signing after it disappears",
+  async () => {
+    const { some } = await import("@solana/kit");
+    const { getTaskEncoder } = await import("@tetsuo-ai/marketplace-sdk");
+    const { eventually, setEarnWithApproval } = await import("./harness.js");
+    let sends = 0;
+    let checking = false;
+    let simulated = true;
+    let walletBalance: bigint | null = null;
+    let signer: Address | undefined;
+    let fee = 5350n;
+    world = await startWorld({
+      earn: {
+        executor: {
+          argv: [process.execPath, "-e", "process.stdout.write('A report')", "{prompt}"],
+          jobRoom: true,
+          isolatedJobRoom: true,
+          mode: "sandboxed",
+          timeoutMs: 10000,
+          envAllowlist: [],
+        },
+        chosenRoomEnabled: () => true,
+        checkExecutionReady: async () => {},
+        pollIntervalMs: 100,
+      },
+      chain: (base) => ({
+        ...base,
+        async getBalance(key) {
+          return key === signer && walletBalance !== null ? walletBalance : base.getBalance(key);
+        },
+        async simulateWork(payer, ix, guards) {
+          if (!simulated) return null;
+          if (!ix.accounts?.some((meta) => meta.address === USDC)) return base.simulateWork!(payer, ix, guards);
+          const claim = ix.accounts[5]!.address;
+          const record = ix.accounts[10]!.address;
+          if (!await base.readRawAccount(record)) put(record, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+          return {
+            changes: [
+              { address: payer, delta: String(-3160256n - fee) },
+              { address: claim, delta: "2303760" },
+              { address: ix.accounts[10]!.address, delta: "733040" },
+              { address: ix.accounts[11]!.address, delta: "123456" },
+            ],
+            fee: String(fee),
+          };
+        },
+      }),
+      transport: (base) => ({
+        ...base,
+        async sendAndConfirm(tx, guard) {
+          if (checking) {
+            sends++;
+            throw new Error("Unexpected payment.");
+          }
+          return base.sendAndConfirm(tx, guard);
+        },
+      }),
+    });
+    const { wallet, sandbox } = world;
+    await seed();
+    const worker = await wallet.createAgent("Worker");
+    wallet.chooseWork(worker.id, true);
+    const { task } = await sandbox.postOpenJob({
+      title: "Write one line",
+      instructions: "One line about water.",
+      rewardLamports: 50_000_000n,
+      deadlineSeconds: 7200,
+    });
+    const data = (await readTask(sandbox.chain, task))!;
+    const raw = sandbox.market.svm.getAccount(task)!;
+    if (!raw.exists) throw new Error("Expected an open task.");
+    sandbox.market.svm.setAccount({
+      ...raw,
+      data: getTaskEncoder().encode({ ...data, rewardAmount: 1_000_001n, rewardMint: some(USDC) }),
+    } as never);
+    const { book } = await tokenFunds(task);
+    const ledger = emptyLedger(task, data.creator, 300_011n, 600_022n);
+    ledger.writeUInt32LE(1, 281);
+    ledger.set(key(data.creator), 285);
+    ledger.writeBigUInt64LE(1n, 317);
+    put(book, ledger, program, 7_094_064n);
+    await fund(worker.address as Address, 500_000n);
+    await wallet.fundAgent(worker.id, { usdCents: 2000 });
+    await wallet.setPolicy(worker.id, {
+      askAboveCents: 500,
+      refill: { enabled: true, topUpToCents: 1, perDayCents: 500 },
+    });
+    await setEarnWithApproval(wallet, worker.id, true);
+    await eventually(
+      async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.some((row) => row.task === task),
+      5000,
+    );
+    signer = worker.address as Address;
+    const required = 3_160_256n + 2_790_960n + 1_000_000n;
+    walletBalance = required - 1n;
+    for (simulated of [false, true]) {
+      const page = await wallet.openWork(worker.id, 0, task);
+      expect(page.jobs).toHaveLength(0);
+      expect(page.shortOfMoney?.needs.units).toBe("1");
+    }
+    walletBalance = required;
+    const quote = await wallet.quoteWork(worker.id, task, "claim");
+    expect(quote.job.reward).toMatchObject({ units: "1000001", mint: USDC });
+    expect(quote.job.deposit).toMatchObject({ units: "300011", mint: USDC });
+    expect(quote.charge).toMatchObject({ units: "3165606", mint: null });
+    expect(quote.job.ledgerGrowth?.units).toBe("123456");
+    expect(quote.job.recordRent.units).toBe("733040");
+    expect(quote.flows.find(flow => flow.label === "Priority fee")?.amount.units).toBe("350");
+    checking = true;
+    fee++;
+    await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+    fee--;
+    const changed = await wallet.quoteWork(worker.id, task, "claim");
+    ledger.writeBigUInt64LE(2n, 317);
+    put(book, ledger, program, 7_094_064n);
+    await expect(wallet.decideWork(changed.id, true)).rejects.toThrow();
+    const last = await wallet.quoteWork(worker.id, task, "claim");
+    await fund(worker.address as Address, 300_010n);
+    await expect(wallet.decideWork(last.id, true)).rejects.toThrow();
+    const unfunded = await wallet.openWork(worker.id,0,task);
+    expect(unfunded.eligibility?.message).toMatch(/deposit.*USDC.*SOL/i);
+    expect(sends).toBe(0);
+  },
+  15000,
+);
+
+it("recovers a seller's USDC receipt on opening the job and never counts it twice", async () => {
+  const { emptyState, saveState } = await import("@tetsuo-ai/agenc-worker");
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  let reads = 0;
+  let worker: Address;
+  world = await startWorld({
+    chain: (chain) => ({
+      ...chain,
+      async findSettlement() {
+        reads++;
+        if (reads === 1) throw new Error("offline");
+        return {
+          worker: reads === 2 ? program : worker,
+          mint: USDC, priceLamports: 1_000_001n, feeLamports: 50_000n, sellerUnits: 950_001n, listing: null,
+        };
+      },
+    }),
+  });
+  const agent = await world.wallet.createAgent("Writer");
+  worker = (await world.sandbox.market.fundedSigner()).address;
+  const task = (await world.sandbox.market.fundedSigner()).address;
+  const owner = world.wallet.mainAddress;
+  await world.wallet.close();
+  const jobId = "earn_" + agent.id + "_" + task;
+  const record = join(world.dataDir, "state.json");
+  const store = JSON.parse(readFileSync(record, "utf8"));
+  store.workRecords = {
+    [jobId]: {
+      partiesFinal: true,
+      parties: { rewardMint: USDC, creatorWallet: owner, workerRegistration: worker, workerWallet: agent.address,
+        claimedAt: null, workerProfile: null },
+    },
+  };
+  writeFileSync(record, JSON.stringify(store));
+  const state = emptyState();
+  const hash = "ab".repeat(32);
+  state.agentIdHex = "cd".repeat(32);
+  const at = new Date(world.clock.now).toISOString();
+  state.submissions.push({
+    task, submissionSignature: "submitted", resultUri: "https://artifacts.example/artifacts/" + hash,
+    resultHashHex: hash, rewardAmount: "1000001", title: "Short report",
+    submittedAt: at, settled: true, outcome: "closed", settledAt: at, earnedLamports: null, settlementSignature: null,
+  });
+  saveState(join(world.dataDir, "earn", agent.id), state);
+  const wallet = (world.wallet = await world.reopen());
+  const earned = async () => (await wallet.overview()).agents[0]!.usdcEarned?.units;
+  wallet.setPolls({ visible: false, looking: false });
+  await wallet.getJob(jobId, true);
+  expect(reads).toBe(0);
+  wallet.setPolls({ visible: true, looking: true });
+  expect((await wallet.getJob(jobId, true)).statusText).toContain("could not verify");
+  expect((await wallet.getJob(jobId, true)).status).toBe("problem");
+  expect(await earned()).toBe("0");
+  expect((await wallet.getJob(jobId, true)).price.units).toBe("950001");
+  await wallet.getJob(jobId, true);
+  expect(await earned()).toBe("950001");
+  expect(reads).toBe(3);
+});
+
+async function registeredWorker() {
+  const { market, chain } = world.sandbox;
+  const authority = await market.fundedSigner();
+  const client = chain.clientFor(authority);
+  const agentId = values.randomId32();
+  await client.registerAgent({
+    authority, agentId, capabilities: 1n, endpoint: "https://worker.invalid",
+    metadataUri: null, stakeAmount: 10_000_000n,
+  });
+  const [worker] = await findAgentPda({ agentId });
+  return { authority, worker, client };
+}
+
+it.skipIf(!programPath)("redeems merged credits out of order after compaction with a separate crank", async () => {
+  const { tokenLedger, pendingCredit } = await import("../src/token.js");
+  const { tokenLedgerGrowth } = await import("@tetsuo-ai/marketplace-sdk");
+  world = await startWorld({ programPath: programPath! });
+  const { wallet, sandbox } = world;
+  const { chain, market } = sandbox;
+  const sol = (address: Address) => chain.getBalance(address);
+  const creator = await seed();
+  const job = await approvedPost(wallet, input);
+  const task = job.task as Address;
+  const { book, vault } = await tokenFunds(task);
+  const read = () => tokenLedger(chain, task, creator);
+  const [pointer] = await findTaskJobSpecPda({ task });
+  const spec = getTaskJobSpecDecoder().decode((await chain.readAccount(pointer))!);
+  expect((await read()).ledgerSize).toBe(861);
+  expect(await sol(book)).toBe(6_883_440n);
+  expect(await sol(vault)).toBe(2_039_280n);
+  const crank = await market.fundedSigner();
+  const workers = [];
+  for (let i = 0; i < 4; i++) {
+    const peer = await registeredWorker();
+    await fund(peer.authority.address, 2_000_000n);
+    workers.push(peer);
+  }
+  await enable(false);
+  for (const [index, topUp, back, late] of [
+    [0, 0n, 0n, false],
+    [1, 123456n, 0n, false],
+    [2, 334080n, 0n, false],
+    [1, 334080n, 334080n, false],
+    [3, 334080n, 334080n, true],
+  ] as const) {
+    const { authority, worker, client } = workers[index]!;
+    const who = authority.address;
+    const [stats] = await findWorkerStatsPda({ worker });
+    const [claim] = await findClaimPda({task,bidder:worker});
+    const first = !await chain.readRawAccount(stats);
+    if (first) put(stats, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+    if (topUp === 123456n) {
+      const row = (await chain.readRawAccount(book))!;
+      put(book, Buffer.from(row.data), program, row.lamports + 210624n);
+    }
+    const before = await sol(who);
+    const tokens = 2_000_000n - (first ? 0n : 300_000n);
+    await fund(who, tokens);
+    const terms = await read();
+    expect(await tokenLedgerGrowth(terms, chain.getMinimumBalanceForRentExemption)).toBe(topUp);
+    const rewardToken = {mint:USDC, readAccount:chain.readRawAccount};
+    await client.claimTaskWithJobSpec({ rewardToken, task, worker, authority,
+      jobSpecHash: Uint8Array.from(spec.jobSpecHash) });
+    const debit = before - await sol(who);
+    const claimRent = 2_303_760n;
+    const record = first ? 733040n : 0n;
+    expect(await sol(stats)).toBe(1_733_040n);
+    expect(await sol(claim)).toBe(claimRent);
+    expect(debit).toBe(claimRent + record + topUp + 5000n);
+    expect(await balance(who)).toBe(tokens - 300000n);
+    const held = await read();
+    expect(held.depositRent[held.deposits.indexOf(worker)]).toBe(topUp);
+    if (late) sandbox.advanceClock(3601);
+    else await fund(who, tokens - 300000n, 2);
+    const buyerBefore = await balance(creator);
+    const nativeBefore = await sol(creator);
+    const prior = await sol(who);
+    await client.releaseClaim({task,worker,authority,creator,rewardToken});
+    const returned = await sol(who) - prior;
+    expect(returned).toBe(claimRent + back - 5000n);
+    expect(await sol(creator)).toBe(nativeBefore);
+    expect(await balance(creator) - buyerBefore).toBe(late ? 300000n : 0n);
+    expect((await read()).posted(worker)).toBe(false);
+    expect((await pendingCredit(chain, task, who))?.amount ?? 0n).toBe(late ? 0n : first ? 300000n : 600000n);
+    console.log("LEDGER", JSON.stringify({index,first,late,record:String(record),claimRent:String(claimRent),
+      growth:String(topUp),claimDebit:String(debit),deposit:"300000",rentBack:String(back),
+      releaseNet:String(returned),buyerTokens:late?"300000":"0",feePerSend:"5000"}));
+  }
+  expect((await read()).ledgerSize).toBe(957);
+  expect((await read()).credits).toHaveLength(3);
+  await wallet.getJob(job.id, true);
+  await wallet.refundJob(job.id, true);
+  await wallet.tick();
+  expect((await facade.readTask(chain.readRawAccount, task)).kind).toBe("closed");
+  expect((await read()).sealed).toBe(true);
+  expect(await balance(creator)).toBe(10_300_000n);
+  const before = await sol(creator);
+  for (const [index, units, rent, size] of [
+    [1, 600000n, 123456n, 909], [0, 300000n, 0n, 909], [2, 300000n, 334080n, 0],
+  ] as const) {
+    const who = workers[index]!.authority.address;
+    expect(await pendingCredit(chain, task, who)).toMatchObject({amount:units,rentLamports:rent});
+    await fund(who, 2_000_000n - units);
+    const ix = await facade.withdrawTokenCredit(task, USDC, creator, who);
+    expect(ix.accounts[4]).toMatchObject({address:who,role:1});
+    const workerBefore = await sol(who);
+    const feeBefore = await sol(crank.address);
+    await chain.clientFor(crank).send([ix]);
+    expect(await sol(who) - workerBefore).toBe(rent);
+    expect(await balance(who)).toBe(2_000_000n);
+    expect(feeBefore - await sol(crank.address)).toBe(5000n);
+    expect(await pendingCredit(chain, task, who)).toBeNull();
+    expect((await chain.readRawAccount(book))?.data.length ?? 0).toBe(size);
+    const creatorReturn = await sol(creator) - before;
+    expect(creatorReturn).toBe(size ? 0n : 6_883_440n + 2_039_280n + 210624n);
+    console.log("REDEEM", JSON.stringify({index,units:String(units),rent:String(rent),size,creatorReturn:String(creatorReturn),crankFee:"5000"}));
+  }
+  expect(await chain.readRawAccount(vault)).toBeNull();
+}, 20000);
+
+it.skipIf(!programPath).each(["absent", "partial", "full", "initialized", "invalid"])(
+  "prices the %s provider ATA at the signed listing debit", async state => {
+    const { sendCreateListing, LISTING_ACCOUNT_SPACE } = await import("../src/market.js");
+    const { tokenEntry } = await import("../src/token.js");
+    const { DEFAULT_SELLER_TERMS: terms } = await import("../src/client/seller-terms.js");
+    let checked = false, sends = 0;
+    world = await startWorld({programPath:programPath!, transport: base => ({
+      ...base, async sendAndConfirm(tx, guard) {
+        if (checked) sends++;
+        return base.sendAndConfirm(tx,guard);
+      },
+    })});
+    await seed();
+    const { chain } = world.sandbox;
+    const {authority,worker} = await registeredWorker();
+    const provider = authority.address;
+    const key = await ata(provider);
+    if (state === "initialized") await fund(provider, 1000000n);
+    if (state === "invalid") put(key, Buffer.alloc(0), program);
+    if (state === "partial" || state === "full")
+      put(key, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, state === "full" ? 2039280n : 1000000n);
+    const offer = { providerAgent:worker, priceLamports:1000001n, mint:USDC, terms,
+      listingId:values.randomId32(),specHash:values.randomId32(),name:"Summary",
+      specUri:"https://writer.invalid/spec", category:"other", deliverySecs:86400 };
+    checked = true;
+    if (state === "invalid") {
+      await expect(sendCreateListing(chain,authority,offer)).rejects.toThrow();
+      expect(sends).toBe(0);
+      return;
+    }
+    const entry = await tokenEntry(chain,provider,offer.priceLamports,true);
+    const rent = state === "absent" ? 2039280n : state === "partial" ? 1039280n : 0n;
+    expect(entry.rent).toBe(rent);
+    expect(entry.missing).toBe(state !== "initialized");
+    const listing = await chain.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE);
+    const due = listing + rent + 5000n;
+    put(provider, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, due - 1n);
+    await expect(sendCreateListing(chain,authority,offer)).rejects.toThrow(/SOL/);
+    expect(sends).toBe(0);
+    put(provider, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, due);
+    await sendCreateListing(chain,authority,offer);
+    expect(sends).toBe(1);
+    expect(await chain.getBalance(provider)).toBe(0n);
+    expect(await balance(provider)).toBe(state === "initialized" ? 1000000n : 0n);
+    console.log("PROVIDER",JSON.stringify({state,listing:String(listing),rent:String(rent),fee:"5000",debit:String(due)}));
+  },
+);
+
+it.skipIf(!programPath).each(["request","hire"])(
+  "matches the partially funded %s and cancellation to the VM at the exact balance", async kind => {
+    const { sendRequest, sendHire, readHireableListing, findListingGate, requestDeposits, purchaseDeposits,
+      taskAddressFor, sendCancel, creatorRecordCost } = await import("../src/market.js");
+    const { readHireRent } = await import("../src/money-assertions.js");
+    const { getServiceListingEncoder, getServiceListingDecoder, findCreatorStatsPda, findTaskValidationConfigPda,
+      findHireRecordPda, findCreateTaskHumanlessAuthorityRateLimitPda } = await import("@tetsuo-ai/marketplace-sdk");
+    const { some } = await import("@solana/kit");
+    let checking = false, sends = 0;
+    world = await startWorld({programPath:programPath!, transport: base => ({
+      ...base, async sendAndConfirm(tx,guard) {
+        if (checking) sends++;
+        return base.sendAndConfirm(tx,guard);
+      },
+    })});
+    await seed();
+    const { sandbox, listing } = world;
+    const { chain, market } = sandbox;
+    const payer = await market.fundedSigner();
+    const owner = payer.address;
+    const taskId = values.randomId32();
+    const task = await taskAddressFor(owner,taskId);
+    const { book,vault,escrow } = await tokenFunds(task);
+    const [validation] = await findTaskValidationConfigPda({task});
+    const [record] = await findCreateTaskHumanlessAuthorityRateLimitPda({creator:owner});
+    const [hire] = await findHireRecordPda({task});
+    const [stats] = await findCreatorStatsPda({authority:owner});
+    const hired = kind === "hire";
+    if (hired) {
+      const row = market.svm.getAccount(listing);
+      if (!row.exists) throw new Error("Missing listing");
+      const data = getServiceListingEncoder().encode({
+        ...getServiceListingDecoder().decode(row.data), price:1000001n, priceMint:some(USDC),
+      });
+      market.svm.setAccount({...row, data:Uint8Array.from(data), space:BigInt(data.length)});
+    }
+    await fund(owner,1000001n);
+    const add = (key:Address,amount:bigint) => put(key,Buffer.alloc(0),SYSTEM_PROGRAM_ADDRESS,amount);
+    for (const key of [task,book,vault,escrow,validation,record,stats,...(hired ? [hire] : [])]) add(key,1000000n);
+    const costs = await (hired ? purchaseDeposits : requestDeposits)(chain,owner,undefined,task);
+    const custody = await facade.tokenCustodyRent(chain.readRawAccount,chain.getMinimumBalanceForRentExemption,task,USDC);
+    expect(custody).toEqual({ledger:5883440n,vault:1039280n});
+    const charged = [...costs.creationRent!,custody.ledger,custody.vault];
+    const due = charged.reduce((a,b) => a+b,5000n);
+    const common = {taskId,jobSpecHash:values.randomId32(),mint:USDC,reviewWindowSecs:86400n};
+    const send = async (target: typeof chain) => {
+      if (!hired) return sendRequest(target,payer,{...common,minReputation:0,requiredCapabilities:1n,
+        rewardLamports:1000001n,deadline:BigInt(await target.clusterTime()) + 86400n});
+      const terms = await readHireableListing(target,listing);
+      const gate = await findListingGate(target,sandbox.services,terms);
+      return sendHire(target,payer,{...common,listing,providerAgent:terms.providerAgent,priceLamports:terms.priceLamports,
+        listingVersion:terms.version,listingSpecHash:terms.specHash},gate!,
+        (await readProtocolConfig(target)).protocolFeeBps,(await readHireRent(target)).hex);
+    };
+    checking = true;
+    add(owner,due-1n);
+    await expect(send(chain)).rejects.toThrow(/SOL/);
+    add(owner,due);
+    await expect(send({...chain,quoteFee:async () => { add(book,999999n); return 5000n; }})).rejects.toThrow(/rent/);
+    add(book,1000000n);
+    expect(sends).toBe(0);
+    await send(chain);
+    expect(sends).toBe(1);
+    expect(await chain.getBalance(owner)).toBe(0n);
+    expect(await balance(owner)).toBe(0n);
+    expect(await balance(escrow)).toBe(1000001n);
+    const cancel = await creatorRecordCost(chain,owner,undefined,true);
+    expect(cancel).toBe(788720n);
+    add(owner,cancel + 4999n);
+    await expect(sendCancel(chain,payer,task,null)).rejects.toThrow(/SOL/);
+    expect(sends).toBe(1);
+    add(owner,cancel + 5000n);
+    await sendCancel(chain,payer,task,null);
+    expect(await chain.getBalance(stats)).toBe(1788720n);
+    expect(await balance(owner)).toBe(1000001n);
+    expect(await chain.readRawAccount(escrow)).toBeNull();
+    expect(await chain.getBalance(owner)).toBe(6883440n + 2039280n + 1294560n);
+    console.log("CREATION",JSON.stringify({kind,charged:charged.map(String),fee:"5000",debit:String(due),
+      principal:"1000001",cancelRecord:String(cancel),cancelFee:"5000",returned:"10217280"}));
+  },
+);
+
+it.skipIf(!programPath)("rechecks admission after SDK simulation and journals a chosen USDC claim before dispatch", async () => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  const trace = claimTrace("chosen");
+  world = await startWorld({
+    programPath: programPath!,
+    ...trace.hooks,
+    earn: {
+      assertNewClaimsOpen: trace.admission,
+      chosenRoomEnabled: () => true,
+      pollIntervalMs: 100,
+      executor: {
+        argv: [process.execPath, "-e", "process.stdout.write('A report')", "{prompt}"],
+        jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10_000, envAllowlist: [],
+      },
+    },
+  });
+  const { wallet } = world;
+  await seed();
+  const worker = await wallet.createAgent("Worker");
+  const who = worker.address as Address;
+  wallet.chooseWork(worker.id, true);
+  await fund(who, 300_000n);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await wallet.setPolicy(worker.id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(wallet, worker.id, true);
+  const { task } = await approvedPost(wallet, input);
+  await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.some(row => row.task === task));
+  trace.watch(world.dataDir, worker.id);
+  const quote = () => wallet.quoteWork(worker.id, task!, "claim");
+  const first = await quote();
+  const before = await world.balance(who);
+  await expect(wallet.decideWork(first.id, true)).rejects.toThrow();
+  expect(await balance(who)).toBe(300_000n);
+  expect(await world.balance(who)).toBe(before);
+  trace.retry();
+  const second = await quote();
+  expect(second.job.deposit).toMatchObject({ units: "300000", mint: USDC });
+  await expect(wallet.decideWork(second.id, true)).resolves.toEqual({ approved: true });
+  trace.verify();
+  expect(await balance(who)).toBe(0n);
+  expect(before - await world.balance(who)).toBe(BigInt(second.charge.units!));
+  await eventually(async () => (await wallet.openWork(worker.id)).held?.canSubmit);
+  const submit = await wallet.quoteWork(worker.id, task!, "submit");
+  await wallet.decideWork(submit.id, true);
+  expect(await balance(who)).toBe(300_000n);
+}, 30_000);

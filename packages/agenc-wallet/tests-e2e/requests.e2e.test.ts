@@ -134,7 +134,7 @@ describe("posting a request", () => {
       provider: null,
       status: "waiting",
     });
-    expect(posted.price).toEqual({ lamports: (30n * CENT).toString(), usdCents: 30 });
+    expect(posted.price).toEqual({ mint: null, decimals: 9, units: (30n * CENT).toString(), lamports: (30n * CENT).toString(), usdCents: 30 });
     expect(posted.statusText).toMatch(/^Waiting for someone to take it\. If nobody does, it is cancelled and the reward comes back in 7 days\.$/);
     expect(posted.canRefund).toBe(true);
     // While it runs, what left the balance is the reward plus exactly what
@@ -368,7 +368,7 @@ describe("posting a request", () => {
     const big = await wallet.post({ agentId: agent.id, request: "A sonnet about rain.", reward: { usdCents: 600 } });
     expect(big.job.status).toBe("needs_approval");
     expect(big.approval).toMatchObject({ kind: "request", service: null, request: "A sonnet about rain.", agentName: "My assistant" });
-    expect(big.approval!.price).toEqual({ lamports: (600n * CENT).toString(), usdCents: 600 });
+    expect(big.approval!.price).toEqual({ mint: null, decimals: 9, units: (600n * CENT).toString(), lamports: (600n * CENT).toString(), usdCents: 600 });
     expect(BigInt(big.approval!.fees.lamports)).toBeGreaterThan(0n);
     expect(BigInt(big.approval!.fromMain.lamports)).toBeGreaterThan(600n * CENT);
     expect(await world.balance(wallet.mainAddress)).toBe(mainBefore);

@@ -2782,7 +2782,7 @@ pub struct DisputeBond {
     pub filer: Pubkey,
     /// Respondent wallet. Gets the principal when the filer loses.
     pub respondent: Pubkey,
-    /// Principal held above rent.
+    /// Principal in the task denomination. SOL sits above rent. Tokens sit in the escrow ATA.
     pub amount: u64,
     /// `DisputeBond::KIND_*`.
     pub kind: u8,
@@ -3608,6 +3608,55 @@ pub fn validate_store_handle(handle: &[u8; 32]) -> bool {
         }
     }
     true
+}
+
+/// Admission and denomination policy for one classic SPL mint.
+#[account]
+#[derive(Default, InitSpace)]
+pub struct RewardMint {
+    pub mint: Pubkey,
+    pub decimals: u8,
+    pub enabled: bool,
+    pub min_reward: u64,
+    pub min_deposit: u64,
+    pub min_bond: u64,
+    pub bump: u8,
+}
+
+impl RewardMint {
+    pub const SEED: &'static [u8] = b"reward_mint";
+    pub const SIZE: usize = 8 + Self::INIT_SPACE;
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, InitSpace)]
+pub struct TokenCredit {
+    pub wallet: Pubkey,
+    pub amount: u64,
+    /// Exact growth top-up to return to this wallet when the credit clears.
+    pub rent_lamports: u64,
+}
+
+/// All principal is held in the classic ATA of the TaskEscrow address.
+/// Outstanding deposit slots name worker agents. Credits name wallet owners.
+#[account]
+#[derive(Default, InitSpace)]
+pub struct TokenLedger {
+    pub task: Pubkey,
+    pub mint: Pubkey,
+    pub creator: Pubkey,
+    pub deposit: u64,
+    pub bond: u64,
+    pub deposits: [Pubkey; 4],
+    /// Lamports paid by each corresponding deposit's worker for one extra slot.
+    pub deposit_rent: [u64; 4],
+    pub sealed: bool,
+    #[max_len(12)]
+    pub credits: Vec<TokenCredit>,
+}
+
+impl TokenLedger {
+    pub const SEED: &'static [u8] = b"token_ledger";
+    pub const SIZE: usize = 8 + Self::INIT_SPACE;
 }
 
 #[cfg(test)]

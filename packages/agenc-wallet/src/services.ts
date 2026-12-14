@@ -57,6 +57,7 @@ export interface CatalogRow {
   /** The provider's own terms, one plain line each. */
   terms: string[];
   details: DetailsState;
+  mint?: string | undefined;
   priceLamports: bigint;
   /** Average rating 1..5, or null when unrated. */
   rating: number | null;
@@ -536,7 +537,10 @@ function trimBase(url: string, label: string): string {
   if (parsed.protocol !== "https:" && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
     throw new WalletError("BAD_REQUEST", `The ${label} address must use https.`);
   }
-  return parsed.href.replace(/\/+$/, "");
+  const href = parsed.href;
+  let end = href.length;
+  while (end > 0 && href[end - 1] === "/") end--;
+  return href.slice(0, end);
 }
 
 /** The message a wallet signs so the marketplace publishes a description or a request. */

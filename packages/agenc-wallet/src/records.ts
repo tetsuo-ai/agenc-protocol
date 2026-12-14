@@ -469,7 +469,7 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
         factsCache.set(task, paid);
       }
       if (paid) {
-        if (paid.worker !== provider) continue;
+        if (paid.mint || paid.worker !== provider) continue;
         listing ??= paid.listing;
         payment ??= paid;
       }

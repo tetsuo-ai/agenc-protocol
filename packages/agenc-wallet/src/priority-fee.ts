@@ -21,6 +21,7 @@ import {
 } from "@solana/kit";
 import {
   COMPUTE_BUDGET_PROGRAM_ADDRESS,
+  prepareRewardPacket, type Transport, type RewardLookupTable,
   getSetComputeUnitLimitInstruction,
   getSetComputeUnitPriceInstruction,
 } from "@tetsuo-ai/marketplace-sdk";
@@ -208,6 +209,29 @@ export function simulationTransaction(
       ? compressTransactionMessageUsingAddressLookupTables(msg, lookupTables)
       : msg,
   );
+}
+
+/** Price the same packet used for dispatch, including all guards and signature slots. */
+export async function previewBudget(
+  rpc: FeeRpc, payer: Address, instructions: readonly Instruction[], transport: Transport,
+  table?: RewardLookupTable, configuredFloor?: bigint, balances = false,
+) {
+  const packet = await prepareRewardPacket(payer, [
+    getSetComputeUnitLimitInstruction(MAX_UNITS), getSetComputeUnitPriceInstruction(0n), ...instructions,
+  ], transport, table);
+  const tables = packet?.lookupTables;
+  const { budget, fee } = await estimateBudget(rpc, payer, instructions, configuredFloor, tables);
+  if (!packet && !balances) return { budget, fee };
+  const tx = simulationTransaction(payer, instructions, budget, tables);
+  const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
+    encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
+  }).send();
+  if (value.err !== null || value.fee !== fee)
+    throw new WalletError("PRICE_CHANGED", "The network fee or transaction changed. Review a new quote.");
+  if (packet && (typeof value.unitsConsumed !== "bigint" || value.unitsConsumed <= 0n ||
+      value.unitsConsumed * BigInt(100 + COMPUTE_MARGIN_PERCENT) > BigInt(budget.computeUnitLimit) * 100n))
+    throw new WalletError("NOT_AVAILABLE", "The compute margin changed. Review a new quote.");
+  return { budget, fee, preview: { tx, tables, value } };
 }
 
 export async function estimateBudget(

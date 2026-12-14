@@ -11,6 +11,7 @@
 //! all remaining reward principal returns to the funder. Objective claim/submission
 //! evidence may still penalize a true no-show's bonds, but never redirects principal.
 
+use super::dispute_helpers::DisputeTokens;
 use crate::errors::CoordinationError;
 use crate::events::DisputeExpired;
 use crate::instructions::agent_stats_helpers::Counter;
@@ -29,10 +30,6 @@ use crate::instructions::post_completion_bond::dependency_parent_completed;
 use crate::instructions::program_account_helpers::{remaining_account_at, remaining_account_range};
 use crate::instructions::record_account_helpers::{
     count_agent_stats, count_creator_stats, ensure_agent_stats, ensure_creator_stats,
-};
-use crate::instructions::token_helpers::{
-    close_token_escrow, transfer_tokens_from_escrow, validate_token_escrow_account,
-    validate_unchecked_token_mint,
 };
 use crate::state::{
     AgentRegistration, CompletionBond, DependencyType, Dispute, DisputeBond, DisputeStatus,
@@ -157,7 +154,7 @@ pub struct ExpireDispute<'info> {
     #[account(mut)]
     pub creator_token_account: Option<UncheckedAccount<'info>>,
 
-    /// CHECK: legacy worker-token slot retained for ABI stability; ignored on expiry.
+    /// CHECK: Canonical worker ATA for deposit and bond returns.
     #[account(mut)]
     pub worker_token_account_ata: Option<UncheckedAccount<'info>>,
 
@@ -296,14 +293,17 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
         &task.key(),
     )?;
 
+    let (prefix, remaining) = super::token_custody::split_prefix(
+        ctx.remaining_accounts,
+        usize::from(task.reward_mint.is_some()),
+    )?;
     let (dispute_remaining_accounts, accepted_bid_accounts) =
         if task.task_type == TaskType::BidExclusive {
             require!(
-                ctx.remaining_accounts.len() >= 3,
+                remaining.len() >= 3,
                 CoordinationError::BidSettlementAccountsRequired
             );
-            let split_at = ctx
-                .remaining_accounts
+            let split_at = remaining
                 .len()
                 .checked_sub(3)
                 .ok_or(CoordinationError::ArithmeticOverflow)?;
@@ -315,30 +315,30 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
                 .ok_or(CoordinationError::ArithmeticOverflow)?;
             (
                 remaining_account_range(
-                    ctx.remaining_accounts,
+                    remaining,
                     0..split_at,
                     CoordinationError::BidSettlementAccountsRequired,
                 )?,
                 Some((
                     remaining_account_at(
-                        ctx.remaining_accounts,
+                        remaining,
                         split_at,
                         CoordinationError::BidSettlementAccountsRequired,
                     )?,
                     remaining_account_at(
-                        ctx.remaining_accounts,
+                        remaining,
                         accepted_bid_index,
                         CoordinationError::BidSettlementAccountsRequired,
                     )?,
                     remaining_account_at(
-                        ctx.remaining_accounts,
+                        remaining,
                         bidder_state_index,
                         CoordinationError::BidSettlementAccountsRequired,
                     )?,
                 )),
             )
         } else {
-            (ctx.remaining_accounts, None)
+            (remaining, None)
         };
 
     let remaining_funds = escrow
@@ -352,7 +352,7 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
     // evidence below; it must never redirect task principal.
     let creator_amount = remaining_funds;
     let worker_amount = 0;
-    let is_token_task = task.reward_mint.is_some();
+
     let task_key = task.key();
     dispute.initiator_outcome_counter_tracked()?;
 
@@ -368,86 +368,25 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
         CoordinationError::InvalidInput,
     )?;
 
-    if remaining_funds > 0 {
-        if is_token_task {
-            require!(
-                ctx.accounts.token_escrow_ata.is_some()
-                    && ctx.accounts.reward_mint.is_some()
-                    && ctx.accounts.token_program.is_some(),
-                CoordinationError::MissingTokenAccounts
-            );
-            let mint = ctx
-                .accounts
-                .reward_mint
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let expected_mint = task
-                .reward_mint
-                .ok_or(CoordinationError::InvalidTokenMint)?;
-            require!(
-                mint.key() == expected_mint,
-                CoordinationError::InvalidTokenMint
-            );
-            let token_escrow = ctx
-                .accounts
-                .token_escrow_ata
-                .as_mut()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            validate_token_escrow_account(
-                &token_escrow.to_account_info(),
-                &mint.key(),
-                &escrow.key(),
-            )?;
-            let token_escrow_starting_amount =
-                anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-                    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-            let token_program = ctx
-                .accounts
-                .token_program
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?;
-            let task_key_bytes = task_key.to_bytes();
-            let bump_slice = [escrow.bump];
-            let escrow_seeds: &[&[u8]] = &[b"escrow", task_key_bytes.as_ref(), &bump_slice];
-            let creator_ta = ctx
-                .accounts
-                .creator_token_account
-                .as_ref()
-                .ok_or(CoordinationError::MissingTokenAccounts)?
-                .to_account_info();
-            validate_unchecked_token_mint(&creator_ta, &mint.key(), &ctx.accounts.creator.key())?;
-            transfer_tokens_from_escrow(
-                token_escrow,
-                &creator_ta,
-                &escrow.to_account_info(),
-                remaining_funds,
-                escrow_seeds,
-                token_program,
-            )?;
-
-            // Unsolicited residual dust follows principal back to the creator.
-            let residual_amount = token_escrow_starting_amount
-                .checked_sub(remaining_funds)
-                .ok_or(CoordinationError::ArithmeticOverflow)?;
-            close_token_escrow(
-                token_escrow,
-                residual_amount,
-                &creator_ta,
-                &ctx.accounts.creator.to_account_info(),
-                &escrow.to_account_info(),
-                escrow_seeds,
-                token_program,
-            )?;
-        } else {
-            transfer_lamports(
-                &escrow.to_account_info(),
-                &ctx.accounts.creator.to_account_info(),
-                remaining_funds,
-            )?;
-        }
+    let mut tokens = DisputeTokens::load(
+        task,
+        prefix,
+        &escrow.to_account_info(),
+        &ctx.accounts.token_escrow_ata,
+        &ctx.accounts.reward_mint,
+        &ctx.accounts.token_program,
+        &ctx.accounts.creator_token_account,
+        &ctx.accounts.worker_token_account_ata,
+    )?;
+    if let Some(t) = tokens.as_mut() {
+        t.funds.pay(task.creator, &t.buyer, remaining_funds)?;
+    } else if remaining_funds > 0 {
+        transfer_lamports(
+            &escrow.to_account_info(),
+            &ctx.accounts.creator.to_account_info(),
+            remaining_funds,
+        )?;
     }
-
-    // Decrement defendant counters deterministically (fix #544, #842)
     let worker = ctx
         .accounts
         .worker
@@ -559,7 +498,25 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
     // creator's record counts it. A delivered claim had its deposit back at
     // submit, and a bid claim carries a bid bond instead (settled above).
     // Review R1-2 / R2-3: exactly the posted deposit, never older rent.
-    let deposit_forfeited = if no_show_penalty_allowed && task.task_type != TaskType::BidExclusive {
+    let deposit_forfeited = if let Some(t) = tokens.as_mut() {
+        let dest = if no_show_penalty_allowed {
+            &t.buyer
+        } else {
+            &t.worker
+        };
+        let amount = t.funds.settle_deposit(
+            defendant_worker_key,
+            &worker_wallet_info,
+            no_show_penalty_allowed,
+            dest,
+            clock.unix_timestamp,
+        )?;
+        if no_show_penalty_allowed {
+            amount
+        } else {
+            0
+        }
+    } else if no_show_penalty_allowed && task.task_type != TaskType::BidExclusive {
         forfeit_claim_deposit(
             &claim.to_account_info(),
             &ctx.accounts.creator.to_account_info(),
@@ -636,6 +593,7 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
             (&worker_wallet_info, &creator_info)
         };
         settle_dispute_bond(
+            tokens.as_deref_mut().map(DisputeTokens::bond),
             &ctx.accounts.dispute_bond.to_account_info(),
             &dispute.key(),
             &task_key,
@@ -647,6 +605,10 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireDispute<'info>>) -> 
         )?;
     }
 
+    if let Some(t) = tokens.as_mut() {
+        t.funds
+            .finish(&ctx.accounts.creator, task.creator, &t.buyer)?;
+    }
     emit!(DisputeExpired {
         dispute_id: dispute.dispute_id,
         task_id: task.task_id,

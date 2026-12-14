@@ -9,7 +9,7 @@
 //! `ValidationMode::Auto` auto-pay-no-recourse trap: a human buyer always gets to
 //! review a submission before funds are released.
 //!
-//! Additive + SOL-only + single-worker Exclusive (v1). Rate-limited on the wallet
+//! Single-worker Exclusive with SOL or an admitted reward mint. Rate-limited on the wallet
 //! pubkey (no agent identity).
 
 use crate::errors::CoordinationError;
@@ -89,8 +89,8 @@ pub struct CreateTaskHumanless<'info> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handler(
-    ctx: Context<CreateTaskHumanless>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, CreateTaskHumanless<'info>>,
     task_id: [u8; 32],
     required_capabilities: u64,
     description: [u8; 64],
@@ -101,7 +101,6 @@ pub fn handler(
     referrer: Option<Pubkey>,
     referrer_fee_bps: u16,
 ) -> Result<()> {
-    // v1: single-worker Exclusive, SOL-only.
     validate_task_params(
         &task_id,
         &description,
@@ -125,6 +124,16 @@ pub fn handler(
 
     let protocol_fee_bps = config.protocol_fee_bps;
 
+    // Zero or one remaining account was the entire SOL surface (optional
+    // quota). All longer lists must contain a complete token prefix.
+    let count = if ctx.remaining_accounts.len() > 1 {
+        7
+    } else {
+        0
+    };
+    let (ingress, quota) = super::token_custody::split_prefix(ctx.remaining_accounts, count)?;
+    let reward_mint = ingress.get(2).map(|account| account.key());
+
     // Wallet-scoped rate limit. No invoking agent ⇒ zero agent id (the limit is
     // keyed by the authority/wallet, not the agent — see rate_limit_helpers).
     check_task_creation_with_optional_quota(
@@ -134,7 +143,7 @@ pub fn handler(
         [0u8; 32],
         config,
         &clock,
-        ctx.remaining_accounts,
+        quota,
     )?;
 
     let escrow_key = ctx.accounts.escrow.key();
@@ -156,7 +165,7 @@ pub fn handler(
         protocol_fee_bps,
         clock.unix_timestamp,
         min_reputation,
-        None, // reward_mint: SOL only
+        reward_mint,
     )?;
     // Mark the task as manual-validation so submit/accept route through CreatorReview
     // (without this, is_manual_validation_task is false and submit_task_result rejects
@@ -182,17 +191,26 @@ pub fn handler(
     let escrow = ctx.accounts.escrow.as_mut();
     init_escrow_fields(escrow, task_key, reward_amount, ctx.bumps.escrow);
 
-    // Fund escrow from the buyer (SOL).
-    system_program::transfer(
-        CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            system_program::Transfer {
-                from: ctx.accounts.creator.to_account_info(),
-                to: ctx.accounts.escrow.to_account_info(),
-            },
-        ),
-        reward_amount,
-    )?;
+    if reward_mint.is_some() {
+        super::token_custody::fund_from_prefix(
+            task,
+            ingress,
+            &ctx.accounts.creator,
+            &escrow.to_account_info(),
+            &ctx.accounts.system_program,
+        )?;
+    } else {
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.creator.to_account_info(),
+                    to: ctx.accounts.escrow.to_account_info(),
+                },
+            ),
+            reward_amount,
+        )?;
+    }
 
     // Pin CreatorReview so settlement always routes through buyer review.
     let vc = ctx.accounts.task_validation_config.as_mut();
@@ -215,7 +233,7 @@ pub fn handler(
         task_type: TaskType::Exclusive as u8,
         deadline,
         min_reputation,
-        reward_mint: None,
+        reward_mint,
         timestamp: clock.unix_timestamp,
     });
 

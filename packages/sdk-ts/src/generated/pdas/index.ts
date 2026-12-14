@@ -29,6 +29,7 @@ export * from "./dispute";
 export * from "./disputeBond";
 export * from "./disputeRejectionDisputeBond";
 export * from "./disputeResolver";
+export * from "./entry";
 export * from "./escrow";
 export * from "./expireDisputeCreatorStats";
 export * from "./good";

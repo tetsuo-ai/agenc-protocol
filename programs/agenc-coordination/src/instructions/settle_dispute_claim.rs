@@ -77,7 +77,7 @@ pub struct SettleDisputeClaim<'info> {
     pub worker_authority: UncheckedAccount<'info>,
 }
 
-pub fn handler(ctx: Context<SettleDisputeClaim>) -> Result<()> {
+pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, SettleDisputeClaim<'info>>) -> Result<()> {
     // Exit-gated: settlement must remain available while the protocol is
     // paused — money and rent never lock (spec §7).
     check_version_compatible_for_exit(&ctx.accounts.protocol_config)?;
@@ -94,6 +94,21 @@ pub fn handler(ctx: Context<SettleDisputeClaim>) -> Result<()> {
     let task = ctx.accounts.task.as_mut();
     let task_key = task.key();
     let defendant = dispute.defendant;
+    if task.reward_mint.is_some()
+        && super::token_custody::has_live_ledger(task.key(), ctx.remaining_accounts)?
+    {
+        // Peer validation below binds the worker and authority. A failure
+        // reverts the entire instruction, including this SPL transfer.
+        super::token_custody::settle_claim(
+            task,
+            ctx.remaining_accounts,
+            ctx.accounts.worker.key(),
+            &ctx.accounts.worker_authority,
+            false,
+            5,
+            Clock::get()?.unix_timestamp,
+        )?;
+    }
     settle_single_dispute_peer(
         task,
         &task_key,

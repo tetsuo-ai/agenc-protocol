@@ -27,6 +27,7 @@ export async function readJobParties(
     return null;
   const parties: JobParties = {
     creatorWallet: data.creator,
+    ...(data.rewardMint.__option === "Some" && {rewardMint:data.rewardMint.value}),
     ...(chain.network === "mainnet" && {
       creatorProfile: "https://explorer.solana.com/address/" + data.creator,
     }),

@@ -105,6 +105,66 @@ async function fixture(entries: JobRecord[] = [job()]) {
   };
 }
 
+describe("records removed during a chain read", () => {
+  const id = "__proto__";
+
+  it("leaves inherited fundingUnknown alone when a restored job disappears", async () => {
+    const f = await fixture([]);
+    const store = StateStore.open(path.join(f.dataDir, "state.json"), NOW);
+    store.update(state => {
+      state.jobs = { [id]: job({ id, hiredAt: null, fundingUnknown: true }) };
+    });
+    vi.spyOn(StateStore, "open").mockReturnValueOnce(store);
+    const read = vi.fn(async () => {
+      store.update(state => { delete state.jobs[id]; });
+      return null;
+    });
+    f.chain.readAccountInfo = read;
+    const wallet = await f.reopen();
+    // A deletion on an empty prototype would otherwise be invisible.
+    Object.defineProperty(Object.prototype, "fundingUnknown", { configurable: true, value: true });
+    try {
+      await wallet.tick();
+      expect(read).toHaveBeenCalled();
+      expect(Object.hasOwn(Object.prototype, "fundingUnknown")).toBe(true);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "fundingUnknown");
+    }
+  });
+
+  it("leaves inherited receiptRetry and receipt alone when a review intent disappears", async () => {
+    const f = await fixture([]);
+    const store = StateStore.open(path.join(f.dataDir, "state.json"), NOW);
+    const receipt = { signature: "pending", lastValidBlockHeight: "1" };
+    store.update(state => {
+      state.reviewIntents = { [id]: {
+        payer: f.wallet.mainAddress, agentId: null, rate: null, quoteId: "review", action: "approve",
+        createdAt: NOW, hashes: [], confirmed: false, receipt,
+      } };
+    });
+    vi.spyOn(StateStore, "open").mockReturnValueOnce(store);
+    const outcome = vi.fn(async () => {
+      store.update(state => { delete state.reviewIntents![id]; });
+      return "failed" as const;
+    });
+    f.chain.reviewSendOutcome = outcome;
+    const wallet = await f.reopen();
+    Object.defineProperties(Object.prototype, {
+      receipt: { configurable: true, value: receipt },
+      receiptRetry: { configurable: true, value: null },
+    });
+    try {
+      await wallet.tick();
+      expect(outcome).toHaveBeenCalledWith(receipt);
+      expect.soft(Object.hasOwn(Object.prototype, "receiptRetry")).toBe(true);
+      expect(Object.hasOwn(Object.prototype, "receipt")).toBe(true);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "receiptRetry");
+      Reflect.deleteProperty(Object.prototype, "receipt");
+    }
+  });
+});
+
 function seedWork(dataDir: string, agentId: string, count = 1) {
   const state = emptyState();
   state.agentIdHex = "cd".repeat(32);
@@ -275,6 +335,93 @@ describe("delivery recovery", () => {
     expect(mocks.tidy).toHaveBeenCalledTimes(1);
     expect((await wallet.getJob("job_test", true)).result?.verified).toBe(true);
     expect((await wallet.listActivity()).filter(row => row.text.includes("payment history"))).toHaveLength(1);
+  });
+
+  it.each(["timer", "receipt", "account", "history"])("keeps a ninth paid history miss at nine until reset (%s)", async source => {
+    const reset = Date.UTC(2027, 0, 16);
+    const start = reset - 120 * 60_000;
+    const due = source === "timer" ? reset - 5 * 60_000 : start;
+    const f = await fixture([job({ phase: "done", outcome: "paid", chainStatus: "completed", rating: 5,
+      paidDeliveryRetry: { tries: 9, at: due - 1280 * 60_000, nextAt: due } })]);
+    const polls = new PollPolicy(() => f.clock.now);
+    f.config.polls = polls;
+    f.clock.now = start;
+    const refuse = () => {
+      polls.noteRefusal(reset - f.clock.now);
+      throw new WalletError("NETWORK", "Daily RPC limit reached.");
+    };
+    const file = path.join(f.dataDir, "state.json");
+    if (source === "receipt") {
+      StateStore.open(file, start).update(state => {
+        state.reviewIntents = { job_test: {
+          payer: f.wallet.mainAddress, agentId: null, rate: null, quoteId: "review", action: "approve",
+          createdAt: NOW, hashes: [], confirmed: false, receipt: { signature: "paid", lastValidBlockHeight: "1" },
+        } };
+      });
+      f.chain.reviewSendOutcome = vi.fn(async () => refuse());
+    }
+    const wallet = await f.reopen();
+    mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
+    if (source === "account") mocks.inspect.mockImplementationOnce(async () => refuse());
+    const lookup = vi.fn(async () => {
+      if (f.clock.now < reset) return refuse();
+      return { worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) };
+    });
+    f.chain.findSettledDelivery = lookup;
+    if (source === "timer") {
+      polls.noteRefusal(reset - start);
+      f.clock.now = due - 60_000;
+      vi.useFakeTimers();
+      try {
+        wallet.start();
+        await wallet.tick();
+        f.clock.now = due;
+        await vi.advanceTimersByTimeAsync(60_000);
+      } finally { vi.useRealTimers(); }
+    } else await wallet.tick();
+    expect(polls.held()).toBe(true);
+    expect.soft(mocks.inspect).toHaveBeenCalledTimes(source === "account" || source === "history" ? 1 : 0);
+    expect.soft(lookup).toHaveBeenCalledTimes(source === "history" ? 1 : 0);
+    expect.soft(StateStore.open(file, due).state.jobs.job_test!.paidDeliveryRetry).toMatchObject({ tries: 9, nextAt: reset });
+    expect(mocks.tidy).not.toHaveBeenCalled();
+
+    // A restart forgets the in-memory hold. The saved retry must still wait until midnight.
+    delete f.config.polls;
+    const reopened = await f.reopen();
+    lookup.mockClear();
+    mocks.inspect.mockClear();
+    f.clock.now = reset - 1;
+    await reopened.tick();
+    expect(mocks.inspect).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    f.clock.now = reset;
+    await reopened.tick();
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(f.fetchResult).toHaveBeenCalledOnce();
+    expect(mocks.tidy).toHaveBeenCalledOnce();
+  });
+
+  it("retries a known paid pointer on its storage backoff but defers cleanup during a hold", async () => {
+    const f = await fixture([job({ phase: "done", outcome: "paid", chainStatus: "completed", rating: 5,
+      finalDeliveryChecked: true, deliveryPointer: { hash: HASH, dataBase64: Buffer.from(URI).toString("base64") } })]);
+    const polls = new PollPolicy(() => f.clock.now);
+    f.config.polls = polls;
+    const wallet = await f.reopen();
+    f.fetchResult.mockResolvedValueOnce(null);
+    await wallet.tick();
+    polls.noteRefusal(6 * 3_600_000);
+    f.clock.now += 29_999;
+    await wallet.tick();
+    expect(f.fetchResult).toHaveBeenCalledOnce();
+    f.clock.now++;
+    await wallet.tick();
+    expect(f.fetchResult).toHaveBeenCalledTimes(2);
+    expect(mocks.inspect).not.toHaveBeenCalled();
+    expect(mocks.tidy).not.toHaveBeenCalled();
+    f.clock.now = polls.heldUntil;
+    await wallet.tick();
+    expect(f.fetchResult).toHaveBeenCalledTimes(2);
+    expect(mocks.tidy).toHaveBeenCalledOnce();
   });
 
   it("serves full delivery text over the socket and keeps agent reads scoped", async () => {

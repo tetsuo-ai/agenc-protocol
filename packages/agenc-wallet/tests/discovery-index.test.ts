@@ -1,6 +1,6 @@
 import { getAddressDecoder, getBase58Decoder } from "@solana/kit";
 import { createIndexerClient, getServiceListingEncoder, ListingState, values } from "@tetsuo-ai/marketplace-sdk";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHostedServices } from "../src/services.js";
 
 const id = (i: number) => {
@@ -120,19 +120,23 @@ describe("an exact listing read from the explorer", () => {
     requiredCapabilities: 1n, operator: authority, operatorFeeBps: 0, ratingCount: 0, totalRating: 0n,
     totalHires: 1n, version: 1n, createdAt: 10n, updatedAt: 20n, reserved: new Uint8Array(32), bump: 1,
   });
-  const read = (account: Uint8Array) => createHostedServices({ fetchImpl: async (input) => {
-    const path = new URL(String(input)).pathname;
-    if (path === `/api/explorer/listings/${pda}`) return Response.json({ success: true, listing: {
-      pda, decoded: fields, accountData: Buffer.from(account).toString("base64"), metadataValid: true, metadataIssues: [] } });
-    if (path === `/listings/${pda}/agent-card.json`) return Response.json({ id: pda, providerAgent: provider, hireability: { hireable: true } });
-    return Response.json({ items: [{ ...fields, state: 0, pda, providerAgent: provider, priceLamports: "5000" }], total: 1 });
-  } }).listServices({ listing: pda, state: "active" });
+  // The provider description uses a separate fetcher from the explorer.
+  const read = (account: Uint8Array, publicFetcher = vi.fn(async (_uri: string) => new Uint8Array())) =>
+    createHostedServices({ publicFetcher, fetchImpl: async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === `/api/explorer/listings/${pda}`) return Response.json({ success: true, listing: {
+        pda, decoded: fields, accountData: Buffer.from(account).toString("base64"), metadataValid: true, metadataIssues: [] } });
+      if (path === `/listings/${pda}/agent-card.json`) return Response.json({ id: pda, providerAgent: provider, hireability: { hireable: true } });
+      return Response.json({ items: [{ ...fields, state: 0, pda, providerAgent: provider, priceLamports: "5000" }], total: 1 });
+    } }).listServices({ listing: pda, state: "active" });
 
   it("accepts the spare space of a 697-byte account whose listing ends at 544 bytes", async () => {
     expect(struct.length).toBe(544);
     const account = new Uint8Array(697);
     account.set(struct);
-    expect(await read(account)).toMatchObject([{ listing: pda, providerAgent: provider, priceLamports: 5000n, deliverySecs: 3600 }]);
+    const description = vi.fn(async (_uri: string) => new Uint8Array());
+    expect(await read(account, description)).toMatchObject([{ listing: pda, providerAgent: provider, priceLamports: 5000n, deliverySecs: 3600 }]);
+    expect(description).toHaveBeenCalledExactlyOnceWith(specUri);
   });
 
   it("still refuses an account too short for its listing, or without the listing discriminator", async () => {

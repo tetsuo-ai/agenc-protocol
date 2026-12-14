@@ -17,7 +17,7 @@ import type { Address, IndexerListing, ServiceListing } from "../types.js";
 import {
   decodeListingCategory,
   decodeListingName,
-  formatPriceSol,
+  formatListingPrice,
   tc,
   truncateAddress,
 } from "./format.js";
@@ -72,7 +72,7 @@ export function ListingCard({
   const { account } = listing;
   const name = decodeListingName(account) || tc("components.listingCard.untitled");
   const category = decodeListingCategory(account);
-  const price = formatPriceSol(account.price);
+  const price = formatListingPrice(account);
   const provider = truncateAddress(account.providerAgent);
   const hires = account.totalHires;
 

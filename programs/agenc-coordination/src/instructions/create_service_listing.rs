@@ -39,12 +39,17 @@ pub(crate) fn validate_listing_deadline(default_deadline_secs: i64) -> Result<()
     Ok(())
 }
 
-/// Service-listing hires are currently SOL-only in both buyer flows. Accepting a
-/// token mint here would create a permanently unhireable listing because the
-/// immutable `price_mint` cannot be cleared by `update_service_listing` and both
-/// hire handlers reject it. Fail at publication instead of minting dead state.
-pub(crate) fn validate_service_listing_price_mint(price_mint: Option<Pubkey>) -> Result<()> {
-    require!(price_mint.is_none(), CoordinationError::InvalidTokenMint);
+pub(crate) fn validate_listing_price(
+    price: u64,
+    mint: Option<Pubkey>,
+    remaining: &[AccountInfo],
+) -> Result<()> {
+    let floor = if let Some(mint) = mint {
+        super::reward_mint::allowed(super::token_custody::meta(remaining, 0)?, mint)?.min_reward
+    } else {
+        MIN_SKILL_PRICE
+    };
+    require!(price >= floor, CoordinationError::ListingPriceTooLow);
     Ok(())
 }
 
@@ -81,8 +86,8 @@ pub struct CreateServiceListing<'info> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handler(
-    ctx: Context<CreateServiceListing>,
+pub fn handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, CreateServiceListing<'info>>,
     listing_id: [u8; 32],
     name: [u8; 32],
     category: [u8; 32],
@@ -116,11 +121,22 @@ pub fn handler(
         !spec_uri.trim().is_empty() && spec_uri.len() <= 256,
         CoordinationError::ListingInvalidSpec
     );
-    require!(
-        price >= MIN_SKILL_PRICE,
-        CoordinationError::ListingPriceTooLow
-    );
-    validate_service_listing_price_mint(price_mint)?;
+    validate_listing_price(price, price_mint, ctx.remaining_accounts)?;
+    if let Some(mint) = price_mint {
+        use super::token_custody::{check_mint, meta};
+        let r = ctx.remaining_accounts;
+        let m = meta(r, 1)?;
+        check_mint(m, mint)?;
+        super::token_helpers::ensure_ata(
+            meta(r, 2)?,
+            &ctx.accounts.authority,
+            &ctx.accounts.authority,
+            m,
+            &ctx.accounts.system_program,
+            meta(r, 3)?,
+            meta(r, 4)?,
+        )?;
+    }
     require!(
         required_capabilities != 0,
         CoordinationError::ListingCapabilitiesRequired
@@ -220,8 +236,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_permanently_unhireable_token_pricing_at_publication() {
-        assert!(validate_service_listing_price_mint(None).is_ok());
-        assert!(validate_service_listing_price_mint(Some(Pubkey::new_unique())).is_err());
+    fn listing_pricing_requires_admission_for_tokens_only() {
+        assert!(validate_listing_price(MIN_SKILL_PRICE, None, &[]).is_ok());
+        assert!(validate_listing_price(MIN_SKILL_PRICE, Some(Pubkey::new_unique()), &[]).is_err());
     }
 }

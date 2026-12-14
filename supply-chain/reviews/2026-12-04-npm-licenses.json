@@ -1,0 +1,202 @@
+{
+  "reviewedOn": "2026-12-04",
+  "expiresOn": "2027-01-03",
+  "tracking": "SUPPLY-ASSURANCE-001",
+  "owners": [
+    "@7etsuo",
+    "@signerless"
+  ],
+  "archiveAndMemberDigests": [
+    "supply-chain/reviews/2026-10-19-npm-licenses.json",
+    "supply-chain/reviews/2026-10-19-sharp-security-update.json"
+  ],
+  "previousReview": "supply-chain/reviews/2026-11-20-npm-licenses.json",
+  "verification": "Compared all six updated locks. Each exception package appears only at its approved path and scope. Downloaded all 19 archives from the locked registry URLs and verified the full SHA-512 SRI. Recomputed the SHA-256 for each member listed below against the linked digest records. Fetched and checked the pinned upstream MIT license for only.",
+  "upstreamOnlyLicense": {
+    "url": "https://raw.githubusercontent.com/tj/node-only/623bfe27bde8aaca73cf3783f3f4da3ea928f592/LICENSE",
+    "sha256": "0d324ba9b0ef09ac43b679fc1910c7756b8d8271e0a177d9900ca5a04f295704"
+  },
+  "groups": [
+    {
+      "id": "npm-missing-or-non-spdx-metadata",
+      "assessment": "only and spawndamnit are root development dependencies. eyes and text-encoding-utf-8 occur in the separate integration and deployment lock. The pinned upstream license for only and the bundled licenses for spawndamnit and eyes confirm MIT. The text-encoding-utf-8 archive carries the Unlicense.",
+      "decision": "Renew the exact entries for 30 days.",
+      "packages": [
+        {
+          "package": "only",
+          "version": "0.0.2",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/Readme.md"
+          ]
+        },
+        {
+          "package": "spawndamnit",
+          "version": "3.0.1",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "eyes",
+          "version": "0.1.8",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "text-encoding-utf-8",
+          "version": "1.0.2",
+          "verifiedMembers": [
+            "package/LICENSE.md",
+            "package/package.json",
+            "package/README.md"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rpc-websockets-lgpl",
+      "assessment": "Integration tests and deployment scripts load rpc-websockets through the private tests-integration install of @solana/web3.js. The reviewed archive carries LGPL-3.0-only. This exception covers that lock and dynamic dependency only.",
+      "decision": "Renew the exact entries for 30 days.",
+      "packages": [
+        {
+          "package": "rpc-websockets",
+          "version": "9.3.8",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "next-sharp-optional-platform-binaries",
+      "assessment": "These 14 sharp and libvips binaries are optional dependencies of the private Next SSR fixture. Their exact archives and bundled licensing notices match the prior review. LGPL and third-party notice obligations still apply.",
+      "decision": "Renew the exact entries for 30 days.",
+      "packages": [
+        {
+          "package": "@img/sharp-libvips-darwin-arm64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-darwin-x64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linux-arm",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linux-arm64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linux-ppc64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linux-riscv64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linux-s390x",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linux-x64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linuxmusl-arm64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-libvips-linuxmusl-x64",
+          "version": "1.3.4",
+          "verifiedMembers": [
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-wasm32",
+          "version": "0.35.5",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-win32-arm64",
+          "version": "0.35.5",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-win32-ia32",
+          "version": "0.35.5",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        },
+        {
+          "package": "@img/sharp-win32-x64",
+          "version": "0.35.5",
+          "verifiedMembers": [
+            "package/LICENSE",
+            "package/package.json",
+            "package/README.md"
+          ]
+        }
+      ]
+    }
+  ]
+}

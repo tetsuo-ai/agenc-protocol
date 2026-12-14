@@ -50,3 +50,42 @@ it("propagates a failed observation batch without retrying every task separately
   }
   expect(single).toBe(0);
 });
+
+it("rejects a hole in a batch instead of treating an inconclusive task as absent", async () => {
+  const keys = await Promise.all([1, 2].map(async n => (await findAgentPda({ agentId: new Uint8Array(32).fill(n) }))[0]));
+  const chain = { readRawAccounts: async () => new Array(2), readRawAccount: async () => null };
+  const reader = await observeJobs(chain as never, keys.map(task => ({ task, provider: null })));
+  await expect(reader!(keys[0]!)).rejects.toMatchObject({ code: "NETWORK" });
+});
+
+it("keeps a job intact across the 100-key boundary and skips unrelated bonds", async () => {
+  const jobs = await Promise.all(Array.from({ length: 26 }, async (_, i) => ({
+    task: (await findAgentPda({ agentId: new Uint8Array(32).fill(i + 1) }))[0],
+    provider: (await findAgentPda({ agentId: new Uint8Array(32).fill(i + 101) }))[0],
+    frozen: false,
+  })));
+  const calls: Address[][] = [];
+  const chain = { readRawAccounts: async (keys: Address[]) => {
+    calls.push(keys);
+    return keys.map(() => null);
+  } };
+  await observeJobs(chain as never, jobs);
+  expect(calls.map(keys => keys.length)).toEqual([100, 4]);
+  for (const { task, provider } of jobs) expect(calls.find(keys => keys.includes(task))).toContain(provider);
+});
+
+it("a confirmed null worker registration stays in the observation cache", async () => {
+  const [task] = await findAgentPda({ agentId: new Uint8Array(32).fill(1) });
+  const [provider] = await findAgentPda({ agentId: new Uint8Array(32).fill(2) });
+  const reads: Address[] = [];
+  const chain = {
+    readRawAccounts: async (keys: Address[]) => {
+      reads.push(...keys);
+      return keys.map(() => null);
+    },
+    readRawAccount: async (key: Address) => { reads.push(key); return null; },
+  };
+  const reader = await observeJobs(chain as never, [{ task, provider }], undefined, new Map([[provider, null]]));
+  expect(await reader!(provider)).toBeNull();
+  expect(reads).not.toContain(provider);
+});

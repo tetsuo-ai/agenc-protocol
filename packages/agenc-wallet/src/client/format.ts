@@ -1,5 +1,32 @@
 // Money and time, written the way a person says them.
-import type { Money } from "./types.js";
+import type { Money, TokenInput } from "./types.js";
+
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+export function parseUsdc(text: string): TokenInput | null {
+  const match = /^(0|[1-9]\d{0,13})(?:\.(\d{1,6}))?$/.exec(text.trim());
+  if (!match) return null;
+  const amount = BigInt(match[1]! + (match[2] ?? "").padEnd(6, "0"));
+  if (amount === 0n || amount > 0xffffffffffffffffn) return null;
+  return { mint: USDC_MINT, decimals: 6, units: amount.toString() };
+}
+
+export function trimTrailingZeros(digits: string): string {
+  let end = digits.length;
+  while (end > 0 && digits[end - 1] === "0") end--;
+  return digits.slice(0, end);
+}
+
+export function exactAmount(amount: Money): string {
+  const token = amount.mint != null;
+  if (token && (amount.mint !== USDC_MINT || amount.decimals !== 6)) return "Unsupported token";
+  const places = token ? 6 : 9;
+  const raw = amount.units ?? amount.lamports;
+  const digits = raw.replace(/^-/, "").padStart(places + 1, "0");
+  const fraction = trimTrailingZeros(digits.slice(-places));
+  return (raw.startsWith("-") ? "-" : "") + digits.slice(0, -places) +
+    (fraction ? "." + fraction : "") + (token ? " USDC" : " SOL");
+}
 
 const LAMPORTS_PER_SOL = 1_000_000_000n;
 
@@ -13,7 +40,12 @@ export function formatUsd(cents: number): string {
   const part = Math.round(absolute - whole * 100);
   const carried = part === 100 ? whole + 1 : whole;
   const fraction = part === 100 ? 0 : part;
-  const grouped = String(carried).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const grouped = String(carried).replace(/\d{4,}/g, digits => {
+    const first = digits.length % 3 || 3;
+    let result = digits.slice(0, first);
+    for (let i = first; i < digits.length; i += 3) result += "," + digits.slice(i, i + 3);
+    return result;
+  });
   return `${negative ? "-" : ""}$${grouped}.${String(fraction).padStart(2, "0")}`;
 }
 
@@ -32,13 +64,14 @@ export function formatSol(lamports: string | bigint): string {
   const micro = (absolute % LAMPORTS_PER_SOL + 500n) / 1000n;
   const carriedWhole = micro === 1_000_000n ? whole + 1n : whole;
   const fraction = micro === 1_000_000n ? 0n : micro;
-  const digits = fraction.toString().padStart(6, "0").replace(/0+$/, "");
+  const digits = trimTrailingZeros(fraction.toString().padStart(6, "0"));
   const body = digits.length > 0 ? `${carriedWhole}.${digits}` : `${carriedWhole}`;
   return `${negative ? "-" : ""}${body} SOL`;
 }
 
 /** Dollars when a price is known, SOL otherwise. */
 export function formatMoney(money: Money): string {
+  if (money.mint != null) return exactAmount(money);
   return money.usdCents === null ? formatSol(money.lamports) : formatUsd(money.usdCents);
 }
 

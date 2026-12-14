@@ -1,0 +1,255 @@
+import { createHash } from "node:crypto";
+import {
+  AccountRole,
+  address,
+  getAddressEncoder,
+  getProgramDerivedAddress,
+  type Address,
+  type AccountMeta,
+  type Instruction,
+} from "@solana/kit";
+import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS as programAddress,
+  findEscrowPda, facade, decodeBoundTokenLedger, money, rentShortfall,
+  type Task,
+} from "@tetsuo-ai/marketplace-sdk";
+import type { Chain, RawAccount } from "./chain.js";
+import { USDC_MINT } from "./client/format.js";
+import type { TokenInput } from "./client/protocol.js";
+import { WalletError } from "./errors.js";
+
+export const USDC = address(USDC_MINT);
+export const SPL = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+export const ASSOCIATED = address("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const bytes = (key: Address) => Buffer.from(getAddressEncoder().encode(key));
+const discriminator = (type: string) => createHash("sha256").update(type).digest().subarray(0, 8);
+const read = (address: Address): AccountMeta => ({ address, role: AccountRole.READONLY });
+const write = (address: Address): AccountMeta => ({ address, role: AccountRole.WRITABLE });
+const unavailable = () => new WalletError("NETWORK", "The USDC accounts could not be verified. Try again.");
+const unsupported = () => new WalletError("NOT_AVAILABLE", "This currency is not available for new jobs.");
+
+export function tokenInput(input: Record<keyof TokenInput, unknown>): bigint {
+  if (
+    input.mint !== USDC ||
+    input.decimals !== 6 ||
+    typeof input.units !== "string" ||
+    !/^[1-9][0-9]{0,19}$/.test(input.units) ||
+    BigInt(input.units) > 0xffffffffffffffffn ||
+    "lamports" in input ||
+    "usdCents" in input
+  ) {
+    throw new WalletError("BAD_REQUEST", "Enter a USDC amount with up to six decimal places.");
+  }
+  return BigInt(input.units);
+}
+
+export function taskMint(task: Pick<Task, "rewardMint">) {
+  if (task.rewardMint.__option === "None") return undefined;
+  if (task.rewardMint.value !== USDC) throw unsupported();
+  return USDC;
+}
+
+export async function ata(owner: Address): Promise<Address> {
+  const [key] = await getProgramDerivedAddress({
+    programAddress: ASSOCIATED,
+    seeds: [bytes(owner), bytes(SPL), bytes(USDC)],
+  });
+  return key;
+}
+
+export const allowlist = () => getProgramDerivedAddress({ programAddress, seeds: ["reward_mint", bytes(USDC)] });
+export const ledger = (task: Address) =>
+  getProgramDerivedAddress({ programAddress, seeds: ["token_ledger", bytes(task)] });
+
+export function checkedBatch(rows: (RawAccount | null)[], count: number) {
+  if (!Array.isArray(rows) || rows.length !== count) throw unavailable();
+  for (const raw of rows) {
+    if (raw !== null && (!raw || typeof raw.lamports !== "bigint" || !(raw.data instanceof Uint8Array)))
+      throw unavailable();
+  }
+  return rows;
+}
+
+/** Only an explicit null means that an address has no account. */
+export function readToken(raw: RawAccount | null, owner: Address): bigint {
+  if (raw === null) return 0n;
+  if (!raw || raw.executable || raw.owner !== SPL || raw.data.length !== 165) throw unavailable();
+  const data = Buffer.from(raw.data);
+  if (!data.subarray(0, 32).equals(bytes(USDC)) || !data.subarray(32, 64).equals(bytes(owner))) throw unavailable();
+  if (data[108] === 2) throw new WalletError("NOT_AVAILABLE", "This USDC account is frozen.");
+  if (data[108] !== 1) throw unavailable();
+  return data.readBigUInt64LE(64);
+}
+
+export function mintTerms(raw: RawAccount | null, mint: RawAccount | null, bump: number) {
+  if (raw === null) return null;
+  if (
+    !raw ||
+    raw.executable ||
+    raw.owner !== programAddress ||
+    raw.data.length !== 67 ||
+    !mint ||
+    mint.executable ||
+    mint.owner !== SPL ||
+    mint.data.length !== 82 ||
+    mint.data[44] !== 6 ||
+    mint.data[45] !== 1
+  )
+    throw unavailable();
+  const data = Buffer.from(raw.data);
+  if (
+    !data.subarray(0, 8).equals(discriminator("account:RewardMint")) ||
+    !data.subarray(8, 40).equals(bytes(USDC)) ||
+    data[40] !== 6 ||
+    data[66] !== bump ||
+    data[41]! > 1
+  )
+    throw unavailable();
+  if (!data[41]) return null;
+  const reward = data.readBigUInt64LE(42),
+    deposit = data.readBigUInt64LE(50),
+    bond = data.readBigUInt64LE(58);
+  if (!reward || !deposit || !bond) throw unavailable();
+  return { reward, deposit, bond };
+}
+
+// Raw batches carry balances. The owner-aware reader also checks whether an
+// empty System account can be allocated. Reject inconsistent reads.
+async function allocationAccount(chain: Chain, key: Address, raw: RawAccount | null) {
+  if (!raw || raw.data.length) return raw;
+  const info = await chain.readAccountInfo(key);
+  if (!info || info.owner !== raw.owner || info.data.length || info.executable ||
+      raw.executable) throw unavailable();
+  return { ...raw, executable: false };
+}
+
+export function rentReader(chain: Chain): facade.ReadAccountSnapshot {
+  return async key => allocationAccount(chain, key, await chain.readRawAccount(key));
+}
+
+export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond") {
+  if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
+    `The ${purpose} needs ${money(due, USDC).display} in the paying balance. Keep SOL for rent and fees.`);
+}
+
+/** Binding ingress always reads the chain. Optional display data never authorizes payment. */
+export async function tokenEntry(chain: Chain, owner: Address, price: bigint, listing = false) {
+  const [[entry, bump], account] = await Promise.all([allowlist(), ata(owner)]);
+  const rows = checkedBatch(await chain.readRawAccounts([entry, USDC, account]), 3);
+  const terms = mintTerms(rows[0]!, rows[1]!, bump);
+  if (!terms) throw unsupported();
+  if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
+  const source = rows[2]!;
+  if (listing && (!source || !source.data.length)) {
+    const raw = await allocationAccount(chain, account, source);
+    let funded: bigint;
+    try { funded = facade.initializationFunding(raw); } catch { throw unavailable(); }
+    const rent = rentShortfall(await chain.getMinimumBalanceForRentExemption(165), funded);
+    return { ...terms, missing: true, rent, balance: 0n };
+  }
+  const balance = readToken(source, owner);
+  if (!listing) requireUsdc(balance, price, "reward");
+  return { ...terms, missing: false, rent: 0n, balance };
+}
+
+export async function tokenRent(chain: Chain, owner: Address, price: bigint, task: Address) {
+  await tokenEntry(chain, owner, price);
+  const rent = await facade.tokenCustodyRent(rentReader(chain),
+    size => chain.getMinimumBalanceForRentExemption(size), task, USDC);
+  return rent.vault + rent.ledger;
+}
+
+export async function tokenLedger(chain: Pick<Chain, "readRawAccount">, task: Address, creator: Address) {
+  const [key] = await ledger(task);
+  const raw = await chain.readRawAccount(key);
+  return ledgerValues(raw, task, creator);
+}
+
+/** Redemption is independent of task compaction. Read the merged credit once. */
+export async function pendingCredit(chain: Pick<Chain, "readRawAccount">, task: Address, recipient: Address, creator?: Address) {
+  const [book] = await ledger(task);
+  const raw = await chain.readRawAccount(book);
+  if (raw === null) return null;
+  return ledgerValues(raw, task, creator).credits.find(row => row.wallet === recipient) ?? null;
+}
+
+export async function outstandingCredit(chain: Pick<Chain, "readRawAccount">, task: Address, recipient: Address) {
+  return (await pendingCredit(chain, task, recipient))?.amount ?? 0n;
+}
+
+function ledgerValues(raw: RawAccount | null, task: Address, creator?: Address) {
+  if (!raw || raw.owner !== programAddress || raw.executable) throw unavailable();
+  try {
+    const terms = decodeBoundTokenLedger(raw.data, bytes(task), bytes(USDC), creator && bytes(creator));
+    return {
+      ...terms, ledgerLamports: raw.lamports,
+      posted: (worker: Address) => terms.deposits.includes(worker),
+    };
+  } catch { throw unavailable(); }
+}
+
+export async function tokenFunds(task: Address) {
+  const [[book], [escrow]] = await Promise.all([ledger(task), findEscrowPda({ task })]);
+  const vault = await ata(escrow);
+  return { book, escrow, vault, funds: [write(book), read(escrow), write(vault), read(USDC), read(SPL)] };
+}
+
+/** Anchor remaining accounts precede existing bundles and multisig signers. */
+export function prefix(ix: Instruction, extra: AccountMeta[], named = ix.accounts?.length ?? 0): Instruction {
+  if (!ix.accounts || ix.programAddress !== programAddress || named < 0 || named > ix.accounts.length)
+    throw unavailable();
+  return { ...ix, accounts: [...ix.accounts.slice(0, named), ...extra, ...ix.accounts.slice(named)] };
+}
+
+export async function ingress(ix: Instruction, owner: Address, task?: Address, named?: number) {
+  const [key] = await allowlist();
+  const source = write(await ata(owner));
+  if (!task) return prefix(ix, [read(key), read(USDC), source, read(SPL), read(ASSOCIATED)]);
+  const { book, vault } = await tokenFunds(task);
+  return prefix(ix, [read(key), write(book), read(USDC), source, write(vault), read(SPL), read(ASSOCIATED)], named);
+}
+
+export async function tokenPriceUpdate(ix: Instruction) {
+  return prefix(ix, [read((await allowlist())[0])]);
+}
+
+export async function payeeTokens(task: Address, account: Task, worker: Address, treasury: Address) {
+  const { book, vault, funds } = await tokenFunds(task);
+  const [workerTokenAccount, treasuryTokenAccount, creatorTokenAccount] = await Promise.all([
+    ata(worker),
+    ata(treasury),
+    ata(account.creator),
+  ]);
+  const fees: AccountMeta[] = [];
+  if (account.operatorFeeBps > 0) fees.push(write(await ata(account.operator)));
+  if (account.referrerFeeBps > 0) fees.push(write(await ata(account.referrer)));
+  return {
+    named: { tokenEscrowAta: vault, workerTokenAccount, treasuryTokenAccount, rewardMint: USDC, tokenProgram: SPL },
+    completion: [write(book), ...fees],
+    frozen: [...funds, write(creatorTokenAccount), write(workerTokenAccount), write(treasuryTokenAccount), ...fees],
+  };
+}
+
+export async function tokenCancel(task: Address, buyer: Address, worker?: Address) {
+  const { book, vault } = await tokenFunds(task);
+  return {
+    named: { tokenEscrowAta: vault, creatorTokenAccount: await ata(buyer), rewardMint: USDC, tokenProgram: SPL },
+    remaining: [write(book), ...(worker ? [write(await ata(worker))] : [])],
+  };
+}
+
+export async function workerMetas(
+  action: "claim" | "submit" | "release" | "dispute" | "settle",
+  task: Address,
+  worker: Address,
+  buyer?: Address,
+) {
+  const { funds } = await tokenFunds(task);
+  if (action === "release") {
+    if (!buyer) throw unavailable();
+    funds.push(write(await ata(buyer)));
+  }
+  funds.push(write(await ata(worker)));
+  if (action === "claim") funds.push(read(ASSOCIATED));
+  return funds;
+}

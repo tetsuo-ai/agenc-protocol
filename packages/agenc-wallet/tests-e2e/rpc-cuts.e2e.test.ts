@@ -273,7 +273,7 @@ it("cut 6: the overview's balances are kept 120 s; a fresh ask, a spend and a pa
   expect(view.agents.find(a => a.id === agent.id)?.balance.lamports).not.toBe("0");
 });
 
-it("cut 3: a pass keeps what the overview read of an agent's registration (5 minutes), a fresh overview and a state change read it again", async () => {
+it("cut 3: a pass keeps what the overview read of an agent's registration (10 minutes), a fresh overview and a state change read it again", async () => {
   const { w, count } = await countedWorld({ earn: { executor, checkExecutionReady: async () => {} } as never });
   const agent = await w.wallet.createAgent("Writer");
   await setEarnWithApproval(w.wallet, agent.id, true, 10);
@@ -286,8 +286,10 @@ it("cut 3: a pass keeps what the overview read of an agent's registration (5 min
   await w.wallet.overview({});
   // 0.1.29 read the registration again after every pass (here: 2 more reads).
   expect(count("readAccountInfo")).toBe(first);
-  // After the 5 minutes it is read again.
   w.clock.now += 5 * 60_000 + 1;
+  await w.wallet.overview({});
+  expect(count("readAccountInfo")).toBe(first);
+  w.clock.now += 5 * 60_000;
   await w.wallet.overview({});
   expect(count("readAccountInfo")).toBeGreaterThan(first);
   // A change of state (the agent stops earning) ends it at once.
@@ -330,9 +332,9 @@ it("cut 2: a pass with open work reads the balances at every pass, as before", a
   expect(count("getBalances")).toBe(first + 3);
 }, 120_000);
 
-it("cut 4: the pass's job batch carries the clock sysvar, and a pass with a tracked job reads no clock of its own", async () => {
-  const { w, calls, count } = await countedWorld();
-  await unreadableDelivery(w, 3.5 * 3600);
+it("cut 4: one clock sample in ten minutes covers the job batches without separate reads", async () => {
+  const { w, calls, count } = await countedWorld({ config: { now: () => Date.now() } });
+  const job = await unreadableDelivery(w, 3.5 * 3600);
   await w.wallet.close();
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
   const policy = new PollPolicy(() => Date.now());
@@ -343,9 +345,9 @@ it("cut 4: the pass's job batch carries the clock sysvar, and a pass with a trac
   for (let before = -1; before !== calls.length;) { before = calls.length; await new Promise<void>(resolve => realTimeout(resolve, 150)); }
   calls.length = 0;
   await advanceBoth(w, 11 * 60_000);
-  const batches = calls.filter(call => call.method === "readRawAccounts" && (call.keys?.length ?? 0) >= 5);
+  const batches = calls.filter(call => call.method === "readRawAccounts" && call.keys?.includes(job.task!));
   expect(batches.length).toBeGreaterThanOrEqual(2);
-  for (const batch of batches) expect(batch.keys).toContain("SysvarC1ock11111111111111111111111111111111");
+  expect(batches.filter(batch => batch.keys?.includes("SysvarC1ock11111111111111111111111111111111"))).toHaveLength(1);
   expect(count("clusterTime")).toBe(0);
 }, 120_000);
 

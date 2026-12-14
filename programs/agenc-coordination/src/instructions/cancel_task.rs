@@ -1,5 +1,7 @@
 //! Cancel a task and refund the creator
 
+#[cfg(feature = "spl-token-rewards")]
+use super::token_custody::{meta, named, split_prefix, Funds};
 use crate::errors::CoordinationError;
 use crate::events::TaskCancelled;
 #[cfg(not(feature = "mainnet-canary"))]
@@ -25,10 +27,6 @@ use crate::instructions::program_account_helpers::{
 use crate::instructions::record_account_helpers::{count_creator_stats, ensure_creator_stats};
 #[cfg(not(feature = "mainnet-canary"))]
 use crate::instructions::task_validation_helpers::is_contest_configured_task;
-#[cfg(feature = "spl-token-rewards")]
-use crate::instructions::token_helpers::{
-    close_token_escrow, transfer_tokens_from_escrow, validate_token_escrow_account,
-};
 #[cfg(not(feature = "mainnet-canary"))]
 use crate::state::AgentStats;
 #[cfg(not(feature = "mainnet-canary"))]
@@ -416,6 +414,15 @@ fn process_cancel_task_impl<'info>(
     // `escrow` is seeds-pinned by Anchor; its stored bump may legitimately be 0.
 
     #[cfg(not(feature = "mainnet-canary"))]
+    let (prefix, remaining_accounts) = split_prefix(
+        remaining_accounts,
+        if task.reward_mint.is_some() {
+            1 + usize::from(task.current_workers)
+        } else {
+            0
+        },
+    )?;
+    #[cfg(not(feature = "mainnet-canary"))]
     let worker_accounts_len = usize::from(task.current_workers)
         .checked_mul(3)
         .ok_or(CoordinationError::ArithmeticOverflow)?;
@@ -486,91 +493,34 @@ fn process_cancel_task_impl<'info>(
     #[cfg(not(feature = "spl-token-rewards"))]
     require!(!is_token_task, CoordinationError::InvalidTokenMint);
     #[cfg(feature = "spl-token-rewards")]
-    if is_token_task {
-        // Token path: transfer tokens back to creator
-        require!(
-            accounts.token_escrow_ata.is_some()
-                && accounts.creator_token_account.is_some()
-                && accounts.reward_mint.is_some()
-                && accounts.token_program.is_some(),
-            CoordinationError::MissingTokenAccounts
-        );
-
-        let token_escrow = accounts
-            .token_escrow_ata
-            .as_deref_mut()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let creator_ta = accounts
-            .creator_token_account
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let mint = accounts
-            .reward_mint
-            .as_deref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let token_program = accounts
-            .token_program
-            .as_ref()
-            .ok_or(CoordinationError::MissingTokenAccounts)?;
-        let expected_mint = task
-            .reward_mint
-            .ok_or(CoordinationError::InvalidTokenMint)?;
-
-        require!(
-            mint.key() == expected_mint,
-            CoordinationError::InvalidTokenMint
-        );
-        validate_token_escrow_account(
-            &token_escrow.to_account_info(),
-            &mint.key(),
-            &accounts.escrow.key(),
-        )?;
-        let token_escrow_starting_amount =
-            anchor_spl::token::accessor::amount(&token_escrow.to_account_info())
-                .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-        let task_key = task.key();
-        let task_key_bytes = task_key.to_bytes();
-        let bump_slice = [escrow.bump];
-        let escrow_seeds: &[&[u8]] = &[b"escrow", task_key_bytes.as_ref(), &bump_slice];
-
-        // Transfer remaining tokens back to creator
-        transfer_tokens_from_escrow(
-            token_escrow,
-            &creator_ta.to_account_info(),
+    let mut token = if is_token_task {
+        let mut funds = Funds::load(
+            task,
+            meta(prefix, 0)?,
             &escrow_info,
-            refund_amount,
-            escrow_seeds,
-            token_program,
+            &accounts
+                .token_escrow_ata
+                .as_deref()
+                .ok_or(CoordinationError::MissingTokenAccounts)?
+                .to_account_info(),
+            &accounts
+                .reward_mint
+                .as_deref()
+                .ok_or(CoordinationError::MissingTokenAccounts)?
+                .to_account_info(),
+            &named(&accounts.token_program)?,
         )?;
-
-        // Revision 9: close the token escrow ATA here, before the claim drain
-        // below. The drain now moves claim deposits to the creator directly, and
-        // a CPI made after those moves fails the runtime's lamport-balance check
-        // (UnbalancedInstruction): the creator is an account of this CPI and the
-        // drained claims are not. (It used to run after the drain to keep the
-        // claims first; the transaction is atomic, so a claim that fails below
-        // still undoes this close.)
-        let residual_amount = token_escrow_starting_amount
-            .checked_sub(refund_amount)
-            .ok_or(CoordinationError::ArithmeticOverflow)?;
-        close_token_escrow(
-            token_escrow,
-            residual_amount,
-            &creator_ta.to_account_info(),
-            &accounts.authority.to_account_info(),
-            &escrow_info,
-            escrow_seeds,
-            token_program,
-        )?;
+        let buyer = named(&accounts.creator_token_account)?;
+        funds.pay(task.creator, &buyer, refund_amount)?;
+        Some((funds, buyer))
     } else {
-        // SOL path: existing lamport transfer (unchanged)
         transfer_lamports(
             &escrow_info,
             &accounts.authority.to_account_info(),
             refund_amount,
         )?;
-    }
+        None
+    };
     #[cfg(not(feature = "spl-token-rewards"))]
     {
         transfer_lamports(
@@ -759,7 +709,7 @@ fn process_cancel_task_impl<'info>(
         // prove Completed (R1-6 part 2: the worker bond rule). Full surface only.
         #[cfg(not(feature = "mainnet-canary"))]
         if !is_contest_configured_task(task) && task.task_type != TaskType::BidExclusive {
-            if !drain_deposit_forfeit_allowed(
+            let forfeit = drain_deposit_forfeit_allowed(
                 is_no_show_cancel,
                 dependency_parent_completed,
                 dispute_filed,
@@ -767,7 +717,21 @@ fn process_cancel_task_impl<'info>(
                     claim.claimed_at,
                     clock.unix_timestamp,
                 ),
-            ) {
+            );
+            if let Some((funds, buyer)) = token.as_mut() {
+                let dest = if forfeit {
+                    &*buyer
+                } else {
+                    meta(prefix, i + 1)?
+                };
+                funds.settle_deposit(
+                    worker_info.key(),
+                    rent_recipient_info,
+                    forfeit,
+                    dest,
+                    clock.unix_timestamp,
+                )?;
+            } else if !forfeit {
                 crate::instructions::claim_deposit_helpers::refund_claim_deposit(
                     claim_info,
                     rent_recipient_info,
@@ -791,22 +755,25 @@ fn process_cancel_task_impl<'info>(
         }
 
         // Close claim account and return rent to worker authority.
+        // A second copy must fail before any claim rent is released.
+        let mut claim_data = claim_info.try_borrow_mut_data()?;
+        claim_data.fill(0);
+        claim_data[..8].copy_from_slice(&[255u8; 8]);
+    }
+    #[cfg(feature = "spl-token-rewards")]
+    if let Some((mut funds, buyer)) = token {
+        funds.finish(&accounts.authority, task.creator, &buyer)?;
+    }
+    for triple in worker_accounts.chunks_exact(3) {
+        let claim_info = &triple[0];
+        let rent_recipient_info = &triple[2];
         let claim_lamports = claim_info.lamports();
         **claim_info.try_borrow_mut_lamports()? = 0;
         **rent_recipient_info.try_borrow_mut_lamports()? = rent_recipient_info
             .lamports()
             .checked_add(claim_lamports)
             .ok_or(CoordinationError::ArithmeticOverflow)?;
-        // Zero out data then write CLOSED_ACCOUNT_DISCRIMINATOR to prevent
-        // init_if_needed from re-initializing the claim after cancellation.
-        // Without this, claim_data is all zeros which matches a fresh account,
-        // allowing a worker to re-claim via init_if_needed bypass.
-        let mut claim_data = claim_info.try_borrow_mut_data()?;
-        claim_data.fill(0);
-        claim_data[..8].copy_from_slice(&[255u8; 8]);
     }
-
-    // Reset current_workers since all workers are removed on cancel
     task.current_workers = 0;
 
     let authority_info = accounts.authority.to_account_info();

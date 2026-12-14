@@ -14,7 +14,7 @@ import {
   PMP_ID,
   PMP_SHA256,
   PROGRAM_ID,
-  RELEASE_PAYLOAD_SHA256,
+  assertDeployedRevision,
   OTTER_ID,
   sha256,
   json,
@@ -24,7 +24,18 @@ const require = createRequire(
 );
 const { Connection, PublicKey } = require("@solana/web3.js");
 export const PINS = Object.freeze({
-  agenc: { program: PROGRAM_ID, sha256: RELEASE_PAYLOAD_SHA256 },
+  // docs/MAINNET_MAINLINE.md records these bytes for Squads proposal 15.
+  agenc: Object.freeze({
+    program: PROGRAM_ID,
+    commit: "154d286659592c799bd111bf416fdba7ccc704b4",
+    deployedSlot: "472177819",
+    artifactBytes: 2_183_448,
+    artifactSha256:
+      "fa56b36b9175f7c1424c8119385e88ee116320d9ab08dc3f590ef662580b5e35",
+    sha256: "5d1ff9c667f9825194974c3f98f5766cc39628f98b290198df634eb78321db68",
+    normalizedSha256:
+      "baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608",
+  }),
   pmp: { program: PMP_ID, sha256: PMP_SHA256 },
   squads: {
     program: "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
@@ -62,6 +73,19 @@ export async function fetchDrillPrograms(directory, rpc = DEFAULT_RPC) {
       throw Error(
         `Pinned ${name} executable changed; review before replacing a fixture`,
       );
+    if (name === "agenc") {
+      assertDeployedRevision(
+        {
+          programId: pin.program,
+          programData: p.programDataAddress,
+          programDataSlot: d.slot,
+          authority: d.authority,
+          payload: d.payload,
+        },
+        d.payload.subarray(0, pin.artifactBytes),
+        pin,
+      );
+    }
     await writeFile(path.join(directory, `${name}.so`), d.payload);
     evidence.programs.push({
       name,

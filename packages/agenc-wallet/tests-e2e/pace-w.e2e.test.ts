@@ -331,11 +331,11 @@ it("a short review time still gets its delivery seen early, whatever the pace", 
   expect(status).toBe("changes_requested");
 }, 120_000);
 
-it("near a deadline tracking stays busy, but opening Market never repeats a file check", async () => {
+it("a readable delivery near its deadline keeps the same pace without repeating file checks", async () => {
   const near = await tenMinutes(900);
   const far = await tenMinutes(4 * 3600);
   const farQuiet = await tenMinutes(4 * 3600, p => p.set({ looking: false }));
-  expect(near).toBeGreaterThan(far * 3);
+  expect(near).toBeLessThanOrEqual(far + 1);
   expect(farQuiet).toBe(far);
 }, 240_000);
 
@@ -411,7 +411,7 @@ it("every 10 minutes the wallet logs how many calls went out, by method, with un
   expect(log.filter(line => line.startsWith("rpc in the last"))).toEqual([]);
   await vi.advanceTimersByTimeAsync(61_000);
   expect(log.filter(line => line.startsWith("rpc in the last"))).toEqual([
-    "rpc in the last 10 min: 4 calls (getAccountInfo 2, getMultipleAccounts 1, getProgramAccounts 1), units 8",
+    "rpc in the last 10 min: 4 calls (getAccountInfo 2, getMultipleAccounts 1, getProgramAccounts 1), units 9",
   ]);
 }, 60_000);
 
@@ -562,12 +562,11 @@ it("a delivery read once, 2 hours before its end and nobody looking, runs idle p
   expect(run.calls).toBeLessThanOrEqual(5);
 }, 240_000);
 
-it("the same readable delivery 10 minutes before its end is busy", async () => {
+it("the same readable delivery 10 minutes before its end gets only scheduled checks", async () => {
   const run = await readableIdle("readable", 11 * 60);
   expect(run.record?.state).toBe("readable");
-  // Thirty tracking passes in ten minutes, without individual five-second file checks.
-  expect(run.calls).toBeGreaterThanOrEqual(30);
-  expect(run.calls).toBeLessThanOrEqual(65);
+  expect(run.calls).toBeGreaterThan(0);
+  expect(run.calls).toBeLessThanOrEqual(5);
 }, 240_000);
 
 it("a delivery that cannot be read, 2 hours before its end, is not busy: only what is due runs", async () => {
@@ -1046,8 +1045,8 @@ it("the call summary names at most 8 most-read addresses, each with its count, a
   const line = calls.take(10);
   const listed = line.split("most read: ")[1]!.split(", ");
   expect(listed).toHaveLength(8);
-  expect(listed[0]).toBe(`${key(11)} 14`);
-  expect(listed[7]).toBe(`${key(4)} 5`);
+  expect(listed[0]).toBe(`${key(11)} 14 (12 single + 2 batched)`);
+  expect(listed[7]).toBe(`${key(4)} 5 (5 single + 0 batched)`);
   expect(line).not.toMatch(/not an address|secret/);
   // Counts start again; a key read once is not listed.
   calls.note("getAccountInfo", key(1));
@@ -1320,3 +1319,11 @@ it("r2 finding 2, with the step failing: a 7 min review, the job in progress, ev
   expect(firstRead).toBeGreaterThan(0);
   expect(firstRead).toBeLessThanOrEqual(90_000);
 }, 1_800_000);
+
+it("prices the ten-minute Market sample at the proxy's method rates", () => {
+  const log = new RpcCallLog();
+  for (const [method, count] of Object.entries({
+    getAccountInfo: 264, getMultipleAccounts: 52, getTransaction: 23, getSignaturesForAddress: 5,
+  })) for (let i = 0; i < count; i++) log.note(method);
+  expect(log.take(10)).toMatch(/344 calls .*units 424$/);
+});

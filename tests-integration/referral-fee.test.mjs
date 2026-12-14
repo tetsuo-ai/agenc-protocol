@@ -1,3 +1,4 @@
+import { govern, ingress } from "./token-task-fixture.mjs";
 // In-process litesvm integration tests for the P6.2 demand-side referral fee.
 //
 // Proves the §4 4-way settlement split (protocol / operator / referrer / worker) to
@@ -352,11 +353,7 @@ test("migrate_task: reallocs a 432B Batch-2 Task to 466B with referrer fields ze
   assert.equal(t2.referrer_fee_bps, 0, "referrer_fee_bps zero-filled");
 });
 
-test("SPL path: a token-denominated create_task with a referrer fee is rejected (referrer leg is SOL-only)", async () => {
-  // The referrer leg pays in lamports (like the operator leg), so it is SOL-only. A
-  // token-denominated create_task carrying a referrer fee is rejected at creation
-  // (InvalidTokenMint) rather than bricking the task at settlement — and the 2-way
-  // SPL settlement path itself is unaffected (covered by marketplace.test.mjs).
+test("SPL path accepts a referral on a governed mint", async () => {
   const referrerKp = Keypair.generate();
   const w = await freshWorld({ price: 1_000_000 });
   const reward = 5_000_000;
@@ -383,9 +380,10 @@ test("SPL path: a token-denominated create_task with a referrer fee is rejected 
   const desc = Buffer.alloc(64);
   desc.set(crypto.randomBytes(32), 0);
 
-  // reward_mint = mint (token task) + referrer fee 500 bps -> InvalidTokenMint.
-  expectFail(send(w.svm, await w.buyerProg.methods
+  await govern(w, mint.publicKey);
+  expectOk(send(w.svm, await w.buyerProg.methods
     .createTask(arr(taskId), new BN(1), arr(desc), new BN(reward), 1, new BN(now + 3600), 0, null, 0, mint.publicKey, referrerKp.publicKey, 500)
     .accounts({ task, escrow, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent, authorityRateLimit: rateLimit, authority: w.buyer.publicKey, creator: w.buyer.publicKey, systemProgram: SystemProgram.programId, rewardMint: mint.publicKey, creatorTokenAccount: buyerAta, tokenEscrowAta: escrowAta, tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID })
-    .instruction(), [w.buyer]), "InvalidTokenMint", "token create_task with referrer fee rejected");
+    .remainingAccounts(ingress(mint.publicKey, task)).instruction(), [w.buyer]), "token referral");
+  assert.equal(decode(w.svm, "Task", task).referrer_fee_bps, 500);
 });

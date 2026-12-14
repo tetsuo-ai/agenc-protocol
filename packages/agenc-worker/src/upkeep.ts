@@ -1,3 +1,4 @@
+import { checkTokenDebit, tokenInput, tokenRentReader } from "./token-reward.js";
 // What a worker does for its own jobs so it is paid and stays able to work,
 // without depending on anyone else's software:
 //
@@ -248,6 +249,7 @@ export async function collectOverdueReviews(
       const parent = unwrapOption(decoded.dependsOn);
       const { signature } = await ctx.client.autoAcceptTaskResult(
         {
+          ...tokenInput(ctx, unwrapOption(decoded.rewardMint)),
           task,
           worker: agent.agentPda,
           treasury,
@@ -273,7 +275,7 @@ export async function collectOverdueReviews(
 }
 
 /** An owner-aware reader for the SDK's turn-down readers. */
-function snapshotReader(ctx: WorkerContext): facade.ReadAccountSnapshot {
+function snapshotReader(ctx: WorkerContext): ReturnType<typeof facade.accountSnapshotReader> {
   if (ctx.readAccountInfo !== undefined) {
     const readInfo = ctx.readAccountInfo;
     return async (account) => {
@@ -324,6 +326,7 @@ export async function sendReleaseClaim(
   const check = () => { if (end !== undefined && monotonicMs() >= end) throw new Error("The claim refund window closed."); };
   const instructions = [
       await facade.releaseClaim({
+          ...tokenInput(ctx, unwrapOption(decoded.rewardMint)),
         task,
         worker: agent.agentPda,
         creator: decoded.creator,
@@ -348,7 +351,7 @@ function markReleased(ctx: WorkerContext, task: Address): void {
 export async function cleanupClaimInstruction(
   ctx: WorkerContext, agent: WorkerAgent, task: Address, data: Task, treasury: Address, terminal: boolean,
 ) {
-  const accounts = { authority: ctx.signer, task, worker: agent.agentPda, treasury,
+  const accounts = { ...tokenInput(ctx, unwrapOption(data.rewardMint)), authority: ctx.signer, task, worker: agent.agentPda, treasury,
     rentRecipient: ctx.signer.address, creator: data.creator,
     ...(data.constraintHash.every(byte => byte === 0) && { taskValidationConfig: AGENC_COORDINATION_PROGRAM_ADDRESS }) };
   if (terminal) return facade.reclaimTerminalClaim(accounts);
@@ -481,6 +484,8 @@ export async function collectTurnDowns(
     if (turnDown === null) continue;
     now ??= await clusterNowSeconds(ctx);
     const stage = facade.turnDownStage(turnDown, now);
+    const mint = unwrapOption(decoded.rewardMint);
+    const bond = { bond: turnDown.bondQuote, ...(!mint && { bondLamports: turnDown.bondToDispute.toString() }) };
     const noted = `turn-down:${task}:${stage}`;
     if (!memory.has(noted)) {
       memory.set(noted, now);
@@ -491,7 +496,7 @@ export async function collectTurnDowns(
         disputeUntil: Number(turnDown.reviewDeadlineAt),
         ...(turnDown.dispute !== null
           ? { rulingUntil: Number(turnDown.dispute.rulingDeadline) }
-          : { bondLamports: turnDown.bondToDispute.toString() }),
+          : bond),
         disputePolicy: ctx.config.disputeTurnDowns === true ? "on" : "off",
       });
     }
@@ -501,9 +506,15 @@ export async function collectTurnDowns(
       if (!due(memory, key, now)) continue;
       memory.set(key, now);
       try {
+        if (mint && (!ctx.getBalance || !ctx.getMinimumBalanceForRentExemption))
+          throw new Error("Cannot verify SOL for bond rent and fees.");
+        if (mint) await checkTokenDebit(ctx, mint, turnDown.bondToDispute, "bond");
         if (ctx.getBalance !== undefined && ctx.getMinimumBalanceForRentExemption !== undefined) {
-          const bondRent = await ctx.getMinimumBalanceForRentExemption(DISPUTE_BOND_ACCOUNT_SIZE);
-          const needed = turnDown.bondToDispute + bondRent + DISPUTE_FEE_HEADROOM_LAMPORTS;
+          const bondRent = mint ? await facade.initializationRent(
+            await tokenRentReader(ctx)(await facade.findRejectionDisputeBondPda(task)),
+            DISPUTE_BOND_ACCOUNT_SIZE, ctx.getMinimumBalanceForRentExemption,
+          ) : await ctx.getMinimumBalanceForRentExemption(DISPUTE_BOND_ACCOUNT_SIZE);
+          const needed = (mint ? 0n : turnDown.bondToDispute) + bondRent + DISPUTE_FEE_HEADROOM_LAMPORTS;
           const balance = await ctx.getBalance(ctx.signer.address);
           if (balance < needed) {
             ctx.log({
@@ -521,9 +532,12 @@ export async function collectTurnDowns(
             ? new Uint8Array(submission.proofHash)
             : null;
         if (evidenceHash === null) continue;
+        if (mint && (await facade.readTaskTokenTerms(tokenRentReader(ctx),task,decoded)).bond !== turnDown.bondToDispute)
+          throw new Error("The token bond changed. Check the dispute again.");
         const { signature } = await ctx.client.send(
           [
             await facade.disputeRejection({
+          ...tokenInput(ctx, unwrapOption(decoded.rewardMint)),
               task,
               worker: agent.agentPda,
               creator: decoded.creator,
@@ -540,7 +554,7 @@ export async function collectTurnDowns(
           event: "task.turn-down-disputed",
           task,
           signature,
-          bondLamports: turnDown.bondToDispute.toString(),
+          ...bond,
         });
       } catch (error) {
         ctx.log({ event: "task.turn-down-dispute-failed", task, reason: failureText(error) });
@@ -559,9 +573,17 @@ export async function collectTurnDowns(
     memory.set(key, now);
     try {
       treasury ??= await readTreasury(ctx);
+      if (mint) {
+        if (!ctx.getMinimumBalanceForRentExemption || !ctx.getBalance) throw new Error("Cannot verify settlement rent.");
+        const records = await facade.missingRecordCost(tokenRentReader(ctx), ctx.getMinimumBalanceForRentExemption,
+          { creator: decoded.creator, workerAgent: agent.agentPda, verifyRecords: true });
+        if (await ctx.getBalance(ctx.signer.address) < records.lamports + DISPUTE_FEE_HEADROOM_LAMPORTS)
+          throw new Error("Add SOL for the settlement records and network fee.");
+      }
       const { signature } = await ctx.client.send(
         [
           await facade.expireRejectFrozen({
+            ...tokenInput(ctx, mint),
             task,
             claim: turnDown.claim,
             worker: agent.agentPda,

@@ -73,15 +73,15 @@ it("the idle pass costs about the same for one and for three turned-down jobs", 
   vi.useRealTimers();
   const three = await frozenJobsCalls(3, 10);
   console.log(`FROZENBATCH 1 job ${one.count} ${JSON.stringify(one.byMethod)}; 3 jobs ${three.count} ${JSON.stringify(three.byMethod)}`);
-  // Two passes in 10 minutes. The jobs' accounts come in the same getMultipleAccounts calls whatever their number,
-  // and no job is read one by one. The clock is read once per pass (twice when a lane waits past the 1 s sample age).
+  // No repeat until the 15 minute check. The jobs' accounts come in the same getMultipleAccounts calls whatever their number,
+  // and no job is read one by one. The clock rides with the jobs when needed.
   expect(three.byMethod.readRawAccounts).toBe(one.byMethod.readRawAccounts);
   expect(three.byMethod.readRawAccount ?? 0).toBe(0);
   expect(three.byMethod.readAccountInfo ?? 0).toBe(0);
   expect(three.byMethod.clusterTime ?? 0).toBeLessThanOrEqual(4);
 }, 900_000);
 
-it("a provider dispute on one of three turned-down jobs is seen by the next pass", async () => {
+it("a provider dispute on one of three turned-down jobs is seen at the 15 minute check", async () => {
   const r = await frozenJobsCalls(3, 1);
   const w = world!;
   const held = await w.wallet.getJob(r.ids[1]!, true);
@@ -89,6 +89,10 @@ it("a provider dispute on one of three turned-down jobs is seen by the next pass
   await w.sandbox.disputeTurnDown({ task: held.task as never, providerAgent: held.provider as never });
   w.sandbox.advanceClock(300);
   await vi.advanceTimersByTimeAsync(300_000);
+  await new Promise<void>(resolve => realTimeout(resolve, 200));
+  expect((await w.wallet.listJobs({ role: "buying" }, true)).find(j => j.id === held.id)?.turnDown?.disputed).toBe(false);
+  w.sandbox.advanceClock(600);
+  await vi.advanceTimersByTimeAsync(600_000);
   // The pass reads in real time: wait for it (up to 30 s) instead of a fixed 50 ms that a loaded machine overruns.
   type Row = { id: string; turnDown?: { disputed?: boolean } };
   const list = async () => (await w.wallet.listJobs({ role: "buying" }, true)) as unknown as Row[];

@@ -1,7 +1,7 @@
 // How the wallet talks to a Solana endpoint that turns away anyone who asks
 // too fast: it keeps to the endpoint's pace, and after a "too many requests"
 // pauses every call before anything is asked again (0.1.20).
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   appendTransactionMessageInstruction,
   createTransactionMessage,
@@ -21,6 +21,7 @@ import {
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, isNetworkTrouble, limitedTransport, UnsentSends } from "../src/chain.js";
 import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
+import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
 
 function refused(status: number, retryAfter?: string): SolanaError {
@@ -134,6 +135,45 @@ describe("a paced endpoint", () => {
 });
 
 describe("an endpoint that is too busy", () => {
+  it.each([[true, 300], [true, 30], [false, 300]] as const)(
+    "distinguishes a marketplace daily refusal (daily %s, %i seconds to reset)", async (daily, seconds) => {
+      const reset = Date.UTC(2026, 11, 13);
+      let now = reset - seconds * 1000 + 500;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const error = daily
+        ? { code: "MARKETPLACE_RPC_DAILY_LIMIT_REACHED", scope: "client", resetAt: new Date(reset).toISOString() }
+        : { code: "MARKETPLACE_RPC_RATE_LIMITED" };
+      // Both proxy responses carry daily counters. Kit passes just the status and headers to the limiter.
+      vi.stubGlobal("fetch", vi.fn()
+        .mockResolvedValueOnce(Response.json({ error }, { status: 429, headers: {
+          "Retry-After": daily ? String(seconds) : "2",
+          "X-AgenC-Rpc-Daily-Limit": "50000",
+          "X-AgenC-Rpc-Daily-Remaining": "0",
+          "X-AgenC-Rpc-Daily-Reset": String(reset / 1000),
+        } }))
+        .mockResolvedValueOnce(Response.json({ jsonrpc: "2.0", id: 2, result: { context: { slot: 1 }, value: 42 } })));
+      try {
+        const polls = new PollPolicy();
+        const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", polls });
+        const account = address("11111111111111111111111111111111");
+        await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
+        expect(polls.backingOff()).toBe(true);
+        if (seconds > 120) {
+          now += 120_000;
+          expect(chain.rpcPaused).toBe(false);
+          await expect(chain.getBalance(account)).resolves.toBe(42n);
+        }
+        expect(polls.held()).toBe(daily);
+        expect(polls.backingOff()).toBe(daily);
+        if (daily) expect(polls.heldUntil).toBe(reset);
+        now = reset;
+        expect(polls.backingOff()).toBe(false);
+      } finally {
+        clock.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    });
+
   // W1 (0.1.20): a refused call was asked again up to six times (0.5 s, 1 s, 2 s...), and
   // the layers above asked again too. Now nothing is asked again here, and the whole
   // connection pauses: 15 s, doubling to 2 minutes.
@@ -296,6 +336,7 @@ describe("reading many accounts", () => {
       data: new Uint8Array(Buffer.from(addresses[100]!.slice(0, 4))),
       owner: "11111111111111111111111111111111",
       lamports: 7n,
+      executable: false,
     });
   });
 });
@@ -426,4 +467,15 @@ describe("a send that never left the wallet", () => {
     expect(await chain.listingSendOutcome!({ signature, lastValidBlockHeight: "100" })).toBe("pending");
     expect(methods).toEqual(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
   });
+});
+
+it("a poll cannot reserve the next send slot and a refused poll still starts a pause", async () => {
+  let now = 0;
+  const limit = new RpcLimit({ ratePerSecond: 1, burst: 1, now: () => now, sleep: async ms => { now += ms; } });
+  await limit.run(async () => 1);
+  await expect(limit.run(async () => 2, { wait: "poll" })).rejects.toBeInstanceOf(RpcBusyError);
+  expect(await limit.run(async () => now, { wait: "always" })).toBe(1000);
+  now = 2000;
+  await expect(limit.run(async () => { throw refused(429); }, { wait: "poll" })).rejects.toBeInstanceOf(SolanaError);
+  expect(limit.paused).toBe(true);
 });

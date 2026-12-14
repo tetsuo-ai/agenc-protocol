@@ -1,0 +1,33 @@
+{
+  "advisory": "RUSTSEC-2026-0620",
+  "source": "https://rustsec.org/advisories/RUSTSEC-2026-0620.html",
+  "previousReview": "supply-chain/reviews/2026-11-29-curve25519-dalek.json",
+  "reviewedOn": "2026-12-04",
+  "expiresOn": "2027-01-03",
+  "tracking": "CARGO-VULN-001",
+  "owners": [
+    "@7etsuo",
+    "@signerless"
+  ],
+  "package": {
+    "name": "curve25519-dalek",
+    "version": "4.1.3",
+    "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+  },
+  "lockfile": "programs/agenc-coordination/Cargo.lock",
+  "lockSha256": "1f0d76696fcb2f1fed3e8c89683f87ff925cbfcdd9ea56ee8802618325b71fcc",
+  "advisoryDbCommit": "8dd68b7c17215d78c6e099d5b13e1443128276df",
+  "finding": "RustSec lists the first patched release as 5.1.0. In 4.1.3 the affected AVX-512 backend requires a nightly x86_64 build and CPU support for AVX-512 IFMA and VL.",
+  "assessment": [
+    "The downloaded crate matches the lock checksum. Its build.rs checks for a nightly compiler. Its AVX-512 dispatch requires both the SIMD backend and cfg(nightly).",
+    "The default and mainnet-canary SBF dependency trees both omit curve25519-dalek. The host tree includes it via solana-pubkey 2.4.0. Host CI pins stable Rust 1.85.0 and uses stable 1.82.0 for the compatibility check. validateStableRustBuilds passed.",
+    "Across all features and targets, solana-pubkey 2.4.0, solana-curve25519 2.3.13, solana-zk-sdk 2.3.13 and spl-token-confidential-transfer-proof-generation 0.4.1 each require ^4.1.3. The crates.io index has no patched 4.x release."
+  ],
+  "verificationCommands": [
+    "cargo tree --manifest-path programs/agenc-coordination/Cargo.toml --locked --all-features --target all -i curve25519-dalek@4.1.3 --depth 1",
+    "cargo +1.89.0-sbpf-solana-v1.54 tree --manifest-path programs/agenc-coordination/Cargo.toml --locked --target sbf-solana-solana",
+    "cargo +1.89.0-sbpf-solana-v1.54 tree --manifest-path programs/agenc-coordination/Cargo.toml --locked --target sbf-solana-solana --no-default-features --features mainnet-canary"
+  ],
+  "removalCondition": "Remove when the supported graph drops 4.1.3 or admits a patched release. Reopen this review immediately if the host toolchain, backend settings or SBF dependency graph changes.",
+  "auditResult": "cargo-audit 0.22.2 with no ignores found this advisory only in the program lock. With the two exact program exceptions, the program passed cargo-audit and cargo-deny 0.20.2. The fuzz and zkvm locks have no exception for this advisory."
+}

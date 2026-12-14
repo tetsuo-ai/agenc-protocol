@@ -15,10 +15,10 @@ export function jobCosts(deposits: JobDeposits) {
   return { fees, returned, extra: returned + fees };
 }
 
-export function checkPriceLimit(lamports: bigint, cap: number | undefined, rate: number | null): void {
+export function checkPriceLimit(lamports: bigint, cap: number | undefined, rate: number | null, mint?: string): void {
   if (cap === undefined) return;
   if (rate === null) throw new WalletError("NETWORK", "Dollar prices are not available right now, so the price limit cannot be checked.");
-  if (lamports > ceilingLamports(cap, rate)) throw new WalletError("PRICE_CHANGED", "The service costs more than the price limit.");
+  if (lamports > (mint ? ceilingLamports(cap, 1) / 1000n : ceilingLamports(cap, rate))) throw new WalletError("PRICE_CHANGED", "The service costs more than the price limit.");
 }
 
 /** Recover the absent cap of a pre-upgrade chat hire when its stored inputs prove it. */
@@ -80,9 +80,9 @@ export function buildJobQuote(record: JobRecord, input: {
       throw new WalletError("NOT_AVAILABLE", "The listing terms are incomplete. Request a fresh hire quote.");
     }
     const price = BigInt(record.priceLamports);
-    const proceeds = sellerProceeds(price, service.operatorFeeBps, protocolFeeBps, rate);
+    const proceeds = sellerProceeds(price, service.operatorFeeBps, protocolFeeBps, rate, record.mint);
     hire = {
-      listingVersion: service.listingVersion, price: money(price, rate),
+      listingVersion: service.listingVersion, price: money(price, rate, record.mint),
       operator: service.operator, operatorFeeBps: service.operatorFeeBps, operatorFee: proceeds.operatorFee,
       marketplaceFeeBps: protocolFeeBps, maximumMarketplaceFee: proceeds.marketFee!,
       minimumSellerNet: proceeds.sellerNet!, minimumSellerNetIfOperatorCannotReceive: proceeds.sellerNetIfForfeited!,
@@ -92,19 +92,20 @@ export function buildJobQuote(record: JobRecord, input: {
   const job = {
     ...record, payer, approvalId,
     ...(hire && record.terms && { terms: { ...record.terms, hire } }),
-    ...(rate !== null && { maxPriceCents: record.maxPriceCents ?? Number(microcents(BigInt(record.priceLamports), rate)) / 1_000_000 }),
+    ...(!record.mint && rate !== null && { maxPriceCents: record.maxPriceCents ?? Number(microcents(BigInt(record.priceLamports), rate)) / 1_000_000 }),
     approvedCosts: { ...(deposits.moderationFee !== undefined && { moderationFee: deposits.moderationFee.toString() }), ...(input.rentTerms && { rentTerms: input.rentTerms }), networkFees: deposits.networkFees.toString(), cancellationRent: deposits.cancellationRent.toString(), total: deposits.total.toString(), kept: deposits.kept.toString(), protocolFeeBps, expiresAt },
   };
   const approval: ApprovalRecord = {
     id: approvalId,
+    ...(job.mint && {mint: job.mint}),
     jobId: job.id,
     agentId: job.agentId,
     kind: job.kind ?? "hire",
     service: service === null ? null : {
       ...service,
       ...(service.details !== "ready" && { summary: null, details: "unavailable" }),
-      price: money(job.priceLamports, rate),
-      marketFee: { bps: protocolFeeBps, amount: money(BigInt(job.priceLamports) * BigInt(protocolFeeBps) / 10_000n, rate) },
+      price: money(job.priceLamports, rate, job.mint),
+      marketFee: { bps: protocolFeeBps, amount: money(BigInt(job.priceLamports) * BigInt(protocolFeeBps) / 10_000n, rate, job.mint) },
     },
     request: job.request,
     ...(job.contestRegistration && { contestRegistration: job.contestRegistration }),
@@ -114,7 +115,7 @@ export function buildJobQuote(record: JobRecord, input: {
     priceLamports: job.priceLamports,
     depositsLamports: cost.extra.toString(),
     keptLamports: cost.fees.toString(),
-    fromMainLamports: payer === "main" ? (BigInt(job.priceLamports) + cost.extra).toString() : "0",
+    fromMainLamports: payer === "main" ? ((job.mint ? 0n : BigInt(job.priceLamports)) + cost.extra).toString() : "0",
     protocolFeeBps,
     networkFees: deposits.networkFees.toString(),
     ...(deposits.moderationFee !== undefined && { moderationFee: deposits.moderationFee.toString() }),

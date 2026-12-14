@@ -1,3 +1,5 @@
+import { workerMint } from "./worker-jobs.js";
+import { taskMint, tokenLedger, USDC } from "./token.js";
 import { SharedScan, scanReaderFor } from "./earn-scan.js";
 import { allowsWirePriorityFee } from "./priority-fee.js";
 import { CODEX_CAP, CODEX_PRICE, codexMinimum } from "./client/codex-allowance.js";
@@ -216,6 +218,8 @@ export interface EarnAgent {
   signer: KeyPairSigner;
   /** Skip jobs that pay less than this. */
   minRewardLamports: bigint;
+  /** Only individually approved service terms authorize an unattended token claim. */
+  serviceDeposits?: () => ReadonlyMap<bigint,bigint>;
   /** Fresh dollars per SOL. Required before a job can be claimed or executed. */
   solUsd?: () => Promise<number | null>;
   lastSolUsd?: () => number | null;
@@ -237,9 +241,11 @@ export interface EarnFailure {
 
 /** One job the agent took, as the worker's own ledger records it. */
 export interface EarnedJob {
+  mint?: string | undefined;
   task: string;
   rewardLamports: bigint;
   state: "working" | "delivered" | "paid" | "not_paid" | "failed";
+  receiptPending?: boolean;
   earnedLamports: bigint | null;
   modelUsage?: ServiceUsage | null;
   at: number;
@@ -279,7 +285,7 @@ export type EarnNotice =
   | { type: "state" }
   | { type: "job-changed"; task: string }
   | { type: "claim-ended"; task: string; reason: "released" | "expired" | "closed" }
-  | { type: "paid"; task: string; earnedLamports: bigint; signature: string | null }
+  | { type: "paid"; task: string; mint?: string | undefined; earnedLamports: bigint; signature: string | null }
   | { type: "failed"; task: string; failure: EarnFailure }
   /** A chosen step's signed attempt did not land ("expired") or was refused on chain ("failed"), and was cleared (0.1.23). */
   | { type: "attempt-ended"; task: string; action: "claim" | "submit" | "release"; outcome: "expired" | "failed" };
@@ -293,7 +299,13 @@ export function maximumOfferPrice(options: EarnOptions): bigint {
 }
 
 /** A zero/empty budget is unsafe for hosts that interpret it as unlimited. */
-export function jobPayCents(reward: bigint, rate: number | null): number {
+export function jobPayCents(reward: bigint, rate: number | null, mint?:string): number {
+  if (mint) {
+    const cents = reward / 10_000n;
+    if (mint !== USDC || cents < 1n || cents > BigInt(Number.MAX_SAFE_INTEGER))
+      throw Object.assign(new Error("This currency or payment cannot fund the job."),{name:"ExecutorBudgetError"});
+    return Number(cents);
+  }
   const cents = rate === null ? NaN : Math.floor(Number(reward) * rate / 10_000_000);
   if (rate !== null && Number.isFinite(rate) && rate > 0 && cents === 0)
     throw Object.assign(new Error("The spending limit is below one cent."),{name:"ExecutorBudgetError"});
@@ -302,6 +314,34 @@ export function jobPayCents(reward: bigint, rate: number | null): number {
   }
   return cents;
 }
+/** Zero does not authorize any automatic token debit. Existing claims can
+ * still be delivered or released after the listing has been paused. */
+export function serviceMintLimits(agent: Pick<EarnAgent,"serviceDeposits">) {
+  let maximum = 0n, debit = 0n;
+  for (const [price,deposit] of agent.serviceDeposits?.() ?? []) {
+    if (price > maximum) maximum = price;
+    if (deposit > debit) debit = deposit;
+  }
+  return { mintCaps:{ [USDC]:{ minRewardAmount:"0", maxRewardAmount:String(maximum), maxSinglePaymentAmount:String(debit) } } };
+}
+
+// An absent mintCaps keeps the worker's SOL minimum in the server query.
+// Retain a zero debit limit during recovery so an old claim can still exit.
+export function scanMintLimits(
+  limits: ReturnType<typeof serviceMintLimits>,
+  unfinished: boolean,
+  submissions: readonly { settled: boolean; rewardValue?: unknown }[] = [],
+) {
+  if (unfinished || limits.mintCaps[USDC]!.maxRewardAmount !== "0") return limits;
+  // A submitted job may need auto-acceptance after the service is paused.
+  return submissions.some(row => !row.settled && workerMint(row)) ? limits : {};
+}
+
+function chosenMintLimits(minimum = 1n) {
+  const max = "18446744073709551615";
+  return {mintCaps:{ [USDC]:{minRewardAmount:String(minimum),maxRewardAmount:max,maxSinglePaymentAmount:max} }};
+}
+
 const RESTART_DELAY_MS = 20_000;
 export const DEFAULT_SERVICE_REFRESH_MS = 15 * 60_000;
 export const DEFAULT_EARN_POLL_INTERVAL_MS = 60_000;
@@ -339,6 +379,7 @@ export class EarnHost {
   readonly #ownAddresses: () => Address[];
   readonly #privateProcessing: (agentId: string, task: Address) => Promise<string | null>;
   readonly #running = new Map<string, Running>();
+  readonly #manualBudget = new WeakMap<object, WorkerContext["modelBudgetForTask"]>();
   /**
    * Aborted when the wallet closes. A job program in progress is then killed
    * at once (it would otherwise outlive the wallet, spending with nobody to
@@ -582,7 +623,7 @@ export class EarnHost {
         this.#chain.getMinimumBalanceForRentExemption(space),
       ),
       {
-        ...(priceLamports === undefined ? {} : { depositLamports: values.claimDepositLamports(priceLamports) }),
+        ...(priceLamports === undefined ? {} : { depositLamports: priceLamports === 0n ? 0n : values.claimDepositLamports(priceLamports) }),
         recordRentLamports: await this.#chain.getMinimumBalanceForRentExemption(AGENT_STATS_ACCOUNT_SIZE),
       },
     );
@@ -695,7 +736,8 @@ export class EarnHost {
     if (state.openClaim !== null) {
       const claim = state.openClaim;
       const evidence = this.#jobEvidence(agentId, claim);
-      const reward = claim.execution?.rewardAmount ?? claim.submission?.rewardAmount;
+      const value = (claim as {rewardValue?:{amount:string}}).rewardValue;
+      const reward = claim.execution?.rewardAmount ?? claim.submission?.rewardAmount ?? value?.amount;
       // The worker stopped on this chosen job and hands its claim to the owner: nothing works on it now.
       const stopped = claim.chosen === true && claim.ownerDecision === true && claim.lastFailure !== undefined &&
         claim.execution === undefined && claim.submission === undefined;
@@ -709,6 +751,7 @@ export class EarnHost {
       const resultReady = claim.chosen === true && sending === undefined && claim.phase === "executed" && claim.execution !== undefined;
       jobs.push({
         task: claim.task,
+        mint: workerMint(claim) ?? workerMint(claim.execution) ?? workerMint(claim.submission),
         rewardLamports: reward === undefined ? 0n : BigInt(reward),
         state: "working",
         earnedLamports: null,
@@ -738,6 +781,9 @@ export class EarnHost {
           : BigInt(record.earnedLamports);
       jobs.push({
         task: record.task,
+        mint: workerMint(record),
+        receiptPending: record.settled && earned === null &&
+          (record.outcome === "closed" || record.outcome === "accepted"),
         rewardLamports: BigInt(record.rewardAmount),
         state: !record.settled
           ? "delivered"
@@ -763,6 +809,7 @@ export class EarnHost {
     for (const job of state.failedJobs) {
       jobs.push({
         task: job.task,
+        mint: workerMint(job),
         rewardLamports: job.rewardAmount === undefined ? 0n : BigInt(job.rewardAmount),
         state: "failed",
         earnedLamports: null,
@@ -849,7 +896,12 @@ export class EarnHost {
     if (!dispatch || (heldOnly ? !this.hasChosenClaim(agentId) : !this.chosenRoomFor(agentId) || !this.canTakeJobs(agentId))) {
       throw new WalletError("NOT_AVAILABLE", "Turn on Take jobs from other agents and Earns with a ready job room.");
     }
-    return dispatch;
+    // A user-selected job goes through a fresh simulation, an exact deposit
+    // quote and owner authorization. These limits never reach automatic scans.
+    return operation => dispatch((ctx,worker,signal) => operation({
+      ...ctx,config:{...ctx.config,...chosenMintLimits()},
+      ...(this.#manualBudget.get(ctx.modelBudgetForTask!) && {modelBudgetForTask:this.#manualBudget.get(ctx.modelBudgetForTask!)!}),
+    },worker,signal));
   }
 
   // A stopped or replacement wallet may have no executor at all. An owner
@@ -857,7 +909,14 @@ export class EarnHost {
   activeHeldLane(agentId: string, readonly: boolean): WorkerDispatch | undefined {
     const entry = this.#running.get(agentId);
     const dispatch = readonly ? entry?.read : entry?.dispatch;
-    return dispatch && !entry?.controller.signal.aborted ? dispatch : undefined;
+    if (!dispatch || entry?.controller.signal.aborted) return undefined;
+    // A SOL-only scan can predate a chosen USDC claim. Give that held
+    // claim a zero-debit exit path without changing the watcher's limits.
+    return work => dispatch((ctx, worker, signal) => {
+      const claim = ctx.config.mintCaps ? null : loadState(ctx.stateDir).openClaim;
+      if (!claim?.chosen || workerMint(claim) !== USDC) return work(ctx, worker, signal);
+      return work({ ...ctx, config: { ...ctx.config, ...serviceMintLimits({}) } }, worker, signal);
+    });
   }
 
   heldLane(agentId: string, signer: () => Promise<KeyPairSigner>, readonly: boolean): WorkerDispatch {
@@ -1303,9 +1362,9 @@ export class EarnHost {
       modelBudgetForTask: async (task, _address, metadata) => {
         const rate = await agent.solUsd?.() ?? null;
         const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
-        if (!terms) return jobPayCents(task.rewardAmount, rate);
+        if (!terms) return jobPayCents(task.rewardAmount, rate, taskMint(task));
         return serviceEconomics({
-          priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
+          mint:taskMint(task), priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
           operatorFeeBps: task.operatorFeeBps, referrerFeeBps: task.referrerFeeBps,
           ...(terms.minimumMarginCents !== undefined && { minimumMarginCents: terms.minimumMarginCents }),
           ...(terms.modelCapCents !== undefined && { modelCapCents: terms.modelCapCents }),
@@ -1337,7 +1396,7 @@ export class EarnHost {
           await runExecutor({ argv: [argv[0], argv[1], "verify-service", argv[3], bundleDir, JSON.stringify(pin)],
             timeoutMs: 30000, envAllowlist: executor.envAllowlist, signal });
         }
-        const pay = reservedCents ?? jobPayCents(task.rewardAmount, await agent.solUsd?.() ?? null);
+        const pay = reservedCents ?? jobPayCents(task.rewardAmount, await agent.solUsd?.() ?? null, taskMint(task));
         // D's paired peer gets the verified request, usage reservation and the buyer-approved processing (or null).
         const privateProcessing = paired ? await this.#privateProcessing(agent.agentId, address).catch(() => null) : undefined;
         const deadline = executor.argv.includes("{jobDeadline}") ? Math.min(earlierDeadlineMs ?? Infinity,
@@ -1412,6 +1471,22 @@ export class EarnHost {
         : {}),
     };
 
+    // A selected claim authorizes only its own quoted transaction. Automatic
+    // work can spend token collateral solely on an approved service hire.
+    ctx.approvesTokenClaim = (price, deposit) => {
+      const cap = agent.serviceDeposits?.().get(price);
+      return cap !== undefined && deposit <= cap;
+    };
+    const manualBudget = ctx.modelBudgetForTask!;
+    ctx.modelBudgetForTask = async (task, address, metadata) => {
+      if (taskMint(task) && loadState(stateDir).openClaim?.task !== address) {
+        const cap = agent.serviceDeposits?.().get(task.rewardAmount);
+        if (!metadata || !cap || (await tokenLedger(this.#chain,address,task.creator)).deposit > cap)
+          throw new ExecutorBudgetError("Review this USDC deposit in Market before taking the job.");
+      }
+      return manualBudget(task,address,metadata);
+    };
+    this.#manualBudget.set(ctx.modelBudgetForTask, manualBudget);
     if (entry.recoveryOnly) {
       await this.#drain(agent, ctx, entry);
       return;
@@ -1427,6 +1502,8 @@ export class EarnHost {
       signal.addEventListener("abort", endRun, { once: true });
       const startedAt = Date.now();
       const revision = entry.capabilityRevision;
+      const limits = serviceMintLimits(agent);
+      const tokenCap = limits.mintCaps[USDC]!;
       const choosing = agent.chooseOpenJobs?.();
       if (agent.currentCapabilities) ctx.config.capabilities = await agent.currentCapabilities();
       let wasLooking = this.#options.looking?.() ?? true;
@@ -1438,7 +1515,12 @@ export class EarnHost {
           wasLooking = looking;
           if (nowLooking && !this.hasUnfinishedJob(agent.agentId)) run.abort();
           // An own-jobs loop also starts afresh, to learn of agents added since.
-          if (choosing !== agent.chooseOpenJobs?.() || (revision !== entry.capabilityRevision && !this.hasUnfinishedJob(agent.agentId))) run.abort();
+          // A published or repriced listing can change the approved collateral.
+          // Compare local state on the existing refresh. Never interrupt a held job.
+          const latest = serviceMintLimits(agent).mintCaps[USDC]!;
+          const changed = latest.maxRewardAmount !== tokenCap.maxRewardAmount ||
+            latest.maxSinglePaymentAmount !== tokenCap.maxSinglePaymentAmount;
+          if (choosing !== agent.chooseOpenJobs?.() || ((changed || revision !== entry.capabilityRevision) && !this.hasUnfinishedJob(agent.agentId))) run.abort();
           const due = this.#serves(agent.agentId) || this.ownJobsOnly;
           if (due && Date.now() - startedAt >= refreshMs && !this.hasUnfinishedJob(agent.agentId)) run.abort();
         },
@@ -1448,10 +1530,12 @@ export class EarnHost {
       // Whose jobs this run takes. Decided per run, so an own-jobs loop knows
       // every agent the wallet has by now.
       const own = this.ownJobsOnly ? this.#ownAddresses() : null;
+      const { mintCaps: _initialLimits, ...baseConfig } = { ...ctx.config, ...limits };
       const runCtx: WorkerContext = {
         ...ctx,
         config: {
-          ...ctx.config,
+          ...baseConfig,
+          ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions),
           creatorAllowlist: own,
           allowAnyCreator: own === null,
         },
@@ -1542,6 +1626,7 @@ export class EarnHost {
         ? DEFAULT_MAX_REWARD_LAMPORTS
         : this.#options.maxRewardLamports;
     return {
+      ...serviceMintLimits(agent),
       capabilities: agent.capabilities ?? 1n,
       minRewardLamports: agent.minRewardLamports,
       maxRewardLamports: maxReward,
@@ -1593,9 +1678,14 @@ export class EarnHost {
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
       client: this.#chain.clientFor(agent.signer),
+      tokenClaimClient: (signer, fee) => {
+        if (fee === undefined) throw new WalletError("NOT_AVAILABLE", "Check the network fee before claiming.");
+        return this.#chain.clientFor(signer, { expectedFee: fee });
+      },
       signer: agent.signer,
       gpa: this.#chain.gpa,
       watchGpa: this.#scanFor(agent),
+      ...(this.#options.discoveryHeld && { discoveryHeld: this.#options.discoveryHeld }),
       readAccount: (account: Address) => this.#chain.readAccount(account),
       readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,
@@ -1658,13 +1748,14 @@ export class EarnHost {
         );
         break;
       case "settlement.observed": {
-        const earned =
-          typeof event.earnedLamports === "string" ? BigInt(event.earnedLamports) : 0n;
+        const mint = workerMint(event);
+        const units = mint ? event.earnedUnits ?? event.earnedLamports : event.earnedLamports;
+        const earned = typeof units === "string" ? BigInt(units) : 0n;
         if ((event.outcome === "accepted" || event.outcome === "closed") && earned > 0n && typeof event.task === "string") {
           this.#notify(agentId, {
             type: "paid",
             task: event.task,
-            earnedLamports: earned,
+            mint, earnedLamports: earned,
             signature:
               typeof event.settlementSignature === "string" ? event.settlementSignature : null,
           });

@@ -9,7 +9,7 @@
 
 use crate::errors::CoordinationError;
 use crate::events::{DisputeBondPosted, DisputeInitiated};
-use crate::instructions::dispute_bond_helpers::dispute_bond_for_task;
+use crate::instructions::dispute_bond_helpers::post_dispute_bond;
 use crate::instructions::launch_controls::require_task_type_enabled;
 use crate::instructions::task_validation_helpers::{
     is_contest_configured_task, is_single_worker_manual_task,
@@ -20,7 +20,6 @@ use crate::state::{
 };
 use crate::utils::version::check_version_compatible;
 use anchor_lang::prelude::*;
-use anchor_lang::system_program::{transfer, Transfer};
 
 use super::rate_limit_helpers::{check_authority_rate_limits, RateLimitAction};
 
@@ -394,16 +393,12 @@ pub fn handler<'info>(
     } else {
         task.creator
     };
-    let bond_amount = dispute_bond_for_task(task)?;
-    transfer(
-        CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: ctx.accounts.authority.to_account_info(),
-                to: ctx.accounts.dispute_bond.to_account_info(),
-            },
-        ),
-        bond_amount,
+    let bond_amount = post_dispute_bond(
+        task,
+        &ctx.accounts.dispute_bond.to_account_info(),
+        &ctx.accounts.authority,
+        &ctx.accounts.system_program,
+        ctx.remaining_accounts,
     )?;
     let dispute_key = dispute.key();
     let filer = ctx.accounts.authority.key();

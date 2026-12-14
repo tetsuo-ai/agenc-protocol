@@ -47,16 +47,17 @@ const inAgencContext = (...lines: string[]): string[] => [
 ];
 
 type TaskFixture = {
+  rewardMint?: Address;
   creator: Address;
   taskId: Uint8Array;
   requiredCapabilities: bigint;
   rewardAmount: bigint;
 };
 
-/** Hand-assemble `discriminator ++ borsh(TaskCreated)` (rewardMint = None). */
+/** Hand-assemble `discriminator ++ borsh(TaskCreated)`. */
 function buildTaskCreatedBlob(f: TaskFixture): Uint8Array {
   const addressEncoder = getAddressEncoder();
-  const size = 8 + 32 + 32 + 8 + 8 + 1 + 8 + 2 + 1 + 8;
+  const size = 8 + 32 + 32 + 8 + 8 + 1 + 8 + 2 + 1 + 8 + (f.rewardMint ? 32 : 0);
   const blob = new Uint8Array(size);
   const view = new DataView(blob.buffer);
   let offset = 0;
@@ -76,8 +77,11 @@ function buildTaskCreatedBlob(f: TaskFixture): Uint8Array {
   offset += 8;
   view.setUint16(offset, 0, true); // min_reputation
   offset += 2;
-  blob[offset] = 0; // rewardMint Option::None
-  offset += 1;
+  blob[offset++] = f.rewardMint ? 1 : 0;
+  if (f.rewardMint) {
+    blob.set(addressEncoder.encode(f.rewardMint), offset);
+    offset += 32;
+  }
   view.setBigInt64(offset, 1_700_000_000n, true); // timestamp
   offset += 8;
   expect(offset).toBe(size);
@@ -170,7 +174,7 @@ function encodeTask(
       dependsOn: null,
       dependencyType: DependencyType.None,
       minReputation: 0,
-      rewardMint: null,
+      rewardMint: f.rewardMint ?? null,
       operator: ZERO_ADDR,
       operatorFeeBps: 0,
       reserved,
@@ -324,6 +328,32 @@ describe("watchClaimableTasks: event path", () => {
     expect(["event", "catch-up"]).toContain(task.source);
     expect(task.account).toBeDefined();
     expect(new Uint8Array(task.taskId)).toEqual(taskId);
+  });
+
+  it("matches the pinned mint in a token event and its account refresh", async () => {
+    const facts = {
+      creator: CREATOR_A, taskId: new Uint8Array(32).fill(91),
+      requiredCapabilities: 1n, rewardAmount: 1000000n, rewardMint: CREATOR_B,
+    };
+    const [task] = await findTaskPda({creator:facts.creator, taskId:facts.taskId});
+    const [spec] = await findTaskJobSpecPda({task});
+    const watch = watchClaimableTasks({
+      rpcSubscriptions: makeFakeSubscriptions([
+        notif(inAgencContext(dataLine(buildTaskCreatedBlob(facts))), "token"),
+      ], { hang: true }),
+      indexer: makeGpaTransport([
+        { address: task, data: encodeTask(facts) },
+        { address: spec, data: encodeTaskJobSpec(task, CREATOR_A) }
+      ]),
+      filter: { rewardMint: CREATOR_B, minReward: 1000000n },
+      pollIntervalMs: 1000000, onTask: () => {}
+    });
+    try {
+      const first = await watch[Symbol.asyncIterator]().next();
+      expect(first.value).toMatchObject({ task, rewardMint: CREATOR_B, rewardAmount: 1000000n });
+    } finally {
+      await watch.stop();
+    }
   });
 
   it("excludes a TaskCreated event that fails the filter (capabilities + minReward + creator)", async () => {

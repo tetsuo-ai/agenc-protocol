@@ -442,3 +442,21 @@ backoff. It must be at least `pollIntervalMs`. Omitting it preserves the fixed
 cadence for existing worker embedders. The wallet sets a five-minute ceiling.
 The worker supplies its scan transport as the SDK's `indexer` read source so a
 full RPC object cannot silently enable separate signature polling.
+
+## Token limits
+
+A worker skips all token tasks until its configuration names the mint. Each amount below is a base-unit string. The SOL limits still govern SOL jobs. The unbounded SOL option never enables tokens.
+
+```json
+{
+  "mintCaps": {
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": {
+      "minRewardAmount": "1000000",
+      "maxRewardAmount": "20000000",
+      "maxSinglePaymentAmount": "3000000"
+    }
+  }
+}
+```
+
+This example permits 1 to 20 USDC with a 3 USDC ceiling per deposit or bond. Disputes still require their own opt-in. The signer needs tokens in its classic associated account and SOL for fees and rent. The worker reads the task ledger before paying a deposit or bond. SOL earnings counters exclude token rewards.

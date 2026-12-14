@@ -1,3 +1,4 @@
+import { govern, ingress, claimPrefix, ledger, rw } from "./token-task-fixture.mjs";
 // In-process litesvm integration tests for the embeddable-marketplace instructions.
 // Executes the COMPILED program (target/deploy/agenc_coordination.so) end-to-end:
 // hire_from_listing -> cancel_task -> close_task, plus capacity + negative cases.
@@ -1831,6 +1832,7 @@ test("SPL-token ingress rejects a noncanonical escrow account with attacker-reta
   const now = Number(w.svm.getClock().unixTimestamp);
   const description = Buffer.alloc(64);
   description.set(crypto.randomBytes(32), 0);
+  await govern(w, mint.publicKey);
   const createIx = await w.buyerProg.methods
     .createTask(
       arr(taskId),
@@ -1861,7 +1863,7 @@ test("SPL-token ingress rejects a noncanonical escrow account with attacker-reta
       tokenProgram: TOKEN_PROGRAM_ID,
       associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
     })
-    .instruction();
+    .remainingAccounts(ingress(mint.publicKey, task)).instruction();
 
   expectFail(
     send(w.svm, createIx, [w.buyer]),
@@ -1899,6 +1901,8 @@ async function runTokenSettlement(w, { reward = 5_000_000 } = {}) {
     createMintToInstruction(mint.publicKey, buyerAta, w.admin.publicKey, reward),
   ], [w.admin]), "token:atas+fund");
 
+  await govern(w, mint.publicKey);
+  expectOk(send(w.svm, createMintToInstruction(mint.publicKey, workerAta, w.admin.publicKey, reward / 10), [w.admin]), "fund worker deposit");
   // 3) create_task with reward_mint (create_task CPI-creates + funds the escrow ATA).
   const taskId = id32();
   const [task] = pda([enc("task"), w.buyer.publicKey.toBuffer(), Buffer.from(taskId)]);
@@ -1911,7 +1915,7 @@ async function runTokenSettlement(w, { reward = 5_000_000 } = {}) {
   expectOk(send(w.svm, await w.buyerProg.methods
     .createTask(arr(taskId), new BN(1), arr(desc), new BN(reward), 1, new BN(now + 3600), 0, null, 0, mint.publicKey, null, 0)
     .accounts({ task, escrow, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent, authorityRateLimit: rateLimit, authority: w.buyer.publicKey, creator: w.buyer.publicKey, systemProgram: SystemProgram.programId, rewardMint: mint.publicKey, creatorTokenAccount: buyerAta, tokenEscrowAta: escrowAta, tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID })
-    .instruction(), [w.buyer]), "token:create_task");
+    .remainingAccounts(ingress(mint.publicKey, task)).instruction(), [w.buyer]), "token:create_task");
 
   // 4) moderate -> publish -> claim
   const jobHash = id32();
@@ -1930,13 +1934,13 @@ async function runTokenSettlement(w, { reward = 5_000_000 } = {}) {
   expectOk(send(w.svm, await w.providerProg.methods
     .claimTaskWithJobSpec()
     .accounts({ task, taskJobSpec: jobSpec, hireRecord, legacyListing: null, moderationBlock: moderationBlockPda(jobHash)[0], claim, protocolConfig: w.protocolPda, worker: w.providerAgent, authority: w.provider.publicKey, systemProgram: SystemProgram.programId })
-    .instruction(), [w.provider]), "token:claim");
+    .remainingAccounts(claimPrefix(mint.publicKey, task, w.provider.publicKey)).instruction(), [w.provider]), "token:claim");
 
-  // 5) complete_task with token accounts (operator leg is SOL-only -> none here).
+  // 5) complete_task with token accounts and no marketplace fees.
   expectOk(send(w.svm, await w.providerProg.methods
     .completeTask(arr(id32()), null)
     .accounts({ task, claim, escrow, creator: w.buyer.publicKey, worker: w.providerAgent, protocolConfig: w.protocolPda, treasury: w.admin.publicKey, authority: w.provider.publicKey, systemProgram: SystemProgram.programId, tokenEscrowAta: escrowAta, workerTokenAccount: workerAta, treasuryTokenAccount: treasuryAta, rewardMint: mint.publicKey, tokenProgram: TOKEN_PROGRAM_ID, hireRecord, operator: null, referrer: null, creatorCompletionBond: null, workerCompletionBond: null })
-    .instruction(), [w.provider]), "token:complete");
+    .remainingAccounts([rw(ledger(task))]).instruction(), [w.provider]), "token:complete");
 
   return { task, escrow, mint: mint.publicKey, buyerAta, treasuryAta, workerAta, escrowAta, reward };
 }
@@ -1953,7 +1957,7 @@ test("SPL-token settlement: complete pays worker + treasury in tokens (conservat
   const treasuryTok = tokenAmount(w.svm, r.treasuryAta);
   assert.ok(workerTok > 0n, "worker received reward tokens");
   assert.ok(treasuryTok > 0n, "treasury received the protocol fee in tokens");
-  assert.equal(workerTok + treasuryTok, BigInt(r.reward), "worker + treasury == reward (token conservation)");
+  assert.equal(workerTok + treasuryTok, BigInt(r.reward + r.reward / 10), "worker and treasury receive the reward and deposit");
   assert.ok(isClosed(w.svm, r.escrowAta), "token escrow ATA closed on completion");
   assert.ok(isClosed(w.svm, r.escrow), "escrow PDA closed on completion");
 

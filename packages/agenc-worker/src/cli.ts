@@ -19,7 +19,7 @@ import { parseArgs } from "node:util";
 import { claimChainTime } from "./upkeep.js";
 import {
   createKeyPairSignerFromBytes,
-  createSolanaRpc,
+  createSolanaRpc, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder,
   type Address,
 } from "@solana/kit";
 import {
@@ -202,6 +202,20 @@ async function buildContext(
     config,
     client,
     signer,
+    tokenClaimClient: authority => createMarketplaceClient({ rpc, signer: authority }),
+    async simulateTokenClaim(transaction) {
+      const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(transaction), {
+        sigVerify: false, replaceRecentBlockhash: true, encoding: "base64", commitment: "confirmed",
+      }).send();
+      const { fee, preBalances, postBalances } = value;
+      const keys = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes).staticAccounts;
+      if (value.err || !fee || !preBalances || !postBalances ||
+          preBalances.length < keys.length || postBalances.length < keys.length)
+        throw new Error("Cannot verify the claim fee and balances.");
+      return { fee: String(fee), changes: keys.map((address, i) => ({
+        address, delta: String(postBalances[i]! - preBalances[i]!),
+      })) };
+    },
     gpa: rpc,
     clusterTime: () => claimChainTime(readAccount),
     readAccount,

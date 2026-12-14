@@ -3241,9 +3241,6 @@
         },
         {
           "name": "treasury_token_account",
-          "docs": [
-            "Treasury's token account for protocol fees (optional, must pre-exist)"
-          ],
           "writable": true,
           "optional": true
         },
@@ -15249,6 +15246,117 @@
       ]
     },
     {
+      "name": "set_reward_mint",
+      "docs": [
+        "Admit, update or disable a classic task reward mint by protocol multisig."
+      ],
+      "discriminator": [
+        163,
+        98,
+        152,
+        110,
+        111,
+        9,
+        56,
+        94
+      ],
+      "accounts": [
+        {
+          "name": "protocol_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  114,
+                  111,
+                  116,
+                  111,
+                  99,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "reward_mint"
+        },
+        {
+          "name": "entry",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  119,
+                  97,
+                  114,
+                  100,
+                  95,
+                  109,
+                  105,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "reward_mint"
+              }
+            ]
+          }
+        },
+        {
+          "name": "treasury"
+        },
+        {
+          "name": "treasury_token_account",
+          "writable": true
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        }
+      ],
+      "args": [
+        {
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "name": "min_reward",
+          "type": "u64"
+        },
+        {
+          "name": "min_deposit",
+          "type": "u64"
+        },
+        {
+          "name": "min_bond",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "set_service_listing_state",
       "docs": [
         "Pause / reactivate / retire a service listing (provider-only). Reactivating",
@@ -18781,6 +18889,80 @@
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "withdraw_token_credit",
+      "docs": [
+        "Deliver a deferred credit to its canonical ATA and close drained custody."
+      ],
+      "discriminator": [
+        222,
+        65,
+        61,
+        111,
+        146,
+        153,
+        1,
+        165
+      ],
+      "accounts": [
+        {
+          "name": "ledger",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  111,
+                  107,
+                  101,
+                  110,
+                  95,
+                  108,
+                  101,
+                  100,
+                  103,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "ledger.task",
+                "account": "TokenLedger"
+              }
+            ]
+          }
+        },
+        {
+          "name": "escrow"
+        },
+        {
+          "name": "token_escrow_ata",
+          "writable": true
+        },
+        {
+          "name": "reward_mint"
+        },
+        {
+          "name": "recipient"
+        },
+        {
+          "name": "recipient_token_account",
+          "writable": true
+        },
+        {
+          "name": "creator",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
     }
   ],
   "accounts": [
@@ -19201,6 +19383,19 @@
       ]
     },
     {
+      "name": "RewardMint",
+      "discriminator": [
+        233,
+        63,
+        191,
+        22,
+        229,
+        91,
+        74,
+        155
+      ]
+    },
+    {
       "name": "SaleReceipt",
       "discriminator": [
         114,
@@ -19419,6 +19614,19 @@
         5,
         68,
         65
+      ]
+    },
+    {
+      "name": "TokenLedger",
+      "discriminator": [
+        156,
+        247,
+        9,
+        188,
+        54,
+        108,
+        85,
+        77
       ]
     }
   ],
@@ -20503,6 +20711,19 @@
       ]
     },
     {
+      "name": "RewardMintUpdated",
+      "discriminator": [
+        195,
+        26,
+        226,
+        6,
+        95,
+        75,
+        174,
+        247
+      ]
+    },
+    {
       "name": "ServiceListingCreated",
       "discriminator": [
         214,
@@ -20929,6 +21150,32 @@
         173,
         108,
         51
+      ]
+    },
+    {
+      "name": "TokenCreditDeferred",
+      "discriminator": [
+        106,
+        218,
+        229,
+        214,
+        162,
+        223,
+        97,
+        55
+      ]
+    },
+    {
+      "name": "TokenCreditWithdrawn",
+      "discriminator": [
+        162,
+        25,
+        72,
+        68,
+        130,
+        35,
+        58,
+        196
       ]
     },
     {
@@ -23094,7 +23341,7 @@
     {
       "code": 6429,
       "name": "CreatorReviewUnsupportedForTask",
-      "msg": "Creator review needs a SOL reward and a non-bid task"
+      "msg": "Creator review cannot be used with bid tasks"
     },
     {
       "code": 6430,
@@ -23120,6 +23367,21 @@
       "code": 6434,
       "name": "ModeratorIsListingProvider",
       "msg": "A listing provider cannot moderate its own listing"
+    },
+    {
+      "code": 6435,
+      "name": "RewardMintNotAllowed",
+      "msg": "Reward mint is missing or disabled"
+    },
+    {
+      "code": 6436,
+      "name": "InvalidTokenLedger",
+      "msg": "Token ledger does not match the task"
+    },
+    {
+      "code": 6437,
+      "name": "TokenCreditUnavailable",
+      "msg": "Token credit is unavailable"
     }
   ],
   "types": [
@@ -25477,7 +25739,7 @@
           {
             "name": "amount",
             "docs": [
-              "Principal held above rent."
+              "Principal in the task denomination. SOL sits above rent. Tokens sit in the escrow ATA."
             ],
             "type": "u64"
           },
@@ -29713,6 +29975,81 @@
       }
     },
     {
+      "name": "RewardMint",
+      "docs": [
+        "Admission and denomination policy for one classic SPL mint."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "decimals",
+            "type": "u8"
+          },
+          {
+            "name": "enabled",
+            "type": "bool"
+          },
+          {
+            "name": "min_reward",
+            "type": "u64"
+          },
+          {
+            "name": "min_deposit",
+            "type": "u64"
+          },
+          {
+            "name": "min_bond",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RewardMintUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "decimals",
+            "type": "u8"
+          },
+          {
+            "name": "enabled",
+            "type": "bool"
+          },
+          {
+            "name": "min_reward",
+            "type": "u64"
+          },
+          {
+            "name": "min_deposit",
+            "type": "u64"
+          },
+          {
+            "name": "min_bond",
+            "type": "u64"
+          },
+          {
+            "name": "timestamp",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
       "name": "SaleReceipt",
       "docs": [
         "Per-UNIT sale receipt — the provenance witness for one sold good.",
@@ -33196,6 +33533,144 @@
           {
             "name": "timestamp",
             "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TokenCredit",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "rent_lamports",
+            "docs": [
+              "Exact growth top-up to return to this wallet when the credit clears."
+            ],
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TokenCreditDeferred",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "task",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TokenCreditWithdrawn",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "task",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TokenLedger",
+      "docs": [
+        "All principal is held in the classic ATA of the TaskEscrow address.",
+        "Outstanding deposit slots name worker agents. Credits name wallet owners."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "task",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "creator",
+            "type": "pubkey"
+          },
+          {
+            "name": "deposit",
+            "type": "u64"
+          },
+          {
+            "name": "bond",
+            "type": "u64"
+          },
+          {
+            "name": "deposits",
+            "type": {
+              "array": [
+                "pubkey",
+                4
+              ]
+            }
+          },
+          {
+            "name": "deposit_rent",
+            "docs": [
+              "Lamports paid by each corresponding deposit's worker for one extra slot."
+            ],
+            "type": {
+              "array": [
+                "u64",
+                4
+              ]
+            }
+          },
+          {
+            "name": "sealed",
+            "type": "bool"
+          },
+          {
+            "name": "credits",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "TokenCredit"
+                }
+              }
+            }
           }
         ]
       }

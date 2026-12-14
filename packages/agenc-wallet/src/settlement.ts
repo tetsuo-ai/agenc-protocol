@@ -26,6 +26,7 @@ export interface SentInstruction {
 
 /** A job and the agent its settlement paid. */
 export interface Settlement {
+  mint?: Address;
   task: Address;
   worker: Address;
   operator?: Address;
@@ -65,7 +66,9 @@ export function settlementOf(instruction: SentInstruction, includeFrozen = false
       return null;
   }
   const { task, worker, operator } = parsed.accounts;
-  return { task: task.address, worker: worker.address, ...(operator && { operator: operator.address }) };
+  const mint = "rewardMint" in parsed.accounts ? parsed.accounts.rewardMint?.address
+    : instruction.accounts.length >= 27 ? instruction.accounts[22] : undefined;
+  return { task: task.address, worker: worker.address, ...(mint && mint !== AGENC_COORDINATION_PROGRAM_ADDRESS && {mint}), ...(operator && { operator: operator.address }) };
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -125,6 +128,10 @@ export function settlementWorkerIn(value: unknown, task: Address, signature: str
 
 /** What the transactions of a finished job say about it. */
 export interface SettlementFacts {
+  mint?: Address;
+  sellerUnits?: bigint;
+  /** A settlement can record a reward before its recipient can collect it. */
+  deferredWallets?: Address[];
   reputation?: { before: number; after: number; signature?: string };
   /** The agent it paid. */
   worker: Address;
@@ -169,7 +176,7 @@ export async function settlementFactsIn(
   if (settlement === null) return null;
   const logs = record(record(value)?.meta)?.logMessages;
   if (!Array.isArray(logs) || !logs.every((line) => typeof line === "string")) return null;
-  return settlementFactsFromLogs(logs as string[], task, settlement.worker, creator, settlement.operator, signature);
+  return settlementFactsFromLogs(logs as string[], task, settlement.worker, creator, settlement.operator, signature, settlement.mint);
 }
 
 /**
@@ -184,6 +191,7 @@ export async function settlementFactsFromLogs(
   creator: Address,
   operator?: Address,
   signature?: string,
+  mint?: Address,
 ): Promise<SettlementFacts | null> {
   const events = parseAgencCoordinationEvents(logs);
   for (const event of events) {
@@ -191,8 +199,11 @@ export async function settlementFactsFromLogs(
     const [paid] = await findTaskPda({ creator, taskId: event.data.taskId });
     if (paid !== task) continue;
     let shares = 0n;
+    const deferredWallets: Address[] = [];
     let operatorPayment: SettlementFacts["operatorPayment"];
     for (const other of events) {
+      if (mint && other.eventName === "TokenCreditDeferred" && other.data.task === task && other.data.mint === mint)
+        deferredWallets.push(other.data.wallet);
       if (other.eventName === "OperatorFeePaid" && sameBytes(other.data.taskId, event.data.taskId))
         operatorPayment = { address: other.data.operator, paid: other.data.amount, forfeited: 0n, sellerNet: event.data.amount };
       if (other.eventName === "MarketplaceFeeForfeited" && other.data.role === 0 && sameBytes(other.data.taskId, event.data.taskId))
@@ -223,6 +234,8 @@ export async function settlementFactsFromLogs(
     }
     return {
       worker,
+      ...(mint && { mint, sellerUnits: event.data.amount }),
+      ...(deferredWallets.length > 0 && { deferredWallets }),
       ...(reputation && { reputation }),
       ...(unpaid && { unpaidOperator: { address: operator, sellerNet: event.data.amount } }),
       ...(operatorPayment && { operatorPayment }),

@@ -23,6 +23,7 @@ export interface ListingNow {
   priceLamports: bigint;
   /** Priced in a token, not in SOL: no buyer here can pay it. */
   tokenPriced: boolean;
+  mint?: string;
   maxOpenJobs: number;
   openJobs: number;
   /** Bumped by every change of its terms or its state, never by a hire. */
@@ -70,6 +71,7 @@ export async function readListingsNow(
         providerAgent: account.providerAgent,
         specHashHex: values.bytesToHex(new Uint8Array(account.specHash)),
         priceLamports: account.price,
+        ...(account.priceMint.__option === "Some" && {mint:account.priceMint.value}),
         tokenPriced: account.priceMint.__option === "Some",
         maxOpenJobs: account.maxOpenJobs,
         openJobs: account.openJobs,

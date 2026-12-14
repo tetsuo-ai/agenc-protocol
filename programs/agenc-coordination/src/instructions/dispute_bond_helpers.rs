@@ -1,7 +1,8 @@
 //! Revision 9 (B): dispute bonds.
 //!
-//! Every dispute costs the filer a bond of `max(10% of the disputed amount,
-//! 0.01 SOL)`, held as lamports above the rent of a `DisputeBond` account at
+//! A SOL dispute holds the larger of 10% and 0.01 SOL above the rent of
+//! its bond account. Token disputes post to the escrow ATA instead.
+//! Both record principal in the DisputeBond account at
 //! `["dispute_bond", subject]` (subject = the task for a dispute of a
 //! rejection, the Dispute account for a task dispute). The loser's principal
 //! goes to the winner; the rent always goes back to the filer.
@@ -28,7 +29,7 @@ pub fn dispute_bond_lamports(disputed_amount: u64) -> Result<u64> {
 
 /// The bond a filer posts on this task: 10% of the task reward for a
 /// single-worker task, of the defendant's share for a Collaborative task, with
-/// the 0.01 SOL floor. A token-reward task pays the floor. On a BidExclusive
+/// the 0.01 SOL floor. Token bonds use the ledger instead. On a BidExclusive
 /// task the reward is the creator's budget, at least the accepted price (a bid
 /// may ask up to it): the price lives on the TaskBid, which `initiate_dispute`
 /// does not read, so the bond can only be higher than 10% of the price, never
@@ -121,6 +122,37 @@ pub fn load_live_dispute_bond(
     Ok(bond)
 }
 
+pub(crate) struct BondTokens<'a, 'info> {
+    pub funds: &'a mut super::token_custody::Funds<'info>,
+    pub buyer: &'a AccountInfo<'info>,
+    pub worker: &'a AccountInfo<'info>,
+}
+
+pub(crate) fn post_dispute_bond<'info>(
+    task: &Account<'info, Task>,
+    bond: &AccountInfo<'info>,
+    filer: &AccountInfo<'info>,
+    system: &AccountInfo<'info>,
+    remaining: &[AccountInfo<'info>],
+) -> Result<u64> {
+    if task.reward_mint.is_some() {
+        use super::token_custody::{meta, Funds};
+        return Funds::from_prefix(task, remaining)?.post_bond(filer, meta(remaining, 5)?);
+    }
+    let amount = dispute_bond_for_task(task)?;
+    anchor_lang::system_program::transfer(
+        CpiContext::new(
+            system.clone(),
+            anchor_lang::system_program::Transfer {
+                from: filer.clone(),
+                to: bond.clone(),
+            },
+        ),
+        amount,
+    )?;
+    Ok(amount)
+}
+
 /// Settle the bond at `bond_info` for `subject`.
 ///
 /// - The canonical empty system account means "no bond": nothing moves.
@@ -130,7 +162,8 @@ pub fn load_live_dispute_bond(
 ///   any lamports donated to the address) goes to the filer, and the account
 ///   is tombstoned (`[255; 8]`), the same pattern as `close_task`.
 /// - Anything else at the address fails with `InvalidDisputeBond`.
-pub fn settle_dispute_bond<'info>(
+pub(crate) fn settle_dispute_bond<'info>(
+    token: Option<BondTokens<'_, 'info>>,
     bond_info: &AccountInfo<'info>,
     subject: &Pubkey,
     task: &Pubkey,
@@ -174,15 +207,28 @@ pub fn settle_dispute_bond<'info>(
     // remaining balance, which is the rent plus the principal when the filer
     // keeps it, then goes to the filer.
     let total = bond_info.lamports();
-    require!(total >= bond.amount, CoordinationError::InvalidDisputeBond);
-    if !to_filer && bond.amount > 0 {
-        **bond_info.try_borrow_mut_lamports()? = total
-            .checked_sub(bond.amount)
-            .ok_or(CoordinationError::ArithmeticOverflow)?;
-        **respondent_info.try_borrow_mut_lamports()? = respondent_info
-            .lamports()
-            .checked_add(bond.amount)
-            .ok_or(CoordinationError::ArithmeticOverflow)?;
+    if let Some(token) = token {
+        require!(
+            token.funds.ledger.task == *task && token.funds.ledger.bond == bond.amount,
+            CoordinationError::InvalidDisputeBond
+        );
+        let ata = if principal_recipient == token.funds.ledger.creator {
+            token.buyer
+        } else {
+            token.worker
+        };
+        token.funds.pay(principal_recipient, ata, bond.amount)?;
+    } else {
+        require!(total >= bond.amount, CoordinationError::InvalidDisputeBond);
+        if !to_filer && bond.amount > 0 {
+            **bond_info.try_borrow_mut_lamports()? = total
+                .checked_sub(bond.amount)
+                .ok_or(CoordinationError::ArithmeticOverflow)?;
+            **respondent_info.try_borrow_mut_lamports()? = respondent_info
+                .lamports()
+                .checked_add(bond.amount)
+                .ok_or(CoordinationError::ArithmeticOverflow)?;
+        }
     }
     let remaining = bond_info.lamports();
     **bond_info.try_borrow_mut_lamports()? = 0;
@@ -289,6 +335,7 @@ mod tests {
         let respondent = info(&respondent_key, &system, &mut rl, &mut rd, true);
         assert!(is_empty_bond_address(&bond));
         let out = settle_dispute_bond(
+            None,
             &bond,
             &subject,
             &task,
@@ -314,6 +361,7 @@ mod tests {
         let mut od: [u8; 0] = [];
         let wrong = info(&other, &system, &mut ol, &mut od, true);
         assert!(settle_dispute_bond(
+            None,
             &wrong,
             &subject,
             &task,
@@ -370,6 +418,7 @@ mod tests {
             let respondent = info(&respondent_key, &system, &mut rl, &mut rd, true);
 
             let out = settle_dispute_bond(
+                None,
                 &bond,
                 &subject,
                 &task,
@@ -417,6 +466,7 @@ mod tests {
         let filer = info(&filer_key, &system, &mut fl, &mut fd, true);
         for (f, r) in [(&stranger_info, &respondent), (&filer, &stranger_info)] {
             assert!(settle_dispute_bond(
+                None,
                 &bond,
                 &subject,
                 &task,

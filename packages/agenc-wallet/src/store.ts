@@ -37,6 +37,11 @@ const MAX_WORK_RECORDS = 1_000;
  * in line one step at a time, so a crash between steps loses nothing.
  */
 export interface OfferRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
+  /** Maximum USDC claim deposit per hire shown in the approved funding quote. */
+  depositUnits?: string;
+  approvedAtaRent?: string;
   /** Until live, reconciliation cannot debit the owner again for this approved offer. */
   fundingConfirmed?: true;
   terms?: import("./client/seller-terms.js").SellerTerms;
@@ -99,6 +104,8 @@ export interface OfferRecord {
 }
 
 export interface AgentRecord {
+  usdcEarned?: string;
+  usdcSpent?: string;
   id: string;
   name: string;
   /**
@@ -203,6 +210,8 @@ export interface ContestRegistration {
 }
 
 export interface JobRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
   parties?: import("./client/business.js").JobParties;
   /**
    * A worker's chosen job only, read from its journal and never saved here
@@ -423,6 +432,8 @@ export interface JobRecord {
 }
 
 export interface ApprovalRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
   contestOverBudget?: boolean;
   contestOverage?: string;
   entryRentLamports?: string;
@@ -459,6 +470,8 @@ export interface ApprovalRecord {
 }
 
 export interface ActivityRecord {
+  /** Absent on native and legacy records. Price and reward fields are in base units. */
+  mint?: string;
   id: string;
   ts: number;
   kind: ActivityKind;
@@ -494,6 +507,7 @@ export interface WalletState extends ChildHireState {
     automaticChange?: { note: string; notice: string; claimGeneration?: string; attempted?: boolean };
   }>;
   workRecords?: Record<string, {
+    usdcEarned?: string;
     parties?: import("./client/business.js").JobParties;
     /** The parties were read after the task or claim closed, or the job ended. Lists stop re-reading them. */
     partiesFinal?: boolean;
@@ -525,6 +539,7 @@ export interface WalletState extends ChildHireState {
    * posted from it. What agents pay is counted on each agent.
    */
   mainSpentLamports?: string;
+  mainUsdcSpent?: string;
   /**
    * The last balance read for each wallet (the main one and every agent's),
    * by id. Only for showing something true when the network cannot be reached.

@@ -30,11 +30,17 @@ export function recheckSigningAdmission(options: unknown): void {
 }
 
 // Kit may await another signer before invoking this one. Check at the call to the capability.
-export function admittedSigners(signers: readonly TransactionSigner[], check: () => void) {
+export function admittedSigners(
+  signers: readonly TransactionSigner[],
+  check: () => void,
+  checkMessage?: (tx: Transaction) => void,
+) {
   const guarded: (TransactionPartialSigner | TransactionModifyingSigner)[] = [];
   for (const signer of signers) {
     function atSigning<A extends unknown[], R>(sign: (...args: A) => R, deferred = false) {
       return (...args: A) => {
+        // A preceding modifying signer may have returned a different transaction.
+        if (checkMessage) for (const tx of args[0] as readonly Transaction[]) checkMessage(tx);
         if (!deferred) check();
         const guarded = [...args];
         guarded[1] = { ...((args[1] ?? {}) as object), [admission]: check };

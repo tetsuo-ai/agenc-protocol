@@ -872,7 +872,7 @@ export const AGENC_COORDINATION_ERROR__CLAIM_DEPOSIT_RECIPIENT_REQUIRED = 0x191a
 export const AGENC_COORDINATION_ERROR__CLAIM_NOT_RELEASABLE = 0x191b; // 6427
 /** ValidationModeClosed: This validation mode is closed for new tasks */
 export const AGENC_COORDINATION_ERROR__VALIDATION_MODE_CLOSED = 0x191c; // 6428
-/** CreatorReviewUnsupportedForTask: Creator review needs a SOL reward and a non-bid task */
+/** CreatorReviewUnsupportedForTask: Creator review cannot be used with bid tasks */
 export const AGENC_COORDINATION_ERROR__CREATOR_REVIEW_UNSUPPORTED_FOR_TASK = 0x191d; // 6429
 /** TaskNotCompactable: Task cannot be compacted yet */
 export const AGENC_COORDINATION_ERROR__TASK_NOT_COMPACTABLE = 0x191e; // 6430
@@ -884,6 +884,12 @@ export const AGENC_COORDINATION_ERROR__MODERATOR_IS_TASK_CREATOR = 0x1920; // 64
 export const AGENC_COORDINATION_ERROR__INVALID_MODERATION_RENT_PAYER = 0x1921; // 6433
 /** ModeratorIsListingProvider: A listing provider cannot moderate its own listing */
 export const AGENC_COORDINATION_ERROR__MODERATOR_IS_LISTING_PROVIDER = 0x1922; // 6434
+/** RewardMintNotAllowed: Reward mint is missing or disabled */
+export const AGENC_COORDINATION_ERROR__REWARD_MINT_NOT_ALLOWED = 0x1923; // 6435
+/** InvalidTokenLedger: Token ledger does not match the task */
+export const AGENC_COORDINATION_ERROR__INVALID_TOKEN_LEDGER = 0x1924; // 6436
+/** TokenCreditUnavailable: Token credit is unavailable */
+export const AGENC_COORDINATION_ERROR__TOKEN_CREDIT_UNAVAILABLE = 0x1925; // 6437
 
 export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__ACCOUNT_VERSION_TOO_NEW
@@ -1109,6 +1115,7 @@ export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__INVALID_TASK_TYPE
   | typeof AGENC_COORDINATION_ERROR__INVALID_TOKEN_ACCOUNT_OWNER
   | typeof AGENC_COORDINATION_ERROR__INVALID_TOKEN_ESCROW
+  | typeof AGENC_COORDINATION_ERROR__INVALID_TOKEN_LEDGER
   | typeof AGENC_COORDINATION_ERROR__INVALID_TOKEN_MINT
   | typeof AGENC_COORDINATION_ERROR__INVALID_TREASURY
   | typeof AGENC_COORDINATION_ERROR__INVALID_TRUST_LIST
@@ -1216,6 +1223,7 @@ export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__RESOLVER_CONFLICT_OF_INTEREST
   | typeof AGENC_COORDINATION_ERROR__REVIEW_URI_TOO_LONG
   | typeof AGENC_COORDINATION_ERROR__REVIEW_WINDOW_NOT_ELAPSED
+  | typeof AGENC_COORDINATION_ERROR__REWARD_MINT_NOT_ALLOWED
   | typeof AGENC_COORDINATION_ERROR__REWARD_TOO_SMALL
   | typeof AGENC_COORDINATION_ERROR__ROUTER_ACCOUNT_MISMATCH
   | typeof AGENC_COORDINATION_ERROR__RULING_WINDOW_CLOSED
@@ -1283,6 +1291,7 @@ export type AgencCoordinationError =
   | typeof AGENC_COORDINATION_ERROR__TASK_VALIDATION_CONFIG_REQUIRED
   | typeof AGENC_COORDINATION_ERROR__TASK_VALIDATION_IMMUTABLE_AFTER_CLAIM
   | typeof AGENC_COORDINATION_ERROR__TIMELOCK_NOT_ELAPSED
+  | typeof AGENC_COORDINATION_ERROR__TOKEN_CREDIT_UNAVAILABLE
   | typeof AGENC_COORDINATION_ERROR__TOKEN_ESCROW_FROZEN
   | typeof AGENC_COORDINATION_ERROR__TOKEN_MINT_FREEZE_AUTHORITY_ENABLED
   | typeof AGENC_COORDINATION_ERROR__TOKEN_TRANSFER_FAILED
@@ -1411,7 +1420,7 @@ if (process.env["NODE_ENV"] !== "production") {
     [AGENC_COORDINATION_ERROR__COOLDOWN_TOO_LONG]: `Cooldown value exceeds maximum allowed (1 week)`,
     [AGENC_COORDINATION_ERROR__CORRUPTED_DATA]: `Account data is corrupted`,
     [AGENC_COORDINATION_ERROR__CREATOR_AUTHORITY_MISMATCH]: `Creator must match authority to prevent social engineering`,
-    [AGENC_COORDINATION_ERROR__CREATOR_REVIEW_UNSUPPORTED_FOR_TASK]: `Creator review needs a SOL reward and a non-bid task`,
+    [AGENC_COORDINATION_ERROR__CREATOR_REVIEW_UNSUPPORTED_FOR_TASK]: `Creator review cannot be used with bid tasks`,
     [AGENC_COORDINATION_ERROR__DEADLINE_PASSED]: `Task deadline has passed`,
     [AGENC_COORDINATION_ERROR__DELEGATION_COOLDOWN_NOT_ELAPSED]: `Delegation must be active for minimum duration before revocation`,
     [AGENC_COORDINATION_ERROR__DEVELOPMENT_KEY_NOT_ALLOWED]: `Development verifying key detected (gamma == delta). ZK proofs are forgeable. Run MPC ceremony before use.`,
@@ -1550,6 +1559,7 @@ if (process.env["NODE_ENV"] !== "production") {
     [AGENC_COORDINATION_ERROR__INVALID_TASK_TYPE]: `Invalid task type`,
     [AGENC_COORDINATION_ERROR__INVALID_TOKEN_ACCOUNT_OWNER]: `Token account owner does not match expected authority`,
     [AGENC_COORDINATION_ERROR__INVALID_TOKEN_ESCROW]: `Token escrow ATA does not match expected derivation`,
+    [AGENC_COORDINATION_ERROR__INVALID_TOKEN_LEDGER]: `Token ledger does not match the task`,
     [AGENC_COORDINATION_ERROR__INVALID_TOKEN_MINT]: `Provided mint does not match task's reward_mint`,
     [AGENC_COORDINATION_ERROR__INVALID_TREASURY]: `Invalid treasury: treasury account cannot be default pubkey`,
     [AGENC_COORDINATION_ERROR__INVALID_TRUST_LIST]: `Trust list hash and URI are required (non-zero, non-empty, bounded)`,
@@ -1657,6 +1667,7 @@ if (process.env["NODE_ENV"] !== "production") {
     [AGENC_COORDINATION_ERROR__RESOLVER_CONFLICT_OF_INTEREST]: `A dispute party or snapshotted settlement beneficiary cannot resolve the dispute`,
     [AGENC_COORDINATION_ERROR__REVIEW_URI_TOO_LONG]: `Review URI exceeds the maximum allowed length`,
     [AGENC_COORDINATION_ERROR__REVIEW_WINDOW_NOT_ELAPSED]: `Review window has not elapsed yet`,
+    [AGENC_COORDINATION_ERROR__REWARD_MINT_NOT_ALLOWED]: `Reward mint is missing or disabled`,
     [AGENC_COORDINATION_ERROR__REWARD_TOO_SMALL]: `Reward too small: worker must receive at least 1 lamport`,
     [AGENC_COORDINATION_ERROR__ROUTER_ACCOUNT_MISMATCH]: `RISC0 router account constraints failed`,
     [AGENC_COORDINATION_ERROR__RULING_WINDOW_CLOSED]: `The ruling window has closed`,
@@ -1724,6 +1735,7 @@ if (process.env["NODE_ENV"] !== "production") {
     [AGENC_COORDINATION_ERROR__TASK_VALIDATION_CONFIG_REQUIRED]: `Task validation configuration required`,
     [AGENC_COORDINATION_ERROR__TASK_VALIDATION_IMMUTABLE_AFTER_CLAIM]: `Task validation cannot be reconfigured once work has started`,
     [AGENC_COORDINATION_ERROR__TIMELOCK_NOT_ELAPSED]: `Execution timelock has not elapsed`,
+    [AGENC_COORDINATION_ERROR__TOKEN_CREDIT_UNAVAILABLE]: `Token credit is unavailable`,
     [AGENC_COORDINATION_ERROR__TOKEN_ESCROW_FROZEN]: `SPL token account must be initialized and not frozen`,
     [AGENC_COORDINATION_ERROR__TOKEN_MINT_FREEZE_AUTHORITY_ENABLED]: `Token reward mints must have no freeze authority`,
     [AGENC_COORDINATION_ERROR__TOKEN_TRANSFER_FAILED]: `SPL token transfer CPI failed`,

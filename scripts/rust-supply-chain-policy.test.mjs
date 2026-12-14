@@ -14,8 +14,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  validateRustSupplyChainPolicy,
+  readRustBuildInputs,
   validateAnchorVersion,
+  validateRustSupplyChainPolicy,
+  validateStableRustBuilds,
 } from "./check-rust-supply-chain-policy.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,14 +36,26 @@ const LOCK_TEXTS = Object.fromEntries(
   ]),
 );
 
+const DAY = 86_400_000;
+const EXCEPTIONS = POLICY.advisoryExceptions;
+// Noon on the newest review day: every exception on file is in force.
+const NEWEST_REVIEW = EXCEPTIONS.map((item) => item.reviewedOn)
+  .sort()
+  .at(-1);
+const EARLIEST_EXPIRY = EXCEPTIONS.map((item) => item.expiresOn).sort()[0];
+
 function clone(value) {
   return structuredClone(value);
+}
+
+function isoDay(milliseconds) {
+  return new Date(milliseconds).toISOString().slice(0, 10);
 }
 
 function fixture(overrides = {}) {
   return {
     root: ROOT,
-    now: new Date(`${POLICY.advisoryExceptions[0].reviewedOn}T12:00:00Z`),
+    now: new Date(`${NEWEST_REVIEW}T12:00:00Z`),
     policy: clone(POLICY),
     denyText: DENY_TEXT,
     workflowText: WORKFLOW_TEXT,
@@ -50,24 +64,66 @@ function fixture(overrides = {}) {
   };
 }
 
-test("current policy covers all Cargo locks with an active narrow exception", () => {
+// Moves one exception's review window in the policy and in its own deny.toml
+// line, which must always agree.
+function moveWindow(input, index, reviewedOn, expiresOn) {
+  const exception = input.policy.advisoryExceptions[index];
+  const window = new RegExp(
+    `(\\{ id = "${exception.id}", reason = "[^"]*)reviewed ${exception.reviewedOn}; expires ${exception.expiresOn}`,
+  );
+  assert.match(
+    input.denyText,
+    window,
+    `fixture must find the ${exception.id} deny.toml window`,
+  );
+  input.denyText = input.denyText.replace(
+    window,
+    `$1reviewed ${reviewedOn}; expires ${expiresOn}`,
+  );
+  exception.reviewedOn = reviewedOn;
+  exception.expiresOn = expiresOn;
+  return input;
+}
+
+function lockedPackageBlock(lockText, name) {
+  const match = lockText.match(
+    new RegExp(
+      `\\n\\[\\[package\\]\\]\\nname = "${name}"\\n[\\s\\S]*?(?=\\n\\[\\[package\\]\\])`,
+    ),
+  );
+  assert.ok(match, `fixture lock must contain ${name}`);
+  return match[0];
+}
+
+test("current policy covers all Cargo locks with active narrow exceptions", () => {
   const input = fixture({ now: new Date() });
   assert.doesNotThrow(() => validateRustSupplyChainPolicy(input));
 });
 
-test("the bincode exception fails closed on its expiry date", () => {
-  const expiry = POLICY.advisoryExceptions[0].expiresOn;
-  const input = fixture({ now: new Date(`${expiry}T00:00:00Z`) });
-  assert.throws(
-    () => validateRustSupplyChainPolicy(input),
-    new RegExp(`exception expired on ${expiry}`),
-  );
+test("each exception fails closed on its own expiry date", () => {
+  EXCEPTIONS.forEach(({ id, expiresOn }, index) => {
+    const expiry = Date.parse(`${expiresOn}T00:00:00Z`);
+    const input = fixture({ now: new Date(expiry) });
+    // Keep every other exception in force at that instant.
+    EXCEPTIONS.forEach((_other, otherIndex) => {
+      if (otherIndex !== index) {
+        moveWindow(
+          input,
+          otherIndex,
+          isoDay(expiry - DAY),
+          isoDay(expiry + DAY),
+        );
+      }
+    });
+    assert.throws(
+      () => validateRustSupplyChainPolicy(input),
+      new RegExp(`${id} exception expired on ${expiresOn}`),
+    );
+  });
 });
 
 test("the UTC expiry boundary accepts the preceding instant and rejects every later day", () => {
-  const expiry = new Date(
-    `${POLICY.advisoryExceptions[0].expiresOn}T00:00:00Z`,
-  );
+  const expiry = new Date(`${EARLIEST_EXPIRY}T00:00:00Z`);
   assert.doesNotThrow(() =>
     validateRustSupplyChainPolicy(fixture({ now: new Date(+expiry - 1) })),
   );
@@ -93,6 +149,8 @@ function cliFixture(t) {
     ".github/CODEOWNERS",
     POLICY.workflow,
     "deny.toml",
+    "package.json",
+    "rust-toolchain.toml",
     "supply-chain/rust-policy.json",
     ...POLICY.locks.flatMap(({ manifest, lockfile }) => [manifest, lockfile]),
   ]) {
@@ -121,33 +179,26 @@ test("CI CLI rejects an expired on-disk exception before executing external tool
   assert.equal(valid.status, 0, valid.stderr);
   assert.match(valid.stdout, /policy metadata.*valid/);
 
-  const expired = clone(POLICY);
-  const exception = expired.advisoryExceptions[0];
-  const original = POLICY.advisoryExceptions[0];
   const today = new Date().toISOString().slice(0, 10);
-  exception.reviewedOn = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000)
-    .toISOString()
-    .slice(0, 10);
-  exception.expiresOn = today;
+  const expired = moveWindow(
+    fixture(),
+    0,
+    isoDay(Date.parse(`${today}T00:00:00Z`) - DAY),
+    today,
+  );
   writeFileSync(
     resolve(root, "supply-chain/rust-policy.json"),
-    JSON.stringify(expired),
+    JSON.stringify(expired.policy),
   );
-  writeFileSync(
-    resolve(root, "deny.toml"),
-    DENY_TEXT.replace(
-      `reviewed ${original.reviewedOn}`,
-      `reviewed ${exception.reviewedOn}`,
-    ).replace(
-      `expires ${original.expiresOn}`,
-      `expires ${exception.expiresOn}`,
-    ),
-  );
+  writeFileSync(resolve(root, "deny.toml"), expired.denyText);
   for (const args of [[], ["--run-tools"]]) {
     const rejected = run(args);
     assert.equal(rejected.error, undefined);
     assert.equal(rejected.status, 1);
-    assert.match(rejected.stderr, new RegExp(`exception expired on ${today}`));
+    assert.match(
+      rejected.stderr,
+      new RegExp(`${EXCEPTIONS[0].id} exception expired on ${today}`),
+    );
     assert.doesNotMatch(rejected.stderr, /cannot execute/);
     assert.doesNotMatch(rejected.stdout, /passed|are valid/);
   }
@@ -227,81 +278,243 @@ test("a vulnerable transitive Anchor in another covered lock cannot bypass the f
   );
 });
 
-test("the exception cannot broaden its bincode version selector", () => {
-  const input = fixture();
-  input.policy.advisoryExceptions[0].package.version = ">=1.3.3";
+test("no exception can broaden its exact version selector", () => {
+  EXCEPTIONS.forEach(({ id, package: { version } }, index) => {
+    const input = fixture();
+    input.policy.advisoryExceptions[index].package.version = `>=${version}`;
+    assert.throws(
+      () => validateRustSupplyChainPolicy(input),
+      new RegExp(`${id} exception package version must remain exact`),
+    );
+  });
+});
+
+test("the reviewed exception list cannot grow, shrink or be reordered in JSON alone", () => {
+  const added = fixture();
+  const extra = clone(added.policy.advisoryExceptions[0]);
+  extra.id = "RUSTSEC-2099-0001";
+  added.policy.advisoryExceptions.push(extra);
+  const dropped = fixture();
+  dropped.policy.advisoryExceptions.pop();
+  for (const input of [added, dropped]) {
+    assert.throws(
+      () => validateRustSupplyChainPolicy(input),
+      /must list exactly the \d+ reviewed advisory exceptions/,
+    );
+  }
+  const reordered = fixture();
+  reordered.policy.advisoryExceptions.reverse();
   assert.throws(
-    () => validateRustSupplyChainPolicy(input),
-    /exception package version must remain exact/,
+    () => validateRustSupplyChainPolicy(reordered),
+    /advisoryExceptions\[0\]\.id cannot be broadened or redirected/,
   );
 });
 
-test("a second advisory exception is rejected", () => {
-  const input = fixture();
-  const second = clone(input.policy.advisoryExceptions[0]);
-  second.id = "RUSTSEC-2099-0001";
-  input.policy.advisoryExceptions.push(second);
-  assert.throws(
-    () => validateRustSupplyChainPolicy(input),
-    /exactly one advisory exception is permitted/,
-  );
+test("each exception must be removed when its package disappears", () => {
+  for (const {
+    id,
+    lockfile,
+    package: { name },
+  } of EXCEPTIONS) {
+    const input = fixture();
+    const block = lockedPackageBlock(input.lockTexts[lockfile], name);
+    input.lockTexts[lockfile] = input.lockTexts[lockfile].replace(block, "");
+    assert.throws(
+      () => validateRustSupplyChainPolicy(input),
+      new RegExp(`${name} no longer appears.*remove ${id}`),
+    );
+  }
 });
 
-test("the exception must be removed when bincode disappears", () => {
-  const input = fixture();
-  const lockfile = input.policy.advisoryExceptions[0].lockfile;
-  const withoutBincode = input.lockTexts[lockfile].replace(
-    /\n\[\[package\]\]\nname = "bincode"\n[\s\S]*?(?=\n\[\[package\]\])/,
-    "",
-  );
-  assert.notEqual(
-    withoutBincode,
-    input.lockTexts[lockfile],
-    "test fixture must remove bincode",
-  );
-  input.lockTexts[lockfile] = withoutBincode;
-  assert.throws(
-    () => validateRustSupplyChainPolicy(input),
-    /bincode no longer appears.*remove RUSTSEC-2025-0141/,
-  );
-});
-
-test("the exception cannot silently cover bincode in another lock", () => {
-  const input = fixture();
+test("no exception can silently cover its package in another lock", () => {
   const otherLock = "programs/agenc-coordination/fuzz/Cargo.lock";
-  input.lockTexts[otherLock] += `
-
-[[package]]
-name = "bincode"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
-`;
-  assert.throws(
-    () => validateRustSupplyChainPolicy(input),
-    /exception scope broadened to more than one locked package/,
-  );
+  for (const {
+    lockfile,
+    package: { name },
+  } of EXCEPTIONS) {
+    const input = fixture();
+    input.lockTexts[otherLock] += lockedPackageBlock(
+      input.lockTexts[lockfile],
+      name,
+    );
+    assert.throws(
+      () => validateRustSupplyChainPolicy(input),
+      new RegExp(
+        `${name} exception scope broadened to more than one locked package`,
+      ),
+    );
+  }
 });
 
 test("cargo-audit ignores must remain lock-specific", () => {
-  const input = fixture();
-  input.policy.locks[1].auditIgnores.push("RUSTSEC-2025-0141");
+  for (const { id } of EXCEPTIONS) {
+    const input = fixture();
+    input.policy.locks[1].auditIgnores.push(id);
+    assert.throws(
+      () => validateRustSupplyChainPolicy(input),
+      /fuzz\/Cargo\.lock audit ignores must be exactly \[\]/,
+    );
+  }
+});
+
+test("the vulnerability exception cannot exceed a 30-day review window", () => {
+  const index = EXCEPTIONS.findIndex((item) => item.kind === "vulnerability");
+  assert.notEqual(
+    index,
+    -1,
+    "fixture must contain the vulnerability exception",
+  );
+  const { id, reviewedOn } = EXCEPTIONS[index];
+  const start = Date.parse(`${reviewedOn}T00:00:00Z`);
+  const input = moveWindow(
+    fixture(),
+    index,
+    reviewedOn,
+    isoDay(start + 31 * DAY),
+  );
   assert.throws(
     () => validateRustSupplyChainPolicy(input),
-    /fuzz\/Cargo\.lock audit ignores must be exactly \[\]/,
+    new RegExp(`${id} exception review window cannot exceed 30 days`),
+  );
+  const atLimit = moveWindow(
+    fixture(),
+    index,
+    reviewedOn,
+    isoDay(start + 30 * DAY),
+  );
+  assert.doesNotThrow(() => validateRustSupplyChainPolicy(atLimit));
+});
+
+test("deny.toml cannot add an unrelated advisory ignore or drop a reviewed one", () => {
+  const added = DENY_TEXT.replace(
+    "ignore = [",
+    'ignore = [\n  { id = "RUSTSEC-2099-0001", reason = "unreviewed" },',
+  );
+  const dropped = DENY_TEXT.replace(
+    new RegExp(`\\n  \\{ id = "${EXCEPTIONS.at(-1).id}"[^\\n]*`),
+    "",
+  );
+  assert.notEqual(dropped, DENY_TEXT, "fixture must drop a deny.toml ignore");
+  for (const denyText of [added, dropped]) {
+    assert.throws(
+      () => validateRustSupplyChainPolicy(fixture({ denyText })),
+      /deny\.toml must contain exactly \d+ structured advisory ignores/,
+    );
+  }
+});
+
+test("a deny.toml reason cannot borrow another exception's review scope", () => {
+  const reasons = [...DENY_TEXT.matchAll(/reason = "([^"]*)"/g)].map(
+    (match) => match[1],
+  );
+  assert.equal(reasons.length, EXCEPTIONS.length);
+  // Swap the first two reasons: every token is still present in the section,
+  // but each entry now names the other exception's package, owners and dates.
+  const swapped = DENY_TEXT.replace(
+    `reason = "${reasons[0]}"`,
+    'reason = "__FIRST__"',
+  )
+    .replace(`reason = "${reasons[1]}"`, `reason = "${reasons[0]}"`)
+    .replace('reason = "__FIRST__"', `reason = "${reasons[1]}"`);
+  assert.notEqual(swapped, DENY_TEXT);
+  assert.throws(
+    () => validateRustSupplyChainPolicy(fixture({ denyText: swapped })),
+    new RegExp(
+      `deny\\.toml ${EXCEPTIONS[0].id} exception reason must include ${EXCEPTIONS[0].tracking}`,
+    ),
   );
 });
 
-test("deny.toml cannot add an unrelated advisory ignore", () => {
+test("the curve25519-dalek exception holds only for pinned stable Rust builds", () => {
+  const inputs = readRustBuildInputs(ROOT);
+  assert.doesNotThrow(() => validateStableRustBuilds(inputs));
+  assert.ok(
+    Object.keys(inputs.buildTexts).includes(".github/workflows/idl-drift.yml"),
+    "every workflow must be scanned",
+  );
+  assert.ok(Object.keys(inputs.buildTexts).includes("package.json"));
+
+  for (const channel of [
+    "nightly",
+    "nightly-2026-11-01",
+    "stable",
+    "beta",
+    "1.85",
+  ]) {
+    assert.throws(
+      () =>
+        validateStableRustBuilds({
+          ...inputs,
+          toolchainTexts: {
+            ...inputs.toolchainTexts,
+            "rust-toolchain.toml": `[toolchain]\nchannel = "${channel}"\n`,
+          },
+        }),
+      /rust-toolchain\.toml must pin an exact stable Rust release/,
+    );
+  }
+  assert.throws(
+    () =>
+      validateStableRustBuilds({
+        ...inputs,
+        toolchainTexts: {
+          ...inputs.toolchainTexts,
+          "programs/agenc-coordination/rust-toolchain": "nightly\n",
+        },
+      }),
+    /programs\/agenc-coordination\/rust-toolchain must pin an exact stable Rust release/,
+  );
+  assert.throws(
+    () => validateStableRustBuilds({ ...inputs, toolchainTexts: {} }),
+    /rust-toolchain\.toml must pin the repository Rust toolchain/,
+  );
+
+  for (const setting of [
+    "run: cargo +nightly test",
+    "toolchain: nightly",
+    "run: rustup default nightly",
+    "RUSTUP_TOOLCHAIN: nightly",
+    'RUSTFLAGS: --cfg curve25519_dalek_backend="simd"',
+    "RUSTFLAGS: -C target-feature=+avx512ifma,+avx512vl",
+    "RUSTFLAGS: -C target-cpu=native",
+  ]) {
+    for (const path of [
+      ".github/workflows/ci.yml",
+      "package.json",
+      ".cargo/config.toml",
+    ]) {
+      assert.throws(
+        () =>
+          validateStableRustBuilds({
+            ...inputs,
+            buildTexts: {
+              ...inputs.buildTexts,
+              [path]: `${inputs.buildTexts[path] ?? ""}\n${setting}\n`,
+            },
+          }),
+        new RegExp(
+          `${path.replaceAll(".", "\\.")} selects .*RUSTSEC-2026-0620`,
+        ),
+        `${path}: ${setting}`,
+      );
+    }
+  }
+});
+
+test("the policy validator applies the stable Rust guard", () => {
+  const inputs = readRustBuildInputs(ROOT);
   const input = fixture({
-    denyText: DENY_TEXT.replace(
-      "ignore = [",
-      'ignore = [\n  { id = "RUSTSEC-2099-0001", reason = "unreviewed" },',
-    ),
+    rustBuildInputs: {
+      ...inputs,
+      buildTexts: {
+        ...inputs.buildTexts,
+        ".github/workflows/sdk.yml": `${inputs.buildTexts[".github/workflows/sdk.yml"]}\n      - run: cargo +nightly build\n`,
+      },
+    },
   });
   assert.throws(
     () => validateRustSupplyChainPolicy(input),
-    /deny\.toml must contain exactly one structured advisory ignore/,
+    /sdk\.yml selects a \+nightly toolchain override/,
   );
 });
 

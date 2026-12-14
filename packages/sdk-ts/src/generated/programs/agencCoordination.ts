@@ -66,6 +66,7 @@ import {
   getPurchaseRecordCodec,
   getReputationDelegationCodec,
   getReputationStakeCodec,
+  getRewardMintCodec,
   getSaleReceiptCodec,
   getServiceListingCodec,
   getSkillRatingCodec,
@@ -83,6 +84,7 @@ import {
   getTaskSubmissionCodec,
   getTaskValidationConfigCodec,
   getTaskValidationVoteCodec,
+  getTokenLedgerCodec,
   type AgentRegistration,
   type AgentRegistrationArgs,
   type AgentStats,
@@ -147,6 +149,8 @@ import {
   type ReputationDelegationArgs,
   type ReputationStake,
   type ReputationStakeArgs,
+  type RewardMint,
+  type RewardMintArgs,
   type SaleReceipt,
   type SaleReceiptArgs,
   type ServiceListing,
@@ -181,6 +185,8 @@ import {
   type TaskValidationConfigArgs,
   type TaskValidationVote,
   type TaskValidationVoteArgs,
+  type TokenLedger,
+  type TokenLedgerArgs,
 } from "../accounts";
 import {
   getAcceptBidInstructionAsync,
@@ -262,6 +268,7 @@ import {
   getRevokeModerationAttestorInstructionAsync,
   getSetDefaultTrustListInstructionAsync,
   getSetModerationBlockInstructionAsync,
+  getSetRewardMintInstructionAsync,
   getSetServiceListingStateInstructionAsync,
   getSetTaskJobSpecInstructionAsync,
   getSettleDisputeClaimInstructionAsync,
@@ -289,6 +296,7 @@ import {
   getValidateTaskResultInstructionAsync,
   getVoteProposalInstructionAsync,
   getWithdrawReputationStakeInstructionAsync,
+  getWithdrawTokenCreditInstruction,
   parseAcceptBidInstruction,
   parseAcceptTaskResultInstruction,
   parseApplyDisputeSlashInstruction,
@@ -368,6 +376,7 @@ import {
   parseRevokeModerationAttestorInstruction,
   parseSetDefaultTrustListInstruction,
   parseSetModerationBlockInstruction,
+  parseSetRewardMintInstruction,
   parseSetServiceListingStateInstruction,
   parseSetTaskJobSpecInstruction,
   parseSettleDisputeClaimInstruction,
@@ -395,6 +404,7 @@ import {
   parseValidateTaskResultInstruction,
   parseVoteProposalInstruction,
   parseWithdrawReputationStakeInstruction,
+  parseWithdrawTokenCreditInstruction,
   type AcceptBidAsyncInput,
   type AcceptTaskResultAsyncInput,
   type ApplyDisputeSlashAsyncInput,
@@ -522,6 +532,7 @@ import {
   type ParsedRevokeModerationAttestorInstruction,
   type ParsedSetDefaultTrustListInstruction,
   type ParsedSetModerationBlockInstruction,
+  type ParsedSetRewardMintInstruction,
   type ParsedSetServiceListingStateInstruction,
   type ParsedSetTaskJobSpecInstruction,
   type ParsedSettleDisputeClaimInstruction,
@@ -549,6 +560,7 @@ import {
   type ParsedValidateTaskResultInstruction,
   type ParsedVoteProposalInstruction,
   type ParsedWithdrawReputationStakeInstruction,
+  type ParsedWithdrawTokenCreditInstruction,
   type PostCompletionBondAsyncInput,
   type PostToFeedAsyncInput,
   type PromoteBidAsyncInput,
@@ -580,6 +592,7 @@ import {
   type RevokeModerationAttestorAsyncInput,
   type SetDefaultTrustListAsyncInput,
   type SetModerationBlockAsyncInput,
+  type SetRewardMintAsyncInput,
   type SetServiceListingStateAsyncInput,
   type SetTaskJobSpecAsyncInput,
   type SettleDisputeClaimAsyncInput,
@@ -607,6 +620,7 @@ import {
   type ValidateTaskResultAsyncInput,
   type VoteProposalAsyncInput,
   type WithdrawReputationStakeAsyncInput,
+  type WithdrawTokenCreditInput,
 } from "../instructions";
 import {
   findAcceptTaskResultClaimPda,
@@ -632,6 +646,7 @@ import {
   findDisputePda,
   findDisputeRejectionDisputeBondPda,
   findDisputeResolverPda,
+  findEntryPda,
   findEscrowPda,
   findExpireDisputeCreatorStatsPda,
   findGoodPda,
@@ -708,6 +723,7 @@ export enum AgencCoordinationAccount {
   PurchaseRecord,
   ReputationDelegation,
   ReputationStake,
+  RewardMint,
   SaleReceipt,
   ServiceListing,
   SkillRating,
@@ -725,6 +741,7 @@ export enum AgencCoordinationAccount {
   TaskSubmission,
   TaskValidationConfig,
   TaskValidationVote,
+  TokenLedger,
 }
 
 export function identifyAgencCoordinationAccount(
@@ -1087,6 +1104,17 @@ export function identifyAgencCoordinationAccount(
     containsBytes(
       data,
       getFixedBytesEncoder(8).encode(
+        new Uint8Array([233, 63, 191, 22, 229, 91, 74, 155]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationAccount.RewardMint;
+  }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
         new Uint8Array([114, 79, 236, 216, 212, 117, 80, 21]),
       ),
       0,
@@ -1270,6 +1298,17 @@ export function identifyAgencCoordinationAccount(
   ) {
     return AgencCoordinationAccount.TaskValidationVote;
   }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
+        new Uint8Array([156, 247, 9, 188, 54, 108, 85, 77]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationAccount.TokenLedger;
+  }
   throw new SolanaError(
     SOLANA_ERROR__PROGRAM_CLIENTS__FAILED_TO_IDENTIFY_ACCOUNT,
     { accountData: data, programName: "agencCoordination" },
@@ -1356,6 +1395,7 @@ export enum AgencCoordinationInstruction {
   RevokeModerationAttestor,
   SetDefaultTrustList,
   SetModerationBlock,
+  SetRewardMint,
   SetServiceListingState,
   SetTaskJobSpec,
   SettleDisputeClaim,
@@ -1383,6 +1423,7 @@ export enum AgencCoordinationInstruction {
   ValidateTaskResult,
   VoteProposal,
   WithdrawReputationStake,
+  WithdrawTokenCredit,
 }
 
 export function identifyAgencCoordinationInstruction(
@@ -2262,6 +2303,17 @@ export function identifyAgencCoordinationInstruction(
     containsBytes(
       data,
       getFixedBytesEncoder(8).encode(
+        new Uint8Array([163, 98, 152, 110, 111, 9, 56, 94]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationInstruction.SetRewardMint;
+  }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
         new Uint8Array([87, 136, 109, 167, 206, 112, 223, 72]),
       ),
       0,
@@ -2555,6 +2607,17 @@ export function identifyAgencCoordinationInstruction(
   ) {
     return AgencCoordinationInstruction.WithdrawReputationStake;
   }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
+        new Uint8Array([222, 65, 61, 111, 146, 153, 1, 165]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationInstruction.WithdrawTokenCredit;
+  }
   throw new SolanaError(
     SOLANA_ERROR__PROGRAM_CLIENTS__FAILED_TO_IDENTIFY_INSTRUCTION,
     { instructionData: data, programName: "agencCoordination" },
@@ -2802,6 +2865,9 @@ export type ParsedAgencCoordinationInstruction<
       instructionType: AgencCoordinationInstruction.SetModerationBlock;
     } & ParsedSetModerationBlockInstruction<TProgram>)
   | ({
+      instructionType: AgencCoordinationInstruction.SetRewardMint;
+    } & ParsedSetRewardMintInstruction<TProgram>)
+  | ({
       instructionType: AgencCoordinationInstruction.SetServiceListingState;
     } & ParsedSetServiceListingStateInstruction<TProgram>)
   | ({
@@ -2881,7 +2947,10 @@ export type ParsedAgencCoordinationInstruction<
     } & ParsedVoteProposalInstruction<TProgram>)
   | ({
       instructionType: AgencCoordinationInstruction.WithdrawReputationStake;
-    } & ParsedWithdrawReputationStakeInstruction<TProgram>);
+    } & ParsedWithdrawReputationStakeInstruction<TProgram>)
+  | ({
+      instructionType: AgencCoordinationInstruction.WithdrawTokenCredit;
+    } & ParsedWithdrawTokenCreditInstruction<TProgram>);
 
 export function parseAgencCoordinationInstruction<TProgram extends string>(
   instruction: Instruction<TProgram> & InstructionWithData<ReadonlyUint8Array>,
@@ -3444,6 +3513,13 @@ export function parseAgencCoordinationInstruction<TProgram extends string>(
         ...parseSetModerationBlockInstruction(instruction),
       };
     }
+    case AgencCoordinationInstruction.SetRewardMint: {
+      assertIsInstructionWithAccounts(instruction);
+      return {
+        instructionType: AgencCoordinationInstruction.SetRewardMint,
+        ...parseSetRewardMintInstruction(instruction),
+      };
+    }
     case AgencCoordinationInstruction.SetServiceListingState: {
       assertIsInstructionWithAccounts(instruction);
       return {
@@ -3634,6 +3710,13 @@ export function parseAgencCoordinationInstruction<TProgram extends string>(
         ...parseWithdrawReputationStakeInstruction(instruction),
       };
     }
+    case AgencCoordinationInstruction.WithdrawTokenCredit: {
+      assertIsInstructionWithAccounts(instruction);
+      return {
+        instructionType: AgencCoordinationInstruction.WithdrawTokenCredit,
+        ...parseWithdrawTokenCreditInstruction(instruction),
+      };
+    }
     default:
       throw new SolanaError(
         SOLANA_ERROR__PROGRAM_CLIENTS__UNRECOGNIZED_INSTRUCTION_TYPE,
@@ -3716,6 +3799,8 @@ export type AgencCoordinationPluginAccounts = {
     SelfFetchFunctions<ReputationDelegationArgs, ReputationDelegation>;
   reputationStake: ReturnType<typeof getReputationStakeCodec> &
     SelfFetchFunctions<ReputationStakeArgs, ReputationStake>;
+  rewardMint: ReturnType<typeof getRewardMintCodec> &
+    SelfFetchFunctions<RewardMintArgs, RewardMint>;
   saleReceipt: ReturnType<typeof getSaleReceiptCodec> &
     SelfFetchFunctions<SaleReceiptArgs, SaleReceipt>;
   serviceListing: ReturnType<typeof getServiceListingCodec> &
@@ -3749,6 +3834,8 @@ export type AgencCoordinationPluginAccounts = {
     SelfFetchFunctions<TaskValidationConfigArgs, TaskValidationConfig>;
   taskValidationVote: ReturnType<typeof getTaskValidationVoteCodec> &
     SelfFetchFunctions<TaskValidationVoteArgs, TaskValidationVote>;
+  tokenLedger: ReturnType<typeof getTokenLedgerCodec> &
+    SelfFetchFunctions<TokenLedgerArgs, TokenLedger>;
 };
 
 export type AgencCoordinationPluginInstructions = {
@@ -4067,6 +4154,10 @@ export type AgencCoordinationPluginInstructions = {
     input: SetModerationBlockAsyncInput,
   ) => ReturnType<typeof getSetModerationBlockInstructionAsync> &
     SelfPlanAndSendFunctions;
+  setRewardMint: (
+    input: SetRewardMintAsyncInput,
+  ) => ReturnType<typeof getSetRewardMintInstructionAsync> &
+    SelfPlanAndSendFunctions;
   setServiceListingState: (
     input: SetServiceListingStateAsyncInput,
   ) => ReturnType<typeof getSetServiceListingStateInstructionAsync> &
@@ -4174,6 +4265,10 @@ export type AgencCoordinationPluginInstructions = {
     input: WithdrawReputationStakeAsyncInput,
   ) => ReturnType<typeof getWithdrawReputationStakeInstructionAsync> &
     SelfPlanAndSendFunctions;
+  withdrawTokenCredit: (
+    input: WithdrawTokenCreditInput,
+  ) => ReturnType<typeof getWithdrawTokenCreditInstruction> &
+    SelfPlanAndSendFunctions;
 };
 
 export type AgencCoordinationPluginPdas = {
@@ -4233,6 +4328,7 @@ export type AgencCoordinationPluginPdas = {
   repairReceipt: typeof findRepairReceiptPda;
   defaultTrustList: typeof findDefaultTrustListPda;
   moderationBlock: typeof findModerationBlockPda;
+  entry: typeof findEntryPda;
   state: typeof findStatePda;
   vote: typeof findVotePda;
   authorityVote: typeof findAuthorityVotePda;
@@ -4354,6 +4450,7 @@ export function agencCoordinationProgram() {
             client,
             getReputationStakeCodec(),
           ),
+          rewardMint: addSelfFetchFunctions(client, getRewardMintCodec()),
           saleReceipt: addSelfFetchFunctions(client, getSaleReceiptCodec()),
           serviceListing: addSelfFetchFunctions(
             client,
@@ -4392,6 +4489,7 @@ export function agencCoordinationProgram() {
             client,
             getTaskValidationVoteCodec(),
           ),
+          tokenLedger: addSelfFetchFunctions(client, getTokenLedgerCodec()),
         },
         instructions: {
           acceptBid: (input) =>
@@ -4795,6 +4893,11 @@ export function agencCoordinationProgram() {
               client,
               getSetModerationBlockInstructionAsync(input),
             ),
+          setRewardMint: (input) =>
+            addSelfPlanAndSendFunctions(
+              client,
+              getSetRewardMintInstructionAsync(input),
+            ),
           setServiceListingState: (input) =>
             addSelfPlanAndSendFunctions(
               client,
@@ -4930,6 +5033,11 @@ export function agencCoordinationProgram() {
               client,
               getWithdrawReputationStakeInstructionAsync(input),
             ),
+          withdrawTokenCredit: (input) =>
+            addSelfPlanAndSendFunctions(
+              client,
+              getWithdrawTokenCreditInstruction(input),
+            ),
         },
         pdas: {
           claim: findClaimPda,
@@ -4991,6 +5099,7 @@ export function agencCoordinationProgram() {
           repairReceipt: findRepairReceiptPda,
           defaultTrustList: findDefaultTrustListPda,
           moderationBlock: findModerationBlockPda,
+          entry: findEntryPda,
           state: findStatePda,
           vote: findVotePda,
           authorityVote: findAuthorityVotePda,

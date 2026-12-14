@@ -37,6 +37,7 @@ import {
   type SettlementHistoryRpc,
 } from "../src/settlement.js";
 
+import { USDC } from "../src/token.js";
 import { readSettledDelivery, settledDeliveryFromLogs } from "../src/delivery-history.js";
 
 const PROGRAM = AGENC_COORDINATION_PROGRAM_ADDRESS;
@@ -46,25 +47,26 @@ const WORKER = at(2);
 const OTHER_TASK = at(3);
 
 /** `count` accounts with the job first and the agent at `workerAt`. */
-function accounts(count: number, workerAt: number, task: Address = TASK): Address[] {
+function accounts(count: number, workerAt: number, task: Address = TASK, mintAt?: number, mint: Address = PROGRAM): Address[] {
+  // For a SOL job Anchor puts the program address in the optional mint slot.
   return Array.from({ length: count }, (_, index) =>
-    index === 0 ? task : index === workerAt ? WORKER : at(100 + index),
+    index === 0 ? task : index === workerAt ? WORKER : index === mintAt ? mint : at(100 + index),
   );
 }
 
-const accept = (task: Address = TASK): SentInstruction => ({
+const accept = (task: Address = TASK, mint?: Address): SentInstruction => ({
   programAddress: PROGRAM,
-  accounts: accounts(21, 5, task),
+  accounts: accounts(21, 5, task, 18, mint),
   data: Uint8Array.from(getAcceptTaskResultInstructionDataEncoder().encode({})),
 });
 const autoAccept = (): SentInstruction => ({
   programAddress: PROGRAM,
-  accounts: accounts(22, 5),
+  accounts: accounts(22, 5, TASK, 19),
   data: Uint8Array.from(getAutoAcceptTaskResultInstructionDataEncoder().encode({})),
 });
 const complete = (): SentInstruction => ({
   programAddress: PROGRAM,
-  accounts: accounts(19, 4),
+  accounts: accounts(19, 4, TASK, 12),
   data: Uint8Array.from(
     getCompleteTaskInstructionDataEncoder().encode({ proofHash: new Uint8Array(32).fill(7), resultData: null }),
   ),
@@ -105,6 +107,10 @@ describe("a settlement's instruction", () => {
     for (const [instruction, operator] of [[accept(), at(111)], [autoAccept(), at(111)], [complete(), at(115)]] as const) {
       expect(settlementOf(instruction)).toEqual({ task: TASK, worker: WORKER, operator });
     }
+  });
+
+  it("keeps the settlement currency when the mint slot is present", () => {
+    expect(settlementOf(accept(TASK, USDC))).toEqual({ task: TASK, worker: WORKER, operator: at(111), mint: USDC });
   });
 
   it("settles nothing when it is another instruction, another program's, or short of accounts", () => {

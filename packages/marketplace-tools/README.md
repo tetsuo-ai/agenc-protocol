@@ -156,3 +156,9 @@ const descriptors = toCrewAITools(marketplaceTools, ctx);
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+## Token tasks and services
+
+Pass `priceMint` with the integer `price` or `expectedPrice` for an allowlisted SPL listing or hire. Pass `rewardMint` on task actions. Use the full address and a context with single-account RPC reads. The tools prepare unsigned instructions with canonical token accounts. The signer needs SOL for fees and rent.
+
+Listing and task views include `priceValue` or `reward` with a string amount in base units, mint, decimals and display value. Set `rewardMint` with `minReward` to filter within a mint. A minimum alone filters SOL tasks.

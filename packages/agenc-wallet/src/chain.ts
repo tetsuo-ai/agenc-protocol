@@ -1,9 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { estimateBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, simulationTransaction, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
-import { balanceChanges } from "./work-simulation.js";
+import { estimateBudget, operationFee, previewBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
+import { balanceChanges, transactionAccounts } from "./work-simulation.js";
 // The one seam between the wallet and a Solana cluster. Everything above this
 // file asks for bytes, balances and a signing client; nothing above it knows
 // whether the cluster is mainnet over RPC or the in-process sandbox.
@@ -13,7 +14,7 @@ import {
   createDefaultRpcTransport,
   createSolanaRpcFromTransport,
   getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction, getTransactionDecoder,
-  type Address, type AddressesByLookupTableAddress,
+  type Address,
   type Blockhash,
   type Instruction,
   type RpcTransport,
@@ -25,6 +26,7 @@ import {
   createMarketplaceClient,
   createRpcTransport,
   type MarketplaceClient,
+  type RewardLookupTable,
   type ProgramAccountsSource,
   type SignedTransaction,
   type Transport,
@@ -61,6 +63,7 @@ export interface RawAccount {
   data: Uint8Array;
   owner: Address;
   lamports: bigint;
+  executable?: boolean;
 }
 
 export interface Chain {
@@ -254,6 +257,13 @@ export function isNetworkTrouble(error: unknown): boolean {
  */
 const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
+// Limit the priority change to observation calls. A decision and its fresh
+// reads run in the caller's normal context, even when a poll noticed it.
+const polling = new AsyncLocalStorage<boolean>();
+export function pollRead<T>(read: () => Promise<T>): Promise<T> {
+  return polling.run(true, read);
+}
+
 /**
  * Wrap an RPC transport so every call takes its turn from `limit`, the one
  * limit of the wallet's connection (see rpc-limit.ts). A refused call is not
@@ -279,7 +289,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
         return base(config);
-      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : "bounded" });
+      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : polling.getStore() ? "poll" : "bounded" });
     } catch (error) {
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.
@@ -332,6 +342,8 @@ export class UnsentSends {
 }
 
 export interface RpcChainOptions {
+  /** Operator-published reward table on this cluster. Never taken from a request. */
+  rewardLookupTable?: RewardLookupTable;
   network: Exclude<WalletNetwork, "sandbox">;
   /** HTTP RPC endpoint. */
   rpcUrl: string;
@@ -345,7 +357,7 @@ export interface RpcChainOptions {
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
   limit?: RpcLimit;
   /** Told of every refusal (429 or 503, with its Retry-After) and every answer: how the wallet's housekeeping learns to wait. Ignored when `limit` is given. */
-  polls?: { noteRefusal(retryAfterMs: number | null): void; noteAnswer(sentAt?: number): void };
+  polls?: { noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void; noteAnswer(sentAt?: number): void };
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
@@ -395,7 +407,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // One limit for every call on this connection, sends and their checks included.
   const limit = options.limit ?? new RpcLimit({
     ...rpcLimitFor(host, options.minRequestGapMs),
-    ...(options.polls ? { onRefusal: (retryAfterMs) => options.polls!.noteRefusal(retryAfterMs), onAnswer: (sentAt) => options.polls!.noteAnswer(sentAt) } : {}),
+    ...(options.polls ? { onRefusal: (ms, reset) => options.polls!.noteRefusal(ms, reset), onAnswer: (sentAt) => options.polls!.noteAnswer(sentAt) } : {}),
   });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
@@ -409,7 +421,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   };
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
+  const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
   const sends = createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  const simulate = sends.simulateTransaction!;
+  sends.simulateTransaction = async tx => {
+    const value = await simulate(tx);
+    if (value.err === null && value.fee !== operationFee(tx))
+      throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
+    return value;
+  };
   const transport = operationTransport(scopedSendTransport(sends));
   // Buyer decisions are signed once, with preflight, and polled through the
   // normal RPC. Until 0.1.24 the node was also told never to pass one on
@@ -418,7 +438,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // bytes on while their blockhash is valid, and the wallet sends them again
   // too. Same signature: still one decision.
   const reviewTransport = scopedSendTransport({
-    ...createRpcTransport({ pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS, rpc }),
+    ...sends,
     getLatestBlockhash: () => reviewBlockhash(rpc),
   });
   // Read every time: the stamp changes once, at a release, and a send never
@@ -431,8 +451,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         : { data: new Uint8Array(Buffer.from(value.data[0], "base64")), owner: value.owner };
     });
 
-  const budgetFor = (payer: Address, instructions: readonly Instruction[], tables?: AddressesByLookupTableAddress) =>
-    estimateBudget(rpc, payer, instructions, options.computeUnitPrice, tables);
+  const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false) =>
+    previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances);
   async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
     const status = async () => (await rpc.getSignatureStatuses([receipt.signature as Signature], {
       searchTransactionHistory: true,
@@ -499,19 +519,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       const instructions = [...guards, ix];
       let estimate: Awaited<ReturnType<typeof budgetFor>>;
       try {
-        estimate = await budgetFor(payer, instructions);
+        estimate = await budgetFor(payer, instructions, true);
       } catch (error) {
         if (error instanceof WalletError) return null;
         throw error;
       }
-      const tx = simulationTransaction(payer, instructions, estimate.budget);
-      const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
-        encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
-      }).send();
-      const { fee } = estimate;
-      if (value.err !== null || !value.preBalances || !value.postBalances || value.fee !== fee) return null;
-      const accounts = getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts;
-      return balanceChanges(accounts, value.preBalances, value.postBalances, fee);
+      const { preview, fee } = estimate;
+      if (!preview?.value.preBalances || !preview.value.postBalances) return null;
+      const accounts = transactionAccounts(preview.tx, preview.tables);
+      return balanceChanges(accounts, preview.value.preBalances, preview.value.postBalances, fee);
     },
     listingSendOutcome,
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
@@ -526,8 +542,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           transport: sendOptions?.review ? reviewTransport : transport,
           signer,
           allowResign: false,
+          ...(rewardLookupTable && { rewardLookupTable }),
           async estimateComputeBudget(instructions, tables) {
-            const { budget, fee } = await budgetFor(signer.address, instructions, tables);
+            const { budget, fee } = await estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables);
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
             if (expected !== undefined && fee !== expected)
               throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
@@ -556,6 +573,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           data: new Uint8Array(Buffer.from(value.data[0], "base64")),
           owner: value.owner,
           lamports: BigInt(value.lamports),
+          executable: value.executable,
         };
       });
     },
@@ -571,6 +589,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
               encoding: "base64",
             })
             .send();
+          if (value.length !== Math.min(100, accounts.length - start)) throw new Error("Incomplete account batch.");
           for (const account of value) {
             out.push(
               account === null
@@ -579,6 +598,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
                     data: new Uint8Array(Buffer.from(account.data[0], "base64")),
                     owner: account.owner,
                     lamports: BigInt(account.lamports),
+                    executable: account.executable,
                   },
             );
           }

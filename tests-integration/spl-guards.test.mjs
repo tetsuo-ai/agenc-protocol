@@ -1,19 +1,5 @@
-// Audit F-7 + F-4: SPL/token-task guards.
-//
-// F-7: reject_and_freeze had no reward_mint guard, but both frozen exits settle
-// SOL-only — one freeze on an SPL task would lock 100% of the token escrow. It now
-// rejects token tasks (RejectFrozenSolOnly), mirroring the contest/bond/ghost-split
-// SOL-only guards.
-//
-// F-4: expire_claim's 1000-lamport cleanup reward is debited from the escrow PDA,
-// which on token tasks holds ONLY its rent (the reward tokens live in the token
-// escrow ATA) — the debit breaks rent exemption (InsufficientFundsForRent) and
-// bricks expire_claim for every token task. The reward is now skipped on token
-// tasks (SOL path unchanged).
-//
-// Revert-sensitive: removing the F-7 guard lets the freeze proceed; removing the
-// F-4 skip makes the token expire_claim fail at the runtime rent check.
-
+// Token review freezes custody until the ruling or timeout. Expiry never spends vault rent.
+import { govern, fund, ingress, claimPrefix, custody, rw, ledger, ata } from "./token-task-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -25,9 +11,9 @@ import {
 } from "./spl-token-legacy.mjs";
 import {
   enc, arr, pda, id32, coder,
-  makeProgram, send, sendMany, expectOk, expectFail, decode, isClosed, tokenAmount,
+  makeProgram, send, sendMany, expectOk, decode, isClosed, tokenAmount,
   freshWorld, taskModV2Pda, moderationBlockPda,
-  BN, Keypair, agentStatsPda, injectLegacyValidation,
+  BN, Keypair, agentStatsPda,
 } from "./harness.mjs";
 import { Buffer } from "node:buffer";
 
@@ -49,6 +35,8 @@ async function setupTokenTask(w, { submit = false, manual = true } = {}) {
     createMintToInstruction(mint.publicKey, buyerAta, w.admin.publicKey, REWARD),
   ], [w.admin]), "spl:ata+fund");
 
+  await govern(w, mint.publicKey);
+  const workerAta = fund(w, mint.publicKey, w.provider, REWARD / 10);
   const taskId = id32();
   const [task] = pda([enc("task"), w.buyer.publicKey.toBuffer(), Buffer.from(taskId)]);
   const [escrow] = pda([enc("escrow"), task.toBuffer()]);
@@ -63,16 +51,12 @@ async function setupTokenTask(w, { submit = false, manual = true } = {}) {
   expectOk(send(w.svm, await w.buyerProg.methods
     .createTask(arr(taskId), new BN(1), arr(desc), new BN(REWARD), 1, new BN(now + 3600), 0, null, 0, mint.publicKey, null, 0)
     .accounts({ task, escrow, protocolConfig: w.protocolPda, creatorAgent: w.buyerAgent, authorityRateLimit: rateLimit, authority: w.buyer.publicKey, creator: w.buyer.publicKey, systemProgram: SystemProgram.programId, rewardMint: mint.publicKey, creatorTokenAccount: buyerAta, tokenEscrowAta: escrowAta, tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID })
-    .instruction(), [w.buyer]), "token create_task");
+    .remainingAccounts(ingress(mint.publicKey, task)).instruction(), [w.buyer]), "token create_task");
   if (manual) {
-    // Revision 9 refuses CreatorReview on a token reward for new configs (6429):
-    // the freeze settles in lamports only. A config made before revision 9 keeps
-    // its paths, so the token guards below run on an injected legacy config.
-    expectFail(send(w.svm, await w.buyerProg.methods
+    expectOk(send(w.svm, await w.buyerProg.methods
       .configureTaskValidation(1, new BN(3600), 0, null)
       .accounts({ task, taskValidationConfig: validation, taskAttestorConfig: attestor, protocolConfig: w.protocolPda, hireRecord, creator: w.buyer.publicKey, systemProgram: SystemProgram.programId })
-      .instruction(), [w.buyer]), "CreatorReviewUnsupportedForTask", "rev9: no new CreatorReview on a token task");
-    await injectLegacyValidation(w, task, { mode: "CreatorReview", reviewWindowSecs: 3600 });
+      .instruction(), [w.buyer]), "token CreatorReview");
   }
 
   const modProg = makeProgram(w.modAuth);
@@ -96,7 +80,7 @@ async function setupTokenTask(w, { submit = false, manual = true } = {}) {
       moderationBlock: moderationBlockPda(jobHash)[0], claim,
       protocolConfig: w.protocolPda, worker: w.providerAgent,
       authority: w.provider.publicKey, systemProgram: SystemProgram.programId })
-    .instruction(), [w.provider]), "claim");
+    .remainingAccounts(claimPrefix(mint.publicKey, task, w.provider.publicKey)).instruction(), [w.provider]), "claim");
 
   const [submission] = pda([enc("task_submission"), claim.toBuffer()]);
   if (submit) {
@@ -105,29 +89,27 @@ async function setupTokenTask(w, { submit = false, manual = true } = {}) {
     expectOk(send(w.svm, await w.providerProg.methods
       .submitTaskResult(arr(id32()), arr(desc2))
       .accounts({ task, claim, taskValidationConfig: validation, taskSubmission: submission, protocolConfig: w.protocolPda, worker: w.providerAgent, authority: w.provider.publicKey, systemProgram: SystemProgram.programId })
-      .instruction(), [w.provider]), "submit");
+      .remainingAccounts([...custody(mint.publicKey, task), rw(workerAta)]).instruction(), [w.provider]), "submit");
   }
 
   return { mint, task, escrow, escrowAta, validation, claim, submission };
 }
 
-test("F-7: reject_and_freeze is rejected on a token task (RejectFrozenSolOnly)", async () => {
+test("F-7: reject_and_freeze preserves token escrow for adjudication", async () => {
   const w = await freshWorld({ moderationEnabled: true });
   const r = await setupTokenTask(w, { submit: true });
 
   const ataBefore = tokenAmount(w.svm, r.escrowAta);
-  expectFail(
+  expectOk(
     send(w.svm, await w.buyerProg.methods
       .rejectAndFreeze(arr(id32()))
       .accounts({ task: r.task, claim: r.claim, taskValidationConfig: r.validation, taskSubmission: r.submission, protocolConfig: w.protocolPda, creator: w.buyer.publicKey, agentStats: agentStatsPda(w.providerAgent), systemProgram: SystemProgram.programId })
       .instruction(), [w.buyer]),
-    "RejectFrozenSolOnly",
-    "reject_and_freeze refuses token tasks (F-7)",
+    "freeze token task",
   );
 
-  // Nothing froze and nothing moved: task still PendingValidation, tokens untouched.
-  assert.ok(decode(w.svm, "Task", r.task).status.PendingValidation !== undefined, "task not frozen");
-  assert.equal(tokenAmount(w.svm, r.escrowAta), ataBefore, "token escrow untouched by the rejected freeze");
+  assert.ok(decode(w.svm, "Task", r.task).status.RejectFrozen !== undefined);
+  assert.equal(tokenAmount(w.svm, r.escrowAta), ataBefore);
 });
 
 test("F-4: expire_claim works on a token task and moves NO lamports out of the escrow PDA", async () => {
@@ -155,7 +137,8 @@ test("F-4: expire_claim works on a token task and moves NO lamports out of the e
       workerCompletionBond: workerBond, bondCreator: w.buyer.publicKey,
       treasury: null, systemProgram: SystemProgram.programId, agentStats: null,
     })
-    .instruction(), [cleaner]), "expire_claim on a token task (pre-fix: InsufficientFundsForRent)");
+    .remainingAccounts([...custody(r.mint.publicKey, r.task), rw(ata(r.mint.publicKey, w.buyer.publicKey)),
+      rw(ata(r.mint.publicKey, w.provider.publicKey))]).instruction(), [cleaner]), "expire_claim on a token task (pre-fix: InsufficientFundsForRent)");
 
   // The cleanup reward was skipped: not one lamport left the rent-only escrow PDA,
   // and the token-denominated distributed counter was not polluted.
@@ -175,17 +158,14 @@ test("F-4: expire_claim works on a token task and moves NO lamports out of the e
   assert.equal(events[0].data.task_reopened, true);
 });
 
-// Revision 9 (E): a token task's claim carries the SOL deposit floor (a token
-// reward has no SOL share). On a no-show cancel the drain moves that deposit to
-// the creator directly, so the token escrow close (a CPI that names the creator)
-// must run before the drain: a CPI after the direct move would fail the
-// runtime's lamport-balance check (UnbalancedInstruction). fed99ab: no deposit.
 test("rev9: a token task's no-show cancel pays the claim deposit to the creator and still closes the token escrow", async () => {
   const w = await freshWorld({ moderationEnabled: true });
   const r = await setupTokenTask(w, { manual: false });
   const claimRent = BigInt(w.svm.minimumBalanceForRentExemption(BigInt(w.svm.getAccount(r.claim).data.length)));
   const deposit = BigInt(w.svm.getBalance(r.claim)) - claimRent;
-  assert.equal(deposit, 5_000_000n, "a token task's claim carries the SOL deposit floor");
+  assert.equal(deposit, 0n, "only rent in the claim");
+  const ledgerRent = BigInt(w.svm.getBalance(ledger(r.task)));
+  assert.equal(tokenAmount(w.svm, r.escrowAta), BigInt(REWARD + REWARD / 10));
 
   const clk = w.svm.getClock();
   clk.unixTimestamp = clk.unixTimestamp + 3_700n; // past the task deadline
@@ -207,16 +187,16 @@ test("rev9: a token task's no-show cancel pays the claim deposit to the creator 
       creatorCompletionBond: bond(w.buyer.publicKey), workerCompletionBond: bond(w.provider.publicKey),
       workerBondAuthority: w.provider.publicKey, creatorAgent: null, agentStats: null, treasury: null,
       creatorStats: pda([enc("creator_stats"), w.buyer.publicKey.toBuffer()])[0] })
-    .remainingAccounts([
+    .remainingAccounts([rw(ledger(r.task)), rw(ata(r.mint.publicKey, w.provider.publicKey)),
       { pubkey: r.claim, isSigner: false, isWritable: true },
       { pubkey: w.providerAgent, isSigner: false, isWritable: true },
       { pubkey: w.provider.publicKey, isSigner: false, isWritable: true },
     ])
     .instruction(), [w.buyer]), "token no-show cancel");
 
-  assert.equal(tokenAmount(w.svm, buyerAta), BigInt(REWARD), "the token reward is back with the creator");
+  assert.equal(tokenAmount(w.svm, buyerAta), BigInt(REWARD + REWARD / 10), "creator receives reward and deposit");
   assert.ok(isClosed(w.svm, r.escrowAta) && isClosed(w.svm, r.escrow) && isClosed(w.svm, r.claim), "token escrow, escrow and claim closed");
-  assert.equal(BigInt(w.svm.getBalance(w.buyer.publicKey)) - buyerBefore, escrowRent + ataRent + deposit - 5_000n - recordRent,
-    "creator: both escrow rents and the deposit, less the fee and its first record");
+  assert.equal(BigInt(w.svm.getBalance(w.buyer.publicKey)) - buyerBefore, escrowRent + ataRent + ledgerRent - 5_000n - recordRent,
+    "creator: both escrow rents and ledger rent, less the fee and its first record");
   assert.equal(BigInt(w.svm.getBalance(w.provider.publicKey)) - workerBefore, claimRent, "worker: claim rent only");
 });

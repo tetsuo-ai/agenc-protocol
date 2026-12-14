@@ -550,6 +550,11 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
     // bond block sets it; the deposit block below reads it, or computes it with
     // the same mandatory parent evidence when no bond block ran.
     #[cfg(not(feature = "mainnet-canary"))]
+    let (token, dependency_accounts) = super::token_custody::split_prefix(
+        ctx.remaining_accounts,
+        if task.reward_mint.is_some() { 7 } else { 0 },
+    )?;
+    #[cfg(not(feature = "mainnet-canary"))]
     let mut parent_completed_verdict: Option<bool> = None;
     #[cfg(not(feature = "mainnet-canary"))]
     if is_pure_noshow && task.task_type == TaskType::Exclusive {
@@ -587,7 +592,7 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
 
         let creator_info = creator.to_account_info();
         let parent_completed =
-            dependency_parent_completed(task, ctx.remaining_accounts, ctx.program_id)?;
+            dependency_parent_completed(task, dependency_accounts, ctx.program_id)?;
         parent_completed_verdict = Some(parent_completed);
 
         // No-op when the canonical PDA holds no live bond (un-bonded task). A live
@@ -628,7 +633,8 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
     // Review R1-1: after a dispute was filed on the task the deposit goes back
     // to the worker (the claim closes to its wallet with the rent below).
     #[cfg(not(feature = "mainnet-canary"))]
-    if is_pure_noshow
+    if task.reward_mint.is_none()
+        && is_pure_noshow
         && !crate::instructions::task_validation_helpers::is_contest_configured_task(task)
         && task.task_type != TaskType::BidExclusive
         && task.dispute_filed()
@@ -643,7 +649,8 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
         )?;
     }
     #[cfg(not(feature = "mainnet-canary"))]
-    if is_pure_noshow
+    if task.reward_mint.is_none()
+        && is_pure_noshow
         && !crate::instructions::task_validation_helpers::is_contest_configured_task(task)
         && task.task_type != TaskType::BidExclusive
         && !task.dispute_filed()
@@ -664,7 +671,7 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
             // deposit goes back with the claim.
             let parent_completed = match parent_completed_verdict {
                 Some(verdict) => verdict,
-                None => dependency_parent_completed(task, ctx.remaining_accounts, ctx.program_id)?,
+                None => dependency_parent_completed(task, dependency_accounts, ctx.program_id)?,
             };
             if dependency_allows_worker_bond_forfeit(task.dependency_type, parent_completed) {
                 let creator = ctx
@@ -709,6 +716,43 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, ExpireClaim<'info>>) -> Re
 
     // Decrement worker active tasks. saturating (audit F-15): legacy counter drift
     // must not brick the designated un-bricking path.
+    #[cfg(feature = "spl-token-rewards")]
+    if task.reward_mint.is_some() {
+        let eligible = is_pure_noshow && !task.dispute_filed();
+        let forfeit = if eligible {
+            let completed = match parent_completed_verdict {
+                Some(verdict) => verdict,
+                None => dependency_parent_completed(task, dependency_accounts, ctx.program_id)?,
+            };
+            dependency_allows_worker_bond_forfeit(task.dependency_type, completed)
+        } else {
+            false
+        };
+        let amount = super::token_custody::settle_claim(
+            task,
+            token,
+            worker.key(),
+            &ctx.accounts.rent_recipient,
+            forfeit,
+            6,
+            clock.unix_timestamp,
+        )?;
+        if forfeit && amount > 0 {
+            if let Some(record) = ctx
+                .accounts
+                .creator_stats
+                .as_ref()
+                .filter(|r| r.owner == &crate::ID)
+            {
+                count_creator_stats(
+                    &record.to_account_info(),
+                    task.creator,
+                    CreatorCounter::DepositsReceived,
+                    clock.unix_timestamp,
+                )?;
+            }
+        }
+    }
     worker.active_tasks = saturating_dec_counter(worker.active_tasks);
     #[cfg(not(feature = "mainnet-canary"))]
     let worker_agent_key = worker.key();

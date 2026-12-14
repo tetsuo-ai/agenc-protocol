@@ -22,6 +22,9 @@
 //! and the worker wallet do not count. Operator and referrer payees do (review
 //! R2-1), so naming an owner as a payee cannot make a ruling impossible.
 
+use super::completion_helpers::{payment_prefix, TokenPaymentAccounts};
+use super::dispute_bond_helpers::{BondSettlement, BondTokens};
+use super::token_custody::Funds;
 use crate::errors::CoordinationError;
 use crate::events::{
     rejection_dispute_outcome, RejectFrozenExpired, RejectFrozenResolved, RejectionDisputeSettled,
@@ -188,8 +191,8 @@ pub struct ResolveRejectFrozen<'info> {
 ///
 /// Revision 9 (v2 wire): a reasoned ruling (`rationale_hash`, `rationale_uri`), the
 /// conflicted-owner threshold, and the freeze rules in the module note.
-pub fn resolve_handler(
-    ctx: Context<ResolveRejectFrozen>,
+pub fn resolve_handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, ResolveRejectFrozen<'info>>,
     approve_completion: bool,
     rationale_hash: [u8; 32],
     rationale_uri: String,
@@ -206,7 +209,8 @@ pub fn resolve_handler(
         ctx.accounts.task.creator,
         ctx.accounts.worker_authority.key(),
     );
-    let unique_signers = unique_account_infos(ctx.remaining_accounts);
+    let (prefix, owners) = payment_prefix(&ctx.accounts.task, ctx.remaining_accounts, 8)?;
+    let unique_signers = unique_account_infos(owners);
     require_unconflicted_multisig_threshold(
         &ctx.accounts.protocol_config,
         &unique_signers,
@@ -261,6 +265,19 @@ pub fn resolve_handler(
     // Forfeits go to the protocol treasury (already validated == protocol_config.treasury).
     let treasury_info = ctx.accounts.treasury.to_account_info();
 
+    let token_bond = settle_frozen_token_bond(
+        &ctx.accounts.task,
+        prefix,
+        &bond_info,
+        &worker_auth_info,
+        &creator_info,
+        if approve_completion {
+            BondEnding::FilerUpheld
+        } else {
+            BondEnding::FilerRejected
+        },
+        clock.unix_timestamp,
+    )?;
     if approve_completion {
         // Worker vindicated: pay the worker and every snapshotted marketplace leg.
         let protocol_fee_bps = calculate_fee_with_reputation(
@@ -286,6 +303,7 @@ pub fn resolve_handler(
         ctx.accounts.claim.is_validated = true;
         ctx.accounts.claim.completed_at = clock.unix_timestamp;
 
+        let token_payment = TokenPaymentAccounts::frozen(&ctx.accounts.task, prefix)?;
         execute_completion_rewards(
             &mut ctx.accounts.task,
             &mut ctx.accounts.claim,
@@ -299,7 +317,7 @@ pub fn resolve_handler(
             None,
             Some(ctx.accounts.task_submission.result_data),
             &clock,
-            None,
+            token_payment,
             operator_leg,
             referrer_leg,
         )?;
@@ -368,6 +386,7 @@ pub fn resolve_handler(
         )?;
 
         // Close the escrow to the creator — refunds the full reward + rent.
+        refund_frozen_tokens(&ctx.accounts.task, prefix, &creator_info)?;
         ctx.accounts.escrow.is_closed = true;
         ctx.accounts.escrow.close(creator_info.clone())?;
 
@@ -382,20 +401,26 @@ pub fn resolve_handler(
     // the completion is approved; its principal to the creator when the rejection
     // is upheld (the rent always back to the worker). No bond (a revision 8 freeze)
     // moves nothing.
-    let bond = settle_dispute_bond(
-        &bond_info,
-        &task_key,
-        &task_key,
-        DisputeBond::KIND_REJECTION,
-        &worker_auth_info,
-        &creator_info,
-        if approve_completion {
-            BondEnding::FilerUpheld
-        } else {
-            BondEnding::FilerRejected
-        },
-        clock.unix_timestamp,
-    )?;
+    let bond = if let Some(bond) = token_bond {
+        bond
+    } else {
+        settle_dispute_bond(
+            None,
+            &bond_info,
+            &task_key,
+            &task_key,
+            DisputeBond::KIND_REJECTION,
+            &worker_auth_info,
+            &creator_info,
+            if approve_completion {
+                BondEnding::FilerUpheld
+            } else {
+                BondEnding::FilerRejected
+            },
+            clock.unix_timestamp,
+        )?
+    };
+
     // Review R1-10 (a): the event reports how a dispute of a revision 9 freeze
     // ended; a revision 8 freeze has none (`expire_reject_frozen` agrees).
     if rules == FreezeRules::Revision9 {
@@ -581,7 +606,9 @@ pub struct ExpireRejectFrozen<'info> {
 /// - Revision 9 freeze, disputed but not ruled by `ruling_deadline`: the outcome of
 ///   `unruled_rejection_dispute_outcome` (the buyer is refunded), and the dispute
 ///   bond goes back to the worker, principal and rent.
-pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
+pub fn expire_handler<'info>(
+    ctx: Context<'_, '_, '_, 'info, ExpireRejectFrozen<'info>>,
+) -> Result<()> {
     require!(
         ctx.accounts.authority.is_signer,
         CoordinationError::InvalidInput
@@ -631,6 +658,7 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
     } else {
         0
     };
+    let (prefix, _) = payment_prefix(&ctx.accounts.task, ctx.remaining_accounts, 8)?;
     let outcome = frozen_expiry_outcome(
         rules,
         disputed,
@@ -639,6 +667,15 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
         ruling_deadline,
     )?;
 
+    let token_bond = settle_frozen_token_bond(
+        &ctx.accounts.task,
+        prefix,
+        &bond_info,
+        &worker_auth_info,
+        &creator_info,
+        BondEnding::Unruled,
+        clock.unix_timestamp,
+    )?;
     let worker_payout = match outcome {
         FrozenExpiryOutcome::PayWorker => {
             let protocol_fee_bps = calculate_fee_with_reputation(
@@ -664,6 +701,7 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
             ctx.accounts.claim.is_validated = true;
             ctx.accounts.claim.completed_at = clock.unix_timestamp;
 
+            let token_payment = TokenPaymentAccounts::frozen(&ctx.accounts.task, prefix)?;
             execute_completion_rewards(
                 &mut ctx.accounts.task,
                 &mut ctx.accounts.claim,
@@ -677,7 +715,7 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
                 None,
                 Some(ctx.accounts.task_submission.result_data),
                 &clock,
-                None,
+                token_payment,
                 operator_leg,
                 referrer_leg,
             )?;
@@ -698,6 +736,7 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
                 &mut ctx.accounts.worker,
                 clock.unix_timestamp,
             )?;
+            refund_frozen_tokens(&ctx.accounts.task, prefix, &creator_info)?;
             ctx.accounts.escrow.is_closed = true;
             ctx.accounts.escrow.close(creator_info.clone())?;
             0
@@ -725,16 +764,21 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
 
     // Revision 9 (B): a dispute left unruled returns the bond to the worker,
     // principal and rent. No bond moves nothing.
-    let bond = settle_dispute_bond(
-        &bond_info,
-        &task_key,
-        &task_key,
-        DisputeBond::KIND_REJECTION,
-        &worker_auth_info,
-        &creator_info,
-        BondEnding::Unruled,
-        clock.unix_timestamp,
-    )?;
+    let bond = if let Some(bond) = token_bond {
+        bond
+    } else {
+        settle_dispute_bond(
+            None,
+            &bond_info,
+            &task_key,
+            &task_key,
+            DisputeBond::KIND_REJECTION,
+            &worker_auth_info,
+            &creator_info,
+            BondEnding::Unruled,
+            clock.unix_timestamp,
+        )?
+    };
 
     ctx.accounts.claim.close(worker_auth_info.clone())?;
     ctx.accounts.task_submission.close(worker_auth_info)?;
@@ -767,6 +811,54 @@ pub fn expire_handler(ctx: Context<ExpireRejectFrozen>) -> Result<()> {
 
 /// Longest `rationale_uri` a frozen-task ruling takes: 128 bytes keeps the v2
 /// transaction under the 1,232-byte limit with all of its accounts.
+// Pay a live token bond before the terminal reward sweep. The shared
+// completion/refund loads any credit recorded here before deciding to close.
+#[inline(never)]
+fn settle_frozen_token_bond<'info>(
+    task: &Account<'info, Task>,
+    prefix: &[AccountInfo<'info>],
+    bond: &AccountInfo<'info>,
+    worker: &AccountInfo<'info>,
+    creator: &AccountInfo<'info>,
+    ending: BondEnding,
+    now: i64,
+) -> Result<Option<BondSettlement>> {
+    if task.reward_mint.is_none() {
+        return Ok(None);
+    }
+    let mut funds = Funds::from_prefix(task, prefix)?;
+    let tokens = BondTokens {
+        funds: &mut funds,
+        buyer: &prefix[5],
+        worker: &prefix[6],
+    };
+    settle_dispute_bond(
+        Some(tokens),
+        bond,
+        &task.key(),
+        &task.key(),
+        DisputeBond::KIND_REJECTION,
+        worker,
+        creator,
+        ending,
+        now,
+    )
+    .map(Some)
+}
+
+fn refund_frozen_tokens<'info>(
+    task: &Account<'info, Task>,
+    prefix: &[AccountInfo<'info>],
+    creator: &AccountInfo<'info>,
+) -> Result<()> {
+    if task.reward_mint.is_some() {
+        let mut funds = Funds::from_prefix(task, prefix)?;
+        funds.pay(task.creator, &prefix[5], task.reward_amount)?;
+        funds.finish(creator, task.creator, &prefix[5])?;
+    }
+    Ok(())
+}
+
 pub const MAX_FROZEN_RATIONALE_URI_LEN: usize = 128;
 
 /// A ruling must carry a non-zero rationale hash (as `resolve_dispute` requires)

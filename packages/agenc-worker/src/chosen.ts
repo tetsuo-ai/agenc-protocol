@@ -1,3 +1,5 @@
+import { tokenInput, workerTerms, tokenClaimCosts, tokenDeferred } from "./token-reward.js";
+import { money, TokenPaymentShortfall } from "@tetsuo-ai/marketplace-sdk";
 // The picker and the executor use the same verified spec, policy filters and claim instruction.
 import { unwrapOption, type Address } from "@solana/kit";
 import { join } from "node:path";
@@ -10,7 +12,7 @@ import {
   directClaimState, listDirectClaimableTasks, SubmissionStatus, TaskStatus, TaskType, ValidationMode, values, type Task,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
-  FEE_HEADROOM_LAMPORTS, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
+  claimFeeReserve, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
   readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
@@ -46,16 +48,29 @@ async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
   const discount = reputation >= 9500 ? 15 : reputation >= 9000 ? 10 : reputation >= 8000 ? 5 : 0;
   const protocolFeeBps = data.protocolFeeBps === 0 ? 0 : Math.max(1, data.protocolFeeBps - discount);
   const contest = data.taskType === TaskType.Competitive && (data.reserved[0] ?? 0) >= 1;
+  const terms = await workerTerms(ctx, task, data);
+  const slot = terms?.deposits.indexOf(agent.agentPda) ?? -1;
+  const deposit = terms ? (claimed && slot < 0 ? 0n : terms.deposit) : claimDepositFor(data);
+  const payout = expectedWorkerPayout({ ...data, protocolFeeBps });
   const [claimAccount] = await findClaimPda({ task, bidder: agent.agentPda });
+  const [escrowAccount] = await findEscrowPda({ task });
   return {
     claimAccount, recordAccount: (await findWorkerStatsPda({ worker: agent.agentPda }))[0],
     taskGeneration: taskClaimGeneration(data),
-    escrowAccount: (await findEscrowPda({ task }))[0],
+    ...(terms && { ledgerVersion: terms.ledgerVersion, ledgerAddress: terms.ledger,
+      vaultAddress: await facade.rewardAta(escrowAccount, terms.mint),
+      ledgerReservation: String(terms.depositRent[slot] ?? 0n),
+      creditRent: String(terms.credits.find(row => row.wallet === ctx.signer.address)?.rentLamports ?? 0n),
+    }),
+    escrowAccount,
     submissionAccount: (await findTaskSubmissionPda({ claim: claimAccount }))[0],
-    task, reward: data.rewardAmount.toString(), payout: expectedWorkerPayout({ ...data, protocolFeeBps }).toString(),
+    task, reward: data.rewardAmount.toString(), payout: payout.toString(),
+    rewardValue: terms?.reward ?? money(data.rewardAmount),
+    payoutValue: money(payout, terms?.mint, terms?.decimals),
+    depositValue: money(deposit, terms?.mint, terms?.decimals),
     worker: ctx.signer.address, buyer: data.creator, treasury: getProtocolConfigDecoder().decode(protocolBytes).treasury,
     direct, contest, selectionDeadline: contest ? Number(data.deadline + facade.CONTEST_SELECTION_WINDOW_SECS) : null,
-    deposit: claimDepositFor(data).toString(), deadline: Number(data.deadline), reviewSeconds: Number(config?.reviewWindowSecs ?? 0),
+    deposit: deposit.toString(), deadline: Number(data.deadline), reviewSeconds: Number(config?.reviewWindowSecs ?? 0),
   };
 }
 
@@ -77,32 +92,38 @@ async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Ad
   const details = await taskTerms(ctx, agent, task, facts.task);
   if (!details) return null;
   const parentTask = unwrapOption(facts.task.dependsOn);
-  const ix = await facade.claimTaskWithJobSpec({ task, worker: agent.agentPda, authority: ctx.signer,
+  const ix = await facade.claimTaskWithJobSpec({ ...tokenInput(ctx, unwrapOption(facts.task.rewardMint)), task, worker: agent.agentPda, authority: ctx.signer,
     jobSpecHash: facts.spec.jobSpecHash, ...(parentTask && { parentTask }) });
-  const [simulation, rents, recordRent, modelBudgetCents] = await Promise.all([
-    ctx.simulateWork(ix, [assertTaskClaimGeneration(task, facts.task)]), readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption!),
-    workerRecordShortfall(ctx, agent), reservedCents ?? ctx.modelBudgetForTask?.(facts.task, task),
+  const [simulation, modelBudgetCents] = await Promise.all([
+    ctx.simulateWork(ix, [assertTaskClaimGeneration(task, facts.task)]),
+    reservedCents ?? ctx.modelBudgetForTask?.(facts.task, task),
   ]);
   if (!modelBudgetCents || !Number.isSafeInteger(modelBudgetCents) || modelBudgetCents <= 0) return null;
+  const token = details.ledgerVersion
+    ? await tokenClaimCosts(ctx, task, facts.task, agent.agentPda, details.ledgerVersion, simulation) : null;
+  const depositLamports = token ? 0n : BigInt(details.deposit);
+  const rents = token ? { claim: token.claimRent, submission: token.submissionRent }
+    : await readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption!);
+  const recordRent = token?.recordRent ?? await workerRecordShortfall(ctx, agent);
   const submissionRent = details.direct ? 0n : rents.submission;
   const balance = await ctx.getBalance!(ctx.signer.address);
-  if (!simulation) {
-    // A claim the agent cannot pay for does not simulate: name what it needs from the claim account's rent.
-    const estimate = claimFundingRequirement({ claim: rents.claim, submission: submissionRent }, {
-      depositLamports: BigInt(details.deposit), recordRentLamports: recordRent,
-    });
-    return balance < estimate ? { shortLamports: estimate - balance } satisfies ShortOfMoney : null;
-  }
-  const claimRent = BigInt(simulation.changes.find(c => c.address === details.claimAccount)?.delta ?? 0) - BigInt(details.deposit);
+  if (typeof balance !== "bigint" || balance < 0n) throw new Error("Invalid worker balance");
+  // A poor wallet may not simulate. Quote its exact shortfall, without
+  // treating a failed preview as authorization to send.
+  const claimRent = token || !simulation ? rents.claim :
+    BigInt(simulation.changes.find(c => c.address === details.claimAccount)?.delta ?? 0) - depositLamports;
+  const fee = token && simulation ? BigInt(simulation.fee) : 0n;
   const required = claimFundingRequirement({ claim: claimRent, submission: submissionRent }, {
-    depositLamports: BigInt(details.deposit), recordRentLamports: recordRent,
+    depositLamports, recordRentLamports: recordRent, ledgerGrowthLamports: token?.ledgerGrowth ?? 0n, networkFeeLamports: fee,
   });
   if (balance < required) return { shortLamports: required - balance } satisfies ShortOfMoney;
+  if (!simulation) return null;
   const brief = decodeHostedBrief(facts.spec.content);
   return {
     ...details, title: jobTitle(facts.spec.content) ?? "Open job", request: brief.request, criteria: brief.acceptance, brief: brief.raw,
     modelBudgetCents, specHash: bytesToHex(facts.spec.jobSpecHash), rent: claimRent.toString(), simulation,
-    futureRent: submissionRent.toString(), recordRent: recordRent.toString(), feeReserve: FEE_HEADROOM_LAMPORTS.toString(),
+    ...(token && { ledgerGrowth: token.ledgerGrowth.toString() }),
+    futureRent: submissionRent.toString(), recordRent: recordRent.toString(), feeReserve: claimFeeReserve(fee).toString(),
   };
 }
 export type OpenWork = NonNullable<Awaited<ReturnType<typeof openTerms>>>;
@@ -207,7 +228,8 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     const job = await openTermsOrShort(ctx, agent, task, verified);
     if (job && "shortLamports" in job) return { ...refused("funds"), shortLamports: job.shortLamports };
     return job ? { job, eligibility: workEligibility(task, "available") } : refused("unavailable");
-  } catch {
+  } catch (error) {
+    if (error instanceof TokenPaymentShortfall) return refused("funds", error.message);
     return refused("unavailable");
   }
 }
@@ -248,8 +270,8 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   if (!page) {
     const rows = await listDirectClaimableTasks(ctx.gpa, { capabilities: ctx.config.capabilities,
       nowUnixTimestamp: BigInt(await ctx.clusterTime!()), deadlineSafetySeconds: 0n });
-    rows.sort((a, b) => a.account.rewardAmount === b.account.rewardAmount ? a.address.localeCompare(b.address, "en")
-      : a.account.rewardAmount > b.account.rewardAmount ? -1 : 1);
+    rows.sort((a, b) => (unwrapOption(a.account.rewardMint) ?? "").localeCompare(unwrapOption(b.account.rewardMint) ?? "") || (a.account.rewardAmount === b.account.rewardAmount ? a.address.localeCompare(b.address, "en")
+      : a.account.rewardAmount > b.account.rewardAmount ? -1 : 1));
     page = { key, addresses: rows.slice(0, PAGE_SPAN - 1).map(r => r.address), used: now };
     current = ++generation;
     const own = [...listings].filter(([, entry]) => entry.key === key);
@@ -331,7 +353,7 @@ async function takeableNow(ctx: WorkerContext, task: Address): Promise<keyof typ
 
 type Terms = NonNullable<Awaited<ReturnType<typeof taskTerms>>>;
 async function deliveryInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms, data: Task, hash: string) {
-  const input = { task: terms.task, worker: agent.agentPda, authority: ctx.signer, proofHash: hexToBytes(hash), resultData: resultDataFromHashHex(hash) };
+  const input = { ...tokenInput(ctx, unwrapOption(data.rewardMint)), task: terms.task, worker: agent.agentPda, authority: ctx.signer, proofHash: hexToBytes(hash), resultData: resultDataFromHashHex(hash) };
   if (!terms.direct) return facade.submitTaskResult(input);
   const parent = unwrapOption(data.dependsOn);
   return facade.completeTask({ ...input, creator: data.creator, treasury: terms.treasury,
@@ -340,7 +362,7 @@ async function deliveryInstruction(ctx: WorkerContext, agent: WorkerAgent, terms
 }
 
 function releaseInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms) {
-  return facade.releaseClaim({ task: terms.task, worker: agent.agentPda, creator: terms.buyer, authority: ctx.signer,
+  return facade.releaseClaim({ ...tokenInput(ctx, terms.rewardValue.mint === "SOL" ? null : terms.rewardValue.mint as Address), task: terms.task, worker: agent.agentPda, creator: terms.buyer, authority: ctx.signer,
     ...(terms.direct && { taskValidationConfig: null }) });
 }
 
@@ -417,7 +439,10 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
     const [balance, rent, rentBytes] = await Promise.all([
       ctx.getBalance!(claimPda), ctx.getMinimumBalanceForRentExemption!(data.length), ctx.readAccount(lighthouse.RENT),
     ]);
-    if (balance - rent < BigInt(terms.deposit)) terms.deposit = "0";
+    if (terms.depositValue.mint === "SOL" && balance - rent < BigInt(terms.deposit)) {
+      terms.deposit = "0";
+      terms.depositValue = money(0n, terms.depositValue.mint, terms.depositValue.decimals);
+    }
     if (!terms.contest && !cleanup) {
       if (rentBytes?.length !== 17) throw new Error("The current rent settings could not be verified.");
       const rentTerms = Buffer.from(rentBytes.subarray(0, 16));
@@ -449,9 +474,23 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   // Expiry can return the deposit to the worker (for example after a dispute),
   // or pay the buyer or contest treasury. Use the simulated movement.
   const forfeiture = terms.contest ? terms.treasury : terms.buyer;
-  const cleanupRecipient = cleanup && release && terms.deposit !== "0"
+  let cleanupRecipient = cleanup && release && terms.deposit !== "0" && terms.depositValue.mint === "SOL"
     ? (release.changes.some(c => c.address === forfeiture && BigInt(c.delta) > 0n) ? forfeiture : terms.worker) : null;
-  return { ...terms, cleanup, terminal, cleanupRecipient, ownerDecision: marker.ownerDecision === true,
+  const mint = unwrapOption(read.task.rewardMint);
+  if (mint && cleanup && release && terms.deposit !== "0") {
+    let forfeited = !read.task.reserved[13] && (terminal || !submitted?.length);
+    const parent = unwrapOption(read.task.dependsOn);
+    if (forfeited && !terminal && parent) {
+      const prior = await readTaskAccount(ctx, parent);
+      forfeited = prior.kind === "closed" ? prior.status === "completed" :
+        prior.kind === "task" && prior.task.status === TaskStatus.Completed;
+    }
+    cleanupRecipient = forfeited ? terms.buyer : terms.worker;
+  }
+  const recipient = cleanupRecipient ?? (depositReturns ? terms.worker : terms.buyer);
+  const releaseDeferred = !!(mint && release && terms.deposit !== "0" && await tokenDeferred(ctx, mint, recipient));
+  const submitDeferred = !!(mint && submit && await tokenDeferred(ctx, mint, terms.worker));
+  return { ...terms, ...(mint && { releaseDeferred, submitDeferred }), cleanup, terminal, cleanupRecipient, ownerDecision: marker.ownerDecision === true,
     title: marker.title ?? "Chosen job",
     claimedAt: Number(claim.claimedAt), expiresAt, releaseBy: terms.contest || cleanup ? null : releaseBy, depositReturns,
     releaseWindow: terms.contest || cleanup ? null : { ...window, lateRecipient }, releaseState,

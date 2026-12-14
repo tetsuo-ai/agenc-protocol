@@ -281,6 +281,35 @@ writes this line to its child’s stdin:
 The service prints one line when ready (`{"ready":true,"socket":"..."}`) and
 stops when stdin closes, so it never outlives its host.
 
+### Desktop startup for USDC
+
+The host can add this optional top-level field to the private `serve` line
+on stdin or to the same line at the first background unlock.
+
+```json
+{"usdcLookupTable":{"network":"mainnet","address":"<operator-published table address>"}}
+```
+
+Use the wallet process's `--network` (`mainnet`, `devnet` or `localnet`),
+even when Desktop is showing practice while resuming a paid wallet. Get the
+address from trusted operator configuration for that network. The wallet
+fixes the USDC mint. Send only these two fields. A malformed address, extra
+field, network mismatch or table in practice mode prevents startup or unlock.
+Omit the field for practice and when no table is published.
+
+SOL and small USDC packets work without a table. Above 1,172 bytes including
+signatures, the wallet requires a verified table and checks the compressed
+size again before signing. It reads the table and current protocol together
+on demand. A missing, mutable, inactive or stale table blocks that payment.
+
+After a treasury change, obtain the replacement frozen table from the
+operator. Check the [six addresses and their order](../../docs/USDC_SPEC.md#transaction-budget)
+against the new treasury and its USDC account. Wait for a slot after the
+last extension. Update the host configuration, then restart the wallet
+when pending work is safe to stop. Supply the new line on launch or unlock
+and review the payment again. A reconnect to an open background wallet
+only proves the secret. It cannot change the table.
+
 ## Talk to it
 
 `@tetsuo-ai/agenc-wallet/client` has no dependencies beyond `node:net`.

@@ -1,11 +1,14 @@
 // Revision 9 (accountable review): the client mirrors of the claim deposit and
 // dispute bond math, the windows, the freeze kind, and the turn-down readers.
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { address, type Address } from "@solana/kit";
+import { describe, expect, it, vi } from "vitest";
+import { slots } from "../src/facade/reward-slots.js";
+import { withRewardAccounts } from "../src/facade/reward-token.js";
+import { AccountRole, address, createNoopSigner, getAddressEncoder, some, type Address } from "@solana/kit";
 import {
-  AGENC_COORDINATION_PROGRAM_ADDRESS,
+  AGENC_COORDINATION_PROGRAM_ADDRESS, CLASSIC_TOKEN_PROGRAM, facade, USDC_MINT,
   findClaimPda,
+  findEscrowPda,
   findCreatorStatsPda,
   findDisputeRejectionDisputeBondPda,
   findTaskSubmissionPda,
@@ -161,8 +164,10 @@ describe("claim deposit and dispute bond math", () => {
       rewardMint: { __option: "Some", value: TASK } as const,
     };
     expect(workerShareLamports(token)).toBe(0n);
-    expect(claimDepositForTask(token)).toBe(MIN_CLAIM_DEPOSIT_LAMPORTS);
-    expect(disputeBondForTask(token)).toBe(MIN_DISPUTE_BOND_LAMPORTS);
+    expect(() => claimDepositForTask(token)).toThrow(/ledger/);
+    expect(claimDepositForTask(token, {tokenTerms: {deposit: 300000n}})).toBe(300000n);
+    expect(() => disputeBondForTask(token)).toThrow(/ledger/);
+    expect(disputeBondForTask(token, {bond: 600000n})).toBe(600000n);
   });
 
   it("charges no second deposit on a contest claim", () => {
@@ -529,5 +534,174 @@ describe("missingRecordCost", () => {
     expect(dusted.creatorRecord?.exists).toBe(false);
     expect(dusted.workerRecord).toBeNull();
     expect(dusted.lamports).toBe(129_000n);
+  });
+});
+
+describe("token settlements after allowlist removal", () => {
+  const mint = address(USDC_MINT);
+  async function funded(balance = 600000n) {
+    const { read, claim } = await world({freezeKind:1,bond:"none"});
+    const program = AGENC_COORDINATION_PROGRAM_ADDRESS;
+    const [ledger] = await facade.findTokenLedgerPda(TASK);
+    const encode = getAddressEncoder();
+    const snapshot = new Uint8Array(861);
+    snapshot.set([156,247,9,188,54,108,85,77,...encode.encode(TASK),...encode.encode(mint),...encode.encode(CREATOR)]);
+    const terms = new DataView(snapshot.buffer);
+    terms.setBigUint64(104,300000n,true);
+    terms.setBigUint64(112,600000n,true);
+    const bytes = new Uint8Array(82);
+    bytes.set([6,1,1],44);
+    const readAccount = async (account:Address) => {
+      if (account === await facade.rewardAta(WORKER_WALLET, mint)) {
+        const data = Buffer.alloc(165);
+        data.set(encode.encode(mint));
+        data.set(encode.encode(WORKER_WALLET), 32);
+        data[108] = 1;
+        data.writeBigUInt64LE(balance, 64);
+        return { owner: address(CLASSIC_TOKEN_PROGRAM), data };
+      }
+      if (account === ledger) return {owner:program,data:snapshot};
+      if (account === mint) return {owner:address(CLASSIC_TOKEN_PROGRAM),data:bytes};
+      if (account === TASK) return {owner:program,data:getTaskEncoder().encode(taskArgs({
+        rewardMint:some(mint),rewardAmount:1000000n,operator:CREATOR,operatorFeeBps:5,referrer:WORKER_AGENT,referrerFeeBps:4
+      }))};
+      return read(account);
+    };
+    return { ledger, claim, rewardToken:{mint,readAccount} };
+  }
+  it("uses the frozen task's ledger and funds the worker's bond from the worker ATA", async()=>{
+    const {rewardToken,ledger}=await funded();
+    const view=await readTurnDown(rewardToken.readAccount,{task:TASK,worker:WORKER_AGENT});
+    expect(view?.bondQuote).toEqual({mint,amount:"600000",decimals:6,display:"0.6 USDC"});
+    const ix=await facade.disputeRejection({task:TASK,worker:WORKER_AGENT,authority:createNoopSigner(WORKER_WALLET),
+      creator:CREATOR,rewardToken,evidenceHash:new Uint8Array(32).fill(1),evidenceUri:""});
+    expect(ix.accounts.at(-6)?.address).toBe(ledger);
+    expect(ix.accounts.at(-1)?.address).toBe(await facade.rewardAta(WORKER_WALLET,mint));
+  });
+  it("binds worker, treasury and both fee ATAs before dependency evidence", async()=>{
+    const {rewardToken,ledger}=await funded();
+    const input={task:TASK,worker:WORKER_AGENT,creator:createNoopSigner(CREATOR),workerAuthority:WORKER_WALLET,
+      treasury:SYSTEM_PROGRAM,dependencyParent:WORKER_AGENT,rewardToken};
+    const ix=await facade.acceptTaskResult(input);
+    const keys=ix.accounts.map(a=>a.address);
+    expect(keys.slice(16,19)).toEqual([await facade.rewardAta(WORKER_WALLET,mint),
+      await facade.rewardAta(SYSTEM_PROGRAM,mint),mint]);
+    expect(keys.slice(-4)).toEqual([ledger,await facade.rewardAta(CREATOR,mint),
+      await facade.rewardAta(WORKER_AGENT,mint),WORKER_AGENT]);
+    await expect(facade.acceptTaskResult({...input,workerTokenAccount:CREATOR})).rejects.toThrow(/Unexpected token/);
+    const auto=await facade.autoAcceptTaskResult({...input,creator:CREATOR,authority:createNoopSigner(WORKER_WALLET)});
+    expect(auto.accounts.slice(-4).map(a=>a.address)).toEqual(keys.slice(-4));
+  });
+  it("preserves cancellation worker bundles and the dependency parent",async()=>{
+    const {rewardToken,ledger,claim}=await funded();
+    const ix=await facade.cancelTask({task:TASK,authority:createNoopSigner(CREATOR),workerBondAuthority:WORKER_WALLET,
+      dependencyParent:CREATOR,workerAccounts:[{claim,workerAgent:WORKER_AGENT,workerAuthority:WORKER_WALLET}],rewardToken});
+    expect(ix.accounts.slice(-6).map(a=>a.address)).toEqual([
+      ledger,await facade.rewardAta(WORKER_WALLET,mint),CREATOR,claim,WORKER_AGENT,WORKER_WALLET
+    ]);
+  });
+
+  it.each(["claim_task_with_job_spec", "dispute_rejection", "initiate_dispute"] as const)(
+    "rejects a missing authority on %s before reading the payment source",
+    async (kind) => {
+      const { rewardToken } = await funded();
+      const readAccount = vi.fn(rewardToken.readAccount);
+      const names = slots[kind].split(" ");
+      const accounts = names.map((role) => ({
+        address: role === "task" ? TASK : WORKER_AGENT, role: AccountRole.READONLY,
+      }));
+      delete accounts[names.indexOf("authority")];
+      await expect(withRewardAccounts(kind, { rewardToken: { mint, readAccount } },
+        Promise.resolve({ accounts, data: new Uint8Array() }),
+      )).rejects.toThrow(/missing.*authority/i);
+      expect(readAccount).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])("keeps all cancellation ATAs in triple order (parent %s)", async (parent) => {
+    const { rewardToken, ledger, claim } = await funded();
+    const input = {
+      task: TASK, authority: createNoopSigner(CREATOR), workerBondAuthority: WORKER_WALLET,
+      ...(parent ? { dependencyParent: CREATOR } : {}),
+      workerAccounts: [
+        { claim, workerAgent: WORKER_AGENT, workerAuthority: WORKER_WALLET },
+        { claim: WORKER_AGENT, workerAgent: claim, workerAuthority: SYSTEM_PROGRAM },
+      ],
+    };
+    const sol = await facade.cancelTask(input);
+    const ix = await facade.cancelTask({ ...input, rewardToken });
+    expect(ix.accounts[6].address).toBe(await facade.rewardAta(CREATOR, mint));
+    expect(ix.accounts.slice(16, 19).map((a) => a.address)).toEqual([
+      ledger, await facade.rewardAta(WORKER_WALLET, mint), await facade.rewardAta(SYSTEM_PROGRAM, mint),
+    ]);
+    expect(ix.accounts.slice(19)).toEqual(sol.accounts.slice(16));
+    const accounts = [...sol.accounts];
+    delete accounts[accounts.length - 4];
+    await expect(withRewardAccounts("cancel_task", { rewardToken }, Promise.resolve({ ...sol, accounts })))
+      .rejects.toThrow(/missing.*worker/i);
+    await expect(withRewardAccounts("cancel_task", { rewardToken },
+      Promise.resolve({ ...sol, accounts: sol.accounts.slice(0, -1) }),
+    )).rejects.toThrow(/incomplete.*worker/i);
+  });
+
+  it("does not substitute the crank for a missing worker or accept a missing treasury", async () => {
+    const { rewardToken } = await funded();
+    const auto = await facade.autoAcceptTaskResult({
+      task: TASK, worker: WORKER_AGENT, creator: CREATOR, workerAuthority: WORKER_WALLET,
+      treasury: SYSTEM_PROGRAM, authority: createNoopSigner(WORKER_AGENT),
+    });
+    for (const role of ["workerAuthority", "treasury"]) {
+      const accounts = [...auto.accounts];
+      delete accounts[slots.auto_accept_task_result.split(" ").indexOf(role)];
+      await expect(withRewardAccounts("auto_accept_task_result", { rewardToken },
+        Promise.resolve({ ...auto, accounts }),
+      )).rejects.toThrow(new RegExp("missing.*" + role, "i"));
+    }
+  });
+
+  it("fills optional slash slots from the live task and keeps shared payees", async () => {
+    const { rewardToken, ledger, claim } = await funded();
+    const ix = await facade.applyDisputeSlash({
+      task: TASK, dispute: WORKER_AGENT, workerClaim: claim, workerAgent: WORKER_AGENT,
+      workerAuthority: WORKER_WALLET, treasury: WORKER_WALLET,
+      authority: createNoopSigner(CREATOR), rewardToken,
+    });
+    const ata = await facade.rewardAta(WORKER_WALLET, mint);
+    expect(ix.accounts[8].address).toBe((await findEscrowPda({ task: TASK }))[0]);
+    expect(ix.accounts[10].address).toBe(ata);
+    expect(ix.accounts.slice(13).map((a) => a.address)).toEqual([CREATOR, ledger, ata]);
+  });
+
+  it.each(["deposit", "bond"])("checks the bound %s after delisting and rejects a one-unit shortfall", async (purpose) => {
+    const required = purpose === "deposit" ? 300000n : 600000n;
+    const { rewardToken, ledger } = await funded(required);
+    const readAccount = vi.fn(rewardToken.readAccount);
+    const ata = await facade.rewardAta(WORKER_WALLET, mint);
+    const build = (token: typeof rewardToken) => {
+      const input = {
+        task: TASK, worker: WORKER_AGENT, authority: createNoopSigner(WORKER_WALLET), rewardToken: token,
+      };
+      return purpose === "deposit"
+        ? facade.claimTaskWithJobSpec({ ...input, moderationBlock: CREATOR })
+        : facade.disputeRejection({ ...input, creator: CREATOR, evidenceHash: new Uint8Array(32).fill(1), evidenceUri: "" });
+    };
+    const ix = await build({ mint, readAccount });
+    expect(readAccount.mock.calls).toEqual([[TASK], [ledger], [mint], [ata]]);
+    expect(ix.accounts.at(purpose === "deposit" ? -2 : -1)?.address).toBe(ata);
+    const short = await funded(required - 1n);
+    await expect(build(short.rewardToken)).rejects.toThrow(new RegExp(purpose + ".*USDC"));
+  });
+
+  it.each([CREATOR, WORKER_WALLET])("keeps both dispute refund wallets when %s cancels", async (filer) => {
+    const { rewardToken, ledger } = await funded();
+    const ix = await facade.cancelDispute({
+      task: TASK, dispute: WORKER_AGENT, defendant: WORKER_AGENT, creator: CREATOR,
+      authority: createNoopSigner(filer), respondent: filer === CREATOR ? WORKER_WALLET : CREATOR,
+      rewardToken,
+    });
+    expect(ix.accounts[9].address).toBe(ledger);
+    expect(ix.accounts.slice(14, 17).map((a) => a.address)).toEqual([
+      await facade.rewardAta(CREATOR, mint), await facade.rewardAta(WORKER_WALLET, mint), WORKER_AGENT,
+    ]);
   });
 });

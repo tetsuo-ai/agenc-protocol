@@ -7,7 +7,7 @@ use crate::errors::CoordinationError;
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::{invoke, invoke_signed};
 use anchor_lang::system_program;
-use anchor_spl::token::{self, Mint, Token, TokenAccount};
+use anchor_spl::token::{self, TokenAccount};
 use spl_associated_token_account_client::{
     address::get_associated_token_address_with_program_id,
     instruction::create_associated_token_account, program::ID as ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -27,43 +27,55 @@ impl anchor_lang::Id for AssociatedToken {
     }
 }
 
-/// Reject token rewards whose custody can be frozen after a worker accepts the
-/// job. A mint with any live freeze authority lets the creator freeze the escrow
-/// ATA after performance and permanently block every payout/refund/close path.
-/// An already-frozen ATA remains unsafe even if the authority was later revoked.
-pub fn validate_token_reward_custody(mint: &Mint, escrow_ata: &AccountInfo) -> Result<()> {
-    require!(
-        mint.freeze_authority.is_none(),
-        CoordinationError::TokenMintFreezeAuthorityEnabled
-    );
-    require!(
-        escrow_ata.owner == &anchor_spl::token::ID,
-        CoordinationError::InvalidTokenEscrow
-    );
-    let data = escrow_ata.try_borrow_data()?;
-    let account = TokenAccount::try_deserialize_unchecked(&mut data.as_ref())
-        .map_err(|_| error!(CoordinationError::InvalidTokenEscrow))?;
-    require!(
-        account.state == anchor_spl::token::spl_token::state::AccountState::Initialized,
-        CoordinationError::TokenEscrowFrozen
-    );
-    Ok(())
+pub(crate) fn ata_address(wallet: &Pubkey, mint: &Pubkey) -> Pubkey {
+    get_associated_token_address_with_program_id(wallet, mint, &token::ID)
 }
 
-fn require_token_program(program: &AccountInfo<'_>) -> Result<()> {
+pub(crate) fn ensure_ata<'info>(
+    ata: &AccountInfo<'info>,
+    payer: &AccountInfo<'info>,
+    wallet: &AccountInfo<'info>,
+    mint: &AccountInfo<'info>,
+    system: &AccountInfo<'info>,
+    program: &AccountInfo<'info>,
+    associated: &AccountInfo<'info>,
+) -> Result<()> {
+    require_token_program(program)?;
+    require!(
+        system.key() == system_program::ID
+            && associated.key() == ASSOCIATED_TOKEN_PROGRAM_ID
+            && associated.executable,
+        CoordinationError::InvalidInput
+    );
+    require!(
+        ata.key() == ata_address(wallet.key, mint.key) && ata.is_writable,
+        CoordinationError::InvalidTokenEscrow
+    );
+    if ata.owner == &system_program::ID && ata.data_is_empty() {
+        let ix = create_associated_token_account(payer.key, wallet.key, mint.key, program.key);
+        invoke(
+            &ix,
+            &[
+                payer.clone(),
+                ata.clone(),
+                wallet.clone(),
+                mint.clone(),
+                system.clone(),
+                program.clone(),
+                associated.clone(),
+            ],
+        )
+        .map_err(|_| error!(CoordinationError::TokenTransferFailed))?;
+    }
+    validate_unchecked_token_mint(ata, mint.key, wallet.key)
+}
+
+pub(crate) fn require_token_program(program: &AccountInfo<'_>) -> Result<()> {
     require!(
         program.key() == anchor_spl::token::ID,
         CoordinationError::InvalidInput
     );
     require!(program.executable, CoordinationError::InvalidAccountOwner);
-    Ok(())
-}
-
-fn require_associated_token_program(program: &Program<'_, AssociatedToken>) -> Result<()> {
-    require!(
-        program.key() == ASSOCIATED_TOKEN_PROGRAM_ID,
-        CoordinationError::InvalidInput
-    );
     Ok(())
 }
 
@@ -93,7 +105,7 @@ pub fn validate_token_escrow_account(
     validate_unchecked_token_mint(account, expected_mint, escrow_authority)
 }
 
-fn transfer_tokens_from_escrow_account_info<'info>(
+pub(crate) fn transfer_tokens_from_escrow_account_info<'info>(
     token_escrow: &AccountInfo<'info>,
     recipient_ata: &AccountInfo<'info>,
     escrow_authority: &AccountInfo<'info>,
@@ -133,7 +145,7 @@ fn transfer_tokens_from_escrow_account_info<'info>(
     Ok(())
 }
 
-fn close_token_account_account_info<'info>(
+pub(crate) fn close_token_account_account_info<'info>(
     token_escrow: &AccountInfo<'info>,
     rent_recipient: &AccountInfo<'info>,
     escrow_authority: &AccountInfo<'info>,
@@ -165,182 +177,6 @@ fn close_token_account_account_info<'info>(
     )
     .map_err(|_| CoordinationError::TokenTransferFailed)?;
 
-    Ok(())
-}
-
-/// Transfer tokens from escrow ATA to a recipient ATA using PDA-signed CPI.
-///
-/// # Arguments
-/// * `token_escrow` - The escrow's associated token account (source)
-/// * `recipient_ata` - The recipient's associated token account (destination)
-/// * `escrow_authority` - The escrow PDA that owns the token account
-/// * `amount` - Number of tokens to transfer
-/// * `escrow_seeds` - PDA signer seeds: `[b"escrow", task_key, &[bump]]`
-/// * `token_program` - SPL Token program
-pub fn transfer_tokens_from_escrow<'info>(
-    token_escrow: &mut Account<'info, TokenAccount>,
-    recipient_ata: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    amount: u64,
-    escrow_seeds: &[&[u8]],
-    token_program: &Program<'info, Token>,
-) -> Result<()> {
-    transfer_tokens_from_escrow_account_info(
-        &token_escrow.to_account_info(),
-        recipient_ata,
-        escrow_authority,
-        amount,
-        escrow_seeds,
-        &token_program.to_account_info(),
-    )
-}
-
-/// Close an escrow token account, first sweeping any residual token dust to a
-/// validated destination token account.
-///
-/// This hardens all close paths against unsolicited-token griefing where extra
-/// inbound tokens would otherwise make `close_account` fail and revert the flow.
-pub fn close_token_escrow_account_info<'info>(
-    token_escrow: &mut Account<'info, TokenAccount>,
-    expected_residual_amount: u64,
-    dust_recipient_ata: &AccountInfo<'info>,
-    rent_recipient: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    escrow_seeds: &[&[u8]],
-    token_program: &Program<'info, Token>,
-) -> Result<()> {
-    // Sweep full live balance at close-time, not just caller-computed residuals.
-    // This prevents close-account failures from unsolicited token deposits.
-    let live_balance = token::accessor::amount(&token_escrow.to_account_info())
-        .map_err(|_| CoordinationError::TokenTransferFailed)?;
-    if live_balance != expected_residual_amount {
-        msg!(
-            "token escrow close residual mismatch: expected {}, live {}",
-            expected_residual_amount,
-            live_balance
-        );
-    }
-
-    if live_balance > 0 {
-        transfer_tokens_from_escrow_account_info(
-            &token_escrow.to_account_info(),
-            dust_recipient_ata,
-            escrow_authority,
-            live_balance,
-            escrow_seeds,
-            &token_program.to_account_info(),
-        )?;
-    }
-
-    let remaining_balance = token::accessor::amount(&token_escrow.to_account_info())
-        .map_err(|_| CoordinationError::TokenTransferFailed)?;
-    require!(
-        remaining_balance == 0,
-        CoordinationError::TokenTransferFailed
-    );
-
-    close_token_account_account_info(
-        &token_escrow.to_account_info(),
-        rent_recipient,
-        escrow_authority,
-        escrow_seeds,
-        &token_program.to_account_info(),
-    )
-}
-
-/// Close an escrow token account, returning rent to `rent_recipient` via PDA-signed CPI.
-///
-/// # Arguments
-/// * `token_escrow` - The escrow's associated token account to close
-/// * `residual_amount` - Known residual balance to sweep before close
-/// * `dust_recipient_ata` - Token account that receives any residual token dust
-/// * `rent_recipient` - Account to receive the rent-exempt lamports
-/// * `escrow_authority` - The escrow PDA that owns the token account
-/// * `escrow_seeds` - PDA signer seeds: `[b"escrow", task_key, &[bump]]`
-/// * `token_program` - SPL Token program
-pub fn close_token_escrow<'info>(
-    token_escrow: &mut Account<'info, TokenAccount>,
-    residual_amount: u64,
-    dust_recipient_ata: &AccountInfo<'info>,
-    rent_recipient: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    escrow_seeds: &[&[u8]],
-    token_program: &Program<'info, Token>,
-) -> Result<()> {
-    close_token_escrow_account_info(
-        token_escrow,
-        residual_amount,
-        dust_recipient_ata,
-        rent_recipient,
-        escrow_authority,
-        escrow_seeds,
-        token_program,
-    )
-}
-
-pub fn ensure_token_escrow_ata<'info>(
-    token_escrow_ata: &AccountInfo<'info>,
-    payer: &AccountInfo<'info>,
-    escrow_authority: &AccountInfo<'info>,
-    mint: &AccountInfo<'info>,
-    system_program: &Program<'info, System>,
-    token_program: &Program<'info, Token>,
-    ata_program: &Program<'info, AssociatedToken>,
-) -> Result<()> {
-    require_token_program(&token_program.to_account_info())?;
-    require_associated_token_program(ata_program)?;
-
-    if token_escrow_ata.owner != &system_program::ID {
-        return Ok(());
-    }
-    // A system-owned account is only an uninitialized ATA placeholder when it
-    // has no allocated data.  Never pass an arbitrary system account with data
-    // into the ATA program as though it were absent.
-    require!(
-        token_escrow_ata.data_is_empty(),
-        CoordinationError::InvalidTokenEscrow
-    );
-
-    let create_ix = create_associated_token_account(
-        payer.key,
-        escrow_authority.key,
-        mint.key,
-        token_program.key,
-    );
-    invoke(
-        &create_ix,
-        &[
-            payer.clone(),
-            token_escrow_ata.clone(),
-            escrow_authority.clone(),
-            mint.clone(),
-            system_program.to_account_info(),
-            token_program.to_account_info(),
-        ],
-    )
-    .map_err(|_| CoordinationError::TokenTransferFailed)?;
-
-    Ok(())
-}
-
-/// Validate that a token account has the expected mint and owner.
-pub fn validate_token_account(
-    token_account: &TokenAccount,
-    expected_mint: &Pubkey,
-    expected_owner: &Pubkey,
-) -> Result<()> {
-    require!(
-        token_account.mint == *expected_mint,
-        CoordinationError::InvalidTokenMint
-    );
-    require!(
-        token_account.owner == *expected_owner,
-        CoordinationError::InvalidTokenEscrow
-    );
-    require!(
-        token_account.state == anchor_spl::token::spl_token::state::AccountState::Initialized,
-        CoordinationError::TokenEscrowFrozen
-    );
     Ok(())
 }
 

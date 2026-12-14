@@ -233,8 +233,8 @@ export const DEFAULT_REVIEWED_IDL_PATH = "artifacts/anchor/idl/agenc_coordinatio
 // invariants, not documentation: preflight independently derives each surface
 // from the cfg-gated Rust #[program] modules and refuses any drift.
 const SURFACE_REVISION_CURRENT = 9;
-export const PRODUCTION_INSTRUCTION_COUNT = 106;
-export const PRIVATE_ZK_INSTRUCTION_COUNT = 109;
+export const PRODUCTION_INSTRUCTION_COUNT = 108;
+export const PRIVATE_ZK_INSTRUCTION_COUNT = 111;
 export const CANARY_INSTRUCTION_COUNT = 25;
 export const PRIVATE_ZK_INSTRUCTION_NAMES = Object.freeze([
   "complete_task_private",

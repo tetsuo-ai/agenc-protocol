@@ -1,14 +1,57 @@
 import { describe, expect, it } from "vitest";
 import {
+  exactAmount,
   formatDuration,
   formatMoney,
   formatSol,
   formatUsd,
   formatWait,
+  trimTrailingZeros,
+  USDC_MINT,
 } from "../src/client/format.js";
 import { createLineReader } from "../src/client/socket-client.js";
 
 describe("money and time in plain words", () => {
+  it("keeps every significant SOL and USDC digit, including the sign and whole zeros", () => {
+    for (const [raw, sol, usdc] of [
+      ["0", "0", "0"],
+      ["-0", "-0", "-0"],
+      ["000000000000", "000", "000000"],
+      ["1", "0.000000001", "0.000001"],
+      ["1000000", "0.001", "1"],
+      ["1000000000", "1", "1000"],
+      ["-1234005000", "-1.234005", "-1234.005"],
+      ["1000000100", "1.0000001", "1000.0001"],
+      ["18446744073709551615", "18446744073.709551615", "18446744073709.551615"],
+    ] as const) {
+      expect(exactAmount({ lamports: raw, usdCents: null })).toBe(sol + " SOL");
+      expect(exactAmount({ units: raw, mint: USDC_MINT, decimals: 6, lamports: "0", usdCents: null })).toBe(usdc + " USDC");
+    }
+  });
+
+  it("formats a run of 100,000 zeros promptly, also when a significant digit follows", () => {
+    const zeros = "0".repeat(100_000);
+    const start = performance.now();
+    for (const tail of ["", "1"]) {
+      const lamports = zeros + tail;
+      const amount = { lamports, usdCents: null };
+      expect(exactAmount(amount)).toBe(lamports.slice(0, -9) + (tail ? ".000000001 SOL" : " SOL"));
+      expect(exactAmount({ ...amount, mint: USDC_MINT, decimals: 6 })).toBe(
+        lamports.slice(0, -6) + (tail ? ".000001 USDC" : " USDC"),
+      );
+    }
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it("scans 100,000 zeros even when the fraction ends in a nonzero digit", () => {
+    const zeros = "0".repeat(100_000);
+    const start = performance.now();
+    expect(trimTrailingZeros(zeros)).toBe("");
+    expect(trimTrailingZeros("1" + zeros)).toBe("1");
+    expect(trimTrailingZeros(zeros + "1")).toBe(zeros + "1");
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
   it("writes dollars", () => {
     expect(formatUsd(142)).toBe("$1.42");
     expect(formatUsd(5)).toBe("$0.05");
@@ -16,6 +59,8 @@ describe("money and time in plain words", () => {
     expect(formatUsd(0.4)).toBe("less than $0.01");
     expect(formatUsd(199.6)).toBe("$2.00");
     expect(formatUsd(123_456_789)).toBe("$1,234,567.89");
+    expect(formatUsd(10_000_000)).toBe("$100,000.00");
+    expect(formatUsd(Number.MAX_VALUE)).toBe("$1.7,976,931,348,623,156e+306.00");
     expect(formatUsd(-250)).toBe("-$2.50");
   });
 

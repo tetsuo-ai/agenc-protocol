@@ -147,14 +147,25 @@ const listingsRoute = (items: unknown[]): Record<string, Route> => ({
 });
 
 describe("the catalog", () => {
+  it("keeps internal slashes and drops only trailing slashes on a long site URL", async () => {
+    const site = "https://market.example/" + "/".repeat(100_000) + "v1";
+    const { fetch, calls } = fakeFetch({ ["GET " + site + "/api/listings"]: () => json({ total: 0, items: [] }) });
+    const start = performance.now();
+    const services = createHostedServices({ siteUrl: site + "///", fetchImpl: fetch });
+    expect(performance.now() - start).toBeLessThan(1_000);
+    await services.listServices();
+    expect(calls).toEqual(["GET " + site + "/api/listings"]);
+  });
+
   it("reads hireable services and drops anything it cannot hire", async () => {
     const { fetch } = fakeFetch({
       "GET https://agenc.ag/api/listings": ({ url }) => {
         expect(url.searchParams.get("hireable")).toBe("1");
         return json({
-          total: 4,
+          total: 5,
           items: [
             LIVE_ITEM,
+            { ...LIVE_ITEM, pda: MODERATOR, priceMint: PROVIDER },
             { ...LIVE_ITEM, pda: "not an address" },
             { ...LIVE_ITEM, pda: TASK, priceMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
             { ...LIVE_ITEM, pda: PROVIDER, state: 1 },
@@ -166,7 +177,9 @@ describe("the catalog", () => {
     const hosts = fakeHosts({});
     const services = createHostedServices({ fetchImpl: fetch, publicFetcher: hosts.fetcher });
     const rows = await services.listServices();
-    expect(rows).toEqual([
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toEqual({...rows[0], listing:TASK, mint:"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"});
+    expect([rows[0]]).toEqual([
       {
         listing: LISTING,
         listingVersion: "8",
