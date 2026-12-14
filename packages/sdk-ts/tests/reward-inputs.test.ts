@@ -155,3 +155,18 @@ it.each(["create", "dependent", "listing", "update Some", "hire", "wallet hire"]
     expect(rewardToken.readAccount).not.toHaveBeenCalled();
   },
 );
+
+it.each([true, false])("checks an explicit escrow against the hire's task (humanless %s)", async humanless => {
+  const rewardToken = payments();
+  const build = (escrow: Address) => humanless
+    ? facade.hireFromListingHumanless({ ...hire, escrow, rewardToken })
+    : facade.hireFromListing({ ...hire, creatorAgent: key(12), authority: creator, escrow, rewardToken });
+  const task = (await facade.hireFromListingHumanless(hire)).accounts[0].address;
+  const [expected] = await findEscrowPda({ task });
+  const [previous] = await findEscrowPda({ task: key(25) });
+  await expect(build(previous)).rejects.toThrow(/escrow/i);
+  expect(rewardToken.readAccount).not.toHaveBeenCalled();
+  const ix = await build(expected);
+  expect(ix.accounts[1].address).toBe(expected);
+  expect(ix.accounts.at(-3)?.address).toBe(await facade.rewardAta(expected, mint));
+});
