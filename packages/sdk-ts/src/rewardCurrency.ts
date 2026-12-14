@@ -52,6 +52,7 @@ export type Money = {
 
 export function baseUnits(input: string | bigint | number): bigint {
   if (
+    (typeof input !== "string" && typeof input !== "bigint" && typeof input !== "number") ||
     (typeof input === "number" && !Number.isSafeInteger(input)) ||
     !/^\d{1,20}$/.test(String(input)) ||
     BigInt(input) > 0xffff_ffff_ffff_ffffn
