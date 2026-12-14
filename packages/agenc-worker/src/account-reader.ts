@@ -6,6 +6,7 @@ export type AccountSnapshot = Readonly<{
   data: Uint8Array;
   owner: Address;
   executable: boolean;
+  lamports?: bigint;
 }>;
 
 /** Read account bytes together with their security-relevant RPC metadata. */
@@ -48,11 +49,13 @@ function decodeBase64AccountInfo(value: unknown): AccountSnapshot | null {
   let encoded: unknown;
   let owner: unknown;
   let executable: unknown;
+  let lamports: unknown;
   try {
     const candidate = value as Record<string, unknown>;
     encoded = candidate.data;
     owner = candidate.owner;
     executable = candidate.executable;
+    lamports = candidate.lamports;
   } catch {
     throw new Error("RPC account info is malformed");
   }
@@ -74,6 +77,7 @@ function decodeBase64AccountInfo(value: unknown): AccountSnapshot | null {
     typeof encodedData !== "string" ||
     encoding !== "base64" ||
     typeof owner !== "string" ||
+    (lamports !== undefined && (typeof lamports !== "bigint" || lamports < 0n)) ||
     typeof executable !== "boolean"
   ) {
     throw new Error("RPC account info is malformed");
@@ -81,6 +85,7 @@ function decodeBase64AccountInfo(value: unknown): AccountSnapshot | null {
   return Object.freeze({
     data: decodeCanonicalBase64(encodedData),
     owner: address(owner),
+    ...(lamports !== undefined && { lamports }),
     executable,
   });
 }

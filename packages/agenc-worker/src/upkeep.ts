@@ -1,4 +1,4 @@
-import { checkTokenDebit, tokenInput } from "./token-reward.js";
+import { checkTokenDebit, tokenInput, tokenRentReader } from "./token-reward.js";
 // What a worker does for its own jobs so it is paid and stays able to work,
 // without depending on anyone else's software:
 //
@@ -506,9 +506,14 @@ export async function collectTurnDowns(
       if (!due(memory, key, now)) continue;
       memory.set(key, now);
       try {
-        if (mint) await checkTokenDebit(ctx, mint, turnDown.bondToDispute);
+        if (mint && (!ctx.getBalance || !ctx.getMinimumBalanceForRentExemption))
+          throw new Error("Cannot verify SOL for bond rent and fees.");
+        if (mint) await checkTokenDebit(ctx, mint, turnDown.bondToDispute, "bond");
         if (ctx.getBalance !== undefined && ctx.getMinimumBalanceForRentExemption !== undefined) {
-          const bondRent = await ctx.getMinimumBalanceForRentExemption(DISPUTE_BOND_ACCOUNT_SIZE);
+          const bondRent = mint ? await facade.initializationRent(
+            await tokenRentReader(ctx)(await facade.findRejectionDisputeBondPda(task)),
+            DISPUTE_BOND_ACCOUNT_SIZE, ctx.getMinimumBalanceForRentExemption,
+          ) : await ctx.getMinimumBalanceForRentExemption(DISPUTE_BOND_ACCOUNT_SIZE);
           const needed = (mint ? 0n : turnDown.bondToDispute) + bondRent + DISPUTE_FEE_HEADROOM_LAMPORTS;
           const balance = await ctx.getBalance(ctx.signer.address);
           if (balance < needed) {
@@ -527,6 +532,8 @@ export async function collectTurnDowns(
             ? new Uint8Array(submission.proofHash)
             : null;
         if (evidenceHash === null) continue;
+        if (mint && (await facade.readTaskTokenTerms(tokenRentReader(ctx),task,decoded)).bond !== turnDown.bondToDispute)
+          throw new Error("The token bond changed. Check the dispute again.");
         const { signature } = await ctx.client.send(
           [
             await facade.disputeRejection({
@@ -566,10 +573,17 @@ export async function collectTurnDowns(
     memory.set(key, now);
     try {
       treasury ??= await readTreasury(ctx);
+      if (mint) {
+        if (!ctx.getMinimumBalanceForRentExemption || !ctx.getBalance) throw new Error("Cannot verify settlement rent.");
+        const records = await facade.missingRecordCost(tokenRentReader(ctx), ctx.getMinimumBalanceForRentExemption,
+          { creator: decoded.creator, workerAgent: agent.agentPda, verifyRecords: true });
+        if (await ctx.getBalance(ctx.signer.address) < records.lamports + DISPUTE_FEE_HEADROOM_LAMPORTS)
+          throw new Error("Add SOL for the settlement records and network fee.");
+      }
       const { signature } = await ctx.client.send(
         [
           await facade.expireRejectFrozen({
-          ...tokenInput(ctx, unwrapOption(decoded.rewardMint)),
+            ...tokenInput(ctx, mint),
             task,
             claim: turnDown.claim,
             worker: agent.agentPda,

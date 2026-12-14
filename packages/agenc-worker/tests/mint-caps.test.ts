@@ -62,6 +62,8 @@ describe("worker currency limits", () => {
     data[108] = 2;
     await expect(checkTokenDebit(ctx, mint, 1n)).rejects.toThrow(/account/);
     data[108] = 1;
+    data.writeBigUInt64LE(299999n, 64);
+    await expect(checkTokenDebit(ctx, mint, 300000n)).rejects.toThrow(/deposit.*0.3 USDC.*SOL/i);
     data.writeBigUInt64LE(1n, 64);
     await expect(checkTokenDebit(ctx, mint, 2n)).rejects.toThrow(/balance/);
   });

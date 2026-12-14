@@ -1,4 +1,4 @@
-import { checkTokenDebit, rewardLimits, tokenInput, workerTerms } from "./token-reward.js";
+import { checkTokenDebit, rewardLimits, tokenInput, workerTerms, tokenClaimCosts } from "./token-reward.js";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -23,11 +23,11 @@ import {
   unwrapOption,
   getBase64EncodedWireTransaction,
   type Address,
-  type TransactionSigner,
+  type TransactionSigner, type Transaction,
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
-  AgencError,
+  AgencError, failedTokenPayment, TokenPaymentShortfall, signerChecksBeforeBlockhash, type BlockhashFreeChecks,
   facade,
   money,
   findAgentPda,
@@ -209,12 +209,15 @@ export const DEFAULT_MAX_FETCH_WAIT_MS = 6 * 60 * 60_000;
 export const FETCH_RESUME_GAP_MS = 2 * MAX_RETRY_DELAY_MS;
 
 /** Everything the worker loop needs, injected (see cli.ts for the RPC wiring). */
-export type WorkSimulation = { fee: string; changes: { address: Address; delta: string }[] };
+export type WorkSimulation = { fee: string; baseFee?: string; changes: { address: Address; delta: string }[] };
 export type WorkerContext = {
   config: WorkerRuntimeConfig;
   /** Optional host controls, installed only inside the live worker lock. */
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
   withChosenRoom?: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+  /** Automatic token claims recheck the provisional message before signing. */
+  tokenClaimClient?: (signer: TransactionSigner, fee?: bigint) => MarketplaceClient;
+  simulateTokenClaim?: (transaction: Transaction) => Promise<WorkSimulation>;
   simulateWork?: (instruction: import("@solana/kit").Instruction, guards?: readonly import("@solana/kit").Instruction[]) => Promise<WorkSimulation | null>;
   /** Older automatic claim receipts may contain only a signature. Absence needs finalized proof. */
   automaticClaimOutcome?: (receipt: { signature: string; lastValidBlockHeight?: string; signedTransaction?: string }) => Promise<ChosenSendOutcome>;
@@ -228,6 +231,8 @@ export type WorkerContext = {
     neverLanded(receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }): Promise<boolean>;
   };
   chooseOpenJobs?: () => boolean;
+  /** Recheck a hosted service's current approval at admission and signing. */
+  approvesTokenClaim?: (price: bigint, deposit: bigint) => boolean;
   checkChosenRoom?: (signal?: AbortSignal) => Promise<void>;
   /** Signing + sending (the hot wallet is this client's signer/fee payer). */
   client: MarketplaceClient;
@@ -488,6 +493,11 @@ export async function readWorkerAccountRentMinimums(
   };
 }
 
+/** Retain the existing fee floor even if the current send costs less. */
+export function claimFeeReserve(fee = 0n) {
+  return fee > FEE_HEADROOM_LAMPORTS ? fee : FEE_HEADROOM_LAMPORTS;
+}
+
 /** What a claim of one particular task adds to the claim and submission rents. */
 export type ClaimFundingExtras = {
   /**
@@ -498,6 +508,8 @@ export type ClaimFundingExtras = {
   depositLamports?: bigint;
   /** The worker record's rent when it does not exist yet (a first claim). */
   recordRentLamports?: bigint;
+  ledgerGrowthLamports?: bigint;
+  networkFeeLamports?: bigint;
 };
 
 /**
@@ -518,7 +530,8 @@ export function claimFundingRequirement(
     rents.submission +
     (extras.depositLamports ?? DEFAULT_CLAIM_DEPOSIT_BUDGET_LAMPORTS) +
     (extras.recordRentLamports ?? 0n) +
-    FEE_HEADROOM_LAMPORTS
+    (extras.ledgerGrowthLamports ?? 0n) +
+    claimFeeReserve(extras.networkFeeLamports)
   );
 }
 
@@ -575,7 +588,7 @@ async function assertFreshClaimFunding(
   agent: WorkerAgent,
   task: Task,
   chosenTask?: Address,
-  ledgerTopUp = 0n,
+  token?: Awaited<ReturnType<typeof tokenClaimCosts>> & { fee: bigint },
 ): Promise<void> {
   if (
     ctx.getBalance === undefined ||
@@ -586,20 +599,21 @@ async function assertFreshClaimFunding(
         "getMinimumBalanceForRentExemption hooks; refusing to claim without both",
     );
   }
-  const rents = await readClaimAccountRentMinimums(
-    ctx.getMinimumBalanceForRentExemption,
-  );
-  if (chosenTask) {
+  const rents = token ? { claim: token.claimRent, submission: token.submissionRent }
+    : await readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption);
+  if (chosenTask && !token) {
     const [claim] = await findClaimPda({ task: chosenTask, bidder: agent.agentPda });
     const funded = await ctx.getBalance(claim);
     rents.claim = funded < rents.claim ? rents.claim - funded : 0n;
     if (task.constraintHash.every(b => b === 0)) rents.submission = 0n;
   }
   const depositLamports = unwrapOption(task.rewardMint) ? 0n : claimDepositFor(task);
-  const recordRentLamports = await workerRecordShortfall(ctx, agent) + ledgerTopUp;
+  const recordRentLamports = token ? token.recordRent : await workerRecordShortfall(ctx, agent);
+  const feeReserve = claimFeeReserve(token?.fee);
   const required = claimFundingRequirement(rents, {
     depositLamports,
     recordRentLamports,
+    ...(token && { ledgerGrowthLamports: token.ledgerGrowth, networkFeeLamports: token.fee }),
   });
   const balance = await ctx.getBalance(ctx.signer.address);
   if (typeof balance !== "bigint" || balance < 0n) {
@@ -612,11 +626,11 @@ async function assertFreshClaimFunding(
         `(${lamportsToSol(balance)} SOL) but working this task needs at least ` +
         `${required} lamports (${lamportsToSol(required)} SOL): ` +
         `claim rent ${rents.claim} + submission rent ${rents.submission} + ` +
-        `claim deposit ${depositLamports} (back on delivery) + ` +
+        (token ? `token ledger growth ${token.ledgerGrowth} + ` : `claim deposit ${depositLamports} (back on delivery) + `) +
         (recordRentLamports > 0n
           ? `worker record rent ${recordRentLamports} (first claim, kept) + `
           : "") +
-        `fee headroom ${FEE_HEADROOM_LAMPORTS}. ` +
+        `fee headroom ${feeReserve}. ` +
         `Fund ${ctx.signer.address} with at least ${shortfall} more ` +
         `lamport${shortfall === 1n ? "" : "s"} and retry.`,
     );
@@ -850,7 +864,7 @@ export type ClaimCandidate = {
   jobSpecHash?:string;
   creator: Address;
   rewardAmount: bigint;
-  /** `null` for SOL; non-null SPL rewards are deliberately unsupported. */
+  /** A non-null mint requires its own approved limits. */
   rewardMint: Address | null;
   requiredCapabilities: bigint;
   /** Canonical parent Task PDA, or null for an independent task. */
@@ -2552,11 +2566,12 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     await ctx.roomWork?.admit({ task, seller: agent.agentPda, deadline: decodedTask.deadline,
       listing: hireBinding.listing, spec: verifiedSpec, privateInputs, listingMetadata });
   };
-  let tokenTerms;
+  let tokenTerms: Awaited<ReturnType<typeof workerTerms>>;
   try {
     tokenTerms = await workerTerms(ctx, task, decodedTask);
-    if (tokenTerms && !ctx.dryRun) await checkTokenDebit(ctx, tokenTerms.mint, tokenTerms.deposit);
+    if (tokenTerms && !ctx.dryRun) await checkTokenDebit(ctx, tokenTerms.mint, tokenTerms.deposit, "deposit", tokenTerms.decimals);
   } catch (error) {
+    if (options.authorizeChosen && error instanceof TokenPaymentShortfall) throw error;
     return { status: "skipped", task, reason: formatDiagnosticError(error), retryable: true };
   }
   const facts = { task: decodedTask, spec: verified, isHire: hireBinding.isHire };
@@ -2687,19 +2702,77 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     // work says so in the room's words (`inspect` and `takeOpenWork` in chosen.ts), never "could not verify".
     return { status: "skipped", task, reason, retryable: true, ...((kept || roomCheck || error instanceof ExecutorError) && { room: true as const }) };
   }
+  const claimInput = {
+    ...tokenInput(ctx, reboundCandidate.rewardMint),
+    task, worker: agent.agentPda, authority: ctx.signer,
+    jobSpecHash: verified.jobSpecHash,
+    ...(reboundCandidate.parentTask && { parentTask: reboundCandidate.parentTask }),
+    ...(hireBinding.legacyListing !== null && { legacyListing: hireBinding.legacyListing }),
+  };
+  const authorizedToken = tokenTerms;
+  let tokenClient = ctx.client;
+  let tokenIx: Awaited<ReturnType<typeof facade.claimTaskWithJobSpec>> | undefined;
   try {
-    let topUp = 0n;
-    if (tokenTerms && tokenTerms.claimLedgerSize > 733) {
-      const [ledger] = await facade.findTokenLedgerPda(task);
-      const rent = await ctx.getMinimumBalanceForRentExemption!(tokenTerms.claimLedgerSize);
-      const funded = await ctx.getBalance!(ledger);
-      if (funded < rent) topUp = rent - funded;
+    if (authorizedToken) {
+      const admit = assertAdmission;
+      assertAdmission = () => {
+        admit();
+        const cap = ctx.config.mintCaps?.[authorizedToken.mint];
+        if (!cap || authorizedToken.deposit > BigInt(cap.maxSinglePaymentAmount) ||
+            !passesLocalFilters(ctx, state, reboundCandidate).ok ||
+            (!chosen && ctx.approvesTokenClaim && !ctx.approvesTokenClaim(decodedTask.rewardAmount, authorizedToken.deposit)))
+          throw new Error("Review the current token limits before claiming.");
+      };
+      // Build before the journal so a failed account or funding check cannot
+      // leave an unsigned automatic claim in recovery.
+      let recheck: ((transaction: Transaction) => Promise<void>) | undefined;
+      const signer = ctx.signer as TransactionSigner & Partial<BlockhashFreeChecks>;
+      const authority = chosen || !ctx.tokenClaimClient ? signer : {
+        ...signer,
+        async [signerChecksBeforeBlockhash](transaction: Transaction) {
+          await signer[signerChecksBeforeBlockhash]?.(transaction);
+          if (!recheck) throw new Error("Missing token claim check.");
+          await recheck(transaction);
+        },
+      };
+      tokenIx = await facade.claimTaskWithJobSpec({ ...claimInput, authority });
+      const simulation = !chosen && ctx.simulateWork ? await ctx.simulateWork(tokenIx) : undefined;
+      const costs = await tokenClaimCosts(ctx, task, decodedTask, agent.agentPda, authorizedToken.ledgerVersion, simulation);
+      const tokenCosts = { ...costs, fee: BigInt(simulation?.fee ?? 0) };
+      await assertFreshClaimFunding(ctx, agent, decodedTask, undefined, tokenCosts);
+      if (!chosen && !simulation && !(ctx.tokenClaimClient && ctx.simulateTokenClaim))
+        throw new Error("The token claim could not be simulated.");
+      const checkTask = async () => {
+        const current = await readTask(ctx, task);
+        if (!current || taskClaimGeneration(current) !== taskClaimGeneration(decodedTask) ||
+            current.creator !== decodedTask.creator || current.rewardAmount !== decodedTask.rewardAmount ||
+            unwrapOption(current.rewardMint) !== authorizedToken.mint || current.status !== decodedTask.status)
+          throw new Error("The token task changed before claiming.");
+      };
+      await checkTask();
+      if (!chosen && ctx.tokenClaimClient) {
+        tokenClient = ctx.tokenClaimClient(authority, simulation ? tokenCosts.fee : undefined);
+        recheck = async transaction => {
+          const preview = await ctx.simulateTokenClaim?.(transaction) ?? simulation;
+          if (!preview || (simulation && simulation.fee !== preview.fee))
+            throw new Error("The token claim fee changed.");
+          await checkTask();
+          const fresh = await tokenClaimCosts(ctx, task, decodedTask, agent.agentPda, authorizedToken.ledgerVersion, preview);
+          if (fresh.submissionRent !== costs.submissionRent)
+            throw new Error("The delivery rent changed.");
+          await assertFreshClaimFunding(ctx, agent, decodedTask, undefined, { ...fresh, fee: BigInt(preview.fee) });
+        };
+      }
+    } else {
+      await assertFreshClaimFunding(ctx, agent, decodedTask, options.authorizeChosen ? task : undefined);
     }
-    await assertFreshClaimFunding(ctx, agent, decodedTask, options.authorizeChosen ? task : undefined, topUp);
   } catch (error) {
     // Nothing was claimed: say exactly what is missing and retry this job on
     // the next tick, so money that arrives later lets it start without a restart.
-    if (!(error instanceof FundingShortfallError)) throw error;
+    if (!(error instanceof FundingShortfallError)) {
+      if (!authorizedToken || (options.authorizeChosen && error instanceof TokenPaymentShortfall)) throw error;
+      return { status: "skipped", task, reason: formatDiagnosticError(error), retryable: true };
+    }
     ctx.log({
       event: "task.funding-short",
       task,
@@ -2797,17 +2870,6 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     }
   };
   try {
-    const input = {
-      ...tokenInput(ctx, reboundCandidate.rewardMint),
-      task,
-      worker: agent.agentPda,
-      authority: ctx.signer,
-      // Assignment is guarded by the moderation BLOCK floor for the exact
-      // content we just fetched and verified.
-      jobSpecHash: verified.jobSpecHash,
-      ...(parentTask !== null ? { parentTask } : {}),
-      ...(hireBinding.legacyListing !== null ? { legacyListing: hireBinding.legacyListing } : {}),
-    };
     const sendOptions = { maxRetries: 0, assertAuthorized: authorize,
       ...(!options.authorizeChosen && (ctx.automaticClaimOutcome || ctx.chosenOutcome) && {
         onSigned: (tx: SignedTransaction) => {
@@ -2817,8 +2879,9 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       }),
     };
     const { signature } = options.authorizeChosen
-      ? await ctx.client.send([assertTaskClaimGeneration(task, decodedTask), await facade.claimTaskWithJobSpec(input)], sendOptions)
-      : await ctx.client.claimTaskWithJobSpec(input, sendOptions);
+      ? await ctx.client.send([assertTaskClaimGeneration(task, decodedTask), tokenIx ?? await facade.claimTaskWithJobSpec(claimInput)], sendOptions)
+      : tokenIx ? await tokenClient.send([tokenIx], sendOptions)
+        : await ctx.client.claimTaskWithJobSpec(claimInput, sendOptions);
     const claimedState = loadState(ctx.stateDir);
     claimedState.openClaim = {
       task: task as string,
@@ -2862,7 +2925,8 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       }
     }
     if (options.authorizeChosen && error instanceof AgencError &&
-        error.logs.some(line => line.startsWith(`Program ${lighthouse.LIGHTHOUSE} failed:`))) throw error;
+        ((authorizedToken && failedTokenPayment(error) === "deposit") ||
+          error.logs.some(line => line.startsWith(`Program ${lighthouse.LIGHTHOUSE} failed:`)))) throw error;
     try {
       const claim = await readClaim(ctx, agent, task);
       if (claim !== null) {
