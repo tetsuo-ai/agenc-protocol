@@ -1050,6 +1050,7 @@ import {
 import {
   money as money2,
   facade as facade2,
+  getDisputeBondSize,
   findCreatorCompletionBondPda,
   values as values2
 } from "@tetsuo-ai/marketplace-sdk";
@@ -1087,21 +1088,88 @@ function tokenReader(ctx, key, tool) {
   }
   const read = facade2.accountSnapshotReader(rpc);
   const cache = /* @__PURE__ */ new Map();
-  return { mint: address(key), readAccount(account) {
+  const minimum = (bytes) => {
+    const rent = rpc;
+    if (typeof rent.getMinimumBalanceForRentExemption !== "function")
+      throw new MarketplaceToolError("UNSUPPORTED_TOKEN_PRICING", "Live SOL rent is required for this quote", tool);
+    return rent.getMinimumBalanceForRentExemption(BigInt(bytes)).send();
+  };
+  return { mint: address(key), minimum, tool, readAccount(account) {
     if (!cache.has(account)) cache.set(account, read(account));
     return cache.get(account);
   } };
 }
-async function taskQuote(token, task, withLedger) {
+async function hireTokenQuote(token, price, task) {
+  if (!token) return { priceValue: money2(price) };
+  const rent = await facade2.tokenCustodyRent(token.readAccount, token.minimum, task, token.mint);
+  return {
+    priceValue: money2(price, token.mint, await facade2.readRewardDecimals(token.readAccount, token.mint)),
+    ledgerRent: money2(rent.ledger),
+    vaultRent: money2(rent.vault)
+  };
+}
+async function taskQuote(token, task, withLedger, worker) {
   if (!token) return {};
   const read = token.readAccount;
   const current = facade2.decodeTaskAccount(await read(address(task)));
   if (current.kind !== "task" || current.task.rewardMint.__option !== "Some" || current.task.rewardMint.value !== token.mint) {
     throw new Error("Task mint differs from the requested mint");
   }
-  if (!withLedger) return { reward: money2(current.task.rewardAmount, token.mint, await facade2.readRewardDecimals(read, token.mint)) };
+  if (!withLedger) {
+    const reward = money2(current.task.rewardAmount, token.mint, await facade2.readRewardDecimals(read, token.mint));
+    if ([
+      "prepare_cancel_task",
+      "prepare_reject_and_freeze",
+      "prepare_reject_task_result",
+      "prepare_expire_reject_frozen"
+    ].includes(token.tool)) {
+      const records = await facade2.missingRecordCost(read, token.minimum, {
+        creator: current.task.creator,
+        ...worker && { workerAgent: address(worker) },
+        verifyRecords: true
+      });
+      return {
+        reward,
+        creatorRecordRent: money2(records.creatorRecord.lamports),
+        ...records.workerRecord && { workerRecordRent: money2(records.workerRecord.lamports) }
+      };
+    }
+    return { reward };
+  }
   const terms = await facade2.readTaskTokenTerms(read, address(task), current.task);
-  return { reward: terms.reward, deposit: money2(terms.deposit, terms.mint, terms.decimals), bond: money2(terms.bond, terms.mint, terms.decimals) };
+  const quote = {
+    reward: terms.reward,
+    deposit: money2(terms.deposit, terms.mint, terms.decimals),
+    bond: money2(terms.bond, terms.mint, terms.decimals)
+  };
+  if (token.tool === "prepare_dispute_rejection") {
+    const bond = await facade2.findRejectionDisputeBondPda(address(task));
+    return { ...quote, bondRent: money2(await facade2.initializationRent(await read(bond), getDisputeBondSize(), token.minimum)) };
+  }
+  if (!worker) return quote;
+  if (token.tool === "prepare_claim") {
+    const rent = await facade2.tokenClaimRent(
+      read,
+      token.minimum,
+      terms,
+      address(task),
+      address(worker),
+      current.task.constraintHash.some((byte) => byte !== 0)
+    );
+    return {
+      ...quote,
+      claimRent: money2(rent.claimRent),
+      submissionRent: money2(rent.submissionRent),
+      workerRecordRent: money2(rent.recordRent),
+      ledgerGrowth: money2(rent.ledgerGrowth)
+    };
+  }
+  const slot = terms.deposits.indexOf(address(worker));
+  return {
+    ...quote,
+    deposit: money2(slot < 0 ? 0n : terms.deposit, terms.mint, terms.decimals),
+    ledgerReservation: money2(terms.depositRent[slot] ?? 0n)
+  };
 }
 var MAX_FEE_BPS = 2e3;
 var MAX_U16 = 65535;
@@ -1314,7 +1382,15 @@ var prepareCreateServiceListing = defineTool({
       operator: args.operator ? args.operator : null,
       operatorFeeBps: args.operatorFeeBps ?? 0
     });
-    const quote = { priceValue: money2(price, rewardToken?.mint, rewardToken && await facade2.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)) };
+    const quote = {
+      priceValue: money2(price, rewardToken?.mint, rewardToken && await facade2.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)),
+      ...rewardToken && { providerAtaRent: money2(await facade2.rewardAtaRent(
+        rewardToken.readAccount,
+        rewardToken.minimum,
+        address(args.authority),
+        rewardToken.mint
+      )) }
+    };
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1449,7 +1525,7 @@ var prepareHire = defineTool({
     if (args.referrerFeeBps !== void 0)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await facade2.hireFromListing(input);
-    const quote = { priceValue: money2(expectedPrice, rewardToken?.mint, rewardToken && await facade2.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)) };
+    const quote = await hireTokenQuote(rewardToken, expectedPrice, ix.accounts[0].address);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1568,7 +1644,7 @@ var prepareHireHumanless = defineTool({
     if (args.referrerFeeBps !== void 0)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await facade2.hireFromListingHumanless(input);
-    const quote = { priceValue: money2(expectedPrice, rewardToken?.mint, rewardToken && await facade2.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)) };
+    const quote = await hireTokenQuote(rewardToken, expectedPrice, ix.accounts[0].address);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1673,7 +1749,7 @@ var prepareClaim = defineTool({
         )
       } : {}
     });
-    const quote = await taskQuote(rewardToken, args.task, true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1721,7 +1797,7 @@ var prepareSubmit = defineTool({
       proofHash: hex322(args.proofHash, "proofHash", "prepare_submit"),
       resultData
     });
-    const quote = await taskQuote(rewardToken, args.task, true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1802,7 +1878,7 @@ var prepareReject = defineTool({
         "prepare_reject_task_result"
       )
     });
-    const quote = await taskQuote(rewardToken, args.task, false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1830,7 +1906,7 @@ var prepareRejectAndFreeze = defineTool({
       creator: createNoopSigner(args.creator),
       rejectionHash: hex322(args.rejectionHash, "rejectionHash", "prepare_reject_and_freeze")
     });
-    const quote = await taskQuote(rewardToken, args.task, false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1901,7 +1977,7 @@ var prepareExpireRejectFrozen = defineTool({
       ...args.operator ? { operator: args.operator } : {},
       ...args.referrer ? { referrer: args.referrer } : {}
     });
-    const quote = await taskQuote(rewardToken, args.task, false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1935,7 +2011,7 @@ var prepareReleaseClaim = defineTool({
       authority: createNoopSigner(args.workerAuthority),
       ...args.autoTask === true ? { taskValidationConfig: null } : {}
     });
-    const quote = await taskQuote(rewardToken, args.task, true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });

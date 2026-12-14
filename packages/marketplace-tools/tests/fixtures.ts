@@ -181,7 +181,7 @@ function filterMatches(f: GpaFilter, data: Uint8Array): boolean {
  * `getProgramAccounts` shim so it can double as a `read` source if needed.
  */
 export function fakeRpc(
-  accounts: Array<{ address: Address; data: Uint8Array; owner?: Address }>,
+  accounts: Array<{ address: Address; data: Uint8Array; owner?: Address; lamports?: bigint }>,
 ): { getAccountInfo: (addr: Address) => { send: () => Promise<unknown> } } {
   const toBase64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
   return {
@@ -194,7 +194,7 @@ export function fakeRpc(
             value: {
               data: [toBase64(hit.data), "base64"],
               executable: false,
-              lamports: 1_000_000n,
+              lamports: hit.lamports ?? 1_000_000n,
               owner: hit.owner ?? "HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK",
               rentEpoch: 0n,
               space: BigInt(hit.data.length),

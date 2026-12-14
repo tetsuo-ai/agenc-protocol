@@ -22,7 +22,7 @@ import {
   type Address,
 } from "@solana/kit";
 import {
-  money, facade,
+  money, facade, getDisputeBondSize,
   findCreatorCompletionBondPda,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
@@ -89,22 +89,65 @@ function tokenReader(ctx: MarketplaceToolContext, key: string | undefined, tool:
   }
   const read = facade.accountSnapshotReader(rpc);
   const cache = new Map<Address,ReturnType<typeof read>>();
-  return {mint: address(key), readAccount(account: Address) {
+  const minimum = (bytes: number) => {
+    const rent = rpc as typeof rpc & {
+      getMinimumBalanceForRentExemption?(size: bigint): { send(): Promise<bigint> };
+    };
+    if (typeof rent.getMinimumBalanceForRentExemption !== "function")
+      throw new MarketplaceToolError("UNSUPPORTED_TOKEN_PRICING", "Live SOL rent is required for this quote", tool);
+    return rent.getMinimumBalanceForRentExemption(BigInt(bytes)).send();
+  };
+  return {mint: address(key), minimum, tool, readAccount(account: Address) {
     if (!cache.has(account)) cache.set(account, read(account));
     return cache.get(account)!;
   }};
 }
 
-async function taskQuote(token: ReturnType<typeof tokenReader>, task: string, withLedger: boolean) {
+async function hireTokenQuote(token: ReturnType<typeof tokenReader>, price: bigint, task: Address) {
+  if (!token) return { priceValue: money(price) };
+  const rent = await facade.tokenCustodyRent(token.readAccount, token.minimum, task, token.mint);
+  return { priceValue: money(price, token.mint, await facade.readRewardDecimals(token.readAccount,token.mint)),
+    ledgerRent: money(rent.ledger), vaultRent: money(rent.vault) };
+}
+
+async function taskQuote(token: ReturnType<typeof tokenReader>, task: string, withLedger: boolean, worker?: string) {
   if (!token) return {};
   const read = token.readAccount;
   const current = facade.decodeTaskAccount(await read(address(task)));
   if (current.kind !== "task" || current.task.rewardMint.__option !== "Some" || current.task.rewardMint.value !== token.mint) {
     throw new Error("Task mint differs from the requested mint");
   }
-  if (!withLedger) return {reward: money(current.task.rewardAmount, token.mint, await facade.readRewardDecimals(read,token.mint))};
+  if (!withLedger) {
+    const reward = money(current.task.rewardAmount, token.mint, await facade.readRewardDecimals(read,token.mint));
+    if (["prepare_cancel_task", "prepare_reject_and_freeze", "prepare_reject_task_result",
+         "prepare_expire_reject_frozen"].includes(token.tool)) {
+      const records = await facade.missingRecordCost(read, token.minimum, {
+        creator: current.task.creator, ...(worker && { workerAgent: address(worker) }), verifyRecords: true,
+      });
+      return { reward, creatorRecordRent: money(records.creatorRecord!.lamports),
+        ...(records.workerRecord && { workerRecordRent: money(records.workerRecord.lamports) }) };
+    }
+    return { reward };
+  }
   const terms = await facade.readTaskTokenTerms(read,address(task),current.task);
-  return {reward:terms.reward, deposit:money(terms.deposit,terms.mint,terms.decimals), bond:money(terms.bond,terms.mint,terms.decimals)};
+  const quote = {
+    reward: terms.reward, deposit: money(terms.deposit, terms.mint, terms.decimals),
+    bond: money(terms.bond, terms.mint, terms.decimals),
+  };
+  if (token.tool === "prepare_dispute_rejection") {
+    const bond = await facade.findRejectionDisputeBondPda(address(task));
+    return { ...quote, bondRent: money(await facade.initializationRent(await read(bond), getDisputeBondSize(), token.minimum)) };
+  }
+  if (!worker) return quote;
+  if (token.tool === "prepare_claim") {
+    const rent = await facade.tokenClaimRent(read, token.minimum, terms, address(task), address(worker),
+      current.task.constraintHash.some(byte => byte !== 0));
+    return { ...quote, claimRent: money(rent.claimRent), submissionRent: money(rent.submissionRent),
+      workerRecordRent: money(rent.recordRent), ledgerGrowth: money(rent.ledgerGrowth) };
+  }
+  const slot = terms.deposits.indexOf(address(worker));
+  return { ...quote, deposit: money(slot < 0 ? 0n : terms.deposit, terms.mint, terms.decimals),
+    ledgerReservation: money(terms.depositRent[slot] ?? 0n) };
 }
 
 const MAX_FEE_BPS = 2_000;
@@ -373,7 +416,9 @@ const prepareCreateServiceListing = defineTool<
       operator: args.operator ? (args.operator as Address) : null,
       operatorFeeBps: args.operatorFeeBps ?? 0,
     });
-    const quote = {priceValue: money(price, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint))};
+    const quote = { priceValue: money(price, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint)),
+      ...(rewardToken && { providerAtaRent: money(await facade.rewardAtaRent(rewardToken.readAccount,
+        rewardToken.minimum, address(args.authority), rewardToken.mint)) }) };
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -553,7 +598,7 @@ const prepareHire = defineTool<PrepareHireArgs, UnsignedInstructionView>({
     if (args.referrerFeeBps !== undefined)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await facade.hireFromListing(input);
-    const quote = {priceValue: money(expectedPrice, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint))};
+    const quote = await hireTokenQuote(rewardToken, expectedPrice, ix.accounts[0].address);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -712,7 +757,7 @@ const prepareHireHumanless = defineTool<
     if (args.referrerFeeBps !== undefined)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await facade.hireFromListingHumanless(input);
-    const quote = {priceValue: money(expectedPrice, rewardToken?.mint, rewardToken && await facade.readRewardDecimals(rewardToken.readAccount,rewardToken.mint))};
+    const quote = await hireTokenQuote(rewardToken, expectedPrice, ix.accounts[0].address);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -874,7 +919,7 @@ const prepareClaim = defineTool<PrepareClaimArgs, UnsignedInstructionView>({
           }
         : {}),
     });
-    const quote = await taskQuote(rewardToken,args.task,true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -948,7 +993,7 @@ const prepareSubmit = defineTool<PrepareSubmitArgs, UnsignedInstructionView>({
       proofHash: hex32(args.proofHash, "proofHash", "prepare_submit"),
       resultData,
     });
-    const quote = await taskQuote(rewardToken,args.task,true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -1061,7 +1106,7 @@ const prepareReject = defineTool<PrepareRejectArgs, UnsignedInstructionView>({
         "prepare_reject_task_result",
       ),
     });
-    const quote = await taskQuote(rewardToken,args.task,false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -1106,7 +1151,7 @@ const prepareRejectAndFreeze = defineTool<
       creator: createNoopSigner(args.creator as Address),
       rejectionHash: hex32(args.rejectionHash, "rejectionHash", "prepare_reject_and_freeze"),
     });
-    const quote = await taskQuote(rewardToken,args.task,false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -1220,7 +1265,7 @@ const prepareExpireRejectFrozen = defineTool<
       ...(args.operator ? { operator: args.operator as Address } : {}),
       ...(args.referrer ? { referrer: args.referrer as Address } : {}),
     });
-    const quote = await taskQuote(rewardToken,args.task,false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });
@@ -1272,7 +1317,7 @@ const prepareReleaseClaim = defineTool<
       authority: createNoopSigner(args.workerAuthority as Address),
       ...(args.autoTask === true ? { taskValidationConfig: null } : {}),
     });
-    const quote = await taskQuote(rewardToken,args.task,true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return {...projectInstruction(ix as unknown as BuiltInstructionLike), ...quote};
   },
 });

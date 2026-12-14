@@ -1108,21 +1108,88 @@ function tokenReader(ctx, key, tool) {
   }
   const read = import_marketplace_sdk3.facade.accountSnapshotReader(rpc);
   const cache = /* @__PURE__ */ new Map();
-  return { mint: (0, import_kit2.address)(key), readAccount(account) {
+  const minimum = (bytes) => {
+    const rent = rpc;
+    if (typeof rent.getMinimumBalanceForRentExemption !== "function")
+      throw new MarketplaceToolError("UNSUPPORTED_TOKEN_PRICING", "Live SOL rent is required for this quote", tool);
+    return rent.getMinimumBalanceForRentExemption(BigInt(bytes)).send();
+  };
+  return { mint: (0, import_kit2.address)(key), minimum, tool, readAccount(account) {
     if (!cache.has(account)) cache.set(account, read(account));
     return cache.get(account);
   } };
 }
-async function taskQuote(token, task, withLedger) {
+async function hireTokenQuote(token, price, task) {
+  if (!token) return { priceValue: (0, import_marketplace_sdk3.money)(price) };
+  const rent = await import_marketplace_sdk3.facade.tokenCustodyRent(token.readAccount, token.minimum, task, token.mint);
+  return {
+    priceValue: (0, import_marketplace_sdk3.money)(price, token.mint, await import_marketplace_sdk3.facade.readRewardDecimals(token.readAccount, token.mint)),
+    ledgerRent: (0, import_marketplace_sdk3.money)(rent.ledger),
+    vaultRent: (0, import_marketplace_sdk3.money)(rent.vault)
+  };
+}
+async function taskQuote(token, task, withLedger, worker) {
   if (!token) return {};
   const read = token.readAccount;
   const current = import_marketplace_sdk3.facade.decodeTaskAccount(await read((0, import_kit2.address)(task)));
   if (current.kind !== "task" || current.task.rewardMint.__option !== "Some" || current.task.rewardMint.value !== token.mint) {
     throw new Error("Task mint differs from the requested mint");
   }
-  if (!withLedger) return { reward: (0, import_marketplace_sdk3.money)(current.task.rewardAmount, token.mint, await import_marketplace_sdk3.facade.readRewardDecimals(read, token.mint)) };
+  if (!withLedger) {
+    const reward = (0, import_marketplace_sdk3.money)(current.task.rewardAmount, token.mint, await import_marketplace_sdk3.facade.readRewardDecimals(read, token.mint));
+    if ([
+      "prepare_cancel_task",
+      "prepare_reject_and_freeze",
+      "prepare_reject_task_result",
+      "prepare_expire_reject_frozen"
+    ].includes(token.tool)) {
+      const records = await import_marketplace_sdk3.facade.missingRecordCost(read, token.minimum, {
+        creator: current.task.creator,
+        ...worker && { workerAgent: (0, import_kit2.address)(worker) },
+        verifyRecords: true
+      });
+      return {
+        reward,
+        creatorRecordRent: (0, import_marketplace_sdk3.money)(records.creatorRecord.lamports),
+        ...records.workerRecord && { workerRecordRent: (0, import_marketplace_sdk3.money)(records.workerRecord.lamports) }
+      };
+    }
+    return { reward };
+  }
   const terms = await import_marketplace_sdk3.facade.readTaskTokenTerms(read, (0, import_kit2.address)(task), current.task);
-  return { reward: terms.reward, deposit: (0, import_marketplace_sdk3.money)(terms.deposit, terms.mint, terms.decimals), bond: (0, import_marketplace_sdk3.money)(terms.bond, terms.mint, terms.decimals) };
+  const quote = {
+    reward: terms.reward,
+    deposit: (0, import_marketplace_sdk3.money)(terms.deposit, terms.mint, terms.decimals),
+    bond: (0, import_marketplace_sdk3.money)(terms.bond, terms.mint, terms.decimals)
+  };
+  if (token.tool === "prepare_dispute_rejection") {
+    const bond = await import_marketplace_sdk3.facade.findRejectionDisputeBondPda((0, import_kit2.address)(task));
+    return { ...quote, bondRent: (0, import_marketplace_sdk3.money)(await import_marketplace_sdk3.facade.initializationRent(await read(bond), (0, import_marketplace_sdk3.getDisputeBondSize)(), token.minimum)) };
+  }
+  if (!worker) return quote;
+  if (token.tool === "prepare_claim") {
+    const rent = await import_marketplace_sdk3.facade.tokenClaimRent(
+      read,
+      token.minimum,
+      terms,
+      (0, import_kit2.address)(task),
+      (0, import_kit2.address)(worker),
+      current.task.constraintHash.some((byte) => byte !== 0)
+    );
+    return {
+      ...quote,
+      claimRent: (0, import_marketplace_sdk3.money)(rent.claimRent),
+      submissionRent: (0, import_marketplace_sdk3.money)(rent.submissionRent),
+      workerRecordRent: (0, import_marketplace_sdk3.money)(rent.recordRent),
+      ledgerGrowth: (0, import_marketplace_sdk3.money)(rent.ledgerGrowth)
+    };
+  }
+  const slot = terms.deposits.indexOf((0, import_kit2.address)(worker));
+  return {
+    ...quote,
+    deposit: (0, import_marketplace_sdk3.money)(slot < 0 ? 0n : terms.deposit, terms.mint, terms.decimals),
+    ledgerReservation: (0, import_marketplace_sdk3.money)(terms.depositRent[slot] ?? 0n)
+  };
 }
 var MAX_FEE_BPS = 2e3;
 var MAX_U16 = 65535;
@@ -1335,7 +1402,15 @@ var prepareCreateServiceListing = defineTool({
       operator: args.operator ? args.operator : null,
       operatorFeeBps: args.operatorFeeBps ?? 0
     });
-    const quote = { priceValue: (0, import_marketplace_sdk3.money)(price, rewardToken?.mint, rewardToken && await import_marketplace_sdk3.facade.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)) };
+    const quote = {
+      priceValue: (0, import_marketplace_sdk3.money)(price, rewardToken?.mint, rewardToken && await import_marketplace_sdk3.facade.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)),
+      ...rewardToken && { providerAtaRent: (0, import_marketplace_sdk3.money)(await import_marketplace_sdk3.facade.rewardAtaRent(
+        rewardToken.readAccount,
+        rewardToken.minimum,
+        (0, import_kit2.address)(args.authority),
+        rewardToken.mint
+      )) }
+    };
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1470,7 +1545,7 @@ var prepareHire = defineTool({
     if (args.referrerFeeBps !== void 0)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await import_marketplace_sdk3.facade.hireFromListing(input);
-    const quote = { priceValue: (0, import_marketplace_sdk3.money)(expectedPrice, rewardToken?.mint, rewardToken && await import_marketplace_sdk3.facade.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)) };
+    const quote = await hireTokenQuote(rewardToken, expectedPrice, ix.accounts[0].address);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1589,7 +1664,7 @@ var prepareHireHumanless = defineTool({
     if (args.referrerFeeBps !== void 0)
       input.referrerFeeBps = args.referrerFeeBps;
     const ix = await import_marketplace_sdk3.facade.hireFromListingHumanless(input);
-    const quote = { priceValue: (0, import_marketplace_sdk3.money)(expectedPrice, rewardToken?.mint, rewardToken && await import_marketplace_sdk3.facade.readRewardDecimals(rewardToken.readAccount, rewardToken.mint)) };
+    const quote = await hireTokenQuote(rewardToken, expectedPrice, ix.accounts[0].address);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1694,7 +1769,7 @@ var prepareClaim = defineTool({
         )
       } : {}
     });
-    const quote = await taskQuote(rewardToken, args.task, true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1742,7 +1817,7 @@ var prepareSubmit = defineTool({
       proofHash: hex322(args.proofHash, "proofHash", "prepare_submit"),
       resultData
     });
-    const quote = await taskQuote(rewardToken, args.task, true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1823,7 +1898,7 @@ var prepareReject = defineTool({
         "prepare_reject_task_result"
       )
     });
-    const quote = await taskQuote(rewardToken, args.task, false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1851,7 +1926,7 @@ var prepareRejectAndFreeze = defineTool({
       creator: (0, import_kit2.createNoopSigner)(args.creator),
       rejectionHash: hex322(args.rejectionHash, "rejectionHash", "prepare_reject_and_freeze")
     });
-    const quote = await taskQuote(rewardToken, args.task, false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1922,7 +1997,7 @@ var prepareExpireRejectFrozen = defineTool({
       ...args.operator ? { operator: args.operator } : {},
       ...args.referrer ? { referrer: args.referrer } : {}
     });
-    const quote = await taskQuote(rewardToken, args.task, false);
+    const quote = await taskQuote(rewardToken, args.task, false, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });
@@ -1956,7 +2031,7 @@ var prepareReleaseClaim = defineTool({
       authority: (0, import_kit2.createNoopSigner)(args.workerAuthority),
       ...args.autoTask === true ? { taskValidationConfig: null } : {}
     });
-    const quote = await taskQuote(rewardToken, args.task, true);
+    const quote = await taskQuote(rewardToken, args.task, true, args.worker);
     return { ...projectInstruction(ix), ...quote };
   }
 });

@@ -229,6 +229,17 @@ export interface UnsignedInstructionView {
   reward?: Money;
   deposit?: Money;
   bond?: Money;
+  /** Separate SOL amounts. A reservation can remain deferred with a credit. */
+  ledgerGrowth?: Money;
+  ledgerReservation?: Money;
+  ledgerRent?: Money;
+  vaultRent?: Money;
+  providerAtaRent?: Money;
+  claimRent?: Money;
+  submissionRent?: Money;
+  creatorRecordRent?: Money;
+  workerRecordRent?: Money;
+  bondRent?: Money;
   /** The agenc-coordination program this instruction targets. */
   programAddress: string;
   /** Ordered account metas. */

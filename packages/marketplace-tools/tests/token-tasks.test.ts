@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { address, getAddressEncoder } from "@solana/kit";
 import {
-  facade,
+  facade, findWorkerStatsPda,
   USDC_MINT,
   CLASSIC_TOKEN_PROGRAM,
   ASSOCIATED_TOKEN_PROGRAM,
@@ -29,7 +29,7 @@ const hex = "07".repeat(32);
 const task = encodeTask({ rewardMint: mint, reward: 1000000n });
 const listing = encodeListing({ priceMint: mint, price: 2500000n });
 const encode = getAddressEncoder();
-async function context(enabled = true): Promise<MarketplaceToolContext> {
+async function context(enabled = true, growth = false, provider = false): Promise<MarketplaceToolContext> {
   const [entry, bump] = await facade.findRewardMintPda(mint);
   const [ledger] = await facade.findTokenLedgerPda(task.address);
   const mintBytes = Buffer.alloc(82);
@@ -52,7 +52,7 @@ async function context(enabled = true): Promise<MarketplaceToolContext> {
   [1000000n, 300000n, 600000n].forEach((n, i) =>
     terms.writeBigUInt64LE(n, 42 + i * 8),
   );
-  const snapshot = Buffer.alloc(733);
+  const snapshot = Buffer.alloc(861);
   snapshot.set([
     156,
     247,
@@ -68,15 +68,26 @@ async function context(enabled = true): Promise<MarketplaceToolContext> {
   ]);
   snapshot.writeBigUInt64LE(300000n, 104);
   snapshot.writeBigUInt64LE(600000n, 112);
+  const ata = Buffer.alloc(165);
+  ata.set(encode.encode(mint));
+  ata.set(encode.encode(A_AUTHORITY), 32);
+  ata[108] = 1;
+  ata.writeBigUInt64LE(2500000n, 64);
+  const system = address("11111111111111111111111111111111");
+  if (growth) snapshot.writeUInt32LE(2, 281);
   return {
     read: fakeTransport([task, listing]),
-    rpc: fakeRpc([
+    rpc: { getMinimumBalanceForRentExemption: (size:bigint) => ({send:async () => (size+128n)*6960n}),
+      ...fakeRpc([
+      { address: await facade.rewardAta(A_AUTHORITY, mint), data: provider ? Buffer.alloc(0) : ata,
+        owner: provider ? system : address(CLASSIC_TOKEN_PROGRAM) },
+      { address: (await findWorkerStatsPda({worker:A_PROVIDER}))[0], data:Buffer.alloc(0), owner:system },
       listing,
       task,
       { address: entry, data: terms },
-      { address: ledger, data: snapshot },
+      { address: ledger, data: snapshot, lamports: 7217520n - 123456n },
       { address: mint, owner: address(CLASSIC_TOKEN_PROGRAM), data: mintBytes },
-    ]) as never,
+    ]) } as never,
   };
 }
 it("projects minted rewards and applies a threshold only within its denomination", async () => {
@@ -129,13 +140,16 @@ it("checks governance and supplies the provider ATA on a new listing", async () 
     args,
     await context(),
   )) as UnsignedInstructionView;
+  expect(await tool.handler(args, await context(true, false, true))).toMatchObject({
+    providerAtaRent:{mint:"SOL",amount:"1039280"}, signatures:[],
+  });
   expect(ix.accounts.slice(-4).map((a) => a.address)).toEqual([
     mint,
     await facade.rewardAta(A_AUTHORITY, mint),
     CLASSIC_TOKEN_PROGRAM,
     ASSOCIATED_TOKEN_PROGRAM,
   ]);
-  expect(ix).toMatchObject({ priceValue: { display: "2.5 USDC" } });
+  expect(ix).toMatchObject({ priceValue: { display: "2.5 USDC" }, signatures: [] });
 });
 for (const name of ["prepare_hire", "prepare_hire_humanless"])
   it(name + " binds the price, currency and canonical buyer ATA", async () => {
@@ -158,15 +172,16 @@ for (const name of ["prepare_hire", "prepare_hire_humanless"])
       tool.handler({ ...args, expectedPrice: "1000000" }, ctx),
     ).rejects.toThrow(/price changed/);
     const ix = (await tool.handler(args, ctx)) as UnsignedInstructionView;
+    expect(ix).toMatchObject({ ledgerRent:{amount:"6883440"}, vaultRent:{amount:"2039280"} });
     expect(ix.accounts.slice(-7, -3).map((a) => a.address)).toEqual([
       (await facade.findRewardMintPda(mint))[0],
       (await facade.findTokenLedgerPda(address(ix.accounts[0]!.address)))[0],
       mint,
       await facade.rewardAta(A_AUTHORITY, mint),
     ]);
-    expect(ix).toMatchObject({ priceValue: { display: "2.5 USDC" } });
+    expect(ix).toMatchObject({ priceValue: { display: "2.5 USDC" }, signatures: [] });
   });
-it("uses the immutable claim deposit after delisting and keeps the dependency last", async () => {
+it.each([false,true])("quotes the immutable claim and keeps the dependency last with growth %s", async (growth) => {
   const ix = (await getTool("prepare_claim")!.handler(
     {
       task: A_TASK_PDA,
@@ -176,7 +191,7 @@ it("uses the immutable claim deposit after delisting and keeps the dependency la
       rewardMint: mint,
       parentTask: A_CREATOR,
     },
-    await context(false),
+    await context(false, growth),
   )) as UnsignedInstructionView;
   expect(ix.accounts.slice(-3).map((a) => a.address)).toEqual([
     await facade.rewardAta(A_AUTHORITY, mint),
@@ -187,5 +202,24 @@ it("uses the immutable claim deposit after delisting and keeps the dependency la
     reward: { display: "1 USDC" },
     deposit: { display: "0.3 USDC" },
     bond: { display: "0.6 USDC" },
+    ledgerGrowth: { mint: "SOL", amount: growth ? "123456" : "0" },
+    workerRecordRent: { mint:"SOL", amount:"733040" },
+    claimRent: { mint:"SOL", amount:"2303760" },
+    signatures: [],
   });
+});
+
+it("quotes both records for a token freeze and only the creator for cancel", async () => {
+  const args = {task:A_TASK_PDA, rewardMint:mint};
+  const ctx = await context(false);
+  const freeze = await getTool("prepare_reject_and_freeze")!.handler({
+    ...args, worker:A_PROVIDER, creator:A_CREATOR, rejectionHash:hex,
+  }, ctx);
+  expect(freeze).toMatchObject({
+    creatorRecordRent: { mint:"SOL", amount:"1788720" },
+    workerRecordRent: { mint:"SOL", amount:"733040" }, signatures:[],
+  });
+  const cancel = await getTool("prepare_cancel_task")!.handler({...args, authority:A_CREATOR}, ctx);
+  expect(cancel).toMatchObject({ creatorRecordRent:{ mint:"SOL", amount:"1788720" }, signatures:[] });
+  expect(cancel).not.toHaveProperty("workerRecordRent");
 });
