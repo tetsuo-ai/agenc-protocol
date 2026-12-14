@@ -228,8 +228,11 @@ export async function withRewardAccounts<T extends Wire>(
   const required = (name: string) => requiredAddress(get(name), name);
   const authority = names.includes("authority") ? required("authority") : undefined;
   const task = names.includes("task") ? required("task") : undefined;
-  if (names.includes("escrow") && kind !== "close_task" && kind !== "apply_dispute_slash")
-    required("escrow");
+  const escrow = task ? (await findEscrowPda({ task }))[0] : undefined;
+  // Close and slash fill their optional escrow slot in the named layout below.
+  if (names.includes("escrow") && kind !== "close_task" && kind !== "apply_dispute_slash" &&
+      required("escrow") !== escrow)
+    throw new Error("Unexpected token account for escrow");
   const hiring =
     kind === "hire_from_listing" || kind === "hire_from_listing_humanless";
   let buyer = get("creator");
@@ -300,7 +303,6 @@ export async function withRewardAccounts<T extends Wire>(
         read, requiredAddress(buyer, "creator"), mint, amount, "reward", entry.decimals,
       );
   }
-  const escrow = task ? (await findEscrowPda({ task }))[0] : undefined;
   // A missing worker slot must never redirect payment to the caller.
   const workerRole = ["workerAuthority", "workerWallet", "rentRecipient"].find(
     (role) => names.includes(role),
