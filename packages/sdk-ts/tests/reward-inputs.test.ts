@@ -32,12 +32,12 @@ const update = {
   operator: null, operatorFeeBps: null,
 };
 
-function payments(balance = price) {
+function payments(balance = price, listingPrice = price) {
   const source = allowed(mint, true, creator.address, balance);
   const data = getServiceListingEncoder().encode({
     providerAgent, authority: authority.address, listingId: bytes(8), name: bytes(9),
     category: bytes(10), tags: new Uint8Array(64), specHash: hire.listingSpecHash, specUri: "spec",
-    price, priceMint: mint, requiredCapabilities: 1n, defaultDeadlineSecs: 3600n,
+    price: listingPrice, priceMint: mint, requiredCapabilities: 1n, defaultDeadlineSecs: 3600n,
     operator: key(11), operatorFeeBps: 0, state: ListingState.Active, maxOpenJobs: 1,
     openJobs: 0, totalHires: 0n, totalRating: 0n, ratingCount: 0, version: 1n,
     createdAt: 0n, updatedAt: 0n, bump: 254, reserved: bytes(0),
@@ -100,3 +100,58 @@ it("binds a withdrawal to the ledger, escrow and writable recipient", async () =
   ]);
   expect(ix.accounts[4].role).toBe(AccountRole.WRITABLE);
 });
+
+it("requires bigint above the safe integer range for a token reward", async () => {
+  const exact = 9_007_199_254_740_993n;
+  const rewardToken = allowed(mint, true, creator.address, exact);
+  const request = {
+    creator, taskId: bytes(20), requiredCapabilities: 1n, description: new Uint8Array(64).fill(1),
+    deadline: 3600n, minReputation: 0, reviewWindowSecs: 3600n, rewardToken,
+  };
+  const ix = await facade.createTaskHumanless({ ...request, rewardAmount: exact });
+  const { getCreateTaskHumanlessInstructionDataDecoder } = await import("../src/index.js");
+  expect(getCreateTaskHumanlessInstructionDataDecoder().decode(ix.data).rewardAmount).toBe(exact);
+  await expect(facade.createTaskHumanless({ ...request, rewardAmount: Number(exact) }))
+    .rejects.toThrow(/safe integer|bigint|base units/i);
+});
+
+it("requires an exact token price on a listing update", async () => {
+  const rewardToken = payments();
+  const exact = 9_007_199_254_740_993n;
+  await expect(facade.updateServiceListing({ ...update, rewardToken, price: exact })).resolves.toBeDefined();
+  await expect(facade.updateServiceListing({ ...update, rewardToken, price: Number(exact) }))
+    .rejects.toThrow(/safe integer|bigint|base units/i);
+});
+
+it.each(["create", "dependent", "listing", "update Some", "hire", "wallet hire"])(
+  "rejects an unsafe token amount before account reads for %s", async (operation) => {
+    const units = Number.MAX_SAFE_INTEGER + 1;
+    const rewardToken = payments(BigInt(units), BigInt(units));
+    const task = {
+      creator, authority: creator, creatorAgent: key(16), taskId: bytes(20), requiredCapabilities: 1n,
+      description: new Uint8Array(64).fill(1), rewardAmount: units, deadline: 3600n, minReputation: 0,
+      maxWorkers: 1, taskType: 0, constraintHash: null, rewardMintArg: mint, rewardToken,
+    };
+    const build = () => {
+      switch (operation) {
+        case "create": return facade.createTask(task);
+        case "dependent": return facade.createDependentTask({ ...task, parentTask: key(18), dependencyType: 1 });
+        case "listing": return facade.createServiceListing({
+          providerAgent, authority, listingId: bytes(9), name: "Editing", category: "translation",
+          tags: ["notes"], specHash: bytes(7), specUri: "spec", price: units, priceMint: mint,
+          requiredCapabilities: 1n, defaultDeadlineSecs: 3600n, maxOpenJobs: 1,
+          operator: null, operatorFeeBps: 0, rewardToken,
+        });
+        case "update Some": return facade.updateServiceListing({
+          ...update, rewardToken, price: { __option: "Some", value: units },
+        });
+        case "hire": return facade.hireFromListing({
+          ...hire, creatorAgent: key(12), authority: creator, expectedPrice: units, rewardToken,
+        });
+        default: return facade.hireFromListingHumanless({ ...hire, expectedPrice: units, rewardToken });
+      }
+    };
+    await expect(build()).rejects.toThrow(/safe integer|bigint|base units/i);
+    expect(rewardToken.readAccount).not.toHaveBeenCalled();
+  },
+);
