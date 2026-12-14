@@ -281,3 +281,13 @@ it("prices only a missing allocation and rejects invalid records and token accou
   for (const funded of [rent-1n,rent,rent+1n])
     expect(await tokenLedgerGrowth({ledgerSize:909,claimLedgerSize:957,ledgerLamports:funded},minimum)).toBe(funded < rent ? 1n : 0n);
 });
+
+it("accepts only scalar base units when formatting a JSON reward", () => {
+  const values: unknown[] = JSON.parse('[["1000001"], [1000001], [["1000001"]], {}, true, null]');
+  for (const units of values) {
+    expect(() => money(units as string, USDC_MINT)).toThrow(RangeError);
+  }
+  for (const units of [1_000_001, 1_000_001n, "1000001"]) {
+    expect(money(units, USDC_MINT).display).toBe("1.000001 USDC");
+  }
+});
