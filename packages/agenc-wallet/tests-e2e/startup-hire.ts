@@ -35,11 +35,11 @@ export async function startupHire() {
   const stamp = Buffer.from(config.data);
   stamp.writeUInt16LE(9, SURFACE_REVISION_OFFSET);
   put(protocol, stamp, market.programAddress);
-  function setTreasury(next: Address) {
+  function setTreasury(next: Address, protocolFeeBps = 100) {
     const current = svm.getAccount(protocol);
     if (!current.exists) throw Error("Missing protocol");
     put(protocol, getProtocolConfigEncoder().encode({
-      ...getProtocolConfigDecoder().decode(current.data), treasury: next,
+      ...getProtocolConfigDecoder().decode(current.data), treasury: next, protocolFeeBps,
     }), market.programAddress);
   }
   const table = (await generateKeyPairSigner()).address;
@@ -61,13 +61,16 @@ export async function startupHire() {
   put(entry, getRewardMintEncoder().encode({
     mint: USDC, bump, decimals: 6, enabled: true, minReward: 1_000_000n, minDeposit: 300_000n, minBond: 600_000n,
   }), market.programAddress);
-  for (const owner of [buyer.address, worker.address, treasury, operator]) {
+  async function setBalance(owner: Address, units: bigint) {
     const data = Buffer.alloc(165);
     data.set(getAddressEncoder().encode(USDC));
     data.set(getAddressEncoder().encode(owner), 32);
-    data.writeBigUInt64LE(owner === worker.address || owner === buyer.address ? 10_000_000n : 0n, 64);
+    data.writeBigUInt64LE(units, 64);
     data[108] = 1;
     put(await ata(owner), data);
+  }
+  for (const owner of [buyer.address, worker.address, treasury, operator]) {
+    await setBalance(owner, owner === worker.address || owner === buyer.address ? 10_000_000n : 0n);
   }
   const balance = async (owner: Address) => readToken(await sandbox.chain.readRawAccount(await ata(owner)), owner);
 
@@ -78,7 +81,7 @@ export async function startupHire() {
   });
   const [providerAgent] = await findAgentPda({ agentId });
   await provider.createServiceListing({
-    authority: worker, providerAgent, listingId, name: hash(1), category: hash(2), tags: new Uint8Array(64).fill(3),
+    authority: worker, providerAgent, listingId, name: "Salt report", category: "research", tags: [],
     specHash: listingSpecHash, specUri: "agenc://job-spec/sha256/".padEnd(64, "a"),
     price: 2_000_000n, priceMint: USDC, requiredCapabilities: 1n, defaultDeadlineSecs: 3600n, maxOpenJobs: 2,
     operator, operatorFeeBps: 100, rewardToken: { mint: USDC, readAccount: sandbox.chain.readRawAccount },
@@ -101,16 +104,21 @@ export async function startupHire() {
     await market.clientFor(buyer).setTaskJobSpec({
       task, creator: buyer, moderator: moderator.address, jobSpecHash, jobSpecUri: "agenc://job-spec/sha256/x",
     });
+    await submit(sandbox.chain, task, jobSpecHash, hash(8));
+  }
+
+  async function submit(chain: Chain, task: Address, jobSpecHash: Uint8Array, proofHash: Uint8Array) {
     const work = { task, worker: providerAgent, authority: worker };
-    await provider.send([prefix(await facade.claimTaskWithJobSpec({ ...work, jobSpecHash }),
+    const client = chain.clientFor(worker);
+    await client.send([prefix(await facade.claimTaskWithJobSpec({ ...work, jobSpecHash }),
       await workerMetas("claim", task, worker.address))]);
     expect(await balance(worker.address)).toBe(9_700_000n);
-    await provider.send([prefix(await facade.submitTaskResult({
-      ...work, proofHash: hash(8), resultData: new Uint8Array(64).fill(9),
+    await client.send([prefix(await facade.submitTaskResult({
+      ...work, proofHash, resultData: new Uint8Array(64).fill(9),
     }), await workerMetas("submit", task, worker.address))]);
     expect(await balance(worker.address)).toBe(10_000_000n);
   }
 
   return { svm, table, addresses, protocol, treasury, operator, buyer, worker, task, claim, providerAgent,
-    setTable, setTreasury, balance, deliver };
+    setTable, setTreasury, balance, deliver, submit, sandbox, listing, listingSpecHash, setBalance };
 }

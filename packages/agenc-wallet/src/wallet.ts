@@ -3644,6 +3644,10 @@ export class AgencWallet {
     checkPriceLimit(BigInt(job.priceLamports), job.terms?.contest ? job.maxPriceCents : buyerPriceLimit(job), rate, job.mint);
     const { protocolFeeBps } = await readProtocolConfig(this.#chain);
     if (!isRequest(job)) {
+      // Token account rent quotes may be cached. Check the same sysvar
+      // bytes the hire will guard before accepting the owner's decision.
+      if (job.mint === USDC && (await readHireRent(this.#chain)).hex !== quote.rentTerms)
+        throw new WalletError("PRICE_CHANGED", "The account rent changed. Request a new quote.");
       const listing = await readHireableListing(this.#chain, toAddress(job.listing, "service"));
       if (listing.mint !== job.mint || listing.version.toString() !== job.expectedVersion || values.bytesToHex(listing.specHash) !== job.listingSpecHashHex)
         throw new WalletError("PRICE_CHANGED", "The service fulfilment terms changed. Request a new quote.");

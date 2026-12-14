@@ -19,6 +19,7 @@ import { reservationSigner } from "../src/child-reservations.js";
 import { sendApproval } from "../src/market.js";
 import { decisionAssertions } from "../src/money-assertions.js";
 import { wireBudget, operationFee } from "../src/priority-fee.js";
+import { ownerHire } from "./owner-hire.js";
 import { startupHire } from "./startup-hire.js";
 import { startupRpc } from "./startup-rpc.js";
 import { ata, tokenFunds, USDC } from "../src/token.js";
@@ -147,7 +148,7 @@ const expected = { ...delivery, claimGeneration: "1" };
 
 // Remove only the lookup annotations. Recompile all instructions including
 // the two budget instructions and the original number of signature slots.
-function expand(tx: Transaction, { table, addresses }: Hire) {
+function expand(tx: Transaction, { table, addresses }: Pick<Hire, "table" | "addresses">) {
   const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
   if (msg.version !== 0) throw Error("Expected a v0 approval");
   const expanded = decompileTransactionMessage(msg, { addressesByLookupTableAddress: { [table]: addresses } });
@@ -155,6 +156,29 @@ function expand(tx: Transaction, { table, addresses }: Hire) {
     ...ix, accounts: (ix.accounts ?? []).map(({ address, role }) => ({ address, role })),
   }));
   return { msg, instructions, plain: compileTransaction({ ...expanded, instructions }) };
+}
+
+function checkOwnerPackets(fixture: Hire, rpc: Rpc) {
+  const legs = ["hire", "moderate", "activate", "claim", "submit", "approve"];
+  expect(rpc.sends).toHaveLength(legs.length);
+  for (const [index, sent] of rpc.sends.entries()) {
+    const { msg, plain } = expand(sent.tx, fixture);
+    const budget = wireBudget(sent.tx)!;
+    const final = [...rpc.probes].reverse().find(p => !p.replace && Buffer.from(p.tx.messageBytes).equals(Buffer.from(sent.tx.messageBytes)));
+    expect(sent.units).toBe(sent.signedUnits);
+    if (final) expect(final.units).toBe(sent.units);
+    expect(sent.bytes).toBeLessThanOrEqual(1172);
+    expect(budget.computeUnitLimit * 100).toBeGreaterThanOrEqual(sent.units * 120);
+    expect(operationFee(sent.tx)).toBe(BigInt(sent.fee));
+    if (process.env.AGENC_USDC_CU) console.log("LEG", legs[index], JSON.stringify({
+      sha256: sent.sha256, signed: sent.bytes, uncompressed: getTransactionSize(plain),
+      signatures: msg.header.numSignerAccounts, instructions: msg.instructions.length,
+      loaded: sent.keys.length - msg.staticAccounts.length, tables: msg.addressTableLookups?.length ?? 0,
+      simulated: sent.signedUnits, clientSimulation: final?.units ?? null, executed: sent.units,
+      limit: budget.computeUnitLimit, price: Number(budget.computeUnitPrice), fee: sent.fee,
+      deltas: sent.postBalances.map((n, i) => n - sent.preBalances[i]!),
+    }));
+  }
 }
 
 async function checkFaults(fixture: Hire, rpc: Rpc, approve: () => Promise<string>) {
@@ -182,9 +206,15 @@ async function checkFaults(fixture: Hire, rpc: Rpc, approve: () => Promise<strin
   rpc.setFault();
 }
 
-async function checkWire(fixture: Hire, rpc: Rpc, account: Task) {
+type Payment = Omit<Hire, "buyer" | "claim" | "task"> & {
+  buyer: Pick<Hire["buyer"], "address">;
+  claim: Hire["buyer"]["address"];
+  task: Hire["buyer"]["address"];
+};
+
+async function checkWire(fixture: Payment, rpc: Rpc, account: Task, expectedDelivery = expected, signature?: string) {
   const { table, addresses, task, claim, buyer, treasury } = fixture;
-  const sent = rpc.sends.at(-1)!;
+  const sent = signature ? rpc.sends.find(s => s.signature === signature)! : rpc.sends.at(-1)!;
   const { msg, plain } = expand(sent.tx, fixture);
   // The memo writes the claim as base58 text, which varies in length.
   expect(sent.bytes).toBe(1051 + claim.length - 44);
@@ -203,7 +233,7 @@ async function checkWire(fixture: Hire, rpc: Rpc, account: Task) {
   expect(loaded).toContain(await ata(treasury));
   expect(msg.instructions).toHaveLength(7);
   const [submission] = await findTaskSubmissionPda({ claim });
-  for (const [i, guard] of decisionAssertions(task, account, submission, expected).entries()) {
+  for (const [i, guard] of decisionAssertions(task, account, submission, expectedDelivery).entries()) {
     const ix = msg.instructions[i + 2]!;
     expect(msg.staticAccounts[ix.programAddressIndex]).toBe(lighthouse.LIGHTHOUSE);
     expect(ix.accountIndices?.map(k => sent.keys[k])).toEqual([guard.accounts![0]!.address]);
@@ -211,10 +241,11 @@ async function checkWire(fixture: Hire, rpc: Rpc, account: Task) {
   }
   const memo = msg.instructions[5]!;
   expect(msg.staticAccounts[memo.programAddressIndex]).toBe("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
-  expect(Buffer.from(memo.data!).toString()).toBe(`agenc.review.v1 approve ${claim} 1 ${delivery.deliveryHash}`);
+  expect(Buffer.from(memo.data!).toString()).toBe(`agenc.review.v1 approve ${claim} 1 ${expectedDelivery.deliveryHash}`);
   expect(identifyAgencCoordinationInstruction(msg.instructions[6]!.data!)).toBe(AgencCoordinationInstruction.AcceptTaskResult);
 
-  const final = rpc.probes.filter(probe => !probe.replace).at(-1)!;
+  const final = rpc.probes.filter(probe => !probe.replace &&
+    Buffer.from(probe.tx.messageBytes).equals(Buffer.from(sent.tx.messageBytes))).at(-1)!;
   expect(final.tx.signatures[buyer.address]).toBeNull();
   expect(await verifySignature(await getPublicKeyFromAddress(buyer.address), sent.tx.signatures[buyer.address]!,
     final.tx.messageBytes)).toBe(true);
@@ -234,7 +265,7 @@ async function checkWire(fixture: Hire, rpc: Rpc, account: Task) {
     price: Number(budget.computeUnitPrice), fee: sent.fee };
 }
 
-async function checkPayout(fixture: Hire, chain: Chain, signature: string, fee: number) {
+async function checkPayout(fixture: Payment, chain: Chain, signature: string, fee: number, reviewed = delivery) {
   const { task, claim, buyer, worker, operator, treasury, providerAgent, balance, svm } = fixture;
   const { book, vault } = await tokenFunds(task);
   expect(await balance(buyer.address)).toBe(8_000_000n);
@@ -245,7 +276,7 @@ async function checkPayout(fixture: Hire, chain: Chain, signature: string, fee: 
   expect(svm.getAccount(book).exists).toBe(false);
   expect(await chain.reviewHistory!(task, claim)).toMatchObject({
     complete: true, entries: [{ action: "approve", signature, feeLamports: BigInt(fee),
-      intendedDelivery: delivery, appliedDelivery: delivery, paidDeliveryHash: delivery.deliveryHash }],
+      intendedDelivery: reviewed, appliedDelivery: reviewed, paidDeliveryHash: reviewed.deliveryHash }],
   });
   expect(await chain.findSettlement!(task, buyer.address)).toMatchObject({
     worker: providerAgent, mint: USDC, sellerUnits: 1_960_000n, priceLamports: 2_000_000n, feeLamports: 20_000n,
@@ -342,4 +373,33 @@ it.each(["foreground", "background", "missing", "unknown"] as const)(
       await rpc.close();
     }
   }, 20_000,
+);
+
+it.each(["configured", "missing"] as const)("runs the owner's USDC hire through %s startup and the wallet journal",
+  async mode => {
+    const fixture = await startupHire();
+    const rpc = await startupRpc(fixture.svm);
+    const setting = mode === "missing" ? undefined : { network: "localnet", address: fixture.table };
+    try {
+      await service({ mode: "foreground", rpcUrl: rpc.rpcUrl, setting }, async chain => {
+        const paid = await ownerHire(fixture, rpc, chain, mode);
+        if (!paid) {
+          expect(mode).toBe("missing");
+          return;
+        }
+        const { payment, account, signature, reviewed } = paid;
+        checkOwnerPackets(fixture, rpc);
+        const trace = await checkWire(payment, rpc, account, { ...reviewed, claimGeneration: "1" }, signature);
+        await checkPayout(payment, chain, signature, trace.fee, reviewed);
+        if (process.env.AGENC_USDC_CU) console.log("OWNER", mode, JSON.stringify({
+          ...trace, guards: 3, memo: true, journal: true, receipt: "paid",
+          workerUnitsPaid: Number(await fixture.balance(fixture.worker.address) - 10_000_000n),
+          operatorUnits: Number(await fixture.balance(fixture.operator)),
+          treasuryUnits: Number(await fixture.balance(fixture.treasury)),
+        }));
+      });
+    } finally {
+      await rpc.close();
+    }
+  }, 30_000,
 );
