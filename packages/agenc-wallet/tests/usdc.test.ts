@@ -5,7 +5,7 @@ import type { TokenInput } from "../src/client/index.js";
 import { money, approvalView } from "../src/views.js";
 import { jobIdentity } from "../src/job-terms.js";
 import { ata, checkedBatch, readToken, SPL, tokenInput } from "../src/token.js";
-import { buildJobQuote } from "../src/job-quote.js";
+import { buildJobQuote, checkPriceLimit } from "../src/job-quote.js";
 import { fractionalQuoteUsd } from "../src/job-money.js";
 import { solText } from "../src/market.js";
 import type { JobRecord } from "../src/store.js";
@@ -46,6 +46,14 @@ describe("USDC", () => {
     expect(jobIdentity({ request: "a", reward: parseUsdc("1")! }, true)).not.toBe(
       jobIdentity({ request: "a", reward: { lamports: "1000000" } }, true),
     );
+  });
+  it("enforces a one-dollar cap to the last USDC unit or lamport at both SOL rates", () => {
+    for (const [rate, solLimit] of [[100, 10_000_000n], [250, 4_000_000n]] as const) {
+      expect(() => checkPriceLimit(1_000_000n, 100, rate, USDC_MINT)).not.toThrow();
+      expect(() => checkPriceLimit(1_000_001n, 100, rate, USDC_MINT)).toThrow(/price limit/);
+      expect(() => checkPriceLimit(solLimit, 100, rate)).not.toThrow();
+      expect(() => checkPriceLimit(solLimit + 1n, 100, rate)).toThrow(/price limit/);
+    }
   });
   it("splits token price and protocol share from SOL costs", () => {
     const { approval } = buildJobQuote(
