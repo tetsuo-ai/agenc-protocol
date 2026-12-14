@@ -3,7 +3,7 @@ import { getCompiledTransactionMessageDecoder, getAddressEncoder, lamports, type
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
   AgencError, failedTokenPayment, toAgencError, facade,
-  findAgentPda, findWorkerStatsPda,
+  findAgentPda, findWorkerStatsPda, findProtocolConfigPda,
   findClaimPda,
   findTaskJobSpecPda,
   getRewardMintEncoder,
@@ -15,6 +15,8 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
+import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
+import { transactionAccounts } from "../src/work-simulation.js";
 import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
 import { parseUsdc, formatMoney } from "../src/client/format.js";
 import {
@@ -738,30 +740,36 @@ it.skipIf(!programPath).each([
 );
 
 // Use the SOL fixture to reach the lifecycle state, then replace only the
-// reward accounts. Stop at the transport before the old program can run.
+// reward accounts. Simulate, sign and execute each exit against the VM.
 it.each(["approve", "cancel", "bond", "expiry", "ruling"])(
   "signs a USDC %s with canonical payees",
   async (action) => {
-    const { getCompiledTransactionMessageDecoder, some } = await import("@solana/kit");
+    const { generateKeyPairSigner, some } = await import("@solana/kit");
     const { getTaskEncoder } = await import("@tetsuo-ai/marketplace-sdk");
     const { readAgent } = await import("../src/market.js");
     const { REVIEW_ALLOWANCE } = await import("./harness.js");
-    let metas: readonly (Address | undefined)[] = [];
+    const table = (await generateKeyPairSigner()).address;
+    let metas: Address[] = [];
+    let loadedMint = false;
     world = await startWorld({
+      rewardLookupTable: { address: table, mint: USDC },
       transport: (base) => ({
         ...base,
         async sendAndConfirm(tx, guard) {
           const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
-          if (message.staticAccounts.includes(USDC) && "instructions" in message) {
-            const current = message.instructions.find(
-              (ix) =>
-                message.staticAccounts[ix.programAddressIndex] === program &&
-                ix.accountIndices?.some((index) => message.staticAccounts[index] === USDC),
-            );
-            if (current) metas = current.accountIndices!.map((index) => message.staticAccounts[index]);
-            throw new Error("Stopped before the SOL-only fixture.");
+          const lookups = message.version === 0 ? message.addressTableLookups : undefined;
+          const keys = transactionAccounts(tx, lookups?.length
+            ? await base.resolveAddressLookupTables!(lookups.map(t => t.lookupTableAddress)) : undefined);
+          const result = await base.sendAndConfirm(tx, guard);
+          if (message.version === 0) {
+            const current = message.instructions.find(ix =>
+              keys[ix.programAddressIndex] === program && ix.accountIndices?.some(i => keys[i] === USDC));
+            if (current) {
+              metas = current.accountIndices!.map(i => keys[i]!);
+              loadedMint = !message.staticAccounts.includes(USDC);
+            }
           }
-          return base.sendAndConfirm(tx, guard);
+          return result;
         },
       }),
     });
@@ -784,14 +792,28 @@ it.each(["approve", "cancel", "bond", "expiry", "ruling"])(
     await fund(source.creator, 9_000_000n);
     await fund(provider, 90_000_000n);
     const { vault, book, escrow } = await tokenFunds(task);
+    // A distinct operator pushes the multisig ruling above the inline limit.
+    const operator = (await generateKeyPairSigner()).address;
+    if (action === "ruling") await fund(operator, 0n);
     const raw = sandbox.market.svm.getAccount(task)!;
     if (!raw.exists) throw new Error("Expected a funded task.");
     sandbox.market.svm.setAccount({
       ...raw,
-      data: getTaskEncoder().encode({ ...source, rewardMint: some(USDC) }),
+      data: getTaskEncoder().encode({
+        ...source, rewardMint: some(USDC), ...(action === "ruling" && { operator, operatorFeeBps: 100 }),
+      }),
     } as never);
-    put(book, emptyLedger(task, source.creator, 300_000n, 640_045n), program);
+    const [protocol] = await findProtocolConfigPda();
+    put(table, Buffer.from(getAddressLookupTableEncoder().encode({
+      addresses: [protocol, SYSTEM_PROGRAM_ADDRESS, SPL, USDC, treasury, await ata(treasury)],
+      authority: null, deactivationSlot: 0xffff_ffff_ffff_ffffn,
+      lastExtendedSlot: 0n, lastExtendedSlotStartIndex: 0,
+    })), ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS);
+    sandbox.market.svm.warpToSlot(2n);
+    await fund(escrow, source.rewardAmount);
+    put(book, emptyLedger(task, source.creator, 300_000n, 640_045n), program, 6_883_440n);
     await enable(false);
+    if (action === "ruling") await sandbox.disputeTurnDown({ task, providerAgent: worker });
     if (action === "expiry") sandbox.advanceClock(3 * 86400 + 1);
     const show = await wallet.getJob(job.id, true);
     expect(show.price.mint).toBe(USDC);
@@ -801,12 +823,17 @@ it.each(["approve", "cancel", "bond", "expiry", "ruling"])(
     if (action === "approve") {
       const record = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
       expect(record.quote?.bond).toMatchObject({ units: "640045", mint: USDC });
-      await confirmPayout(wallet, job.id).catch(() => null);
-    } else if (action === "cancel") await wallet.refundJob(job.id, true).catch(() => null);
+      await confirmPayout(wallet, job.id);
+    } else if (action === "cancel") await wallet.refundJob(job.id, true);
     else if (action === "ruling")
-      await sandbox.ruleOnTurnedDown({ task, providerAgent: worker, payProvider: true }).catch(() => null);
-    else if (action === "bond") await sandbox.disputeTurnDown({ task, providerAgent: worker }).catch(() => null);
+      await sandbox.ruleOnTurnedDown({ task, providerAgent: worker, payProvider: true });
+    else if (action === "bond") await sandbox.disputeTurnDown({ task, providerAgent: worker });
     else await wallet.tick();
+    if (action === "ruling") {
+      expect(loadedMint).toBe(true);
+      expect(metas).toContain(await ata(operator));
+      expect(await balance(operator)).toBe(source.rewardAmount / 100n);
+    }
     expect(metas).toContain(book);
     expect(metas).toContain(vault);
     expect(metas).toContain(SPL);

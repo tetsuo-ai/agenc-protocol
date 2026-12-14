@@ -8,6 +8,7 @@ import { getCompiledTransactionMessageDecoder, isOffCurveAddress, type Address }
 import { lighthouse } from "@tetsuo-ai/marketplace-sdk";
 import { expect } from "vitest";
 import { APPROVAL_FEE_LAMPORTS, approvalCost } from "../src/approval.js";
+import { transactionAccounts } from "../src/work-simulation.js";
 import type { Chain } from "../src/chain.js";
 import type { EarnOptions } from "../src/earn.js";
 import { startSandbox, type HouseService, type Sandbox, type StartSandboxOptions } from "../src/sandbox.js";
@@ -73,6 +74,7 @@ export async function startWorld(options: {
   mainLamports?: bigint;
   programPath?: string;
   transport?: StartSandboxOptions["transport"];
+  rewardLookupTable?: StartSandboxOptions["rewardLookupTable"];
   earn?: EarnOptions;
   /** Disable the fixture host self-test to exercise the configured probe. */
   hostReady?: boolean;
@@ -81,15 +83,20 @@ export async function startWorld(options: {
   services?: (services: MarketServices, sandbox: Sandbox) => MarketServices;
   config?: Partial<WalletConfig>;
 } = {}): Promise<World> {
-  const sandbox: Sandbox = await startSandbox({ ...(options.programPath && {programPath:options.programPath}), followWallClock: false, transport: base => {
+  const sandbox: Sandbox = await startSandbox({
+    ...(options.rewardLookupTable && { rewardLookupTable: options.rewardLookupTable }),
+    ...(options.programPath && {programPath:options.programPath}), followWallClock: false, transport: base => {
     const decorated = options.transport?.(base) ?? base;
     return { ...decorated, async sendAndConfirm(tx,guard) {
       const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+      const tables = msg.version === 0 ? msg.addressTableLookups : undefined;
+      const keys = transactionAccounts(tx, tables?.length
+        ? await base.resolveAddressLookupTables!(tables.map(t => t.lookupTableAddress)) : undefined);
       if (msg.version === 0) for (const ix of msg.instructions) {
         if (msg.staticAccounts[ix.programAddressIndex] !== lighthouse.LIGHTHOUSE) continue;
         expect.soft(ix.accountIndices).toHaveLength(1);
         for (const index of ix.accountIndices ?? []) {
-          const key = msg.staticAccounts[index]!;
+          const key = keys[index]!;
           expect.soft(index).toBeGreaterThanOrEqual(msg.header.numSignerAccounts);
           expect.soft(key).not.toBe(msg.staticAccounts[0]);
           // Absent PDAs are loaded by the runtime as empty system accounts.
