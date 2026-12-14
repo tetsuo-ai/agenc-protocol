@@ -43,6 +43,9 @@ export async function startupRpc(svm: LiteSVM) {
   const errors: unknown[] = [];
   function respond({ method, params }: Request) {
     const context = { slot: Number(svm.getClock().slot) };
+    if (method === "getBalance") return { context, value: Number(svm.getBalance(params[0] as Address) ?? 0n) };
+    if (method === "getMinimumBalanceForRentExemption")
+      return Number(svm.minimumBalanceForRentExemption(BigInt(params[0] as number)));
     if (method === "getAccountInfo") return { context, value: account(params[0] as Address) };
     if (method === "getMultipleAccounts") {
       const keys = params[0] as Address[];

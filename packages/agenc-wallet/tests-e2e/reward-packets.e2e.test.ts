@@ -62,6 +62,10 @@ function rpcFor({ svm }: LocalMarketplace, table: Address, addresses: Address[])
     const context = { slot: Number(svm.getClock().slot) };
     let result: unknown;
     if (method === "getAccountInfo") result = { context, value: account(params[0] as Address) };
+    else if (method === "getBalance")
+      result = { context, value: Number(svm.getBalance(params[0] as Address) ?? 0n) };
+    else if (method === "getMinimumBalanceForRentExemption")
+      result = Number(svm.minimumBalanceForRentExemption(BigInt(params[0] as number)));
     else if (method === "getMultipleAccounts")
       result = { context, value: (params[0] as Address[]).map(account) };
     else if (method === "getRecentPrioritizationFees") result = [];
