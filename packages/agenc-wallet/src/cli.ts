@@ -26,7 +26,9 @@ import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { isAddress } from "@solana/kit";
 import type { WalletNetwork } from "./client/types.js";
+import { USDC } from "./token.js";
 import { connectWallet } from "./client/socket-client.js";
 import { formatMoney } from "./client/format.js";
 import { PollPolicy } from "./poll-policy.js";
@@ -147,6 +149,22 @@ function ownRpcUrl(bootstrap: Bootstrap): string | undefined {
   return bootstrap.rpcUrl;
 }
 
+// The host selects the table. The SDK checks it against the current treasury
+// and the wallet's mint when a packet actually needs a lookup.
+function startupTable(network: WalletNetwork, table: Bootstrap["usdcLookupTable"]) {
+  if (table === undefined) return undefined;
+  if (
+    network === "sandbox" ||
+    !table || typeof table !== "object" || Array.isArray(table) ||
+    table.network !== network ||
+    typeof table.address !== "string" || !isAddress(table.address) ||
+    Object.keys(table).some(key => key !== "network" && key !== "address")
+  ) {
+    throw new WalletError("BAD_REQUEST", "Check the USDC lookup table address and wallet network.");
+  }
+  return { address: table.address, mint: USDC };
+}
+
 function log(line: string): void {
   process.stderr.write(`${new Date().toISOString()} ${logSafe(line)}\n`);
 }
@@ -170,6 +188,7 @@ interface ServeTarget {
 /** Open the wallet named by `bootstrap` and serve it on the target's socket. */
 async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<OpenService> {
   const { network, dataDir } = target;
+  const rewardLookupTable = startupTable(network, bootstrap.usdcLookupTable);
   let sandbox: Sandbox | null = null;
   const polls = new PollPolicy();
   // Off until Desktop turns it on (shared.set): a wallet service that runs alone never reads the storefront.
@@ -194,6 +213,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
         network,
         rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
         polls,
+        ...(rewardLookupTable && { rewardLookupTable }),
         ...(bootstrap.computeUnitPrice !== undefined
           ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }
           : {}),

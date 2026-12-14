@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync, watch } from "node:fs";
 import path from "node:path";
+import type { WalletNetwork } from "./client/types.js";
 import { liveRoomSelection, type LiveRoom } from "./room-selection.js";
 import { WalletError } from "./errors.js";
 import type { EarnOptions } from "./earn.js";
@@ -53,6 +54,8 @@ export interface Bootstrap {
    * could read. `--rpc-url` wins when both are given.
    */
   rpcUrl?: string;
+  /** Operator configuration for this wallet's network, supplied only at startup. */
+  usdcLookupTable?: { network: Exclude<WalletNetwork, "sandbox">; address: string };
   /** Play money given to an empty main balance in the sandbox. */
   practiceLamports?: string;
 }
