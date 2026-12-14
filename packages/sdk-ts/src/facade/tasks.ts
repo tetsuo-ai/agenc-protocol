@@ -1,3 +1,4 @@
+import { baseUnits } from "../rewardCurrency.js";
 import { withRewardAccounts, type RewardTokenInput } from "./reward-token.js";
 import {
   appendTaskCreationQuota,
@@ -205,12 +206,13 @@ export async function createTask(input: OptionalReferrer<CreateTaskAsyncInput> &
   return withRewardAccounts("create_task", input, buildCreateTask(input));
 }
 
-async function buildCreateTask(input: OptionalReferrer<CreateTaskAsyncInput> & TaskCreationQuotaInput) {
+async function buildCreateTask(input: OptionalReferrer<CreateTaskAsyncInput> & TaskCreationQuotaInput & RewardTokenInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
     "creator",
   ] as const);
+  if (stableInput.rewardToken) baseUnits(stableInput.rewardAmount);
   assertDisputeSafeWorkerLimit("createTask", stableInput.maxWorkers);
   return appendTaskCreationQuota(
     getCreateTaskInstructionAsync(
@@ -262,10 +264,11 @@ export async function createTaskHumanless(
 
 async function buildCreateTaskHumanless(
   input: OptionalReferrer<CreateTaskHumanlessAsyncInput> &
-    TaskCreationQuotaInput,
+    TaskCreationQuotaInput & RewardTokenInput,
 ) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["creator"]);
+  if (stableInput.rewardToken) baseUnits(stableInput.rewardAmount);
   return appendTaskCreationQuota(
     getCreateTaskHumanlessInstructionAsync(
       withReferrerDefaults<CreateTaskHumanlessAsyncInput>(
@@ -298,12 +301,13 @@ export async function createDependentTask(input: CreateDependentTaskAsyncInput &
   return withRewardAccounts("create_dependent_task", input, buildCreateDependentTask(input));
 }
 
-async function buildCreateDependentTask(input: CreateDependentTaskAsyncInput & TaskCreationQuotaInput) {
+async function buildCreateDependentTask(input: CreateDependentTaskAsyncInput & TaskCreationQuotaInput & RewardTokenInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
     "creator",
   ] as const);
+  if (stableInput.rewardToken) baseUnits(stableInput.rewardAmount);
   assertDisputeSafeWorkerLimit("createDependentTask", stableInput.maxWorkers);
   return appendTaskCreationQuota(
     getCreateDependentTaskInstructionAsync({

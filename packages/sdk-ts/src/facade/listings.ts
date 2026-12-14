@@ -1,3 +1,4 @@
+import { baseUnits } from "../rewardCurrency.js";
 import { withRewardAccounts, type RewardTokenInput } from "./reward-token.js";
 import {
   appendTaskCreationQuota,
@@ -140,8 +141,9 @@ export async function createServiceListing(input: CreateServiceListingInput & Re
   return withRewardAccounts("create_service_listing", input, buildCreateServiceListing(input));
 }
 
-async function buildCreateServiceListing(input: CreateServiceListingInput) {
+async function buildCreateServiceListing(input: CreateServiceListingInput & RewardTokenInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
+  if (stableInput.rewardToken) baseUnits(stableInput.price);
   const { listingId, name, category, tags, specHash, ...rest } = stableInput;
   if (typeof category === "string" && !isListingCategory(category)) {
     throw new TypeError(
@@ -211,7 +213,7 @@ export async function updateServiceListing(input: UpdateServiceListingInput & Re
   return withRewardAccounts("update_service_listing", input, buildUpdateServiceListing(input));
 }
 
-async function buildUpdateServiceListing(input: UpdateServiceListingInput) {
+async function buildUpdateServiceListing(input: UpdateServiceListingInput & RewardTokenInput) {
   const stableInput = canonicalizeFacadeInputSignerFields(input, ["authority"]);
   const specHash = snapshotOptionalFixedBytes(
     stableInput.specHash,
@@ -234,6 +236,7 @@ async function buildUpdateServiceListing(input: UpdateServiceListingInput) {
     price: snapshotOptionOrNullable(
       stableInput.price,
       "updateServiceListing: price",
+      stableInput.rewardToken ? baseUnits : undefined,
     ),
     specHash,
     specUri,
@@ -453,12 +456,13 @@ export async function hireFromListing(input: HireFromListingInput & RewardTokenI
   return withRewardAccounts("hire_from_listing", input, buildHireFromListing(input));
 }
 
-async function buildHireFromListing(input: HireFromListingInput) {
+async function buildHireFromListing(input: HireFromListingInput & RewardTokenInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "authority",
     "creator",
   ] as const);
+  if (stableInput.rewardToken) baseUnits(stableInput.expectedPrice);
   assertCreatorReviewWindow(stableInput.reviewWindowSecs, "hireFromListing");
   const {
     listingSpecHash,
@@ -556,11 +560,12 @@ export async function hireFromListingHumanless(input: HireFromListingHumanlessIn
   return withRewardAccounts("hire_from_listing_humanless", input, buildHireFromListingHumanless(input));
 }
 
-async function buildHireFromListingHumanless(input: HireFromListingHumanlessInput) {
+async function buildHireFromListingHumanless(input: HireFromListingHumanlessInput & RewardTokenInput) {
   const includeQuota = snapshotTaskQuotaSurface(input.taskQuotaSurface);
   const stableInput = canonicalizeFacadeInputSignerFields(input, [
     "creator",
   ] as const);
+  if (stableInput.rewardToken) baseUnits(stableInput.expectedPrice);
   assertCreatorReviewWindow(
     stableInput.reviewWindowSecs,
     "hireFromListingHumanless",
