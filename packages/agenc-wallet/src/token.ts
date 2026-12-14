@@ -73,7 +73,7 @@ export function checkedBatch(rows: (RawAccount | null)[], count: number) {
 /** Only an explicit null means that an address has no account. */
 export function readToken(raw: RawAccount | null, owner: Address): bigint {
   if (raw === null) return 0n;
-  if (!raw || ("executable" in raw && raw.executable) || raw.owner !== SPL || raw.data.length !== 165) throw unavailable();
+  if (!raw || raw.executable || raw.owner !== SPL || raw.data.length !== 165) throw unavailable();
   const data = Buffer.from(raw.data);
   if (!data.subarray(0, 32).equals(bytes(USDC)) || !data.subarray(32, 64).equals(bytes(owner))) throw unavailable();
   if (data[108] === 2) throw new WalletError("NOT_AVAILABLE", "This USDC account is frozen.");
@@ -85,9 +85,11 @@ export function mintTerms(raw: RawAccount | null, mint: RawAccount | null, bump:
   if (raw === null) return null;
   if (
     !raw ||
+    raw.executable ||
     raw.owner !== programAddress ||
     raw.data.length !== 67 ||
     !mint ||
+    mint.executable ||
     mint.owner !== SPL ||
     mint.data.length !== 82 ||
     mint.data[44] !== 6 ||
@@ -117,7 +119,7 @@ async function allocationAccount(chain: Chain, key: Address, raw: RawAccount | n
   if (!raw || raw.data.length) return raw;
   const info = await chain.readAccountInfo(key);
   if (!info || info.owner !== raw.owner || info.data.length || info.executable ||
-      ("executable" in raw && raw.executable)) throw unavailable();
+      raw.executable) throw unavailable();
   return { ...raw, executable: false };
 }
 
@@ -176,7 +178,7 @@ export async function outstandingCredit(chain: Pick<Chain, "readRawAccount">, ta
 }
 
 function ledgerValues(raw: RawAccount | null, task: Address, creator?: Address) {
-  if (!raw || raw.owner !== programAddress || ("executable" in raw && raw.executable)) throw unavailable();
+  if (!raw || raw.owner !== programAddress || raw.executable) throw unavailable();
   try {
     const terms = decodeBoundTokenLedger(raw.data, bytes(task), bytes(USDC), creator && bytes(creator));
     return {

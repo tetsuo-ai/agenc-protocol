@@ -336,6 +336,7 @@ describe("reading many accounts", () => {
       data: new Uint8Array(Buffer.from(addresses[100]!.slice(0, 4))),
       owner: "11111111111111111111111111111111",
       lamports: 7n,
+      executable: false,
     });
   });
 });

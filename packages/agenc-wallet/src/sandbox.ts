@@ -657,15 +657,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     clientFor: (signer) => createMarketplaceClient({ transport: sending, signer, ...(rewardLookupTable && { rewardLookupTable }) }),
     sendSigned: (transaction) => sendThroughTransport(sending, transaction, decorated),
     readAccount: async (account) => readInfo(account)?.data ?? null,
-    readRawAccount: async (account) => {
-      const info = readInfo(account);
-      return info === null ? null : { data: info.data, owner: info.owner, lamports: info.lamports };
-    },
-    readRawAccounts: async (accounts) =>
-      accounts.map((account) => {
-        const info = readInfo(account);
-        return info === null ? null : { data: info.data, owner: info.owner, lamports: info.lamports };
-      }),
+    readRawAccount: async (account) => readInfo(account),
+    readRawAccounts: async (accounts) => accounts.map(readInfo),
     readAccountInfo: async (account) => {
       const info = readInfo(account);
       return info === null

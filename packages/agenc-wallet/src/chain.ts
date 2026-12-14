@@ -63,6 +63,7 @@ export interface RawAccount {
   data: Uint8Array;
   owner: Address;
   lamports: bigint;
+  executable?: boolean;
 }
 
 export interface Chain {
@@ -572,6 +573,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           data: new Uint8Array(Buffer.from(value.data[0], "base64")),
           owner: value.owner,
           lamports: BigInt(value.lamports),
+          executable: value.executable,
         };
       });
     },
@@ -596,6 +598,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
                     data: new Uint8Array(Buffer.from(account.data[0], "base64")),
                     owner: account.owner,
                     lamports: BigInt(account.lamports),
+                    executable: account.executable,
                   },
             );
           }
