@@ -10,7 +10,7 @@ import { WalletError } from "./errors.js";
 import { disputeDeposit, readProgramAccount, readSubmission, readTask, readTurnDownOnChain, snapshotReader } from "./market.js";
 import { publishReviewBytes, type MarketServices, type PublishOptions } from "./services.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { USDC, tokenLedger } from "./token.js";
+import { USDC, tokenLedger, rentReader } from "./token.js";
 import { money } from "./views.js";
 
 /** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
@@ -136,8 +136,9 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   }
   if (!canPay && !actions.length) return { quote, resubmitBy, lastRevision, frozenDelivery };
   const [record, disputeRent, terms] = await Promise.all([
-    facade.missingRecordCost(snapshotReader(chain), size => chain.getMinimumBalanceForRentExemption(size), { creator: account.creator, workerAgent: provider }),
-    disputeDeposit(chain, task),
+    facade.missingRecordCost(mint ? rentReader(chain) : snapshotReader(chain), size => chain.getMinimumBalanceForRentExemption(size),
+      { creator: account.creator, workerAgent: provider, verifyRecords: !!mint }),
+    disputeDeposit(chain, task, !!mint),
     readProgramAccount(chain, validation, getTaskValidationConfigDiscriminatorBytes(), data => getTaskValidationConfigDecoder().decode(data)),
   ]);
   if (!terms || terms.mode !== ValidationMode.CreatorReview || terms.task !== task ||

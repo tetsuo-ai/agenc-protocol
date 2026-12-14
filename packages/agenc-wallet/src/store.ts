@@ -41,6 +41,7 @@ export interface OfferRecord {
   mint?: string;
   /** Maximum USDC claim deposit per hire shown in the approved funding quote. */
   depositUnits?: string;
+  approvedAtaRent?: string;
   /** Until live, reconciliation cannot debit the owner again for this approved offer. */
   fundingConfirmed?: true;
   terms?: import("./client/seller-terms.js").SellerTerms;

@@ -1,3 +1,4 @@
+import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { approvalFeeLimit } from "./approval.js";
 import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // Chain-facing marketplace steps for the buyer side: read a listing, resolve
@@ -40,7 +41,7 @@ import {
   getAgentRegistrationDecoder,
   getAgentRegistrationDiscriminatorBytes,
   getAgentStatsDiscriminatorBytes,
-  getAuthorityRateLimitSize,
+  getAuthorityRateLimitSize, getAuthorityRateLimitDecoder, getAuthorityRateLimitDiscriminatorBytes,
   getCreatorStatsDiscriminatorBytes,
   getCreatorStatsSize,
   getDisputeBondSize,
@@ -86,7 +87,7 @@ import {
   type TaskSubmission,
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
-import { USDC, tokenEntry, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
+import { USDC, tokenEntry, requireUsdc, rentReader, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
 import type { Chain, RawAccount } from "./chain.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
 import { WalletError } from "./errors.js";
@@ -449,8 +450,9 @@ export function purchaseDeposits(
   chain: Chain,
   buyer: Address,
   rent?: (space: number) => bigint,
+  tokenTask?: Address,
 ): Promise<JobDeposits> {
-  return jobDeposits(chain, buyer, true, rent);
+  return jobDeposits(chain, buyer, true, rent, tokenTask);
 }
 
 /**
@@ -460,8 +462,10 @@ export function purchaseDeposits(
 export function requestDeposits(
   chain: Chain,
   creator: Address,
+  rent?: (space: number) => bigint,
+  tokenTask?: Address,
 ): Promise<JobDeposits> {
-  return jobDeposits(chain, creator, false);
+  return jobDeposits(chain, creator, false, rent, tokenTask);
 }
 
 async function jobDeposits(
@@ -469,14 +473,19 @@ async function jobDeposits(
   payer: Address,
   hired: boolean,
   rent: (space: number) => bigint | Promise<bigint> = space => chain.getMinimumBalanceForRentExemption(space),
+  tokenTask?: Address,
 ): Promise<JobDeposits> {
+  const read = rentReader(chain);
+  const minimum = async (size: number) => rent(size);
+  const allocation = async (key: Address, size: number) =>
+    facade.initializationRent(await read(key), size, minimum);
   const [taskRent, escrowRent, hireRent, validationRent, jobSpecRent, approvalRent, markerRent] =
     await Promise.all([
-      rent(TASK_ACCOUNT_SPACE),
-      rent(getTaskEscrowSize()),
-      hired ? rent(getHireRecordSize()) : Promise.resolve(0n),
-      rent(getTaskValidationConfigSize()),
-      rent(TASK_JOB_SPEC_SPACE),
+      tokenTask ? allocation(tokenTask, TASK_ACCOUNT_SPACE) : rent(TASK_ACCOUNT_SPACE),
+      tokenTask ? allocation((await findEscrowPda({task: tokenTask}))[0], getTaskEscrowSize()) : rent(getTaskEscrowSize()),
+      !hired ? 0n : tokenTask ? allocation((await findHireRecordPda({task: tokenTask}))[0], getHireRecordSize()) : rent(getHireRecordSize()),
+      tokenTask ? allocation((await findTaskValidationConfigPda({task: tokenTask}))[0], getTaskValidationConfigSize()) : rent(getTaskValidationConfigSize()),
+      tokenTask ? allocation((await findTaskJobSpecPda({task: tokenTask}))[0], TASK_JOB_SPEC_SPACE) : rent(TASK_JOB_SPEC_SPACE),
       rent(getTaskModerationSize()),
       rent(getTaskMarkerSize()),
     ]);
@@ -496,23 +505,36 @@ async function jobDeposits(
   // made, and kept, on that wallet's first job of either kind.
   const [rateLimit] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: payer });
   let firstRecordRent = 0n;
-  if ((await chain.readAccountInfo(rateLimit)) === null) {
+  if (tokenTask) {
+    const rate = await read(rateLimit);
+    const space = getAuthorityRateLimitSize();
+    if (rate?.owner === AGENC_COORDINATION_PROGRAM_ADDRESS) {
+      if (rate.data.length !== space || !startsWith(Uint8Array.from(rate.data), getAuthorityRateLimitDiscriminatorBytes()) ||
+          getAuthorityRateLimitDecoder().decode(rate.data).authority !== payer || (rate.lamports ?? 0n) < await rent(space))
+        throw new WalletError("NETWORK", "The posting record could not be verified.");
+    } else {
+      firstRecordRent = await facade.initializationRent(rate, space, minimum);
+      total += firstRecordRent;
+      kept += firstRecordRent;
+    }
+  } else if ((await chain.readAccountInfo(rateLimit)) === null) {
     const once = await rent(getAuthorityRateLimitSize());
     total += once;
     kept += once;
     firstRecordRent = once;
   }
-  const cancellationRent = await creatorRecordCost(chain, payer, rent);
+  const cancellationRent = await creatorRecordCost(chain, payer, rent, !!tokenTask);
   const networkFees = jobNetworkFees(chain);
-  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
+  return { ...(tokenTask && { creationRent: [taskRent, escrowRent, hireRent, validationRent, firstRecordRent] }),
+    total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
 }
 
 /**
  * Lamports `payer` still lacks to pay for its first cancel's record on top of
  * fee headroom, or 0 when it can cancel (or has its record already).
  */
-export async function cancelShortfall(chain: Chain, payer: Address): Promise<bigint> {
-  const cost = await creatorRecordCost(chain, payer);
+export async function cancelShortfall(chain: Chain, payer: Address, token = false): Promise<bigint> {
+  const cost = await creatorRecordCost(chain, payer, undefined, token);
   if (cost === 0n) return 0n;
   const needed = cost + FEE_HEADROOM_LAMPORTS;
   const balance = await chain.getBalance(payer);
@@ -527,7 +549,9 @@ export async function cancelShortfall(chain: Chain, payer: Address): Promise<big
  */
 export async function creatorRecordCost(chain: Chain, creator: Address,
   rent: (space: number) => bigint | Promise<bigint> = space => chain.getMinimumBalanceForRentExemption(space),
+  token = false,
 ): Promise<bigint> {
+  if (token) return (await facade.missingRecordCost(rentReader(chain), async size => rent(size), {creator, verifyRecords:true})).lamports;
   const [record] = await findCreatorStatsPda({ authority: creator });
   const info = await chain.readAccountInfo(record);
   if (
@@ -601,6 +625,41 @@ function gateArgs(gate: GateAccounts): { moderator: Address; moderatorIsAttestor
     : { moderator: gate.moderator };
 }
 
+/** Only the allocations in this instruction leave the payer now. Later work keeps its separate reserve. */
+async function tokenSend(
+  chain: Chain, signer: KeyPairSigner, instructions: Instruction[], rent: () => Promise<bigint[]>,
+  options?: { assertAuthorized?: () => void; maxRetries?: number },
+) {
+  const quoted = await rent();
+  const total = quoted.reduce((sum, amount) => sum + amount, 0n);
+  const checkBalance = async (fee: bigint) => {
+    if (await chain.getBalance(signer.address) < total + fee)
+      throw new WalletError("NOT_ENOUGH_MONEY", "Add SOL for account rent and network fees.");
+  };
+  await checkBalance(chain.quoteFee ? BASE_FEE_LAMPORTS : chain.transferFeeLamports);
+  const fee = await chain.quoteFee?.(signer.address, instructions) ?? chain.transferFeeLamports;
+  const current = await rent();
+  if (fee <= 0n || current.length !== quoted.length || current.some((value, i) => value !== quoted[i]))
+    throw new WalletError("PRICE_CHANGED", "The account rent or fee changed. Review a new quote.");
+  await checkBalance(fee);
+  return chain.clientFor(signer, { expectedFee: fee }).send(instructions, options);
+}
+
+async function tokenCreationRent(chain: Chain, owner: Address, task: Address, amount: bigint, hired: boolean) {
+  await tokenEntry(chain, owner, amount);
+  const [accounts, custody] = await Promise.all([
+    jobDeposits(chain, owner, hired, undefined, task),
+    facade.tokenCustodyRent(rentReader(chain), n => chain.getMinimumBalanceForRentExemption(n), task, USDC),
+  ]);
+  return [...accounts.creationRent!, custody.ledger, custody.vault];
+}
+
+async function tokenRecordRents(chain: Chain, creator: Address, workerAgent: Address) {
+  const records = await facade.missingRecordCost(rentReader(chain), n => chain.getMinimumBalanceForRentExemption(n),
+    { creator, workerAgent, verifyRecords: true });
+  return [records.creatorRecord!.lamports, records.workerRecord!.lamports];
+}
+
 export interface HireIntent {
   mint?: string;
   listing: Address;
@@ -637,6 +696,11 @@ export async function sendHire(
     ...(gate.record !== undefined ? { listingModeration: gate.record } : {}),
   });
   const hire = intent.mint ? await ingress(ix,buyer.address,await taskAddressFor(buyer.address,intent.taskId)) : ix;
+  if (intent.mint) {
+    const task = await taskAddressFor(buyer.address, intent.taskId);
+    return (await tokenSend(chain, buyer, [...guards, hire],
+      () => tokenCreationRent(chain, buyer.address, task, intent.priceLamports, true))).signature;
+  }
   return (await chain.clientFor(buyer).send([...guards, hire])).signature;
 }
 
@@ -716,6 +780,11 @@ export async function sendRequest(
       reviewWindowSecs: intent.reviewWindowSecs,
     });
   const create = intent.mint ? await ingress(ix, creator.address, await taskAddressFor(creator.address, intent.taskId), 7) : ix;
+  if (intent.mint) {
+    const task = await taskAddressFor(creator.address, intent.taskId);
+    return (await tokenSend(chain, creator, [create],
+      () => tokenCreationRent(chain, creator.address, task, intent.rewardLamports, false))).signature;
+  }
   const result = await client.send([create]);
   return result.signature;
 }
@@ -1379,7 +1448,9 @@ export async function sendFrozenExpiry(
       ...(payees.operator !== null ? { operator: payees.operator } : {}),
       ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
     });
-  const result = await client.send([tokens ? prefix(ix,tokens.frozen,19) : ix]);
+  const result = tokens
+    ? await tokenSend(chain, sender, [prefix(ix,tokens.frozen,19)], () => tokenRecordRents(chain, account.creator, providerAgent))
+    : await client.send([ix]);
   return { signature: result.signature, paidProvider: turnDown.expiryDue === "pays_provider" };
 }
 
@@ -1399,7 +1470,9 @@ export async function disputeCost(chain: Chain, task: Address): Promise<{ lampor
   return { lamports: minimum > held ? minimum - held : 0n, guards };
 }
 
-export async function disputeDeposit(chain: Chain, task: Address): Promise<bigint> {
+export async function disputeDeposit(chain: Chain, task: Address, token = false): Promise<bigint> {
+  if (token) return facade.initializationRent(await rentReader(chain)(await facade.findRejectionDisputeBondPda(task)),
+    getDisputeBondSize(), n => chain.getMinimumBalanceForRentExemption(n));
   const [rent, account] = await Promise.all([
     chain.getMinimumBalanceForRentExemption(getDisputeBondSize()),
     facade.findRejectionDisputeBondPda(task).then(address => chain.readRawAccount(address)),
@@ -1426,6 +1499,7 @@ export async function sendDisputeTurnDown(
   evidence?: { hash: Uint8Array; uri: string },
   /** The total the person approved (the quote's bond, deposit and fee). A higher current cost is refused. */
   approvedLamports?: bigint,
+  approvedBond?: bigint,
 ): Promise<{ signature: string; bondLamports: bigint; depositLamports: bigint }> {
   await chain.assertSigningRevision?.();
   const account = await readTask(chain, task);
@@ -1453,8 +1527,10 @@ export async function sendDisputeTurnDown(
   const cost = await disputeCost(chain, task);
   const bondRent = cost.lamports;
   const mint = taskMint(account);
-  if (mint && readToken(await chain.readRawAccount(await ata(provider.address)),provider.address) < turnDown.bondLamports)
-    throw new WalletError("NOT_ENOUGH_MONEY","Add USDC to the worker balance for the dispute bond.");
+  if (mint && approvedBond !== undefined && approvedBond !== turnDown.bondLamports)
+    throw new WalletError("PRICE_CHANGED", "The USDC bond changed. Review a new quote.");
+  if (mint) requireUsdc(readToken(await chain.readRawAccount(await ata(provider.address)),provider.address),
+    turnDown.bondLamports, "bond");
   const needed = (mint ? 0n : turnDown.bondLamports) + bondRent + chain.transferFeeLamports;
   // Never more than the approved quote (0.1.24): the deposit is read again here, and the Rent it was priced at is
   // asserted in the transaction.
@@ -1477,7 +1553,15 @@ export async function sendDisputeTurnDown(
       evidenceHash: evidence?.hash ?? new Uint8Array(submission.account.proofHash),
       evidenceUri: evidence?.uri ?? "",
     });
-  const result = await client.send([...cost.guards, mint ? prefix(ix,await workerMetas("dispute",task,provider.address)) : ix], { maxRetries: 0 });
+  const result = mint ? await tokenSend(chain, provider,
+    [...cost.guards, prefix(ix,await workerMetas("dispute",task,provider.address))], async () => {
+      const current = await tokenLedger(chain,task,account.creator);
+      const rent = await disputeDeposit(chain,task,true);
+      if (current.bond !== turnDown.bondLamports || rent !== bondRent)
+        throw new WalletError("PRICE_CHANGED", "Review the updated USDC bond and SOL rent.");
+      requireUsdc(readToken(await chain.readRawAccount(await ata(provider.address)),provider.address), current.bond, "bond");
+      return [rent];
+    }, {maxRetries:0}) : await client.send([...cost.guards, ix], { maxRetries: 0 });
   return { signature: result.signature, bondLamports: turnDown.bondLamports, depositLamports: bondRent };
 }
 
@@ -1529,7 +1613,9 @@ export async function sendFrozenRuling(
       ...(payees.operator !== null ? { operator: payees.operator } : {}),
       ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
     });
-  const result = await client.send([tokens ? prefix(ix,tokens.frozen,19) : ix]);
+  const result = tokens
+    ? await tokenSend(chain, reviewer, [prefix(ix,tokens.frozen,19)], () => tokenRecordRents(chain, account.creator, providerAgent))
+    : await client.send([ix]);
   return result.signature;
 }
 
@@ -1552,7 +1638,7 @@ export async function sendCancel(
   await chain.assertSigningRevision?.();
   const account = await readTask(chain, task);
   if (account === null) throw new WalletError("NOT_FOUND", "That job no longer exists.");
-  await requireBalanceFor(
+  if (!taskMint(account)) await requireBalanceFor(
     chain,
     buyer.address,
     await creatorRecordCost(chain, buyer.address),
@@ -1568,7 +1654,8 @@ export async function sendCancel(
       authority: buyer,
       workerBondAuthority: buyer.address,
     };
-    const result = token ? await client.send([prefix(await facade.cancelTask(input),token.remaining,16)]) : await client.cancelTask(input);
+    const result = token ? await tokenSend(chain, buyer, [prefix(await facade.cancelTask(input),token.remaining,16)],
+      async () => [await creatorRecordCost(chain,buyer.address,undefined,true)]) : await client.cancelTask(input);
     return result.signature;
   }
   if (Number(account.status) === TaskStatus.InProgress && account.completions === 0) {
@@ -1588,7 +1675,8 @@ export async function sendCancel(
       workerAccounts: [{ claim, workerAgent: worker, workerAuthority: agent.authority }],
       treasury: config.treasury,
     };
-    const result = token ? await client.send([prefix(await facade.cancelTask(input),token.remaining,16)]) : await client.cancelTask(input);
+    const result = token ? await tokenSend(chain, buyer, [prefix(await facade.cancelTask(input),token.remaining,16)],
+      async () => [await creatorRecordCost(chain,buyer.address,undefined,true)]) : await client.cancelTask(input);
     return result.signature;
   }
   throw new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
@@ -1792,6 +1880,7 @@ export async function listingAddressFor(
 }
 
 export interface ListingOffer {
+  approvedAtaRent?: bigint;
   mint?: string;
   terms: import("./client/seller-terms.js").SellerTerms;
   providerAgent: Address;
@@ -1817,7 +1906,7 @@ export async function sendCreateListing(
   offer: ListingOffer,
   assertAuthorized?: () => void,
 ): Promise<string> {
-  if (offer.mint) await tokenEntry(chain, provider.address, offer.priceLamports, true);
+  const entry = offer.mint ? await tokenEntry(chain, provider.address, offer.priceLamports, true) : null;
   const input = {
     providerAgent: offer.providerAgent,
     authority: provider,
@@ -1835,17 +1924,26 @@ export async function sendCreateListing(
     operator: offer.terms.operator ? address(offer.terms.operator) : null,
     operatorFeeBps: offer.terms.operatorFeeBps,
   };
-  const client = chain.clientFor(provider);
   const options = assertAuthorized ? {assertAuthorized} : undefined;
-  if (offer.mint) {
+  if (entry) {
     // The round SDK supplies these remaining accounts itself.
     const nativeSupport = "withRewardAccounts" in facade;
     const ix = await facade.createServiceListing({ ...input,
       ...(nativeSupport && { rewardToken: { mint: USDC, readAccount: snapshotReader(chain) } }),
     });
-    return (await client.send([nativeSupport ? ix : await ingress(ix,provider.address)], options)).signature;
+    const instructions = [nativeSupport ? ix : await ingress(ix, provider.address)];
+    const [listing] = await facade.findListingPda({ providerAgent: offer.providerAgent, listingId: offer.listingId });
+    const listingRent = () => rentReader(chain)(listing).then(row =>
+      facade.initializationRent(row, LISTING_ACCOUNT_SPACE, size => chain.getMinimumBalanceForRentExemption(size)));
+    return (await tokenSend(chain, provider, instructions, async () => {
+      const fresh = await tokenEntry(chain, provider.address, offer.priceLamports, true);
+      if (fresh.rent !== entry.rent || fresh.missing !== entry.missing ||
+          (offer.approvedAtaRent !== undefined && entry.rent > offer.approvedAtaRent))
+        throw new WalletError("PRICE_CHANGED", "The service account rent changed. Review a new quote.");
+      return [await listingRent(), fresh.rent];
+    }, options)).signature;
   }
-  const result = await client.createServiceListing(input,options);
+  const result = await chain.clientFor(provider).createServiceListing(input,options);
   return result.signature;
 }
 

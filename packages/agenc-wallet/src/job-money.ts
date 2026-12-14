@@ -7,7 +7,7 @@ import { WalletError } from "./errors.js";
 import { childHolds } from "./child-hire-store.js";
 import type { AgentRecord, JobRecord } from "./store.js";
 
-export type JobDeposits = { total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
+export type JobDeposits = { creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
   firstRecordRent?: bigint; moderationFee?: bigint };
 const SINGLE_SIGNATURE_STEPS = 4n;

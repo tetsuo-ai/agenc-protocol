@@ -35,6 +35,8 @@ function releaseWindowView(job: HeldWork) {
     const end = new Date(job.releaseBy * 1000).toISOString();
     notice = `If the release lands at or before ${end}, the worker (${job.worker}) gets the deposit. After that, this release fails. A fresh late release pays the ${late} (${window.lateRecipient}).`;
   } else notice = `The return window has ended. The ${late} (${window.lateRecipient}) gets the deposit.`;
+  if (job.releaseDeferred && job.deposit !== "0")
+    notice = "The deposit will stay in escrow as a credit until the recipient can collect it.";
   notice += " A release after the window counts as an expired claim.";
   return { ...window, notice };
 }
@@ -54,6 +56,9 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
   const simulation = open ? job.simulation : action === "submit" ? job.submit : job.release ?? job.submit;
   const fee = simulation ? BigInt(simulation.fee) : defaultFee;
   const releaseWindow = open ? null : releaseWindowView(job);
+  const reservation = BigInt(job.ledgerReservation ?? 0);
+  const ledgerDelta = BigInt(simulation?.changes.find(row => row.address === job.ledgerAddress)?.delta ?? 0);
+  const returned = ledgerDelta < 0n && -ledgerDelta >= reservation ? reservation : 0n;
   return {
     ...(!open && job.ownerDecision && { ownerDecision: true }),
     ...(!open && job.cleanup && { cleanup: true, cleanupRecipient: job.cleanupRecipient }),
@@ -63,6 +68,11 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
     buyer: job.buyer, treasury: job.treasury, worker: job.worker, selectionDeadline: job.selectionDeadline, direct: job.direct,
     rent: money(open ? job.rent : 0n, rate), recordRent: money(open ? job.recordRent : 0n, rate),
     futureRent: money(open ? job.futureRent : 0n, rate),
+    ...(mint && (open ? { ledgerGrowth: money(job.ledgerGrowth ?? 0n, rate) } : {
+      ledgerRentReturned: money(returned, rate),
+      ledgerRentDeferred: money(BigInt(job.creditRent ?? 0) + (simulation ? reservation - returned : 0n), rate),
+      depositDeferred: !!(action === "submit" ? job.submitDeferred : job.releaseDeferred),
+    })),
     feeReserve: money(open && BigInt(job.feeReserve) > fee ? job.feeReserve : fee, rate),
     modelBudgetCents: open ? job.modelBudgetCents : null, networkFee: money(fee, rate),
     contest: job.contest, depositReturns: !open && releaseWindow && job.deposit !== "0" ? job.depositReturns : null,
@@ -90,7 +100,9 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
     changes.set(to, change(to) - amount);
   };
   const fee = BigInt(sim.fee);
-  const priority = fee > BASE_FEE_LAMPORTS ? fee - BASE_FEE_LAMPORTS : 0n;
+  const base = mint && sim.baseFee !== undefined ? BigInt(sim.baseFee) : BASE_FEE_LAMPORTS;
+  if (mint && (base <= 0n || base > fee)) throw new WalletError("NOT_AVAILABLE", "The network fee could not be verified.");
+  const priority = fee > base ? fee - base : 0n;
   transfer("Network fee", job.worker, "Network", fee - priority);
   transfer("Priority fee", job.worker, "Network", priority);
   if (action === "claim") {
@@ -99,6 +111,15 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
     else transfer("Claim deposit", job.worker, job.claimAccount, BigInt(job.deposit));
     transfer("Claim rent", job.worker, job.claimAccount, change(job.claimAccount));
   } else {
+    if (mint && ledgerAddress) {
+      const refund = -change(ledgerAddress);
+      const reservation = job.ledgerReservation === undefined ? refund : BigInt(job.ledgerReservation);
+      if (refund > 0n) transfer("Token ledger rent returned", ledgerAddress, job.worker, reservation);
+      if (job.direct && action === "submit") {
+        transfer("Ledger balance returned", ledgerAddress, job.buyer, -change(ledgerAddress));
+        if (job.vaultAddress) transfer("Vault rent returned", job.vaultAddress, job.buyer, -change(job.vaultAddress));
+      }
+    }
     const recipient = action === "release" && "depositReturns" in job
       ? job.cleanupRecipient ?? (job.depositReturns ? job.worker : job.buyer) : job.worker;
     if (!mint && action === "release" && "cleanup" in job && job.cleanup)
@@ -106,7 +127,11 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
     const leaving = -change(job.claimAccount);
     const deposit = leaving < BigInt(job.deposit) ? leaving : BigInt(job.deposit);
     if (mint) {
-      if (BigInt(job.deposit) > 0n) flows.push({label:"Claim deposit returned or paid",from:job.escrowAccount,to:recipient,amount:money(job.deposit,null,mint)});
+      const deferred = "release" in job && (action === "release" ? job.releaseDeferred : job.submitDeferred);
+      if (BigInt(job.deposit) > 0n) flows.push({
+        label: deferred ? "Claim deposit deferred" : "Claim deposit returned or paid",
+        from:job.escrowAccount,to:recipient,amount:money(job.deposit,null,mint),
+      });
     } else transfer("Claim deposit returned or paid", job.claimAccount, recipient, deposit);
     transfer("Claim rent and remaining balance returned", job.claimAccount, job.worker, -change(job.claimAccount));
   }
@@ -114,7 +139,7 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
   transfer("Submission rent", job.worker, job.submissionAccount, change(job.submissionAccount));
   transfer("Submission rent returned", job.submissionAccount, job.worker, -change(job.submissionAccount));
   if (job.direct && action === "submit") {
-    if (mint) flows.push({label:"Worker payout",from:job.escrowAccount,to:job.worker,amount:money(job.payout,null,mint)});
+    if (mint) flows.push({label:"submitDeferred" in job && job.submitDeferred ? "Worker payout deferred" : "Worker payout",from:job.escrowAccount,to:job.worker,amount:money(job.payout,null,mint)});
     for (const [recipient, amount] of changes) {
       if (amount > 0n) transfer(recipient === job.worker ? "Worker payout" : "Escrow payment", job.escrowAccount, recipient, amount);
     }
@@ -140,7 +165,7 @@ export function workAuthorizationTerms(job: OpenWork | HeldWork, action: WorkAct
     // worker handing the decision to the owner after its last try, or the
     // time a correction would have had (practice 12-01: the room's third try
     // landed between the card and the yes, and the yes was refused).
-    const { submit, canSubmit, resultHash, resultBytes, preview, ownerDecision, correctionEndsAt, ...releaseTerms } = job;
+    const { submit, submitDeferred, canSubmit, resultHash, resultBytes, preview, ownerDecision, correctionEndsAt, ...releaseTerms } = job;
     return JSON.stringify(releaseTerms);
   }
   if ("modelBudgetCents" in job) {

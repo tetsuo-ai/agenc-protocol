@@ -166,7 +166,7 @@ it("keeps the worker model budget, claim collateral and refunds independent of S
 });
 
 it("uses the immutable worker deposit and dispute bond and checks the ledger binding", async () => {
-  const data = Buffer.alloc(733);
+  const data = Buffer.alloc(861);
   data.set(createHash("sha256").update("account:TokenLedger").digest().subarray(0, 8));
   for (const [i, key] of [task, USDC, buyer].entries()) data.set(getAddressEncoder().encode(key!), 8 + 32 * i);
   data.writeBigUInt64LE(344444n, 104);
@@ -176,12 +176,12 @@ it("uses the immutable worker deposit and dispute bond and checks the ledger bin
   const terms = await tokenLedger(chain, task, buyer);
   expect(terms).toMatchObject({ deposit: 344444n, bond: 700000n });
   expect(terms.posted(worker)).toBe(true);
-  const extended = Buffer.concat([data, Buffer.alloc(40)]);
+  const extended = Buffer.concat([data, Buffer.alloc(48)]);
   const extra = { readRawAccount: async () => ({ owner: program, data: extended, lamports: 4000n }) };
   const { outstandingCredit } = await import("../src/token.js");
-  extended.writeUInt32LE(13, 249);
-  extended.set(getAddressEncoder().encode(worker), 253 + 12 * 40);
-  extended.writeBigUInt64LE(1234567n, 285 + 12 * 40);
+  extended.writeUInt32LE(13, 281);
+  extended.set(getAddressEncoder().encode(worker), 285 + 12 * 48);
+  extended.writeBigUInt64LE(1234567n, 317 + 12 * 48);
   expect(await outstandingCredit(extra, task, worker)).toBe(1234567n);
   expect(await outstandingCredit(extra, task, buyer)).toBe(0n);
   expect(await outstandingCredit({ readRawAccount: async () => null }, task, buyer)).toBe(0n);
@@ -197,7 +197,7 @@ it("uses the immutable worker deposit and dispute bond and checks the ledger bin
     ),
   ).rejects.toThrow("offline");
   expect((await tokenLedger(extra, task, buyer)).bond).toBe(700000n);
-  extended.writeUInt32LE(14, 249);
+  extended.writeUInt32LE(14, 281);
   await expect(tokenLedger(extra, task, buyer)).rejects.toThrow();
   await expect(tokenLedger(chain, task, SPL)).rejects.toThrow();
   data[40] = data[40]! ^ 1;
@@ -355,4 +355,41 @@ it("refuses a seller split which silently converts the fee to SOL", async () => 
   };
   expect(admitQuotedService(split, 150).sellerNetLamports).toBe(950000n);
   expect(() => admitQuotedService({ ...split, operatorFee: { lamports: "0" } }, 150)).toThrow();
+});
+
+it("returns ledger rent to the worker even when a late release pays the buyer", () => {
+  const job = {
+    rewardMint: USDC, worker, buyer, task, deposit: "300000", depositReturns: false,
+    claimAccount: "claim", escrowAccount: "vault",
+    release: { fee: "5350", changes: [
+      {address:worker, delta:"2421866"}, {address:"claim",delta:"-2303760"},
+      {address:"ledger", delta:"-123456"},
+    ] },
+  };
+  const {flows,charge} = quoteTransfers(job as never,"release",100,"ledger");
+  expect(charge.units).toBe("5350");
+  expect(flows).toContainEqual(expect.objectContaining({from:"ledger",to:worker,amount:expect.objectContaining({mint:null,units:"123456"})}));
+  expect(flows.find(row=>row.amount.mint)?.to).toBe(buyer);
+});
+
+it("keeps a deferred deposit and its reserved rent out of the worker's spendable returns", () => {
+  const job = {
+    rewardMint: USDC, worker, buyer, task, deposit:"300000", reward:"1000001", payout:"950001",
+    depositReturns:true, releaseDeferred:true, ledgerAddress:"ledger", ledgerReservation:"123456",
+    claimAccount:"claim", escrowAccount:"escrow", releaseBy:200, releaseWindow:{phase:"early"},
+    release:{ fee:"5350", baseFee:"5100", changes:[
+      {address:worker, delta:"2298410"}, {address:"claim",delta:"-2303760"},
+    ] },
+  };
+  const view = workerJob(job as never,100,5000n,"release");
+  expect(view.depositDeferred).toBe(true);
+  expect(view.releaseWindow?.notice).toContain("credit");
+  expect(view.ledgerRentReturned?.units).toBe("0");
+  expect(view.ledgerRentDeferred?.units).toBe("123456");
+  const {flows,charge} = quoteTransfers(job as never,"release",100,"ledger");
+  expect(flows.map(row => [row.label,row.amount.units])).toEqual([
+    ["Network fee","5100"],["Priority fee","250"],["Claim deposit deferred","300000"],
+    ["Claim rent and remaining balance returned","2303760"],
+  ]);
+  expect(charge.units).toBe("5350");
 });

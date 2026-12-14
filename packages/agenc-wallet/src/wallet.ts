@@ -69,7 +69,7 @@ import {
   getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda,
-  AgencError,
+  AgencError, failedTokenPayment, TokenPaymentShortfall,
   SubmissionStatus,
   TaskStatus,
   directClaimState,
@@ -109,7 +109,7 @@ function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
 }
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import { formatMoney } from "./client/format.js";
-import { USDC, outstandingCredit, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, readToken, tokenInput, tokenRent, tokenEntry } from "./token.js";
+import { USDC, pendingCredit, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, readToken, tokenInput, tokenRent, tokenEntry } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -764,7 +764,17 @@ function sendDefinitelyFailed(error: unknown): boolean {
 function hireFailureText(
   error: unknown,
   what: "order" | "request" = "order",
+  usdc = false,
 ): { code: "PRICE_CHANGED" | "NOT_ENOUGH_MONEY" | "NOT_AVAILABLE"; message: string } {
+  if (usdc) {
+    if (error instanceof TokenPaymentShortfall || (error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY"))
+      return { code: "NOT_ENOUGH_MONEY", message: error.message };
+    if (error instanceof AgencError && failedTokenPayment(error) === "reward")
+      return { code: "NOT_ENOUGH_MONEY", message: "The USDC balance was too low for the reward. A SOL fee may apply. Add USDC and review a new quote." };
+    if (assertionFailed(error))
+      return { code: "PRICE_CHANGED", message: "The quoted terms changed. A SOL fee may apply. Review a new quote." };
+    return { code: "NOT_AVAILABLE", message: `The marketplace refused the ${what}. A SOL fee may apply. Check the job and balances before retrying.` };
+  }
   if (isNetworkTrouble(error)) {
     return {
       code: "NOT_AVAILABLE",
@@ -2907,10 +2917,11 @@ export class AgencWallet {
 
   async #jobDeposits(job: JobRecord, payer: Address) {
     if (!job.terms?.contest) {
-      const costs = await (isRequest(job) ? requestDeposits : purchaseDeposits)(this.#chain, payer);
+      const task = job.mint ? await taskAddressFor(payer, values.hexToBytes(job.taskIdHex)) : undefined;
+      const costs = await (isRequest(job) ? requestDeposits : purchaseDeposits)(this.#chain, payer, undefined, task);
       if (job.mint) {
         if (job.mint !== USDC) throw new WalletError("NOT_ALLOWED", "Unsupported job currency.");
-        costs.total += await tokenRent(this.#chain, payer, BigInt(job.priceLamports));
+        costs.total += await tokenRent(this.#chain, payer, BigInt(job.priceLamports), task!);
       }
       return costs;
     }
@@ -3242,9 +3253,11 @@ export class AgencWallet {
     if (Object.keys(admission).length) terms.terms.admission = admission;
     // Said at once here; checked again just before anything is sent.
     if (terms.terms.contest && !quoteOnly) throw new WalletError("NOT_ALLOWED", "Review the contest quote before posting.");
-    const deposits = await (terms.terms.contest ? contestPostCosts(this.#chain, this.mainAddress, "") : requestDeposits(this.#chain, this.mainAddress));
+    const tokenRecord = terms.mint ? await this.#requestRecord("", key, terms, "needs_approval", "main") : undefined;
+    const deposits = tokenRecord ? await this.#jobDeposits(tokenRecord, this.mainAddress) :
+      await (terms.terms.contest ? contestPostCosts(this.#chain, this.mainAddress, "") : requestDeposits(this.#chain, this.mainAddress));
     const floor = await this.#floor();
-    const principal = terms.mint ? await tokenRent(this.#chain,this.mainAddress,terms.rewardLamports) : terms.rewardLamports;
+    const principal = terms.mint ? 0n : terms.rewardLamports;
     const need = principal + deposits.total + floor;
     const balance = await this.#chain.getBalance(this.mainAddress);
     if (balance < need) {
@@ -3254,7 +3267,7 @@ export class AgencWallet {
         `There is not enough in your balance. This needs ${formatMoney(money(need, rate))} and you have ${formatMoney(money(balance, rate))}.`,
       );
     }
-    const record = await this.#requestRecord("", key, terms, "needs_approval", "main");
+    const record = tokenRecord ?? await this.#requestRecord("", key, terms, "needs_approval", "main");
     record.inputFingerprint = fingerprint;
     if ("usdCents" in params.reward) record.maxPriceCents = params.reward.usdCents;
     return this.#queueJob(record, "main", null, terms.rate, true);
@@ -4141,7 +4154,8 @@ export class AgencWallet {
     } else if (this.#now() - job.hireAttemptAt > HIRE_RECONCILE_GRACE_MS) {
       this.#failJob(
         job.id,
-        what === "order"
+        job.mint ? "The task could not be confirmed. Check its address and balances before retrying. A SOL fee may apply."
+          : what === "order"
           ? "The order did not reach the marketplace. Nothing was spent."
           : "The request did not reach the marketplace. Nothing was spent.",
       );
@@ -4173,8 +4187,9 @@ export class AgencWallet {
         this.#markHired(job.id);
       } else if (childForJob(this.#store.state, job)?.send) {
         await this.#reconcileCreation(this.#jobRecord(job.id), landed, what);
-      } else if (sendDefinitelyFailed(error)) {
-        if (isNetworkTrouble(error) && (job.hireRetries ?? 0) < HIRE_BUSY_RETRIES) {
+      } else if (sendDefinitelyFailed(error) || (job.mint && (error instanceof TokenPaymentShortfall ||
+          (error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")))) {
+        if ((!job.mint || (error instanceof AgencError && error.signature === null && error.code === null)) && isNetworkTrouble(error) && (job.hireRetries ?? 0) < HIRE_BUSY_RETRIES) {
           // The network turned it away before taking it. Nothing moved, and
           // the task address admits one task only, so the next pass simply
           // sends it again.
@@ -4183,7 +4198,7 @@ export class AgencWallet {
             entry.hireRetries = (entry.hireRetries ?? 0) + 1;
           });
         } else {
-          this.#failJob(job.id, hireFailureText(error, what).message);
+          this.#failJob(job.id, hireFailureText(error, what, job.mint === USDC).message);
         }
       }
       // Otherwise the outcome is unknown: the next pass reconciles it.
@@ -4222,7 +4237,7 @@ export class AgencWallet {
       const hold = await this.#serviceHold(payer.address);
       if (balance < (job.mint ? 0n : intent.rewardLamports) + deposits.total + floor + hold) {
         this.#failJob(job.id, hold > 0n && balance >= (job.mint ? 0n : intent.rewardLamports) + deposits.total + floor ? SERVICE_HOLD_REFUSAL
-          : "There was not enough money to post the request. Nothing was spent.");
+          : job.mint ? "Add SOL for account rent and network fees." : "There was not enough money to post the request. Nothing was spent.");
         return;
       }
       try {
@@ -4287,13 +4302,20 @@ export class AgencWallet {
         );
         return;
       }
-      const deposits = await this.#jobDeposits(job, payer.address);
+      let deposits;
+      try {
+        deposits = await this.#jobDeposits(job, payer.address);
+      } catch (error) {
+        if (!job.mint || !(error instanceof WalletError) || error.code !== "NOT_ENOUGH_MONEY") throw error;
+        this.#failJob(job.id, error.message);
+        return;
+      }
       const floor = await this.#floor();
       const balance = await this.#chain.getBalance(payer.address);
       const hold = await this.#serviceHold(payer.address);
       if (balance < (job.mint ? 0n : intent.priceLamports) + deposits.total + floor + hold) {
         this.#failJob(job.id, hold > 0n && balance >= (job.mint ? 0n : intent.priceLamports) + deposits.total + floor ? SERVICE_HOLD_REFUSAL
-          : "There was not enough money to place the order. Nothing was spent.");
+          : job.mint ? "Add SOL for account rent and network fees." : "There was not enough money to place the order. Nothing was spent.");
         return;
       }
       try {
@@ -4564,13 +4586,13 @@ export class AgencWallet {
   async #refundBlocked(job: JobRecord, payer: Address): Promise<boolean> {
     const quote = job.approvedCosts;
     const approvedRent = quote?.cancellationRent;
-    if (quote?.networkFees && approvedRent && (await creatorRecordCost(this.#chain, payer) > BigInt(approvedRent) ||
+    if (quote?.networkFees && approvedRent && (await creatorRecordCost(this.#chain, payer, undefined, !!job.mint) > BigInt(approvedRent) ||
         (!this.#chain.computeBudgetFor && jobNetworkFees(this.#chain) > BigInt(quote.networkFees)))) {
       const message = "Refund costs changed. Review the new cost before cancelling.";
       if (job.error !== message) this.#patchJob(job.id, entry => { entry.error = message; });
       return true;
     }
-    const missing = await cancelShortfall(this.#chain, payer);
+    const missing = await cancelShortfall(this.#chain, payer, !!job.mint);
     const blocked = missing > 0n ? missing.toString() : undefined;
     if (blocked !== job.refundBlockedLamports) {
       this.#patchJob(job.id, (entry) => {
@@ -6441,9 +6463,12 @@ export class AgencWallet {
     if (!visible()) return view;
     const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     try {
-      const amount = await outstandingCredit(this.#chain, task as Address, recipient);
-      if (amount > 0n)
-        view.statusText = `${formatMoney(money(amount,null,USDC))} is still owed to this wallet. Restore access to its USDC account before collecting the credit.`;
+      const creator = job.role === "working" ? this.#store.state.workRecords?.[job.id]?.parties?.creatorWallet : recipient;
+      const credit = await pendingCredit(this.#chain, task as Address, recipient, creator ? address(creator) : undefined);
+      if (credit) {
+        const rent = credit.rentLamports ? ` Withdrawal also returns ${formatMoney(money(credit.rentLamports,null))} in ledger rent.` : "";
+        view.statusText = `${formatMoney(money(credit.amount,null,USDC))} is still owed to this wallet.${rent} Restore access to its USDC account before collecting the credit.`;
+      }
     } catch {
       view.statusText += " The wallet could not check for a pending USDC credit.";
     }
@@ -7255,6 +7280,13 @@ export class AgencWallet {
     if (action !== "dispute" && assertionFailed(cause)) {
       return new WalletError("NOT_ALLOWED", ["The delivery changed. Review the current delivery before deciding again. A network fee may apply.", evidence].filter(Boolean).join(" "), { cause });
     }
+    if (action === "dispute" && !intent.confirmed && cause instanceof AgencError && this.#reviewJob(jobId).mint === USDC) {
+      const short = failedTokenPayment(cause) === "bond";
+      const status = short ? "The USDC balance was too low for the bond." :
+        cause.code === null ? "The dispute could not be confirmed." : "The marketplace refused the dispute.";
+      return new WalletError(short ? "NOT_ENOUGH_MONEY" : "NETWORK",
+        [status, "A SOL fee may apply. Check the transaction in the job record before retrying.", evidence].filter(Boolean).join(" "), { cause });
+    }
     if (intent.confirmed || intent.receipt) {
       const status = intent.confirmed
         ? (intent.reconciled ? "The review was confirmed." : "The review was confirmed. Its final cost is awaiting reconciliation in the job record.")
@@ -7346,7 +7378,8 @@ export class AgencWallet {
           }
           case "dispute": {
             const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
-              quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined);
+              quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined,
+              job.mint ? BigInt(quote.bond.units ?? quote.bond.lamports) : undefined);
             this.#workerRecords.delete(provider);
             // rt14-a bug 3: name the person's own agent and what left it, the bond with its deposit.
             this.#store.update(state => {
@@ -7689,8 +7722,7 @@ export class AgencWallet {
     const terms = await tokenLedger(this.#chain, row.task, row.buyer);
     if (action === "claim") {
       const balance = readToken(await this.#chain.readRawAccount(await ata(row.worker)), row.worker);
-      if (balance < terms.deposit)
-        throw new WalletError("NOT_ENOUGH_MONEY","Add USDC to the worker balance for the deposit. Keep a little SOL for fees and rent.");
+      requireUsdc(balance, terms.deposit, "deposit");
       if (terms.deposit !== BigInt(row.deposit)) throw new WalletError("PRICE_CHANGED","Review the new deposit.");
     }
   }
@@ -8234,6 +8266,11 @@ export class AgencWallet {
           return;
         }
         if (error instanceof WalletError) throw error;
+        if (!sent && error instanceof TokenPaymentShortfall)
+          throw new WalletError("NOT_ENOUGH_MONEY", error.message, { cause: error });
+        if (settled === "failed" && job.reward.mint === USDC && action === "claim" &&
+            error instanceof AgencError && failedTokenPayment(error) === "deposit")
+          throw new WalletError("NOT_ENOUGH_MONEY", "The USDC balance was too low for the claim deposit. A SOL fee may apply. Check both balances before retrying.", { cause: error });
         if (assertionFailed(error)) throw new WalletError("NOT_ALLOWED", "The job or its quote changed before the transaction landed. Review a new quote.", { cause: error });
         // The SDK wraps a wallet refusal at the transport boundary in its own error.
         if (!sent && error instanceof Error && error.cause instanceof WalletError) throw error.cause;
@@ -8439,13 +8476,14 @@ export class AgencWallet {
     }
     const wanted = offers.filter((offer) => offer.wanted);
     let usdcDeposits = 0n, usdcAvailable = 0n, usdcAccountRent = 0n;
+    let provider: Awaited<ReturnType<typeof tokenEntry>> | undefined;
     for (const offer of wanted) {
       if (offer.mint) {
         if (offer.mint !== USDC) throw new WalletError("NOT_ALLOWED","Unsupported currency.");
         const price = BigInt(offer.priceLamports);
-        const terms = await tokenEntry(this.#chain,agent.address as Address,price,true);
+        const terms = provider ??= await tokenEntry(this.#chain,agent.address as Address,price,true);
+        if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC price is below the marketplace minimum.");
         usdcAvailable = terms.balance;
-        if (terms.missing) usdcAccountRent = await this.#chain.getMinimumBalanceForRentExemption(165);
         const amount = price/10n > terms.deposit ? price/10n : terms.deposit;
         usdcDeposits += BigInt(storedTerms(offer).maxOpenJobs) * amount;
         if (offer.id === quotedOfferId) offer.depositUnits = String(amount);
@@ -8483,10 +8521,10 @@ export class AgencWallet {
       workingReserve += extra > spare ? extra : spare;
     }
     let capacity: EarnFundingQuote["capacity"];
-    let listingRent = usdcAccountRent;
+    let listingRent = 0n;
     let moderationRent = 0n;
     let setupFees = registration === null ? this.#chain.transferFeeLamports : updateFee;
-    let listings = usdcAccountRent;
+    let listings = 0n;
     let checks = 0n;
     for (const offer of wanted) {
       const account = offer.listing === null ? null : await readListing(this.#chain, offer.listing as Address);
@@ -8501,6 +8539,7 @@ export class AgencWallet {
           pausing: !!account && reducesListingCapacity(account.maxOpenJobs, storedTerms(offer).maxOpenJobs) };
       }
       if (account === null || retired) {
+        if (offer.mint && provider) usdcAccountRent = provider.rent;
         const rent = await this.#chain.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE);
         listingRent += rent;
         listings += rent + FEE_HEADROOM_LAMPORTS;
@@ -8531,6 +8570,14 @@ export class AgencWallet {
       }
     }
     const networkReserve = await this.#floor();
+    listingRent += usdcAccountRent;
+    listings += usdcAccountRent;
+    const recordMinimum = await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize());
+    const firstClaimRecordRent = registration && provider
+      ? await facade.workerRecordRent(rentReader(this.#chain), n => this.#chain.getMinimumBalanceForRentExemption(n), registration.address)
+      : registration && await this.#chain.readAccount((await findAgentStatsPda({ creatorAgent: registration.address }))[0])
+        ? 0n : recordMinimum;
+    if (provider) workingReserve += firstClaimRecordRent - recordMinimum;
     const required = registrationCost + workingReserve + listings + checks + networkReserve;
     const balance = await this.#chain.getBalance(agent.address as Address);
     const fromMain = required > balance ? required - balance : 0n;
@@ -8538,8 +8585,6 @@ export class AgencWallet {
     const room = this.#dailyRoom(agent, rate);
     const registrationRent = registration ? 0n : await this.#chain.getMinimumBalanceForRentExemption(566);
     const lockedStake = registration ? 0n : registrationCost - registrationRent - FEE_HEADROOM_LAMPORTS;
-    const firstClaimRecordRent = registration && await this.#chain.readAccount((await findAgentStatsPda({ creatorAgent: registration.address }))[0])
-      ? 0n : await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize());
     const slots = wanted.length ? wanted.reduce((sum, offer) => sum + BigInt(storedTerms(offer).maxOpenJobs), 0n) : 1n;
     const refundableClaimRent = slots * deposits;
     const claimDeposits = wanted.length ? wanted.filter(o => !o.mint).reduce((sum, offer) => sum + BigInt(storedTerms(offer).maxOpenJobs) *
@@ -8817,6 +8862,7 @@ export class AgencWallet {
           if (!approved?.depositUnits || approved.mint !== confirm.effect.offer.mint || approved.priceLamports !== confirm.effect.offer.priceLamports)
             throw new WalletError("PRICE_CHANGED","Review the updated USDC service deposit.");
           confirm.effect.offer.depositUnits = approved.depositUnits;
+          confirm.effect.offer.approvedAtaRent = entry.quote.sellerFunding?.usdcAccountRent?.lamports ?? "0";
         }
         if (confirm && "offer" in confirm.effect && entry.quote.serviceAdmission) {
           const offer = confirm.effect.offer;
@@ -10063,7 +10109,10 @@ export class AgencWallet {
         return settle("problem", "This network has nowhere to publish a service's description yet.");
       }
       await this.#fundEarning(agent, offer);
-      const deposit = await this.#chain.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE);
+      const ataRent = offer.mint ? (await tokenEntry(this.#chain, agent.address as Address, BigInt(offer.priceLamports), true)).rent : 0n;
+      if (offer.mint && ataRent > BigInt(offer.approvedAtaRent ?? 0))
+        return settle("problem", "The USDC account needs more rent. Review a new service quote.");
+      const deposit = await this.#chain.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE) + ataRent;
       const latest = this.#agentRecord(agentId);
       const wanted = agentOffers(latest).find((item) => item.id === offerId);
       if (!wanted || !this.#wantsLive(latest, wanted)) return settle("paused");
@@ -10072,7 +10121,7 @@ export class AgencWallet {
         async () => sendCreateListing(this.#chain, await this.#signer(agent.keyId), {
           providerAgent, listingId, name: offer.name, category: offer.category,
           specHash: values.hexToBytes(offer.specHashHex), specUri,
-          ...(offer.mint && {mint:offer.mint}),
+          ...(offer.mint && { mint:offer.mint, approvedAtaRent: ataRent }),
           priceLamports: BigInt(offer.priceLamports), deliverySecs: offer.pendingDeliverySecs ?? offer.deliverySecs, terms: storedTerms(offer),
         }, admit));
       this.#patchOffer(agentId, offerId, (entry) => { entry.checkFastUntil = this.#now() + OFFER_CHECK_FAST_WINDOW_MS; });

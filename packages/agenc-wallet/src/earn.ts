@@ -1466,6 +1466,10 @@ export class EarnHost {
 
     // A selected claim authorizes only its own quoted transaction. Automatic
     // work can spend token collateral solely on an approved service hire.
+    ctx.approvesTokenClaim = (price, deposit) => {
+      const cap = agent.serviceDeposits?.().get(price);
+      return cap !== undefined && deposit <= cap;
+    };
     const manualBudget = ctx.modelBudgetForTask!;
     ctx.modelBudgetForTask = async (task, address, metadata) => {
       if (taskMint(task) && loadState(stateDir).openClaim?.task !== address) {
@@ -1667,6 +1671,10 @@ export class EarnHost {
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
       client: this.#chain.clientFor(agent.signer),
+      tokenClaimClient: (signer, fee) => {
+        if (fee === undefined) throw new WalletError("NOT_AVAILABLE", "Check the network fee before claiming.");
+        return this.#chain.clientFor(signer, { expectedFee: fee });
+      },
       signer: agent.signer,
       gpa: this.#chain.gpa,
       watchGpa: this.#scanFor(agent),

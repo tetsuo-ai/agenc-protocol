@@ -800,6 +800,11 @@ export interface WorkerJobView {
   worker: string;
   treasury: string;
   futureRent: Money;
+  /** A token deposit can settle separately from the worker's SOL rent. */
+  ledgerGrowth?: Money;
+  ledgerRentReturned?: Money;
+  ledgerRentDeferred?: Money;
+  depositDeferred?: boolean;
   task: string;
   title: string;
   request: string;
