@@ -23,11 +23,11 @@ export const custody = (mint, task) => {
 export const claimPrefix = (mint, task, worker) => [...custody(mint, task), rw(ata(mint, worker)), ro(X)];
 export const amount = (n) => new BN(String(n));
 
-export async function makeMint(w, tokenProgram = P) {
+export async function makeMint(w, tokenProgram = P, decimals = 6) {
   const mint = Keypair.generate();
   const lamports = Number(w.svm.minimumBalanceForRentExemption(BigInt(MINT_SIZE)));
   // InitializeMint uses a one-byte option tag on the wire, unlike mint account data.
-  const init = createInitializeMintInstruction(mint.publicKey, 6, w.admin.publicKey, w.admin.publicKey, tokenProgram);
+  const init = createInitializeMintInstruction(mint.publicKey, decimals, w.admin.publicKey, w.admin.publicKey, tokenProgram);
   init.data = Buffer.concat([init.data.subarray(0, 35), w.admin.publicKey.toBuffer()]);
   expectOk(sendMany(w.svm, [
     SystemProgram.createAccount({ fromPubkey: w.admin.publicKey, newAccountPubkey: mint.publicKey,
@@ -37,10 +37,12 @@ export async function makeMint(w, tokenProgram = P) {
   return mint.publicKey;
 }
 
-export async function policyIx(w, mint, { enabled = true, floors = [1_000_000, 300_000, 600_000], votes = 2 } = {}) {
+export async function policyIx(w, mint, {
+  enabled = true, floors = enabled ? [1_000_000, 300_000, 600_000] : [0, 0, 0], votes = 2,
+} = {}) {
   const approvals = await configureTestMultisig(w);
   return makeProgram(w.admin).methods
-    .setRewardMint(enabled, ...(enabled ? floors : [0, 0, 0]).map(amount))
+    .setRewardMint(enabled, ...floors.map(amount))
     .accounts({ protocolConfig: w.protocolPda, rewardMint: mint, entry: entry(mint),
       treasury: w.admin.publicKey, treasuryTokenAccount: ata(mint, w.admin.publicKey),
       authority: w.admin.publicKey, systemProgram: SystemProgram.programId, tokenProgram: P,

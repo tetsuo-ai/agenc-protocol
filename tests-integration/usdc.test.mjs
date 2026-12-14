@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
   arr, id32, Keypair, SystemProgram, TOKEN_PROGRAM_ID as P, ASSOCIATED_TOKEN_PROGRAM_ID as X,
-  makeProgram, freshWorld, configureTestMultisig, setMultisig, send, expectFail, expectOk, decode, isClosed,
+  makeProgram, freshWorld, configureTestMultisig, setMultisig, send, expectOk, decode, isClosed,
   findEvents, tokenAmount, agentStatsPda, creatorStatsPda, creatorStatsCreationCost, disputeBondPda, moderationBlockPda,
   listingModV2Pda, warpSeconds, setSurfaceRevision, seatTestAuthorityResolver,
 } from "./harness.mjs";
@@ -12,6 +12,7 @@ import {
   ro, rw, derive, ata, entry, ledger, ingress, custody, claimPrefix, amount, makeMint, policyIx,
   govern, fund, freeze, publish,
 } from "./token-task-fixture.mjs";
+import { sendChecked } from "./usdc-fixture.mjs";
 import { measureOnly, sendBudgeted, singleSignerFee, uri64 } from "./token-packets.mjs";
 
 const systemProgram = SystemProgram.programId;
@@ -36,15 +37,15 @@ async function tx(w, label, builder, payer, prefix = [], expected = null, owners
   const ix = await builder.remainingAccounts([...(w.mint ? prefix : []), ...owners]).instruction();
   // A crank must make the existing recipient writable to return SOL with a credit.
   if (label === "withdraw_token_credit") ix.keys[4].isWritable = true;
+  if (expected) return sendChecked(w, label, ix, payer, expected);
   w.svm.expireBlockhash();
   const signers = Array.isArray(payer) ? payer : [payer];
   const result = w.mint ? sendBudgeted(w, label, ix, signers) : send(w.svm, ix, signers);
-  if (expected) return expectFail(result, expected, label);
   return measure(w, label, result);
 }
 
 async function world({ token = true, enable = true, listed = false, bare = false } = {}) {
-  const w = await freshWorld({ moderationEnabled: true });
+  const w = await freshWorld({ moderationEnabled: true, compareSol: !token });
   await setSurfaceRevision(w.svm, 9);
   if (bare) {
     w.buyer = Keypair.generate();
@@ -414,14 +415,14 @@ test("admission requires a threshold, a classic mint and a genuine enabled entry
   const w = await world({ enable: false });
   await create(w, { expected: "RewardMintNotAllowed" });
   const one = await policyIx(w, w.mint, { votes: 1 });
-  expectFail(send(w.svm, one, [w.admin]), "MultisigNotEnoughSigners", "one vote");
+  sendChecked(w, "one vote", one, w.admin, "MultisigNotEnoughSigners");
   assert.ok(isClosed(w.svm, entry(w.mint)));
   const other = await makeMint(w);
   const token2022 = new PublicKey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
   // Same base layout, different owner. No Token-2022 processor needed.
   w.svm.setAccount(other, { ...w.svm.getAccount(other), owner: token2022 });
-  expectFail(send(w.svm, await policyIx(w, other), w.testMultisig.approvers),
-    "AccountOwnedByWrongProgram", "extension mint");
+  sendChecked(w, "extension mint", await policyIx(w, other), w.testMultisig.approvers,
+    "AccountOwnedByWrongProgram");
   await govern(w, w.mint);
   assert.equal(bal(w, w.T), 0n, "multisig created treasury ATA");
   assert.equal(decode(w.svm, "RewardMint", entry(w.mint)).decimals, 6);
@@ -982,7 +983,7 @@ test("pre-funded growth refunds only the shortfall and a crank must supply a wri
   assert.equal(topup, w.svm.minimumBalanceForRentExemption(909n) - initial - subsidy);
   freeze(w, w.mint, peer.W, false);
   const readonly = await withdrawal(w, peer.workerAuthority).instruction();
-  expectFail(send(w.svm, readonly, [w.crank]), "InvalidRentRecipient", "readonly rent destination");
+  sendChecked(w, "readonly rent destination", readonly, w.crank, "InvalidRentRecipient");
   assert.equal(bal(w, peer.W), 0n);
   assert.equal(rent(w, peer.workerAuthority), net - topup);
   await withdraw(w, peer.workerAuthority);

@@ -48,7 +48,7 @@ function sign(message, signers) {
   return packet;
 }
 
-function budgetedPacket(w, label, ix, signers) {
+export function budgetedPacket(w, label, ix, signers) {
   const message = new TransactionMessage({
     payerKey: signers[0].publicKey,
     recentBlockhash: w.svm.latestBlockhash(),
