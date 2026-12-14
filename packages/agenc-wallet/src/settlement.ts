@@ -130,6 +130,8 @@ export function settlementWorkerIn(value: unknown, task: Address, signature: str
 export interface SettlementFacts {
   mint?: Address;
   sellerUnits?: bigint;
+  /** A settlement can record a reward before its recipient can collect it. */
+  deferredWallets?: Address[];
   reputation?: { before: number; after: number; signature?: string };
   /** The agent it paid. */
   worker: Address;
@@ -197,8 +199,11 @@ export async function settlementFactsFromLogs(
     const [paid] = await findTaskPda({ creator, taskId: event.data.taskId });
     if (paid !== task) continue;
     let shares = 0n;
+    const deferredWallets: Address[] = [];
     let operatorPayment: SettlementFacts["operatorPayment"];
     for (const other of events) {
+      if (mint && other.eventName === "TokenCreditDeferred" && other.data.task === task && other.data.mint === mint)
+        deferredWallets.push(other.data.wallet);
       if (other.eventName === "OperatorFeePaid" && sameBytes(other.data.taskId, event.data.taskId))
         operatorPayment = { address: other.data.operator, paid: other.data.amount, forfeited: 0n, sellerNet: event.data.amount };
       if (other.eventName === "MarketplaceFeeForfeited" && other.data.role === 0 && sameBytes(other.data.taskId, event.data.taskId))
@@ -229,7 +234,8 @@ export async function settlementFactsFromLogs(
     }
     return {
       worker,
-      ...(mint && {mint,sellerUnits:event.data.amount}),
+      ...(mint && { mint, sellerUnits: event.data.amount }),
+      ...(deferredWallets.length > 0 && { deferredWallets }),
       ...(reputation && { reputation }),
       ...(unpaid && { unpaidOperator: { address: operator, sellerNet: event.data.amount } }),
       ...(operatorPayment && { operatorPayment }),

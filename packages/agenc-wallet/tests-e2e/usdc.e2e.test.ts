@@ -636,9 +636,13 @@ it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", asy
   expect(keys.slice(-7, -1)).toEqual([(await allowlist())[0], book, USDC, await ata(owner), vault, SPL]);
 });
 
-it.skipIf(!programPath)(
-  "lists, hires, delivers and pays a USDC service through the wallet worker",
-  async () => {
+it.skipIf(!programPath).each([
+  ["lists, hires, delivers and pays a USDC service through the wallet worker", "ready"],
+  ["waits for collection of a deferred USDC seller payment", "frozen"],
+  ["quotes a single partial provider ATA across two new USDC listings", "quote"],
+] as const)(
+  "%s",
+  async (_, state) => {
     const { eventually } = await import("./harness.js");
     world = await startWorld({
       programPath: programPath!,
@@ -653,7 +657,7 @@ it.skipIf(!programPath)(
       },
     });
     const { wallet } = world;
-    await seed();
+    const creator = await seed();
     const seller = await wallet.createAgent("Writer");
     const buyer = await wallet.createAgent("Buyer");
     const offer = {
@@ -676,6 +680,22 @@ it.skipIf(!programPath)(
     });
     const provider = seller.address as Address;
     expect(await world.sandbox.chain.readRawAccount(await ata(provider))).not.toBeNull();
+    if (state === "quote") {
+      // The old offer needs a replacement listing. The second offer shares its ATA.
+      const { getServiceListingDecoder, getServiceListingEncoder, ListingState } = await import("@tetsuo-ai/marketplace-sdk");
+      const { svm } = world.sandbox.market;
+      const raw = svm.getAccount(listing as Address);
+      if (!raw.exists) throw new Error("Missing first listing");
+      const bytes = getServiceListingEncoder().encode({
+        ...getServiceListingDecoder().decode(raw.data), state: ListingState.Retired,
+      });
+      svm.setAccount({ ...raw, data: Uint8Array.from(bytes) });
+      put(await ata(provider), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+      const both = await wallet.quoteEarn(seller.id, { ...offer, name: "Second report", setupId: "second" });
+      expect(both.sellerFunding!.usdcAccountRent!.lamports).toBe("1039280");
+      expect(both.sellerFunding!.listingRent.lamports).toBe(String(2 * 5_742_000 + 1_039_280));
+      return;
+    }
     await fund(provider, 1_000_000n);
     const { approval } = await wallet.hire(
       { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
@@ -684,7 +704,30 @@ it.skipIf(!programPath)(
     const job = await wallet.decideApproval(approval!.id, true);
     await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered");
     expect(await balance(provider)).toBe(1_000_000n);
+    if (state === "frozen") await fund(provider, 1_000_000n, 2);
     await confirmPayout(wallet, job.id);
+    if (state === "frozen") {
+      const task = job.task as Address;
+      const sellerJob = "earn_" + seller.id + "_" + task;
+      const { chain, market } = world.sandbox;
+      const open = () => wallet.getJob(sellerJob, true);
+      wallet.setPolls({ visible: true, looking: true });
+      const pending = await eventually(async () => {
+        const view = await open();
+        return view.statusText.includes("still owed") && view;
+      });
+      expect(await outstandingCredit(chain, task, provider)).toBe(950_001n);
+      expect(pending.status).toBe("problem");
+      expect((await wallet.overview()).agents.find(a => a.id === seller.id)?.usdcEarned?.units).toBe("0");
+      await fund(provider, 1_000_000n);
+      const crank = await market.fundedSigner();
+      const before = await chain.getBalance(crank.address);
+      await chain.clientFor(crank).send([await facade.withdrawTokenCredit(task, USDC, creator, provider)]);
+      expect(before - await chain.getBalance(crank.address)).toBe(5_000n);
+      expect(await outstandingCredit(chain, task, provider)).toBe(0n);
+      expect((await open()).status).toBe("paid");
+      expect((await open()).price.units).toBe("950001");
+    }
     expect(await balance(provider)).toBe(1_950_001n);
     await eventually(
       async () =>
@@ -1093,7 +1136,7 @@ it.skipIf(!programPath)("redeems merged credits out of order after compaction wi
 }, 20000);
 
 it.skipIf(!programPath).each(["absent", "partial", "full", "initialized", "invalid"])(
-  "prices a %s provider ATA at the signed listing debit", async state => {
+  "prices the %s provider ATA at the signed listing debit", async state => {
     const { sendCreateListing, LISTING_ACCOUNT_SPACE } = await import("../src/market.js");
     const { tokenEntry } = await import("../src/token.js");
     const { DEFAULT_SELLER_TERMS: terms } = await import("../src/client/seller-terms.js");

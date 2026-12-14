@@ -6452,19 +6452,23 @@ export class AgencWallet {
     if (!visible() || job.mint !== USDC || !job.task || job.phase !== "done")
       return this.#jobView(job, isOwner);
     const task = job.task;
+    const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
+    let creditRead: ReturnType<typeof pendingCredit> | undefined;
+    const readCredit = (creator?: Address) =>
+      creditRead ??= pendingCredit(this.#chain, task as Address, recipient, creator);
     // A hold or inconclusive settlement read at the time of the worker event
     // must not lose the net amount permanently. Retry only on an explicit open.
     if (job.role === "working" && job.outcome === "problem" && !this.#store.state.workRecords?.[job.id]?.usdcEarned) {
-      await this.#creditUsdc(job.agentId, task, job.signatures.accept ?? null).catch(() => {});
+      await this.#creditUsdc(job.agentId, task, job.signatures.accept ?? null, async creator =>
+        visible() && (await readCredit(creator)) === null).catch(() => {});
       if (this.#store.state.workRecords?.[job.id]?.usdcEarned)
         job = this.#earnJobs(job.agentId).find(row => row.id === job.id) ?? job;
     }
     const view = await this.#jobView(job, isOwner);
     if (!visible()) return view;
-    const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     try {
       const creator = job.role === "working" ? this.#store.state.workRecords?.[job.id]?.parties?.creatorWallet : recipient;
-      const credit = await pendingCredit(this.#chain, task as Address, recipient, creator ? address(creator) : undefined);
+      const credit = await readCredit(creator ? address(creator) : undefined);
       if (credit) {
         const rent = credit.rentLamports ? ` Withdrawal also returns ${formatMoney(money(credit.rentLamports,null))} in ledger rent.` : "";
         view.statusText = `${formatMoney(money(credit.amount,null,USDC))} is still owed to this wallet.${rent} Restore access to its USDC account before collecting the credit.`;
@@ -9003,13 +9007,21 @@ export class AgencWallet {
     }
   }
 
-  async #creditUsdc(agentId:string, task:string, signature:string | null) {
+  async #creditUsdc(
+    agentId: string, task: string, signature: string | null,
+    collected?: (creator: Address) => Promise<boolean>,
+  ) {
     const agent = this.#agentRecord(agentId);
     if (agent.earn.creditedTasks?.[task] || this.#polls.held() || !this.#chain.findSettlement) return;
     const parties = await this.#sellerParties(agentId,task);
     if (!parties?.workerRegistration || parties.workerWallet !== agent.address) return;
     const facts = await this.#chain.findSettlement(task as Address,parties.creatorWallet as Address,{includeFrozen:true});
     if (this.#closed || facts?.mint !== USDC || facts.worker !== parties.workerRegistration || !facts.sellerUnits) return;
+    // Only an owner opening the job checks for collection. A worker event
+    // alone cannot establish that the ledger paid this seller.
+    if (facts.deferredWallets?.includes(agent.address as Address) &&
+        !(await collected?.(parties.creatorWallet as Address))) return;
+    if (this.#closed || this.#polls.held()) return;
     this.#onEarnNotice(agentId,{type:"paid",mint:USDC,task,signature,earnedLamports:facts.sellerUnits});
   }
 
