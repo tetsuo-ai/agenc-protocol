@@ -3,8 +3,8 @@ import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { estimateBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, simulationTransaction, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
-import { balanceChanges } from "./work-simulation.js";
+import { estimateBudget, operationFee, previewBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
+import { balanceChanges, transactionAccounts } from "./work-simulation.js";
 // The one seam between the wallet and a Solana cluster. Everything above this
 // file asks for bytes, balances and a signing client; nothing above it knows
 // whether the cluster is mainnet over RPC or the in-process sandbox.
@@ -14,7 +14,7 @@ import {
   createDefaultRpcTransport,
   createSolanaRpcFromTransport,
   getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction, getTransactionDecoder,
-  type Address, type AddressesByLookupTableAddress,
+  type Address,
   type Blockhash,
   type Instruction,
   type RpcTransport,
@@ -26,6 +26,7 @@ import {
   createMarketplaceClient,
   createRpcTransport,
   type MarketplaceClient,
+  type RewardLookupTable,
   type ProgramAccountsSource,
   type SignedTransaction,
   type Transport,
@@ -340,6 +341,8 @@ export class UnsentSends {
 }
 
 export interface RpcChainOptions {
+  /** Operator-published reward table on this cluster. Never taken from a request. */
+  rewardLookupTable?: RewardLookupTable;
   network: Exclude<WalletNetwork, "sandbox">;
   /** HTTP RPC endpoint. */
   rpcUrl: string;
@@ -417,7 +420,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   };
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
+  const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
   const sends = createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  const simulate = sends.simulateTransaction!;
+  sends.simulateTransaction = async tx => {
+    const value = await simulate(tx);
+    if (value.err === null && value.fee !== operationFee(tx))
+      throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
+    return value;
+  };
   const transport = operationTransport(scopedSendTransport(sends));
   // Buyer decisions are signed once, with preflight, and polled through the
   // normal RPC. Until 0.1.24 the node was also told never to pass one on
@@ -426,7 +437,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // bytes on while their blockhash is valid, and the wallet sends them again
   // too. Same signature: still one decision.
   const reviewTransport = scopedSendTransport({
-    ...createRpcTransport({ pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS, rpc }),
+    ...sends,
     getLatestBlockhash: () => reviewBlockhash(rpc),
   });
   // Read every time: the stamp changes once, at a release, and a send never
@@ -439,8 +450,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         : { data: new Uint8Array(Buffer.from(value.data[0], "base64")), owner: value.owner };
     });
 
-  const budgetFor = (payer: Address, instructions: readonly Instruction[], tables?: AddressesByLookupTableAddress) =>
-    estimateBudget(rpc, payer, instructions, options.computeUnitPrice, tables);
+  const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false) =>
+    previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances);
   async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
     const status = async () => (await rpc.getSignatureStatuses([receipt.signature as Signature], {
       searchTransactionHistory: true,
@@ -507,19 +518,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       const instructions = [...guards, ix];
       let estimate: Awaited<ReturnType<typeof budgetFor>>;
       try {
-        estimate = await budgetFor(payer, instructions);
+        estimate = await budgetFor(payer, instructions, true);
       } catch (error) {
         if (error instanceof WalletError) return null;
         throw error;
       }
-      const tx = simulationTransaction(payer, instructions, estimate.budget);
-      const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
-        encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
-      }).send();
-      const { fee } = estimate;
-      if (value.err !== null || !value.preBalances || !value.postBalances || value.fee !== fee) return null;
-      const accounts = getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts;
-      return balanceChanges(accounts, value.preBalances, value.postBalances, fee);
+      const { preview, fee } = estimate;
+      if (!preview?.value.preBalances || !preview.value.postBalances) return null;
+      const accounts = transactionAccounts(preview.tx, preview.tables);
+      return balanceChanges(accounts, preview.value.preBalances, preview.value.postBalances, fee);
     },
     listingSendOutcome,
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
@@ -534,8 +541,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           transport: sendOptions?.review ? reviewTransport : transport,
           signer,
           allowResign: false,
+          ...(rewardLookupTable && { rewardLookupTable }),
           async estimateComputeBudget(instructions, tables) {
-            const { budget, fee } = await budgetFor(signer.address, instructions, tables);
+            const { budget, fee } = await estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables);
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
             if (expected !== undefined && fee !== expected)
               throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");

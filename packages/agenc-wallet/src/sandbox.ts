@@ -2,7 +2,7 @@ import { USDC } from "./token.js";
 import { operationTransport } from "./operation-transport.js";
 import type { AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
-import { balanceChanges, workSimulationMessage } from "./work-simulation.js";
+import { balanceChanges, transactionAccounts, workSimulationMessage } from "./work-simulation.js";
 // A whole marketplace in this process, for practice and for tests: the REAL
 // compiled marketplace program running in litesvm, play money, a local
 // moderator, in-memory hosting, and house providers that actually take and
@@ -66,6 +66,7 @@ import {
   values,
   type GpaFilter,
   type ProgramAccountsTransport,
+  type RewardLookupTable,
   type Transport,
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
@@ -291,6 +292,7 @@ interface HouseProvider {
 }
 
 export interface StartSandboxOptions {
+  rewardLookupTable?: RewardLookupTable;
   /** Optional local SBF fixture for integration tests. */
   programPath?: string;
   /** Keep the sandbox clock in step with the real clock. Default true. */
@@ -446,19 +448,27 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   const moneyChanges: AccountChange[] = [];
   const debits = new Map<string, { payer: Address; fee: bigint; debit: bigint }>();
   const base = market.transport;
+  const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
   const transport: Transport = {
     ...base,
     getLatestBlockhash: () => base.getLatestBlockhash(),
+    async simulateTransaction(tx) {
+      syncClock();
+      return base.simulateTransaction!(tx);
+    },
     async sendAndConfirm(signedTx, beforeSend) {
       const signal = transportSignal();
       signal?.throwIfAborted();
       syncClock();
       const message = getCompiledTransactionMessageDecoder().decode(signedTx.messageBytes);
-      const payer = message.staticAccounts[0]!;
-      const balances = new Map(message.staticAccounts.map(address => [address, BigInt(svm.getBalance(address) ?? 0)]));
+      const lookups = message.version === 0 ? message.addressTableLookups : undefined;
+      const keys = transactionAccounts(signedTx, lookups?.length
+        ? await base.resolveAddressLookupTables!(lookups.map(t => t.lookupTableAddress)) : undefined);
+      const payer = keys[0]!;
+      const balances = new Map(keys.map(address => [address, BigInt(svm.getBalance(address) ?? 0)]));
       const before = balances.get(payer)!;
       beforeSend?.();
-      const result = await base.sendAndConfirm(signedTx).catch(error => {
+      const result = await base.sendAndConfirm(signedTx, beforeSend).catch(error => {
         const signature = getSignatureFromTransaction(signedTx);
         const fee = before - BigInt(svm.getBalance(payer) ?? 0);
         if (fee > 0n) {
@@ -478,7 +488,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         debits.set(result.signature, { payer, fee: BASE_FEE_LAMPORTS * BigInt(Object.keys(signedTx.signatures).length),
           debit: before - BigInt(svm.getBalance(payer) ?? 0) });
       }
-      const changes = message.staticAccounts.flatMap((address) => {
+      const changes = keys.flatMap((address) => {
         const delta = BigInt(svm.getBalance(address) ?? 0n) - balances.get(address)!;
         return delta ? [{ address, lamports: delta.toString() }] : [];
       });
@@ -486,16 +496,16 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         .map(ix => ({ programId: message.staticAccounts[ix.programAddressIndex], data: ix.data })));
       for (const change of changes) {
         const transfers = ("instructions" in message ? message.instructions : []).filter(ix => message.staticAccounts[ix.programAddressIndex] === SYSTEM_PROGRAM_ADDRESS &&
-          ix.data?.length === 12 && Buffer.from(ix.data).readUInt32LE() === 2 && message.staticAccounts[ix.accountIndices?.[1] ?? -1] === change.address);
+          ix.data?.length === 12 && Buffer.from(ix.data).readUInt32LE() === 2 && keys[ix.accountIndices?.[1] ?? -1] === change.address);
         const transfer = transfers.length === 1 ? transfers[0] : null;
         const sender = transfer && String(Buffer.from(transfer.data!).readBigUInt64LE(4)) === change.lamports ?
-          message.staticAccounts[transfer.accountIndices![0]!] : null;
+          keys[transfer.accountIndices![0]!] : null;
         moneyChanges.unshift({ signature: result.signature, account: change.address, delta: change.lamports,
           payerFee: change.address === payer ? String(BASE_FEE_LAMPORTS * BigInt(Object.keys(signedTx.signatures).length)) : "0",
           at: Date.now(), failed: false, externalSender: sender ?? null, ...(step && change.address === payer && { step }) });
       }
       try {
-        for (const account of message.staticAccounts) {
+        for (const account of keys) {
           known.add(account);
           rememberHire(account);
           const entries = escrowHistory.get(account) ?? [];
@@ -506,7 +516,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         for (const [index, instruction] of instructions.entries()) {
           const programAddress = message.staticAccounts[instruction.programAddressIndex];
           if (programAddress === undefined) continue;
-          const accounts = (instruction.accountIndices ?? []).map((index: number) => message.staticAccounts[index]);
+          const accounts = (instruction.accountIndices ?? []).map((index: number) => keys[index]);
           if (accounts.some((account: Address | undefined) => account === undefined)) continue;
           const subject = accounts[0];
           const previous = instructions[index - 1];
@@ -633,7 +643,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     },
     async simulateWork(payer, ix, guards) {
       syncClock();
-      const { tx, accounts } = workSimulationMessage(payer, ix, svm.latestBlockhash(), undefined, undefined, guards);
+      const { tx, accounts } = await workSimulationMessage(payer, ix, svm.latestBlockhash(), sending, rewardLookupTable, guards);
       // No await while the practice VM accepts unsigned simulation messages.
       svm.withSigverify(false);
       try {
@@ -641,10 +651,10 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         if (!("postAccounts" in result)) return null;
         const post = new Map(result.postAccounts().map(a => [a.address, BigInt(a.lamports)]));
         const before = accounts.map(a => BigInt(svm.getBalance(a) ?? 0n));
-        return balanceChanges(accounts, before, accounts.map((a, i) => post.get(a) ?? before[i]!), BASE_FEE_LAMPORTS);
+        return balanceChanges(accounts, before, accounts.map((a, i) => post.get(a) ?? before[i]!), BASE_FEE_LAMPORTS * BigInt(Object.keys(tx.signatures).length));
       } finally { svm.withSigverify(true); }
     },
-    clientFor: (signer) => createMarketplaceClient({ transport: sending, signer }),
+    clientFor: (signer) => createMarketplaceClient({ transport: sending, signer, ...(rewardLookupTable && { rewardLookupTable }) }),
     sendSigned: (transaction) => sendThroughTransport(sending, transaction, decorated),
     readAccount: async (account) => readInfo(account)?.data ?? null,
     readRawAccount: async (account) => {
