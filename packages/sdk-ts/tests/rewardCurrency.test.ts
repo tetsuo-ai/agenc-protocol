@@ -10,6 +10,22 @@ import {
 } from "../src/rewardCurrency.js";
 
 describe("reward currency", () => {
+  it("preserves whole zeros and trims only fractional zeros at every mint scale", () => {
+    for (let decimals = 0; decimals <= 255; decimals++) {
+      const unit = 10n ** BigInt(decimals);
+      for (const value of [0n, 1n, 10n, 1000000000n, 1000200300n, 18446744073709551615n]) {
+        let part = value % unit;
+        let width = decimals;
+        while (part !== 0n && part % 10n === 0n) {
+          part /= 10n;
+          width--;
+        }
+        const fraction = part ? "." + String(part).padStart(width, "0") : "";
+        expect(money(value, "local", decimals).display).toBe(String(value / unit) + fraction + " local");
+      }
+    }
+  });
+
   it("uses decimal strings through u64 max", () => {
     expect(money("18446744073709551615", USDC_MINT)).toEqual({
       mint: USDC_MINT,

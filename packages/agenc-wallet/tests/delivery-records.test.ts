@@ -105,6 +105,66 @@ async function fixture(entries: JobRecord[] = [job()]) {
   };
 }
 
+describe("records removed during a chain read", () => {
+  const id = "__proto__";
+
+  it("leaves inherited fundingUnknown alone when a restored job disappears", async () => {
+    const f = await fixture([]);
+    const store = StateStore.open(path.join(f.dataDir, "state.json"), NOW);
+    store.update(state => {
+      state.jobs = { [id]: job({ id, hiredAt: null, fundingUnknown: true }) };
+    });
+    vi.spyOn(StateStore, "open").mockReturnValueOnce(store);
+    const read = vi.fn(async () => {
+      store.update(state => { delete state.jobs[id]; });
+      return null;
+    });
+    f.chain.readAccountInfo = read;
+    const wallet = await f.reopen();
+    // A deletion on an empty prototype would otherwise be invisible.
+    Object.defineProperty(Object.prototype, "fundingUnknown", { configurable: true, value: true });
+    try {
+      await wallet.tick();
+      expect(read).toHaveBeenCalled();
+      expect(Object.hasOwn(Object.prototype, "fundingUnknown")).toBe(true);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "fundingUnknown");
+    }
+  });
+
+  it("leaves inherited receiptRetry and receipt alone when a review intent disappears", async () => {
+    const f = await fixture([]);
+    const store = StateStore.open(path.join(f.dataDir, "state.json"), NOW);
+    const receipt = { signature: "pending", lastValidBlockHeight: "1" };
+    store.update(state => {
+      state.reviewIntents = { [id]: {
+        payer: f.wallet.mainAddress, agentId: null, rate: null, quoteId: "review", action: "approve",
+        createdAt: NOW, hashes: [], confirmed: false, receipt,
+      } };
+    });
+    vi.spyOn(StateStore, "open").mockReturnValueOnce(store);
+    const outcome = vi.fn(async () => {
+      store.update(state => { delete state.reviewIntents![id]; });
+      return "failed" as const;
+    });
+    f.chain.reviewSendOutcome = outcome;
+    const wallet = await f.reopen();
+    Object.defineProperties(Object.prototype, {
+      receipt: { configurable: true, value: receipt },
+      receiptRetry: { configurable: true, value: null },
+    });
+    try {
+      await wallet.tick();
+      expect(outcome).toHaveBeenCalledWith(receipt);
+      expect.soft(Object.hasOwn(Object.prototype, "receiptRetry")).toBe(true);
+      expect(Object.hasOwn(Object.prototype, "receipt")).toBe(true);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "receiptRetry");
+      Reflect.deleteProperty(Object.prototype, "receipt");
+    }
+  });
+});
+
 function seedWork(dataDir: string, agentId: string, count = 1) {
   const state = emptyState();
   state.agentIdHex = "cd".repeat(32);

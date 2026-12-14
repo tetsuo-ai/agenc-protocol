@@ -78,8 +78,11 @@ export function money(
   }
   const amount = baseUnits(input).toString();
   const digits = amount.padStart(scale + 1, "0");
-  const fraction = scale ? digits.slice(-scale).replace(/0+$/, "") : "";
-  const whole = digits.slice(0, digits.length - scale);
+  const split = digits.length - scale;
+  let end = digits.length;
+  while (end > split && digits[end - 1] === "0") end--;
+  const fraction = digits.slice(split, end);
+  const whole = digits.slice(0, split);
   const display =
     whole +
     (fraction ? "." + fraction : "") +

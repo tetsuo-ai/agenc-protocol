@@ -1037,6 +1037,18 @@ describe("IndexerError mapping", () => {
     expect(calls[0]!.url.href.startsWith(`${BASE_URL}/api/`)).toBe(true);
   });
 
+  it("strips only trailing slashes promptly on a long indexer path", async () => {
+    const path = "/".repeat(100_000) + "v1";
+    const { impl, calls } = createFakeFetch(() => ({
+      payload: { success: true, page: 1, pageSize: 0, total: 0, items: [] },
+    }));
+    const start = performance.now();
+    const indexer = createIndexerClient({ baseUrl: BASE_URL + path + "///", fetchImpl: impl });
+    expect(performance.now() - start).toBeLessThan(1_000);
+    await indexer.listings();
+    expect(calls[0]!.url.pathname).toBe(path + "/api/explorer/listings");
+  });
+
   it("sends no X-Agenc-Api-Key header anonymously", async () => {
     const { impl, calls } = createFakeFetch(listingsPageRoute([]));
     const indexer = createIndexerClient({ baseUrl: BASE_URL, fetchImpl: impl });

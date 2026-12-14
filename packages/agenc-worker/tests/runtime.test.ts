@@ -31,6 +31,7 @@ import {
   ensureRegistered,
   FEE_HEADROOM_LAMPORTS,
   hiredCommitmentClaimRejection,
+  lamportsToSol,
   readMinAgentStake,
   readWorkerAccountRentMinimums,
   registrationFundingRequirement,
@@ -53,6 +54,13 @@ const DEFAULT_ADDR = address("11111111111111111111111111111111");
 
 /** The live mainnet minimum at the time of the 0.1.0→0.1.1 fix. */
 const MAINNET_MIN_STAKE = 10_000_000n;
+
+it("keeps SOL whole digits and all significant lamports", () => {
+  expect(lamportsToSol(0n)).toBe("0");
+  expect(lamportsToSol(10_000_000_000n)).toBe("10");
+  expect(lamportsToSol(1_000_000_010n)).toBe("1.00000001");
+  expect(lamportsToSol(18446744073709551615n)).toBe("18446744073.709551615");
+});
 
 describe("task commitment formatting", () => {
   it("formats direct and hired layouts as opaque hashes, never UTF-8 instructions", () => {

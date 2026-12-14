@@ -606,7 +606,10 @@ export function createIndexerClient(
       "createIndexerClient: baseUrl must be HTTP(S) without credentials, query, or fragment",
     );
   }
-  const baseUrl = parsedBaseUrl.href.replace(/\/+$/, "");
+  const href = parsedBaseUrl.href;
+  let end = href.length;
+  while (end > 0 && href[end - 1] === "/") end--;
+  const baseUrl = href.slice(0, end);
   const timeoutMs = exactPositiveBound(
     options.timeoutMs ?? DEFAULT_INDEXER_TIMEOUT_MS,
     "timeoutMs",

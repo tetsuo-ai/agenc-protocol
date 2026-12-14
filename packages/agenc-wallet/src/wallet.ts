@@ -3795,9 +3795,12 @@ export class AgencWallet {
    * The caller holds the job's lock. True when the funded task was adopted.
    */
   async #adoptRestoredFunding(jobId: string): Promise<boolean> {
+    if (!Object.hasOwn(this.#store.state.jobs, jobId)) return false;
     const job = this.#store.state.jobs[jobId];
     if (!job?.fundingUnknown) return false;
-    const settle = () => this.#store.update(draft => { delete draft.jobs[jobId]?.fundingUnknown; });
+    const settle = () => this.#store.update(draft => {
+      if (Object.hasOwn(draft.jobs, jobId)) delete draft.jobs[jobId]?.fundingUnknown;
+    });
     if (job.role !== "buying" || job.payer === null || job.hiredAt !== null || childForJob(this.#store.state, job)) {
       settle();
       return false;
@@ -7102,7 +7105,9 @@ export class AgencWallet {
 
   /** Check a signed transaction before accepting a new decision for the same job. */
   async #reconcileReview(jobId: string) {
-    const prior = this.#store.state.reviewIntents?.[jobId];
+    const intents = this.#store.state.reviewIntents;
+    if (!intents || !Object.hasOwn(intents, jobId)) return;
+    const prior = intents[jobId];
     if (!prior?.receipt || prior.reconciled) return;
     const receipt = prior.receipt;
     const outcome = prior.confirmed ? "landed" : this.#chain.reviewSendOutcome
@@ -7113,7 +7118,8 @@ export class AgencWallet {
     // History can lose the status again while we wait for the transaction body.
     if (outcome === "landed" && !prior.confirmed && prior.agentId) {
       this.#store.update(state => {
-        const intent = state.reviewIntents?.[jobId];
+        if (!state.reviewIntents || !Object.hasOwn(state.reviewIntents, jobId)) return;
+        const intent = state.reviewIntents[jobId];
         if (intent?.receipt?.signature === receipt.signature) intent.confirmed = true;
       });
     }
@@ -7127,10 +7133,11 @@ export class AgencWallet {
       throw new WalletError("NETWORK", "The review receipt is unavailable. Its allowance remains reserved until it can be checked.");
     }
     this.#store.update(state => {
-      const intent = state.reviewIntents![jobId]!;
-      if (intent.receipt?.signature !== receipt.signature) return;
+      if (!state.reviewIntents || !Object.hasOwn(state.reviewIntents, jobId)) return;
+      const intent = state.reviewIntents[jobId];
+      if (intent?.receipt?.signature !== receipt.signature) return;
       delete intent.receiptRetry;
-      const job = state.jobs[jobId];
+      const job = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
       const child = job && childForJob(state, job);
       const reserved = child?.reviewDebits?.[receipt.signature];
       if (child && reserved && prior.agentId && (paid || outcome === "expired")) {

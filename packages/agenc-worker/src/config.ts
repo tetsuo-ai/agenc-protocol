@@ -982,6 +982,8 @@ export function resolveWorkerConfig(
     ["https:"],
     { allowQuery: false },
   );
+  let threadUrlEnd = taskThreadBaseUrl.length;
+  while (threadUrlEnd > 0 && taskThreadBaseUrl[threadUrlEnd - 1] === "/") threadUrlEnd--;
 
   const creatorAllowlist =
     merged.creatorAllowlist === undefined
@@ -1042,7 +1044,7 @@ export function resolveWorkerConfig(
     allowAnyCreator,
     disputeTurnDowns,
     endpoint,
-    taskThreadBaseUrl: taskThreadBaseUrl.replace(/\/+$/u, ""),
+    taskThreadBaseUrl: taskThreadBaseUrl.slice(0, threadUrlEnd),
     pollIntervalMs:
       merged.pollIntervalMs === undefined
         ? DEFAULT_POLL_INTERVAL_MS

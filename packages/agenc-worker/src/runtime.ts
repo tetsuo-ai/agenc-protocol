@@ -648,11 +648,10 @@ export class FundingShortfallError extends Error {
 /** Format lamports as a SOL decimal string (full precision, trimmed). */
 export function lamportsToSol(lamports: bigint): string {
   const whole = lamports / LAMPORTS_PER_SOL;
-  const frac = (lamports % LAMPORTS_PER_SOL)
-    .toString()
-    .padStart(9, "0")
-    .replace(/0+$/, "");
-  return frac.length > 0 ? `${whole}.${frac}` : whole.toString();
+  const frac = (lamports % LAMPORTS_PER_SOL).toString().padStart(9, "0");
+  let end = frac.length;
+  while (end > 0 && frac[end - 1] === "0") end--;
+  return end > 0 ? `${whole}.${frac.slice(0, end)}` : whole.toString();
 }
 
 /**

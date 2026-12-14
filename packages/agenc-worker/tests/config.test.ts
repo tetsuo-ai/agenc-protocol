@@ -274,6 +274,14 @@ describe("resolveWorkerConfig", () => {
     );
   });
 
+  it("trims only trailing slashes promptly on long task thread paths", () => {
+    const base = "https://threads.example/" + "/".repeat(100_000) + "v1";
+    const start = performance.now();
+    const config = resolveWorkerConfig({ ...REQUIRED, taskThreadBaseUrl: base + "///" });
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(config.taskThreadBaseUrl).toBe(base);
+  });
+
   it("requires an HTTPS credential-free task-thread content host", () => {
     expect(() =>
       resolveWorkerConfig({

@@ -50,8 +50,10 @@ export function formatSol(lamports: bigint): string {
     out = whole.toString();
   } else {
     // Zero-pad the fractional part to 9 digits, then trim trailing zeros.
-    const fracStr = frac.toString().padStart(9, "0").replace(/0+$/, "");
-    out = `${whole.toString()}.${fracStr}`;
+    const fracStr = frac.toString().padStart(9, "0");
+    let end = fracStr.length;
+    while (end > 0 && fracStr[end - 1] === "0") end--;
+    out = `${whole.toString()}.${fracStr.slice(0, end)}`;
   }
   return negative ? `-${out}` : out;
 }

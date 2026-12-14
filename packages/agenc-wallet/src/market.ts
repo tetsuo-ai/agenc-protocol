@@ -1,5 +1,6 @@
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { approvalFeeLimit } from "./approval.js";
+import { trimTrailingZeros } from "./client/format.js";
 import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // Chain-facing marketplace steps for the buyer side: read a listing, resolve
 // the moderation gate, hire, activate, review, cancel, tidy up.
@@ -609,7 +610,7 @@ async function requireBalanceFor(
 /** Lamports as SOL, every digit kept, trailing zeros dropped. */
 export function solText(lamports: bigint): string {
   const whole = lamports / 1_000_000_000n;
-  const frac = (lamports % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/u, "");
+  const frac = trimTrailingZeros((lamports % 1_000_000_000n).toString().padStart(9, "0"));
   return `${whole}${frac.length > 0 ? `.${frac}` : ""} SOL`;
 }
 

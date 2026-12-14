@@ -6,7 +6,18 @@ import { money, approvalView } from "../src/views.js";
 import { jobIdentity } from "../src/job-terms.js";
 import { ata, checkedBatch, readToken, SPL, tokenInput } from "../src/token.js";
 import { buildJobQuote } from "../src/job-quote.js";
+import { fractionalQuoteUsd } from "../src/job-money.js";
+import { solText } from "../src/market.js";
 import type { JobRecord } from "../src/store.js";
+
+it("keeps all significant digits in SOL and sub-cent quotes", () => {
+  expect(solText(0n)).toBe("0 SOL");
+  expect(solText(10_000_000_000n)).toBe("10 SOL");
+  expect(solText(1_000_000_010n)).toBe("1.00000001 SOL");
+  expect(solText(18446744073709551615n)).toBe("18446744073.709551615 SOL");
+  expect(fractionalQuoteUsd(1_000_000n, 100)).toBeUndefined();
+  expect(fractionalQuoteUsd(1_000_000_010n, 100.25)).toBe("100.2500010025");
+});
 
 describe("USDC", () => {
   it("round trips six places and the full u64 range without a SOL rate", () => {
