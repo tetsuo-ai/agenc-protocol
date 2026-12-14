@@ -550,12 +550,16 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
     async getRewardLookupAccounts(table: Address, protocol: Address) {
       const { context, value } = await (rpc as unknown as Rpc<GetMultipleAccountsApi>)
         .getMultipleAccounts([table, protocol], { encoding: "base64", commitment }).send();
-      const decode = (address: Address, account: typeof value[number]) => {
-        if (!account || account.data[1] !== "base64") return null;
+      const decode = (address: Address, account: (typeof value)[number] | undefined) => {
+        if (account?.data?.[1] !== "base64" || typeof account.data[0] !== "string") return null;
         return { address, programAddress: account.owner, executable: account.executable,
           data: getBase64Encoder().encode(account.data[0]) };
       };
-      return { slot: context.slot, table: decode(table, value[0]), protocol: decode(protocol, value[1]) };
+      return {
+        slot: context.slot,
+        table: decode(table, value?.[0]),
+        protocol: decode(protocol, value?.[1]),
+      };
     },
   };
 

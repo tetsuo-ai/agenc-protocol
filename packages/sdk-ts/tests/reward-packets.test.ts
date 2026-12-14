@@ -24,6 +24,7 @@ import {
 import {
   CLASSIC_TOKEN_PROGRAM,
   createMarketplaceClient,
+  createRpcTransport,
   facade,
   getSetComputeUnitLimitInstruction,
   getSetComputeUnitPriceInstruction,
@@ -299,7 +300,6 @@ it.each(["ok", "stale", "compute"])(
   "rechecks table, estimator and simulation on a proven RPC retry (%s)",
   async (change) => {
     const f = await fixture();
-    const { createRpcTransport } = await import("../src/index.js");
     let attempts = 0;
     const rpc = {
       getSignatureStatuses: () => ({
@@ -414,4 +414,71 @@ it("keeps duplicate roles in order while loading the effective writable key once
   expect(keys.filter((k) => k === treasury)).toHaveLength(1);
   expect(msg.instructions[2].accountIndices?.map((i) => keys[i])).toEqual(accounts.map((m) => m.address));
   expect(msg.instructions[3].accountIndices?.map((i) => keys[i])).toEqual(ix.accounts!.map((m) => m.address));
+});
+
+describe("RPC reward lookup pair", () => {
+  it.each([
+    "empty response",
+    "truncated response",
+    "missing table",
+    "missing protocol",
+    "null table",
+    "null protocol",
+    "absent table data",
+    "absent protocol data",
+    "null table data",
+    "null protocol data",
+    "truncated table data",
+    "truncated protocol data",
+    "valid pair",
+  ])("checks %s before signing a large packet", async (scenario) => {
+    const f = await fixture();
+    const { table, protocol, slot } = f.snapshot;
+    const encode = (account: typeof table | typeof protocol) => ({
+      owner: account.programAddress,
+      executable: false,
+      data: [Buffer.from(account.data).toString("base64"), "base64"],
+    });
+    const value: unknown[] = [encode(table), encode(protocol)];
+    if (scenario === "empty response") value.length = 0;
+    if (scenario === "truncated response") value.length = 1;
+    const index = scenario.includes("table") ? 0 : 1;
+    if (scenario.startsWith("missing")) delete value[index];
+    if (scenario === "null table" || scenario === "null protocol") value[index] = null;
+    if (scenario.endsWith("data")) {
+      const account = encode(index === 0 ? table : protocol);
+      const data = scenario.startsWith("truncated")
+        ? [account.data[0].slice(0, 4), "base64"]
+        : scenario.startsWith("null") ? null : undefined;
+      value[index] = { ...account, data };
+    }
+    const rpc = {
+      getMultipleAccounts: vi.fn(() => ({ send: async () => ({ context: { slot }, value }) })),
+      getLatestBlockhash: vi.fn(),
+      getEpochInfo: vi.fn(),
+      getSignatureStatuses: vi.fn(),
+      sendTransaction: vi.fn(),
+    };
+    const { getRewardLookupAccounts } = createRpcTransport({ rpc });
+    const client = createMarketplaceClient({
+      ...f.settings,
+      rewardLookupTable: f.rewardLookupTable,
+      transport: { ...f.transport, getRewardLookupAccounts },
+    });
+    const sent = client.send(f.packet(1173));
+    if (scenario === "valid pair") {
+      await sent;
+      expect(f.signer.signTransactions).toHaveBeenCalledOnce();
+      expect(f.transport.sendAndConfirm).toHaveBeenCalledOnce();
+    } else {
+      await expect(sent).rejects.toThrow(
+        index === 0 ? /invalid frozen reward lookup table/i : /invalid protocol configuration/i,
+      );
+      expect(f.transport.simulateTransaction).not.toHaveBeenCalled();
+      f.untouched();
+    }
+    expect(rpc.getMultipleAccounts).toHaveBeenCalledExactlyOnceWith(
+      [table.address, protocol.address], { encoding: "base64", commitment: "confirmed" },
+    );
+  });
 });
