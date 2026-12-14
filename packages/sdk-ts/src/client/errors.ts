@@ -12,6 +12,7 @@ import {
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
 } from "@solana/kit";
+import { failedTokenPayment } from "../rewardCurrency.js";
 import * as generatedErrors from "../generated/errors/agencCoordination.js";
 
 const ERROR_CONSTANT_PREFIX = "AGENC_COORDINATION_ERROR__";
@@ -469,6 +470,9 @@ export function toAgencError(
     message = "Transaction failed";
   }
 
+  const payment = failedTokenPayment({ code, logs });
+  if (payment)
+    message += `. The token balance was too low for the ${payment}. A failed transaction can still cost SOL. Check the balance before retrying.`;
   return new AgencError(message, {
     code,
     errorName,

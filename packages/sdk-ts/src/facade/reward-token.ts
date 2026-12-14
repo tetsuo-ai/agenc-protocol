@@ -28,16 +28,15 @@ import {
   CLASSIC_TOKEN_PROGRAM,
   classicMintDecimals,
   decodeRewardMintTerms,
-  decodeTokenLedgerTerms,
-  tokenLedgerClaimSize,
-  money,
+  decodeBoundTokenLedger,
+  TokenPaymentShortfall, money,
   tokenLayout,
   tokenTerms,
   writableTokenRole,
 } from "../rewardCurrency.js";
 import { slots } from "./reward-slots.js";
 import { decodeTaskAccount } from "./task-read.js";
-import type { ReadAccountSnapshot } from "./turn-downs.js";
+import type { ProgramAccountSnapshot, ReadAccountSnapshot } from "./turn-downs.js";
 
 const tokenProgram = address(CLASSIC_TOKEN_PROGRAM);
 const associatedTokenProgram = address(ASSOCIATED_TOKEN_PROGRAM);
@@ -59,6 +58,30 @@ export async function rewardAta(owner: Address, mint: Address) {
   )[0];
 }
 
+/** Validate even a zero-balance source. Never treat a System account as a funded ATA. */
+export function rewardAccountBalance(
+  account: ProgramAccountSnapshot, wallet: Address, mint: Address,
+) {
+  const data = account.data;
+  if (account.owner !== tokenProgram || account.executable || data.length !== 165 ||
+      data[108] !== 1 || !encode(mint).every((v, i) => data[i] === v) ||
+      !encode(wallet).every((v, i) => data[32 + i] === v))
+    throw new Error("Invalid or frozen token account for " + mint);
+  return new DataView(Uint8Array.from(data).buffer).getBigUint64(64, true);
+}
+
+export async function requireTokenPayment(
+  read: ReadAccountSnapshot, wallet: Address, mint: Address,
+  amount: bigint, purpose: "reward" | "deposit" | "bond", decimals: number,
+) {
+  const source = await read(await rewardAta(wallet, mint));
+  if (!source || rewardAccountBalance(source, wallet, mint) < amount) {
+    throw new TokenPaymentShortfall(
+      `The ${purpose} needs ${money(amount, mint, decimals).display} in the paying balance. Keep SOL for rent and fees.`,
+    );
+  }
+}
+
 async function owned(
   read: ReadAccountSnapshot,
   key: Address,
@@ -66,7 +89,7 @@ async function owned(
   label: string,
 ) {
   const account = await read(key);
-  if (!account || account.owner !== owner) throw new Error(label);
+  if (!account || account.executable || account.owner !== owner) throw new Error(label);
   return new Uint8Array(account.data);
 }
 const mintData = (read: ReadAccountSnapshot, mint: Address) =>
@@ -105,24 +128,26 @@ export async function readTaskTokenTerms(
   const mint = unwrapOption(account.rewardMint);
   if (!mint) throw new Error("Task has no token reward");
   const [ledger] = await findTokenLedgerPda(task);
-  const data = await owned(
-    read,
-    ledger,
-    programAddress,
-    "Missing token ledger",
-  );
-  const terms = decodeTokenLedgerTerms(
-    data,
-    encode(task),
-    encode(mint),
-    encode(account.creator),
+  const snapshot = await read(ledger);
+  if (!snapshot || snapshot.executable || snapshot.owner !== programAddress)
+    throw new Error("Missing or invalid token ledger");
+  const terms = decodeBoundTokenLedger(
+    snapshot.data, encode(task), encode(mint), encode(account.creator),
   );
   const decimals = await readRewardDecimals(read, mint);
   return {
     mint,
     decimals,
-    ...terms,
-    claimLedgerSize: tokenLedgerClaimSize(data),
+    ledger,
+    ledgerLamports: snapshot.lamports,
+    ledgerSize: terms.ledgerSize,
+    claimLedgerSize: terms.claimLedgerSize,
+    deposit: terms.deposit,
+    bond: terms.bond,
+    sealed: terms.sealed,
+    deposits: terms.deposits,
+    depositRent: terms.depositRent,
+    credits: terms.credits,
     reward: money(account.rewardAmount, mint, decimals),
   };
 }
@@ -242,12 +267,22 @@ export async function withRewardAccounts<T extends Wire>(
     ) {
       throw new Error("Bid and contest tasks require SOL");
     }
+    if (kind === "claim_task_with_job_spec" || kind === "dispute_rejection" || kind === "initiate_dispute") {
+      const terms = await readTaskTokenTerms(read, task, live);
+      if (terms.sealed) throw new Error("Token ledger is sealed");
+      const purpose = kind === "claim_task_with_job_spec" ? "deposit" : "bond";
+      await requireTokenPayment(read, authority, mint, terms[purpose], purpose, terms.decimals);
+    }
     buyer = live.creator;
     if (live.operatorFeeBps > 0) operator = live.operator;
     if (live.referrerFeeBps > 0) referrer = live.referrer;
   }
-  if (amount !== undefined)
-    tokenTerms(amount, await readRewardMint(read, mint));
+  if (amount !== undefined) {
+    const entry = await readRewardMint(read, mint);
+    tokenTerms(amount, entry);
+    if (kind !== "create_service_listing" && kind !== "update_service_listing")
+      await requireTokenPayment(read, creator, mint, amount, "reward", entry.decimals);
+  }
   const escrow = task ? (await findEscrowPda({ task }))[0] : undefined;
   const worker =
     kind === "cancel_dispute"
@@ -361,7 +396,7 @@ export async function withdrawTokenCredit(
 ) {
   const [ledger] = await findTokenLedgerPda(task);
   const [escrow] = await findEscrowPda({ task });
-  return getWithdrawTokenCreditInstruction({
+  const ix = getWithdrawTokenCreditInstruction({
     ledger,
     escrow,
     tokenEscrowAta: await rewardAta(escrow, mint),
@@ -370,4 +405,10 @@ export async function withdrawTokenCredit(
     recipientTokenAccount: await rewardAta(recipient, mint),
     creator,
   });
+  // The IDL permits a readonly wallet for a token-only credit. A paid
+  // reservation also returns SOL, even when another wallet cranks the exit.
+  const accounts = ix.accounts.map((meta, index) =>
+    index === 4 ? { ...meta, role: AccountRole.WRITABLE } : meta,
+  );
+  return { ...ix, accounts };
 }

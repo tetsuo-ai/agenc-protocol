@@ -227,7 +227,7 @@ describe("task facade async intent boundaries", () => {
       constraintHash: null,
       minReputation: 0,
       rewardMintArg: rewardMint,
-      rewardToken: allowed(A),
+      rewardToken: allowed(A, true, signerA.address),
       referrer,
       referrerFeeBps: 25,
     });
@@ -280,7 +280,7 @@ describe("task facade async intent boundaries", () => {
       dependencyType: DependencyType.Data,
       minReputation: 0,
       rewardMintArg: rewardMint,
-      rewardToken: allowed(A),
+      rewardToken: allowed(A, true, signerA.address),
     });
     rewardMint.value = D;
 

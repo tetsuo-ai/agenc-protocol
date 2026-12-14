@@ -153,6 +153,15 @@ after those constraints. All failures roll back account creation and CPIs.
 
 ## Failed payments and recovery
 
+Before signing, check the paying account for the full reward, worker deposit
+or dispute bond in token base units. Check SOL for rent and fees separately.
+A local refusal costs nothing. A landed failure rolls back the payment and
+can still cost a SOL fee. Code 1 alone does not identify a token shortfall.
+Require the failing classic Token program's Transfer logs to report
+insufficient funds inside the relevant payment instruction. Reconcile an
+unknown signature and the task state before retrying. After a confirmed
+shortfall, fund the paying account and check the quote again.
+
 Reject wrong program, mint, PDA, ATA, authority or payee. Use existing
 MissingTokenAccounts, InvalidTokenMint, InvalidTokenEscrow,
 InvalidTokenAccountOwner, TokenEscrowFrozen, TokenTransferFailed,

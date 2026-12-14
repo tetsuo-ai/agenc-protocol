@@ -22,3 +22,4 @@ export * from "./surface.js";
 export type { TaskCreationQuotaInput } from "./task-quota.js";
 export type RewardTokenInput = import("./reward-token.js").RewardTokenInput;
 export * from "./reward-token.js";
+export * from "./token-rent.js";

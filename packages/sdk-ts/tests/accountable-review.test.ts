@@ -541,7 +541,7 @@ describe("token settlements after allowlist removal", () => {
     const program = AGENC_COORDINATION_PROGRAM_ADDRESS;
     const [ledger] = await facade.findTokenLedgerPda(TASK);
     const encode = getAddressEncoder();
-    const snapshot = new Uint8Array(733);
+    const snapshot = new Uint8Array(861);
     snapshot.set([156,247,9,188,54,108,85,77,...encode.encode(TASK),...encode.encode(mint),...encode.encode(CREATOR)]);
     const terms = new DataView(snapshot.buffer);
     terms.setBigUint64(104,300000n,true);
@@ -549,6 +549,14 @@ describe("token settlements after allowlist removal", () => {
     const bytes = new Uint8Array(82);
     bytes.set([6,1,1],44);
     const readAccount = async (account:Address) => {
+      if (account === await facade.rewardAta(WORKER_WALLET, mint)) {
+        const data = Buffer.alloc(165);
+        data.set(encode.encode(mint));
+        data.set(encode.encode(WORKER_WALLET), 32);
+        data[108] = 1;
+        data.writeBigUInt64LE(600000n, 64);
+        return { owner: address(CLASSIC_TOKEN_PROGRAM), data };
+      }
       if (account === ledger) return {owner:program,data:snapshot};
       if (account === mint) return {owner:address(CLASSIC_TOKEN_PROGRAM),data:bytes};
       if (account === TASK) return {owner:program,data:getTaskEncoder().encode(taskArgs({

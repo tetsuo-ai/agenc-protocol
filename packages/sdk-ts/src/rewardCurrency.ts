@@ -1,4 +1,5 @@
 import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS,
   getRewardMintDecoder,
   getRewardMintDiscriminatorBytes,
   getRewardMintSize,
@@ -12,6 +13,36 @@ export const CLASSIC_TOKEN_PROGRAM =
   "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export const ASSOCIATED_TOKEN_PROGRAM =
   "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export class TokenPaymentShortfall extends Error {
+  override name = "TokenPaymentShortfall";
+}
+
+const payments = new Map([
+  ["CreateTask", "reward"], ["CreateDependentTask", "reward"], ["CreateTaskHumanless", "reward"],
+  ["HireFromListing", "reward"], ["HireFromListingHumanless", "reward"],
+  ["ClaimTaskWithJobSpec", "deposit"], ["DisputeRejection", "bond"], ["InitiateDispute", "bond"],
+] as const);
+
+/** Attribute code 1 only to the failing CPI, never to an earlier transfer or another program. */
+export function failedTokenPayment(error: { code: number | null; logs: readonly string[] }) {
+  if (error.code !== 1) return null;
+  const { logs } = error;
+  const parent = `Program ${AGENC_COORDINATION_PROGRAM_ADDRESS}`;
+  const token = `Program ${CLASSIC_TOKEN_PROGRAM}`;
+  const start = logs.lastIndexOf(parent + " invoke [1]");
+  const transfer = logs.lastIndexOf(token + " invoke [2]");
+  if (start < 0 || transfer <= start || logs[transfer + 1] !== "Program log: Instruction: Transfer" ||
+      logs[transfer + 2] !== "Program log: Error: insufficient funds") return null;
+  let end = transfer + 3;
+  if (logs[end]?.startsWith(token + " consumed ")) end++;
+  if (logs[end++] !== token + " failed: custom program error: 0x1") return null;
+  if (logs[end]?.startsWith(parent + " consumed ")) end++;
+  if (logs[end] !== parent + " failed: custom program error: 0x1") return null;
+  for (const [name, purpose] of payments)
+    if (logs[start + 1] === "Program log: Instruction: " + name) return purpose;
+  return null;
+}
+
 export type Money = {
   mint: string;
   decimals: number;
@@ -116,14 +147,41 @@ export function tokenTerms(reward: bigint, entry: RewardMintTerms, parts = 1) {
   };
 }
 
-/** A new claim reserves another twelve credit slots beyond the live vector. */
+/** Allocation includes the discriminator, header and twelve reserved credits. */
+export const TOKEN_LEDGER_BASE_SIZE = 861;
+const CREDIT_SIZE = 48;
+const CREDITS_OFFSET = 285;
+
+/** Reserve one slot beyond the live allocation only while a credit is unpaid. */
 export function tokenLedgerClaimSize(data: Bytes): number {
-  if (data.length < 253 || data[248]! > 1)
-    throw new Error("Invalid token ledger header");
-  const count = new DataView(Uint8Array.from(data).buffer).getUint32(249, true);
-  if (253 + count * 40 > data.length)
+  if (
+    data.length < TOKEN_LEDGER_BASE_SIZE ||
+    (data.length - TOKEN_LEDGER_BASE_SIZE) % CREDIT_SIZE !== 0 ||
+    !matches(data, 0, getTokenLedgerDiscriminatorBytes()) ||
+    data[280]! > 1
+  ) throw new Error("Invalid token ledger header");
+  // Bound the vector before handing its count to the generated decoder.
+  const count = new DataView(Uint8Array.from(data).buffer).getUint32(281, true);
+  if (CREDITS_OFFSET + count * CREDIT_SIZE > data.length)
     throw new Error("Invalid token ledger credits");
-  return 733 + count * 40;
+  return data.length + (count ? CREDIT_SIZE : 0);
+}
+
+export function decodeBoundTokenLedger(
+  data: Bytes,
+  task: Bytes,
+  mint: Bytes,
+  creator?: Bytes,
+) {
+  const claimLedgerSize = tokenLedgerClaimSize(data);
+  if (
+    ![task, mint, ...(creator ? [creator] : [])].every(
+      (key, index) => key.length === 32 && matches(data, 8 + index * 32, key),
+    )
+  ) throw new Error("Invalid token ledger for this task, mint or creator");
+  const ledger = getTokenLedgerDecoder().decode(Uint8Array.from(data));
+  if (!ledger.deposit || !ledger.bond) throw new Error("Invalid token ledger terms");
+  return { ...ledger, ledgerSize: data.length, claimLedgerSize };
 }
 
 export function decodeTokenLedgerTerms(
@@ -132,19 +190,26 @@ export function decodeTokenLedgerTerms(
   mint: Bytes,
   creator: Bytes,
 ) {
-  if (
-    data.length < 253 ||
-    !matches(data, 0, getTokenLedgerDiscriminatorBytes()) ||
-    ![task, mint, creator].every(
-      (key, index) => key.length === 32 && matches(data, 8 + index * 32, key),
-    )
-  ) {
-    throw new Error("Invalid token ledger for this task, mint or creator");
-  }
-  tokenLedgerClaimSize(data);
-  const { deposit, bond } = getTokenLedgerDecoder().decode(Uint8Array.from(data));
-  if (!deposit || !bond) throw new Error("Invalid token ledger terms");
+  const { deposit, bond } = decodeBoundTokenLedger(data, task, mint, creator);
   return { deposit, bond };
+}
+
+export function rentShortfall(minimum: bigint, funded: bigint): bigint {
+  if (typeof minimum !== "bigint" || minimum <= 0n ||
+      typeof funded !== "bigint" || funded < 0n)
+    throw new Error("Invalid rent or account balance");
+  return minimum > funded ? minimum - funded : 0n;
+}
+
+/** Do not charge a worker for base rent, even after a rent schedule change. */
+export async function tokenLedgerGrowth(
+  terms: { ledgerSize: number; claimLedgerSize: number; ledgerLamports: bigint | undefined },
+  minimum: (size: number) => Promise<bigint>,
+) {
+  if (terms.claimLedgerSize === terms.ledgerSize) return 0n;
+  if (terms.ledgerLamports === undefined)
+    throw new Error("Missing token ledger balance");
+  return rentShortfall(await minimum(terms.claimLedgerSize), terms.ledgerLamports);
 }
 
 // Prefix precedes every existing remaining account, including owner signers,

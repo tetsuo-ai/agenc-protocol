@@ -706,7 +706,7 @@ describe("indexer trust and resource boundaries", () => {
 
   it("checks a token hire against the listing, allowlist and entire account prefix", async () => {
     const mint = addrFromByte(0x71);
-    const pin = allowed(mint);
+    const pin = allowed(mint, true, buyer);
     const { bytes } = asIndexerItem(listing, listingFixtureArgs({ priceMint: mint }));
     const rewardToken = {
       mint, readAccount: async (key: Address) => key === listing

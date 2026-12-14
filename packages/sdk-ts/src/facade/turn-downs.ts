@@ -27,7 +27,7 @@ import {
   findDisputeRejectionDisputeBondPda,
   findTaskSubmissionPda,
   findWorkerStatsPda,
-  getAgentStatsDiscriminatorBytes,
+  getAgentStatsDiscriminatorBytes, getAgentStatsDecoder,
   getAgentStatsSize,
   getCreatorStatsDecoder,
   getCreatorStatsDiscriminatorBytes,
@@ -51,6 +51,7 @@ import {
 /** The owner and bytes of an account, as any RPC `getAccountInfo` returns them. */
 export type ProgramAccountSnapshot = {
   readonly lamports?: bigint;
+  readonly executable?: boolean;
   readonly owner: Address;
   readonly data: Uint8Array | ReadonlyUint8Array;
 };
@@ -71,7 +72,7 @@ export function accountSnapshotReader(
   return async (account) => {
     const encoded = await fetchEncodedAccount(rpc, account);
     if (!encoded.exists) return null;
-    return { owner: encoded.programAddress, data: encoded.data, lamports: encoded.lamports };
+    return { owner: encoded.programAddress, data: encoded.data, lamports: encoded.lamports, executable: encoded.executable };
   };
 }
 
@@ -324,20 +325,25 @@ function hasProgramAccount(
 export async function missingRecordCost(
   read: ReadAccountSnapshot,
   getMinimumBalanceForRentExemption: (space: number) => Promise<bigint>,
-  parties: { creator?: Address; workerAgent?: Address },
+  parties: { creator?: Address; workerAgent?: Address; verifyRecords?: boolean },
 ): Promise<MissingRecordCost> {
   const entry = async (
     address: Address,
     discriminator: ReadonlyUint8Array,
     size: number,
+    matchesParty: (data: Uint8Array) => boolean,
   ): Promise<RecordCostEntry> => {
     const account = await read(address);
     const exists = hasProgramAccount(account, discriminator);
     if (account && !exists && (account.owner !== "11111111111111111111111111111111" || account.data.length)) {
       throw new Error("Invalid owner or contents for a marketplace record.");
     }
-    const rent = exists ? 0n : await getMinimumBalanceForRentExemption(size);
+    const rent = exists && !parties.verifyRecords ? 0n : await getMinimumBalanceForRentExemption(size);
     const prefunded = account?.lamports ?? 0n;
+    if (parties.verifyRecords && (account?.executable || (account && typeof account.lamports !== "bigint") ||
+        prefunded < 0n || typeof rent !== "bigint" || rent <= 0n ||
+        (exists && (account!.data.length !== size || prefunded < rent || !matchesParty(Uint8Array.from(account!.data))))))
+      throw new Error("Invalid marketplace record or balance");
     return {
       address,
       exists,
@@ -351,6 +357,7 @@ export async function missingRecordCost(
           (await findCreatorStatsPda({ authority: parties.creator }))[0],
           getCreatorStatsDiscriminatorBytes(),
           getCreatorStatsSize(),
+          data => getCreatorStatsDecoder().decode(data).wallet === parties.creator,
         );
   const workerRecord =
     parties.workerAgent === undefined
@@ -359,6 +366,7 @@ export async function missingRecordCost(
           (await findWorkerStatsPda({ worker: parties.workerAgent }))[0],
           getAgentStatsDiscriminatorBytes(),
           getAgentStatsSize(),
+          data => getAgentStatsDecoder().decode(data).agent === parties.workerAgent,
         );
   return {
     lamports: (creatorRecord?.lamports ?? 0n) + (workerRecord?.lamports ?? 0n),

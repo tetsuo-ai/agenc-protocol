@@ -53,7 +53,7 @@ describe("reward currency", () => {
     expect(read).toThrow();
   });
   it("uses the bound ledger after delisting", () => {
-    const data = new Uint8Array(733);
+    const data = new Uint8Array(861);
     const task = new Uint8Array(32).fill(1),
       mint = new Uint8Array(32).fill(2),
       creator = new Uint8Array(32).fill(3);
@@ -65,10 +65,22 @@ describe("reward currency", () => {
       bond: 9n,
     });
     expect(() => decodeTokenLedgerTerms(data, task, creator, mint)).toThrow();
-    expect(tokenLedgerClaimSize(data)).toBe(733);
-    data[249] = 2;
-    expect(tokenLedgerClaimSize(data)).toBe(813);
-    data[249] = 13;
+    expect(tokenLedgerClaimSize(data)).toBe(861);
+    expect(() => decodeTokenLedgerTerms(data.slice(0, 733), task, mint, creator)).toThrow();
+    expect(() => tokenLedgerClaimSize(data.slice(1))).toThrow();
+    data[280] = 2;
+    expect(() => tokenLedgerClaimSize(data)).toThrow();
+    data[280] = 0;
+    data[248] = 255; // paid rent, not a boolean
+    data[281] = 2;
+    expect(tokenLedgerClaimSize(data)).toBe(909);
+    const grown = new Uint8Array(957);
+    grown.set(data);
+    grown[281] = 1;
+    expect(tokenLedgerClaimSize(grown)).toBe(1005);
+    grown[281] = 0;
+    expect(tokenLedgerClaimSize(grown)).toBe(957);
+    data[281] = 13;
     expect(() => tokenLedgerClaimSize(data)).toThrow(/credits/);
   });
   it("preserves duplicate roles and fee order", () => {
@@ -121,18 +133,18 @@ it("binds task funding to the governed mint and escrow ATA before sending", asyn
     rewardMintArg: mint,
   };
   await expect(
-    facade.createTask({ ...request, rewardToken: allowed(mint), constraintHash: new Uint8Array(32).fill(1) }),
+    facade.createTask({ ...request, rewardToken: allowed(mint, true, wallet.address), constraintHash: new Uint8Array(32).fill(1) }),
   ).rejects.toThrow(/Private/);
   await expect(facade.createTask(request)).rejects.toThrow(/allowlist/);
   await expect(
     facade.createTask({ ...request, rewardToken: allowed(mint, false) }),
   ).rejects.toThrow(/allowlist/);
   await expect(
-    facade.createTask({ ...request, rewardToken: allowed(mint), taskType: 3 }),
+    facade.createTask({ ...request, rewardToken: allowed(mint, true, wallet.address), taskType: 3 }),
   ).rejects.toThrow(/SOL/);
   const ix = await facade.createTask({
     ...request,
-    rewardToken: allowed(mint),
+    rewardToken: allowed(mint, true, wallet.address),
   });
   const keys = ix.accounts.map((a) => a.address);
   const [escrow] = await findEscrowPda({ task: keys[0] });
@@ -172,11 +184,14 @@ it("wallet-only creator review uses the seven hire prefix accounts", async () =>
     minReputation: 0,
     reviewWindowSecs: 3600n,
   };
+  await expect(facade.createTaskHumanless({
+    ...request, rewardToken: allowed(mint, true, creator.address, 999999n),
+  })).rejects.toThrow(/reward.*1 USDC.*SOL/);
   const sol = await facade.createTaskHumanless(request);
   expect(sol.accounts).toHaveLength(7);
   const ix = await facade.createTaskHumanless({
     ...request,
-    rewardToken: allowed(mint),
+    rewardToken: allowed(mint, true, creator.address),
   });
   expect(ix.accounts.slice(7, 12).map((m) => m.address)).toEqual([
     (await facade.findRewardMintPda(mint))[0],
@@ -192,4 +207,61 @@ it("wallet-only creator review uses the seven hire prefix accounts", async () =>
       rewardToken: allowed(mint, false),
     }),
   ).rejects.toThrow(/allowlist/);
+});
+
+it("keeps a distinct withdrawal recipient writable without requiring a signature", async () => {
+  const recipient = address(USDC_MINT);
+  const ix = await facade.withdrawTokenCredit(AGENC_COORDINATION_PROGRAM_ADDRESS, recipient,
+    address("11111111111111111111111111111111"), recipient);
+  expect(ix.accounts[4]).toMatchObject({ address: recipient, role: 1 });
+});
+
+it("requires the failing classic Transfer inside the paying instruction to explain code 1", async () => {
+  const { failedTokenPayment, CLASSIC_TOKEN_PROGRAM: token } = await import("../src/rewardCurrency.js");
+  const { AGENC_COORDINATION_PROGRAM_ADDRESS: program } = await import("../src/generated/index.js");
+  for (const [name, purpose] of [["CreateTaskHumanless","reward"],["ClaimTaskWithJobSpec","deposit"],["DisputeRejection","bond"]]) {
+    const logs = [
+      `Program ${program} invoke [1]`, `Program log: Instruction: ${name}`,
+      `Program ${token} invoke [2]`, "Program log: Instruction: Transfer",
+      "Program log: Error: insufficient funds", `Program ${token} consumed 4300 of 287791 compute units`,
+      `Program ${token} failed: custom program error: 0x1`,
+      `Program ${program} failed: custom program error: 0x1`,
+    ];
+    expect(failedTokenPayment({code:1, logs})).toBe(purpose);
+    expect(failedTokenPayment({code:null, logs})).toBeNull();
+    for (const unrelated of [[], logs.slice(2), logs.slice(0,5), logs.filter(line => !line.includes("insufficient")),
+      logs.map(line => line.replace(token,"11111111111111111111111111111111")),
+      logs.map(line => line.replace("Transfer", "CloseAccount")),
+      logs.map(line => line.replace(String(name), "ReleaseClaim")),
+      [...logs.slice(0,5), `Program ${token} success`, logs[2]!, ...logs.slice(5)]])
+      expect(failedTokenPayment({code:1, logs:unrelated})).toBeNull();
+  }
+});
+
+it("prices only a missing allocation and rejects invalid records and token accounts", async () => {
+  const { getAgentStatsSize, getAgentStatsEncoder, tokenLedgerGrowth } = await import("../src/index.js");
+  const owner = address("11111111111111111111111111111111");
+  const mint = address(USDC_MINT);
+  const minimum = async (size: number) => BigInt(size + 128)*6960n;
+  const empty = {owner, data:new Uint8Array(), lamports:1000000n};
+  for (const [lamports, expected] of [[0n,2039280n],[1000000n,1039280n],[2039280n,0n],[2500000n,0n]] as const) {
+    const read = async () => ({...empty,lamports});
+    expect(await facade.rewardAtaRent(read,minimum,owner,mint)).toBe(expected);
+    await expect(facade.requireTokenPayment(read,owner,mint,1n,"deposit",6)).rejects.toThrow();
+  }
+  for (const bad of [{executable:true},{owner:mint},{data:Uint8Array.of(1)},{lamports:-1n}])
+    await expect(facade.rewardAtaRent(async () => ({...empty,...bad}),minimum,owner,mint)).rejects.toThrow();
+  const data = Uint8Array.from(getAgentStatsEncoder().encode({
+    agent:mint, tasksRejected:0n, disputesWon:0n, disputesLost:0n, claimsExpired:0n,
+    totalCancelled:0n,lastUpdated:0n,bump:255,reserved:new Uint8Array(32),
+  }));
+  const record = {owner:AGENC_COORDINATION_PROGRAM_ADDRESS, data, lamports:await minimum(getAgentStatsSize())};
+  expect(await facade.workerRecordRent(async () => record,minimum,mint)).toBe(0n);
+  await expect(facade.workerRecordRent(async () => record,minimum,owner)).rejects.toThrow();
+  for (const bad of [{executable:true},{data:data.slice(1)},{lamports:record.lamports-1n}])
+    await expect(facade.workerRecordRent(async () => ({...record,...bad}),minimum,mint)).rejects.toThrow();
+  expect(await tokenLedgerGrowth({ledgerSize:909,claimLedgerSize:909,ledgerLamports:0n},minimum)).toBe(0n);
+  const rent = await minimum(957);
+  for (const funded of [rent-1n,rent,rent+1n])
+    expect(await tokenLedgerGrowth({ledgerSize:909,claimLedgerSize:957,ledgerLamports:funded},minimum)).toBe(funded < rent ? 1n : 0n);
 });
