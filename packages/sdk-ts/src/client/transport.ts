@@ -1,10 +1,10 @@
-// The transport seam of the transaction runtime. A Transport owns exactly two
-// concerns — blockhash acquisition and (signed) transaction submission +
-// confirmation — so the SAME assemble/sign/retry/error pipeline in client.ts
-// runs unchanged against a real kit RPC, a litesvm in-process VM (see
-// tests-e2e/litesvm-transport.ts), or the P2.1 sandbox.
+// Blockhash, simulation, lookup and submission share a venue. The client
+// owns assembly, signing, error handling and retries for RPC and LiteSVM.
 import {
   getBase64EncodedWireTransaction,
+  getBase64Encoder,
+  type EncodedAccount,
+  type SimulateTransactionApi,
   getSignatureFromTransaction,
   isSolanaError,
   sendAndConfirmTransactionFactory,
@@ -83,6 +83,8 @@ export interface TransportSignatureStatus {
   err: unknown;
 }
 
+type LookupAccount = Pick<EncodedAccount, "address" | "programAddress" | "data" | "executable">;
+
 /**
  * Minimal seam between the client pipeline and a Solana execution venue.
  *
@@ -98,6 +100,19 @@ export interface TransportSignatureStatus {
  * create that capability by returning a matching error shape.
  */
 export interface Transport {
+  /** Unsigned final v0 transaction, including all signer slots. Required for token sends. */
+  simulateTransaction?(transaction: Transaction): Promise<{
+    err: unknown;
+    unitsConsumed?: bigint;
+    logs?: readonly string[] | null;
+    fee?: bigint | null;
+  }>;
+  /** One snapshot, including the slot at which both accounts were read. */
+  getRewardLookupAccounts?(table: Address, protocol: Address): Promise<{
+    slot: bigint;
+    table: LookupAccount | null;
+    protocol: LookupAccount | null;
+  }>;
   /**
    * Commitment that `sendAndConfirm` promises to reach. Custom transports may
    * omit this; expiry reconciliation then conservatively requires
@@ -524,6 +539,26 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
     };
   }
 
+  const rewardTransport = {
+    async simulateTransaction(tx: Transaction) {
+      const { value } = await (rpc as unknown as Rpc<SimulateTransactionApi>)
+        .simulateTransaction(getBase64EncodedWireTransaction(tx), {
+          encoding: "base64", commitment, sigVerify: false,
+        }).send();
+      return value;
+    },
+    async getRewardLookupAccounts(table: Address, protocol: Address) {
+      const { context, value } = await (rpc as unknown as Rpc<GetMultipleAccountsApi>)
+        .getMultipleAccounts([table, protocol], { encoding: "base64", commitment }).send();
+      const decode = (address: Address, account: typeof value[number]) => {
+        if (!account || account.data[1] !== "base64") return null;
+        return { address, programAddress: account.owner, executable: account.executable,
+          data: getBase64Encoder().encode(account.data[0]) };
+      };
+      return { slot: context.slot, table: decode(table, value[0]), protocol: decode(protocol, value[1]) };
+    },
+  };
+
   async function resolveAddressLookupTables(
     lookupTableAddresses: readonly Address[],
   ): Promise<AddressesByLookupTableAddress> {
@@ -572,6 +607,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
       getLatestBlockhash,
       getSignatureStatus,
       resolveAddressLookupTables,
+      ...rewardTransport,
       async sendAndConfirm(signedTx, beforeSend) {
         const signature = getSignatureFromTransaction(signedTx);
         try {
@@ -604,6 +640,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
     getLatestBlockhash,
     getSignatureStatus,
     resolveAddressLookupTables,
+    ...rewardTransport,
     async sendAndConfirm(signedTx, beforeSend) {
       const signature = getSignatureFromTransaction(signedTx);
       const wireTransaction = getBase64EncodedWireTransaction(signedTx);

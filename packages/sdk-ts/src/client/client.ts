@@ -33,6 +33,7 @@ import {
   type Instruction,
   type TransactionSigner,
 } from "@solana/kit";
+import { prepareRewardPacket, simulateRewardPacket, type RewardLookupTable } from "./reward-packet.js";
 import * as facade from "../facade/index.js";
 import {
   admittedSigners,
@@ -256,6 +257,8 @@ export type MarketplaceClientConnectionConfig =
 
 /** Full configuration for {@link createMarketplaceClient}. */
 export type MarketplaceClientConfig = MarketplaceClientConnectionConfig & {
+  /** Trusted operator configuration for large token packets on this connection. */
+  rewardLookupTable?: RewardLookupTable;
   /** The signer used as fee payer and embedded transaction signer. */
   signer: TransactionSigner;
   /**
@@ -635,6 +638,9 @@ export function createMarketplaceClient(
     config.computeUnitLimit ?? DEFAULT_COMPUTE_UNIT_LIMIT;
   const defaultComputeUnitPrice = config.computeUnitPrice;
   const estimateComputeBudget = config.estimateComputeBudget;
+  const rewardLookupTable = config.rewardLookupTable && Object.freeze({
+    address: address(config.rewardLookupTable.address), mint: address(config.rewardLookupTable.mint),
+  });
   const allowResign = config.allowResign !== false;
   const defaultMaxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
   const defaultReferrer =
@@ -851,44 +857,43 @@ export function createMarketplaceClient(
       options?.addressLookupTableAddresses ?? [],
       "MarketplaceClient.send: addressLookupTableAddresses",
     );
-    let lookupTables: AddressesByLookupTableAddress | undefined;
-    if (lookupTableAddresses.length > 0) {
-      if (transport.resolveAddressLookupTables === undefined) {
-        throw toAgencError(
-          new Error(
-            "MarketplaceClient.send: transport cannot resolve address lookup tables",
-          ),
-        );
-      }
-      try {
-        lookupTables = snapshotResolvedLookupTables(
-          lookupTableAddresses,
-          await transport.resolveAddressLookupTables(lookupTableAddresses),
-        );
-      } catch (error) {
-        throw toAgencError(error);
-      }
-    }
-    if (estimateComputeBudget) {
-      try {
-        const budget = await estimateComputeBudget(allInstructions, lookupTables);
-        allInstructions = [
-          getSetComputeUnitLimitInstruction(budget.computeUnitLimit),
-          getSetComputeUnitPriceInstruction(budget.computeUnitPrice),
-          ...allInstructions,
-        ];
-      } catch (error) {
-        throw toAgencError(error);
-      }
-    }
+    const original = allInstructions;
+    const admit = options?.assertAuthorized;
+    const onSigned = options?.onSigned;
     let attempt = 0;
+    let lookupTables: AddressesByLookupTableAddress | undefined;
     for (;;) {
-      // Pre-submission steps (blockhash fetch, assembly, signing) are wrapped
-      // too: EVERY failure out of send() is an AgencError, with the original
-      // error preserved as `cause`. No transaction is in flight here, so
-      // these hydrate with `signature: null`.
       let signedTransaction: SignedTransaction;
+      let checkWire: (() => void) | undefined;
       try {
+        // Both estimator instructions have fixed length. Choose and size the
+        // packet before the first probe, then recheck on each fresh signature.
+        const reward = await prepareRewardPacket(signer.address, estimateComputeBudget ? [
+          getSetComputeUnitLimitInstruction(1_400_000),
+          getSetComputeUnitPriceInstruction(0n),
+          ...original,
+        ] : original, transport, rewardLookupTable);
+        if (reward) {
+          if (lookupTableAddresses.length) throw new Error("Use the configured reward lookup table for token sends.");
+          lookupTables = reward.lookupTables;
+        } else if (attempt === 0 && lookupTableAddresses.length) {
+          if (!transport.resolveAddressLookupTables)
+            throw new Error("MarketplaceClient.send: transport cannot resolve address lookup tables");
+          lookupTables = snapshotResolvedLookupTables(
+            lookupTableAddresses,
+            await transport.resolveAddressLookupTables(lookupTableAddresses),
+          );
+        }
+        if (estimateComputeBudget && (reward || attempt === 0)) {
+          const budget = await estimateComputeBudget(
+            reward ? canonicalizeInstructionSigners(original, signer) : original, lookupTables,
+          );
+          allInstructions = [
+            getSetComputeUnitLimitInstruction(budget.computeUnitLimit),
+            getSetComputeUnitPriceInstruction(budget.computeUnitPrice),
+            ...original,
+          ];
+        }
         const build = (lifetime: LatestBlockhash) => {
           const uncompressed = pipe(
             createTransactionMessage({ version: 0 }),
@@ -927,25 +932,33 @@ export function createMarketplaceClient(
         assertIsTransactionMessageWithinSizeLimit(message);
         // RE-SIGNED on every attempt: the message embeds the freshly fetched
         // blockhash, so a retry is a new signature over a new lifetime.
-        const admit = options?.assertAuthorized;
-        signedTransaction = (await (admit
+        const signers = getSignersFromTransactionMessage(message);
+        const validation = reward
+          ? await simulateRewardPacket(transport, compileTransaction(message), allInstructions, signers)
+          : undefined;
+        signedTransaction = (await (admit || validation
           ? signTransactionWithSigners(
-              admittedSigners(getSignersFromTransactionMessage(message), () => admit("sign")),
+              admittedSigners(signers, () => admit?.("sign"), validation?.checkMessage),
               compileTransaction(message),
             )
           : signTransactionMessageWithSigners(message))) as SignedTransaction;
         // Defense in depth at the transport seam. Signing must not be able to
         // turn a size-checked message into an oversized wire transaction.
         assertIsTransactionWithinSizeLimit(signedTransaction);
-        options?.onSigned?.(signedTransaction);
+        if (validation) {
+          checkWire = await validation.signed(signedTransaction);
+          checkWire();
+        }
+        onSigned?.(signedTransaction);
       } catch (error) {
         throw toAgencError(error);
       }
-      const guard = options?.assertAuthorized;
-      const beforeSend = guard && (() => {
+      const beforeSend = (admit || checkWire) && (() => {
+        try { checkWire?.(); } catch (error) { throw toAgencError(error); }
         const signature = getSignatureFromTransaction(signedTransaction);
-        try { guard("send", signature); }
+        try { admit?.("send", signature); }
         catch (cause) { throw new AgencError("The signed transaction was withheld.", { signature, cause }); }
+        try { checkWire?.(); } catch (error) { throw toAgencError(error); }
       });
       beforeSend?.();
       try {

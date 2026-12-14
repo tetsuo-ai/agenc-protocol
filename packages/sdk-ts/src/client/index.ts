@@ -36,3 +36,4 @@ export {
   type SendResult,
 } from "./client.js";
 export { stabilizeTransactionSigner } from "./signer-identity.js";
+export { prepareRewardPacket, type RewardLookupTable } from "./reward-packet.js";
