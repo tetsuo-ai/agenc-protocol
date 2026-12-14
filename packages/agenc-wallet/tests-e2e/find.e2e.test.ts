@@ -3,7 +3,7 @@
 // is asked to send and what comes back.
 import { getAddressDecoder } from "@solana/kit";
 import { createHostedServices } from "../src/services.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CENT, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
@@ -126,12 +126,20 @@ describe("finding a service", () => {
 
   it("links a public listing to its canonical page and keeps practice IDs local", async () => {
     world = await startWorld();
-    expect((await world.wallet.find({ query: world.listing })).services[0]).not.toHaveProperty("listingUrl");
-    await world.wallet.close();
-    // Same in-process chain and catalog, advertising the public network.
-    world.wallet = await world.reopen({ chain: { ...world.sandbox.chain, network: "mainnet" } });
-    expect((await world.wallet.find({ query: world.listing })).services[0]?.listingUrl)
-      .toBe(`https://agenc.ag/listings/${world.listing}`);
+    const relay = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ heartbeat: null }));
+    try {
+      expect((await world.wallet.find({ query: world.listing })).services[0]).not.toHaveProperty("listingUrl");
+      expect(relay).not.toHaveBeenCalled();
+      await world.wallet.close();
+      // Same in-process chain and catalog, advertising the public network.
+      world.wallet = await world.reopen({ chain: { ...world.sandbox.chain, network: "mainnet" } });
+      expect((await world.wallet.find({ query: world.listing })).services[0]?.listingUrl)
+        .toBe(`https://agenc.ag/listings/${world.listing}`);
+      expect(relay).toHaveBeenCalledExactlyOnceWith(`https://agenc.ag/api/listings/${world.listing}/availability`,
+        expect.objectContaining({ method: "GET" }));
+    } finally {
+      relay.mockRestore();
+    }
   });
 
   it("hands the list out a page at a time and says how many there are", async () => {
