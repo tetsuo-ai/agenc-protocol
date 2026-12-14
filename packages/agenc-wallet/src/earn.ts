@@ -909,7 +909,14 @@ export class EarnHost {
   activeHeldLane(agentId: string, readonly: boolean): WorkerDispatch | undefined {
     const entry = this.#running.get(agentId);
     const dispatch = readonly ? entry?.read : entry?.dispatch;
-    return dispatch && !entry?.controller.signal.aborted ? dispatch : undefined;
+    if (!dispatch || entry?.controller.signal.aborted) return undefined;
+    // A SOL-only scan can predate a chosen USDC claim. Give that held
+    // claim a zero-debit exit path without changing the watcher's limits.
+    return work => dispatch((ctx, worker, signal) => {
+      const claim = ctx.config.mintCaps ? null : loadState(ctx.stateDir).openClaim;
+      if (!claim?.chosen || workerMint(claim) !== USDC) return work(ctx, worker, signal);
+      return work({ ...ctx, config: { ...ctx.config, ...serviceMintLimits({}) } }, worker, signal);
+    });
   }
 
   heldLane(agentId: string, signer: () => Promise<KeyPairSigner>, readonly: boolean): WorkerDispatch {

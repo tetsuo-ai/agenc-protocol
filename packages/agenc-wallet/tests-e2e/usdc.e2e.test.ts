@@ -33,6 +33,7 @@ import {
   workerMetas,
 } from "../src/token.js";
 import { readProtocolConfig, readTask, sendDisputeTurnDown } from "../src/market.js";
+import { claimTrace } from "./claim-trace.js";
 import { approvedPost, confirmDecision, confirmPayout, startWorld, type World } from "./harness.js";
 
 const programPath = process.env.AGENC_USDC_PROGRAM;
@@ -641,14 +642,18 @@ it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", asy
 it.skipIf(!programPath).each([
   ["lists, hires, delivers and pays a USDC service through the wallet worker", "ready"],
   ["waits for collection of a deferred USDC seller payment", "frozen"],
+  ["clears the automatic claim journal on an admission veto after SDK simulation", "veto"],
   ["quotes a single partial provider ATA across two new USDC listings", "quote"],
 ] as const)(
   "%s",
   async (_, state) => {
     const { eventually } = await import("./harness.js");
+    const trace = claimTrace("automatic", state === "veto");
     world = await startWorld({
       programPath: programPath!,
+      ...trace.hooks,
       earn: {
+        assertNewClaimsOpen: trace.admission,
         executor: {
           argv: [process.execPath, "-e", "process.stdout.write('A short report about salt water.')", "{prompt}"],
           mode: "sandboxed",
@@ -698,14 +703,23 @@ it.skipIf(!programPath).each([
       expect(both.sellerFunding!.listingRent.lamports).toBe(String(2 * 5_742_000 + 1_039_280));
       return;
     }
+    trace.watch(world.dataDir, seller.id);
     await fund(provider, 1_000_000n);
     const { approval } = await wallet.hire(
       { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
       true,
     );
+    const before = await world.balance(provider);
     const job = await wallet.decideApproval(approval!.id, true);
+    if (state === "veto") {
+      await eventually(async () => trace.refused());
+      expect(await balance(provider)).toBe(1_000_000n);
+      expect(await world.balance(provider)).toBe(before);
+      return;
+    }
     await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered");
     expect(await balance(provider)).toBe(1_000_000n);
+    trace.verify();
     if (state === "frozen") await fund(provider, 1_000_000n, 2);
     await confirmPayout(wallet, job.id);
     if (state === "frozen") {
@@ -1291,3 +1305,50 @@ it.skipIf(!programPath).each(["request","hire"])(
       principal:"1000001",cancelRecord:String(cancel),cancelFee:"5000",returned:"10217280"}));
   },
 );
+
+it.skipIf(!programPath)("rechecks admission after SDK simulation and journals a chosen USDC claim before dispatch", async () => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  const trace = claimTrace("chosen");
+  world = await startWorld({
+    programPath: programPath!,
+    ...trace.hooks,
+    earn: {
+      assertNewClaimsOpen: trace.admission,
+      chosenRoomEnabled: () => true,
+      pollIntervalMs: 100,
+      executor: {
+        argv: [process.execPath, "-e", "process.stdout.write('A report')", "{prompt}"],
+        jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10_000, envAllowlist: [],
+      },
+    },
+  });
+  const { wallet } = world;
+  await seed();
+  const worker = await wallet.createAgent("Worker");
+  const who = worker.address as Address;
+  wallet.chooseWork(worker.id, true);
+  await fund(who, 300_000n);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await wallet.setPolicy(worker.id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(wallet, worker.id, true);
+  const { task } = await approvedPost(wallet, input);
+  await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.some(row => row.task === task));
+  trace.watch(world.dataDir, worker.id);
+  const quote = () => wallet.quoteWork(worker.id, task!, "claim");
+  const first = await quote();
+  const before = await world.balance(who);
+  await expect(wallet.decideWork(first.id, true)).rejects.toThrow();
+  expect(await balance(who)).toBe(300_000n);
+  expect(await world.balance(who)).toBe(before);
+  trace.retry();
+  const second = await quote();
+  expect(second.job.deposit).toMatchObject({ units: "300000", mint: USDC });
+  await expect(wallet.decideWork(second.id, true)).resolves.toEqual({ approved: true });
+  trace.verify();
+  expect(await balance(who)).toBe(0n);
+  expect(before - await world.balance(who)).toBe(BigInt(second.charge.units!));
+  await eventually(async () => (await wallet.openWork(worker.id)).held?.canSubmit);
+  const submit = await wallet.quoteWork(worker.id, task!, "submit");
+  await wallet.decideWork(submit.id, true);
+  expect(await balance(who)).toBe(300_000n);
+}, 30_000);
