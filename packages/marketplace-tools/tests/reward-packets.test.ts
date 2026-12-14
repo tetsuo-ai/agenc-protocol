@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import {
   address,
   generateKeyPairSigner,
+  getAddressEncoder,
   getCompiledTransactionMessageDecoder,
   getSignatureFromTransaction,
   getTransactionSize,
@@ -57,15 +58,27 @@ it("keeps unsigned token tool instructions intact through SDK packet admission",
       credits: [],
     }),
   );
+  const sources = await Promise.all([buyer, worker].map(async ({ address: wallet }) => {
+    const data = Buffer.alloc(165);
+    data.set(getAddressEncoder().encode(mint));
+    data.set(getAddressEncoder().encode(wallet), 32);
+    data.writeBigUInt64LE(wallet === buyer.address ? 2_500_000n : 600_000n, 64);
+    data[108] = 1;
+    return { address: await facade.rewardAta(wallet, mint), data, owner: address(CLASSIC_TOKEN_PROGRAM) };
+  }));
   const ctx: MarketplaceToolContext = {
     read: fakeTransport([task, listing]),
-    rpc: fakeRpc([
-      task,
-      listing,
-      { address: mint, data: bytes, owner: address(CLASSIC_TOKEN_PROGRAM) },
-      { address: entry, data: Uint8Array.from(terms) },
-      { address: ledger, data: snapshot },
-    ]) as never,
+    rpc: {
+      getMinimumBalanceForRentExemption: (size: bigint) => ({ send: async () => (size + 128n) * 6960n }),
+      ...fakeRpc([
+        task,
+        listing,
+        ...sources,
+        { address: mint, data: bytes, owner: address(CLASSIC_TOKEN_PROGRAM) },
+        { address: entry, data: Uint8Array.from(terms) },
+        { address: ledger, data: snapshot, lamports: 6_883_440n },
+      ]),
+    } as never,
   };
   const hex = "07".repeat(32);
   const work = { task: task.address, rewardMint: mint, worker: A_PROVIDER, workerAuthority: worker.address };
@@ -115,6 +128,13 @@ it("keeps unsigned token tool instructions intact through SDK packet admission",
   ];
   for (const [name, signer, args] of cases) {
     const view = (await getTool("prepare_" + name)!.handler(args, ctx)) as UnsignedInstructionView;
+    if (name.startsWith("hire")) expect(view).toMatchObject({
+      ledgerRent: { amount: "6883440" }, vaultRent: { amount: "2039280" },
+    });
+    if (name === "claim") expect(view).toMatchObject({
+      deposit: { amount: "300000" }, ledgerGrowth: { amount: "0" },
+    });
+    if (name === "dispute_rejection") expect(view).toMatchObject({ bond: { amount: "600000" } });
     expect(view.signatures).toEqual([]);
     const ix = {
       programAddress: address(view.programAddress),
@@ -152,5 +172,6 @@ it("keeps unsigned token tool instructions intact through SDK packet admission",
       view.accounts.map((a) => a.address),
     );
     expect(Buffer.from(sent.data!).toString("base64")).toBe(view.dataBase64);
+    if (process.env.AGENC_USDC_CU) console.log("MOCK", name, getTransactionSize(tx), msg.header.numSignerAccounts);
   }
 });
