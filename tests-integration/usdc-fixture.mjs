@@ -257,6 +257,15 @@ export async function close(w, { expected, escrow = w.mint ? w.escrow : null } =
   if (!expected) assert.equal(w.svm.getAccount(w.task).data.length, 56);
 }
 
+export function expire(w, expected, payer = w.crank) {
+  return tx(w, "expire_claim", makeProgram(payer).methods.expireClaim().accounts({
+    ...review(w), worker: w.providerAgent, systemProgram, workerCompletionBond: w.workerBond,
+    authority: payer.publicKey, escrow: w.escrow, rentRecipient: w.workerAuthority,
+    bondCreator: w.creator, agentStats: agentStatsPda(w.providerAgent), treasury: w.admin.publicKey,
+    creatorStats: null,
+  }), payer, [...w.F, rw(w.B), rw(w.W)], expected, w.parent ? [ro(w.parent)] : []);
+}
+
 export function cancel(w, workers = [], expected) {
   const label = workers.length > 1 ? "cancel_task_multi" : workers.length ? "cancel_task_no_show" : "cancel_task";
   return tx(w, label, w.buyerProg.methods.cancelTask().accounts({ task: w.task, escrow: w.escrow,

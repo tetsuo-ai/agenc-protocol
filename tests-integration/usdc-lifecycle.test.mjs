@@ -8,7 +8,7 @@ import {
 } from "./harness.mjs";
 import { rw, publish, freeze } from "./token-task-fixture.mjs";
 import {
-  tx, world, create, open, claim, addPeer, release, submit, review, complete, accept, cancel, close,
+  tx, world, create, open, claim, addPeer, release, expire, submit, review, complete, accept, cancel, close,
   reject, challenge, adjudicate, withdraw, onlyEvent, bal, rent, rentFloor, asUnits,
   units, starting, bond, deposit, systemProgram,
 } from "./usdc-fixture.mjs";
@@ -20,15 +20,6 @@ const tokens = w => [w.B, w.W, w.T, w.V].map(key => bal(w, key));
 const ledger = w => decode(w.svm, "TokenLedger", w.L);
 const workerRent = w => rent(w, w.claim) + rent(w, w.submission);
 const custodyRent = w => rent(w, w.escrow) + rent(w, w.L) + rent(w, w.V);
-
-function expire(w, expected, payer = w.crank) {
-  return tx(w, "expire_claim", makeProgram(payer).methods.expireClaim().accounts({
-    ...review(w), worker: w.providerAgent, systemProgram, workerCompletionBond: w.workerBond,
-    authority: payer.publicKey, escrow: w.escrow, rentRecipient: w.workerAuthority,
-    bondCreator: w.creator, agentStats: agentStatsPda(w.providerAgent), treasury: w.admin.publicKey,
-    creatorStats: null,
-  }), payer, [...w.F, rw(w.B), rw(w.W)], expected);
-}
 
 function changes(w, expected) {
   return tx(w, "request_changes", w.buyerProg.methods.requestChanges(arr(id32()))

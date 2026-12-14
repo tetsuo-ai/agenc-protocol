@@ -8,7 +8,7 @@ import {
   rw, ro, entry, ata, amount, ingress, govern, publish, fund, freeze, makeMint,
 } from "./token-task-fixture.mjs";
 import {
-  tx, world, nextTask, create, listing, hire, claim, submit, accept, cancel, close, withdraw, addPeer,
+  tx, world, nextTask, create, listing, hire, claim, submit, accept, cancel, expire, close, withdraw, addPeer,
   asUnits, bal, rent, rentFloor, commitment, systemProgram, starting, units, onlyEvent,
   open, reject, challenge, adjudicate, directTask, file, bond, deposit,
 } from "./usdc-fixture.mjs";
@@ -242,27 +242,32 @@ test("G4 two admitted mints on concurrent tasks retain separate decimals, floors
   for (const t of [w, other]) assert.ok(isClosed(t.svm, t.V) && isClosed(t.svm, t.L));
 });
 
+async function claimBeforeParentClose() {
+  const parent = await world();
+  await open(parent);
+  const child = nextTask(parent);
+  child.parent = parent.task;
+  fund(parent, parent.mint, parent.buyer, reward);
+  await childTask(child, parent, reward);
+  await publish(child, child.task, child.jobHash);
+  await claim(child, { expected: "ParentTaskNotCompleted" });
+  await claim(parent);
+  await submit(parent);
+  await accept(parent);
+  await claim(child);
+  const held = rent(child, child.claim);
+  const worker = rent(child, child.workerAuthority);
+  const tokens = bal(child, child.W);
+  // close_task changes the live parent into the canonical Completed marker.
+  await close(parent);
+  const marker = parent.svm.getAccount(parent.task);
+  assert.equal(marker.data.length, 56);
+  return { parent, child, held, worker, tokens, marker };
+}
+
 for (const evidence of [true, false]) {
   test("M6 dependent cancellation after parent compaction, marker supplied=" + evidence, async () => {
-    const parent = await world();
-    await open(parent);
-    const child = nextTask(parent);
-    child.parent = parent.task;
-    fund(parent, parent.mint, parent.buyer, reward);
-    await childTask(child, parent, reward);
-    await publish(child, child.task, child.jobHash);
-    await claim(child, { expected: "ParentTaskNotCompleted" });
-    await claim(parent);
-    await submit(parent);
-    await accept(parent);
-    await claim(child);
-    const held = rent(child, child.claim);
-    const worker = rent(child, child.workerAuthority);
-    const tokens = bal(child, child.W);
-    // close_task changes the live parent into the canonical Completed marker.
-    await close(parent);
-    const marker = parent.svm.getAccount(parent.task);
-    assert.equal(marker.data.length, 56);
+    const { parent, child, held, worker, tokens, marker } = await claimBeforeParentClose();
     warpSeconds(child.svm, 3601);
     await cancel({ ...child, parent: parent.hireRecord }, [child], "ParentTaskAccountRequired");
     await cancel(child, [{ ...child, workerAuthority: child.crank.publicKey }], "InvalidRentRecipient");
@@ -350,4 +355,25 @@ test("M9 an active dispute blocks dependent funding and leaves the parent obliga
   assert.equal(bal(parent, parent.V), reward + deposit + bond);
   assert.equal(bal(parent, parent.B), reward);
   for (const key of [child.task, child.L, child.escrow, child.V]) assert.ok(isClosed(parent.svm, key));
+});
+
+test("M10 dependent expiry requires the Completed parent marker after the token prefix", async () => {
+  const { parent, child, held, worker, tokens, marker } = await claimBeforeParentClose();
+  const end = asUnits(decode(child.svm, "TaskClaim", child.claim).expires_at);
+  warpSeconds(child.svm, end + 61n - child.svm.getClock().unixTimestamp);
+  // The dependent task uses automatic validation. It has no review config.
+  const automatic = { ...child, validation: null };
+  await expire({ ...automatic, parent: null }, "ParentTaskAccountRequired");
+  await expire({ ...automatic, parent: parent.hireRecord }, "ParentTaskAccountRequired");
+  const payment = onlyEvent(await expire(automatic), "ClaimDepositSettled");
+  assert.ok(payment.forfeited && payment.recipient.equals(child.creator));
+  assert.equal(asUnits(payment.amount), deposit);
+  assert.deepEqual([bal(child, child.B), bal(child, child.W), bal(child, child.V)], [deposit, tokens, reward]);
+  assert.equal(rent(child, child.workerAuthority) - worker, held);
+  assert.ok(isClosed(child.svm, child.claim));
+  await cancel(child);
+  assert.equal(bal(child, child.B), reward + deposit);
+  assert.ok([child.L, child.V, child.escrow].every(k => isClosed(child.svm, k)));
+  await close(child);
+  assert.deepEqual(child.svm.getAccount(parent.task), marker);
 });
