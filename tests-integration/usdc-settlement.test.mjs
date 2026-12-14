@@ -768,3 +768,67 @@ test("X7 cancelling after a dispute refunds a late live deposit to its worker", 
   await close(w);
   await checkInitiator(w, true);
 });
+
+for (const late of [false, true]) {
+  test("T4 terminal deposit and growth rent after mint disablement, late=" + late, async () => {
+    const w = await world();
+    await open(w, { workers: 2 });
+    const peer = await addPeer(w);
+    const last = await addPeer(w);
+    const baseRent = rent(w, w.L) + rent(w, w.V);
+    await claim(w);
+    freeze(w, w.mint, w.W);
+    await release(w, "release_before_disable");
+    await govern(w, w.mint, { enabled: false });
+
+    // Reserve one paid slot. Settle the older credit before filling the other slots.
+    const before = rent(w, w.L);
+    await claim(peer);
+    const growth = rent(w, w.L) - before;
+    assert.ok(growth > 0n);
+    assert.equal(w.svm.getAccount(w.L).data.length, 909);
+    freeze(w, w.mint, w.W, false);
+    await withdraw(w, w.workerAuthority);
+    await claim(w);
+    await submit(w);
+    await accept(w);
+    await claim(last);
+    await submit(last);
+    await accept(last);
+    assert.equal(bal(w, w.V), deposit);
+    assert.equal(bal(w, w.T), 20_000n);
+
+    const expires = asUnits(decode(w.svm, "TaskClaim", peer.claim).expires_at);
+    warpSeconds(w.svm, expires - w.svm.getClock().unixTimestamp + BigInt(late));
+    const [recipient, destination] = late ? [w.creator, w.B] : [peer.workerAuthority, peer.W];
+    freeze(w, w.mint, destination);
+    const worker = rent(w, peer.workerAuthority);
+    const held = rent(w, peer.claim);
+    const payment = onlyEvent(await reclaim(peer), "ClaimDepositSettled");
+    assert.ok(payment.recipient.equals(recipient));
+    assert.equal(asUnits(payment.amount), deposit);
+    assert.equal(payment.forfeited, late);
+    assert.equal(rent(w, peer.workerAuthority) - worker, held + (late ? growth : 0n));
+    await close(w);
+    const marker = w.svm.getAccount(w.task);
+    const book = decode(w.svm, "TokenLedger", w.L);
+    assert.ok(book.sealed);
+    assert.equal(book.credits.length, 1);
+    assert.ok(book.credits[0].wallet.equals(recipient));
+    assert.equal(asUnits(book.credits[0].rent_lamports), late ? 0n : growth);
+    await withdraw(w, recipient, "TokenCreditUnavailable");
+    freeze(w, w.mint, destination, false);
+    const buyer = rent(w, w.creator);
+    await withdraw(w, recipient);
+    assert.equal(rent(w, w.creator) - buyer, baseRent);
+    assert.equal(rent(w, peer.workerAuthority) - worker, held + growth);
+    assert.deepEqual([bal(w, w.B), bal(w, peer.W)], late ? [deposit, 0n] : [0n, deposit]);
+    for (const address of [w.L, w.V, w.escrow, peer.claim]) {
+      const account = w.svm.getAccount(address);
+      assert.equal(account?.lamports ?? 0, 0);
+      assert.equal(account?.data.length ?? 0, 0);
+    }
+    await withdraw(w, recipient, "AccountNotInitialized");
+    assert.deepEqual(w.svm.getAccount(w.task), marker);
+  });
+}
