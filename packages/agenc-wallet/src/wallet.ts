@@ -704,6 +704,8 @@ export interface WalletConfig {
 interface BalanceSnapshot {
   at: number;
   values: Map<string, bigint>;
+  /** Only verified ATAs from the same batch as these SOL balances. */
+  usdc: ReadonlyMap<string, bigint> | null;
   offline: boolean;
 }
 
@@ -1381,67 +1383,76 @@ export class AgencWallet {
     ];
   }
 
-  #usdc = new Map<string,bigint>();
   #usdcEnabled = false;
   #lastEmptyCheck = -Infinity;
 
-  /** Use spare slots in the existing display batch. No token reads on a hidden pass. */
-  async #panelKeys(wallets: {address: Address}[]) {
+  /** Add tokens only when the whole panel fits in one getMultipleAccounts. */
+  async #panelKeys(wallets: { address: Address }[], refresh = false) {
     const keys = wallets.map(w => w.address);
-    if (!this.#polls.marketVisible || this.#polls.backingOff() || this.#polls.held()) return {keys};
-    // With no enabled entry or holdings, recheck at most every ten minutes.
-    // Invalidation after an action bypasses this negative display cache.
-    if (!this.#chain.readRawAccounts || this.#now() - this.#lastEmptyCheck < 600_000) return {keys};
+    if (!this.#chain.readRawAccounts || 2 * keys.length + 2 > 100) return { keys };
+    // Desktop can ask for a fresh overview before it reports window presence.
+    // Only passive reads wait for a visible Market and the empty-account cooldown.
+    if (!refresh && (!this.#polls.marketVisible || this.#now() - this.#lastEmptyCheck < 600_000)) return { keys };
     const [entry, bump] = await allowlist();
-    return {keys: [...keys, ...await Promise.all(keys.map(ata)), entry, USDC], bump};
+    return { keys: [...keys, ...await Promise.all(keys.map(ata)), entry, USDC], bump };
   }
 
-  #panelTokens(wallets: {id:string; address: Address}[], rows: (RawAccount|null)[], bump: number) {
+  #panelTokens(wallets: { id: string; address: Address }[], rows: (RawAccount | null)[], bump: number) {
     const count = wallets.length;
-    checkedBatch(rows, 2 * count + 2);
-    const balances = new Map<string,bigint>();
-    wallets.forEach(({id,address}, i) => {
-      try { balances.set(id, readToken(rows[count+i]!,address)); }
+    try { checkedBatch(rows, 2 * count + 2); }
+    catch { this.#usdcEnabled = false; return null; }
+    const balances = new Map<string, bigint>();
+    wallets.forEach(({ id, address }, i) => {
+      try { balances.set(id, readToken(rows[count + i]!, address)); }
       catch { /* An unverifiable or frozen ATA is unavailable, never zero. */ }
     });
-    this.#usdc = balances;
-    try { this.#usdcEnabled = !!mintTerms(rows[count*2]!,rows[count*2+1]!,bump); }
-    catch { this.#usdcEnabled = false; return; }
+    try { this.#usdcEnabled = !!mintTerms(rows[count * 2]!, rows[count * 2 + 1]!, bump); }
+    catch { this.#usdcEnabled = false; return balances; }
     this.#lastEmptyCheck = !this.#usdcEnabled && balances.size === count &&
       [...balances.values()].every(value => value === 0n) ? this.#now() : -Infinity;
+    return balances;
   }
 
-  #tokenBalance(id: string) {
-    const units = this.#balances?.offline ? undefined : this.#usdc.get(id);
+  #tokenBalance(balances: BalanceSnapshot, id: string) {
+    const units = balances.usdc?.get(id);
     return units === undefined ? null : money(units, null, USDC);
   }
 
   #balancesReading: Promise<BalanceSnapshot> | null = null;
 
   /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
-  #readBalances(force = false): Promise<BalanceSnapshot> {
-    // A timer never spends the daily reserve. An explicit refresh can still read.
-    if (!force && this.#polls.held()) return Promise.resolve(this.#balances ?? this.#offlineBalances());
+  #readBalances(mode: "cached" | "refresh" | "pass"): Promise<BalanceSnapshot> {
+    const force = mode !== "cached";
     if (!force && this.#balances !== null &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
       return Promise.resolve(this.#balances);
     }
+    // A timer never spends the daily reserve. Keep the SOL fallback, but
+    // don't extend the lifetime of a token balance for the duration of a hold.
+    if (!force && this.#polls.held()) {
+      const kept = this.#balances ?? this.#offlineBalances();
+      return Promise.resolve({ ...kept, usdc: null });
+    }
     // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
     if (!force && this.#balancesReading !== null) return this.#balancesReading;
-    const reading = this.#readBalancesNow().finally(() => {
+    const reading = this.#readBalancesNow(mode === "refresh").finally(() => {
       if (this.#balancesReading === reading) this.#balancesReading = null;
     });
     this.#balancesReading = reading;
     return reading;
   }
 
-  #keepBalances(wallets: { id: string }[], amounts: bigint[]): BalanceSnapshot {
+  #keepBalances(
+    wallets: { id: string; address: Address }[], amounts: bigint[],
+    rows: (RawAccount | null)[] | null, bump?: number,
+  ): BalanceSnapshot {
     // A read that began before an agent was made does not cover it, and may
     // end after one that did: what it did not read keeps its last figure,
     // so a new agent is never taken for one whose balance was never read.
     const values = new Map<string, bigint>(this.#balances?.values ?? []);
     wallets.forEach((wallet, index) => values.set(wallet.id, amounts[index]!));
-    this.#balances = { at: this.#now(), values, offline: false };
+    const usdc = rows && bump !== undefined ? this.#panelTokens(wallets, rows, bump) : null;
+    this.#balances = { at: this.#now(), values, usdc, offline: false };
     // Remembered across restarts, so a busy network never shows an agent
     // with nothing when it has money.
     const known = this.#store.state.lastSeenLamports ?? {};
@@ -1455,20 +1466,28 @@ export class AgencWallet {
     return this.#balances;
   }
 
-  async #readBalancesNow(): Promise<BalanceSnapshot> {
+  async #readBalancesNow(refresh: boolean): Promise<BalanceSnapshot> {
     const wallets = this.#walletIds();
+    const revision = this.#balanceRevision;
     try {
-      const revision = this.#balanceRevision;
-      const {keys,bump} = await this.#panelKeys(wallets);
-      const rows = bump !== undefined && !this.#polls.held()
-        ? checkedBatch(await this.#chain.readRawAccounts(keys),keys.length) : null;
-      const amounts = rows ? rows.slice(0,wallets.length).map(row => row?.lamports ?? 0n)
-        : await this.#chain.getBalances(wallets.map(wallet => wallet.address));
+      const { keys, bump } = await this.#panelKeys(wallets, refresh);
+      let rows: (RawAccount | null)[] | null = null;
+      let amounts: bigint[];
+      if (bump === undefined) {
+        amounts = await this.#chain.getBalances(keys);
+      } else {
+        rows = await this.#chain.readRawAccounts(keys);
+        // A bad token row must not discard a valid SOL read or cause a retry.
+        amounts = checkedBatch(rows.slice(0, wallets.length), wallets.length).map(row => row?.lamports ?? 0n);
+      }
       if (revision !== this.#balanceRevision) return this.#balances ?? this.#offlineBalances();
-      if (rows && bump !== undefined) this.#panelTokens(wallets,rows,bump);
-      return this.#keepBalances(wallets, amounts);
+      return this.#keepBalances(wallets, amounts, rows, bump);
     } catch (error) {
       this.#log(`balances unavailable: ${describeError(error)}`);
+      // Don't let a late failure overwrite a newer successful read.
+      if (revision !== this.#balanceRevision && this.#balances?.at) {
+        return { ...this.#balances, usdc: null, offline: true };
+      }
       return this.#offlineBalances();
     }
   }
@@ -1481,7 +1500,7 @@ export class AgencWallet {
     }
     const last = this.#store.state.lastMainLamports;
     if (!values.has(MAIN_KEY) && last !== null) values.set(MAIN_KEY, BigInt(last));
-    this.#balances = { at: this.#now(), values, offline: true };
+    this.#balances = { at: this.#now(), values, usdc: null, offline: true };
     return this.#balances;
   }
 
@@ -1566,15 +1585,15 @@ export class AgencWallet {
     await session.sendChildShare(binding, proof);
   }
 
-  #dropBalances(): void {
+  #dropBalances({ keepRegistrations = false } = {}): void {
     this.#lastEmptyCheck = -Infinity;
     this.#balanceRevision++;
     // The next pass reads the balances, whatever its pace.
     this.#balanceReadDue = true;
-    this.#registrations.clear();
+    if (!keepRegistrations) this.#registrations.clear();
     // A read under way may have looked before the change: the next caller reads again.
     this.#balancesReading = null;
-    if (this.#balances !== null) this.#balances = { ...this.#balances, at: 0 };
+    if (this.#balances !== null) this.#balances = { ...this.#balances, at: 0, usdc: null };
   }
 
   /** The smallest balance a wallet may hold without the network closing it. */
@@ -1715,12 +1734,12 @@ export class AgencWallet {
 
   #agentView(
     agent: AgentRecord,
-    /** Null when the agent's balance has never been read. */
-    balance: bigint | null,
+    balances: BalanceSnapshot,
     rate: number | null,
     facts: RegistrationFacts | null,
     costs: ServiceCosts,
   ): AgentView {
+    const balance = balances.values.get(agent.id) ?? null;
     const earn = this.#earn.state(agent.id);
     const retired = agent.earn.retiredAt != null || facts?.retired === true;
     // A service the person took off offer is still listed, so it can be
@@ -1734,7 +1753,7 @@ export class AgencWallet {
       ...(allowanceUnknown(agent, this.#now()) && { allowanceUnknownUntil: agent.allowanceUnknownUntil!, allowanceUnknownText: RESTORED_ALLOWANCE_TEXT }),
       address: agent.address,
       balance: money(balance ?? 0n, rate),
-      usdcBalance: this.#tokenBalance(agent.id),
+      usdcBalance: this.#tokenBalance(balances, agent.id),
       usdcHeld: money(this.#heldBy(agent.id,USDC),null,USDC),
       usdcSpent: money(agent.usdcSpent ?? "0",null,USDC),
       usdcEarned: money(agent.usdcEarned ?? "0",null,USDC),
@@ -1770,12 +1789,12 @@ export class AgencWallet {
   }
 
   async #oneAgentView(agentId: string): Promise<AgentView> {
-    const [balances, rate] = await Promise.all([this.#readBalances(true), this.#panelRate()]);
+    const [balances, rate] = await Promise.all([this.#readBalances("refresh"), this.#panelRate()]);
     const agent = this.#agentRecord(agentId);
     if (agentOffers(agent).length) await this.#marketFeeBps();
     return this.#agentView(
       agent,
-      balances.values.get(agentId) ?? null,
+      balances,
       rate,
       await this.#registrationFacts(agent),
       await this.#serviceCosts(),
@@ -1988,7 +2007,7 @@ export class AgencWallet {
   async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
-    const [balances, rate] = await Promise.all([this.#readBalances(fresh), this.#panelRate()]);
+    const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "refresh" : "cached"), this.#panelRate()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
@@ -2006,7 +2025,7 @@ export class AgencWallet {
       network: this.#chain.network,
       main: {
         address: this.mainAddress,
-        usdcBalance: this.#tokenBalance(MAIN_KEY),
+        usdcBalance: this.#tokenBalance(balances, MAIN_KEY),
         // Agent-requested hires are counted on the corresponding agent,
         // even when the owner approved the transfer from the main balance.
         usdcHeld: money(this.#heldBy("",USDC),null,USDC),
@@ -2018,7 +2037,7 @@ export class AgencWallet {
       },
       held: money(this.#heldBy(null), rate),
       agents: ordered.map((agent, index) =>
-        this.#agentView(agent, balances.values.get(agent.id) ?? null, rate, facts[index] ?? null, costs),
+        this.#agentView(agent, balances, rate, facts[index] ?? null, costs),
       ),
       solUsd: rate,
       pendingApprovals: Object.values(state.approvals).filter(
@@ -9060,13 +9079,16 @@ export class AgencWallet {
         job.role === "buying" && job.task === notice.task && job.phase === "active");
       if (buyer !== undefined) this.#backgroundWork(this.#advance(buyer.id, false, true));
     }
-    if (notice.type === "job-changed") {
-      const row = this.#earn.jobs(agentId).find(job=>job.task===notice.task);
+    if (notice.type === "job-changed" || notice.type === "claim-ended") {
+      const jobId = `earn_${agentId}_${notice.task}`;
+      const row = notice.type === "job-changed" ? this.#earn.jobs(agentId).find(job => job.task === notice.task) : undefined;
+      // A claim locks the deposit and a submission or release can return it.
+      // Settlement may also move tokens before the receipt can be verified.
+      if ((row?.mint ?? this.#store.state.workRecords?.[jobId]?.parties?.rewardMint) === USDC)
+        this.#dropBalances({ keepRegistrations: true });
       if (row?.mint === USDC && (row.state === "paid" || row.state === "not_paid"))
         this.#backgroundWork(this.#creditUsdc(agentId,notice.task,row.settlementSignature));
-    }
-    if (notice.type === "job-changed" || notice.type === "claim-ended") {
-      this.#emit({ type: "job", jobId: `earn_${agentId}_${notice.task}` });
+      this.#emit({ type: "job", jobId });
     }
     if (notice.type === "state" && this.#earn.state(agentId).state === "working") {
       const marker = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
@@ -10503,14 +10525,13 @@ export class AgencWallet {
     const wallets = this.#walletIds();
     const revision = this.#balanceRevision;
     const before = this.#balances;
-    const panel = await this.#panelKeys(wallets);
-    const balances = !this.#polls.backingOff() ? {
+    const panel = this.#polls.backingOff() ? undefined : await this.#panelKeys(wallets);
+    const balances = panel && !this.#polls.backingOff() ? {
       addresses: panel.keys,
       accept: (amounts: bigint[], rows: (RawAccount|null)[]) => {
         // A send, a new agent or a newer overview supersedes this read.
         if (revision !== this.#balanceRevision || before !== this.#balances || this.#balancesReading) return;
-        if (panel.bump !== undefined) this.#panelTokens(wallets,rows,panel.bump);
-        this.#jobBalances = this.#keepBalances(wallets, amounts);
+        this.#jobBalances = this.#keepBalances(wallets, amounts, rows, panel.bump);
         if (this.#historySeen?.key !== balanceKey(this.#jobBalances)) this.#balanceReadDue = true;
       },
     } : undefined;
@@ -10627,7 +10648,7 @@ export class AgencWallet {
         this.#balances?.offline === false && !this.#historyUnfinished()) return;
     this.#balanceReadDue = false;
     const balances = shared && this.#balances === shared && now >= shared.at && now - shared.at < MARKET_JOB_MS
-      ? shared : await this.#readBalances(true);
+      ? shared : await this.#readBalances("pass");
     this.#balancePass = balances.offline ? null : { at: now, wallets };
     const key = balanceKey(balances);
     const seen = this.#historySeen;
@@ -11026,7 +11047,7 @@ export class AgencWallet {
   setPolls(input: Partial<Record<keyof PollSettings, unknown>>): Readonly<PollSettings> {
     const wasOpen = this.#polls.marketVisible;
     const settings = this.#polls.set(input);
-    if (!wasOpen && this.#polls.marketVisible && this.#usdc.size === 0 && this.#balances) {
+    if (!wasOpen && this.#polls.marketVisible && this.#balances && !this.#balances.usdc?.size) {
       this.#balances = { ...this.#balances, at: 0 };
     }
     return settings;

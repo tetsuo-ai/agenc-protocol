@@ -9,7 +9,7 @@ import { getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentView } from "../src/client/types.js";
 import { WalletError } from "../src/errors.js";
-import { readListing } from "../src/market.js";
+import { FEE_HEADROOM_LAMPORTS, readListing } from "../src/market.js";
 import { CENT, eventually, startWorld, type World } from "./harness.js";
 
 const EARN = {
@@ -468,6 +468,8 @@ describe("offering a service", () => {
     writeFileSync(file, JSON.stringify(journal));
     store.base = "https://descriptions.example/job-specs";
 
+    // Fund the URI update and reactivation independently of any spare registration funds.
+    current.sandbox.fund(worker.address as Address, 2n * FEE_HEADROOM_LAMPORTS);
     current.wallet = await current.reopen();
     const back = await offerReaches(current, created.id, "live");
     expect(back.earn.offer!.listing).toBe(listing);
