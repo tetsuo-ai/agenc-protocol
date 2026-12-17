@@ -9,7 +9,7 @@ import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
   AgencError, failedTokenPayment, toAgencError, facade, SURFACE_REVISION_OFFSET,
   findAgentPda, findWorkerStatsPda, findProtocolConfigPda,
-  findClaimPda,
+  findClaimPda, findHireRecordPda, findTaskSubmissionPda,
   findTaskJobSpecPda,
   getRewardMintEncoder,
   getServiceListingDecoder, getServiceListingEncoder,
@@ -47,9 +47,13 @@ import {
   USDC,
   workerMetas,
 } from "../src/token.js";
-import { readProtocolConfig, readTask, sendDisputeTurnDown } from "../src/market.js";
+import { readListing, readProtocolConfig, readTask, sendDisputeTurnDown } from "../src/market.js";
+import { readSettledDelivery } from "../src/delivery-history.js";
+import { readSettlementFacts } from "../src/settlement.js";
+import { createHostedServices } from "../src/services.js";
+import { reviewRpc } from "./review-rpc.js";
 import { claimTrace } from "./claim-trace.js";
-import { approvedPost, confirmDecision, confirmPayout, startWorld, type World } from "./harness.js";
+import { approvedPost, confirmDecision, confirmPayout, eventually, startWorld, type World } from "./harness.js";
 
 const programPath = process.env.AGENC_USDC_PROGRAM;
 const input = { request: "Write a short report on salt water.", reward: parseUsdc("1.000001")! };
@@ -956,6 +960,89 @@ it
   expect(await sandbox.chain.readRawAccount(vault)).toBeNull();
   expect(await sandbox.chain.readRawAccount(book)).toBeNull();
 });
+
+it.each(["SOL", "USDC"])("recovers a disputed %s hire and frees its only slot after a worker ruling", async currency => {
+  const history = reviewRpc();
+  let corrupt = false;
+  world = await startWorld({
+    // Let the buyer read the VM's actual instructions and logs through the production history reader.
+    transport: history.transport,
+    chain: base => ({ ...base, findSettledDelivery: (...args) => readSettledDelivery(history.rpc, ...args) }),
+    services: (base, sandbox) => ({
+      ...base,
+      fetchResult: createHostedServices({
+        artifactBaseUrl: "https://delivery.invalid",
+        publicFetcher: async uri => corrupt ? Buffer.from("Different delivery") : sandbox.deliveries.get(uri.split("/").at(-1)!)!,
+      }).fetchResult,
+    }),
+    earn: {
+      executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 },
+      pollIntervalMs: 150,
+    },
+  });
+  const { wallet, sandbox } = world;
+  const { chain } = sandbox;
+  const token = currency === "USDC";
+  if (token) await seed();
+  const seller = await wallet.createAgent("Writer");
+  const buyer = await wallet.createAgent("Buyer");
+  const offer = {
+    name: "Salt report", summary: "One page on salt water.", enableEarns: true as const, setupId: "ruling",
+    price: token ? input.reward : { lamports: "2000000" }, terms: { maxOpenJobs: 1 },
+  };
+  const funding = await wallet.quoteEarn(seller.id, offer);
+  await wallet.setOffer(seller.id, offer, undefined, funding.quoteId);
+  const listing = await eventually(async () => {
+    await wallet.tick();
+    const row = (await wallet.overview()).agents.find(a => a.id === seller.id)?.earn.offer;
+    return row?.status === "live" && (row.listing as Address);
+  });
+  await wallet.fundAgent(seller.id, { usdCents: 200 });
+  if (token) await fund(seller.address as Address, 1_000_000n);
+  const { approval } = await wallet.hire({
+    agentId: buyer.id, listing, request: input.request,
+    ...(token && { expectedMint: USDC, expectedPriceLamports: "1000001" }),
+  }, true);
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const delivered = await eventually(async () => (await wallet.getJob(job.id, true)).result);
+  expect(delivered).toMatchObject({ verified: true, text: "A short report about salt water." });
+  await confirmDecision(wallet, job.id, "reject");
+  await confirmDecision(wallet, `earn_${seller.id}_${task}`, "dispute", "The report covers the requested topic.");
+  corrupt = true;
+  await sandbox.ruleOnTurnedDown({ task, payProvider: true });
+
+  const [claim] = await findClaimPda({ task, bidder: job.provider as Address });
+  const [submission] = await findTaskSubmissionPda({ claim });
+  const [hire] = await findHireRecordPda({ task });
+  expect(await chain.readAccount(claim)).toBeNull();
+  expect(await chain.readAccount(submission)).toBeNull();
+  const creator = wallet.mainAddress as Address;
+  expect(await readSettlementFacts(history.rpc, task, creator, { includeFrozen: true })).toMatchObject({
+    worker: job.provider, priceLamports: token ? 1_000_001n : 2_000_000n,
+    ...(token && { mint: USDC, sellerUnits: 950_001n }),
+  });
+  if (token) expect(await balance(seller.address as Address)).toBe(1_950_001n);
+
+  // Neither the old preview nor a download with the wrong hash may authorize cleanup.
+  await wallet.tick();
+  expect(await wallet.getJob(job.id, true)).toMatchObject({ status: "paid", result: null, deliveryUnread: "mismatch" });
+  expect(await chain.readAccount(hire)).not.toBeNull();
+  expect(await readListing(chain, listing)).toMatchObject({ openJobs: 1, maxOpenJobs: 1 });
+  corrupt = false;
+  world.clock.now += 60_000;
+  await wallet.tick();
+  expect(await facade.readTask(chain.readRawAccount, task)).toMatchObject({ kind: "closed", status: "completed" });
+  expect(await chain.readAccount(hire)).toBeNull();
+  expect(await readListing(chain, listing)).toMatchObject({ openJobs: 0, maxOpenJobs: 1 });
+  const paid = await wallet.getJob(job.id, true);
+  expect(paid).toMatchObject({ status: "paid", result: delivered });
+  expect(exactAmount(paid.price)).toBe(token ? "1.000001 USDC" : "0.002 SOL");
+  expect(await wallet.jobDelivery(job.id, true)).toMatchObject({ hash: delivered.hash, text: delivered.text, verified: true });
+  expect(await chain.findSettledDelivery!(task, creator)).toMatchObject({
+    worker: job.provider, proofHashHex: delivered.hash,
+  });
+}, 60000);
 
 it("quotes a listing with no provider ATA, separating account rent and the per-slot token deposits", async () => {
   world = await startWorld({

@@ -417,7 +417,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   // The agent each settled job paid, and the log of the transaction that
   // settled it: the history the live network keeps and litesvm does not.
   const escrowHistory = new Map<Address, {signature: string; logs: readonly string[]}[]>();
-  const frozenReceipts = new Map<Address, { worker: Address; mint?:Address; operator?: Address; logs: readonly string[] }>();
+  const frozenReceipts = new Map<Address, Settlement & { logs: readonly string[] }>();
   const settlements = new Map<Address, Settlement>();
   const submissions = new Map<Address, ReviewedDelivery>();
   const reviewEntries = new Map<Address, ReviewAnchor[]>();
@@ -690,9 +690,11 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     reviewHistory: async (_task, claim) => ({ entries: reviewEntries.get(claim) ?? [], complete: true }),
     settledChildRound: async (_task, claim) => submissions.get(claim),
     findSettledDelivery: async (task, creator) => {
-      const worker = settlements.get(task)?.worker;
-      const logs = settledLogs.get(task);
-      return worker === undefined || logs === undefined ? null : settledDeliveryFromLogs(logs, task, creator, worker);
+      const exit = frozenReceipts.get(task);
+      const settlement = exit ?? settlements.get(task);
+      const logs = exit?.logs ?? settledLogs.get(task);
+      if (settlement?.creator !== creator || !logs) return null;
+      return settledDeliveryFromLogs(logs, task, creator, settlement.worker);
     },
     findSettlement: async (task, creator, options) => {
       const exit = options?.includeFrozen ? frozenReceipts.get(task) : undefined;

@@ -28,6 +28,7 @@ export interface SentInstruction {
 export interface Settlement {
   mint?: Address;
   task: Address;
+  creator: Address;
   worker: Address;
   operator?: Address;
 }
@@ -36,8 +37,8 @@ export interface Settlement {
  * The job `instruction` settles and the agent it pays, or null when it
  * settles nothing. A job is settled by its buyer's approval, by the approval
  * that comes when the buyer's time to review runs out, or by the agent itself
- * on a job that needs no review. A dispute's ruling is left out: it may pay
- * either side.
+ * on a job that needs no review. Only readers that also verify the program's
+ * payment or completion event can opt into frozen exits. An expiry can refund.
  */
 export function settlementOf(instruction: SentInstruction, includeFrozen = false): Settlement | null {
   if (instruction.programAddress !== AGENC_COORDINATION_PROGRAM_ADDRESS) return null;
@@ -59,16 +60,22 @@ export function settlementOf(instruction: SentInstruction, includeFrozen = false
     case AgencCoordinationInstruction.CompleteTask:
       break;
     case AgencCoordinationInstruction.ResolveRejectFrozen:
+      if (!includeFrozen || !parsed.data.approveCompletion) return null;
+      break;
     case AgencCoordinationInstruction.ExpireRejectFrozen:
       if (!includeFrozen) return null;
       break;
     default:
       return null;
   }
-  const { task, worker, operator } = parsed.accounts;
+  const { task, creator, worker, operator } = parsed.accounts;
   const mint = "rewardMint" in parsed.accounts ? parsed.accounts.rewardMint?.address
     : instruction.accounts.length >= 27 ? instruction.accounts[22] : undefined;
-  return { task: task.address, worker: worker.address, ...(mint && mint !== AGENC_COORDINATION_PROGRAM_ADDRESS && {mint}), ...(operator && { operator: operator.address }) };
+  return {
+    task: task.address, creator: creator.address, worker: worker.address,
+    ...(mint && mint !== AGENC_COORDINATION_PROGRAM_ADDRESS && { mint }),
+    ...(operator && { operator: operator.address }),
+  };
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -98,7 +105,7 @@ export function sentInstruction(value: unknown): SentInstruction | null {
  * one asked for, or does not settle that job. Instructions another program
  * called count as well: the program checked them the same way.
  */
-function settlementIn(value: unknown, task: Address, signature: string, includeFrozen: boolean): Settlement | null {
+export function settlementIn(value: unknown, task: Address, signature: string, includeFrozen: boolean): Settlement | null {
   const answer = record(value);
   const meta = record(answer?.meta);
   if (meta === null || meta.err !== null) return null;
