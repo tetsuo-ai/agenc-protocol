@@ -24,17 +24,18 @@ const require = createRequire(
 );
 const { Connection, PublicKey } = require("@solana/web3.js");
 export const PINS = Object.freeze({
-  // docs/MAINNET_MAINLINE.md records these bytes for Squads proposal 15.
+  // Squads proposal 17 (2026-12-16) deployed the SBPF v3 ELF without padding.
+  // See docs/MAINNET_MAINLINE.md for the ProgramData and artifact hashes.
   agenc: Object.freeze({
     program: PROGRAM_ID,
-    commit: "154d286659592c799bd111bf416fdba7ccc704b4",
-    deployedSlot: "472177819",
-    artifactBytes: 2_183_448,
+    commit: "f06097030e8d178397fdafe1e4a468ae316f2f8f",
+    deployedSlot: "482274127",
+    artifactBytes: 2_106_408,
     artifactSha256:
-      "fa56b36b9175f7c1424c8119385e88ee116320d9ab08dc3f590ef662580b5e35",
-    sha256: "5d1ff9c667f9825194974c3f98f5766cc39628f98b290198df634eb78321db68",
+      "f3b501b44cfebeb246c71b6b82ca2fcc571c5d39e4d28a0a6ba3509ca3d93d50",
+    sha256: "f3b501b44cfebeb246c71b6b82ca2fcc571c5d39e4d28a0a6ba3509ca3d93d50",
     normalizedSha256:
-      "baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608",
+      "befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b",
   }),
   pmp: { program: PMP_ID, sha256: PMP_SHA256 },
   squads: {

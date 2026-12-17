@@ -67,10 +67,9 @@ test(
   async () => {
     const programs = path.join(root, ".localnet/explorer-programs");
     await verifyDrillFiles(programs);
-    // The reviewed ProgramData payload is the revision-9 release ELF
-    // followed only by zero padding. The rebuilt-artifact guard must accept
-    // that exact prefix and reject anything shorter.
+    // The 2026-12-16 ELF fills the entire ProgramData payload.
     const livePayload = await readFile(path.join(programs, "agenc.so"));
+    assert.equal(livePayload.length, PINS.agenc.artifactBytes);
     const releaseElf = livePayload.subarray(0, PINS.agenc.artifactBytes);
     assert.equal(sha256(releaseElf), PINS.agenc.artifactSha256);
     const liveSnapshot = {
