@@ -52,7 +52,7 @@ it("names the person's own agent and the bond with its deposit when it disputes 
 it("says a one-off move of money to an agent as history says it, not as an allowance", async () => {
   w = await startWorld();
   const agent = await w.wallet.createAgent("My assistant");
-  const q = await w.wallet.quoteTransfer({ kind: "fund", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
   const sent = await w.wallet.confirmTransfer(q.id);
   const line = (await w.wallet.listActivity()).find(a => a.signature === sent.signature)!;
   expect(line.text).toBe("Moved money to My assistant.");
@@ -75,7 +75,7 @@ it("names a worker setup's funding with its transfer fee, as the card counts it 
   expect(line.amount?.lamports).toBe(String(fell));
   expect(line.amount?.lamports).toBe(quote.totalFromMain.lamports);
   // A withdrawal names what left the balance, fee included; a take-back names what arrived.
-  const out = await w.wallet.quoteTransfer({ kind: "withdraw", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } });
+  const out = await w.wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } });
   const main = await w.balance(w.wallet.mainAddress);
   const sent = await w.wallet.confirmTransfer(out.id);
   const left = main - await w.balance(w.wallet.mainAddress);

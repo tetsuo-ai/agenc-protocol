@@ -102,7 +102,7 @@ it("does not top an agent up again after a restore, until the owner's day is ove
   const topped = await world.balance(agent.address);
   expect(topped).toBeGreaterThan(0n);
   // The agent's money goes back to the main balance, so its balance is under the target again.
-  const back = await wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" });
+  const back = await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: agent.id, amount: "all" });
   await wallet.confirmTransfer(back.id);
   const emptied = await world.balance(agent.address);
   expect(emptied).toBeLessThan(topped / 2n);
@@ -186,8 +186,8 @@ it.each(["withdraw", "fund"] as const)("cannot confirm a %s quote again after a 
   const { wallet } = world;
   const agent = await wallet.createAgent("Buyer");
   const target = kind === "fund" ? agent.address : (await generateKeyPairSigner()).address;
-  const quote = await wallet.quoteTransfer(kind === "fund" ? { kind, agentId: agent.id, amount: { lamports: String(SOL) } }
-    : { kind, to: target, amount: { lamports: String(SOL) } });
+  const quote = await wallet.quoteTransfer(kind === "fund" ? { kind, asset: "SOL", agentId: agent.id, amount: { lamports: String(SOL) } }
+    : { kind, asset: "SOL", to: target, amount: { lamports: String(SOL) } });
   const saved = path.join(mkdtempSync(path.join(tmpdir(), "agenc-restore-backup-")), "backup.agencbackup");
   await wallet.exportBackup("a long enough password", saved);
   await wallet.confirmTransfer(quote.id);

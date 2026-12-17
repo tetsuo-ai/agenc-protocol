@@ -117,6 +117,8 @@ export interface EarnView {
   /** Present only when the host offers an isolated room for chosen jobs. */
   chooseOpenJobs?: boolean;
   heldChosenJob?: boolean;
+  /** Chosen work can still be approved one quote at a time. */
+  workDailyEmpty?: boolean;
   /** The person switched earning on for this agent. */
   enabled: boolean;
   state: EarnState;
@@ -691,6 +693,7 @@ export interface JobTerms {
 }
 
 export interface ApprovalView {
+  spendLimitExceeded?: true;
   contestOverBudget?: boolean;
   contestOverage?: string;
   contestCosts?: { entryDeposit: Money; entryRent: Money; firstWorkerRecord: Money; registrationRent: Money; registrationStake: Money };

@@ -159,6 +159,10 @@ describe("a busy network", () => {
     const mode = { down: false };
     const flaky = (base: Chain): Chain => ({
       ...base,
+      readRawAccounts: async (accounts, slot) => {
+        if (mode.down) throw new Error("fetch failed");
+        return base.readRawAccounts(accounts, slot);
+      },
       getBalances: async (accounts) => {
         if (mode.down) throw new Error("fetch failed");
         return base.getBalances(accounts);

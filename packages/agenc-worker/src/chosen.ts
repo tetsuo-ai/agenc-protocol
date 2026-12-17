@@ -1,5 +1,5 @@
 import { tokenInput, workerTerms, tokenClaimCosts, tokenDeferred } from "./token-reward.js";
-import { money, TokenPaymentShortfall } from "@tetsuo-ai/marketplace-sdk";
+import { money, TokenPaymentShortfall, USDC_MINT } from "@tetsuo-ai/marketplace-sdk";
 // The picker and the executor use the same verified spec, policy filters and claim instruction.
 import { unwrapOption, type Address } from "@solana/kit";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   claimFeeReserve, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
-  readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY,
+  readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
@@ -132,8 +132,8 @@ const eligibilityReasons = {
   available: ["This worker can request a claim.", false],
   missing: ["No task exists at this address. Check the task ID.", false],
   closed: ["This task no longer accepts direct claims.", false],
-  expired: ["The claim deadline has passed.", false],
-  occupied: ["All claim slots are occupied. Check again if a worker releases one.", true],
+  expired: ["This job expired.", false],
+  occupied: ["This job was taken by someone else. Check again if a worker releases it.", true],
   bid_only: ["This task requires an accepted bid.", false],
   capability: ["This worker lacks a required capability. Choose a worker that supports the task.", false],
   reputation: ["This worker's current reputation is below the task minimum.", false],
@@ -149,6 +149,22 @@ const eligibilityReasons = {
 export function workEligibility(task: string, code: keyof typeof eligibilityReasons, reason?: string) {
   const [message, retryable] = eligibilityReasons[code];
   return { task, code, message: reason ?? message, retryable };
+}
+
+const alreadyTaken = "You already took this job.";
+
+export function heldWorkEligibility(task: string, heldTask: string | null) {
+  return workEligibility(task, "held", task === heldTask ? alreadyTaken : undefined);
+}
+
+/** Only an exact lookup or a refused take needs to identify who holds a full job. */
+async function claimEligibility(ctx: WorkerContext, agent: WorkerAgent, task: Address, data: Task, now: number, exact: boolean) {
+  const code = directClaimState(data, BigInt(now));
+  if (exact && code === "occupied") {
+    const claim = await readClaim(ctx, agent, task);
+    if (claim && !claim.isCompleted) return workEligibility(task, code, alreadyTaken);
+  }
+  return workEligibility(task, code);
 }
 
 /** What a person reads of the room's refusal: its own sentence (its terms, its budget), never a program's exit line. */
@@ -186,7 +202,7 @@ function notTakeable(code: keyof typeof eligibilityReasons): ChosenWorkRefused {
   return new ChosenWorkRefused(message, retryable);
 }
 
-async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
+async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, exact = false) {
   const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason) });
   // The room's own words when it refused this job (its tools, model budget or image).
   const roomRefusal = () => {
@@ -203,8 +219,8 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     const read = await readTaskAccount(ctx, task);
     if (read.kind !== "task") return refused(read.kind);
     const now = await ctx.clusterTime!();
-    const state = directClaimState(read.task, BigInt(now));
-    if (state !== "available") return refused(state);
+    const eligibility = await claimEligibility(ctx, agent, task, read.task, now, exact);
+    if (eligibility.code !== "available") return { job: null, eligibility };
     const registration = await ctx.readAccount(agent.agentPda);
     if (!registration?.length) return refused("registration");
     const worker = getAgentRegistrationDecoder().decode(registration);
@@ -227,9 +243,13 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     if (verified.isHire || read.task.creator === ctx.signer.address) return refused("policy");
     const job = await openTermsOrShort(ctx, agent, task, verified);
     if (job && "shortLamports" in job) return { ...refused("funds"), shortLamports: job.shortLamports };
-    return job ? { job, eligibility: workEligibility(task, "available") } : refused("unavailable");
+    return job ? { job, eligibility } : refused("unavailable");
   } catch (error) {
-    if (error instanceof TokenPaymentShortfall) return refused("funds", error.message);
+    if (error instanceof TokenPaymentShortfall) {
+      if (error.shortfall?.mint !== USDC_MINT) return refused("funds", error.message);
+      const reason = `Not enough USDC for the claim deposit. Add ${error.shortfall.display} to this agent. Fees and rent use SOL.`;
+      return { ...refused("funds", reason), shortUsdc: BigInt(error.shortfall.amount) };
+    }
     return refused("unavailable");
   }
 }
@@ -254,9 +274,10 @@ export type ShortOfMoneyJobs = { jobs: number; neededLamports: string };
 
 export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, offset: number, task?: Address) {
   if (task) {
-    const exact = await inspect(ctx, agent, task);
+    const exact = await inspect(ctx, agent, task, true);
     return { jobs: exact.job ? [exact.job] : [], next: null, eligibility: exact.eligibility,
-      ...("shortLamports" in exact && { shortOfMoney: { jobs: 1, neededLamports: exact.shortLamports!.toString() } }) };
+      ...("shortLamports" in exact && { shortOfMoney: { jobs: 1, neededLamports: exact.shortLamports!.toString() } }),
+      ...("shortUsdc" in exact && { shortOfUsdc: { jobs: 1, add: money(exact.shortUsdc!, USDC_MINT).display } }) };
   }
   const now = Date.now();
   for (const [gen, entry] of listings) if (entry.used < now - LISTING_TTL_MS) listings.delete(gen);
@@ -284,6 +305,8 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   let index = Math.min(start, page.addresses.length);
   let shortJobs = 0;
   let needed: bigint | null = null;
+  let usdcJobs = 0;
+  let neededUsdc: bigint | null = null;
   // Leave room in the wallet's 1 MiB frame for prices and the response envelope.
   let bytes = 0;
   pageRows: while (jobs.length < 10 && index < page.addresses.length) {
@@ -299,12 +322,16 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
       } else if ("shortLamports" in result) {
         shortJobs++;
         if (needed === null || result.shortLamports! < needed) needed = result.shortLamports!;
+      } else if ("shortUsdc" in result) {
+        usdcJobs++;
+        if (neededUsdc === null || result.shortUsdc! < neededUsdc) neededUsdc = result.shortUsdc!;
       }
       index++;
     }
   }
   const shortOfMoney: ShortOfMoneyJobs | undefined = needed === null ? undefined : { jobs: shortJobs, neededLamports: needed.toString() };
   return { jobs, next: index >= page.addresses.length ? null : current * PAGE_SPAN + index,
+    ...(neededUsdc !== null && { shortOfUsdc: { jobs: usdcJobs, add: money(neededUsdc, USDC_MINT).display } }),
     ...(relisted && { relisted: true as const }), ...(shortOfMoney && { shortOfMoney }) };
 }
 
@@ -334,8 +361,9 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
   if (result.status === "held") return;
   // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
   if (result.status === "skipped" && result.reason === "no-longer-open") {
-    const code = await takeableNow(ctx, task).catch(() => null);
-    if (code !== null && code !== "available") throw notTakeable(code);
+    const eligibility = await takeableNow(ctx, agent, task).catch(() => null);
+    if (eligibility && eligibility.code !== "available")
+      throw new ChosenWorkRefused(eligibility.message, eligibility.retryable);
   }
   const reason = redactSensitiveText("reason" in result ? result.reason : result.status);
   // Nothing was handed to the network (the wallet's record of the send says so): the take can be offered again.
@@ -345,10 +373,10 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
 }
 
 /** Whether a job can be taken directly now, as the jobs list reads it (`inspect`). */
-async function takeableNow(ctx: WorkerContext, task: Address): Promise<keyof typeof eligibilityReasons> {
+async function takeableNow(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
   const read = await readTaskAccount(ctx, task);
-  if (read.kind !== "task") return read.kind;
-  return directClaimState(read.task, BigInt(await ctx.clusterTime!()));
+  if (read.kind !== "task") return workEligibility(task, read.kind);
+  return claimEligibility(ctx, agent, task, read.task, await ctx.clusterTime!(), true);
 }
 
 type Terms = NonNullable<Awaited<ReturnType<typeof taskTerms>>>;

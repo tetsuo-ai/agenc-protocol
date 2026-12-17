@@ -13,6 +13,7 @@ import { WalletError } from "./errors.js";
 
 export interface MoneyOperation {
   id: string; network?: string; fingerprint: string; payer: string; recipient: string; kind: string;
+  asset?: TransferRequest["asset"];
   state: "pending" | "confirmed" | "failed";
   allowance?: { agentId: string; usdPerSol: number };
   receipt: PendingListingSend; amount: string; fee: string; recorded?: boolean; jobId?: string;
@@ -112,6 +113,7 @@ export async function reconcileOperation(chain: Chain, store: StateStore, id: st
 export async function sendOperation(options: {
   chain: Chain; store: StateStore; signer: KeyPairSigner; id: string; fingerprint: string;
   kind: string; recipient: Address; amount: bigint; instructions: Instruction[]; jobId?: string;
+  asset?: TransferRequest["asset"];
   expectedFee?: bigint;
   allowance?: MoneyOperation["allowance"];
   checkExpiry?: () => void;
@@ -151,6 +153,7 @@ export async function sendOperation(options: {
         (draft.moneyOperations ??= {})[id] = {
           id, network: chain.network, fingerprint, kind: options.kind, payer: signer.address, recipient: options.recipient,
           state: "pending", amount: String(options.amount), fee: String(fee),
+          ...(options.asset && { asset: options.asset }),
           ...(options.jobId && { jobId: options.jobId }),
           ...(options.allowance && { allowance: options.allowance }), receipt,
         };

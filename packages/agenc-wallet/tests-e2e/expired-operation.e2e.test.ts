@@ -59,7 +59,7 @@ function lossyWorld(options: Parameters<typeof startWorld>[0] = {}) {
 }
 
 const state = () => JSON.parse(readFileSync(path.join(w.dataDir, "state.json"), "utf8")) as WalletState;
-const withdrawal = (to: string) => ({ kind: "withdraw", to, amount: { lamports: String(SOL) } }) as const;
+const withdrawal = (to: string) => ({ kind: "withdraw", asset: "SOL", to, amount: { lamports: String(SOL) } }) as const;
 
 it("holds the payer while a dropped withdrawal could still land, then fails it on proof and lets a new one through", async () => {
   const { net, start } = lossyWorld();
@@ -191,7 +191,7 @@ it("releases a dropped rating and its agent allowance, and rates the hire once w
   await expect(wallet.rateJob(hire.job.id, 5, true, undefined, stars.id)).rejects.toThrow(/pending/);
   // The rating's cost is reserved in the agent's day while it could still land.
   expect(spends().some(row => row.id === stars.id)).toBe(true);
-  const reclaim = { kind: "reclaim", agentId: agent.id, amount: { lamports: "1000000" } } as const;
+  const reclaim = { kind: "reclaim", asset: "SOL", agentId: agent.id, amount: { lamports: "1000000" } } as const;
   await expect(wallet.quoteTransfer(reclaim)).rejects.toThrow(/awaiting confirmation/);
 
   net.drop = false;

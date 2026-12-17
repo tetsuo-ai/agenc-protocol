@@ -120,10 +120,13 @@ function startsWith(data: Uint8Array, prefix: ArrayLike<number>): boolean {
 }
 
 type AccountSnapshotReader = Chain["readRawAccount"];
+type StrictAccountRead = { isAbsent: (row: Pick<RawAccount, "owner" | "data">) => boolean };
 
 /**
  * Read and decode one program account. Returns null when the account is
  * absent, owned by another program, closed (tombstoned) or of another type.
+ * A strict read accepts only null or a recognized substitute for absence.
+ * An unverifiable account must leave a pending decision open for a retry.
  */
 export async function readProgramAccount<T>(
   chain: Chain,
@@ -131,14 +134,19 @@ export async function readProgramAccount<T>(
   discriminator: ArrayLike<number>,
   decode: (data: Uint8Array) => T,
   read?: AccountSnapshotReader,
+  strict?: StrictAccountRead,
 ): Promise<T | null> {
   const info = read ? await read(account) : await chain.readAccountInfo(account);
   if (info === null) return null;
-  if (info.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS) return null;
-  if (!startsWith(info.data, discriminator)) return null;
   try {
+    if (strict && info.executable) throw new Error("Unexpected executable account.");
+    if (info.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS || !startsWith(info.data, discriminator)) {
+      if (!strict || strict.isAbsent(info)) return null;
+      throw new Error("Unexpected program account.");
+    }
     return decode(info.data);
-  } catch {
+  } catch (cause) {
+    if (strict) throw new WalletError("NETWORK", "Market could not verify this job. Try again.", { cause, retryable: true });
     return null;
   }
 }
@@ -149,8 +157,8 @@ export async function readListing(chain: Chain, listing: Address, read?: Account
   );
 }
 
-export async function readTask(chain: Chain, task: Address, read?: AccountSnapshotReader): Promise<Task | null> {
-  return readProgramAccount(chain, task, getTaskDiscriminatorBytes(), data => getTaskDecoder().decode(data), read,
+export async function readTask(chain: Chain, task: Address, read?: AccountSnapshotReader, strict?: StrictAccountRead): Promise<Task | null> {
+  return readProgramAccount(chain, task, getTaskDiscriminatorBytes(), data => getTaskDecoder().decode(data), read, strict,
   );
 }
 

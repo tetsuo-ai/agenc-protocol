@@ -4,16 +4,18 @@ import {
   address,
   getAddressEncoder,
   getProgramDerivedAddress,
+  isOffCurveAddress,
   type Address,
   type AccountMeta,
   type Instruction,
+  type TransactionSigner,
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as programAddress,
   findEscrowPda, facade, decodeBoundTokenLedger, money, rentShortfall,
   type Task,
 } from "@tetsuo-ai/marketplace-sdk";
-import type { Chain, RawAccount } from "./chain.js";
+import { SYSTEM_PROGRAM_ADDRESS, type Chain, type RawAccount } from "./chain.js";
 import { USDC_MINT } from "./client/format.js";
 import type { TokenInput } from "./client/protocol.js";
 import { WalletError } from "./errors.js";
@@ -70,32 +72,102 @@ export function checkedBatch(rows: (RawAccount | null)[], count: number) {
   return rows;
 }
 
-/** Only an explicit null means that an address has no account. */
-export function readToken(raw: RawAccount | null, owner: Address): bigint {
-  if (raw === null) return 0n;
-  if (!raw || raw.executable || raw.owner !== SPL || raw.data.length !== 165) throw unavailable();
+/** An empty System address can hold advance rent, but has no token account yet. */
+export function tokenAccount(raw: RawAccount | null, owner: Address) {
+  if (raw === null) return null;
+  if (!raw || raw.executable || raw.lamports < 0n) throw unavailable();
+  if (raw.owner === SYSTEM_PROGRAM_ADDRESS && raw.data.length === 0) return null;
+  if (raw.owner !== SPL || raw.data.length !== 165) throw unavailable();
   const data = Buffer.from(raw.data);
   if (!data.subarray(0, 32).equals(bytes(USDC)) || !data.subarray(32, 64).equals(bytes(owner))) throw unavailable();
-  if (data[108] === 2) throw new WalletError("NOT_AVAILABLE", "This USDC account is frozen.");
-  if (data[108] !== 1) throw unavailable();
-  return data.readBigUInt64LE(64);
+  if (data[108] !== 1 && data[108] !== 2) throw unavailable();
+  return { units: data.readBigUInt64LE(64), frozen: data[108] === 2 };
+}
+
+/** USDC moves require a usable account. Frozen balances are still visible in Market. */
+export function readToken(raw: RawAccount | null, owner: Address): bigint {
+  const account = tokenAccount(raw, owner);
+  if (account?.frozen) throw new WalletError("NOT_AVAILABLE", "This USDC account is frozen.");
+  return account?.units ?? 0n;
+}
+
+function verifyUsdcMint(mint: RawAccount | null) {
+  if (!mint || mint.executable || mint.owner !== SPL || mint.data.length !== 82 ||
+      mint.data[44] !== 6 || mint.data[45] !== 1) throw unavailable();
+}
+
+async function ataRent(chain: Chain, account: Address, snapshot: RawAccount | null) {
+  const raw = await allocationAccount(chain, account, snapshot);
+  let funded: bigint;
+  try { funded = facade.initializationFunding(raw); } catch { throw unavailable(); }
+  return rentShortfall(await chain.getMinimumBalanceForRentExemption(165), funded);
+}
+
+/** The binding view of the same batch used by the panel. Never spend an offline or unverified balance. */
+export function paymentAccounts(
+  rows: (RawAccount | null)[], bump: number, from: Address, to?: Address, reserveOwners?: readonly Address[],
+) {
+  const count = to ? 2 : 1;
+  const entry = count + (reserveOwners?.length ?? count);
+  checkedBatch(rows, entry + 2);
+  // For all SOL the token rows cover the payer and its agents, in panel order.
+  if (reserveOwners && reserveOwners[0] !== from) throw unavailable();
+  const reserves = reserveOwners?.map((owner, i) => tokenAccount(rows[count + i]!, owner));
+  const source = reserves?.[0];
+  return {
+    sol: rows[0]?.lamports ?? 0n,
+    usdc: reserves ? (source?.frozen ? 0n : source?.units ?? 0n) : readToken(rows[count]!, from),
+    needsUsdcAccount: source === null,
+    hasAgentUsdc: reserves?.some((account, i) => i > 0 && account !== null && !account.frozen && account.units > 0n) ?? false,
+    recipient: to ? rows[1]! : null, recipientAta: to && !reserves ? rows[count + 1]! : null,
+    entry: rows[entry]!, mint: rows[entry + 1]!, bump,
+  };
+}
+
+/** Owner transfers need no marketplace listing or minimum reward. */
+export async function usdcTransferAccounts(chain: Chain, to: Address, accounts: ReturnType<typeof paymentAccounts>) {
+  const { mint, recipient, recipientAta } = accounts;
+  if (isOffCurveAddress(to) || (recipient && (recipient.owner !== SYSTEM_PROGRAM_ADDRESS ||
+      recipient.executable || recipient.data.length !== 0)))
+    throw new WalletError("BAD_REQUEST", "Enter the recipient's Solana wallet address.");
+  verifyUsdcMint(mint);
+  if (recipientAta?.data.length) {
+    readToken(recipientAta, to);
+    return { createRecipientAccount: false, rent: 0n };
+  }
+  // An empty System account may already cover some or all of the ATA rent.
+  return { createRecipientAccount: true, rent: await ataRent(chain, await ata(to), recipientAta) };
+}
+
+/** Build the same instructions for the fee simulation and the approved dispatch. */
+export async function usdcTransferInstructions(from: TransactionSigner, to: Address, units: bigint, create: boolean, feePayer: TransactionSigner) {
+  if (units <= 0n || units > 0xffff_ffff_ffff_ffffn)
+    throw new WalletError("BAD_REQUEST", "That USDC amount cannot be sent.");
+  const [source, destination] = await Promise.all([ata(from.address), ata(to)]);
+  const instructions: Instruction[] = [];
+  const payer = { address: feePayer.address, role: AccountRole.WRITABLE_SIGNER, signer: feePayer } as const;
+  const authority = { address: from.address, role: AccountRole.READONLY_SIGNER, signer: from } as const;
+  if (create) instructions.push({
+    programAddress: ASSOCIATED,
+    accounts: [payer, write(destination), read(to), read(USDC), read(SYSTEM_PROGRAM_ADDRESS), read(SPL)],
+    data: Uint8Array.of(1), // CreateIdempotent
+  });
+  const data = Buffer.alloc(10);
+  data[0] = 12; // TransferChecked
+  data.writeBigUInt64LE(units, 1);
+  data[9] = 6;
+  instructions.push({
+    programAddress: SPL,
+    accounts: [write(source), read(USDC), write(destination), authority],
+    data,
+  });
+  return instructions;
 }
 
 export function mintTerms(raw: RawAccount | null, mint: RawAccount | null, bump: number) {
   if (raw === null) return null;
-  if (
-    !raw ||
-    raw.executable ||
-    raw.owner !== programAddress ||
-    raw.data.length !== 67 ||
-    !mint ||
-    mint.executable ||
-    mint.owner !== SPL ||
-    mint.data.length !== 82 ||
-    mint.data[44] !== 6 ||
-    mint.data[45] !== 1
-  )
-    throw unavailable();
+  if (!raw || raw.executable || raw.owner !== programAddress || raw.data.length !== 67) throw unavailable();
+  verifyUsdcMint(mint);
   const data = Buffer.from(raw.data);
   if (
     !data.subarray(0, 8).equals(discriminator("account:RewardMint")) ||
@@ -127,24 +199,28 @@ export function rentReader(chain: Chain): facade.ReadAccountSnapshot {
   return async key => allocationAccount(chain, key, await chain.readRawAccount(key));
 }
 
-export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond") {
+export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond", payer?: string) {
+  if (purpose === "reward" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
+    `Not enough USDC for the reward. Add ${money(due - balance, USDC).display}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
   if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
-    `The ${purpose} needs ${money(due, USDC).display} in the paying balance. Keep SOL for rent and fees.`);
+    `The ${purpose} needs ${money(due, USDC).display} in ${payer ?? "the paying balance"}. Fees and rent use SOL.`);
+}
+
+function rewardTerms(entry: RawAccount | null, mint: RawAccount | null, bump: number, price: bigint) {
+  const terms = mintTerms(entry, mint, bump);
+  if (!terms) throw unsupported();
+  if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
+  return terms;
 }
 
 /** Binding ingress always reads the chain. Optional display data never authorizes payment. */
 export async function tokenEntry(chain: Chain, owner: Address, price: bigint, listing = false) {
   const [[entry, bump], account] = await Promise.all([allowlist(), ata(owner)]);
   const rows = checkedBatch(await chain.readRawAccounts([entry, USDC, account]), 3);
-  const terms = mintTerms(rows[0]!, rows[1]!, bump);
-  if (!terms) throw unsupported();
-  if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
+  const terms = rewardTerms(rows[0]!, rows[1]!, bump, price);
   const source = rows[2]!;
   if (listing && (!source || !source.data.length)) {
-    const raw = await allocationAccount(chain, account, source);
-    let funded: bigint;
-    try { funded = facade.initializationFunding(raw); } catch { throw unavailable(); }
-    const rent = rentShortfall(await chain.getMinimumBalanceForRentExemption(165), funded);
+    const rent = await ataRent(chain, account, source);
     return { ...terms, missing: true, rent, balance: 0n };
   }
   const balance = readToken(source, owner);
@@ -152,8 +228,9 @@ export async function tokenEntry(chain: Chain, owner: Address, price: bigint, li
   return { ...terms, missing: false, rent: 0n, balance };
 }
 
-export async function tokenRent(chain: Chain, owner: Address, price: bigint, task: Address) {
-  await tokenEntry(chain, owner, price);
+export async function tokenRent(chain: Chain, accounts: ReturnType<typeof paymentAccounts>, price: bigint, task: Address, payer: string) {
+  rewardTerms(accounts.entry, accounts.mint, accounts.bump, price);
+  requireUsdc(accounts.usdc, price, "reward", payer);
   const rent = await facade.tokenCustodyRent(rentReader(chain),
     size => chain.getMinimumBalanceForRentExemption(size), task, USDC);
   return rent.vault + rent.ledger;

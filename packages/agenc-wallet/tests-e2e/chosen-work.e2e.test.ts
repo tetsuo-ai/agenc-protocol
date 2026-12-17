@@ -5,7 +5,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { address, getCompiledTransactionMessageDecoder } from "@solana/kit";
 import { ExecutorCapabilityError, ExecutorError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
-import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
+import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskMarkerEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -62,6 +62,78 @@ async function completedRoom(id: string, task: string) {
 }
 
 describe("chosen open work", () => {
+  it.each(["missing", "closed"])("keeps a claim card on failed or truncated reads until the task is confirmed %s", async end => {
+    let target: string | undefined;
+    let failure = "";
+    let checks = 0;
+    const { wallet, id, task } = await setup(undefined, undefined, undefined, {
+      chain: base => ({
+        ...base,
+        async readRawAccounts(keys, slot) {
+          const index = keys.findIndex(key => key === target);
+          if (index < 0) return base.readRawAccounts(keys, slot);
+          checks++;
+          if (failure === "429" || failure === "timeout") throw new Error(failure);
+          const rows = await base.readRawAccounts(keys, slot);
+          if (failure === "missing") rows[index] = null;
+          if (failure === "closed") {
+            const row = rows[index]!;
+            const { creator } = getTaskDecoder().decode(row.data);
+            rows[index] = { ...row, data: Uint8Array.from(getTaskMarkerEncoder().encode({
+              creator, status: TaskStatus.Cancelled, flags: 0, closedAt: 1n, reserved: new Uint8Array(6),
+            })) };
+          }
+          if (failure === "truncated") rows[index] = { ...rows[index]!, data: rows[index]!.data.slice(0, 12) };
+          return rows;
+        },
+        async readAccountInfo(key) {
+          if (key === target && failure) throw new Error(failure);
+          return base.readAccountInfo(key);
+        },
+      }),
+    });
+    wallet.setPolls({ visible: true, looking: true });
+    const quote = await wallet.quoteWork(id, task, "claim");
+    target = task;
+    const next = async (problem: string) => {
+      failure = problem;
+      const before = checks;
+      world!.clock.now += 61_000;
+      const cards = await wallet.readPendingWork();
+      expect(checks).toBeGreaterThan(before);
+      return cards;
+    };
+    for (const problem of ["429", "timeout", "truncated"]) expect(await next(problem)).toEqual([quote]);
+    await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject({ code: "NETWORK", retryable: true });
+    expect(await next("")).toEqual([quote]);
+    expect(await next(end)).toEqual([]);
+    await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/no longer available/);
+  }, 30_000);
+
+  it.each(["submit", "release"] as const)("keeps the same %s quote when the held claim is truncated", async action => {
+    let damaged: string | undefined;
+    const { wallet, id, task } = await setup(undefined, undefined, undefined, {
+      chain: base => ({
+        ...base,
+        async readRawAccounts(keys, slot) {
+          const rows = await base.readRawAccounts(keys, slot);
+          const index = keys.findIndex(key => key === damaged);
+          const row = rows[index];
+          if (row) rows[index] = { ...row, data: row.data.slice(0, 12) };
+          return rows;
+        },
+      }),
+    });
+    await completedRoom(id, task);
+    const quote = await wallet.quoteWork(id, task, action);
+    const [bidder] = await findAgentPda({ agentId: values.hexToBytes(journal(id).agentIdHex!) });
+    [damaged] = await findClaimPda({ task: address(task), bidder });
+    await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject({ code: "NETWORK", retryable: true });
+    expect(wallet.pendingWork()).toEqual([quote]);
+    damaged = undefined;
+    await assertBalances(quote);
+  }, 30_000);
+
   it.each(["submit", "release"] as const)("claims only the chosen job, holds its room result and waits for %s", async (action) => {
     const { wallet, id, task, first, sandbox } = await setup();
     expect((await wallet.openWork(id, 0, first)).jobs.map((job) => job.task)).toEqual([first]);
@@ -486,6 +558,8 @@ it("answers a claim it cannot make with the list's own reason and whether to try
     if (refuse) throw new ExecutorCapabilityError("This job needs tools the selected room cannot use.");
   });
   await completedRoom(id, task);
+  expect((await wallet.openWork(id, 0, task)).eligibility).toMatchObject({ code: "held", message: "You already took this job." });
+  await expect(wallet.quoteWork(id, task, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "You already took this job." });
   await expect(wallet.quoteWork(id, first, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: true,
     message: "Finish or release the worker's current job before choosing another." });
   await assertBalances(await wallet.quoteWork(id, task, "release"));
@@ -1035,7 +1109,7 @@ it("pays exactly the late quote when nothing changed, with the landing clock ass
 // with $1.50 both jobs showed. The log had "work.list: Error: Refresh the jobs list for a new page." twice.
 it("says how many jobs the agent's own money cannot take and the least it needs, then lists them once it has it", async () => {
   const { wallet, id, task } = await setup();
-  const back = await wallet.quoteTransfer({ kind: "reclaim", agentId: id, amount: "all" });
+  const back = await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: id, amount: "all" });
   await wallet.confirmTransfer(back.id);
   const short = await wallet.openWork(id);
   expect(short.jobs).toEqual([]);
@@ -1047,7 +1121,7 @@ it("says how many jobs the agent's own money cannot take and the least it needs,
   expect(exact.eligibility).toMatchObject({ code: "funds" });
   expect(exact.shortOfMoney).toMatchObject({ jobs: 1 });
   // Exactly the least it needs is enough for one job.
-  const give = await wallet.quoteTransfer({ kind: "fund", agentId: id, amount: { lamports: String(needs) } });
+  const give = await wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: id, amount: { lamports: String(needs) } });
   await wallet.confirmTransfer(give.id);
   const after = await wallet.openWork(id);
   expect(after.jobs.length).toBeGreaterThanOrEqual(1);

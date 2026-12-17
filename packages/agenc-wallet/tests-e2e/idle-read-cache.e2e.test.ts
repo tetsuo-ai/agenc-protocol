@@ -28,14 +28,17 @@ it("shows a balance up to 120 s old, and the truth at once when asked fresh or a
   const { wallet, sandbox, clock } = w;
   const first = BigInt((await wallet.overview()).main.balance.lamports);
   const reads = count("getBalances");
+  const batches = count("readRawAccounts");
   sandbox.fund(wallet.mainAddress, 7n * SOL);
   clock.now += 30_000;
   // Not read again: a figure 30 s old.
   expect((await wallet.overview()).main.balance.lamports).toBe(String(first));
   expect(count("getBalances")).toBe(reads);
+  expect(count("readRawAccounts")).toBe(batches);
   // A call that never heard of the flag works as before; the flag reads now.
   expect((await wallet.overview({ fresh: true })).main.balance.lamports).toBe(String(first + 7n * SOL));
-  expect(count("getBalances")).toBe(reads + 1);
+  expect(count("getBalances")).toBe(reads);
+  expect(count("readRawAccounts")).toBe(batches + 1);
   // 0.1.30: still kept 61 s after the last read, read again after 120 s.
   sandbox.fund(wallet.mainAddress, 1n * SOL);
   clock.now += 61_000;

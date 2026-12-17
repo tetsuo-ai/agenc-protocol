@@ -15,6 +15,8 @@ export const ASSOCIATED_TOKEN_PROGRAM =
   "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export class TokenPaymentShortfall extends Error {
   override name = "TokenPaymentShortfall";
+  /** Amount missing from the source account at the time of the check. */
+  shortfall?: Money;
 }
 
 const payments = new Map([

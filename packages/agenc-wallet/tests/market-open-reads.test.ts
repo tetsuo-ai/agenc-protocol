@@ -4,14 +4,18 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { getAddressDecoder, getAddressEncoder, type Address } from "@solana/kit";
 import * as market from "../src/market.js";
-import type { Chain } from "../src/chain.js";
-import { EarnHost } from "../src/earn.js";
+import { SYSTEM_PROGRAM_ADDRESS, type Chain, type RawAccount } from "../src/chain.js";
+import * as earn from "../src/earn.js";
+import { PollPolicy } from "../src/poll-policy.js";
 import { fixedPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
+import { ata, SPL, USDC } from "../src/token.js";
 import { KeyVault } from "../src/vault.js";
 import { AgencWallet, type WalletConfig } from "../src/wallet.js";
 
+const { EarnHost } = earn;
 const address = "7Z9CYgQ4ytmGHW9a8qr998CiS6DJn7wdeWcCNQFBAGid";
 const wallets: AgencWallet[] = [];
 const dirs: string[] = [];
@@ -21,8 +25,9 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function open() {
+async function open(readRawAccounts?: Chain["readRawAccounts"]) {
   let now = 1_800_000_000_000;
+  const polls = new PollPolicy(() => now);
   const dir = mkdtempSync(join(tmpdir(), "market-open-"));
   dirs.push(dir);
   let release: (() => void) | null = null;
@@ -37,24 +42,298 @@ async function open() {
     getBalance: async () => 1_000_000_000n, readAccount: async () => null, readAccountInfo: async () => null,
     clusterTime: async () => Math.floor(now / 1000),
   } as unknown as Chain;
+  let next = 0;
   vi.spyOn(KeyVault, "open").mockReturnValue({
-    has: () => true, address: () => address, create: async () => address,
+    has: () => true, address: () => address, create: async () => getAddressDecoder().decode(new Uint8Array(32).fill(++next)),
     signer: async () => ({ address }), ids: () => [],
   } as unknown as KeyVault);
   vi.spyOn(market, "readProtocolConfig").mockResolvedValue({ protocolFeeBps: 100 } as Awaited<ReturnType<typeof market.readProtocolConfig>>);
   const registration = vi.spyOn(EarnHost.prototype, "registration").mockResolvedValue({
     address, account: { stake: 0n, activeTasks: 0, disputesAsDefendant: 0, activeDisputeVotes: 0, status: 1, reserved: new Uint8Array(4) },
   } as never);
+  const log = vi.fn<(line: string) => void>();
   const config: WalletConfig = {
-    chain, dataDir: dir, now: () => now, unlockSecret: Buffer.alloc(32),
+    chain, polls, log, dataDir: dir, now: () => now, unlockSecret: Buffer.alloc(32),
     prices: fixedPrice(100), services: { resultUploader: () => null } as unknown as MarketServices,
   };
   const wallet = await AgencWallet.open(config);
   wallets.push(wallet);
   await wallet.createAgent("A");
   await wallet.createAgent("B");
-  return { wallet, getBalances, registration, advance: (ms: number) => { now += ms; }, hold: () => { slow = true; }, free: () => { slow = false; release?.(); } };
+  // Start the token fixture after the fresh reads from creating the agents.
+  if (readRawAccounts) chain.readRawAccounts = readRawAccounts;
+  return { wallet, polls, log, getBalances, registration, advance: (ms: number) => { now += ms; }, hold: () => { slow = true; }, free: () => { slow = false; release?.(); } };
 }
+
+async function panel() {
+  const accounts = new Map<Address, RawAccount>();
+  const batch = vi.fn<Chain["readRawAccounts"]>(async keys => keys.map(key => accounts.get(key) ?? null));
+  const fixture = await open(batch);
+  const { wallet, getBalances } = fixture;
+  const [worker] = (await wallet.overview()).agents;
+  wallet.setPolls({ visible: true, looking: true });
+  getBalances.mockClear();
+  const main = wallet.mainAddress;
+  const agent = worker!.address as Address;
+  const setSol = (lamports: bigint) => accounts.set(main, { lamports, data: Buffer.alloc(0), owner: SYSTEM_PROGRAM_ADDRESS });
+  async function setUsdc(owner: Address, units: bigint, state = 1) {
+    const data = Buffer.alloc(165);
+    data.set(getAddressEncoder().encode(USDC));
+    data.set(getAddressEncoder().encode(owner), 32);
+    data.writeBigUInt64LE(units, 64);
+    data[108] = state;
+    accounts.set(await ata(owner), { lamports: 1n, data, owner: SPL });
+  }
+  setSol(100n);
+  await setUsdc(main, 29_358_594n);
+  return { ...fixture, accounts, batch, main, agent, setSol, setUsdc };
+}
+
+it("reads USDC on a visible Market open before the delayed looking flag arrives", async () => {
+  const { wallet, polls, main, setUsdc, batch, getBalances } = await panel();
+  wallet.setPolls({ visible: true, looking: false });
+  await setUsdc(main, 24_132_672n);
+  polls.noteRefusal(3_600_000);
+  expect((await wallet.overview()).main.usdcBalance).toBeNull();
+  expect(batch).not.toHaveBeenCalled();
+  const opened = await wallet.overview({ fresh: true });
+  expect(opened.main.usdcBalance?.units).toBe("24132672");
+  wallet.setPolls({ looking: true });
+  expect((await wallet.overview()).main.usdcBalance?.units).toBe("24132672");
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("reads SOL and USDC once when a fresh overview arrives before window presence", async () => {
+  const { wallet, main, batch, getBalances } = await panel();
+  wallet.setPolls({ visible: false, looking: false });
+  const opened = await wallet.overview({ fresh: true });
+  expect(opened.main.balance.lamports).toBe("100");
+  expect(opened.main.usdcBalance?.units).toBe("29358594");
+  wallet.setPolls({ visible: true, looking: true });
+  expect((await wallet.overview()).main.usdcBalance?.units).toBe("29358594");
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(batch.mock.calls[0]![0]).toEqual(expect.arrayContaining([main, await ata(main)]));
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("keeps a held timer quiet and refreshes SOL and both USDC balances in one permitted read", async () => {
+  const { wallet, polls, advance, batch, getBalances, main, agent, setSol, setUsdc } = await panel();
+  const before = await wallet.overview();
+  expect(before.main.usdcBalance?.units).toBe("29358594");
+  expect(before.agents[0]!.usdcBalance?.units).toBe("0"); // Confirmed absent ATA.
+  polls.noteRefusal(3_600_000);
+  advance(180_000);
+  setSol(90n);
+  await setUsdc(main, 4_358_594n);
+  await setUsdc(agent, 28_410_791n);
+  const quiet = await wallet.overview();
+  expect(quiet.main.balance.lamports).toBe("100");
+  expect(quiet.main.usdcBalance).toBeNull();
+  expect(quiet.agents[0]!.usdcBalance).toBeNull();
+  expect(batch).toHaveBeenCalledTimes(1);
+  const fresh = await wallet.overview({ fresh: true });
+  expect(fresh.main.balance.lamports).toBe("90");
+  expect(fresh.main.usdcBalance?.units).toBe("4358594");
+  expect(fresh.agents[0]!.usdcBalance?.units).toBe("28410791");
+  expect(batch).toHaveBeenCalledTimes(2);
+  expect(batch.mock.calls[1]![0]).toEqual(expect.arrayContaining([main, agent, await ata(main), await ata(agent)]));
+  expect(getBalances).not.toHaveBeenCalled();
+  expect(polls.held()).toBe(true);
+});
+
+it("shows zero for prefunded main and agent USDC addresses in the same online snapshot", async () => {
+  const { wallet, main, agent, accounts, batch, getBalances } = await panel();
+  for (const owner of [main, agent]) {
+    accounts.set(await ata(owner), { owner: SYSTEM_PROGRAM_ADDRESS, lamports: 890_000n, data: Buffer.alloc(0), executable: false });
+  }
+  const view = await wallet.overview({ fresh: true });
+  expect(view.offline).toBe(false);
+  expect(view.main.balance.lamports).toBe("100");
+  expect(view.main.usdcBalance?.units).toBe("0");
+  expect(view.agents[0]!.usdcBalance?.units).toBe("0");
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("shows frozen USDC alongside SOL and other ATAs, including on a hidden refresh after an outage", async () => {
+  const { wallet, polls, batch, getBalances, main, agent, setSol, setUsdc } = await panel();
+  await wallet.overview();
+  polls.noteRefusal(1_000);
+  setSol(80n);
+  await setUsdc(main, 10n, 2);
+  await setUsdc(agent, 4_660_791n);
+  const view = await wallet.overview({ fresh: true });
+  expect(view.offline).toBe(false);
+  expect(view.main.balance.lamports).toBe("80");
+  expect(view.main.usdcBalance?.units).toBe("10");
+  expect(view.agents[0]!.usdcBalance?.units).toBe("4660791");
+  batch.mockRejectedValueOnce(new Error("offline"));
+  const offline = await wallet.overview({ fresh: true });
+  expect(offline.offline).toBe(true);
+  expect(offline.main.balance.lamports).toBe("80");
+  expect(offline.agents[0]!.usdcBalance).toBeNull();
+  expect(getBalances).not.toHaveBeenCalled();
+  wallet.setPolls({ visible: false });
+  const hidden = await wallet.overview({ fresh: true });
+  expect(hidden.offline).toBe(false);
+  expect(hidden.main.balance.lamports).toBe("80");
+  expect(hidden.main.usdcBalance?.units).toBe("10");
+  expect(hidden.agents[0]!.usdcBalance?.units).toBe("4660791");
+  expect(getBalances).not.toHaveBeenCalled();
+  expect(batch).toHaveBeenCalledTimes(4);
+});
+
+it("keeps the SOL rows when a token slot is unreadable, without retrying", async () => {
+  const { wallet, batch, setSol, getBalances } = await panel();
+  await wallet.overview();
+  setSol(75n);
+  const read = batch.getMockImplementation()!;
+  batch.mockImplementationOnce(async keys => {
+    const rows = await read(keys);
+    delete rows[3]; // The first ATA is missing from this reply, not a confirmed null.
+    return rows;
+  });
+  const view = await wallet.overview({ fresh: true });
+  expect(view.main.usdcBalance).toBeNull();
+  expect(view.main.balance.lamports).toBe("75");
+  expect(view.offline).toBe(false);
+  expect(batch).toHaveBeenCalledTimes(2);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("does not reuse a zero during the ten-minute empty panel cooldown", async () => {
+  const { wallet, main, setUsdc, advance, getBalances, batch } = await panel();
+  await setUsdc(main, 0n);
+  expect((await wallet.overview()).main.usdcBalance?.units).toBe("0");
+  await setUsdc(main, 4_660_791n);
+  advance(120_000);
+  expect((await wallet.overview()).main.usdcBalance).toBeNull();
+  expect(getBalances).toHaveBeenCalledTimes(1);
+  expect(batch).toHaveBeenCalledTimes(1);
+  advance(480_000);
+  expect((await wallet.overview()).main.usdcBalance?.units).toBe("4660791");
+  expect(batch).toHaveBeenCalledTimes(2);
+});
+
+async function panelWithNotices() {
+  const host = vi.spyOn(earn, "EarnHost").mockImplementation(function (options) {
+    return new EarnHost(options);
+  });
+  const fixture = await panel();
+  return { ...fixture, notify: host.mock.calls[0]![0].notify };
+}
+
+it("keeps a hidden fresh read when payout arrives before the batch leaves", async () => {
+  const { wallet, batch, agent, setUsdc, notify, getBalances } = await panelWithNotices();
+  await setUsdc(agent, 1_000_000n);
+  const worker = (await wallet.overview()).agents[0]!;
+  expect(worker.usdcBalance?.units).toBe("1000000");
+  wallet.setPolls({ visible: false, looking: false });
+  await setUsdc(agent, 1_950_001n);
+  batch.mockClear();
+  const reading = wallet.overview({ fresh: true });
+  // The token addresses are being derived. The pending RPC will see the payout.
+  expect(batch).not.toHaveBeenCalled();
+  notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 950_001n, signature: null });
+  const paid = (await reading).agents[0]!;
+  expect(paid.usdcBalance?.units).toBe("1950001");
+  expect(paid.usdcEarned?.units).toBe("950001");
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("discards a batch already in flight at payout and leaves the next refresh due", async () => {
+  const { wallet, batch, agent, setUsdc, notify } = await panelWithNotices();
+  await setUsdc(agent, 1_000_000n);
+  const worker = (await wallet.overview()).agents[0]!;
+  const read = batch.getMockImplementation()!;
+  batch.mockImplementationOnce(async keys => {
+    const stale = await read(keys);
+    await setUsdc(agent, 1_950_001n);
+    notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 950_001n, signature: null });
+    return stale;
+  });
+  expect((await wallet.overview({ fresh: true })).agents[0]!.usdcBalance).toBeNull();
+  expect((await wallet.overview()).agents[0]!.usdcBalance?.units).toBe("1950001");
+  expect(batch).toHaveBeenCalledTimes(3);
+});
+
+it("logs once and shows offline balances when a read fails after a payout invalidates it", async () => {
+  const { wallet, batch, notify, log } = await panelWithNotices();
+  const before = await wallet.overview();
+  expect(before.main.usdcBalance?.units).toBe("29358594");
+  batch.mockImplementationOnce(async () => {
+    notify(before.agents[0]!.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 1n, signature: null });
+    throw new Error("offline");
+  });
+  const failed = await wallet.overview({ fresh: true });
+  expect(failed.offline).toBe(true);
+  expect(failed.main.balance.lamports).toBe("100");
+  expect(failed.main.usdcBalance).toBeNull();
+  expect(log.mock.calls).toEqual([["balances unavailable: Error: offline"]]);
+});
+
+it("invalidates the cached USDC deposit on claim and submit without waiting for the next poll", async () => {
+  const { wallet, batch, agent, setUsdc, polls, notify } = await panelWithNotices();
+  await setUsdc(agent, 4_660_791n);
+  const worker = (await wallet.overview()).agents[0]!;
+  expect(worker.usdcBalance?.units).toBe("4660791");
+  const jobs = vi.spyOn(EarnHost.prototype, "jobs");
+  for (const [state, amount] of [["working", 2_160_791n], ["delivered", 4_660_791n]] as const) {
+    await setUsdc(agent, amount);
+    jobs.mockReturnValue([{
+      task: "job", mint: USDC, state, rewardLamports: 25_000_000n, earnedLamports: null,
+      at: 0, createdAt: 0, resultHashHex: null, resultUri: null, request: "", acceptance: [],
+      settlementSignature: null, title: null, listing: null, failure: null,
+    }]);
+    notify(worker.id, { type: "job-changed", task: "job" });
+    expect((await wallet.overview()).agents[0]!.usdcBalance?.units).toBe(String(amount));
+  }
+  expect(batch).toHaveBeenCalledTimes(3);
+  polls.noteRefusal(3_600_000);
+  notify(worker.id, { type: "job-changed", task: "job" });
+  expect((await wallet.overview()).agents[0]!.usdcBalance).toBeNull();
+  expect(batch).toHaveBeenCalledTimes(3);
+});
+
+it("keeps each overview's SOL and USDC together across overlapping reads", async () => {
+  const { wallet, advance, registration, main, setSol, setUsdc } = await panel();
+  advance(60_000);
+  let release!: () => void;
+  registration.mockImplementationOnce(async () => {
+    await new Promise<void>(resolve => { release = resolve; });
+    return null;
+  });
+  const earlier = wallet.overview({ fresh: true });
+  await vi.waitFor(() => expect(release).toBeDefined());
+  try {
+    setSol(90n);
+    await setUsdc(main, 4_358_594n);
+    const later = await wallet.overview({ fresh: true });
+    expect(later.main.balance.lamports).toBe("90");
+    expect(later.main.usdcBalance?.units).toBe("4358594");
+  } finally { release(); }
+  const first = await earlier;
+  expect(first.main.balance.lamports).toBe("100");
+  expect(first.main.usdcBalance?.units).toBe("29358594");
+});
+
+it("never splits a SOL read to fit optional token accounts", async () => {
+  const { wallet, batch, getBalances } = await panel();
+  await wallet.overview();
+  wallet.setPolls({ visible: false });
+  for (let i = 0; i < 48; i++) await wallet.createAgent();
+  wallet.setPolls({ visible: true });
+  batch.mockClear();
+  getBalances.mockClear();
+  const view = await wallet.overview({ fresh: true });
+  expect(view.main.usdcBalance).toBeNull();
+  expect(view.agents).toHaveLength(50);
+  expect(view.agents.every(a => a.balanceKnown)).toBe(true);
+  expect(batch).not.toHaveBeenCalled();
+  expect(getBalances).toHaveBeenCalledTimes(1);
+});
 
 it("two overviews asked together read the balances once", async () => {
   const { wallet, getBalances, advance, hold, free } = await open();

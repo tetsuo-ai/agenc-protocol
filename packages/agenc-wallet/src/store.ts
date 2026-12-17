@@ -432,6 +432,7 @@ export interface JobRecord {
 }
 
 export interface ApprovalRecord {
+  spendLimitExceeded?: true;
   /** Absent on native and legacy records. Price and reward fields are in base units. */
   mint?: string;
   contestOverBudget?: boolean;

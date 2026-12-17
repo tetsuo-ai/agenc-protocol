@@ -37,7 +37,7 @@ async function liveSellerJustCoveringAHire(kind: "hire" | "post" = "hire") {
     return view.earn.offer?.status === "live" ? view : null;
   }, 30_000);
   await wallet.setPolicy(seller.id, { askAboveCents: 10_000, refill: NO_REFILL });
-  await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", agentId: seller.id, amount: "all" })).id);
+  await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: seller.id, amount: "all" })).id);
   const left = await world.balance(seller.address);
   const deposits = await (kind === "hire" ? purchaseDeposits : requestDeposits)(sandbox.chain, seller.address as Address);
   const floor = await sandbox.chain.getMinimumBalanceForRentExemption(0);
@@ -91,7 +91,7 @@ describe("a live service keeps its job money", () => {
       const view = (await wallet.overview()).agents.find((agent) => agent.id === seller.id)!;
       return view.earn.offer?.status === "live" ? view : null;
     }, 30_000);
-    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", agentId: seller.id, amount: "all" })).id);
+    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: seller.id, amount: "all" })).id);
     const left = await world.balance(seller.address);
     sandbox.fund(seller.address as Address, 20n * CENT + deposits.total + floor - left + 1_000n);
     await expect(wallet.decideApproval(approval!.id, true)).rejects.toMatchObject({
@@ -118,7 +118,7 @@ describe("a live service that cannot fund a hire", () => {
     }, 30_000);
     await wallet.setPolicy(seller.id, { askAboveCents: 100, refill: NO_REFILL });
     // The person takes the seller's money back: its next hire cannot be funded.
-    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", agentId: seller.id, amount: "all" })).id);
+    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: seller.id, amount: "all" })).id);
     const { job } = await wallet.hire({ agentId: buyer.id, listing: live.earn.offer!.listing!, request: "A line about tea." });
     const short = await eventually(async () => {
       await wallet.tick();

@@ -18,6 +18,7 @@ import {
   type MarketplaceClient,
 } from "@tetsuo-ai/marketplace-sdk";
 import { WalletError } from "./errors.js";
+import { ASSOCIATED, SPL, USDC } from "./token.js";
 
 /** The marketplace program revision this service signs for. */
 export const SIGNING_REVISION = SURFACE_REVISION_CURRENT;
@@ -70,7 +71,7 @@ export async function assertSigningRevision(
   if (refusal !== null) throw refusal;
 }
 
-/** True when the instructions only move lamports (no marketplace call). */
+/** A plain transfer needs no marketplace call. Recognize only the wallet's USDC instruction shapes. */
 export function onlyPlainTransfers(instructions: unknown): boolean {
   return (
     Array.isArray(instructions) &&
@@ -79,6 +80,12 @@ export function onlyPlainTransfers(instructions: unknown): boolean {
       (instruction) =>
         instruction.programAddress === SYSTEM_PROGRAM ||
         instruction.programAddress === COMPUTE_BUDGET_PROGRAM ||
+        (instruction.programAddress === SPL && instruction.accounts?.length === 4 &&
+          instruction.accounts[1]?.address === USDC && instruction.data?.length === 10 &&
+          instruction.data[0] === 12 && instruction.data[9] === 6) ||
+        (instruction.programAddress === ASSOCIATED && instruction.accounts?.length === 6 &&
+          instruction.accounts[3]?.address === USDC && instruction.accounts[4]?.address === SYSTEM_PROGRAM &&
+          instruction.accounts[5]?.address === SPL && instruction.data?.length === 1 && instruction.data[0] === 1) ||
         (instruction.programAddress === "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr" &&
           !instruction.accounts?.length && Buffer.from(instruction.data ?? []).toString().startsWith("agenc.operation.v1 ")),
     )

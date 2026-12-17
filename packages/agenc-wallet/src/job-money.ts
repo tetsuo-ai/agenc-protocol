@@ -1,7 +1,7 @@
 // Use the decimal values that crossed the RPC boundary. Binary floating point
 // can buy an extra lamport at a ceiling, even when both inputs look integral.
 import type { Chain } from "./chain.js";
-import { trimTrailingZeros } from "./client/format.js";
+import { trimTrailingZeros, USDC_MINT } from "./client/format.js";
 import { APPROVAL_FEE_LAMPORTS, BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { approvalFeeLimit } from "./approval.js";
 import { WalletError } from "./errors.js";
@@ -56,6 +56,17 @@ export function microcents(lamports: bigint, usdPerSol: number): bigint {
   const [rate, scale] = ratio(usdPerSol);
   const divisor = 10n * scale;
   return (lamports * rate + divisor - 1n) / divisor;
+}
+
+/** The approval threshold covers the reward. The daily limit also covers SOL costs. */
+export function jobSpend(job: Pick<JobRecord, "kind" | "mint" | "priceLamports" | "terms">, costs: bigint, rate: number) {
+  const units = BigInt(job.priceLamports);
+  if (!job.mint) return { price: microcents(units, rate), charge: microcents(units + costs, rate) };
+  if (job.mint !== USDC_MINT || job.kind !== "request" || job.terms?.contest)
+    throw new WalletError("NOT_ALLOWED", "Agents can pay USDC for one-worker requests only.");
+  // One millionth of a dollar is 100 microcents, independent of the SOL price.
+  const price = units * 100n;
+  return { price, charge: price + microcents(costs, rate) };
 }
 
 /** Unknown charges from an older wallet require approval until they age out. */
@@ -135,10 +146,12 @@ export function markRestoredJobs(state: { jobs?: Record<string, { role?: string;
   }
 }
 
+export function overJobLimit(agent: AgentRecord, id: string, charge: bigint, price: bigint, now: number): boolean {
+  return price > BigInt(agent.policy.askAboveCents) * 1_000_000n || charge > remainingJobMicrocents(agent, now, id);
+}
+
 export function reserveJobSpend(agent: AgentRecord, id: string, charge: bigint, price: bigint, now: number, ownerApproved: boolean): boolean {
-  if (!ownerApproved && allowanceUnknown(agent, now)) return false;
-  if (!ownerApproved && (price > BigInt(agent.policy.askAboveCents) * 1_000_000n ||
-      charge > remainingJobMicrocents(agent, now, id))) return false;
+  if (!ownerApproved && (allowanceUnknown(agent, now) || overJobLimit(agent, id, charge, price, now))) return false;
   const recent = (agent.jobSpends ?? []).filter(entry => entry.at > now - 86_400_000 && entry.id !== id);
   agent.jobSpends = [...recent, { id, at: now, microcents: charge.toString() }];
   return true;

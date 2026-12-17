@@ -16,7 +16,7 @@ it("lists a funding to an agent on the next read, with no housekeeping pass", as
   const history = moneyHandlers(w.wallet)["wallet.moneyHistory"];
   const agent = await w.wallet.createAgent("Helper");
   await history({}, owner);
-  const q = await w.wallet.quoteTransfer({ kind: "fund", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
   const sent = await w.wallet.confirmTransfer(q.id);
   const page = await history({}, owner);
   expect(page.rows.filter(r => r.signature === sent.signature).map(r => r.kind).sort()).toEqual(["transfer", "transfer"]);
@@ -56,7 +56,7 @@ it("says it is still catching up while a move of money this app made is not in i
   const agent = await w.wallet.createAgent("Helper");
   expect((await history({}, owner)).catchingUp).toBe(false);
   down = true;
-  const q = await w.wallet.quoteTransfer({ kind: "fund", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
   const sent = await w.wallet.confirmTransfer(q.id);
   const behind = await history({}, owner);
   expect(behind.rows.some(r => r.signature === sent.signature)).toBe(false);

@@ -253,23 +253,25 @@ async function countedWorld(extra: Partial<NonNullable<Parameters<typeof startWo
 }
 
 it("cut 6: the overview's balances are kept 120 s; a fresh ask, a spend and a pass read at once", async () => {
-  const { w, count } = await countedWorld();
+  const { w, calls } = await countedWorld();
+  const balanceReads = () => calls.filter(call => call.method === "getBalances" ||
+    (call.method === "readRawAccounts" && call.keys?.includes(w.wallet.mainAddress))).length;
   let now = 1_800_000_000_000;
   w.clock.now = now;
   await w.wallet.overview({ fresh: true });
-  const first = count("getBalances");
+  const first = balanceReads();
   for (const gap of [20, 40, 60, 80, 100, 118]) { w.clock.now = now + gap * 1000; await w.wallet.overview({}); }
-  expect(count("getBalances")).toBe(first);   // the 20 s panel timer costs nothing inside 120 s
+  expect(balanceReads()).toBe(first);   // the 20 s panel timer costs nothing inside 120 s
   w.clock.now = now + 121_000;
   await w.wallet.overview({});
-  expect(count("getBalances")).toBe(first + 1);
+  expect(balanceReads()).toBe(first + 1);
   await w.wallet.overview({ fresh: true });   // Refresh, window shown
-  expect(count("getBalances")).toBe(first + 2);
+  expect(balanceReads()).toBe(first + 2);
   const agent = await w.wallet.createAgent("Spender");
-  const beforeSpend = count("getBalances");
+  const beforeSpend = balanceReads();
   await w.wallet.fundAgent(agent.id, { usdCents: 100 });   // a spend ends the kept figure: the figure after it is read again
   const view = await w.wallet.overview({});
-  expect(count("getBalances")).toBeGreaterThan(beforeSpend);
+  expect(balanceReads()).toBeGreaterThan(beforeSpend);
   expect(view.agents.find(a => a.id === agent.id)?.balance.lamports).not.toBe("0");
 });
 

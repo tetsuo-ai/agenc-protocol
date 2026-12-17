@@ -4,7 +4,7 @@ import { getServiceListingEncoder, getUpdateServiceListingDiscriminatorBytes, va
 import { loadState } from "@tetsuo-ai/agenc-worker";
 import { connectWallet } from "../src/client/socket-client.js";
 import { serveWallet } from "../src/server.js";
-import { readListing } from "../src/market.js";
+import { FEE_HEADROOM_LAMPORTS, readListing } from "../src/market.js";
 import path from "node:path";
 import { readFileSync, existsSync } from "node:fs";
 import { startWorld, eventually, setEarnWithApproval, setOfferWithApproval, type World } from "./harness.js";
@@ -62,6 +62,8 @@ it("pauses a legacy unlimited listing with two hires across restart and rejects 
   await wallet.tick();
   expect(await readListing(sandbox.chain, listing)).toMatchObject({ maxOpenJobs: 0, openJobs: 2, state: 1 });
   await wallet.close();
+  // Fund the cap update and reactivation independently of any spare registration funds.
+  sandbox.fund(seller.address as Address, 2n * FEE_HEADROOM_LAMPORTS);
   wallet = world.wallet = await world.reopen();
   await wallet.tick();
   expect(await readListing(sandbox.chain, listing)).toMatchObject({ maxOpenJobs: 0, openJobs: 2, state: 1 });
@@ -76,11 +78,13 @@ it("pauses a legacy unlimited listing with two hires across restart and rejects 
   expect((await readListing(sandbox.chain, listing))!.openJobs).toBe(2);
   const clientFor = sandbox.chain.clientFor;
   let updateUnavailable = true;
+  let blockedUpdate = false;
   sandbox.chain.clientFor = (signer) => {
     const client = clientFor(signer);
     return { ...client, send: async (...args: Parameters<typeof client.send>) => {
       const update = getUpdateServiceListingDiscriminatorBytes();
       if (updateUnavailable && args[0].some((instruction) => update.every((byte, i) => instruction.data?.[i] === byte))) {
+        blockedUpdate = true;
         throw new Error("temporary update outage");
       }
       return client.send(...args);
@@ -89,6 +93,7 @@ it("pauses a legacy unlimited listing with two hires across restart and rejects 
   await wallet.refundJob(first.id, true);
   await wallet.refundJob(second.id, true);
   await wallet.tick();
+  expect(blockedUpdate).toBe(true);
   expect(await readListing(sandbox.chain, listing)).toMatchObject({ maxOpenJobs: 0, openJobs: 0, state: 1 });
   updateUnavailable = false;
   await wallet.tick();

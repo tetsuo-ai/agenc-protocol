@@ -1123,7 +1123,7 @@ export function hiredCommitmentClaimRejection(
 }
 
 /** Read and validate this worker's canonical claim account. */
-async function readClaim(
+export async function readClaim(
   ctx: WorkerContext,
   agent: WorkerAgent,
   task: Address,

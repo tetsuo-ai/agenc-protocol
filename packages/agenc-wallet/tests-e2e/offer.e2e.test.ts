@@ -9,7 +9,7 @@ import { getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentView } from "../src/client/types.js";
 import { WalletError } from "../src/errors.js";
-import { readListing } from "../src/market.js";
+import { FEE_HEADROOM_LAMPORTS, readListing } from "../src/market.js";
 import { CENT, eventually, startWorld, type World } from "./harness.js";
 
 const EARN = {
@@ -282,7 +282,7 @@ describe("offering a service", () => {
     const live = await offerReaches(world, worker.id, "live");
 
     // The worker's wallet is short when the hire arrives.
-    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", agentId: worker.id, amount: "all" })).id);
+    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: worker.id, amount: "all" })).id);
     const { job } = await wallet.hire({
       agentId: buyer.id,
       listing: live.earn.offer!.listing!,
@@ -468,6 +468,8 @@ describe("offering a service", () => {
     writeFileSync(file, JSON.stringify(journal));
     store.base = "https://descriptions.example/job-specs";
 
+    // Fund the URI update and reactivation independently of any spare registration funds.
+    current.sandbox.fund(worker.address as Address, 2n * FEE_HEADROOM_LAMPORTS);
     current.wallet = await current.reopen();
     const back = await offerReaches(current, created.id, "live");
     expect(back.earn.offer!.listing).toBe(listing);
@@ -538,7 +540,7 @@ describe("offering a service", () => {
     const worker = await wallet.createAgent("Worker");
     await setEarnWithApproval(wallet, worker.id, true, 10);
     // Everything else leaves the wallet before the service is offered.
-    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "withdraw", to: world.listing, amount: "all" })).id);
+    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: world.listing, amount: "all" })).id);
     const quote = await wallet.quoteEarn(worker.id, LINE_WRITER);
     await expect(wallet.approveEarnFunding(quote.quoteId)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
     await wallet.setOffer(worker.id, LINE_WRITER);
