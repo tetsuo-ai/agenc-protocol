@@ -1,9 +1,10 @@
 import { getAddressDecoder, type Address } from "@solana/kit";
-import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_JOB_SPEC_TASK_OFFSET, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import { describe, expect, it } from "vitest";
-import { SharedScan, classifyScan, scanReaderFor, type ScanFilter, type ScanReader, type ScanRow, type ScanStand } from "../src/earn-scan.js";
+import { SharedScan, base58, classifyScan, scanReaderFor, type HirePickup, type ScanFilter, type ScanReader, type ScanRow, type ScanStand } from "../src/earn-scan.js";
 import { createRpcChain } from "../src/chain.js";
 import { RPC_UNITS } from "../src/rpc-limit.js";
+import { TASK_DESCRIPTION_OFFSET } from "../src/records.js";
 
 const task = (status: number): ScanFilter[] => [
   { memcmp: { offset: 0, bytes: Uint8Array.from(TASK_DISCRIMINATOR) } },
@@ -190,7 +191,7 @@ function setup(over: Partial<Record<keyof ScanStand, boolean>> = {}) {
   const clock = { now: 1_000_000 };
   const scan = new SharedScan({ reader: chain.reader, now: () => clock.now });
   const fallback = { getProgramAccounts: async () => { chain.calls.push("fallback"); return []; } } as never;
-  const source = (s = stand(over), pickup = false) => scan.sourceFor(s, fallback, pickup) as unknown as Parameters<typeof sweep>[0];
+  const source = (s = stand(over), pickup?: HirePickup) => scan.sourceFor(s, fallback, pickup) as unknown as Parameters<typeof sweep>[0];
   return { chain, clock, source };
 }
 
@@ -224,6 +225,36 @@ describe("the shared scan", () => {
     state.pins.push("c");
     expect(await sweep(s)).toMatchObject({ open: ["a", "b", "c"], pinned: ["a", "c"] });
     expect(calls).toEqual(["keys:open", ...full]);
+  });
+
+  it("only requests another look for an unpinned hire on the observed service", async () => {
+    const { chain, source } = setup();
+    const hire = (id: number, listing: number, buyer: number): ScanRow => {
+      const data = new Uint8Array(TASK_DESCRIPTION_OFFSET + 64);
+      data.fill(listing, TASK_DESCRIPTION_OFFSET, TASK_DESCRIPTION_OFFSET + 32);
+      data.fill(buyer, TASK_DESCRIPTION_OFFSET + 32);
+      return { address: base58(new Uint8Array(32).fill(id)), data };
+    };
+    const open = [hire(1, 7, 9), hire(2, 8, 9), hire(3, 7, 0)];
+    const pin = new Uint8Array(TASK_JOB_SPEC_TASK_OFFSET + 32).fill(1, TASK_JOB_SPEC_TASK_OFFSET);
+    chain.reader.rows = async filters => {
+      switch (classifyScan(filters)) {
+        case "open": return open;
+        case "pins": return [{ address: "pin", data: pin }];
+        default: return [];
+      }
+    };
+    let requests = 0;
+    const pickup = { listingHashes: new Set(["07".repeat(32)]), missingPin: () => { requests++; } };
+    await sweep(source(stand(), pickup));
+    expect(requests).toBe(0);
+    open.push(hire(4, 7, 9));
+    const seller = source(stand(), pickup);
+    await sweep(seller);
+    expect(requests).toBe(1);
+    await sweep(seller);
+    await sweep(source(stand(), "recheck"));
+    expect(requests).toBe(1);
   });
 
   it("suspends discovery during a daily hold, including cached candidates, while other reads still work", async () => {
@@ -355,7 +386,7 @@ describe("the shared scan", () => {
     await other.getProgramAccounts({ filters: task(TaskStatus.Open) });
     chain.state.open.push("new");
     chain.state.pins.push("new");
-    const seller = source(stand({ urgent: true }), true);
+    const seller = source(stand({ urgent: true }), "recheck");
     chain.calls.length = 0;
     expect(await sweep(seller)).toMatchObject({ open: ["a", "b", "new"], pinned: ["a", "new"] });
     expect(chain.calls).toEqual(["rows:open", "rows:inProgress", "rows:pending", "rows:pins"]);

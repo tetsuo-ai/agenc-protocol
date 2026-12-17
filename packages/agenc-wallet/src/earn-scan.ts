@@ -24,11 +24,32 @@
 //
 // Reads that are not one of those two kinds go straight through.
 import { address, type Base64EncodedBytes, type GetProgramAccountsApi, type Rpc } from "@solana/kit";
-import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_JOB_SPEC_TASK_OFFSET, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { ProgramAccountsSource } from "@tetsuo-ai/marketplace-sdk";
+import { TASK_DESCRIPTION_OFFSET } from "./records.js";
 
 export type ScanFilter = { dataSize: number } | { memcmp: { offset: number; bytes: Uint8Array } };
 export type ScanRow = { address: string; data: Uint8Array };
+
+/** Only the first direct look for a new hire can request a second one. */
+export type HirePickup = "recheck" | {
+  listingHashes: ReadonlySet<string>;
+  missingPin(): void;
+};
+
+// HireFromListingHumanless writes the listing hash followed by the buyer's job hash.
+// This match only schedules a read. The worker verifies the hire record and both specs.
+function matchingHires(open: ScanRow[], listingHashes: ReadonlySet<string>): Set<string> {
+  const tasks = new Set<string>();
+  for (const { address, data } of open) {
+    const description = data.subarray(TASK_DESCRIPTION_OFFSET, TASK_DESCRIPTION_OFFSET + 64);
+    if (description.length === 64 && listingHashes.has(Buffer.from(description.subarray(0, 32)).toString("hex")) &&
+        description.subarray(32).some(byte => byte !== 0)) tasks.add(address);
+  }
+  return tasks;
+}
+
+const pinnedTask = (data: Uint8Array) => base58(data.subarray(TASK_JOB_SPEC_TASK_OFFSET, TASK_JOB_SPEC_TASK_OFFSET + 32));
 
 /** What a sweep needs from the chain: the full rows, or only the keys (a slice of length 0). */
 export interface ScanReader {
@@ -167,8 +188,9 @@ export class SharedScan {
   }
 
   /** The source one agent's watcher reads through. Anything but a sweep read goes to `fallback`. */
-  sourceFor(stand: ScanStand, fallback: ProgramAccountsSource, pickup = false): ProgramAccountsSource {
+  sourceFor(stand: ScanStand, fallback: ProgramAccountsSource, pickup?: HirePickup): ProgramAccountsSource {
     const direct = resolveProgramAccountsTransport(fallback);
+    let waiting: Set<string> | undefined;
     // An empty sweep tells the watcher to forget every job. An interrupted sweep keeps the last snapshot
     // and uses the watcher's existing retry backoff. Claims and settlements use the direct source.
     return {
@@ -182,7 +204,18 @@ export class SharedScan {
           this.#onCall?.({ kind: "rows", what: kind });
           const rows = await this.#reader.rows(filters);
           checkDiscovery(stand);
-          if (kind === "pins") pickup = false;
+          if (kind === "open" && pickup !== "recheck") waiting = matchingHires(rows, pickup.listingHashes);
+          if (kind === "pins") {
+            if (pickup !== "recheck" && waiting?.size) {
+              for (const { data } of rows) {
+                waiting.delete(pinnedTask(data));
+                if (!waiting.size) break;
+              }
+              if (waiting.size) pickup.missingPin();
+            }
+            waiting = undefined;
+            pickup = undefined;
+          }
           return rows;
         }
         // The sweep begins with the Open read; the others follow the same decision.
@@ -361,7 +394,7 @@ export class SharedScan {
   #livePins(rows: readonly ScanRow[]): string[] {
     const live = new Set<string>();
     for (const kind of ["open", "inProgress", "pending"] as const) for (const row of this.#cache.get(kind) ?? []) live.add(row.address);
-    return rows.filter(row => row.data.length < 40 || live.has(base58(row.data.subarray(8, 40)))).map(row => row.address).sort();
+    return rows.filter(row => row.data.length < TASK_JOB_SPEC_TASK_OFFSET + 32 || live.has(pinnedTask(row.data))).map(row => row.address).sort();
   }
 
   #read(epoch: Epoch, kind: Kind, filters: readonly ScanFilter[]): Promise<ScanRow[]> {

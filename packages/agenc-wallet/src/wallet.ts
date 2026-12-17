@@ -3788,9 +3788,13 @@ export class AgencWallet {
     const signer = await this.#vault.signer(agent.keyId);
     // The room readiness check may take up to 30 seconds. Measure the age of
     // the batch after that check, at the point where it is used for signing.
-    const identity = observedIdentity !== undefined && message.kind === "availability" &&
-        this.#now() - message.roomChecked < 5_000
-      ? observedIdentity : await currentListingIdentity(this.#chain, listing);
+    const heartbeat = observedIdentity !== undefined && message.kind === "availability";
+    const identity = heartbeat && this.#now() - message.roomChecked < 5_000
+      ? observedIdentity : await currentListingIdentity(this.#chain, listing, account => {
+        // A hire may have landed during this or an earlier room check in the batch.
+        if (heartbeat && account.authority === agent.address && Number(account.state) === LISTING_STATE_ACTIVE)
+          this.#earn.observeHires(agentId, listing, account);
+      });
     return publishListingMessage(identity,message,signer,this.#now(),this.#config.listingRelay,admitted);
   }
 

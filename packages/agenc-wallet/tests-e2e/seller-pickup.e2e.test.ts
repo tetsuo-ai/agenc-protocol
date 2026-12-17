@@ -1,8 +1,11 @@
 import { getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
-import { getClaimTaskWithJobSpecDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
+import { getClaimTaskWithJobSpecDiscriminatorBytes, getSetTaskJobSpecDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
+import { limitedTransport } from "../src/chain.js";
+import type { EarnOptions } from "../src/earn.js";
 import { readListing } from "../src/market.js";
 import { PollPolicy } from "../src/poll-policy.js";
+import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { CENT, REVIEW_ALLOWANCE, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
 import { chainThrough, refusingConnection, transportThrough } from "./rpc-standin.js";
 
@@ -18,26 +21,57 @@ afterEach(async () => {
   world = undefined;
 });
 
-async function seller(manual: boolean, options: { staleIndex?: boolean; maxOpenJobs?: number; firstClaim?: Promise<void> } = {}) {
+function gate() {
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { entered, release, pause: () => { enter(); return wait; } };
+}
+
+async function seller(manual: boolean, options: {
+  staleIndex?: boolean;
+  maxOpenJobs?: number;
+  firstClaim?: Promise<void>;
+  beforePin?: () => Promise<void>;
+  checkExecutionReady?: EarnOptions["checkExecutionReady"];
+  badSpec?: () => boolean;
+} = {}) {
   const polls = new PollPolicy(() => Date.now());
   const connection = refusingConnection({ rate: 1_000, burst: 10_000, now: () => Date.now() });
+  let transport = connection.base;
+  const pace = (host?: string) => {
+    transport = host ? limitedTransport(connection.base, new RpcLimit({
+      ...rpcLimitFor(host), now: () => Date.now(), sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    })) : connection.base;
+  };
   const claims: number[] = [];
   const sweeps: number[] = [];
+  const pinReads: number[] = [];
   const claim = getClaimTaskWithJobSpecDiscriminatorBytes();
+  const pin = getSetTaskJobSpecDiscriminatorBytes();
   world = await startWorld({
     config: { polls, now: () => Date.now(), listingRelay: async () => Response.json({ ok: true }) },
+    services: base => ({ ...base, resolveAgencUri: async uri => options.badSpec?.()
+      ? Buffer.from("{}") : base.resolveAgencUri!(uri) }),
     earn: {
       executor: { argv: [process.execPath, "-e", "process.stdout.write('Bring a book.')", "{prompt}"],
         mode: "sandboxed", jobRoom: true, isolatedJobRoom: true, timeoutMs: 30_000, envAllowlist: [] },
       chosenRoomEnabled: () => true,
+      ...(options.checkExecutionReady && { checkExecutionReady: options.checkExecutionReady }),
       sharedProbe: () => options.staleIndex ? { keys: async () => [] } : undefined,
-      scan: { onCall: ({ what }) => { if (what === "open" || what === "index-open") sweeps.push(Date.now()); } },
+      scan: { onCall: ({ what, kind }) => {
+        if (what === "open" || what === "index-open") sweeps.push(Date.now());
+        if (what === "pins" && kind === "rows") pinReads.push(Date.now());
+      } },
     },
-    chain: chain => chainThrough(chain, () => connection.base),
+    chain: chain => chainThrough(chain, () => transport),
     transport: base => {
-      const counted = transportThrough(base, () => connection.base, () => connection);
+      const counted = transportThrough(base, () => transport, () => connection);
       return { ...counted, async sendAndConfirm(tx, guard) {
         const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+        if ("instructions" in message && message.instructions.some(ix => pin.every((byte, i) => byte === ix.data?.[i]))) {
+          await options.beforePin?.();
+        }
         if ("instructions" in message && message.instructions.some(ix => claim.every((byte, i) => byte === ix.data?.[i]))) {
           claims.push(Date.now());
           if (claims.length === 1 && options.firstClaim) await options.firstClaim;
@@ -60,7 +94,7 @@ async function seller(manual: boolean, options: { staleIndex?: boolean; maxOpenJ
   expect(earn).toMatchObject({ chooseOpenJobs: manual, offer: { status: "live" } });
   wallet.setPolls({ visible: false, looking: false });
   stop = wallet.startListingHeartbeats();
-  return { wallet, sandbox, listing: earn.offer!.listing as Address, other: world.listing, claims, sweeps, polls, connection };
+  return { wallet, sandbox, listing: earn.offer!.listing as Address, other: world.listing, claims, sweeps, pinReads, polls, connection, pace };
 }
 
 async function buyerFor(wallet: World["wallet"]) {
@@ -71,9 +105,32 @@ async function buyerFor(wallet: World["wallet"]) {
 }
 
 // Let native signing and PDA derivation finish at each simulated clock reading.
-async function advance(ms: number) {
+async function advance(ms: number, done?: () => boolean) {
   await vi.advanceTimersByTimeAsync(ms);
-  await new Promise<void>(resolve => nativeTimeout(resolve, 10));
+  for (let i = 0; i < 200; i++) {
+    await new Promise<void>(resolve => nativeTimeout(resolve, 10));
+    if (!done || done()) return;
+  }
+  throw new Error("The expected work did not finish at this clock reading.");
+}
+
+// Hold SetTaskJobSpec so the first heartbeat reads the hire before publication.
+async function startHire(s: Awaited<ReturnType<typeof seller>>, pin: ReturnType<typeof gate>) {
+  const hire = await buyerFor(s.wallet);
+  const start = Date.now();
+  await advance(42 * second);
+  const buying = hire(s.listing);
+  try {
+    await pin.entered;
+    await advance(18 * second, () => s.pinReads.at(-1) === start + minute);
+    expect(s.sweeps.at(-1)).toBe(start + minute);
+    expect(s.claims).toEqual([]);
+    return { start, publish: () => { pin.release(); return buying; } };
+  } catch (error) {
+    pin.release();
+    await buying;
+    throw error;
+  }
 }
 
 it.each([
@@ -115,6 +172,176 @@ it.each([
   }
   await advance(5 * minute);
   expect(claims).toHaveLength(1);
+}, 30_000);
+
+it.each([false, true])("picks up a hire seen before its spec, with a stale index=%s", async staleIndex => {
+  const pin = gate();
+  const room = gate();
+  const checks: number[] = [];
+  const s = await seller(true, {
+    staleIndex, beforePin: pin.pause,
+    checkExecutionReady: async ({ admission }) => {
+      if (admission?.deadlineMs === undefined) return; // Offer checks are separate from admission for a job.
+      checks.push(Date.now());
+      await room.pause();
+    },
+  });
+  const { wallet, claims, sandbox } = s;
+  const { start, publish } = await startHire(s, pin);
+  try {
+    await advance(10 * second);
+    expect(checks).toEqual([]);
+    expect(claims).toEqual([]);
+    const { job } = await publish();
+    const published = Date.now();
+    expect(published - (start + 42 * second)).toBe(28 * second); // T2
+    await advance(20 * second, () => checks.length > 0);
+    expect(checks.map(at => at - published)).toEqual([20 * second]);
+    await advance(6 * second);
+    expect(claims).toEqual([]);
+    room.release();
+    await advance(0, () => claims.length > 0);
+    expect(claims.map(at => at - published)).toEqual([26 * second]);
+    await vi.waitFor(() => expect(sandbox.deliveries.size).toBe(1));
+    expect((await wallet.listJobs({ role: "working" }, true)).map(row => row.task)).toEqual([job.task]);
+    await advance(3 * minute);
+    expect(claims).toHaveLength(1);
+  } finally { room.release(); pin.release(); }
+}, 30_000);
+
+it.each(["own.invalid", "marketplace.agenc.tech"])("sends within a minute of publication with %s pacing", async host => {
+  const pin = gate();
+  let delayAdmission = true;
+  const s = await seller(true, {
+    staleIndex: true, beforePin: pin.pause,
+    checkExecutionReady: async ({ admission }) => {
+      if (delayAdmission && admission?.deadlineMs !== undefined) await new Promise(resolve => setTimeout(resolve, 6 * second));
+    },
+  });
+  const { publish } = await startHire(s, pin);
+  await advance(10 * second);
+  await publish();
+  const published = Date.now();
+  s.connection.calls.length = 0;
+  // The buyer is done. Pace all seller calls, including the send, on the fixture transport.
+  s.pace(host);
+  try {
+    for (let i = 0; i < 60 && !s.connection.calls.some(c => c.method === "sendTransaction"); i++) await advance(second);
+    const sent = s.connection.calls.find(c => c.method === "sendTransaction");
+    expect(s.claims).toHaveLength(1);
+    expect(sent!.at - published).toBeLessThan(minute);
+    expect(s.connection.calls.some(c => c.refused)).toBe(false);
+    console.log("Seller claim after publication (ms)", host, sent!.at - published);
+  } finally {
+    s.pace();
+    delayAdmission = false;
+    if (s.claims.length) {
+      await advance(10 * second);
+      await vi.waitFor(() => expect(s.sandbox.deliveries.size).toBe(1), { timeout: 2_000 });
+    }
+  }
+}, 30_000);
+
+it("looks again just once if the buyer never pins during pickup", async () => {
+  const pin = gate();
+  const s = await seller(false, { beforePin: pin.pause });
+  const { start, publish } = await startHire(s, pin);
+  try {
+    const recheck = start + minute + 30 * second;
+    await advance(30 * second, () => s.pinReads.at(-1) === recheck);
+    await advance(90 * second);
+    expect(s.sweeps).toEqual([start, start + minute, recheck]);
+    const reads = s.connection.calls.filter(call => call.at === recheck);
+    expect(reads.length).toBeLessThanOrEqual(5);
+    expect(reads.filter(call => call.method === "getProgramAccounts")).toHaveLength(4);
+    expect(s.claims).toEqual([]);
+  } finally { await publish(); }
+}, 30_000);
+
+it.each(["spec", "room"])("keeps the delayed pickup behind the hold and rejects a bad %s", async failure => {
+  const pin = gate();
+  let published = false;
+  const badSpec = vi.fn(() => published && failure === "spec");
+  const room = vi.fn();
+  const s = await seller(true, {
+    staleIndex: true, beforePin: pin.pause, badSpec,
+    checkExecutionReady: async ({ admission }) => {
+      if (admission?.deadlineMs !== undefined) {
+        room();
+        throw new Error("Room unavailable");
+      }
+    },
+  });
+  const { polls, sweeps, claims } = s;
+  const { publish } = await startHire(s, pin);
+  await advance(10 * second);
+  await publish();
+  published = true;
+  badSpec.mockClear();
+  polls.noteRefusal(null, Date.now() + 30 * second);
+  await advance(29 * second);
+  expect(sweeps).toHaveLength(2);
+  expect(badSpec).not.toHaveBeenCalled();
+  await advance(second, () => failure === "spec" ? badSpec.mock.calls.length > 0 : room.mock.calls.length > 0);
+  expect(sweeps).toHaveLength(3);
+  expect(badSpec).toHaveBeenCalled();
+  expect(room).toHaveBeenCalledTimes(failure === "spec" ? 0 : 1);
+  expect(claims).toEqual([]);
+}, 30_000);
+
+it("notices a hire in the listing reread after a slow availability check", async () => {
+  const slow = gate();
+  let delayOffer = false;
+  const { wallet, listing, sweeps, claims } = await seller(true, {
+    staleIndex: true,
+    checkExecutionReady: async ({ admission }) => {
+      if (delayOffer && admission?.deadlineMs === undefined) await slow.pause();
+    },
+  });
+  const hire = await buyerFor(wallet);
+  delayOffer = true;
+  await advance(minute);
+  await slow.entered;
+  await hire(listing);
+  const published = Date.now();
+  await advance(10 * second);
+  expect(claims).toEqual([]);
+  slow.release();
+  await advance(0, () => claims.length > 0);
+  expect(sweeps.at(-1)! - published).toBe(10 * second);
+  expect(claims[0]! - published).toBeLessThan(minute);
+  await wallet.tick();
+  await advance(minute);
+  expect(claims).toHaveLength(1);
+}, 30_000);
+
+it("defers the pin recheck while another claim is in flight", async () => {
+  const first = gate(), pin = gate();
+  let pins = 0;
+  const s = await seller(true, {
+    staleIndex: true, maxOpenJobs: 2, firstClaim: first.pause(),
+    beforePin: async () => { if (++pins === 2) await pin.pause(); },
+  });
+  const hire = await buyerFor(s.wallet);
+  await advance(42 * second);
+  const { job } = await hire(s.listing);
+  const buying = hire(s.listing);
+  try {
+    await pin.entered;
+    await advance(18 * second, () => s.claims.length === 1);
+    pin.release();
+    await buying;
+    await advance(30 * second);
+    expect(s.claims).toHaveLength(1);
+    expect(s.sweeps).toHaveLength(2);
+  } finally { pin.release(); first.release(); await buying; }
+  await vi.waitFor(async () => expect((await s.wallet.getJob(job.id, true)).status).toBe("delivered"));
+  await advance(5 * second, () => s.claims.length === 2);
+  expect(s.sweeps).toHaveLength(3);
+  const secondJob = (await buying).job;
+  expect(secondJob.task).not.toBe(job.task);
+  await vi.waitFor(async () => expect((await s.wallet.getJob(secondJob.id, true)).status).toBe("delivered"));
+  expect(s.claims).toHaveLength(2);
 }, 30_000);
 
 it("leaves an in-flight claim alone and takes the second slot while the first delivery awaits review", async () => {
