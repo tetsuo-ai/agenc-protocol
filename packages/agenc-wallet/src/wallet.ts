@@ -7,11 +7,11 @@ import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimAc
 import { fileCorrectionAllowed } from "./service-usage.js";
 import { publishTaskReview } from "./task-review-publication.js";
 import { reviewBytes, type SignedTaskReview, type TaskReview } from "./client/task-review.js";
-import { isTransferRequest, type CreditQuote, type CreditRequest, type HistoryQuery } from "./client/money-operations.js";
+import { isTransferRequest, type CreditQuote, type CreditRequest, type HistoryQuery, type HistoryRow } from "./client/money-operations.js";
 import { creditRequest, creditTerms, creditText, listCredits } from "./usdc-credits.js";
 import type { TransferReservation } from "./operation-receipts.js";
 import { contestStake } from "./contest-retirement.js";
-import { classifyChange, indexAccountChanges } from "./money-history.js";
+import { classifyChange, indexChange, indexAccountChanges, jobReceipts, type HistoryReads } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, operationMemo, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
 import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
@@ -397,7 +397,6 @@ function isDrawing(text: string): boolean {
 
 /** Balances shown by an overview are kept this long; a wallet event or a fresh read drops them sooner. */
 const BALANCE_CACHE_MS = 120_000;
-const balanceKey = (balances: BalanceSnapshot): string => [...balances.values].map(([id, lamports]) => `${id}:${lamports}`).sort().join(",");
 
 /** A pass with no open work reads the balances (and so notices a deposit) at most this often, unless something asked sooner. */
 const IDLE_BALANCE_PASS_MS = 30 * 60_000;
@@ -711,7 +710,7 @@ interface BalanceSnapshot {
   at: number;
   values: Map<string, bigint>;
   /** Only verified ATAs from the same batch as these SOL balances. */
-  usdc: ReadonlyMap<string, bigint> | null;
+  usdc: ReadonlyMap<string, { units: bigint; frozen: boolean }> | null;
   offline: boolean;
 }
 
@@ -1449,20 +1448,20 @@ export class AgencWallet {
     const count = wallets.length;
     try { checkedBatch(rows, 2 * count + 2); }
     catch { this.#usdcEnabled = false; return null; }
-    const balances = new Map<string, bigint>();
+    const balances = new Map<string, { units: bigint; frozen: boolean }>();
     wallets.forEach(({ id, address }, i) => {
-      try { balances.set(id, tokenAccount(rows[count + i]!, address)?.units ?? 0n); }
+      try { balances.set(id, tokenAccount(rows[count + i]!, address) ?? { units: 0n, frozen: false }); }
       catch { /* An unverifiable ATA is unavailable, never zero. */ }
     });
     try { this.#usdcEnabled = !!mintTerms(rows[count * 2]!, rows[count * 2 + 1]!, bump); }
     catch { this.#usdcEnabled = false; return balances; }
     this.#lastEmptyCheck = !this.#usdcEnabled && balances.size === count &&
-      [...balances.values()].every(value => value === 0n) ? this.#now() : -Infinity;
+      [...balances.values()].every(value => value.units === 0n) ? this.#now() : -Infinity;
     return balances;
   }
 
   #tokenBalance(balances: BalanceSnapshot, id: string) {
-    const units = balances.usdc?.get(id);
+    const units = balances.usdc?.get(id)?.units;
     return units === undefined ? null : money(units, null, USDC);
   }
 
@@ -1500,6 +1499,7 @@ export class AgencWallet {
     const values = new Map<string, bigint>(this.#balances?.values ?? []);
     wallets.forEach((wallet, index) => values.set(wallet.id, amounts[index]!));
     const usdc = rows && bump !== undefined ? this.#panelTokens(wallets, rows, bump) : null;
+    if (usdc) for (const [id, token] of usdc) this.#historyTokens.set(id, token.units);
     this.#balances = { at: this.#now(), values, usdc, offline: false };
     // Remembered across restarts, so a busy network never shows an agent
     // with nothing when it has money.
@@ -1827,6 +1827,7 @@ export class AgencWallet {
       address: agent.address,
       balance: money(balance ?? 0n, rate),
       usdcBalance: this.#tokenBalance(balances, agent.id),
+      ...(balances.usdc?.get(agent.id)?.frozen && { usdcFrozen: true }),
       usdcHeld: money(this.#heldBy(agent.id,USDC),null,USDC),
       usdcSpent: money(agent.usdcSpent ?? "0",null,USDC),
       usdcEarned: money(agent.usdcEarned ?? "0",null,USDC),
@@ -1976,6 +1977,42 @@ export class AgencWallet {
     };
   }
 
+  /** Use only indexed receipts here. Opening a refund in the job list must
+   * not need another job transition or a network call. */
+  #withReceipts(job: JobRecord, view: JobView): JobView {
+    if (job.mint === USDC && job.task) {
+      const owner = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
+      if (owner) {
+        const receipts = jobReceipts(this.#store, job, owner);
+        if (receipts.length) view.usdcReceipts = receipts;
+        const reward = receipts.flatMap(row => row.usdcMovements ?? []).find(m => m.kind === "reward");
+        if (reward && job.role === "buying" && view.status === "paid")
+          view.statusText += ` Seller ${reward.deferred ? "credit" : "received"} ${exactAmount(reward.amount)}.`;
+      }
+    }
+    return view;
+  }
+
+  /** A confirmed payout or refund can precede the next history pass. Read
+   * only its signature. An unavailable receipt waits for ordinary indexing. */
+  async #latestReceipt(job: JobRecord): Promise<void> {
+    const signature = job.signatures.accept ?? job.signatures.cancel ?? job.signatures.settle;
+    const owner = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
+    const read = this.#chain.accountChange;
+    if (!signature || !owner || !read || this.#chain.rpcPaused || this.#chain.savingReserve ||
+        this.#polls.held() || this.#polls.backingOff()) return;
+    const indexed = this.#store.state.moneyRows?.[signature + "/" + owner] ?? this.#store.archive.change(owner, signature);
+    if (indexed?.usdcMovements?.some(leg => leg.task === job.task)) return;
+    const row = await readFor("display", () => read.call(this.#chain, owner as Address, signature));
+    if (this.#closed || !row || row.failed || row.signature !== signature || row.account !== owner ||
+        !row.usdcMovements?.some(leg => leg.task === job.task)) return;
+    const own = new Set<string>(this.#walletIds().map(a => a.address));
+    let received = false;
+    this.#store.update(draft => indexChange(this.#store, draft, row, this.mainAddress, own, undefined,
+      (s, r) => { received = this.#usdcActivity(s, r); }));
+    if (received) this.#emit({ type: "activity" });
+  }
+
   async #jobView(job: JobRecord, isOwner: boolean): Promise<JobView> {
     const rate = await this.#panelRate();
     const view = jobView(job, {
@@ -2007,14 +2044,24 @@ export class AgencWallet {
       view.statusText = providerCannotFundText(hireRefundAt(job), this.#now());
     if (this.#store.state.taskReviews?.[job.id]?.published) Object.assign(view, { creatorReview: this.#store.state.taskReviews[job.id]!.packet.review });
     if (this.#store.state.requestedRatings?.[job.id]) Object.assign(view, { pendingRating: this.#store.state.requestedRatings[job.id] });
+    if (job.mint === USDC && job.task && job.phase === "done")
+      await this.#latestReceipt(job).catch(() => undefined);
+    this.#withReceipts(job, view);
     if (job.task && view.status === "paid") {
       const creator = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
-      const facts = creator && job.role === "buying" && await this.#chain.findSettlement?.(job.task as Address, creator as Address).catch(() => null);
+      const facts = creator && job.role === "buying" && await this.#chain.findSettlement?.(job.task as Address, creator as Address,
+        { includeFrozen: true }).catch(() => null);
       if (facts && facts.reputation) Object.assign(view, { reputation: facts.reputation });
-      if (facts && facts.mint === USDC && facts.sellerCredited)
-        view.statusText += ` The seller was credited ${creditText(facts.sellerCredited)} at settlement.`;
+      if (facts && facts.mint === USDC && job.mint === USDC && facts.priceLamports === BigInt(job.priceLamports) &&
+          !view.usdcReceipts?.some(row => row.usdcMovements?.some(m => m.kind === "reward"))) {
+        const reward = facts.usdcMovements?.find(m => m.kind === "reward");
+        if (reward) view.statusText += ` Seller ${reward.deferred ? "credit" : "received"} ${exactAmount(reward.amount)}.`;
+        else if (facts.sellerCredited)
+          view.statusText += ` The seller was credited ${creditText(facts.sellerCredited)} at settlement.`;
+        if (facts.usdcMovements) view.usdcPayout = facts.usdcMovements;
+      }
       const split: import("./settlement.js").SettlementFacts["operatorPayment"] | null =
-        await settledOperatorPayment(this.#chain, job.task as Address).catch(() => null);
+        (facts && facts.operatorPayment) || await settledOperatorPayment(this.#chain, job.task as Address).catch(() => null);
       if (split) view.operatorPayment = { address: split.address, paid: money(split.paid, rate,job.mint),
         ...(split.credited && { credited: money(split.credited, null, USDC) }),
         ...(split.sellerCredited && { sellerCredited: money(split.sellerCredited, null, USDC) }),
@@ -2092,7 +2139,7 @@ export class AgencWallet {
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "refresh" : "cached"), this.#panelRate()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
-    if (fresh && !balances.offline && this.#historySeen?.key !== balanceKey(balances)) this.#balanceReadDue = true;
+    if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
     const facts = await readFor("display", () => Promise.all(ordered.map((agent) => this.#registrationFacts(agent))));
@@ -2110,6 +2157,7 @@ export class AgencWallet {
       main: {
         address: this.mainAddress,
         usdcBalance: this.#tokenBalance(balances, MAIN_KEY),
+        ...(balances.usdc?.get(MAIN_KEY)?.frozen && { usdcFrozen: true }),
         // Agent-requested hires are counted on the corresponding agent,
         // even when the owner approved the transfer from the main balance.
         usdcHeld: money(this.#heldBy("",USDC),null,USDC),
@@ -2711,6 +2759,12 @@ export class AgencWallet {
           mint: USDC, lamports: BigInt(saved.amount), agentId: agent?.id ?? null,
           jobId: saved.jobId ?? null, signature: saved.receipt.signature });
         (draft.moneyOperations ??= {})[id] = { ...saved, recorded: true };
+        // History can advance past a withdrawal before the wallet recovers
+        // its confirmation. Reuse the recipient's indexed row if logs were missing.
+        const row = draft.moneyRows?.[saved.receipt.signature + "/" + saved.recipient] ??
+          this.#store.archive.change(saved.recipient, saved.receipt.signature);
+        if (row && !row.usdcCredits?.length)
+          indexChange(this.#store, draft, row, this.mainAddress, new Set(this.#walletIds().map(a => a.address)));
       });
       this.#dropBalances({ keepRegistrations: true });
       this.#emit({ type: "activity" });
@@ -2726,8 +2780,12 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
     }
     const { receipt, allowance: _allowance, ...outcome } = saved;
+    const failed = saved.state === "failed" && (this.#store.archive.change(saved.payer, receipt.signature) ??
+      await this.#chain.accountChange?.(saved.payer as Address, receipt.signature).catch(() => null));
     return { ...outcome, signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight,
       ...(collected && { collected }),
+      ...(failed && failed.failed && failed.account === saved.payer && failed.signature === receipt.signature &&
+        { actualFee: money(failed.payerFee, null) }),
       ...(saved.state === "pending" && { canRetry: await this.#mayRetryOperation(saved) }) };
   }
 
@@ -5178,7 +5236,7 @@ export class AgencWallet {
       }
       this.#note(draft, {
         kind: "paid",
-        text: `Paid for ${entry.title}.`,
+        text: entry.mint ? `Total price for ${entry.title}.` : `Paid for ${entry.title}.`,
         ...(entry.mint && {mint:entry.mint}),
         lamports: BigInt(entry.priceLamports),
         agentId: entry.agentId,
@@ -6976,10 +7034,11 @@ export class AgencWallet {
     // A panel reads its jobs here only: each says what a first turn-down or
     // cancel costs, as one job's own view does.
     const recordCosts = await readFor("display", () => Promise.all(shown.map((job) => this.#firstRecordCost(job))));
-    return shown.map((job, index) =>
-      jobListPreview(jobView(job, { ...context, firstRecordCostLamports: recordCosts[index] ?? null,
-        ...(job.unclaimed && { refundFeeLamports: purchaseStepFee(this.#chain, job.approvedCosts) }) })),
-    );
+    return shown.map((job, index) => {
+      const view = jobListPreview(jobView(job, { ...context, firstRecordCostLamports: recordCosts[index] ?? null,
+        ...(job.unclaimed && { refundFeeLamports: purchaseStepFee(this.#chain, job.approvedCosts) }) }));
+      return isOwner ? this.#withReceipts(job, view) : view;
+    });
   }
 
   /** The job, refreshed from the chain first when it is still running. */
@@ -9320,7 +9379,6 @@ export class AgencWallet {
       }
     }
     const networkReserve = await this.#floor();
-    listingRent += usdcAccountRent;
     listings += usdcAccountRent;
     const recordMinimum = await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize());
     const firstClaimRecordRent = registration && provider
@@ -9342,7 +9400,7 @@ export class AgencWallet {
       await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize()) - FEE_HEADROOM_LAMPORTS;
     const keep = await this.#keepOnAll(agent);
     const feeReserve = required - networkReserve - registrationRent - lockedStake - refundableClaimRent - claimDeposits -
-      firstClaimRecordRent - listingRent - moderationRent - setupFees;
+      firstClaimRecordRent - listingRent - usdcAccountRent - moderationRent - setupFees;
     const exact = (n: bigint) => sellerMoney(n, rate);
     return {
       sellerFunding: {
@@ -11300,7 +11358,7 @@ export class AgencWallet {
         // A send, a new agent or a newer overview supersedes this read.
         if (revision !== this.#balanceRevision || before !== this.#balances || this.#balancesReading) return;
         this.#jobBalances = this.#keepBalances(wallets, amounts, rows, panel.bump);
-        if (this.#historySeen?.key !== balanceKey(this.#jobBalances)) this.#balanceReadDue = true;
+        if (this.#historySeen?.key !== this.#balanceKey(this.#jobBalances)) this.#balanceReadDue = true;
       },
     } : undefined;
     const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => ({
@@ -11377,9 +11435,11 @@ export class AgencWallet {
     const job = query.jobId && state.jobs[query.jobId];
     const page = this.#store.archive.page(query, job ? Object.values(job.signatures).filter((s): s is string => !!s) : []);
     const rows = page.rows.map(row => row.kind === "other" ? classifyChange(state, row, own, this.#store.archive) : row);
-    const gaps = Object.entries(state.moneyCursors ?? {}).flatMap(([account, cursor]) => {
+    const gaps = Object.entries(state.moneyCursors ?? {}).flatMap(([address, cursor]) => {
+      const account = cursor.owner ?? address;
       const message = cursor.gap ?? cursor.missingCheckpoint;
-      return message && (!query.account || account === query.account) ? [{ account, message }] : [];
+      return message && (!query.account || account === query.account)
+        ? [{ account, message: cursor.owner ? `USDC history. ${message}` : message }] : [];
     }).slice(0, 100);
     const { account, jobId, limit } = query;
     return { ...page, rows, gaps, query: { ...(account && { account }), ...(jobId && { jobId }),
@@ -11399,6 +11459,13 @@ export class AgencWallet {
   }
 
   #historySeen: { key: string; at: number } | null = null;
+  // An intentional SOL-only batch is not a USDC movement. Remember the last
+  // verified units for history comparison only, never for display or spending.
+  readonly #historyTokens = new Map<string, bigint>();
+  #balanceKey(balances: BalanceSnapshot): string {
+    return [...balances.values].map(([id, lamports]) =>
+      `${id}:${lamports}:${this.#historyTokens.get(id) ?? "?"}`).sort().join(",");
+  }
   #balancePass: { at: number; wallets: string } | null = null;
   #jobBalances: BalanceSnapshot | undefined;
   #balanceReadDue = true;
@@ -11421,7 +11488,7 @@ export class AgencWallet {
     const balances = shared && this.#balances === shared && now >= shared.at && now - shared.at < MARKET_JOB_MS
       ? shared : await this.#readBalances("pass");
     this.#balancePass = balances.offline ? null : { at: now, wallets };
-    const key = balanceKey(balances);
+    const key = this.#balanceKey(balances);
     const seen = this.#historySeen;
     if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs() &&
         !this.#historyUnfinished()) return;
@@ -11437,16 +11504,38 @@ export class AgencWallet {
       Boolean(cursor.backfill?.length || cursor.before || cursor.gap || cursor.missingCheckpoint));
   }
 
+  #usdcActivity(draft: WalletState, row: HistoryRow): boolean {
+    const account = row.account;
+    let received = false;
+    for (const leg of row.usdcMovements ?? []) {
+      if (leg.recipient !== account || !["deposit award", "bond award", "deposit return", "bond return", "credit collected"].includes(leg.kind)) continue;
+      // operationOutcome records a locally confirmed collection once, including after a lost reply.
+      if (leg.kind === "credit collected" && (Object.values(draft.moneyOperations ?? {}).some(op =>
+          op.kind === "collect" && op.receipt.signature === row.signature) || this.#store.archive.bySignature(row.signature)?.kind === "collect")) continue;
+      const agent = Object.values(draft.agents).find(a => a.address === account);
+      const work = agent && `earn_${agent.id}_${leg.task}`;
+      const jobId = work && draft.workRecords?.[work] ? work : row.jobId ?? leg.task;
+      const label = leg.kind[0]!.toUpperCase() + leg.kind.slice(1);
+      this.#note(draft, { kind: "note", text: leg.deferred ? `${label} held as a credit.` : `${label}.`,
+        mint: USDC, lamports: BigInt(leg.amount.units!), agentId: agent?.id ?? null, jobId, signature: row.signature });
+      received = true;
+    }
+    return received;
+  }
+
   async #noticeDeposits(): Promise<void> {
     // One reader of the history checkpoints at a time: the housekeeping pass, or a send that just landed.
     await this.#lock("money-history", async () => {
       const accounts = this.#walletIds().map(a => a.address);
       const own = new Set<string>(accounts);
+      const reads: HistoryReads = new Map();
       let received = false;
       for (const account of accounts) {
         await indexAccountChanges(this.#chain, this.#store, account, this.mainAddress, own, (draft, row) => {
           received = true;
           this.#note(draft, { kind: "added", text: "Money arrived in your balance.", lamports: BigInt(row.delta) + BigInt(row.payerFee), signature: row.signature });
+        }, reads, (draft, row) => {
+          if (this.#usdcActivity(draft, row)) received = true;
         });
       }
       if (received) {

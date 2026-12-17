@@ -21,6 +21,7 @@ import {
   findTaskPda,
   OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR,
   REJECT_FROZEN_EXPIRED_EVENT_DISCRIMINATOR,
+  DISPUTE_BOND_SETTLED_EVENT_DISCRIMINATOR,
   REJECT_FROZEN_RESOLVED_EVENT_DISCRIMINATOR,
   TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR,
   REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR,
@@ -37,13 +38,15 @@ import {
   readSettlementFacts,
   readSettlementWorker,
   settlementFactsIn,
+  settlementFactsFromLogs,
   settlementOf,
   settlementWorkerIn,
   type SentInstruction,
   type SettlementHistoryRpc,
 } from "../src/settlement.js";
 
-import { USDC } from "../src/token.js";
+import { ata, SPL, tokenFunds, USDC } from "../src/token.js";
+import { readAccountChange } from "../src/money-history.js";
 import { readSettledDelivery, settledDeliveryFromLogs } from "../src/delivery-history.js";
 
 const PROGRAM = AGENC_COORDINATION_PROGRAM_ADDRESS;
@@ -270,8 +273,68 @@ describe("what a settlement paid (revision 9)", () => {
     expect(result?.priceLamports).toBe(2_000_000n);
     expect(result?.operatorPayment).toEqual({ address: at(6), paid: mint ? 0n : 50_000n, forfeited: 0n, sellerNet: 1_850_000n,
       ...(mint && { credited: 50_000n, sellerCredited: 1_850_000n }) });
+    expect(result?.usdcMovements?.map(m => [m.kind, m.recipient, m.amount.units, m.deferred])).toEqual(mint ? [
+      ["reward", at(109), "1850000", true],
+      ["marketplace fee", at(107), "100000", false],
+      ["operator fee", at(6), "50000", true],
+    ] : undefined);
   });
 
+  it("reads a refund after the bond from parsed transfers and ignores dust, failed and foreign events", async () => {
+    const { funds, vault } = await tokenFunds(PAID_TASK);
+    const destination = await ata(BUYER);
+    const keys = accounts(19, 4, PAID_TASK);
+    keys[7] = BUYER;
+    keys.push(...funds.map(meta => meta.address), destination, at(33), at(34));
+    const ix = asSent({ programAddress: PROGRAM, accounts: keys,
+      data: Uint8Array.from(getResolveRejectFrozenInstructionDataEncoder().encode({
+        approveCompletion: false, rationaleHash: new Uint8Array(32).fill(1), rationaleUri: "",
+      })) });
+    const task = Buffer.from(getAddressEncoder().encode(PAID_TASK));
+    const bond = eventLine(DISPUTE_BOND_SETTLED_EVENT_DISCRIMINATOR, Buffer.concat([
+      task, Buffer.of(0), Buffer.from(getAddressEncoder().encode(BUYER)), Buffer.from(getU64Encoder().encode(600000n)), Buffer.alloc(8),
+    ]));
+    const resolved = eventLine(REJECT_FROZEN_RESOLVED_EVENT_DISCRIMINATOR, Buffer.concat([task, Buffer.alloc(9)]));
+    const logs = byProgram(bond, resolved);
+    const read = (logMessages: string[], err: unknown = null) => readAccountChange({ getTransaction: () => ({ send: async () => ({
+      transaction: { signatures: ["ruling"], message: { instructions: [ix], accountKeys: keys.map(pubkey => ({ pubkey })) } },
+      meta: { err, logMessages, fee: 5000n, preBalances: keys.map(() => 100n), postBalances: keys.map(() => 100n),
+        innerInstructions: [{ index: 0, instructions: ["600000", "1000001", "3"].map(amount => ({
+          programId: SPL, parsed: { type: "transfer", info: { source: vault, destination, amount } },
+        })) }] },
+    }) }) } as never, BUYER, "ruling" as never);
+    expect((await read(logs))?.usdcMovements).toMatchObject([
+      { kind: "bond award", recipient: BUYER, amount: { units: "600000" } },
+      { kind: "refund", recipient: BUYER, amount: { units: "1000001" } },
+    ]);
+    expect((await read(logs, {}))?.usdcMovements).toBeUndefined();
+    expect((await read([...logs, "Log truncated"]))?.usdcMovements).toBeUndefined();
+    expect((await read(logs.map(line => line.replace(PROGRAM, at(77)))))?.usdcMovements).toBeUndefined();
+    keys[keys.indexOf(vault)] = at(88);
+    expect((await read(logs))?.usdcMovements).toBeUndefined();
+  });
+
+  it("distinguishes an operator credit from a transfer by task, mint, wallet and amount", async () => {
+    const reward = eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 940000n, 50000n));
+    const fee = eventLine(OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR, operatorPayload(TASK_ID, 10000n));
+    const logs = (task = PAID_TASK, mint: Address = USDC, wallet = at(6), amount = 10000n, operator = fee) => byProgram(reward, operator,
+      eventLine(TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR, Buffer.concat([
+        ...[task, mint, wallet].map(a => Buffer.from(getAddressEncoder().encode(a))), Buffer.from(getU64Encoder().encode(amount)),
+      ])));
+    const facts = (lines: string[]) => settlementFactsFromLogs(lines, PAID_TASK, WORKER, BUYER, at(6), "sig", USDC);
+    expect(await facts(logs())).toMatchObject({ priceLamports: 1000000n, sellerUnits: 940000n,
+      operatorPayment: { paid: 0n, credited: 10000n, forfeited: 0n, sellerNet: 940000n } });
+    for (const lines of [logs(TASK), logs(PAID_TASK, at(8)), logs(PAID_TASK, USDC, BUYER), logs(PAID_TASK, USDC, at(6), 1n)])
+      expect((await facts(lines))?.operatorPayment?.paid).toBe(10000n);
+    expect((await facts([...byProgram(reward, fee), "Log truncated"]))?.operatorPayment?.paid).toBeUndefined();
+    // Two equal legs to one destination can only claim the same event once.
+    const sameFee = eventLine(OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR, operatorPayload(TASK_ID, 50000n));
+    const equal = await settlementFactsFromLogs(logs(PAID_TASK, USDC, at(6), 50000n, sameFee),
+      PAID_TASK, WORKER, BUYER, at(6), "sig", USDC, at(109), { treasury: at(6) });
+    const fees = equal?.usdcMovements?.filter(m => m.recipient === at(6));
+    expect(fees).toHaveLength(2);
+    expect(fees?.filter(m => m.deferred)).toHaveLength(1);
+  });
   it("is the agent's share, the fee and any operator share, from the program's own events", async () => {
     const logs = byProgram(
       eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_850_000n, 100_000n)),

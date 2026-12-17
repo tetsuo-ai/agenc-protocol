@@ -205,7 +205,9 @@ function statusText(
     return job.error ?? "Funded. Publication is not confirmed yet.";
   }
   if (job.mint === USDC_MINT && job.role === "buying" && status === "refunded")
-    return job.error ?? "Refund recorded. Check USDC credits on Home.";
+    return job.error ?? `Refund of ${amount} recorded. Check USDC credits on Home.`;
+  if (job.mint === USDC_MINT && job.role === "buying" && job.kind === "request" && status === "paid")
+    return `Done. The total reward was ${amount}.`;
   if (job.role === "buying" && status === "delivered" && job.tokenReward && job.mint !== USDC_MINT) {
     return "Delivered. This wallet cannot pay token rewards.";
   }
@@ -268,7 +270,7 @@ function statusText(
     case "in_review":
       return buyingTurnDownText(job, now, "price");
     case "paid":
-      return `Done. ${amount} was paid to the provider.`;
+      return `Done. The total price was ${amount}.`;
     case "refunded":
       return job.error ?? "Cancelled. The price was returned.";
     case "problem":

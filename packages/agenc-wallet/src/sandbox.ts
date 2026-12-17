@@ -1,6 +1,7 @@
-import { USDC } from "./token.js";
+import { ata, SPL, USDC, tokenAccount } from "./token.js";
+import { accountReceipts, usdcReceipts } from "./usdc-receipts.js";
 import { operationTransport } from "./operation-transport.js";
-import { creditEvents, type AccountChange } from "./money-history.js";
+import type { AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
 import { balanceChanges, transactionAccounts, workSimulationMessage } from "./work-simulation.js";
 // A whole marketplace in this process, for practice and for tests: the REAL
@@ -25,6 +26,7 @@ import {
   createNoopSigner,
   createTransactionMessage,
   generateKeyPairSigner,
+  getAddressDecoder,
   getCompiledTransactionMessageDecoder,
   getCompiledTransactionMessageEncoder,
   getBase58Decoder,
@@ -93,7 +95,7 @@ import { prepareOutbox, publishingOutbox } from "./outbox.js";
 import { sendDisputeTurnDown, sendFrozenRuling } from "./market.js";
 import { fixedPrice, type PriceSource } from "./pricing.js";
 import { settledDeliveryFromLogs } from "./delivery-history.js";
-import { hiredListingFromLogs, settlementFactsFromLogs, settlementOf, type Settlement } from "./settlement.js";
+import { hiredListingFromLogs, settlementFactsFromLogs, settlementDetailsOf, type Settlement } from "./settlement.js";
 import {
   buildJobSpec,
   decodeResultPointer,
@@ -417,8 +419,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   // The agent each settled job paid, and the log of the transaction that
   // settled it: the history the live network keeps and litesvm does not.
   const escrowHistory = new Map<Address, {signature: string; logs: readonly string[]}[]>();
-  const frozenReceipts = new Map<Address, Settlement & { logs: readonly string[] }>();
-  const settlements = new Map<Address, Settlement>();
+  const frozenReceipts = new Map<Address, Settlement & { treasury: Address; signature: string; logs: readonly string[] }>();
+  const settlements = new Map<Address, Settlement & { treasury: Address }>();
   const submissions = new Map<Address, ReviewedDelivery>();
   const reviewEntries = new Map<Address, ReviewAnchor[]>();
   const settlementSignatures = new Map<Address, string>();
@@ -466,6 +468,14 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         ? await base.resolveAddressLookupTables!(lookups.map(t => t.lookupTableAddress)) : undefined);
       const payer = keys[0]!;
       const balances = new Map(keys.map(address => [address, BigInt(svm.getBalance(address) ?? 0)]));
+      const tokens = (address: Address) => {
+        const account = readInfo(address);
+        if (account?.owner !== SPL || account.data.length !== 165) return null;
+        const owner = getAddressDecoder().decode(account.data.slice(32, 64));
+        try { return { owner, units: tokenAccount(account, owner)!.units }; } catch { return null; }
+      };
+      const hasUsdc = keys.includes(USDC);
+      const tokenBefore = hasUsdc ? keys.map(tokens) : [];
       const before = balances.get(payer)!;
       beforeSend?.();
       const result = await base.sendAndConfirm(signedTx, beforeSend).catch(error => {
@@ -473,7 +483,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         const fee = before - BigInt(svm.getBalance(payer) ?? 0);
         if (fee > 0n) {
           failedReviewSends.add(signature);
-          moneyChanges.unshift({ signature, account: payer, delta: String(-fee), payerFee: String(fee),
+          moneyChanges.unshift({ signature, account: payer, delta: String(-fee), payerFee: String(fee), ...(hasUsdc && { usdcTransfer: true }),
             at: Date.now(), failed: true, externalSender: null });
         }
         if (signal) {
@@ -494,21 +504,53 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       });
       const step = instructionKind(("instructions" in message ? message.instructions : [])
         .map(ix => ({ programId: message.staticAccounts[ix.programAddressIndex], data: ix.data })));
-      // Credit recipients can have a zero SOL delta, including when main sponsors collection.
-      const credits = creditEvents(result.logs);
-      const creditedOnly = [...credits.keys()].filter(address => !changes.some(row => row.address === address));
-      for (const change of [...changes, ...creditedOnly.map(address => ({ address, lamports: "0" }))]) {
-        const usdcCredits = credits.get(change.address);
+      for (const change of changes) {
         const transfers = ("instructions" in message ? message.instructions : []).filter(ix => message.staticAccounts[ix.programAddressIndex] === SYSTEM_PROGRAM_ADDRESS &&
           ix.data?.length === 12 && Buffer.from(ix.data).readUInt32LE() === 2 && keys[ix.accountIndices?.[1] ?? -1] === change.address);
         const transfer = transfers.length === 1 ? transfers[0] : null;
         const sender = transfer && String(Buffer.from(transfer.data!).readBigUInt64LE(4)) === change.lamports ?
           keys[transfer.accountIndices![0]!] : null;
-        moneyChanges.unshift({ signature: result.signature, account: change.address, delta: change.lamports, ...(usdcCredits && { usdcCredits }),
+        moneyChanges.unshift({ signature: result.signature, account: change.address, delta: change.lamports,
           payerFee: change.address === payer ? String(BASE_FEE_LAMPORTS * BigInt(Object.keys(signedTx.signatures).length)) : "0",
           at: Date.now(), failed: false, externalSender: sender ?? null, ...(step && change.address === payer && { step }) });
       }
       try {
+        if (hasUsdc) {
+          const instructions = ("instructions" in message ? message.instructions : []).map(ix => ({
+            programAddress: keys[ix.programAddressIndex]!,
+            accounts: Array.from(ix.accountIndices ?? [], n => keys[n]!),
+            data: Uint8Array.from(ix.data ?? []),
+          }));
+          const decoded = await usdcReceipts(result.signature, result.logs, instructions, task => {
+            const data = readInfo(task)?.data;
+            return data && getTaskDecoder().decode(data).rewardAmount;
+          });
+          const record = (owner: Address) => {
+            let row = moneyChanges.find(c => c.account === owner && c.signature === result.signature);
+            if (!row) {
+              row = { signature: result.signature, account: owner, delta: "0", payerFee: "0", at: Date.now(), failed: false, externalSender: null };
+              moneyChanges.unshift(row);
+            }
+            Object.assign(row, accountReceipts(decoded, owner));
+            return row;
+          };
+          for (const [i, key] of keys.entries()) {
+            const after = tokens(key), prior = tokenBefore[i];
+            const owner = after?.owner ?? prior?.owner;
+            if (!owner || key !== await ata(owner)) continue;
+            const diff = (after?.units ?? 0n) - (prior?.units ?? 0n);
+            if (!diff) continue;
+            const units = String(diff);
+            record(owner).tokenDelta = { mint: USDC, decimals: 6, units, lamports: units, usdCents: null };
+          }
+          // A credit may leave the recipient's SOL and token balances unchanged.
+          for (const owner of decoded.credits.keys()) record(owner);
+          if (decoded.movements.length) {
+            for (const key of keys) {
+              if (balances.get(key) !== BigInt(svm.getBalance(key) ?? 0) || decoded.movements.some(m => m.recipient === key)) record(key);
+            }
+          }
+        }
         for (const account of keys) {
           known.add(account);
           rememberHire(account);
@@ -546,13 +588,13 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
             accounts: accounts as Address[],
             data: Uint8Array.from(instruction.data ?? []),
           };
-          const settled = settlementOf(sent);
-          if (!settled) {
-            const exit = settlementOf(sent, true);
-            if (exit) frozenReceipts.set(exit.task, { ...exit, logs: result.logs });
-          }
-          if (settled !== null) {
-            settlements.set(settled.task, settled);
+          const details = settlementDetailsOf(sent);
+          if (!details) {
+            const exit = settlementDetailsOf(sent, true);
+            if (exit) frozenReceipts.set(exit.settlement.task, { ...exit.settlement, treasury: exit.treasury, signature: result.signature, logs: result.logs });
+          } else {
+            const settled = details.settlement;
+            settlements.set(settled.task, { ...settled, treasury: details.treasury });
             settlementSignatures.set(settled.task, result.signature);
             settledLogs.set(settled.task, result.logs);
           }
@@ -607,8 +649,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     network: "sandbox",
     operationBlockhashValid: async hash => hash === svm.latestBlockhash(),
     accountChange: async (account, sig) => moneyChanges.find(row => row.account === account && row.signature === sig) ?? null,
-    accountChanges: async (account, before, until) => {
-      const all = moneyChanges.filter(c => c.account === account);
+    accountChanges: async (account, before, until, owner = account) => {
+      const all = moneyChanges.filter(c => c.account === owner && (account === owner || c.tokenDelta || c.usdcMovements));
       const from = before ? all.findIndex(c => c.signature === before) + 1 : 0;
       const stop = until ? all.findIndex(c => c.signature === until) : -1;
       const rows = all.slice(from, stop < 0 ? undefined : stop);
@@ -706,7 +748,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       const logs = exit?.logs ?? settledLogs.get(task);
       if (settlement === undefined || logs === undefined) return null;
       const { worker, operator } = settlement;
-      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task), settlement.mint, settlement.workerAuthority);
+      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit?.signature ?? settlementSignatures.get(task),
+        settlement.mint, settlement.workerAuthority, { treasury: settlement.treasury });
       if (facts === null || options?.listing !== true) return facts;
       return { ...facts, listing: hiredListingFromLogs(hireLogs.get(task) ?? [], task, creator, worker) };
     },

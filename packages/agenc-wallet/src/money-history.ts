@@ -1,41 +1,61 @@
 import type { Address, GetSignaturesForAddressApi, GetTransactionApi, Rpc, Signature } from "@solana/kit";
-import { parseAgencCoordinationEvents } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
-import type { StateStore, WalletState } from "./store.js";
+import type { JobRecord, StateStore, WalletState } from "./store.js";
 import { instructionKind, sentKind } from "./sent-records.js";
 
-import { ata, SPL, USDC } from "./token.js";
+import { sentInstruction } from "./settlement.js";
+import { accountReceipts, usdcReceipts } from "./usdc-receipts.js";
+import { ASSOCIATED, ata, SPL, USDC } from "./token.js";
 import { money } from "./views.js";
 import type { AccountChange, HistoryRow } from "./client/money-operations.js";
 export type { AccountChange, HistoryRow } from "./client/money-operations.js";
 interface Backfill { before: string; until?: string; gap?: string }
-interface Cursor { backfill?: Backfill[]; head?: string; before?: string; target?: string; gap?: string; missingCheckpoint?: string }
+interface Cursor { owner?: string; backfill?: Backfill[]; head?: string; before?: string; target?: string; gap?: string; missingCheckpoint?: string }
 declare module "./store.js" {
   interface WalletState { moneyCursors?: Record<string, Cursor>; moneyRows?: Record<string, HistoryRow> }
 }
 export interface ChangePage { rows: AccountChange[]; end: boolean; gap?: string }
 
-/** Only for successful transactions. The SDK attributes events to the emitting program. */
-export function creditEvents(logs: readonly string[]) {
-  const receipts = new Map<Address, NonNullable<AccountChange["usdcCredits"]>>();
-  for (const event of parseAgencCoordinationEvents(logs)) {
-    if (event.eventName !== "TokenCreditDeferred" && event.eventName !== "TokenCreditWithdrawn") continue;
-    const { task, wallet, mint, amount } = event.data;
-    if (mint !== USDC || !amount) continue;
-    const entries = receipts.get(wallet) ?? [];
-    entries.push({ kind: event.eventName === "TokenCreditDeferred" ? "credited" : "collected", task, amount: money(amount, null, USDC) });
-    receipts.set(wallet, entries);
-  }
-  return receipts;
+/** Worker sends can be keyed by task before the job exists. A buyer and
+ * worker on the same device each see only their own SOL and token changes. */
+export function jobReceipts(store: StateStore, job: JobRecord, account: string): HistoryRow[] {
+  if (!job.task || job.mint !== USDC) return [];
+  const ids = new Set([job.id, job.task]);
+  const localBuyer = job.role === "working" && Object.values(store.state.jobs).find(row => row.task === job.task);
+  if (localBuyer) ids.add(localBuyer.id);
+  const signatures = Object.values(job.signatures).filter((sig): sig is string => !!sig);
+  const rows = new Map<string, HistoryRow>();
+  const collect = (row: HistoryRow) => {
+    if (row.account !== account) return;
+    const legs = row.usdcMovements?.filter(m => m.task === job.task);
+    const credits = row.usdcCredits?.filter(c => c.task === job.task);
+    if (legs?.length || credits?.length) rows.set(row.signature, { ...row,
+      ...(legs && { usdcMovements: legs }), ...(credits && { usdcCredits: credits }) });
+    else if (!row.usdcMovements && !row.usdcCredits && (signatures.includes(row.signature) || (row.jobId && ids.has(row.jobId))))
+      rows.set(row.signature, row);
+  };
+  for (const jobId of ids) store.archive.page({ account, jobId, limit: 100 }, signatures).rows.forEach(collect);
+  Object.values(store.state.moneyRows ?? {}).forEach(collect);
+  return [...rows.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 }
 
-export async function readChangePage(rpc: Rpc<GetTransactionApi & GetSignaturesForAddressApi>, account: Address, before?: string, until?: string): Promise<ChangePage> {
+function transaction(rpc: Rpc<GetTransactionApi>, signature: Signature) {
+  return rpc.getTransaction(signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }).send();
+}
+// One cache per history pass. A transfer may be listed by two wallets and two ATAs.
+export type HistoryReads = Map<string, {
+  tx: Awaited<ReturnType<typeof transaction>>;
+  receipts: Awaited<ReturnType<typeof usdcReceipts>> | null;
+}>;
+
+export async function readChangePage(rpc: Rpc<GetTransactionApi & GetSignaturesForAddressApi>, account: Address,
+  before?: string, until?: string, owner = account, reads?: HistoryReads): Promise<ChangePage> {
   const list = await rpc.getSignaturesForAddress(account, { limit: 12, ...(before && { before: before as Signature }),
     commitment: "confirmed" }).send();
   const rows: AccountChange[] = [];
   for (const sig of list) {
     if (sig.signature === until) return { rows, end: true };
-    const change = await readAccountChange(rpc, account, sig.signature);
+    const change = await readAccountChange(rpc, owner, sig.signature, reads);
     if (!change) return { rows, end: false, gap: `Receipt ${sig.signature} is unavailable.` };
     rows.push(change);
   }
@@ -43,47 +63,73 @@ export async function readChangePage(rpc: Rpc<GetTransactionApi & GetSignaturesF
   return { rows, end: exhausted, ...(until && exhausted && { gap: "The previous history checkpoint is unavailable." }) };
 }
 
-export async function readAccountChange(rpc: Rpc<GetTransactionApi>, account: Address, signature: Signature): Promise<AccountChange | null> {
-    const tx = await rpc.getTransaction(signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }).send();
-    const keys = tx?.transaction.message.accountKeys;
-    const index = keys?.findIndex(k => k.pubkey === account) ?? -1;
-    const meta = tx?.meta;
-    if (!meta || String(tx!.transaction.signatures[0]) !== signature || index < 0 || meta.preBalances[index] == null || meta.postBalances[index] == null)
-      return null;
-    const delta = meta.postBalances[index]! - meta.preBalances[index]!;
+export async function readAccountChange(rpc: Rpc<GetTransactionApi>, account: Address, signature: Signature, reads?: HistoryReads): Promise<AccountChange | null> {
+    const cached = reads?.get(signature);
+    const tx = cached?.tx ?? await transaction(rpc, signature);
+    if (!tx?.meta || tx.transaction.signatures[0] !== String(signature)) return null;
+    const { meta } = tx;
+    const keys = tx.transaction.message.accountKeys;
+    const index = keys.findIndex(k => k.pubkey === account);
+    if (index >= 0 && (meta.preBalances[index] == null || meta.postBalances[index] == null)) return null;
+    const delta = index < 0 ? 0n : meta.postBalances[index]! - meta.preBalances[index]!;
     const fee = index === 0 ? meta.fee : 0n;
     // Only a single verified top-level system transfer whose credit explains
     // the net is a deposit. A positive balance change alone is insufficient.
-    const credits = tx!.transaction.message.instructions.flatMap(ix => {
+    const credits = tx.transaction.message.instructions.flatMap(ix => {
       if (!("parsed" in ix) || ix.programId !== "11111111111111111111111111111111") return [];
       const p = ix.parsed as { type?: string; info?: { source?: string; destination?: string; lamports?: bigint } };
       if (p.type !== "transfer" || p.info?.destination !== account || String(p.info.lamports) !== String(delta + fee)) return [];
       return p.info.source ? [p.info.source] : [];
     });
-    // Use the two sides already supplied by getTransaction. Missing metadata
-    // never proves that an account was empty, or that a transfer occurred.
+    const all = [...tx.transaction.message.instructions, ...(meta.innerInstructions ?? []).flatMap(g => g.instructions)];
+    const tokenKey = await ata(account);
+    const tokenIndex = keys.findIndex(k => k.pubkey === tokenKey);
+    if (index < 0 && tokenIndex < 0) return null;
     let tokenDelta: AccountChange["tokenDelta"];
-    if (meta.err === null && meta.preTokenBalances?.length && meta.postTokenBalances?.length &&
-        meta.preTokenBalances.some(row => row.mint === USDC && row.owner === account)) {
-      const key = await ata(account);
-      const tokenIndex = keys!.findIndex(row => row.pubkey === key);
-      const amount = (balances: typeof meta.preTokenBalances) => {
-        const rows = balances?.filter(row => row.accountIndex === tokenIndex);
-        const row = rows?.[0];
-        if (!row || rows?.length !== 1 || row.mint !== USDC || row.owner !== account || row.programId !== SPL ||
-            row.uiTokenAmount.decimals !== 6 || !/^[0-9]{1,20}$/.test(row.uiTokenAmount.amount)) return null;
-        return BigInt(row.uiTokenAmount.amount);
+    if (tokenIndex >= 0 && meta.err === null && meta.preTokenBalances && meta.postTokenBalances) {
+      const amount = (balances: NonNullable<typeof meta.preTokenBalances>) => {
+        const rows = balances.filter(row => row.accountIndex === tokenIndex);
+        const row = rows[0];
+        if (!row) return undefined;
+        if (rows.length !== 1 || row.mint !== USDC || row.owner !== account || row.programId !== SPL ||
+            row.uiTokenAmount?.decimals !== 6 || !/^[0-9]{1,20}$/.test(row.uiTokenAmount.amount)) return null;
+        const units = BigInt(row.uiTokenAmount.amount);
+        return units <= 0xffff_ffff_ffff_ffffn ? units : null;
       };
-      const before = amount(meta.preTokenBalances), after = amount(meta.postTokenBalances);
-      if (tokenIndex >= 0 && before !== null && after !== null && before !== after) {
+      let before = amount(meta.preTokenBalances), after = amount(meta.postTokenBalances);
+      // A new ATA has no pre-token row. A prefunded System address also
+      // needs proof of initialization. Never substitute zero for a bad row.
+      if (before === undefined && after != null && (meta.preBalances[tokenIndex] === 0n || all.some(ix => {
+        if (!("parsed" in ix)) return false;
+        const p = ix.parsed as { type?: string; info?: Record<string, unknown> };
+        if (p.info?.account !== tokenKey || p.info.mint !== USDC) return false;
+        return ix.programId === ASSOCIATED && p.type === "create" &&
+          p.info.wallet === account && p.info.tokenProgram === SPL ||
+          ix.programId === SPL && /^initializeAccount[23]?$/.test(p.type ?? "") && p.info.owner === account;
+      }))) before = 0n;
+      if (after === undefined && before != null && meta.postBalances[tokenIndex] === 0n) after = 0n;
+      if (before != null && after != null && before !== after) {
         const units = String(after - before);
-        tokenDelta = {mint:USDC,decimals:6,units,lamports:units,usdCents:null};
+        tokenDelta = { mint: USDC, decimals: 6, units, lamports: units, usdCents: null };
       }
     }
-    const step = index === 0 && meta.err === null ? instructionKind(tx!.transaction.message.instructions) : null;
-    const usdcCredits = meta.err === null && meta.logMessages && creditEvents(meta.logMessages).get(account);
-    return { signature, account, ...(usdcCredits && { usdcCredits }), ...(tokenDelta && {tokenDelta}), delta: String(delta), payerFee: String(fee), ...(step && { step }),
-      failed: meta.err !== null, at: tx!.blockTime == null ? null : Number(tx!.blockTime) * 1000,
+    const receipts = cached ? cached.receipts : meta.err === null && meta.logMessages
+      ? await usdcReceipts(signature, meta.logMessages, keys.some(k => k.pubkey === USDC) ? all.flatMap(raw => sentInstruction(raw) ?? []) : [],
+        (_task, vault, destination, skipBond) => {
+          const transfers = (meta.innerInstructions ?? []).flatMap(group => group.instructions.flatMap(ix => {
+            if (ix.programId !== SPL || !("parsed" in ix)) return [];
+            const p = ix.parsed as { type?: string; info?: { source?: string; destination?: string; amount?: string; tokenAmount?: { amount: string } } };
+            if (p.info?.source !== vault || p.info.destination !== destination) return [];
+            const amount = p.type === "transfer" ? p.info.amount : p.type === "transferChecked" ? p.info.tokenAmount?.amount : undefined;
+            return amount && /^[0-9]{1,20}$/.test(amount) ? [BigInt(amount)] : [];
+          }));
+          return transfers[skipBond ? 1 : 0];
+        }) : null;
+    reads?.set(signature, { tx, receipts });
+    const step = index === 0 && meta.err === null ? instructionKind(tx.transaction.message.instructions) : null;
+    return { signature, account, ...(tokenDelta && {tokenDelta}), ...(receipts && accountReceipts(receipts, account)),
+      ...(tokenIndex >= 0 && meta.err !== null && { usdcTransfer: true }), delta: String(delta), payerFee: String(fee), ...(step && { step }),
+      failed: meta.err !== null, at: tx.blockTime == null ? null : Number(tx.blockTime) * 1000,
       externalSender: meta.err === null && credits.length === 1 ? credits[0]! : null };
 }
 
@@ -104,8 +150,10 @@ export function classifyChange(state: WalletState, change: AccountChange, own: R
   if (op) return { ...change, ...(op.jobId && { jobId: op.jobId }), kind:
     op.kind === "rating" ? "rating" : op.kind === "retirement" ? "stake return" : "transfer" };
   if (change.usdcCredits?.length) {
+    const task = change.usdcCredits[0]!.task;
     const jobId = Object.values(state.jobs).find(job => Object.values(job.signatures).includes(change.signature))?.id
-      ?? sentKind(state, change.signature)?.jobId;
+      ?? sentKind(state, change.signature)?.jobId
+      ?? Object.values(state.jobs).find(job => job.task === task && job.mint === USDC)?.id ?? task;
     return { ...change, ...(jobId && { jobId }), kind: change.usdcCredits.some(c => c.kind === "collected") ? "collection" : "credit" };
   }
   for (const job of Object.values(state.jobs)) {
@@ -126,18 +174,68 @@ export function classifyChange(state: WalletState, change: AccountChange, own: R
       if (Object.values(offer.signatures ?? {}).includes(change.signature)) return { ...change, kind: "service setup" };
     }
   }
+  if (change.usdcMovements?.length) {
+    const legs = change.usdcMovements;
+    const task = legs[0]!.task;
+    const job = Object.values(state.jobs).find(row => row.task === task && row.mint === USDC);
+    const has = (kind: typeof legs[number]["kind"]) => legs.some(leg => leg.kind === kind);
+    return { ...change, jobId: job?.id ?? task, kind: has("refund") ? "refund" : has("reward") ? "settlement" :
+      has("funding") ? "job funding" : has("deposit posted") ? "job claim" : has("bond posted") ? "dispute" :
+      change.step ?? "job update" };
+  }
   if (change.step) return { ...change, kind: change.step };
   if (change.externalSender && !own.has(change.externalSender)) return { ...change, kind: "deposit" };
   if (change.externalSender)
     return { ...change, kind: "transfer" };
+  if (change.tokenDelta) return { ...change, kind: "transfer" };
   return { ...change, kind: BigInt(change.delta) === -BigInt(change.payerFee) && BigInt(change.payerFee) > 0n ? "fee" : "other" };
 }
 
-export async function indexAccountChanges(chain: Chain, store: StateStore, account: Address, main: Address, own: ReadonlySet<string>, onDeposit: (draft: WalletState, row: HistoryRow) => void) {
-  const cursor = store.state.moneyCursors?.[account] ?? {};
+/** A direct receipt read and either address stream can reach the same
+ * signature. Enrich it once without repeating the activity. */
+export function indexChange(store: StateStore, s: WalletState, change: AccountChange, main: Address, own: ReadonlySet<string>,
+  onDeposit?: (draft: WalletState, row: HistoryRow) => void, onMovement?: (draft: WalletState, row: HistoryRow) => void) {
+  const key = change.signature + "/" + change.account;
+  const previous = s.moneyRows?.[key] ?? store.archive.change(change.account, change.signature);
+  // ATA backfill also repairs old owner rows which recorded only SOL.
+  const row = classifyChange(s, previous ? { ...previous, ...change } : change, own, store.archive);
+  if (!row.tokenDelta && !row.usdcMovements && !row.usdcCredits && row.delta === "0" && row.payerFee === "0") return;
+  const enriches = previous && ((!previous.tokenDelta && row.tokenDelta) || (!previous.usdcMovements && row.usdcMovements)
+    || (!previous.usdcCredits && row.usdcCredits) || (!previous.usdcTransfer && row.usdcTransfer));
+  if (previous && !enriches) return;
+  (s.moneyRows ??= {})[key] = row;
+  // A cancellation can award a refund and other amounts. Only change
+  // the refund line for the payer's own matching receipt.
+  const job = row.jobId && s.jobs[row.jobId];
+  if (job && job.mint === USDC && job.outcome === "refunded" && job.signatures.cancel === row.signature &&
+      !row.failed && (job.payer === "main" ? main : s.agents[job.agentId]?.address) === row.account) {
+    const note = s.activity.find(a => a.jobId === job.id && a.signature === row.signature && a.mint === USDC);
+    const deferred = row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports);
+    if (note && deferred) note.text = `Refund credited for ${job.title}.`;
+    else if (note && row.tokenDelta?.units === job.priceLamports) {
+      note.kind = "refunded";
+      note.text = `Refund transferred for ${job.title}.`;
+    }
+  }
+  if (!previous && row.kind === "deposit") onDeposit?.(s, row);
+  if (!previous?.usdcMovements && change.usdcMovements) onMovement?.(s, row);
+}
+
+export async function indexAccountChanges(chain: Chain, store: StateStore, account: Address, main: Address, own: ReadonlySet<string>,
+  onDeposit: (draft: WalletState, row: HistoryRow) => void, reads: HistoryReads = new Map(),
+  onMovement?: (draft: WalletState, row: HistoryRow) => void) {
+  for (const address of [account, await ata(account)]) {
+    await indexAddress(chain, store, address, account, main, own, onDeposit, reads, onMovement);
+  }
+}
+
+async function indexAddress(chain: Chain, store: StateStore, address: Address, account: Address, main: Address, own: ReadonlySet<string>,
+  onDeposit: (draft: WalletState, row: HistoryRow) => void, reads: HistoryReads,
+  onMovement?: (draft: WalletState, row: HistoryRow) => void) {
+  const cursor = store.state.moneyCursors?.[address] ?? {};
   const read = async (before?: string, until?: string): Promise<ChangePage> => {
     try {
-      if (chain.accountChanges) return await chain.accountChanges(account, before, until);
+      if (chain.accountChanges) return await chain.accountChanges(address, before, until, account, reads);
     } catch { /* Retain the checkpoint for the next tick. */ }
     return { rows: [], end: false, gap: "Transaction history is unavailable." };
   };
@@ -163,27 +261,10 @@ export async function indexAccountChanges(chain: Chain, store: StateStore, accou
   if (!live.rows.length && !range && !gap && !cursor.gap && !missingCheckpoint) return;
   store.update(s => {
     for (const change of [...live.rows, ...(back?.rows ?? [])]) {
-      const key = change.signature + "/" + account;
-      if (s.moneyRows?.[key] || store.archive.hasChange(account, change.signature)) continue;
-      const row = classifyChange(s, change, own, store.archive);
-      (s.moneyRows ??= {})[key] = row;
-      // A cancellation can award a refund and other amounts. Only change
-      // the refund line for the payer's own matching receipt.
-      const job = row.jobId && s.jobs[row.jobId];
-      if (job && job.mint === USDC && job.outcome === "refunded" && job.signatures.cancel === row.signature &&
-          !row.failed && (job.payer === "main" ? main : s.agents[job.agentId]?.address) === account) {
-        const note = s.activity.find(a => a.jobId === job.id && a.signature === row.signature && a.mint === USDC);
-        const deferred = row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports);
-        if (note && deferred) note.text = `Refund credited for ${job.title}.`;
-        else if (note && row.tokenDelta?.units === job.priceLamports) {
-          note.kind = "refunded";
-          note.text = `Refund transferred for ${job.title}.`;
-        }
-      }
-      if (row.kind === "deposit") onDeposit(s, row);
+      if (change.account === account) indexChange(store, s, change, main, own, onDeposit, onMovement);
     }
     const newest = live.rows[0]?.signature ?? head;
-    (s.moneyCursors ??= {})[account] = { ...(newest && { head: newest }), ...(ranges.length && { backfill: ranges }),
+    (s.moneyCursors ??= {})[address] = { ...(address !== account && { owner: account }), ...(newest && { head: newest }), ...(ranges.length && { backfill: ranges }),
       ...(gap && { gap }), ...(missingCheckpoint && { missingCheckpoint }) };
   });
 }

@@ -23,7 +23,7 @@ export function exactAmount(amount: Money): string {
   const places = token ? 6 : 9;
   const raw = amount.units ?? amount.lamports;
   const digits = raw.replace(/^-/, "").padStart(places + 1, "0");
-  const fraction = trimTrailingZeros(digits.slice(-places));
+  const fraction = token ? digits.slice(-places) : trimTrailingZeros(digits.slice(-places));
   return (raw.startsWith("-") ? "-" : "") + digits.slice(0, -places) +
     (fraction ? "." + fraction : "") + (token ? " USDC" : " SOL");
 }

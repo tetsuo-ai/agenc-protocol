@@ -55,9 +55,22 @@ export interface RatingQuote {
   id: string; jobId: string; task: string; listing: string; payer: string; score: number;
   fee: Money; rent: Money; maximumDebit: Money; expiresAt: number;
 }
+export interface UsdcMovement {
+  signature: string;
+  task: string;
+  kind: "funding" | "reward" | "marketplace fee" | "operator fee" | "referrer fee" | "refund"
+    | "deposit posted" | "deposit return" | "deposit award" | "bond posted" | "bond return" | "bond award" | "credit collected";
+  amount: Money;
+  recipient: string;
+  /** The program reserved a credit instead of transferring this amount at settlement. */
+  deferred: boolean;
+}
 export interface AccountChange {
   /** The program's receipts. Credited units are not a change to the token balance. */
   usdcCredits?: { kind: "credited" | "collected"; task: string; amount: Money }[];
+  usdcMovements?: UsdcMovement[];
+  /** A transaction involving the canonical USDC account can fail without a token delta. */
+  usdcTransfer?: boolean;
   /** Signed change to the canonical token account, separate from the SOL delta. */
   tokenDelta?: Money;
   signature: string; account: string; delta: string; payerFee: string; at: number | null;
@@ -81,6 +94,7 @@ export interface ContestStakeQuote {
 }
 export interface PaymentOutcome {
   collected?: Money;
+  actualFee?: Money;
   canRetry?: boolean;
   asset?: TransferRequest["asset"];
   id: string; signature: string; state: "pending" | "confirmed" | "failed";

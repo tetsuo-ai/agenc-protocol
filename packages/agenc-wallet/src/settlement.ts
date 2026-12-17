@@ -16,6 +16,8 @@ import {
   parseAgencCoordinationEvents,
   parseAgencCoordinationInstruction,
 } from "@tetsuo-ai/marketplace-sdk";
+import { USDC_MINT } from "./client/format.js";
+import type { UsdcMovement } from "./client/money-operations.js";
 
 /** One instruction of a transaction, as far as this file needs it. */
 export interface SentInstruction {
@@ -34,6 +36,19 @@ export interface Settlement {
   operator?: Address;
 }
 
+export function parsedMarketInstruction(instruction: SentInstruction) {
+  if (instruction.programAddress !== AGENC_COORDINATION_PROGRAM_ADDRESS) return null;
+  try {
+    return parseAgencCoordinationInstruction({
+      programAddress: instruction.programAddress,
+      accounts: instruction.accounts.map((address) => ({ address, role: AccountRole.READONLY })),
+      data: instruction.data,
+    });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The job `instruction` settles and the agent it pays, or null when it
  * settles nothing. A job is settled by its buyer's approval, by the approval
@@ -42,19 +57,12 @@ export interface Settlement {
  * payment or completion event can opt into frozen exits. An expiry can refund.
  */
 export function settlementOf(instruction: SentInstruction, includeFrozen = false): Settlement | null {
-  if (instruction.programAddress !== AGENC_COORDINATION_PROGRAM_ADDRESS) return null;
-  let parsed: ReturnType<typeof parseAgencCoordinationInstruction>;
-  try {
-    parsed = parseAgencCoordinationInstruction({
-      programAddress: instruction.programAddress,
-      accounts: instruction.accounts.map((address) => ({ address, role: AccountRole.READONLY })),
-      data: instruction.data,
-    });
-  } catch {
-    // Not one of the program's instructions, or not as many accounts as one
-    // needs: it settles nothing.
-    return null;
-  }
+  return settlementDetailsOf(instruction, includeFrozen)?.settlement ?? null;
+}
+
+/** The treasury belongs to the receipt, not the identity of the worker. */
+export function settlementDetailsOf(instruction: SentInstruction, includeFrozen = false, parsed = parsedMarketInstruction(instruction)) {
+  if (!parsed) return null;
   switch (parsed.instructionType) {
     case AgencCoordinationInstruction.AcceptTaskResult:
     case AgencCoordinationInstruction.AutoAcceptTaskResult:
@@ -73,11 +81,12 @@ export function settlementOf(instruction: SentInstruction, includeFrozen = false
   const mint = "rewardMint" in parsed.accounts ? parsed.accounts.rewardMint?.address
     : instruction.accounts.length >= 27 ? instruction.accounts[22] : undefined;
   const authority = "workerAuthority" in parsed.accounts ? parsed.accounts.workerAuthority : parsed.accounts.authority;
-  return {
+  const settlement: Settlement = {
     task: task.address, creator: creator.address, worker: worker.address,
     ...(mint && mint !== AGENC_COORDINATION_PROGRAM_ADDRESS && { mint, workerAuthority: authority.address }),
     ...(operator && { operator: operator.address }),
   };
+  return { settlement, treasury: parsed.accounts.treasury.address };
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -108,6 +117,10 @@ export function sentInstruction(value: unknown): SentInstruction | null {
  * called count as well: the program checked them the same way.
  */
 export function settlementIn(value: unknown, task: Address, signature: string, includeFrozen: boolean): Settlement | null {
+  return settlementDetailsIn(value, task, signature, includeFrozen)?.settlement ?? null;
+}
+
+function settlementDetailsIn(value: unknown, task: Address, signature: string, includeFrozen: boolean) {
   const answer = record(value);
   const meta = record(answer?.meta);
   if (meta === null || meta.err !== null) return null;
@@ -125,8 +138,8 @@ export function settlementIn(value: unknown, task: Address, signature: string, i
   for (const raw of [...outer, ...inner]) {
     const instruction = sentInstruction(raw);
     if (instruction === null) continue;
-    const settled = settlementOf(instruction, includeFrozen);
-    if (settled !== null && settled.task === task) return settled;
+    const settled = settlementDetailsOf(instruction, includeFrozen);
+    if (settled?.settlement.task === task) return settled;
   }
   return null;
 }
@@ -140,6 +153,7 @@ export interface SettlementFacts {
   mint?: Address;
   sellerUnits?: bigint;
   sellerCredited?: bigint;
+  usdcMovements?: UsdcMovement[];
   /** A settlement can record a reward before its recipient can collect it. */
   deferredWallets?: Address[];
   reputation?: { before: number; after: number; signature?: string };
@@ -182,11 +196,47 @@ export async function settlementFactsIn(
   creator: Address,
   includeFrozen = false,
 ): Promise<SettlementFacts | null> {
-  const settlement = settlementIn(value, task, signature, includeFrozen);
-  if (settlement === null) return null;
+  const details = settlementDetailsIn(value, task, signature, includeFrozen);
+  if (!details) return null;
+  const { settlement, treasury } = details;
   const logs = record(record(value)?.meta)?.logMessages;
   if (!Array.isArray(logs) || !logs.every((line) => typeof line === "string")) return null;
-  return settlementFactsFromLogs(logs as string[], task, settlement.worker, creator, settlement.operator, signature, settlement.mint, settlement.workerAuthority);
+  return settlementFactsFromLogs(logs as string[], task, settlement.worker, creator, settlement.operator, signature,
+    settlement.mint, settlement.workerAuthority, { treasury });
+}
+
+export function usdcMovement(signature: string, task: Address, kind: UsdcMovement["kind"], recipient: Address,
+  value: bigint, deferred = false): UsdcMovement {
+  const units = value.toString();
+  return { signature, task, kind, recipient, deferred, amount: { mint: USDC_MINT, decimals: 6, units, lamports: units, usdCents: null } };
+}
+
+export function completeLogs(logs: readonly string[]) {
+  return !logs.includes("Log truncated") && /^Program [1-9A-HJ-NP-Za-km-z]+ success$/u.test(logs.at(-1) ?? "");
+}
+
+/** Attribute each credit to its task, mint and wallet once. Several legs can
+ * pay the same wallet, even for the same amount. Match each event at most once. */
+export function receiptEvents(logs: readonly string[]) {
+  const events = parseAgencCoordinationEvents(logs);
+  const credits = events.flatMap(e => (e.eventName === "TokenCreditDeferred" || e.eventName === "TokenCreditWithdrawn") && e.data.amount
+    ? [{ ...e.data, kind: e.eventName === "TokenCreditDeferred" ? "credited" as const : "collected" as const }] : []);
+  return { events, credits };
+}
+
+export function taskCredits(receipts: ReturnType<typeof receiptEvents>, task: Address, mint?: Address) {
+  const remaining = receipts.credits.filter(c => c.kind === "credited" && c.mint === mint && c.task === task);
+  const wallets = remaining.map(c => c.wallet);
+  return {
+    wallets,
+    take(wallet: Address, amount: bigint) {
+      const index = remaining.findIndex(c => c.wallet === wallet && c.amount === amount);
+      if (index < 0) return false;
+      remaining.splice(index, 1);
+      return true;
+    },
+    amountFor: (wallet: Address) => remaining.find(c => c.wallet === wallet)?.amount,
+  };
 }
 
 /**
@@ -203,21 +253,42 @@ export async function settlementFactsFromLogs(
   signature?: string,
   mint?: Address,
   workerAuthority?: Address,
+  context?: {
+    treasury: Address;
+    receipts?: ReturnType<typeof receiptEvents>;
+    credits?: ReturnType<typeof taskCredits>;
+  },
 ): Promise<SettlementFacts | null> {
-  const events = parseAgencCoordinationEvents(logs);
+  // The program logs the split before it attempts the transfers. Later events can turn any leg into a credit.
+  if (mint && !completeLogs(logs)) return null;
+  const receipts = context?.receipts ?? receiptEvents(logs);
+  const credits = context?.credits ?? taskCredits(receipts, task, mint);
+  const { events } = receipts;
   for (const event of events) {
     if (event.eventName !== "RewardDistributed" || event.data.recipient !== worker) continue;
     const [paid] = await findTaskPda({ creator, taskId: event.data.taskId });
     if (paid !== task) continue;
     let shares = 0n;
-    const deferredWallets: Address[] = [];
+    const deferredWallets = credits.wallets;
+    const movements: UsdcMovement[] = [];
+    const leg = (kind: UsdcMovement["kind"], recipient: Address, amount: bigint) => {
+      const deferred = credits.take(recipient, amount);
+      if (mint === USDC_MINT && signature && amount > 0n)
+        movements.push(usdcMovement(signature, task, kind, recipient, amount, deferred));
+      return deferred;
+    };
+    const sellerCredited = workerAuthority && leg("reward", workerAuthority, event.data.amount);
+    if (context) leg("marketplace fee", context.treasury, event.data.protocolFee);
     let operatorPayment: SettlementFacts["operatorPayment"];
     for (const other of events) {
-      if (mint && other.eventName === "TokenCreditDeferred" && other.data.task === task && other.data.mint === mint)
-        deferredWallets.push(other.data.wallet);
-      if (other.eventName === "OperatorFeePaid" && sameBytes(other.data.taskId, event.data.taskId))
-        operatorPayment = { address: other.data.operator, paid: other.data.amount, forfeited: 0n, sellerNet: event.data.amount };
-      if (other.eventName === "MarketplaceFeeForfeited" && other.data.role === 0 && sameBytes(other.data.taskId, event.data.taskId))
+      if (other.eventName === "OperatorFeePaid" && sameBytes(other.data.taskId, event.data.taskId)) {
+        const { operator: address, amount } = other.data;
+        const credit = leg("operator fee", address, amount);
+        operatorPayment = { address, paid: credit ? 0n : amount, ...(credit && { credited: amount }), forfeited: 0n, sellerNet: event.data.amount };
+      }
+      if (other.eventName === "ReferrerFeePaid" && sameBytes(other.data.taskId, event.data.taskId))
+        leg("referrer fee", other.data.referrer, other.data.amount);
+      if (!mint && other.eventName === "MarketplaceFeeForfeited" && other.data.role === 0 && sameBytes(other.data.taskId, event.data.taskId))
         operatorPayment = { address: other.data.payee, paid: 0n, forfeited: other.data.amount, sellerNet: event.data.amount };
       if (
         (other.eventName === "OperatorFeePaid" || other.eventName === "ReferrerFeePaid") &&
@@ -227,23 +298,10 @@ export async function settlementFactsFromLogs(
       }
     }
     const priceLamports = event.data.amount + event.data.protocolFee + shares;
-    // RewardDistributed and OperatorFeePaid also describe deferred legs. A
-    // deposit or bond for the same wallet need not be the reward itself.
-    const credited = (wallet: Address, units: bigint) => mint && events.some(e =>
-      e.eventName === "TokenCreditDeferred" && e.data.task === task && e.data.mint === mint &&
-      e.data.wallet === wallet && e.data.amount === units);
-    const sellerCredited = workerAuthority && credited(workerAuthority, event.data.amount);
-    if (operatorPayment) {
-      if (credited(operatorPayment.address, operatorPayment.paid)) {
-        operatorPayment.credited = operatorPayment.paid;
-        operatorPayment.paid = 0n;
-      }
-      if (sellerCredited) operatorPayment.sellerCredited = event.data.amount;
-    }
+    if (operatorPayment && sellerCredited) operatorPayment.sellerCredited = event.data.amount;
     // At one basis point or more, only a price below 10,000 can round to zero.
     // A shortened log could omit a later fee event. It cannot prove a zero leg.
-    const unpaid = !operatorPayment && operator && priceLamports < 10_000n &&
-      !logs.includes("Log truncated") && /^Program [1-9A-HJ-NP-Za-km-z]+ success$/u.test(logs.at(-1) ?? "");
+    const unpaid = !operatorPayment && operator && priceLamports < 10_000n && completeLogs(logs);
     const updates = events.filter(e => e.eventName === "ReputationChanged" && e.data.reason === 0);
     let reputation: SettlementFacts["reputation"];
     // A transaction may settle multiple tasks for the same worker. Attribute
@@ -260,6 +318,7 @@ export async function settlementFactsFromLogs(
       worker,
       ...(mint && { mint, sellerUnits: event.data.amount }),
       ...(sellerCredited && { sellerCredited: event.data.amount }),
+      ...(movements.length && { usdcMovements: movements }),
       ...(deferredWallets.length > 0 && { deferredWallets }),
       ...(reputation && { reputation }),
       ...(unpaid && { unpaidOperator: { address: operator, sellerNet: event.data.amount } }),

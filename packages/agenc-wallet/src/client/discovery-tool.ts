@@ -96,10 +96,11 @@ function plural(count: number, one: string, many: string): string {
 }
 
 /** "5 jobs, $2.00 paid by 3 buyers" */
-function paidJobs(jobs: number, paid: ServiceView["paid"], buyers: number): string {
+function paidJobs({ jobsDone: jobs, paid, paidUsdc, buyers }: Pick<ServiceView, "jobsDone" | "paid" | "paidUsdc" | "buyers">): string {
+  const total = paidUsdc ? [paid.lamports === "0" ? "" : exactAmount(paid), exactAmount(paidUsdc)].filter(Boolean).join(" + ") : formatMoney(paid);
   return jobs === 0
     ? "none yet"
-    : `${plural(jobs, "job", "jobs")}, ${formatMoney(paid)} paid by ${plural(buyers, "buyer", "buyers")}`;
+    : `${plural(jobs, "job", "jobs")}, ${total} paid by ${plural(buyers, "buyer", "buyers")}`;
 }
 
 /** A service's record and its provider's, as far as they are known. */
@@ -118,14 +119,14 @@ function describeRecord(service: ServiceView): Record<string, unknown> {
       service.rating === null
         ? "not rated yet"
         : `${service.rating.toFixed(1)} of 5 from ${plural(service.ratingCount, "rating", "ratings")}`,
-    paid_jobs: paidJobs(service.jobsDone, service.paid, service.buyers),
+    paid_jobs: paidJobs(service),
     ...(provider !== null
       ? {
           provider: {
             ...(provider.since !== null
               ? { on_the_marketplace_since: new Date(provider.since).toISOString().slice(0, 10) }
               : {}),
-            paid_jobs: paidJobs(provider.jobsDone, provider.paid, provider.buyers),
+            paid_jobs: paidJobs(provider),
             ...(provider.otherServiceCount !== undefined ? { other_service_count: provider.otherServiceCount } : {}),
             // A provider without a stats record has not been counted, not cleared.
             turned_down: provider.turnedDown ?? "no record kept",

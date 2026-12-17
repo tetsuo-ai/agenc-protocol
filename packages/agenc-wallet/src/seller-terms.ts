@@ -131,7 +131,7 @@ export function sellerProceeds(
   return {
     marketFee: marketFee === null ? null : money(marketFee, rate, mint),
     operatorFee: money(operatorFee, rate, mint),
-    sellerNetIfForfeited: marketFee === null ? null : money(price - marketFee, rate, mint),
+    sellerNetIfForfeited: mint || marketFee === null ? null : money(price - marketFee, rate),
     sellerNet:
       marketFee === null ? null : money(price - operatorFee - marketFee, rate, mint),
   };

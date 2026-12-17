@@ -79,7 +79,7 @@ export interface Chain {
   readonly savingReserve?: boolean;
   readonly sendPause?: { resetAt: number; message: string } | undefined;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
-  accountChanges?(account: Address, before?: string, until?: string): Promise<ChangePage>;
+  accountChanges?(account: Address, before?: string, until?: string, owner?: Address, reads?: import("./money-history.js").HistoryReads): Promise<ChangePage>;
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
   contestHistory?(task: Address, since: string | null, checkpoint?: import("./contest-history.js").ContestCheckpoint): Promise<import("./contest-history.js").ContestHistory>;
   readonly network: WalletNetwork;
@@ -544,7 +544,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const reviewTransactions = new Map<string, readonly ReviewAnchor[]>();
   const chain: Chain = usesScopedRequests<Chain>({
     accountChange: (account, sig) => readAccountChange(rpc, account, sig as Signature),
-    accountChanges: (account, before, until) => readChangePage(rpc, account, before, until),
+    accountChanges: (account, before, until, owner, reads) => readChangePage(rpc, account, before, until, owner, reads),
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,
     claimDispatched: signature => unsent.dispatched(signature),

@@ -8,7 +8,7 @@
 // decides whether the agent's own allowance covers it or a person has to say
 // yes.
 import { jobTitle } from "./job-title.js";
-import { formatMoney, formatWait, parseUsdc, toolAmounts, USDC_MINT } from "./format.js";
+import { exactAmount, formatMoney, formatWait, parseUsdc, toolAmounts, USDC_MINT } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
 import { DELIVERY_UNREAD_WORDS, unreadableDeliveryWords, type JobView } from "./types.js";
@@ -279,6 +279,21 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.refundQuote && { refund_quote: job.refundQuote }),
     price: formatMoney(job.price),
     currency: job.price.mint == null ? "SOL" : job.price.mint === USDC_MINT && job.price.decimals === 6 ? "USDC" : "unsupported",
+    ...(job.usdcReceipts && { receipts: job.usdcReceipts.map(row => ({
+      signature: row.signature, failed: row.failed,
+      ...(row.tokenDelta && { usdc_change: exactAmount(row.tokenDelta) }),
+      movements: row.usdcMovements?.length
+        ? row.usdcMovements.map(leg => ({ kind: leg.kind, amount: exactAmount(leg.amount), deferred: leg.deferred }))
+        : (row.usdcCredits ?? []).map(event => ({
+          kind: event.kind === "collected" ? "credit collected" : "credit",
+          amount: exactAmount(event.amount), deferred: event.kind === "credited",
+        })),
+      network_fee: exactAmount({ lamports: row.payerFee, usdCents: null }),
+      rent_and_other_sol: exactAmount({ lamports: String(BigInt(row.delta) + BigInt(row.payerFee)), usdCents: null }),
+    })) }),
+    ...(job.usdcPayout && { payout: job.usdcPayout.map(leg => ({
+      kind: leg.kind, amount: exactAmount(leg.amount), deferred: leg.deferred, signature: leg.signature,
+    })) }),
     request: job.request,
     acceptance: job.acceptance,
     ...(job.contestEntries && { submissions: job.contestEntries, next_entry: job.contestNext, shares_available: job.contestReleaseOpen }),

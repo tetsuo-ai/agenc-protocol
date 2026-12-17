@@ -66,6 +66,26 @@ function wallet(answers: Record<string, unknown>) {
 }
 
 describe("market tool IDs", () => {
+  it("reports deferred awards and exact SOL costs without exposing payment addresses", async () => {
+    const price = { mint: USDC_MINT, decimals: 6, units: "1000000", lamports: "1000000", usdCents: null };
+    const { client } = wallet({ "jobs.get": { job: job({ status: "refunded", price, usdcReceipts: [{
+      signature: "sig", account: "privateAccount", kind: "refund", delta: "-2050350", payerFee: "5300", failed: false,
+      usdcCredits: [{ kind: "credited", task: "task", amount: { ...price, units: "300000", lamports: "300000" } }],
+      externalSender: null, at: null, usdcMovements: [{ task: "task", signature: "sig", recipient: "privateAccount",
+        amount: { ...price, units: "300000", lamports: "300000" }, deferred: true, kind: "deposit award" }],
+    }, {
+      signature: "collected", account: "privateAccount", kind: "collection", delta: "0", payerFee: "0",
+      externalSender: null, at: null, failed: false,
+      usdcCredits: [{ kind: "collected", task: "task", amount: { ...price, units: "300000", lamports: "300000" } }],
+    }] }) } });
+    const result = await runMarketTool(client, "agent_1", "market_status", { job_id: "job_1" });
+    expect(result.job).toMatchObject({ price: "1.000000 USDC", receipts: [{ signature: "sig",
+      network_fee: "0.0000053 SOL", rent_and_other_sol: "-0.00204505 SOL",
+      movements: [{ kind: "deposit award", amount: "0.300000 USDC", deferred: true }] },
+      { signature: "collected", movements: [{ kind: "credit collected", amount: "0.300000 USDC", deferred: false }] }] });
+    expect(JSON.stringify(result.job)).not.toContain("privateAccount");
+  });
+
   it("passes a 68-character seller job ID through status and review", async () => {
     // Recorded from a paid seller job in the LiteSVM wallet suite.
     const jobId = "earn_agent_qkhtzxfpd_gf_2PuKGjGNyhUyaGoF98LUsW5JGjqRayXGyCfVQnSajAt3";
@@ -433,7 +453,7 @@ describe("market_hire price binding", () => {
   it("labels proceeds, review quotes and payment receipts in the direct tool answer", async () => {
     const fee = { ...price, units: "50000", lamports: "50000" };
     const offer = await described({ ...SERVICE, maxOpenJobs: 1, price, proceeds: { sellerNet: price, marketFee: fee } });
-    expect(offer.proceeds).toMatchObject({ sellerNet: { display: "1.000001 USDC" }, marketFee: { display: "0.05 USDC" } });
+    expect(offer.proceeds).toMatchObject({ sellerNet: { display: "1.000001 USDC" }, marketFee: { display: "0.050000 USDC" } });
     const paid = job({ status: "paid", price });
     const { client, calls } = wallet({
       "jobs.reviewRecord": { entries: [{ bond: price }], quote: { fee: usd(1), bond: price } },

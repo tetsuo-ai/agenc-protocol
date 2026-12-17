@@ -207,6 +207,7 @@ export interface AgentView {
   /** What the agent can still spend. */
   balance: Money;
   usdcBalance?: Money | null;
+  usdcFrozen?: boolean;
   usdcHeld?: Money;
   usdcSpent?: Money;
   usdcEarned?: Money;
@@ -256,6 +257,7 @@ export interface WalletOverview {
     address: string;
     balance: Money;
   usdcBalance?: Money | null;
+  usdcFrozen?: boolean;
   usdcHeld?: Money;
   usdcSpent?: Money;
   usdcEarned?: Money;
@@ -354,8 +356,9 @@ export interface ServiceView {
    * show it with `paid`, never alone.
    */
   jobsDone: number;
-  /** What buyers paid for those jobs. */
+  /** What buyers paid for those jobs, by currency. */
   paid: Money;
+  paidUsdc?: Money;
   /** How many different buyers paid for one. */
   buyers: number;
   /**
@@ -383,8 +386,9 @@ export interface ProviderView {
   since: number | null;
   /** Finished jobs buyers paid it for, across all its services. */
   jobsDone: number;
-  /** What buyers paid for them. */
+  /** What buyers paid for them, by currency. */
   paid: Money;
+  paidUsdc?: Money;
   /** How many different buyers paid it. */
   buyers: number;
   /**
@@ -576,7 +580,7 @@ export interface JobView {
     /** Whether the provider disputed it. */
     disputed: boolean;
     /**
-     * What a dispute posts as its bond (10% of the price, at least 0.01 SOL).
+     * The minimum bond for a SOL job is 0.01 SOL. Token jobs use the bond in the task ledger.
      * It comes back unless the reviewers rule for the buyer.
      */
     bond: Money | null;
@@ -620,6 +624,8 @@ export interface JobView {
    */
   firstRecordCost: Money | null;
   operatorPayment?: { address: string; paid: Money; credited?: Money; forfeited: Money; sellerNet: Money; sellerCredited?: Money };
+  usdcReceipts?: import("./money-operations.js").HistoryRow[];
+  usdcPayout?: import("./money-operations.js").UsdcMovement[];
   receiptUrl: string | null;
   error: string | null;
 }
@@ -729,7 +735,7 @@ export interface ApprovalView {
   /** The service to hire; null for a request. */
   service: ServiceView | null;
   request: string;
-  /** What the provider is paid: the price, or the request's reward. */
+  /** Total price or reward before fees. */
   price: Money;
   /**
    * Refundable deposits and network fees set aside on top of the price. Most of

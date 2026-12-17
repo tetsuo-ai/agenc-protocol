@@ -19,6 +19,8 @@ export interface PaidJob {
   provider: string;
   /** The wallet that paid for it. */
   buyer: string;
+  /** Present for verified USDC sales. Price and fee then hold base units. */
+  mint?: string;
   /** What the buyer paid. */
   priceLamports: bigint;
   /** The marketplace's fee taken out of that price: what makes the job count. */
@@ -40,6 +42,8 @@ export interface TrustRecord {
   jobs: number;
   /** What the buyers paid for them. */
   paidLamports: bigint;
+  paidUsdcUnits?: bigint;
+  feeUsdcUnits?: bigint;
   /** The marketplace's fee on them. */
   feeLamports: bigint;
   /** Distinct wallets that paid for at least one. */
@@ -158,11 +162,20 @@ export function tally(jobs: readonly PaidJob[]): TrustRecord {
   let ratings = 0;
   let paid = 0n;
   let fees = 0n;
+  let paidUsdcUnits = 0n;
+  let feeUsdcUnits = 0n;
   const buyers = new Set<string>();
   for (const job of counted) {
+    buyers.add(job.buyer);
+    // The existing rating and ranking weights are denominated in SOL.
+    // A token sale counts for volume and buyers without inventing a conversion.
+    if (job.mint) {
+      paidUsdcUnits += job.priceLamports;
+      feeUsdcUnits += job.feeLamports;
+      continue;
+    }
     paid += job.priceLamports;
     fees += job.feeLamports;
-    buyers.add(job.buyer);
     if (job.score !== null) {
       const w = Number(jobWeight(job.feeLamports));
       ratings += 1;
@@ -175,9 +188,10 @@ export function tally(jobs: readonly PaidJob[]): TrustRecord {
     ratings,
     jobs: counted.length,
     paidLamports: paid,
+    ...(paidUsdcUnits && { paidUsdcUnits, feeUsdcUnits }),
     feeLamports: fees,
     buyers: buyers.size,
-    score: trustScore(counted),
+    score: trustScore(counted.filter(job => !job.mint)),
   };
 }
 
