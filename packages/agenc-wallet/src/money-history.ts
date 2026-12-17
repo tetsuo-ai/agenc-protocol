@@ -191,6 +191,22 @@ export function classifyChange(state: WalletState, change: AccountChange, own: R
   return { ...change, kind: BigInt(change.delta) === -BigInt(change.payerFee) && BigInt(change.payerFee) > 0n ? "fee" : "other" };
 }
 
+/** History can see a cancellation before the task catches up. Use the same
+ * proof whether the receipt or the refund activity arrives first. */
+export function usdcRefundActivity(store: StateStore, s: WalletState, job: JobRecord, main: Address, receipt?: HistoryRow) {
+  const signature = job.signatures.cancel;
+  if (job.mint !== USDC || job.outcome !== "refunded" || !signature || !job.payer) return;
+  const payer = job.payer === "main" ? main : s.agents[job.agentId]?.address;
+  if (!payer) return;
+  const row = receipt ?? s.moneyRows?.[signature + "/" + payer] ?? store.archive.change(payer, signature);
+  if (!row || row.failed !== false || row.account !== payer || row.signature !== signature) return;
+  // The same cancellation can award other amounts. A deferred refund takes precedence.
+  if (row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports))
+    return { kind: "note" as const, text: `Refund credited for ${job.title}.` };
+  if (row.tokenDelta?.mint === USDC && row.tokenDelta.units === job.priceLamports)
+    return { kind: "refunded" as const, text: `Refund transferred for ${job.title}.` };
+}
+
 /** A direct receipt read and either address stream can reach the same
  * signature. Enrich it once without repeating the activity. */
 export function indexChange(store: StateStore, s: WalletState, change: AccountChange, main: Address, own: ReadonlySet<string>,
@@ -204,18 +220,11 @@ export function indexChange(store: StateStore, s: WalletState, change: AccountCh
     || (!previous.usdcCredits && row.usdcCredits) || (!previous.usdcTransfer && row.usdcTransfer));
   if (previous && !enriches) return;
   (s.moneyRows ??= {})[key] = row;
-  // A cancellation can award a refund and other amounts. Only change
-  // the refund line for the payer's own matching receipt.
   const job = row.jobId && s.jobs[row.jobId];
-  if (job && job.mint === USDC && job.outcome === "refunded" && job.signatures.cancel === row.signature &&
-      !row.failed && (job.payer === "main" ? main : s.agents[job.agentId]?.address) === row.account) {
-    const note = s.activity.find(a => a.jobId === job.id && a.signature === row.signature && a.mint === USDC);
-    const deferred = row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports);
-    if (note && deferred) note.text = `Refund credited for ${job.title}.`;
-    else if (note && row.tokenDelta?.units === job.priceLamports) {
-      note.kind = "refunded";
-      note.text = `Refund transferred for ${job.title}.`;
-    }
+  const refund = job && usdcRefundActivity(store, s, job, main, row);
+  if (refund) {
+    const note = s.activity.find(a => a.jobId === row.jobId && a.signature === row.signature && a.mint === USDC);
+    if (note) Object.assign(note, refund);
   }
   if (!previous && row.kind === "deposit") onDeposit?.(s, row);
   if (!previous?.usdcMovements && change.usdcMovements) onMovement?.(s, row);

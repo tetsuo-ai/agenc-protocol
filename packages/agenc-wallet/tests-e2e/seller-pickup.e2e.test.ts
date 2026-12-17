@@ -254,6 +254,9 @@ it("looks again just once if the buyer never pins during pickup", async () => {
     const reads = s.connection.calls.filter(call => call.at === recheck);
     expect(reads.length).toBeLessThanOrEqual(5);
     expect(reads.filter(call => call.method === "getProgramAccounts")).toHaveLength(4);
+    // The pending pin blocks cancellation. A buyer record lookup can finish on either side of the recheck.
+    expect(s.connection.calls.filter(call => call.at > start + minute && call.at < start + 2 * minute &&
+      call.method === "readAccountInfo")).toHaveLength(0);
     expect(s.claims).toEqual([]);
   } finally { await publish(); }
 }, 30_000);
@@ -382,6 +385,22 @@ it("keeps a hire seen by housekeeping during a daily hold until discovery can re
   await vi.waitFor(() => expect(claims).toHaveLength(1));
 }, 30_000);
 
+it("rechecks a live listing missing from the background batch without sending again", async () => {
+  const { wallet, sandbox, listing, connection } = await seller(true);
+  stop();
+  const sent = connection.sent.length;
+  const read = sandbox.chain.readRawAccounts;
+  const batch = vi.spyOn(sandbox.chain, "readRawAccounts").mockImplementation(async (keys, slot) =>
+    (await read(keys, slot)).map((row, i) => keys[i] === listing ? null : row));
+  const single = vi.spyOn(sandbox.chain, "readAccountInfo");
+  try {
+    await wallet.tick();
+    expect(batch.mock.calls.some(([keys]) => keys.includes(listing))).toBe(true);
+    expect(single).toHaveBeenCalledWith(listing);
+    expect(connection.sent).toHaveLength(sent);
+  } finally { batch.mockRestore(); single.mockRestore(); }
+});
+
 it("counts a hidden idle hour with one live service and no hires", async () => {
   const { wallet, connection } = await seller(true);
   wallet.start();
@@ -396,5 +415,7 @@ it("counts a hidden idle hour with one live service and no hires", async () => {
   console.log("Seller idle hour", connection.calls.length, methods);
   expect(methods.sendTransaction).toBeUndefined();
   expect(methods.getProgramAccounts).toBe(40);
+  // Both half-hour passes still read the main and agent wallets and their USDC accounts.
+  expect(methods.accountChanges).toBe(8);
   expect(connection.calls.length).toBeLessThanOrEqual(170);
 }, 30_000);

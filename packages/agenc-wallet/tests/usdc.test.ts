@@ -342,7 +342,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "../src/store.js";
 import type { Chain } from "../src/chain.js";
-import { classifyChange, indexAccountChanges, readAccountChange, readChangePage } from "../src/money-history.js";
+import { classifyChange, indexAccountChanges, readAccountChange, readChangePage, usdcRefundActivity, type HistoryRow } from "../src/money-history.js";
 
 it("repairs an older archive row from the ATA cursor and reads a shared signature once", async () => {
   const account = await ata(buyer);
@@ -476,6 +476,28 @@ it("updates a refund only from the payer's own credit or transfer receipt", asyn
   await index(buyer, false);
   expect(note).toMatchObject({ kind: "refunded", text: "Refund transferred for Work." });
 });
+
+it("checks an already indexed cancellation against the paying agent, signature and exact USDC price", () => {
+  const job: Partial<JobRecord> = { id: "job", task, mint: USDC, payer: "agent", agentId: "agent", title: "Work",
+    outcome: "refunded", signatures: { cancel: "sig" }, priceLamports: "300000" };
+  const amount = money(300_000n, null, USDC);
+  const receipt: HistoryRow = { signature: "sig", account: worker, kind: "transfer", delta: "0", payerFee: "0",
+    failed: false, externalSender: null, at: null, tokenDelta: amount };
+  const store = { archive: { change: () => undefined } };
+  const check = (patch: Partial<HistoryRow>) => {
+    const row = { ...receipt, ...patch };
+    const state = { agents: { agent: { address: worker } }, moneyRows: { [row.signature + "/" + row.account]: row } };
+    return usdcRefundActivity(store as never, state as never, job as JobRecord, buyer);
+  };
+  expect(check({ account: buyer })).toBeUndefined();
+  expect(check({ signature: "other" })).toBeUndefined();
+  expect(check({ failed: true })).toBeUndefined();
+  expect(check({ tokenDelta: money(300_001n, null, USDC) })).toBeUndefined();
+  expect(check({ tokenDelta: money(300_000n, null) })).toBeUndefined();
+  expect(check({ usdcCredits: [{ kind: "credited", task, amount }] })).toEqual({ kind: "note", text: "Refund credited for Work." });
+  expect(check({})).toEqual({ kind: "refunded", text: "Refund transferred for Work." });
+});
+
 import { scanMintLimits, serviceMintLimits } from "../src/earn.js";
 it("indexes a receipt's signed token and SOL deltas without another RPC", async () => {
   const accountKeys = [{ pubkey: buyer }, { pubkey: await ata(buyer) }];

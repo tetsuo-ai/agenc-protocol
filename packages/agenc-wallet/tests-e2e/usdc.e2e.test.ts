@@ -291,6 +291,7 @@ for (const currency of ["SOL", "USDC"] as const) {
 
   it(`funded ${currency} post quotes cancel, then reconciles a lost reply before any publication`, async () => {
     let online = false, cancels = 0, requests = 0, lag = false, pending = true;
+    let cancelSignature: string | undefined;
     let stale: Awaited<ReturnType<World["sandbox"]["chain"]["readRawAccount"]>> = null;
     let task: string | null = null;
     world = await startWorld({
@@ -307,6 +308,7 @@ for (const currency of ["SOL", "USDC"] as const) {
         if (!containsInstruction(tx.messageBytes, getCancelTaskDiscriminatorBytes()))
           return base.sendAndConfirm(tx, guard);
         cancels++;
+        cancelSignature = getSignatureFromTransaction(tx);
         await base.sendAndConfirm(tx, guard);
         lag = true;
         throw new Error("Lost cancel reply");
@@ -332,8 +334,17 @@ for (const currency of ["SOL", "USDC"] as const) {
     pending = false; // The signature is confirmed, but the account read still says Open.
     await world.wallet.tick();
     expect(await world.wallet.getJob(job.id, true)).toMatchObject({ canRefund: false, statusText: expect.stringMatching(/confirm/i) });
+    if (currency === "USDC") {
+      const { rows } = world.wallet.moneyHistory({ account: world.wallet.mainAddress });
+      expect(rows.find(row => row.signature === cancelSignature)).toMatchObject({
+        failed: false, tokenDelta: { mint: USDC, units: "1000001" },
+      });
+      expect((await world.wallet.listActivity()).some(a => a.jobId === job.id && a.kind === "refunded")).toBe(false);
+    }
     lag = false;
     await world.wallet.tick();
+    if (currency === "USDC") expect((await world.wallet.listActivity()).find(a => a.jobId === job.id && a.signature === cancelSignature))
+      .toMatchObject({ kind: "refunded", text: expect.stringContaining("Refund transferred") });
     await refunded(job.id, task);
     expect({ requests, cancels }).toEqual({ requests: 1, cancels: 1 });
   });

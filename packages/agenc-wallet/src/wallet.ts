@@ -11,7 +11,7 @@ import { isTransferRequest, type CreditQuote, type CreditRequest, type HistoryQu
 import { creditRequest, creditTerms, creditText, listCredits } from "./usdc-credits.js";
 import type { TransferReservation } from "./operation-receipts.js";
 import { contestStake } from "./contest-retirement.js";
-import { classifyChange, indexChange, indexAccountChanges, jobReceipts, type HistoryReads } from "./money-history.js";
+import { classifyChange, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type HistoryReads } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, operationMemo, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
 import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
@@ -2097,6 +2097,8 @@ export class AgencWallet {
    */
   async #firstRecordCost(job: JobRecord): Promise<bigint | null> {
     if (job.role !== "buying" || job.payer === null || job.outcome !== null) return null;
+    // A pending publication or cancellation blocks another cancel. Quote only after it resolves.
+    if (job.postingSend) return null;
     if (job.phase !== "active" && job.phase !== "hired") return null;
     const payer =
       job.payer === "main"
@@ -5187,11 +5189,12 @@ export class AgencWallet {
       delete entry.unclaimed;
       delete entry.refundBlockedLamports;
       if (signature !== null) entry.signatures.cancel = signature;
+      const refund = signature ? usdcRefundActivity(this.#store, draft, entry, this.mainAddress) : undefined;
       this.#note(draft, {
-        kind: entry.mint ? "note" : "refunded",
-        text: entry.mint ? `Refund recorded for ${entry.title}. Check USDC credits on Home.` : isRequest(entry)
+        kind: refund?.kind ?? (entry.mint ? "note" : "refunded"),
+        text: refund?.text ?? (entry.mint ? `Refund recorded for ${entry.title}. Check USDC credits on Home.` : isRequest(entry)
           ? `${entry.title} was cancelled and the reward came back.`
-          : `${entry.title} was cancelled and the price came back.`,
+          : `${entry.title} was cancelled and the price came back.`),
         ...(entry.mint && {mint:entry.mint}),
         lamports: BigInt(entry.priceLamports),
         agentId: entry.agentId === "" ? null : entry.agentId,
@@ -10942,7 +10945,12 @@ export class AgencWallet {
     // The worker registers the agent on the marketplace on its first pass.
     // Nothing can be listed before that, and nothing is on offer either.
     const providerAgent = await this.#earn.marketplaceAgent(agentId);
-    const registration = providerAgent === null ? null : await readAgent(this.#chain, providerAgent);
+    // On a hidden background pass, read the live listing and its registration together.
+    // A service pin may require a capability update before the listing read.
+    const hidden = checkingOffer.getStore() && !this.#polls.settings.visible;
+    const read = hidden && offer.status === "live" && providerAgent && offer.listing && !offer.terms?.servicePin
+      ? await observeAccounts(this.#chain, [providerAgent, offer.listing as Address], false) : undefined;
+    const registration = providerAgent === null ? null : await readAgent(this.#chain, providerAgent, read);
     if (providerAgent === null || registration === null) {
       return settle(wantLive ? "getting_ready" : "paused");
     }
@@ -10963,7 +10971,9 @@ export class AgencWallet {
     }
     const listingId = values.hexToBytes(offer.listingIdHex);
     const listing = await listingAddressFor(providerAgent, listingId);
-    const account = await readListing(this.#chain, listing);
+    // Never start listing creation on a missing batch entry alone.
+    const observed = read && listing === offer.listing ? await readListing(this.#chain, listing, read) : null;
+    const account = observed ?? await readListing(this.#chain, listing);
 
     if (account === null) {
       if (offer.listing !== listing) {
