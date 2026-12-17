@@ -61,8 +61,8 @@
       "tagPrefix": "mcp-v",
       "name": "@tetsuo-ai/marketplace-mcp",
       "directory": "packages/marketplace-mcp",
-      "expectedVersion": "0.7.0",
-      "expectedIntegrity": "sha512-0eN6kGTcPbtoIgfgenpmM85HAR+z3QJyeQcX8EXKo2kh36VIbBLXWHcjWHV8OVlU27+BY7ib01OLc/3IEuqssA==",
+      "expectedVersion": "0.7.1",
+      "expectedIntegrity": "sha512-49ea+U6MTORS1dAZY5VUUKytPTd4fhX/1Tg967IlJfqcv2wLiPhIoJLs0pRH3Ge3okDZpf0y1PG1H1OVtdH/3g==",
       "requires": ["sdk", "tools"]
     },
     {
