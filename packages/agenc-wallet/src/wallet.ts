@@ -3722,6 +3722,8 @@ export class AgencWallet {
         try {
           const account = await readListing(this.#chain, listing, read);
           if (account?.authority !== agent.address) continue;
+          // A hire can fill the last slot. Notice it before the buyer's capacity check.
+          if (Number(account.state) === LISTING_STATE_ACTIVE) this.#earn.observeHires(agent.id, listing, account);
           const terms = hireableListingTerms(listing, account);
           if (terms.deliverySecs === null) continue;
           const poll = this.#config.earn?.maxIdlePollIntervalMs ?? this.#config.earn?.pollIntervalMs ?? DEFAULT_EARN_IDLE_POLL_INTERVAL_MS;
@@ -10364,6 +10366,8 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
     }
     const state = Number(account.state);
+    if (wantLive && offer.status === "live" && state === LISTING_STATE_ACTIVE && account.authority === agent.address)
+      this.#earn.observeHires(agentId, listing, account);
     if (state !== LISTING_STATE_ACTIVE && state !== LISTING_STATE_PAUSED) {
       // Retired on the marketplace, which cannot be undone. An offer the
       // person still wants starts over as a new listing.
