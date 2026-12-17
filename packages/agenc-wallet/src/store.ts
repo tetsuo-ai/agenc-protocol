@@ -312,6 +312,8 @@ export interface JobRecord {
   hireAttemptAt: number | null;
   /** Times the network was too busy to take the hire at all. It is sent again a few times. */
   hireRetries?: number;
+  /** Earliest retry of a refused creation, only while no transaction is in flight. */
+  hireRetryAt?: number;
   /** When the task was confirmed to exist (start of the posting clock). */
   hiredAt: number | null;
   /**

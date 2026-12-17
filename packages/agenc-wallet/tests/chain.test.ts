@@ -82,7 +82,7 @@ function setup(script: Array<number | "ok"> = []) {
     if ("error" in result) throw result.error;
     return result.value;
   }
-  return { starts, base, options, call, run };
+  return { starts, base, options, call, run, stall: (ms: number) => { now += ms; } };
 }
 
 /** A limit on the stand-still clock of `setup`. */
@@ -106,9 +106,32 @@ describe("a paced endpoint", () => {
     ]);
   });
 
-  it("does not hold anything back when no pace is set", async () => {
+  it("stays under ten requests in every rolling second on a personal RPC", async () => {
     const { starts, base, options, call, run } = setup();
+    const endpoint: RpcTransport = async config => {
+      if (starts.filter(s => s.at > options.now() - 1_000).length >= 10) throw refused(429);
+      return base(config);
+    };
+    const transport = limitedTransport(endpoint, limited(options, rpcLimitFor("rpc.example")));
+    await run(Promise.all(Array.from({ length: 60 }, (_, id) => call(transport, id))));
+    expect(starts.map(s => s.at)).toEqual(Array.from({ length: 60 }, (_, i) => Math.max(0, i - 1) * 125));
+  });
+
+  it("does not flush overdue timers as a burst after sleep", async () => {
+    const { starts, base, options, call, run, stall } = setup();
     const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example")));
+    const work = Promise.all(Array.from({ length: 30 }, (_, id) => call(transport, id)));
+    await new Promise(resolve => setImmediate(resolve));
+    stall(5_000);
+    await run(work);
+    expect(starts).toHaveLength(30);
+    for (const { at } of starts)
+      expect(starts.filter(s => s.at > at - 1_000 && s.at <= at).length).toBeLessThanOrEqual(10);
+  });
+
+  it("still honors an explicit zero gap", async () => {
+    const { starts, base, options, call, run } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example", 0)));
     await run(Promise.all([1, 2, 3].map((id) => call(transport, id))));
     expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
   });
@@ -129,12 +152,89 @@ describe("a paced endpoint", () => {
   it("is the pace a connection gets from its host", () => {
     expect(rpcLimitFor("marketplace.agenc.tech")).toEqual({ ratePerSecond: 1.5, burst: 20 });
     expect(rpcLimitFor("api.mainnet-beta.solana.com").ratePerSecond).toBeCloseTo(1000 / 280);
-    expect(rpcLimitFor("rpc.example").ratePerSecond).toBe(Infinity);
+    expect(rpcLimitFor("rpc.example")).toEqual({ ratePerSecond: 8, burst: 2 });
     expect(rpcLimitFor("marketplace.agenc.tech", 0).ratePerSecond).toBe(Infinity);
   });
 });
 
+describe("daily send reserve", () => {
+  it("reads successful responses and a bodyless refusal without losing precision or changing the client", async () => {
+    const reset = Date.UTC(2026, 11, 18);
+    let now = reset - 60_000;
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, now: () => now });
+    const url = "https://marketplace.agenc.tech/api/rpc?client=fixture";
+    const headers = (remaining: string) => ({
+      "X-AgenC-Rpc-Reserve-Remaining": remaining, "X-AgenC-Rpc-Daily-Remaining": "3000",
+      "X-AgenC-Rpc-Daily-Reset": String(reset / 1000),
+    });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('{"jsonrpc":"2.0","id":"1","result":{"context":{"slot":1},"value":9007199254740993}}',
+        { headers: headers("30") }))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { ...headers("0"), "Retry-After": "60" } }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const chain = createRpcChain({ network: "mainnet", rpcUrl: url, limit });
+      const account = address("11111111111111111111111111111111");
+      expect(await chain.getBalance(account)).toBe(9007199254740993n);
+      expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({ method: "POST" }));
+      expect(chain.savingReserve).toBe(true);
+      expect(chain.sendPause).toBeUndefined();
+      await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
+      expect(chain.sendPause?.resetAt).toBe(reset);
+      const local = new Date(reset).toLocaleString(undefined, {
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+      });
+      expect(chain.sendPause?.message).toContain(`Payments and sends are paused until ${local} (00:00 UTC). Wait or use your own RPC in Settings > Market.`);
+      await expect(chain.quoteFee!(getAddressDecoder().decode(new Uint8Array(32).fill(3)), [{ programAddress: account }]))
+        .rejects.toThrow(/Payments and sends/);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      limit.observeReserve(new Headers(headers("200")));
+      expect(limit.reserveRemaining).toBe(0);
+      now = reset;
+      limit.observeReserve(new Headers(headers("0")));
+      expect(limit.reserveRemaining).toBeUndefined();
+      expect(chain.sendPause).toBeUndefined();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("saves low units for first sends and confirmation, keeping read-only probes available", async () => {
+    const { options, base, starts } = setup();
+    const limit = limited(options);
+    const note = (n: string) => limit.observeReserve(new Headers({ "x-agenc-rpc-reserve-remaining": n }));
+    limit.observeReserve(new Headers({ "x-agenc-rpc-daily-remaining": "0" }));
+    for (const n of ["", "-1", "3.5", "bad"]) note(n);
+    expect(limit.reserveRemaining).toBeUndefined();
+    note("12");
+    const rpc = limitedTransport(base, limit);
+    const call = (id: number, method: string, opts = {}) => rpc({ payload: { method, params: ["fixture", opts], id } });
+    await expect(call(0, "sendTransaction", { skipPreflight: true })).rejects.toThrow(/extra copy/);
+    await call(1, "simulateTransaction");
+    await call(2, "sendTransaction");
+    note("2");
+    await expect(call(3, "simulateTransaction")).rejects.toThrow(/send limit/);
+    await call(4, "getSignatureStatuses");
+    await call(5, "simulateTransaction", { accounts: { addresses: [] } });
+    expect(starts.map(s => s.id)).toEqual([1, 2, 4, 5]);
+  });
+});
+
 describe("an endpoint that is too busy", () => {
+  it("does not use a fee fallback or start another probe after a fee history refusal", async () => {
+    const calls: string[] = [];
+    const transport: RpcTransport = async ({ payload }) => {
+      const { method, id } = payload as { method: string; id: string };
+      calls.push(method);
+      if (method === "getRecentPrioritizationFees") throw refused(429);
+      return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: { unitsConsumed: 100, err: null } } } as never;
+    };
+    const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport });
+    const quote = () => chain.quoteFee!(getAddressDecoder().decode(new Uint8Array(32).fill(3)),
+      [{ programAddress: address("11111111111111111111111111111111") }]);
+    await expect(quote()).rejects.toBeInstanceOf(SolanaError);
+    await expect(quote()).rejects.toBeInstanceOf(RpcBusyError);
+    expect(calls).toEqual(["simulateTransaction", "getRecentPrioritizationFees"]);
+  });
+
   it.each([[true, 300], [true, 30], [false, 300]] as const)(
     "distinguishes a marketplace daily refusal (daily %s, %i seconds to reset)", async (daily, seconds) => {
       const reset = Date.UTC(2026, 11, 13);
@@ -369,6 +469,33 @@ describe("a send that never left the wallet", () => {
     const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport, limit });
     return { chain, methods, rpc: chain.gpa as unknown as { sendTransaction(wire: string, config: object): { send(o: object): Promise<unknown> }; getBalance(a: string): { send(): Promise<unknown> } } };
   }
+
+  it("batches simultaneous receipts by signature, leaves recent queries separate and rechecks after expiry", async () => {
+    const history: unknown[] = [];
+    const { chain, methods } = chainWith((method, params) => {
+      if (method === "getEpochInfo") return { blockHeight: 201 };
+      expect(method).toBe("getSignatureStatuses");
+      const confirmed = { err: null, confirmationStatus: "confirmed" };
+      if (!params[1]) return { value: [confirmed] };
+      expect(params[1]).toEqual({ searchTransactionHistory: true });
+      history.push(params[0]);
+      return { context: { slot: 1 }, value: history.length === 1
+        ? [confirmed, { ...confirmed, err: "failed" }, null] : [confirmed] };
+    });
+    const check = (signature: string) => chain.reviewSendOutcome!({ signature, lastValidBlockHeight: "200" });
+    const recent = chain.gpa as unknown as { getSignatureStatuses(a: string[]): { send(): Promise<unknown> } };
+    const results = await Promise.all([check("a"), check("b"), check("a"), check("c"), recent.getSignatureStatuses(["b"]).send()]);
+    expect(results.slice(0, 4)).toEqual(["landed", "failed", "landed", "landed"]);
+    expect(history).toEqual([["a", "b", "c"], ["c"]]);
+    expect(methods.filter(m => m === "getSignatureStatuses")).toHaveLength(3);
+  });
+
+  it.each(["short", "refused"])("does not interpret a %s batch as missing or retry its rows", async kind => {
+    const { chain, methods } = chainWith(() => kind === "short" ? { value: [null] } : refused(429));
+    const checks = ["a", "b"].map(signature => chain.reviewSendOutcome!({ signature, lastValidBlockHeight: "1" }));
+    expect((await Promise.allSettled(checks)).map(r => r.status)).toEqual(["rejected", "rejected"]);
+    expect(methods).toEqual(["getSignatureStatuses"]);
+  });
 
   it("retains a missing automatic claim past confirmed expiry until finalized history proves absence", async () => {
     const { signature, wire } = fixtureTransfer();

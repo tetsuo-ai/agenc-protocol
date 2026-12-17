@@ -1140,11 +1140,32 @@ it("reads a position the wallet never handed out or no longer remembers as page 
   }
 }, 60000);
 
-it("withholds a signed chosen submission if the quote expires in the transport queue",async()=>{
+it("replaces a Submit at its displayed expiry and accepts only the new id once", async () => {
+  const { wallet, id, task, sandbox } = await setup();
+  await completedRoom(id, task);
+  const old = await wallet.quoteWork(id, task, "submit");
+  world!.clock.now = old.expiresAt;
+  expect(wallet.pendingWork()).toEqual([]);
+  const next = await wallet.quoteWork(id, task, "submit");
+  expect(next.id).not.toBe(old.id);
+  await expect(wallet.decideWork(old.id, true)).rejects.toThrow(/expired/);
+  expect(sandbox.deliveries.size).toBe(0);
+  expect(await wallet.decideWork(next.id, true)).toEqual({ approved: true });
+  await expect(wallet.decideWork(next.id, true)).rejects.toThrow(/expired/);
+  expect(sandbox.deliveries.size).toBe(1);
+}, 30_000);
+
+it.each(["monotonic", "displayed"])("withholds a signed chosen submission if the %s quote expires in the transport queue",async clock=>{
   let hold=false, dispatched=false, queued=false;
   const {wallet,id,task,sandbox}=await setup(undefined,undefined,undefined,{
     transport:base=>({...base,async sendAndConfirm(tx,guard){
-      if(hold){queued=true;sleep.ms+=301000;guard?.();dispatched=true;}
+      if(hold){
+        queued=true;
+        if (clock === "monotonic") sleep.ms += 301000;
+        else world!.clock.now += 301000;
+        guard?.();
+        dispatched=true;
+      }
       return base.sendAndConfirm(tx,guard);
     }})
   });

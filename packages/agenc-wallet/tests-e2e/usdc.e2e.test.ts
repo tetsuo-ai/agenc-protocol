@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { getCompiledTransactionMessageDecoder, getAddressEncoder, lamports, type Address } from "@solana/kit";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  getCompiledTransactionMessageDecoder, getAddressEncoder, getSignatureFromTransaction, lamports, some,
+  SolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, type Address,
+} from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
   AgencError, failedTokenPayment, toAgencError, facade,
@@ -7,6 +12,7 @@ import {
   findClaimPda,
   findTaskJobSpecPda,
   getRewardMintEncoder,
+  getServiceListingDecoder, getServiceListingEncoder,
   getTokenLedgerEncoder,
   getTaskJobSpecDecoder,
   getTaskClaimDecoder,
@@ -15,11 +21,14 @@ import {
   values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
 import { transactionAccounts } from "../src/work-simulation.js";
+import { restoreBackup } from "../src/backup.js";
 import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { WalletError } from "../src/errors.js";
 import { PollPolicy } from "../src/poll-policy.js";
+import { RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
 import { exactAmount, parseUsdc, formatMoney } from "../src/client/format.js";
 import { onlyPlainTransfers } from "../src/revision.js";
 import type { TransferRequest } from "../src/client/money-operations.js";
@@ -1173,9 +1182,321 @@ it("constructs token listing and edited price instructions without creating paye
   expect(instructions).toHaveLength(2);
 });
 
+async function approveUsdcHire() {
+  const { wallet, listing, sandbox } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  const raw = sandbox.market.svm.getAccount(listing);
+  if (!raw.exists) throw new Error("No listing");
+  const bytes = getServiceListingEncoder().encode({
+    ...getServiceListingDecoder().decode(raw.data),
+    price: 1000001n,
+    priceMint: some(USDC),
+  });
+  sandbox.market.svm.setAccount({ ...raw, data: Uint8Array.from(bytes), space: BigInt(bytes.length) });
+  const { approval } = await wallet.hire(
+    {
+      agentId: buyer.id,
+      listing,
+      idempotencyKey: "coast-poem",
+      request: "Write a short poem about the coast.",
+      expectedMint: USDC,
+      expectedPriceLamports: "1000001",
+    },
+    true,
+  );
+  return wallet.decideApproval(approval!.id, true);
+}
+
+function refused() {
+  return new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, {
+    statusCode: 429, message: "Too Many Requests", headers: new Headers(),
+  });
+}
+
+function networkError(cause: unknown) {
+  return new WalletError("NETWORK", "The network could not be reached. Try again in a moment.", { cause });
+}
+
+it.skipIf(!programPath)("retries a USDC hire as the RPC pause ends, while background passes still wait", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    const polls = new PollPolicy();
+    polls.set({ walletTickSeconds: 900, visible: false, backgroundPolling: false });
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, onRefusal: ms => polls.noteRefusal(ms) });
+    let attempts = 0, payments = 0;
+    world = await startWorld({
+      programPath: programPath!, config: { polls, now: () => Date.now() },
+      chain: base => ({
+        ...base,
+        get rpcPaused() { return limit.paused; },
+        async quoteFee() {
+          attempts++;
+          return limit.run(async () => {
+            if (attempts === 1) throw refused();
+            return base.transferFeeLamports;
+          }).catch(cause => { throw networkError(cause); });
+        },
+      }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts.includes(USDC)) payments++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    const owner = await seed();
+    const { wallet, sandbox } = world;
+    const job = await approveUsdcHire();
+    expect(job.status).toBe("starting");
+    expect(limit.paused).toBe(true);
+    wallet.start();
+    await wallet.tick();
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(attempts).toBe(1);
+    expect(payments).toBe(0);
+    expect(await balance(owner)).toBe(10_000_000n);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(polls.backingOff()).toBe(true);
+    expect(await wallet.getJob(job.id, true)).toMatchObject({ status: "waiting", task: job.task });
+    await wallet.tick();
+    expect(attempts).toBe(2);
+    expect(payments).toBe(1);
+    expect(await wallet.listJobs({ role: "buying" }, true)).toHaveLength(1);
+    expect(await readTask(sandbox.chain, job.task as Address)).toMatchObject({ creator: owner, rewardAmount: 1_000_001n });
+    expect(await balance(owner)).toBe(8_999_999n);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.skipIf(!programPath)("keeps a restored USDC hire funded through an RPC pause after eight refusals", async () => {
+  let attempts = 0, paused = false;
+  world = await startWorld({ programPath: programPath!, chain: base => ({
+    ...base, network: "localnet",
+    get rpcPaused() { return paused; },
+    async quoteFee() {
+      if (++attempts <= 8) throw networkError(refused());
+      return base.transferFeeLamports;
+    },
+  }) });
+  const owner = await seed();
+  const { wallet, clock } = world;
+  const job = await approveUsdcHire();
+  for (let i = 1; i < 8; i++) {
+    clock.now += 15_000;
+    await wallet.tick();
+  }
+  expect(attempts).toBe(8);
+  const saved = join(world.dataDir, "hire.agencbackup");
+  const password = "local hire backup";
+  await wallet.exportBackup(password, saved);
+  clock.now += 15_000;
+  await wallet.tick();
+  expect(attempts).toBe(9);
+  expect(await balance(owner)).toBe(8_999_999n);
+  await wallet.close();
+
+  const dataDir = join(world.dataDir, "restored");
+  await restoreBackup({ dataDir, unlockSecret: world.secret, text: readFileSync(saved, "utf8"),
+    password, network: "localnet", now: clock.now });
+  world.wallet = await world.reopen({ dataDir });
+  // Opening the job adopts the funded task before the next housekeeping pass.
+  expect((await world.wallet.getJob(job.id, true)).statusText).not.toContain("Nothing was spent");
+  paused = true;
+  clock.now += 120_000;
+  await world.wallet.tick();
+  const current = await world.wallet.getJob(job.id, true);
+  expect(current).toMatchObject({ status: "waiting", task: job.task });
+  expect(current.statusText).not.toContain("Nothing was spent");
+  expect(attempts).toBe(9);
+  expect(await balance(owner)).toBe(8_999_999n);
+}, 120_000);
+
+it.skipIf(!programPath)("respects failure back-off when a USDC retry cannot read the trusted moderators", async () => {
+  let attempts = 0, reads = 0, task: string | null = null;
+  world = await startWorld({
+    programPath: programPath!, config: { now: () => Date.now() },
+    chain: base => ({
+      ...base,
+      async quoteFee() {
+        if (++attempts === 1) throw networkError(refused());
+        return base.transferFeeLamports;
+      },
+      async readAccountInfo(account) {
+        if (account === task) reads++;
+        return base.readAccountInfo(account);
+      },
+    }),
+  });
+  const owner = await seed();
+  const job = await approveUsdcHire();
+  task = job.task;
+  const attest = vi.spyOn(world.sandbox.services, "trustedModerators")
+    .mockRejectedValue(new WalletError("NETWORK", "The safety check is unavailable."));
+  vi.useFakeTimers();
+  try {
+    const { wallet } = world;
+    const start = Date.now();
+    wallet.start();
+    await wallet.tick(); // Join the initial pass.
+    // Retry at 5 s, then wait 60, 120, 240 and 300 s. Opening a starting job
+    // waits for its lock without running another funding step.
+    for (const seconds of [5, 65, 185, 425, 600]) {
+      await vi.advanceTimersByTimeAsync(start + seconds * 1_000 - Date.now());
+      expect((await wallet.getJob(job.id, true)).status).toBe("starting");
+    }
+    expect(attest).toHaveBeenCalledTimes(4);
+    expect(reads).toBe(4);
+    expect(attempts).toBe(1);
+    expect(await balance(owner)).toBe(10_000_000n);
+  } finally {
+    vi.useRealTimers();
+    attest.mockRestore();
+  }
+});
+
+it.skipIf(!programPath)("bounds a USDC hire through consecutive RPC pauses without sending into the pause", async () => {
+  let attempts = 0;
+  world = await startWorld({ programPath: programPath!, chain: base => ({
+    ...base,
+    get rpcPaused() { return attempts > 0; },
+    async quoteFee() { attempts++; throw networkError(refused()); },
+  }) });
+  const owner = await seed();
+  const { wallet, clock } = world;
+  const job = await approveUsdcHire();
+  for (let i = 0; i < 8; i++) {
+    clock.now += 119_999;
+    await wallet.tick();
+    expect((await wallet.getJob(job.id, true)).status).toBe("starting");
+    clock.now++;
+    await wallet.tick();
+  }
+  expect(attempts).toBe(1);
+  expect(await wallet.getJob(job.id, true)).toMatchObject({
+    status: "failed", statusText: "The order did not reach the marketplace. Nothing was spent.",
+  });
+  expect(await balance(owner)).toBe(10_000_000n);
+});
+
+it.skipIf(!programPath).each(["order", "request"])("ends a repeatedly refused USDC %s after eight retries", async what => {
+  let attempts = 0;
+  world = await startWorld({ programPath: programPath!, chain: base => ({
+    ...base, async quoteFee() { attempts++; throw networkError(refused()); },
+  }) });
+  const { wallet, clock, sandbox } = world;
+  const owner = await seed();
+  const before = await world.balance(owner);
+  const job = what === "order" ? await approveUsdcHire() : await approvedPost(wallet, input);
+  await wallet.tick();
+  expect(attempts).toBe(1);
+  for (let i = 0; i < 10; i++) {
+    clock.now += 15_000;
+    await wallet.tick();
+  }
+  expect(attempts).toBe(9);
+  expect(await wallet.getJob(job.id, true)).toMatchObject({
+    status: "failed", statusText: `The ${what} did not reach the marketplace. Nothing was spent.`,
+  });
+  expect(await readTask(sandbox.chain, job.task as Address)).toBeNull();
+  expect(await balance(owner)).toBe(10_000_000n);
+  expect(await world.balance(owner)).toBe(before);
+});
+
+it.skipIf(!programPath)("waits for a wrapped RPC pause and a successful task read before retrying a USDC hire", async () => {
+  let attempts = 0, blockRead: string | null = null, blocked = 0;
+  const log: string[] = [];
+  world = await startWorld({ programPath: programPath!, config: { log: line => log.push(line) }, chain: base => ({
+    ...base,
+    async quoteFee() {
+      if (++attempts === 1) throw networkError(new RpcBusyError(world.clock.now + 30_000));
+      if (attempts === 2) throw networkError(Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" }));
+      return base.transferFeeLamports;
+    },
+    async readAccountInfo(account) {
+      if (blockRead === account) {
+        blocked++;
+        throw new WalletError("NETWORK", `Could not read ${account} at https://rpc.invalid/?private=test`, { cause: refused() });
+      }
+      return base.readAccountInfo(account);
+    },
+  }) });
+  const owner = await seed();
+  const { wallet, clock } = world;
+  const job = await approveUsdcHire();
+  clock.now += 29_999;
+  await wallet.tick();
+  expect(attempts).toBe(1);
+  blockRead = job.task;
+  clock.now++;
+  await wallet.tick();
+  expect(blocked).toBe(1);
+  expect(attempts).toBe(1);
+  blockRead = null;
+  clock.now += 15_000;
+  await wallet.tick();
+  expect(attempts).toBe(2);
+  clock.now += 15_000;
+  await wallet.tick();
+  expect(attempts).toBe(3);
+  expect((await wallet.getJob(job.id, true)).status).toBe("waiting");
+  expect(await balance(owner)).toBe(8_999_999n);
+  expect(log.filter(line => line.startsWith(`job ${job.id} `))).toEqual(
+    [1, 2, 3].map(n => `job ${job.id} send refused before signing (WalletError). Retry ${n} of 8.`),
+  );
+});
+
+it.skipIf(!programPath).each([false, true])("never resends after a signed USDC hire loses its reply (landed=%s)", async landed => {
+  let sends = 0, blind = false, signature = "";
+  world = await startWorld({
+    programPath: programPath!,
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (!getCompiledTransactionMessageDecoder().decode(tx.messageBytes).staticAccounts.includes(USDC))
+        return base.sendAndConfirm(tx, guard);
+      sends++;
+      signature = getSignatureFromTransaction(tx);
+      if (landed) await base.sendAndConfirm(tx, guard);
+      blind = true;
+      throw networkError(refused());
+    } }),
+    chain: base => ({
+      ...base,
+      clientFor(signer, options) {
+        const client = base.clientFor(signer, options);
+        return { ...client, async send(...args) {
+          try { return await client.send(...args); }
+          catch (error) {
+            // Even an adapter that loses the SDK's signature cannot turn a signed send into a refusal.
+            if (!landed) throw new AgencError("No reply", { cause: networkError(refused()) });
+            throw error;
+          }
+        } };
+      },
+      async readAccountInfo(account) {
+        if (blind) throw networkError(refused());
+        return base.readAccountInfo(account);
+      },
+    }),
+  });
+  const owner = await seed();
+  const job = await approveUsdcHire();
+  expect(job.status).toBe("starting");
+  expect(signature).not.toBe("");
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  blind = false;
+  world.clock.now += 15_000;
+  await world.wallet.tick();
+  world.clock.now += 151_000;
+  await world.wallet.tick();
+  const current = await world.wallet.getJob(job.id, true);
+  expect(sends).toBe(1);
+  expect((await world.wallet.callOutcome(job.agentId, "hire", "coast-poem")).receipt?.signatures.hire).toBe(signature);
+  expect(current.task).toBe(job.task);
+  expect(current.status).toBe(landed ? "waiting" : "failed");
+  if (!landed) expect(current.statusText).toBe("The task could not be confirmed. Check its address and balances before retrying. A SOL fee may apply.");
+  expect(await balance(owner)).toBe(landed ? 8_999_999n : 10_000_000n);
+});
+
 it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", async () => {
-  const { getServiceListingDecoder, getServiceListingEncoder } = await import("@tetsuo-ai/marketplace-sdk");
-  const { getCompiledTransactionMessageDecoder, some } = await import("@solana/kit");
   let keys: readonly (Address | undefined)[] = [];
   world = await startWorld({
     transport: (base) => ({
@@ -1193,27 +1514,7 @@ it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", asy
     }),
   });
   const owner = await seed();
-  const { wallet, listing, sandbox } = world;
-  const buyer = await wallet.createAgent("Buyer");
-  const raw = sandbox.market.svm.getAccount(listing);
-  if (!raw.exists) throw new Error("No listing");
-  const bytes = getServiceListingEncoder().encode({
-    ...getServiceListingDecoder().decode(raw.data),
-    price: 1000001n,
-    priceMint: some(USDC),
-  });
-  sandbox.market.svm.setAccount({ ...raw, data: Uint8Array.from(bytes), space: BigInt(bytes.length) });
-  const { approval } = await wallet.hire(
-    {
-      agentId: buyer.id,
-      listing,
-      request: "Write a short poem about the coast.",
-      expectedMint: USDC,
-      expectedPriceLamports: "1000001",
-    },
-    true,
-  );
-  await wallet.decideApproval(approval!.id, true).catch(() => null);
+  await approveUsdcHire().catch(() => null);
   expect(keys.length).toBeGreaterThan(16);
   const { book, vault } = await tokenFunds(keys[0]!);
   expect(keys.slice(-7, -1)).toEqual([(await allowlist())[0], book, USDC, await ata(owner), vault, SPL]);

@@ -260,7 +260,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the shared reads.");
       return wallet.setShared(object(p ?? {})) ?? { enabled: false, baseUrl: "" };
     },
-    "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
+    "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task, p.resultWatch === true),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
     "work.pending": () => wallet.readPendingWork(),
     "work.decide": (p) => wallet.decideWork(text(p.id, "quote"), p.approve === true),
@@ -630,6 +630,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
         inFlight += 1;
         const method = request.method as WalletMethod;
         void (async () => {
+          let watching = false;
           try {
             if (activeSession.connection) {
               const current = grants!.scope(activeSession.connection.id);
@@ -639,6 +640,13 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               }
             }
             const params = object(request.params ?? {});
+            watching = activeSession.role === "owner" && params.workWatch === true &&
+              (method === "overview" || method === "work.pending" || method === "work.list" || method === "work.quote");
+            const retryAt = watching ? options.wallet.workWatchRetryAt() : undefined;
+            if (retryAt !== undefined) {
+              respond({ id: request.id, ok: false, error: { code: "BUSY", message: "The connection is paused.", retryAt } });
+              return;
+            }
             const handler = table[method] as (
               params: unknown,
               session: Session,
@@ -648,7 +656,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
             // buyer decision or worker step says why. Never an error's own words, which can carry a credential.
             if (!(error instanceof WalletError) || error.cause !== undefined) log(`${method}: ${describeSendFailure(error)}`);
-            respond({ id: request.id, ok: false, error: toWalletErrorShape(error) });
+            const retryAt = watching ? options.wallet.workWatchRetryAt(error) : undefined;
+            respond({ id: request.id, ok: false, error: { ...toWalletErrorShape(error), ...(retryAt && { retryAt }) } });
           } finally {
             inFlight -= 1;
           }

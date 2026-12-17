@@ -48,7 +48,7 @@ function setup(over: Partial<Record<keyof ScanStand, boolean>> = {}) {
   const clock = { now: 1_000_000 };
   const scan = new SharedScan({ reader: chain.reader, now: () => clock.now });
   const fallback = { getProgramAccounts: async () => { chain.calls.push("fallback"); return []; } } as never;
-  const source = (s = stand(over)) => scan.sourceFor(s, fallback) as unknown as Parameters<typeof sweep>[0];
+  const source = (s = stand(over), pickup = false) => scan.sourceFor(s, fallback, pickup) as unknown as Parameters<typeof sweep>[0];
   return { chain, clock, source };
 }
 
@@ -186,6 +186,24 @@ describe("the shared scan", () => {
     const [a, b] = await Promise.all([sweep(one), sweep(two)]);
     expect(a).toEqual(b);
     expect(chain.calls.filter(call => call === "rows:open")).toHaveLength(1);
+  });
+
+  it("reads a hire past an overlapping sweep once, then shares again", async () => {
+    const { chain, source } = setup();
+    const other = source();
+    await other.getProgramAccounts({ filters: task(TaskStatus.Open) });
+    chain.state.open.push("new");
+    chain.state.pins.push("new");
+    const seller = source(stand({ urgent: true }), true);
+    chain.calls.length = 0;
+    expect(await sweep(seller)).toMatchObject({ open: ["a", "b", "new"], pinned: ["a", "new"] });
+    expect(chain.calls).toEqual(["rows:open", "rows:inProgress", "rows:pending", "rows:pins"]);
+    // The overlap still owns its original Open snapshot.
+    expect((await sweep(other)).open).toEqual(["a", "b"]);
+    await sweep(other);
+    chain.calls.length = 0;
+    expect((await sweep(seller)).open).toEqual(["a", "b", "new"]);
+    expect(chain.calls).toEqual(["keys:open", "keys:pins"]);
   });
 
   it("a failed read is asked again, not kept", async () => {

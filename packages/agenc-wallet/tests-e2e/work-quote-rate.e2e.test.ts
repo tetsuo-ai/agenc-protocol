@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
@@ -46,6 +46,21 @@ async function setup(roomDelayMs = 0) {
 const journal = (id: string) => path.join(world!.dataDir, "earn", id);
 
 describe("a work quote's yes after something that moves no lamports", () => {
+  it("looks for room output without pricing a release on each wait", async () => {
+    const { wallet, id, task } = await setup(1500);
+    await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+    await eventually(async () => (await wallet.openWork(id)).held?.canRelease);
+    const simulate = vi.spyOn(world!.sandbox.chain, "simulateWork");
+    const watch = () => wallet.openWork(id, 0, undefined, true);
+    expect((await watch()).held).toBeNull();
+    expect((await watch()).held).toBeNull();
+    expect(simulate).not.toHaveBeenCalled();
+    expect((await wallet.openWork(id)).held?.canRelease).toBe(true);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    await eventually(async () => (await watch()).held?.canSubmit);
+    expect(simulate.mock.calls.length).toBeGreaterThan(1);
+  }, 30000);
+
   it("takes the job when only the price changed", async () => {
     const { wallet, id, task, price } = await setup();
     const take = await wallet.quoteWork(id, task, "claim");

@@ -163,7 +163,7 @@ export class SharedScan {
   }
 
   /** The source one agent's watcher reads through. Anything but a sweep read goes to `fallback`. */
-  sourceFor(stand: ScanStand, fallback: ProgramAccountsSource): ProgramAccountsSource {
+  sourceFor(stand: ScanStand, fallback: ProgramAccountsSource, pickup = false): ProgramAccountsSource {
     const direct = resolveProgramAccountsTransport(fallback);
     // An empty sweep tells the watcher to forget every job. An interrupted sweep keeps the last snapshot
     // and uses the watcher's existing retry backoff. Claims and settlements use the direct source.
@@ -175,6 +175,15 @@ export class SharedScan {
         const kind = classifyScan(filters);
         if (kind === null) return direct.getProgramAccounts({ filters: filters as never });
         check();
+        // A listing advanced on chain. An overlapping sweep or the index may still predate
+        // the hire. Read this watcher's first sweep directly, then resume sharing.
+        if (pickup) {
+          this.#onCall?.({ kind: "rows", what: kind });
+          const rows = await this.#reader.rows(filters);
+          check();
+          if (kind === "pins") pickup = false;
+          return rows;
+        }
         // The sweep begins with the Open read; the others follow the same decision.
         const epoch = kind === "open" ? await this.#begin(stand) : this.#epoch ?? (await this.#begin(stand));
         check();

@@ -350,6 +350,9 @@ export const DEFAULT_EARN_IDLE_POLL_INTERVAL_MS = 5 * 60_000;
 interface Running {
   fileTransport?: boolean;
   capabilityRevision?: number;
+  hires?: Map<Address, bigint>;
+  pickupPending?: boolean;
+  wakeForHire?: () => void;
   dispatch?: WorkerDispatch | null;
   read?: WorkerDispatch | undefined;
   recoveryOnly: boolean;
@@ -550,6 +553,18 @@ export class EarnHost {
     if (running) running.capabilityRevision = (running.capabilityRevision ?? 0) + 1;
   }
 
+  /** One wake per new hire, even if a close and a hire left openJobs unchanged. */
+  observeHires(agentId: string, listing: Address, account: { openJobs: number; totalHires: bigint }): void {
+    const entry = this.#running.get(agentId);
+    if (!entry || !this.canTakeJobs(agentId)) return;
+    const hires = entry.hires ??= new Map();
+    if (account.totalHires <= (hires.get(listing) ?? 0n)) return;
+    hires.set(listing, account.totalHires);
+    if (account.openJobs === 0) return;
+    entry.pickupPending = true;
+    entry.wakeForHire?.();
+  }
+
   state(agentId: string): { state: EarnState; lastError: string | null } {
     const running = this.#running.get(agentId);
     return running === undefined
@@ -580,7 +595,10 @@ export class EarnHost {
 
   /** Include a claim awaiting upload/submission recovery, even after its loop ends. */
   hasUnfinishedJob(agentId: string): boolean {
-    if (this.#running.get(agentId)?.state === "working") return true;
+    return this.#running.get(agentId)?.state === "working" || this.#hasUnreleasedClaim(agentId);
+  }
+
+  #hasUnreleasedClaim(agentId: string): boolean {
     try {
       const state = loadState(this.stateDir(agentId));
       return state.openClaim !== null || state.failedJobs.some((job) => !job.claimReleased);
@@ -1497,6 +1515,9 @@ export class EarnHost {
     }
 
     const refreshMs = this.#options.serviceRefreshMs ?? DEFAULT_SERVICE_REFRESH_MS;
+    // "working" can last until payment. Once submission has cleared the claim journal,
+    // another slot can be served without waiting for the buyer's review.
+    const pickupDue = () => entry.pickupPending && !this.#options.discoveryHeld?.() && !this.#hasUnreleasedClaim(agent.agentId);
     while (!signal.aborted) {
       // One run of the stock watcher. It ends when earning stops, or early
       // when an agent that offers a service is due a fresh look at what is
@@ -1510,9 +1531,14 @@ export class EarnHost {
       const tokenCap = limits.mintCaps[USDC]!;
       const choosing = agent.chooseOpenJobs?.();
       if (agent.currentCapabilities) ctx.config.capabilities = await agent.currentCapabilities();
+      const pickup = pickupDue();
+      if (pickup) entry.pickupPending = false;
+      entry.wakeForHire = () => { if (pickupDue()) run.abort(); };
       let wasLooking = this.#options.looking?.() ?? true;
       const refresh = setInterval(
         () => {
+          // A hold or an unfinished claim can defer the wake. Keep the same worker lane.
+          entry.wakeForHire?.();
           // Somebody looks now who did not: sweep at once, not after the idle wait the watcher is in.
           const looking = this.#options.looking?.() ?? true;
           const nowLooking = looking && !wasLooking;
@@ -1537,6 +1563,7 @@ export class EarnHost {
       const { mintCaps: _initialLimits, ...baseConfig } = { ...ctx.config, ...limits };
       const runCtx: WorkerContext = {
         ...ctx,
+        ...(pickup && { watchGpa: this.#scanFor(agent, true) }),
         config: {
           ...baseConfig,
           ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions),
@@ -1574,6 +1601,7 @@ export class EarnHost {
         });
         if (!signal.aborted) setState("starting");
       } finally {
+        delete entry.wakeForHire;
         clearInterval(refresh);
         signal.removeEventListener("abort", endRun);
       }
@@ -1662,7 +1690,7 @@ export class EarnHost {
   #sharedScan: SharedScan | null = null;
 
   /** The agent's watcher reads open jobs through the one scan every agent shares (earn-scan.ts). */
-  #scanFor(agent: EarnAgent): ProgramAccountsSource {
+  #scanFor(agent: EarnAgent, pickup = false): ProgramAccountsSource {
     // A chain without program-account reads (a stand-in) is read as it is.
     if (typeof (this.#chain.gpa as { getProgramAccounts?: unknown } | undefined)?.getProgramAccounts !== "function") return this.#chain.gpa;
     this.#sharedScan ??= new SharedScan({
@@ -1675,7 +1703,7 @@ export class EarnHost {
       held: () => this.#options.discoveryHeld?.() ?? false,
       automatic: () => agent.chooseOpenJobs?.() !== true,
       urgent: () => this.#serves(agent.agentId) || this.ownJobsOnly || this.hasUnfinishedJob(agent.agentId),
-    }, this.#chain.gpa);
+    }, this.#chain.gpa, pickup);
   }
 
   /** How the worker reaches the chain as this agent. */

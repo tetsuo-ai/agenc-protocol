@@ -372,7 +372,8 @@ it.each(["foreground", "background", "missing", "unknown"] as const)(
     } finally {
       await rpc.close();
     }
-  }, 20_000,
+  // The unmodified CLI now paces this loopback RPC at 8/s, including all fault cases.
+  }, 35_000,
 );
 
 it.each(["configured", "missing"] as const)("runs the owner's USDC hire through %s startup and the wallet journal",
@@ -391,6 +392,7 @@ it.each(["configured", "missing"] as const)("runs the owner's USDC hire through 
         checkOwnerPackets(fixture, rpc);
         const trace = await checkWire(payment, rpc, account, { ...reviewed, claimGeneration: "1" }, signature);
         await checkPayout(payment, chain, signature, trace.fee, reviewed);
+        console.log("Owner hire RPC requests", rpc.requests);
         if (process.env.AGENC_USDC_CU) console.log("OWNER", mode, JSON.stringify({
           ...trace, guards: 3, memo: true, journal: true, receipt: "paid",
           workerUnitsPaid: Number(await fixture.balance(fixture.worker.address) - 10_000_000n),
@@ -401,5 +403,6 @@ it.each(["configured", "missing"] as const)("runs the owner's USDC hire through 
     } finally {
       await rpc.close();
     }
-  }, 30_000,
+  // The configured case also rechecks changed terms and reopens the journal.
+  }, 75_000,
 );
