@@ -48,7 +48,7 @@ import {
   isTaskJobSpecPinned,
   isTaskStateDirectlyClaimable,
   listDirectClaimableTasks,
-  listPinnedJobSpecTasks,
+  listPinnedJobSpecHashes,
   type ProgramAccountsSource,
 } from "../queries/index.js";
 
@@ -98,6 +98,7 @@ export type ClaimableTask = {
   rewardMint: Address | null;
   /** Which read path first surfaced this task. */
   source: "event" | "catch-up";
+  jobSpecHash?: string;
   /**
    * The fully-decoded current on-chain {@link Task} account.
    */
@@ -133,6 +134,9 @@ export type ClaimableTask = {
  * rejected synchronously instead of silently dropping every event.
  */
 export type WatchClaimableTasksOptions = {
+  /** A local executor change reopens the current snapshot. False parks delivery before deduplication. */
+  candidateEpoch?: () => string | false;
+  onCandidateSnapshot?: (open:ReadonlySet<Address>, pins:ReadonlyMap<Address,string>)=>void;
   /** Live event source (kit `RpcSubscriptions` or a structural double). */
   rpcSubscriptions?: MarketplaceEventsRpcSubscriptions | null;
   /**
@@ -356,7 +360,7 @@ function dedupeKey(
 class BoundedSeenSet {
   readonly #keys = new Map<
     Address,
-    { key: string; generation: bigint; lastObservedSweep: number }
+    { key: string; generation: bigint; lastObservedSweep: number; hash?:string }
   >();
   readonly #max: number;
   constructor(max: number) {
@@ -374,6 +378,7 @@ class BoundedSeenSet {
     generation: bigint,
     isZeroWorkerOpen: boolean,
     observedSweep: number,
+    hash?:string,
   ): boolean {
     const prior = this.#keys.get(task);
     // A delayed TaskCreated event (generation 0) or stale RPC snapshot must not
@@ -385,6 +390,8 @@ class BoundedSeenSet {
       );
       return false;
     }
+    const changedHash = !!(hash && prior?.hash && prior.hash !== hash);
+    const observedHash = hash ?? prior?.hash;
     if (prior !== undefined && generation > 0n) {
       const provesHiddenReopen =
         isZeroWorkerOpen && generation > prior.generation;
@@ -395,11 +402,13 @@ class BoundedSeenSet {
       this.#keys.set(task, {
         key,
         generation,
+        ...(observedHash && {hash:observedHash}),
         lastObservedSweep: Math.max(prior.lastObservedSweep, observedSweep),
       });
-      return provesHiddenReopen;
+      return provesHiddenReopen || changedHash;
     }
-    if (prior?.key === key) {
+    if (prior?.key === key && !changedHash) {
+      if (hash) prior.hash = hash;
       prior.lastObservedSweep = Math.max(
         prior.lastObservedSweep,
         observedSweep,
@@ -407,7 +416,7 @@ class BoundedSeenSet {
       return false;
     }
     if (prior === undefined && this.#keys.size >= this.#max) return false;
-    this.#keys.set(task, { key, generation, lastObservedSweep: observedSweep });
+    this.#keys.set(task, { key, generation, lastObservedSweep: observedSweep,...(observedHash && {hash:observedHash}) });
     return true;
   }
   /** Forget tasks absent from a complete successful candidate sweep. */
@@ -644,7 +653,8 @@ export function watchClaimableTasks(
   // bounded so a long-running watch cannot grow memory without limit. A task
   // stays at-most-once while continuously candidate-eligible; an observed absence or a
   // later generation in the Open+zero-workers shape permits re-delivery.
-  const seen = new BoundedSeenSet(maxSeen);
+  let seen = new BoundedSeenSet(maxSeen);
+  let deliveryEpoch: string | false | undefined;
   let successfulSweep = 0;
 
   // Async-iterable plumbing: a queue the generator drains, woken by each
@@ -750,6 +760,15 @@ export function watchClaimableTasks(
     await raceWithAbort(deliveryChain, controller.signal);
   };
 
+  const candidateEpoch = () => {
+    const epoch = options.candidateEpoch?.();
+    if (epoch !== deliveryEpoch) {
+      seen = new BoundedSeenSet(maxSeen);
+      deliveryEpoch = epoch;
+    }
+    return epoch;
+  };
+
   const admit = (
     task: ClaimableTask,
     marker: {
@@ -759,7 +778,9 @@ export function watchClaimableTasks(
       isZeroWorkerOpen: boolean;
     },
     observedSweep: number,
+    epoch = candidateEpoch(),
   ): boolean => {
+    if (epoch === false) return false;
     const key = dedupeKey(
       task.task,
       marker.currentWorkers,
@@ -771,7 +792,7 @@ export function watchClaimableTasks(
       key,
       marker.claimGeneration,
       marker.isZeroWorkerOpen,
-      observedSweep,
+      observedSweep,task.jobSpecHash,
     );
   };
 
@@ -936,7 +957,7 @@ export function watchClaimableTasks(
             );
             // Keep this second read in the same serialized, aggregate-timeout
             // operation. ProgramAccountsTransport has no reentrancy guarantee.
-            const pinnedTasks = await listPinnedJobSpecTasks(catchUpSource);
+            const pinnedTasks = await listPinnedJobSpecHashes(catchUpSource);
             return [taskStateCandidates, pinnedTasks] as const;
           }),
           controller.signal,
@@ -972,6 +993,7 @@ export function watchClaimableTasks(
               ? unwrapOption(account.rewardMint)
               : null,
             source: "catch-up",
+            jobSpecHash:pinned.get(address)!,
             account,
           };
           deliveries.push({
@@ -992,9 +1014,12 @@ export function watchClaimableTasks(
         // Release capacity only from a complete successful snapshot. Never
         // evict active entries within a sweep: that caused oversized backlogs
         // to be delivered again on every poll.
+        const epoch = candidateEpoch();
         seen.retainTasks(candidateAddresses, successfulSweep);
+        options.onCandidateSnapshot?.(candidateAddresses,pinned);
         let emitted = 0;
         for (const { claimable, marker } of deliveries) {
+          if (epoch === false) break;
           if (controller.signal.aborted) return;
           const account = claimable.account;
           if (
@@ -1007,7 +1032,7 @@ export function watchClaimableTasks(
           ) {
             continue;
           }
-          if (admit(claimable, marker, successfulSweep)) {
+          if (admit(claimable, marker, successfulSweep, epoch)) {
             emitted += 1;
             await deliver(claimable);
           }

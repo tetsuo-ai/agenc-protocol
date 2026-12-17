@@ -1,5 +1,5 @@
 import { findWorkerStatsPda } from "@tetsuo-ai/marketplace-sdk";
-import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { address, type Address, type TransactionSigner } from "@solana/kit";
@@ -74,7 +74,7 @@ function taskArgs(
     creator: CREATOR,
     requiredCapabilities: 1n,
     description: new Uint8Array(64).fill(2),
-    constraintHash: new Uint8Array(32),
+    constraintHash: Buffer.from("agenc-manual-validation-v2-seed!"),
     rewardAmount: REWARD,
     maxWorkers: 1,
     currentWorkers: status === TaskStatus.Open ? 0 : 1,
@@ -223,7 +223,12 @@ function context(
     client: client as unknown as MarketplaceClient,
     signer: { address: WALLET } as TransactionSigner,
     gpa: { getProgramAccounts: async () => [] } as ProgramAccountsTransport,
-    readAccount: async (account) => accounts.get(account) ?? null,
+    readAccount: async (account) => {
+      if (account === "SysvarC1ock11111111111111111111111111111111" && !accounts.has(account)) {
+        const clock=Buffer.alloc(40); clock.writeBigInt64LE(1_700_000_001n,32); return clock;
+      }
+      return accounts.get(account) ?? null;
+    },
     stateDir,
     log: (event) => events.push(event),
     // Every fresh-claim path is live-funded. Individual tests override these
@@ -248,7 +253,9 @@ const agent: WorkerAgent = {
 async function attemptFreshClaimWithHireSnapshot(
   snapshot: AccountSnapshot,
   readiness?: WorkerContext["checkExecutionReady"],
+  configure?: (ctx: WorkerContext) => void,
 ): Promise<{
+  ctx: WorkerContext;
   outcome: Awaited<ReturnType<typeof processCandidate>>;
   claimTaskWithJobSpec: ReturnType<typeof vi.fn>;
   fetchUri: ReturnType<typeof vi.fn>;
@@ -315,6 +322,7 @@ async function attemptFreshClaimWithHireSnapshot(
   ctx.fetchUri = fetchUri;
   ctx.getBalance = getBalance;
   ctx.getMinimumBalanceForRentExemption = getMinimumBalanceForRentExemption;
+  configure?.(ctx);
 
   const outcome = await processCandidate(ctx, agent, {
     task: TASK,
@@ -326,6 +334,7 @@ async function attemptFreshClaimWithHireSnapshot(
   });
   return {
     outcome,
+    ctx,
     claimTaskWithJobSpec,
     fetchUri,
     getBalance,
@@ -1241,7 +1250,7 @@ describe("transaction-boundary recovery", () => {
         options: { maxRetries?: number },
       ) => {
         expect(input.parentTask).toBe(PARENT);
-        expect(options).toEqual({ maxRetries: 0 });
+        expect(options).toEqual({ maxRetries: 0, assertAuthorized: expect.any(Function) });
         expect(loadState(stateDir).openClaim?.phase).toBe("claiming");
         accounts.set(TASK, taskData(TaskStatus.InProgress));
         accounts.set(claimPda, claimData(claimPda));
@@ -1257,7 +1266,7 @@ describe("transaction-boundary recovery", () => {
         options: { maxRetries?: number },
       ) => {
         const marker = loadState(stateDir).openClaim;
-        expect(options).toEqual({ maxRetries: 0 });
+        expect(options).toMatchObject({ maxRetries: 0, onSigned: expect.any(Function) });
         expect(marker?.phase).toBe("submitting");
         expect(marker?.claimTransactionSignature).toBe(
           "claim-ambiguous-signature",
@@ -1371,7 +1380,7 @@ describe("transaction-boundary recovery", () => {
       ]);
       const claimTaskWithJobSpec = vi.fn(
         async (_input: unknown, options: { maxRetries?: number }) => {
-          expect(options).toEqual({ maxRetries: 0 });
+          expect(options).toEqual({ maxRetries: 0, assertAuthorized: expect.any(Function) });
           throw fixture.error;
         },
       );
@@ -1756,9 +1765,9 @@ describe("transaction-boundary recovery", () => {
     expect(submitTaskResult).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["available", "exhausted", "unsupported"])("restores a revision with its reserved budget (%s)", async mode => {
+  it.each(["available", "exhausted", "unsupported", "attached", "claim counters"])("restores a revision with its reserved budget (%s)", async mode => {
     const budgeted = mode !== "available";
-    const file = Buffer.from("not a picture");
+    const file = Buffer.from(mode === "attached" ? "a,b\n1,2\n" : "not a picture");
     const fileHash = sha256Hex(file);
     const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-revision-"));
     const previousHash = new Uint8Array(32).fill(3);
@@ -1769,7 +1778,7 @@ describe("transaction-boundary recovery", () => {
       parentHash: null,
       role: "buyer",
       body: "Please add the missing recovery evidence.",
-      attachments: mode === "unsupported" ? [{ uri: "https://store.invalid/" + fileHash + "#image.png", hash: fileHash }] : [],
+      attachments: ["unsupported","attached"].includes(mode) ? [{ uri: "https://store.invalid/" + fileHash + (mode === "attached" ? "#review.csv" : "#image.png"), hash: fileHash }] : [],
       ts: 1_700_000_200,
     };
     const changesHash = (await taskThread.envelopeHash(changesEnvelope)).bytes;
@@ -1782,7 +1791,7 @@ describe("transaction-boundary recovery", () => {
       rewardAmount: REWARD.toString(),
       submittedAt: "2026-07-18T00:00:00.000Z",
       settled: false,
-      ...(budgeted ? { modelBudget: { totalCents: 50, remainingCents: 0, ...(mode === "unsupported" && { revisionRound: 0 }) } } : {}),
+      ...(budgeted ? { modelBudget: { totalCents: 50, remainingCents: 0, ...(["unsupported","attached","claim counters"].includes(mode) && { revisionRound: 0 }) } } : {}),
     });
     saveState(stateDir, state);
 
@@ -1835,7 +1844,7 @@ describe("transaction-boundary recovery", () => {
         input: { proofHash: Uint8Array },
         options: { maxRetries?: number },
       ) => {
-        expect(options).toEqual({ maxRetries: 0 });
+        expect(options).toMatchObject({ maxRetries: 0, onSigned: expect.any(Function) });
         submittedHashes.push(Buffer.from(input.proofHash).toString("hex"));
         return { signature: "revision-submit-signature" };
       },
@@ -1875,6 +1884,35 @@ describe("transaction-boundary recovery", () => {
     expect(threadGet).not.toHaveBeenCalled();
     expect(submitTaskResult).not.toHaveBeenCalled();
     ctx.reviewRoom = room;
+    if (mode === "attached" || mode === "claim counters") {
+      const fs=await import("node:fs");
+      const root=path.join(stateDir,"model-spend"),dir=path.join(root,WALLET+"-"+claimPda);
+      fs.mkdirSync(dir,{recursive:true});
+      const connected = mode === "attached" ? "claude-code" : "codex-plan";
+      fs.writeFileSync(path.join(dir,"admission"),JSON.stringify({executor:connected,budget:50}));
+      ctx.modelSpendDir=root; ctx.executorIdentity=()=>connected;
+      ctx.clusterTime=async()=>1_700_000_299;
+      if (mode === "claim counters") {
+        fs.writeFileSync(path.join(dir,"0"),"30");
+        fs.writeFileSync(path.join(dir,"0.counts"), JSON.stringify({tokens:600001,calls:2}));
+      }
+      ctx.checkExecutionReady=async requirements=>{
+        if (requirements.reviewFiles) throw Object.assign(new Error("Unsupported review files."),{name:"ExecutorCapabilityError"});
+        if (mode === "claim counters" && requirements.claimCounts?.().tokens === 600001)
+          throw Object.assign(new Error("The revision exceeds the token cap."),{name:"ExecutorBudgetError"});
+      };
+      ctx.reviewRoom={fileProblem:()=>null,execute:vi.fn(room.execute)};
+      ctx.readReviewArtifact=async hash=>hash===fileHash?file:Buffer.from(taskThread.canonicalEnvelopeJson(changesEnvelope));
+      const before=loadState(stateDir).openClaim!.modelBudget;
+      expect((await resumeOpenClaim(ctx,agent))?.status).toBe("held");
+      expect(fs.existsSync(path.join(dir,"1"))).toBe(false);
+      expect(loadState(stateDir).openClaim!.modelBudget).toEqual(before);
+      expect(ctx.reviewRoom.execute).not.toHaveBeenCalled();
+      const reads=threadGet.mock.calls.length;
+      expect((await resumeOpenClaim(ctx,agent))?.status).toBe("held");
+      expect(threadGet).toHaveBeenCalledTimes(reads);
+      return;
+    }
     if (mode === "unsupported") {
       const before = loadState(stateDir).openClaim!.modelBudget;
       expect(before?.remainingCents).toBeGreaterThan(0);
@@ -1998,8 +2036,8 @@ describe("transaction-boundary recovery", () => {
     retryable.openClaim!.submission!.lastBroadcastAt =
       "2000-01-01T00:00:00.000Z";
     saveState(stateDir, retryable);
-    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("submitted");
-    expect(submitTaskResult).toHaveBeenCalledTimes(2);
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
   });
 
   it("does not mistake an equal-hash Submitted account from the prior revision for the current round", async () => {
@@ -2958,12 +2996,32 @@ describe("upkeep that cannot read the chain", () => {
     const events: WorkerLogEvent[] = [];
     const ctx = context(stateDir, accounts, { submitTaskResult }, events);
     ctx.fetchUri = async () => body;
+    const read = ctx.readAccount;
     ctx.readAccount = async (account) => {
       if (account === givenUpClaim) throw new Error("rpc answered 503");
-      return accounts.get(account) ?? null;
+      return read(account);
     };
     return { stateDir, ctx, events, submitTaskResult };
   }
+
+  it("retains the room admission returned to the continuous worker", async () => {
+    const {ctx} = await workerWithUpkeepDown();
+    const stop = new AbortController();
+    const selected = () => { throw new Error("The selected room changed."); };
+    ctx.checkExecutionReady = async () => selected;
+    let changed = false;
+    ctx.onWorkerReady = (_dispatch, read) => {
+      if (read) void read(async live => {
+        try {
+          const guard = await live.checkExecutionReady!({task:TASK});
+          try { if (guard) guard(); } catch (e) { changed = (e as Error).message === "The selected room changed."; }
+        }
+        finally { stop.abort(); }
+      });
+    };
+    await runUp(ctx,{signal:stop.signal});
+    expect(changed).toBe(true);
+  });
 
   it("does not stop a tick: the rest of its work is done and the failure is logged", async () => {
     const { ctx, events, submitTaskResult } = await workerWithUpkeepDown();
@@ -2973,6 +3031,23 @@ describe("upkeep that cannot read the chain", () => {
     expect(events.find((event) => event.event === "upkeep.failed")).toMatchObject({
       reason: expect.stringMatching(/rpc answered 503/),
     });
+  });
+
+  it("keeps the wallet guard on the continuous worker lane", async () => {
+    const { ctx } = await workerWithUpkeepDown();
+    const stop = new AbortController();
+    const current = vi.fn(() => { throw new Error("selection changed"); });
+    ctx.checkExecutionReady = async () => current;
+    let result: Promise<void> | undefined;
+    ctx.onWorkerReady = lane => {
+      if (lane) result = lane(async running => {
+        const guard = await running.checkExecutionReady!({task:TASK});
+        expect(typeof guard).toBe("function");
+        expect(() => (guard as () => void)()).toThrow(/selection changed/);
+      }).finally(() => stop.abort());
+    };
+    await runUp(ctx, {signal:stop.signal});
+    await result;
   });
 
   it("does not stop a long run when the first upkeep fails", async () => {
@@ -3116,13 +3191,73 @@ function sellingListing(hash: Uint8Array): Uint8Array {
 
 describe("selling preflight", () => {
   it("never writes a claim or WAL when the host self-test fails", async () => {
-    const ready = vi.fn(async () => { throw new Error("KVM self-test failed"); });
+    const ready = vi.fn(async (_input: Parameters<NonNullable<WorkerContext["checkExecutionReady"]>>[0]) => { throw new Error("KVM self-test failed"); });
     const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() }, ready);
     expect(ready).toHaveBeenCalledOnce();
-    expect(ready.mock.calls[0]).toEqual([{ task: TASK }]);
+    expect(ready.mock.calls[0]?.[0]).toMatchObject({task:TASK,creator:CREATOR,privateInputs:false,listingMetadata:null,requiredCapabilities:1n});
     expect(result.outcome).toMatchObject({ status: "skipped", retryable: true, reason: "KVM self-test failed" });
     expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
     expect(result.getBalance).not.toHaveBeenCalled();
+    expect(loadState(result.stateDir).openClaim).toBeNull();
+  });
+
+  it("rechecks the verified admission after funding and before the claim journal", async () => {
+    const check = vi.fn(() => { throw new Error("The selected room changed."); });
+    const ready = vi.fn(async (_input: Parameters<NonNullable<WorkerContext["checkExecutionReady"]>>[0]) => check);
+    const result = await attemptFreshClaimWithHireSnapshot({ owner: PARENT, executable: false, data: new Uint8Array() }, ready);
+    expect(ready.mock.calls[0]?.[0]).toMatchObject({ creator: CREATOR, privateInputs: false });
+    expect(result.outcome.status).toBe("skipped");
+    expect(check).toHaveBeenCalled();
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(loadState(result.stateDir).openClaim).toBeNull();
+  });
+
+  it("remembers an incompatible candidate until its selected executor changes", async () => {
+    let generation = "one";
+    const ready = vi.fn(async () => { throw Object.assign(new Error("This room cannot receive private inputs."),{name:"ExecutorCapabilityError"}); });
+    const result = await attemptFreshClaimWithHireSnapshot({ owner:PARENT,executable:false,data:new Uint8Array() },ready,
+      ctx => { ctx.admissionGeneration = () => generation; });
+    const rec = {task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT};
+    await processCandidate(result.ctx, agent, rec);
+    expect(result.fetchUri).toHaveBeenCalledTimes(1);
+    generation = "two";
+    await processCandidate(result.ctx, agent, rec);
+    expect(result.fetchUri).toHaveBeenCalledTimes(2);
+  });
+
+  it("journals a signed but withheld one-shot claim across a later sweep", async () => {
+    let selected = true, signatures = 0;
+    const ready = async () => () => { if (!selected) throw new Error("selection changed"); };
+    const result = await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()}, ready,
+      ctx => {
+        ctx.client = {claimTaskWithJobSpec: async (_input: unknown, opts: {assertAuthorized: (stage:string, sig?:string)=>void}) => {
+          opts.assertAuthorized("sign");
+          signatures++;
+          selected = false;
+          try { opts.assertAuthorized("send", "stand-in-signature"); }
+          catch (cause) { throw new AgencError("withheld",{signature:"stand-in-signature",cause}); }
+        }} as unknown as MarketplaceClient;
+      });
+    selected = true;
+    const initial = loadState(result.stateDir);
+    initial.openClaim = null;
+    saveState(result.stateDir, initial);
+    await processCandidate({...result.ctx},agent,{task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,
+      requiredCapabilities:1n,parentTask:PARENT});
+    expect(signatures).toBe(1);
+  });
+
+  it("checks the first round after revisions before spending a deposit", async () => {
+    const ready = vi.fn(async ({firstRoundCents}: Parameters<NonNullable<WorkerContext["checkExecutionReady"]>>[0]) => {
+      if ((firstRoundCents ?? 0) < 78) throw new Error("The plan needs a larger first round.");
+    });
+    const result = await attemptFreshClaimWithHireSnapshot({owner:PARENT, executable:false, data:new Uint8Array()}, ready, ctx => {
+      ctx.reserveRevisionBudget = true;
+      ctx.modelBudgetForTask = async () => 80;
+    });
+    expect(ready.mock.calls[0]?.[0].firstRoundCents).toBeLessThan(78);
+    expect(result.outcome.status).toBe("skipped");
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
     expect(loadState(result.stateDir).openClaim).toBeNull();
   });
 
@@ -3172,7 +3307,10 @@ describe("durable whole-task model authorization", () => {
     ctx.modelBudgetForTask = price;
     const budgets: number[] = [];
     const totals: (number | undefined)[] = [];
-    ctx.executorForTask = async (_task, _address, reserved, _listing, _metadata, _request, _acceptance, total) => {
+    const expiries: (bigint | undefined)[] = [];
+    ctx.config.executor = [...ctx.config.executor, "{jobExpires}"];
+    ctx.executorForTask = async (_task, _address, reserved, _listing, _metadata, _request, _acceptance, total, expiry) => {
+      expiries.push(expiry);
       totals.push(total);
       // The host cannot begin until the reservation has reached durable storage.
       expect(loadState(stateDir).openClaim?.modelBudget).toEqual({ totalCents: 50, remainingCents: 0 });
@@ -3205,8 +3343,317 @@ describe("durable whole-task model authorization", () => {
     expect(budgets).toEqual(mode === "legacy" || mode === "exhausted" ? [] : [50]);
     // The run also hears the whole job's budget, which the seller's job view names (rt5 A 6).
     expect(totals).toEqual(mode === "legacy" || mode === "exhausted" ? [] : [50]);
+    expect(expiries).toEqual(mode === "legacy" || mode === "exhausted" ? [] : [4_000_000_000n]);
     expect(price).not.toHaveBeenCalled();
     expect(loadState(stateDir).openClaim).toBeNull();
     expect(loadState(stateDir).failedJobs).toHaveLength(1);
   });
+});
+
+describe("durable claim admission",()=>{
+  const candidate = {task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT};
+  it("keeps a confirmation after release and restoring pre-claim state",async()=>{
+    let signatures=0;
+    const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},async()=>()=>{},ctx=>{
+      ctx.modelSpendDir=path.join(ctx.stateDir,"outside-restore");
+      ctx.client={claimTaskWithJobSpec:async (_:unknown,o:{assertAuthorized:(s:string,v?:string)=>void})=>{
+        o.assertAuthorized("sign");signatures++;o.assertAuthorized("send","practice-signature");
+        return {signature:"practice-signature"};
+      }} as unknown as MarketplaceClient;
+    });
+    const initial=loadState(result.stateDir);
+    initial.openClaim=null; saveState(result.stateDir,initial);
+    await processCandidate(result.ctx,agent,candidate);
+    expect(signatures).toBe(1);
+  });
+  it("skips network prices and job reads while a fixed service cap cannot fund the room",async()=>{
+    let cap = 20;
+    const price = vi.fn(async()=>cap);
+    const result = await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+      async()=>{throw Object.assign(new Error("Insufficient allowance."),{name:"ExecutorBudgetError",minimumCents:78});},
+      ctx=>{ctx.modelBudgetForTask=price; ctx.modelBudgetCeiling=()=>cap;ctx.allowanceGeneration=()=>String(cap);});
+    const initial = price.mock.calls.length;
+    await processCandidate(result.ctx,agent,candidate);
+    expect(price).toHaveBeenCalledTimes(initial);
+    expect(result.fetchUri).toHaveBeenCalledTimes(1);
+    cap = 200;
+    await processCandidate(result.ctx,agent,candidate);
+    expect(result.fetchUri).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks a fixed model ceiling before the first price read",async()=>{
+    const price=vi.fn(async()=>1);
+    const check=vi.fn(async()=>{throw Object.assign(new Error("Insufficient allowance."),{name:"ExecutorBudgetError"});});
+    const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+      check,ctx=>{ctx.modelBudgetCeiling=()=>1;ctx.modelBudgetForTask=price;ctx.allowanceGeneration=()=>"one cent";});
+    await processCandidate(result.ctx,agent,candidate);
+    expect(check).toHaveBeenCalledOnce();
+    expect(price).not.toHaveBeenCalled();
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  });
+  it("retries an affordable Grok job after the local quote crosses six dollars",async()=>{
+    let cents=599;
+    const price=vi.fn(async()=>cents);
+    const ready=vi.fn(async(input:Parameters<NonNullable<WorkerContext["checkExecutionReady"]>>[0])=>{
+      if ((input.firstRoundCents ?? 0) < 600)
+        throw Object.assign(new Error("Grok needs six dollars."),{name:"ExecutorBudgetError"});
+      throw new Error("Practice check stops before signing.");
+    });
+    const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},ready,
+      ctx=>{ctx.modelBudgetForTask=price;ctx.allowanceGeneration=()=>String(cents);});
+    const read=vi.spyOn(result.ctx,"readAccount");
+    await processCandidate(result.ctx,agent,candidate);
+    expect(read).not.toHaveBeenCalled();
+    expect(price).toHaveBeenCalledOnce();
+    cents=601;
+    await processCandidate(result.ctx,agent,candidate);
+    expect(ready.mock.calls.map(([facts])=>facts.firstRoundCents)).toEqual([599,601]);
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  });
+  it("expires a price refusal with the rate even when no other job refreshes it",async()=>{
+    const price=vi.fn().mockResolvedValueOnce(599).mockResolvedValue(601);
+    const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()}, async()=>{
+      throw Object.assign(new Error("Price check."),{name:"ExecutorBudgetError"});
+    },ctx=>{ctx.modelBudgetForTask=price;ctx.allowanceGeneration=()=>"unchanged";ctx.quoteLifetimeMs=()=>0;});
+    await processCandidate(result.ctx,agent,candidate);
+    expect(price).toHaveBeenCalledTimes(2);
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  });
+  it("caches a fixed first-turn refusal until the allowance changes",async()=>{
+    let budget=1;
+    const price=vi.fn(async()=>budget);
+    const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+      async()=>{throw Object.assign(new Error("Insufficient allowance."),{name:"ExecutorBudgetError"});},
+      ctx=>{ctx.modelBudgetForTask=price;ctx.allowanceGeneration=()=>String(budget);});
+    const reads=vi.spyOn(result.ctx,"readAccount");
+    await processCandidate(result.ctx,agent,candidate);
+    expect(result.fetchUri).toHaveBeenCalledTimes(1);
+    expect(price).toHaveBeenCalledTimes(1);
+    expect(reads).not.toHaveBeenCalled();
+    budget=3;
+    await processCandidate(result.ctx,agent,candidate);
+    expect(result.fetchUri).toHaveBeenCalledTimes(2);
+  });
+});
+
+it("parks a locally expired ACP login before task and quote reads",async()=>{
+  let ready=false;
+  const price=vi.fn(async()=>1000);
+  const reads=vi.fn();
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+    async()=>{throw Error("stop before signing");},ctx=>{
+      ctx.localExecutorReady=()=>ready;
+      ctx.admissionGeneration=()=>ready?"new":"expired";
+      ctx.modelBudgetForTask=price;
+      const read=ctx.readAccount;
+      ctx.readAccount=async address=>{reads();return read(address);};
+    });
+  const candidate={task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT};
+  await processCandidate(result.ctx,agent,candidate);
+  expect(reads).not.toHaveBeenCalled();
+  expect(price).not.toHaveBeenCalled();
+  ready=true;
+  await processCandidate(result.ctx,agent,candidate);
+  expect(reads).toHaveBeenCalled();
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+});
+
+it("keeps the admitted ACP profile and login after a switch during confirmation",async()=>{
+  const admitted="acp:hermes:"+"a".repeat(64);
+  let selected=admitted;
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},async()=>()=>{},ctx=>{
+    ctx.modelSpendDir=path.join(ctx.stateDir,"canonical-claims");
+    ctx.modelBudgetForTask=async()=>1000;
+    ctx.executorIdentity=()=>selected;
+    ctx.client={claimTaskWithJobSpec:async (_input:unknown,opts:{assertAuthorized:(stage:string,signature?:string)=>void})=>{
+      opts.assertAuthorized("sign");opts.assertAuthorized("send","practice-confirmation");
+      selected="core";
+      return {signature:"practice-confirmation"};
+    }} as unknown as MarketplaceClient;
+  });
+  const [claim]=await findClaimPda({task:TASK,bidder:agent.agentPda});
+  const dir=path.join(result.ctx.modelSpendDir!,result.ctx.signer.address+"-"+claim);
+  expect(JSON.parse(readFileSync(path.join(dir,"admission"),"utf8"))).toEqual({executor:admitted,budget:1000});
+  const {requireClaimExecutor}=await import("../src/revision-budget.js");
+  expect(()=>requireClaimExecutor(dir,"core")).toThrow();
+  expect(()=>requireClaimExecutor(dir,"acp:hermes:"+"b".repeat(64))).toThrow();
+  expect(()=>requireClaimExecutor(dir,admitted)).not.toThrow();
+});
+
+it.each(["verified","different hash","connected"])("recovers a 0.1.16 private submission only with its signed saved output (%s)",async kind=>{
+  const fs=await import("node:fs");
+  const stateDir=mkdtempSync(path.join(tmpdir(),"private-upgrade-"));
+  const [claim]=await findClaimPda({task:TASK,bidder:WORKER}), hash="b".repeat(64);
+  const ledger=path.join(stateDir,"outside"), dir=path.join(ledger,WALLET+"-"+claim);
+  fs.mkdirSync(dir,{recursive:true});writeFileSync(path.join(dir,"0"),"");
+  const state=emptyState();state.openClaim={task:TASK,claimedAt:"2023-11-14T22:13:20.000Z",phase:"submitting",
+    submission:{resultUri:"agenc://result/sha256/"+hash,resultHashHex:hash,rewardAmount:String(REWARD),preparedAt:"2023-11-14T22:13:30.000Z"}};
+  saveState(stateDir,state);
+  const sent=vi.fn(), start=vi.fn();
+  const ctx=context(stateDir,new Map([[TASK,taskData(TaskStatus.InProgress)],[claim,claimData(claim)]]),{
+    submitTaskResult:async (_:unknown,opts:{assertAuthorized:()=>void})=>{opts.assertAuthorized(); sent();return {signature:"local-output"};}},[]);
+  ctx.executorIdentity=()=>kind==="connected"?"claude-code":"core";ctx.clusterTime=async()=>1700000015;ctx.modelSpendDir=ledger;
+  ctx.executorForTask=start;
+  ctx.roomWork={admit:vi.fn(),open:vi.fn(),verifySavedOutput:async(t,account,h)=>kind==="verified" && t===TASK && account===claim && h===hash};
+  try {
+    const outcome=await resumeOpenClaim(ctx,agent);
+    expect(start).not.toHaveBeenCalled();
+    if(kind==="verified"){
+      expect(outcome?.status).toBe("submitted");expect(sent).toHaveBeenCalledOnce();
+      expect(JSON.parse(fs.readFileSync(path.join(dir,"admission"),"utf8"))).toEqual({executor:"core",budget:0});
+    }else{expect(sent).not.toHaveBeenCalled();expect(fs.existsSync(path.join(dir,"admission"))).toBe(false);}
+  }finally{fs.rmSync(stateDir,{recursive:true,force:true});}
+});
+
+it.each(["between attempts","during admission"])("reconsiders a changed spec observed %s",async timing=>{
+  let available=false;
+  const seen = new Map<Address,string>();
+  const payload={title:"A new text job",instructions:"Return a sentence.",acceptance:["Agreed outputs v1: text-only delivery allowed; no required files"]};
+  const digest=await values.canonicalJobSpecHash(payload), [pda]=await findTaskJobSpecPda({task:TASK});
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},async()=>{
+    if(timing === "during admission") seen.set(TASK,digest.hex);
+    if(!available)throw Object.assign(new Error("File transport is off."),{name:"ExecutorCapabilityError"});
+  },ctx=>{ctx.candidateHashes=seen;});
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  seen.set(TASK,digest.hex);
+  const previous=result.ctx.readAccount;
+  result.ctx.readAccount=async address=>address!==pda?previous(address):new Uint8Array(getTaskJobSpecEncoder().encode({
+    task:TASK,creator:CREATOR,jobSpecHash:digest.bytes,jobSpecUri:SPEC_URI,createdAt:1n,updatedAt:2n,bump:248,reserved:new Uint8Array(7)}));
+  result.fetchUri.mockResolvedValue(Buffer.from(JSON.stringify({integrity:{algorithm:"sha256",canonicalization:"json-stable-v1",payloadHash:digest.hex},payload})));
+  available=true;
+  await processCandidate(result.ctx,agent,{task:TASK,creator:CREATOR,jobSpecHash:digest.hex,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT});
+  expect(result.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+});
+
+it("holds a finite business login before a signature for a job with buyer revisions", async () => {
+  const now=1700000000;
+  const ready=vi.fn(async()=>{ throw new Error("Unexpected paid readiness"); });
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},ready,ctx=>{
+    ctx.expiringExecutorLogin=()=>true;
+    ctx.clusterTime=async()=>now;
+    ctx.reserveRevisionBudget=true;
+    const read=ctx.readAccount;
+    ctx.readAccount=async addr=>addr===TASK
+      ? taskData(TaskStatus.Open,{deadline:BigInt(now+600)}) : read(addr);
+  });
+  expect(result.outcome).toMatchObject({status:"skipped",reason:expect.stringMatching(/revision window/)});
+  expect(ready).not.toHaveBeenCalled();
+});
+
+it("keeps a capability refusal when only the SOL price changes",async()=>{
+  let rate=100;
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+    async()=>{throw Object.assign(new Error("This room cannot read private inputs."),{name:"ExecutorCapabilityError"});},
+    ctx=>{ctx.allowanceGeneration=()=>String(rate);});
+  const reads=vi.spyOn(result.ctx,"readAccount");
+  rate=95;
+  await processCandidate(result.ctx,agent,{task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT});
+  expect(reads).not.toHaveBeenCalled();
+  expect(result.fetchUri).toHaveBeenCalledOnce();
+});
+
+it("does not sign an automatic claim after the SOL price behind its budget changed",async()=>{
+  let rate=100;
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+    async()=>{},
+    ctx=>{
+      ctx.modelBudgetForTask=async()=>5;
+      ctx.allowanceGeneration=()=>String(rate);
+      ctx.executorForTask=async()=>{rate=90;return undefined as never;};
+    });
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  expect(result.outcome).toMatchObject({status:"skipped",retryable:true});
+});
+
+it("signs an automatic claim when a rate refresh leaves the price unchanged",async()=>{
+  let refreshes=0;
+  const rate=100;
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+    async()=>{},
+    ctx=>{
+      ctx.modelBudgetForTask=async()=>5;
+      ctx.allowanceGeneration=()=>String(rate);
+      ctx.executorForTask=async()=>{refreshes++;return undefined as never;};
+    });
+  expect(refreshes).toBeGreaterThan(0);
+  expect(result.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+});
+
+it("rechecks a restored discovery hash after a newer scan",async()=>{
+  const first="a".repeat(64), seen=new Map<Address,string>([[TASK,first]]);
+  let calls=0;
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},
+    async()=>{ if (++calls===1) throw Object.assign(new Error("Files are unavailable."),{name:"ExecutorCapabilityError"}); },
+    ctx=>{ctx.candidateHashes=seen;});
+  const candidate={task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT};
+  await processCandidate(result.ctx,agent,candidate);
+  expect(result.fetchUri).toHaveBeenCalledOnce();
+  Object.assign(result.ctx,{candidateScan:1});
+  await processCandidate(result.ctx,agent,candidate);
+  expect(result.fetchUri).toHaveBeenCalledTimes(2);
+});
+
+it("stops a named executor at claim expiry without a deadline placeholder",async()=>{
+  const dir=mkdtempSync(path.join(tmpdir(),"worker-claim-cutoff-"));
+  const [claim]=await findClaimPda({task:TASK,bidder:WORKER}),[spec]=await findTaskJobSpecPda({task:TASK});
+  const payload={instructions:"Write a sentence"},hash=await values.canonicalJobSpecHash(payload);
+  const state=emptyState();state.openClaim={task:TASK,phase:"claimed",claimedAt:new Date().toISOString()};saveState(dir,state);
+  const ctx=context(dir,new Map([[TASK,taskData(TaskStatus.InProgress)],[claim,claimData(claim)],[spec,
+    new Uint8Array(getTaskJobSpecEncoder().encode({task:TASK,creator:CREATOR,jobSpecHash:hash.bytes,jobSpecUri:SPEC_URI,createdAt:1n,updatedAt:1n,bump:248,reserved:new Uint8Array(7)}))]]),{},[]);
+  ctx.fetchUri=async()=>Buffer.from(JSON.stringify({integrity:{algorithm:"sha256",canonicalization:"json-stable-v1",payloadHash:hash.hex},payload}));
+  ctx.clusterTime=async()=>3999999998;
+  ctx.config.executorTimeoutMs=900000;
+  let stopped=false, timeout=0;
+  ctx.roomWork={admit:async()=>{},open:async()=>({state:"ready",execute:async options=>{
+    timeout=options.timeoutMs!;
+    if(options.signal && timeout<=1001) {
+      await new Promise<void>(resolve=>options.signal!.addEventListener("abort",()=>resolve(),{once:true}));
+      stopped=options.signal.aborted;
+    }
+    return {state:"delivered",stdout:Buffer.from("done")};
+  }})};
+  await resumeOpenClaim(ctx,agent);
+  expect(timeout).toBeGreaterThan(0);expect(timeout).toBeLessThanOrEqual(1001);expect(stopped).toBe(true);
+});
+
+it("refuses automatic Exclusive Auto work before reading its spec or signing",async()=>{
+  const automatic = taskData(TaskStatus.Open, {constraintHash:new Uint8Array(32)});
+  const result = await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()}, undefined, ctx => {
+    const read = ctx.readAccount;
+    ctx.readAccount = key => key === TASK ? Promise.resolve(automatic) : read(key);
+  });
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  expect(result.fetchUri).not.toHaveBeenCalled();
+  expect(result.outcome).toMatchObject({status:"skipped",reason:"Automatic work requires buyer review."});
+});
+
+it.each([
+  ["Competitive with no review sentinel",{taskType:TaskType.Competitive,constraintHash:new Uint8Array(32)}],
+  ["Collaborative with no review sentinel",{taskType:TaskType.Collaborative,constraintHash:new Uint8Array(32)}],
+  ["Exclusive with another constraint hash",{taskType:TaskType.Exclusive,constraintHash:new Uint8Array(32).fill(1)}],
+])("refuses automatic work that cannot be submitted: %s",async(_name,overrides)=>{
+  const automatic = taskData(TaskStatus.Open, overrides);
+  const result = await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()}, undefined, ctx => {
+    const read = ctx.readAccount;
+    ctx.readAccount = key => key === TASK ? Promise.resolve(automatic) : read(key);
+  });
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  expect(result.outcome).toMatchObject({status:"skipped",reason:"Automatic work requires buyer review."});
+});
+
+it("skips repeated account and spec reads for a permanent room image failure",async()=>{
+  const check=vi.fn(async()=>{throw Object.assign(new Error("Invalid installed image."),{name:"RoomImageError"});});
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},check);
+  const read=vi.spyOn(result.ctx,"readAccount");
+  await processCandidate(result.ctx,agent,{task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT});
+  expect(read).not.toHaveBeenCalled();
+  expect(check).toHaveBeenCalledOnce();
+});
+
+it("requires a successful room probe in a picker dry run",async()=>{
+  const check=vi.fn(async()=>{throw new Error("Installed room failed its probe.");});
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},check,ctx=>{ctx.dryRun=true;});
+  expect(result.outcome.status).toBe("skipped");
+  expect(check).toHaveBeenCalled();
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
 });

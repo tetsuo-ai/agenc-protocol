@@ -10,10 +10,15 @@ import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
+const sleep = vi.hoisted(()=>({ms:0}));
+vi.mock("@tetsuo-ai/agenc-worker",async load=>{
+  const worker=await load<typeof import("@tetsuo-ai/agenc-worker")>();
+  return {...worker,monotonicMs:()=>worker.monotonicMs()+sleep.ms};
+});
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
 const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"],
-  mode: "sandboxed" as const, timeoutMs: 3000, envAllowlist: [] };
+  mode: "sandboxed" as const, jobRoom:true, isolatedJobRoom:true, timeoutMs: 3000, envAllowlist: [] };
 
 async function setup(ready = async () => {}, tamper = () => false, enabled = () => true, options: NonNullable<Parameters<typeof startWorld>[0]> = {}) {
   world = await startWorld({
@@ -88,10 +93,12 @@ describe("chosen open work", () => {
     const { wallet, id, task } = await setup(ready);
     const quote = () => wallet.quoteWork(id, task, "claim");
     const stale = await quote();
-    world!.clock.now += 300001;
+    sleep.ms += 300001;
     await expect(wallet.decideWork(stale.id, true)).rejects.toThrow(/expired/);
+    sleep.ms = 0;
+    const checked = await quote();
     ready.mockRejectedValueOnce(new Error("self-test failed"));
-    await expect(wallet.decideWork((await quote()).id, true)).rejects.toThrow();
+    await expect(wallet.decideWork(checked.id, true)).rejects.toThrow();
     expect((await wallet.openWork(id)).jobs).toHaveLength(2);
     await wallet.setBudget(id, 0);
     const pending = await quote();
@@ -102,10 +109,13 @@ describe("chosen open work", () => {
 
   it("checks the live Take jobs switch again after the claim self-test", async () => {
     let enabled = true;
-    const ready = async () => { enabled = false; };
+    let switchAtCheck = false;
+    const ready = async () => { if (switchAtCheck) enabled = false; };
     const { wallet, id, task } = await setup(ready, undefined, () => enabled);
     const quote = await wallet.quoteWork(id, task, "claim");
+    switchAtCheck = true;
     await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+    switchAtCheck = false;
     enabled = true;
     expect((await wallet.openWork(id)).jobs).toHaveLength(2);
     expect(world!.sandbox.deliveries.size).toBe(0);
@@ -338,6 +348,7 @@ it("refunds a provably unused submission reservation and requires a new approval
   await expect(wallet.decideWork(original.id, true)).rejects.toThrow();
   await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
   await expect(wallet.decideWork(original.id, true)).rejects.toThrow();
+  world!.sandbox.market.expireBlockhash();
   const retry = await wallet.quoteWork(id, task, "submit");
   expect(retry.dailyRemaining).toEqual(original.dailyRemaining);
   expect(retry.id).not.toBe(original.id);
@@ -584,6 +595,7 @@ it("retains the signed claim reservation over restart until it proves unused", a
   world!.wallet = await world!.reopen();
   expect((await world!.wallet.openWork(id)).jobs).toEqual([]);
   pending = false;
+  world!.sandbox.market.expireBlockhash();
   await eventually(async () => !journal(id).openClaim);
   const retry = await world!.wallet.quoteWork(id, task, "claim");
   expect(retry.dailyRemaining).toEqual(quote.dailyRemaining);
@@ -798,4 +810,120 @@ it("pays exactly the late quote when nothing changed, with the landing clock ass
   expect(await world!.balance(quote.job.buyer) - buyer).toBe(BigInt(quote.job.deposit.lamports));
   const claim = quote.flows.find(row => row.label === "Claim deposit returned or paid")!.from;
   expect(guards).toEqual(["SysvarC1ock11111111111111111111111111111111", claim, claim, lighthouse.RENT, task]);
+});
+
+// Owner real test 15 (rt15-a bug 1): with $0.09 the agent's list came back empty and said nothing;
+// with $1.50 both jobs showed. The log had "work.list: Error: Refresh the jobs list for a new page." twice.
+it("says how many jobs the agent's own money cannot take and the least it needs, then lists them once it has it", async () => {
+  const { wallet, id, task } = await setup();
+  const back = await wallet.quoteTransfer({ kind: "reclaim", agentId: id, amount: "all" });
+  await wallet.confirmTransfer(back.id);
+  const short = await wallet.openWork(id);
+  expect(short.jobs).toEqual([]);
+  expect(short.shortOfMoney).toMatchObject({ jobs: 2 });
+  const needs = BigInt(short.shortOfMoney!.needs.lamports);
+  expect(needs).toBeGreaterThan(0n);
+  expect(short.shortOfMoney!.add).toMatch(/^\$\d+\.\d\d$/);
+  const exact = await wallet.openWork(id, 0, task);
+  expect(exact.eligibility).toMatchObject({ code: "funds" });
+  expect(exact.shortOfMoney).toMatchObject({ jobs: 1 });
+  // Exactly the least it needs is enough for one job.
+  const give = await wallet.quoteTransfer({ kind: "fund", agentId: id, amount: { lamports: String(needs) } });
+  await wallet.confirmTransfer(give.id);
+  const after = await wallet.openWork(id);
+  expect(after.jobs.length).toBeGreaterThanOrEqual(1);
+}, 60000);
+
+it("reads a position the wallet never handed out or no longer remembers as page 1 of a new listing", async () => {
+  const { wallet, id, first, task } = await setup();
+  const all = (await wallet.openWork(id)).jobs.map(job => job.task);
+  expect([...all].sort()).toEqual([first, task].sort());
+  // A chat that reads `offset` as a position, or a page after a wallet restart, lists again from the
+  // start and is told so; a new listing is never read at an old index (review 0.1.17 money 8, MAJOR 1).
+  for (const offset of [1, 10]) {
+    const page = await wallet.openWork(id, offset);
+    expect(page).toMatchObject({ relisted: true, next: null });
+    expect(page.jobs.map(job => job.task)).toEqual(all);
+  }
+}, 60000);
+
+it("withholds a signed chosen submission if the quote expires in the transport queue",async()=>{
+  let hold=false, dispatched=false, queued=false;
+  const {wallet,id,task,sandbox}=await setup(undefined,undefined,undefined,{
+    transport:base=>({...base,async sendAndConfirm(tx,guard){
+      if(hold){queued=true;sleep.ms+=301000;guard?.();dispatched=true;}
+      return base.sendAndConfirm(tx,guard);
+    }})
+  });
+  try {
+    await completedRoom(id,task);
+    const quote=await wallet.quoteWork(id,task,"submit");
+    const before=await world!.balance(quote.job.worker);
+    const accountBefore=sandbox.market.svm.getAccount(address(task));
+    hold=true;
+    await expect(wallet.decideWork(quote.id,true)).rejects.toThrow();
+    expect(queued).toBe(true);expect(dispatched).toBe(false);
+    expect(await world!.balance(quote.job.worker)).toBe(before);
+    expect(sandbox.market.svm.getAccount(address(task))).toEqual(accountBefore);
+  } finally {sleep.ms=0;}
+});
+
+it("withholds a manual funding transfer that outlasts its approved quote in the queue",async()=>{
+  let held=false,queued=false,dispatched=false;
+  world=await startWorld({earn:{executor,chosenRoomEnabled:()=>true,checkExecutionReady:async()=>{}},
+    transport:base=>({...base,async sendAndConfirm(tx,guard){
+      if(held){queued=true;sleep.ms+=301000;guard?.();dispatched=true;}
+      return base.sendAndConfirm(tx,guard);
+    }})});
+  try {
+    const w=world.wallet, seller=await w.createAgent("Practice worker");
+    const quote=await w.quoteManualWork(seller.id);
+    expect(BigInt(quote.fromMain.lamports)).toBeGreaterThan(0n);
+    const balance=await world.balance(seller.address);
+    held=true;
+    await expect(w.startManualWork(seller.id,quote.quoteId)).rejects.toThrow();
+    expect(queued).toBe(true);expect(dispatched).toBe(false);
+    expect(await world.balance(seller.address)).toBe(balance);
+  } finally {sleep.ms=0;}
+});
+
+it("keeps a verified file job out of the picker while file transport is off",async()=>{
+  const {wallet,id,sandbox}=await setup(undefined,undefined,undefined,{services:s=>({...s,fileLinkPrefix:null,resultUploader:()=>null})});
+  const job=await sandbox.postOpenJob({title:"Return a file",instructions:"Make a table",rewardLamports:50n*CENT,
+    brief:{instructions:"Make a table",acceptance:["Agreed outputs v1: at least one file; required files: chart.csv"]}});
+  const page=await wallet.openWork(id,0,job.task);
+  expect(page.jobs).toHaveLength(0);
+  expect(page.eligibility?.code).not.toBe("available");
+});
+
+it("withholds ordinary Earn funding when its quote expires in the send queue",async()=>{
+  let hold=false, dispatched=false, queued=false;
+  world=await startWorld({earn:{executor,checkExecutionReady:async()=>{}},
+    transport:base=>({...base,async sendAndConfirm(tx,guard){
+      if(hold){queued=true;world!.clock.now+=301000;guard?.();dispatched=true;}
+      return base.sendAndConfirm(tx,guard);
+    }})});
+  const seller=await world.wallet.createAgent("Practice seller");
+  const quote=await world.wallet.quoteEarn(seller.id);
+  expect(BigInt(quote.fromMain.lamports)).toBeGreaterThan(0n);
+  const balance=await world.balance(seller.address);
+  hold=true;
+  await expect(world.wallet.approveEarnFunding(quote.quoteId)).rejects.toThrow();
+  expect(queued).toBe(true);
+  expect(dispatched).toBe(false);
+  expect(await world.balance(seller.address)).toBe(balance);
+});
+
+it("keeps a landed claim's daily charge when RPC history omits its status",async()=>{
+  let limited=false;
+  const {wallet,id,task}=await setup(undefined,undefined,undefined,{
+    chain:base=>({...base,workOutcome:r=>limited?Promise.resolve("expired"):base.workOutcome!(r),
+      sendNeverLands:async()=>false, reviewDebit:async()=>null}),
+  });
+  const quoted=await wallet.quoteWork(id,task,"claim");
+  limited=true;
+  await wallet.decideWork(quoted.id,true);
+  await eventually(async()=>(await wallet.openWork(id)).held?.canSubmit);
+  const next=await wallet.quoteWork(id,task,"submit");
+  expect(BigInt(next.dailyRemaining.lamports)).toBeLessThan(BigInt(quoted.dailyRemaining.lamports));
 });
