@@ -93,7 +93,7 @@ import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
-import { DEFAULT_MAX_PAUSE_MS, RpcBusyError } from "./rpc-limit.js";
+import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, RpcBusyError } from "./rpc-limit.js";
 
 /**
  * Find the limiter's own error and its retry time. On the wallet's chain it arrives wrapped
@@ -7257,7 +7257,8 @@ export class AgencWallet {
     const quote = terms?.quote ?? null;
     const missing = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId), termsWait()) : undefined;
     if (quote && missing !== undefined) {
-      quote.canPay = missing !== null && missing.length === 0;
+      // A timeout or an inconclusive read leaves the terms intact, but cannot authorize payment.
+      quote.canPay = missing === null ? null : missing.length === 0;
       if (missing !== null) quote.missingRequiredFiles = missing;
     }
     const saved = job.role === "working" ? this.#store.state.workRecords?.[jobId] : job;
@@ -8189,9 +8190,23 @@ export class AgencWallet {
     return this.#setEarn(agentId,true,undefined,fundingQuoteId,true,admitted);
   }
 
+  /** A room watch must also respect long Retry-After holds, beyond the transport's own pause. */
+  workWatchRetryAt(error?: unknown): number | undefined {
+    const until = Math.max(this.#polls.heldUntil, this.#polls.backoffUntil, rpcBusy(error)?.retryAt ?? 0);
+    const now = this.#now();
+    if (until > now) return until;
+    // A custom transport may expose only the pause flag. Check it again before any wallet read.
+    return this.#chain.rpcPaused ? now + DEFAULT_PAUSE_MS : undefined;
+  }
+
+  #workQuoteExpired({ deadline, quote }: WorkQuoteEntry): boolean {
+    // Neither a clock adjustment nor a suspended process may extend a Submit past the time shown.
+    return deadline <= monotonicMs() || (quote.action === "submit" && this.#now() >= quote.expiresAt);
+  }
+
   pendingWork() {
-    for (const [id, { deadline }] of this.#workQuotes) {
-      if (deadline <= monotonicMs()) this.#withdrawWorkQuote(id, WORK_QUOTE_EXPIRED);
+    for (const [id, entry] of this.#workQuotes) {
+      if (this.#workQuoteExpired(entry)) this.#withdrawWorkQuote(id, WORK_QUOTE_EXPIRED);
     }
     return [...this.#workQuotes.values()].map(({ quote }) => structuredClone(quote));
   }
@@ -8297,7 +8312,7 @@ export class AgencWallet {
     }
     await Promise.all(entries.map(async ([id, entry]) => {
       const problem = now === null ? undefined : await this.#workQuoteProblem(entry, now, read).catch(() => undefined);
-      if (this.#workQuotes.get(id) === entry && (problem || entry.deadline <= monotonicMs())) {
+      if (this.#workQuotes.get(id) === entry && (problem || this.#workQuoteExpired(entry))) {
         this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
       }
     }));
@@ -8379,7 +8394,7 @@ export class AgencWallet {
     if (!approve) {
       this.#workQuotes.delete(id);
       this.#emit({ type: "overview" });
-      if (entry.deadline <= monotonicMs()) throw unavailable();
+      if (this.#workQuoteExpired(entry)) throw unavailable();
       return { approved: false };
     }
     const { agentId, action, job, charge } = entry.quote;
@@ -8396,7 +8411,7 @@ export class AgencWallet {
       const read = await observeAccounts(this.#chain, [task, entry.claim]);
       const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime(), read);
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
-      if (problem || entry.deadline <= monotonicMs()) {
+      if (problem || this.#workQuoteExpired(entry)) {
         this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
         throw unavailable();
       }
@@ -8411,7 +8426,7 @@ export class AgencWallet {
       const check = () => {
         this.#workLane(agentId, action);
         signal.throwIfAborted();
-        if (rate === undefined || monotonicMs() >= entry.deadline || (action !== "release" && this.#earn.generationFor(agentId) !== entry.generation))
+        if (rate === undefined || this.#workQuoteExpired(entry) || (action !== "release" && this.#earn.generationFor(agentId) !== entry.generation))
           throw new WalletError("NOT_ALLOWED", "Review a new job quote.");
         // Only the owner decides a work quote: that yes is the person's
         // approval of this exact quote, and it covers the charge above what is

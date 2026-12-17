@@ -5,7 +5,7 @@ import { type TransactionSigner, type Address } from "@solana/kit";
 import { createHash } from "node:crypto";
 import { JobSpecError, JobSpecUnreachableError, uploadResult } from "@tetsuo-ai/agenc-worker";
 import { findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { inTransportScope } from "../src/transport-scope.js";
 import { contestRegistration } from "../src/contest.js";
 import { withFiles, type DeliveryFile } from "../src/client/delivery-files.js";
@@ -120,6 +120,7 @@ function withFileStore(files: DeliveryFile[], read: (hash: string, registry: boo
 const invalidText = Buffer.from("not\0text");
 it.each([
   ["404 from both stores", welcomeFile, 404],
+  ["a hash mismatch and no registry copy", welcomeFile, Buffer.from("Wrong contents!")],
   ["no upload to the practice store", welcomeFile, undefined],
   ["the wrong listed size", { ...welcomeFile, bytes: welcome.length + 1 }, welcome],
   ["invalid text with the listed hash", listedText("welcome.txt", invalidText), invalidText],
@@ -140,6 +141,36 @@ it.each([
   expect((await wallet.reviewRecord(job.id)).entries.filter(entry => entry.action === "change")).toEqual([
     expect.objectContaining({ note: "Missing required file: welcome.txt." }),
   ]);
+});
+
+it("keeps the costs while a slow required file is unchecked, then allows payment after verification", async () => {
+  let started: (() => void) | undefined;
+  world = await startWorld({ services: base => ({ ...base, async fetchFile(hash, onMiss) {
+    if (started && hash === welcomeFile.sha256) {
+      started();
+      await new Promise(resolve => setTimeout(resolve, 4_000));
+    }
+    return base.fetchFile(hash, onMiss);
+  } }) });
+  const { wallet } = world;
+  const job = await postedWithFile();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const firstFile = new Promise<void>(resolve => { started = resolve; });
+    const reading = wallet.reviewRecord(job.id);
+    await firstFile;
+    await vi.advanceTimersByTimeAsync(3_001);
+    const record = await reading;
+    expect(record).toMatchObject({ termsAvailable: true, quote: { canPay: null, deliveryHash: job.result!.hash } });
+    expect(record.quote?.missingRequiredFiles).toBeUndefined();
+    const nextFile = new Promise<void>(resolve => { started = resolve; });
+    const retry = wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+    await nextFile;
+    await vi.advanceTimersByTimeAsync(4_001);
+    expect(await retry).toMatchObject({ termsAvailable: true, quote: {
+      id: record.quote!.id, canPay: true, missingRequiredFiles: [],
+    } });
+  } finally { vi.useRealTimers(); }
 });
 
 it("accepts a listed file found only in the registry after a store 404", async () => {
@@ -170,7 +201,7 @@ it.each([503, 429, "timeout", "offline"])("holds a listed 404 while another requ
     status: "delivered", requiredFileNotice: expect.stringContaining("could not be verified"),
   });
   const { quote } = await wallet.reviewRecord(job.id);
-  expect(quote?.canPay).toBe(false);
+  expect(quote?.canPay).toBeNull();
   expect(quote?.missingRequiredFiles).toBeUndefined();
   await expect(wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
   expect(await world.balance(wallet.mainAddress)).toBe(before);
@@ -300,7 +331,7 @@ it("backs off a failed file read without asking for changes, turning down or pay
   expect(reads).toBe(2);
   // A review opened during the wait still checks the file. It cannot authorize payment.
   const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
-  expect(quote?.canPay).toBe(false);
+  expect(quote?.canPay).toBeNull();
   expect(quote?.missingRequiredFiles).toBeUndefined();
   await expect(wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
   await expect(wallet.readOwnerDeliveryChunk(job.id, "text", 0)).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });

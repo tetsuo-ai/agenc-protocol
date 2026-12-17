@@ -25,7 +25,8 @@ export interface ReviewQuote {
   treasury?: string;
   payer?: string;
   dailyLimitCents?: number | null;
-  canPay: boolean;
+  /** Only true permits payment. Null means the required files still need checking. */
+  canPay: boolean | null;
   /** Required file names that are absent from this delivery or could not be verified. */
   missingRequiredFiles?: string[];
   /** The buyer decision checks this round and hash during execution. */

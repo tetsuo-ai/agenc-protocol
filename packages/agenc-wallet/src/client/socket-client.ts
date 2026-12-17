@@ -20,11 +20,15 @@ export class WalletClientError extends Error implements WalletErrorShape {
   /** Whether the service said trying again later may work (see `WalletErrorShape`). */
   readonly retryable?: boolean;
 
-  constructor(code: WalletErrorCode, message: string, retryable?: boolean) {
+  /** Earliest next automatic room-result read, in Unix milliseconds. */
+  readonly retryAt?: number;
+
+  constructor(code: WalletErrorCode, message: string, retryable?: boolean, retryAt?: number) {
     super(message);
     this.name = "WalletClientError";
     this.code = code;
     if (retryable !== undefined) this.retryable = retryable;
+    if (retryAt !== undefined && Number.isFinite(retryAt)) this.retryAt = retryAt;
   }
 }
 
@@ -260,6 +264,7 @@ export function connectWallet(options: WalletClientOptions): Promise<WalletClien
               toCode(response.error.code),
               response.error.message,
               typeof response.error.retryable === "boolean" ? response.error.retryable : undefined,
+              response.error.retryAt,
             ),
           );
         }

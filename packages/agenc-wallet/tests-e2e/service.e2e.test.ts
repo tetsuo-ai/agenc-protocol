@@ -12,6 +12,9 @@ import { connectWallet, type WalletClient } from "../src/client/socket-client.js
 import { runMarketTool } from "../src/client/tools.js";
 import { MAX_FRAME_BYTES, type WalletEvent } from "../src/client/protocol.js";
 import { agentToken, serveWallet, type WalletServer } from "../src/server.js";
+import { PollPolicy } from "../src/poll-policy.js";
+import { DEFAULT_PAUSE_MS, RpcBusyError } from "../src/rpc-limit.js";
+import { WalletError } from "../src/errors.js";
 import { REVIEW_ALLOWANCE, eventually, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
@@ -53,6 +56,36 @@ const asLocalnet = (chain: Chain): Chain =>
   Object.create(chain, { network: { value: "localnet", enumerable: true } }) as Chain;
 
 describe("the wallet service", () => {
+  it("passes the pause and Retry-After to the room watch without delaying the owner's own reads", async () => {
+    let now = Date.now();
+    let paused = false;
+    const polls = new PollPolicy(() => now);
+    world = await startWorld({ config: { now: () => now, polls }, chain: base => ({ ...base, get rpcPaused() { return paused; } }) });
+    const { connect } = await serve(world);
+    const owner = await connect({});
+    const pending = world.wallet.readPendingWork.bind(world.wallet);
+    let attempts = 0;
+    world.wallet.readPendingWork = async () => {
+      if (++attempts === 1) {
+        polls.noteRefusal(90_000);
+        throw new WalletError("NETWORK", "Busy.", { cause: new RpcBusyError(now + 15_000) });
+      }
+      return pending();
+    };
+    const watch = () => owner.call("work.pending", { workWatch: true });
+    await expect(watch()).rejects.toMatchObject({ code: "NETWORK", retryAt: now + 90_000 });
+    await expect(watch()).rejects.toMatchObject({ code: "BUSY", retryAt: now + 90_000 });
+    expect(attempts).toBe(1);
+    expect(await owner.call("work.pending", {})).toEqual([]);
+    now += 90_000;
+    paused = true;
+    await expect(watch()).rejects.toMatchObject({ code: "BUSY", retryAt: now + DEFAULT_PAUSE_MS });
+    paused = false;
+    now += DEFAULT_PAUSE_MS;
+    expect(await watch()).toEqual([]);
+    expect(attempts).toBe(3);
+  });
+
   it("takes the polling pace from the owner only, held to the safe range", async () => {
     world = await startWorld({});
     const { connect } = await serve(world);
