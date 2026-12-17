@@ -3,25 +3,27 @@
 Issue #199 asked for two on-chain actions that only the upgrade-authority vault
 can sign: create the canonical Program Metadata Program (PMP) `security` record
 and update the vault's OtterSec verification PDA. Both went live for revision 8
-on 2026-10-28. For revision 9 (2026-11-21) only the verification PDA was
-updated; the security record update is deferred (see below). Neither action
-changes the program executable. This procedure builds on wenakita's PR #200.
+on 2026-10-28. Squads updated the verification PDA on 2026-11-21 and again
+for the USDC release on 2026-12-16. The security record still refers to
+revision 8. Neither action changes the program executable. This procedure
+builds on wenakita's PR #200.
 
-## Live state (revision 9, read 2026-11-22)
+## Live state (USDC release, 2026-12-16)
 
-| Property | Observed value |
+| Property | Release record |
 | --- | --- |
 | Program | `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` |
 | ProgramData | `E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw` |
-| Deployment slot | `472177819` (revision 9) |
+| Deployment slot | `482274127` (2026-12-16 16:39:39 UTC, Squads proposal 17, revision 9) |
+| Release commit | `f06097030e8d178397fdafe1e4a468ae316f2f8f` (SBPF v3) |
 | Upgrade authority | `Cj9dWtovMaAsHUkCFqsEeP7GAS86DouqFerh86Qxtnuf` |
-| Custody | Squads v4 `7VNP3JwLede86xgfG13pzyTKhTiuZkirJPxULrTce5DY`, autonomous 2-of-3, zero timelock; committed custody policy matches; transaction index 16 |
-| Canonical security record | `HBXBGVW5tv59KdM5wLC7ZtTanHts3RP33WZvmj9BW8uw`, present and unchanged since revision 8: 841 bytes of UTF-8 JSON, uncompressed, direct data, SHA-256 `e729a01fe966ded0c7e632d80756a5de8f720f70c74f7e902e75b4f2e7f987e9`. It names `source_release` `revision-8` and commit `f39b383…` |
+| Custody | Squads v4 `7VNP3JwLede86xgfG13pzyTKhTiuZkirJPxULrTce5DY`, threshold 2. The upgrade used transaction index 17 and the verification update used index 18. |
+| Canonical security record | On 2026-11-22, `HBXBGVW5tv59KdM5wLC7ZtTanHts3RP33WZvmj9BW8uw` held 841 bytes of uncompressed UTF-8 JSON as direct data, SHA-256 `e729a01fe966ded0c7e632d80756a5de8f720f70c74f7e902e75b4f2e7f987e9`. It named `source_release` `revision-8` and commit `f39b383…`. |
 | Record source | Byte-identical to `programs/agenc-coordination/security.json`, which is also unchanged |
 | Record creation | Squads proposal 14 (2026-10-28), approved by `HcecpKXMwkZuaBByA1drmW2t2xxu18iRL6HHTJTLGLqh` and `3HvRz5tYADe92Va435ds2nxgUSWZhv8bHxm1wNfSNznx`, executed in tx `b4sj2V78ddEfN1V6EM9K3krs3LfgTkgSNZxiPT93hbZjZiXgmiKWKa14e9hJgbnZTZBum4rB1PeAkHymVdcrpEZ` at slot 462483846 (12:54:52 UTC) |
-| Verification PDA | `CVV2Lu42qvCm8PrkzQYaKeHYSvAUjvRc6jBTawtuPfWQ`, 404 bytes, updated by Squads proposal 16 (tx `4wAuJX7YPodyo1vGDX9TXgthcmgKFTitWDorHRo8FAv3BhHydqn5z6JQ5ob5rLokjCNA3yp3ogPYx1vme5Rd1ecd`, slot 472196661): verifier 0.5.2, commit `154d286659592c799bd111bf416fdba7ccc704b4`, slot 472177819, build arguments pin `--base-image solanafoundation/solana-verifiable-build@sha256:6468b89ae21d87b8eb002f894ac3f3442dbd8bcf5ea93414051e96e00d03b5ab` |
-| OtterSec registry | `is_verified: true` for commit `154d286`, `on_chain_hash` and `executable_hash` both `baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608`, last verified 2026-11-21T15:56:30Z (job `e6e4c02a-d2f6-44f8-8cb1-6be55cb61c00`) |
-| Read-only acceptance | Not available yet: `node scripts/explorer-metadata.mjs status` still checks the revision-8 bindings, so it stops on the revision-9 program (`deployment slot changed; re-review the ceremony`) |
+| Verification PDA | Squads proposal 18 updated `CVV2Lu42qvCm8PrkzQYaKeHYSvAUjvRc6jBTawtuPfWQ` at slot 482278208 (tx `5vgqratz6ikHFkrXsEekNBjR64K9fncoaNwQUxBUPYj1pHaqEqRGF5R8VLtG4pFRQXYaJeTQedS5ycZ4jvLdcubp`). The record names commit `f06097030e8d178397fdafe1e4a468ae316f2f8f` and deployment slot 482274127. |
+| OtterSec registry | The 2026-11-21 result applies to the previous deployment. No registry result for the USDC release is recorded here. |
+| Read-only acceptance | `node scripts/explorer-metadata.mjs status` stops at the revision-8 deployment check because it expects slot 462468899. |
 
 The revision-8 observation evidence (record present, registry on revision 8)
 stays in `artifacts/explorer-metadata/2026-10-28-revision-8.json`. No
@@ -32,23 +34,20 @@ still on revision 4) stays in
 
 ## Revision 9: security record update deferred
 
-The revision-9 ceremony did not update the canonical security record, and no
-Squads proposal touched it. Explorers that read it (Solana Explorer's Security
-tab, Solscan's Security.txt flag) therefore get the revision-8 content: the same
-GitHub Private Vulnerability Reporting contact, `source_release` `revision-8`
-and commit `f39b383…`. The verified-build badge reads the OtterSec registry,
-which names the revision-9 commit.
+Neither revision-9 deployment updated the canonical security record. Solana
+Explorer's Security tab and Solscan's Security.txt flag read the revision-8
+content, including the GitHub Private Vulnerability Reporting contact,
+`source_release` `revision-8` and commit `f39b383…`. The verified-build
+badge reads the OtterSec registry separately.
 
 Two things block the update today:
 
 - `export-security` only creates a record. It refuses an existing canonical
   record, so it cannot write a new `security.json` over the live one. A
   revision-9 record needs a new, reviewed PMP update path through the vault.
-- `scripts/explorer-metadata.mjs`, `security.json` and their tests are bound to
-  revision 8 (commit, slot 462468899, payload `ed0e0f11…`, normalized hash
-  `ffb8f3cb…`). Every command that reads the program (`status`, `preflight`,
-  `export-security`, `export-verify-pda`) fails closed on the revision-9
-  program until they are rebound to revision 9 and reviewed.
+- The production ceremony in `scripts/explorer-metadata.mjs` is bound to
+  revision 8. Its `status`, `preflight`, `export-security` and
+  `export-verify-pda` commands reject the current deployment.
 
 The deferral does not affect the program, and it did not block the unpause.
 
@@ -76,34 +75,26 @@ The hosted RFC 9116 files at `agenc.ag/.well-known/security.txt` and
 
 ## Reproducibility
 
-The deployed source is release commit
-`154d286659592c799bd111bf416fdba7ccc704b4` (program tree
-`df10b3fc66c2707b58305311da6b060c928b594f`, the same as the frozen release
-commit `e62c82bf1a12b04ef37ef1f1bb6b5ce1058c03a3`). A default-feature build with
-the checksum-pinned verifier **0.5.2** and the Agave **4.1.0** image
+Proposal 18 records verifier **0.5.2**, `--arch v3` and the Agave **4.1.0** image
 `solanafoundation/solana-verifiable-build@sha256:6468b89ae21d87b8eb002f894ac3f3442dbd8bcf5ea93414051e96e00d03b5ab`
-reproduces the deployed binary:
+for commit `f06097030e8d178397fdafe1e4a468ae316f2f8f`. Mainnet has rejected
+SBPF v0 deployments and upgrades since 2026-12-10 (SIMD-0500).
 
-- Release ELF: 2,183,448 bytes, SHA-256
-  `fa56b36b9175f7c1424c8119385e88ee116320d9ab08dc3f590ef662580b5e35`.
-- Live ProgramData payload: 2,303,608 bytes, SHA-256
-  `5d1ff9c667f9825194974c3f98f5766cc39628f98b290198df634eb78321db68`. It is the
-  release ELF followed only by zero padding (120,160 bytes of headroom).
-- Verifier normalized hash, after removing trailing zero bytes:
-  `baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608`.
+The 2,106,453-byte ProgramData account contains a 45-byte loader header and
+the 2,106,408-byte release ELF. There is no zero padding after the ELF.
+The artifact and the full payload therefore share SHA-256
+`f3b501b44cfebeb246c71b6b82ca2fcc571c5d39e4d28a0a6ba3509ca3d93d50`.
+The verifier strips trailing zero bytes from the ELF itself, giving normalized
+SHA-256 `befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b`.
 
-These hashes are different conventions for the same binary. Because the payload
-is longer than the ELF, `scripts/explorer-metadata.mjs` checks that a rebuilt
-artifact has the release ELF hash, equals the payload prefix, and that every
-byte after it is zero.
-
-The script, `security.json` and its tests are still bound to revision 8:
-commit `f39b383e416ec5bc511b0ffb781481a658d137d8`, deployment slot 462468899,
-ELF `0b450dab…`, payload `ed0e0f11…` and normalized hash `ffb8f3cb…`. Since the
-2026-11-21 upgrade they correctly fail closed. To rebind them, reproduce the
-revision-9 source, capture fresh custody and slot evidence, update
-`security.json` and the bindings, and obtain a new review. Do not weaken the
-bindings to reuse an obsolete packet.
+The RPC drill passes `PINS.agenc` from `scripts/fetch-explorer-drill-programs.mjs`
+to `assertDeployedRevision`. The production ceremony uses the separate
+`RELEASE_*` defaults in `scripts/explorer-metadata.mjs` for revision 8
+(commit `f39b383e416ec5bc511b0ffb781481a658d137d8`, slot 462468899,
+ELF `0b450dab…`, payload `ed0e0f11…`, normalized hash `ffb8f3cb…`).
+To rebind the ceremony, reproduce the deployed source, capture fresh custody
+and slot evidence, update `security.json` and the bindings, and obtain a new
+review. Do not weaken the bindings to reuse an obsolete packet.
 
 `programs/agenc-coordination/security.json` names **only GitHub Private
 Vulnerability Reporting**, the confirmed contact in `SECURITY.md`. It still
@@ -187,12 +178,12 @@ The verification PDA was updated earlier the same day, right after the program
 upgrade, through Squads proposals 12 and 13 (see
 [`VERIFIABLE_BUILDS.md`](./VERIFIABLE_BUILDS.md)). Proposal 13 added the
 `--base-image` pin because OtterSec's build server had picked an older Solana
-image for the proposal-12 record. `export-verify-pda` in this script still
-exports the four-argument record without `--base-image`. It was not used for
-revision 9: Squads proposal 16 came from a reviewed `solana-verify
-export-pda-tx` export that passed `--base-image` from the start, so one proposal
-was enough. Do not use `export-verify-pda` to replace the live record; every
-future re-attestation must carry a reviewed base-image pin.
+image for the proposal-12 record. Proposal 16 (2026-11-21) included
+`--base-image` from the start. Proposal 18 (2026-12-16) included both
+`--base-image` and `--arch v3`. The script's `export-verify-pda` command
+still exports a four-argument record that omits both options. Do not use it
+to replace the live record. Each re-attestation requires a reviewed base-image
+pin.
 
 Do not commit transient proposal blobs or private keys. Acceptance requires
 `security.matches=true` and OtterSec `is_verified=true` for the exact commit,
@@ -211,24 +202,26 @@ AGENC_EXPLORER_RPC_E2E=1 SOLANA_VERIFY_BIN=/absolute/path/to/pinned/solana-verif
   node --test scripts/explorer-metadata.rpc.test.mjs
 ```
 
-The download checks the revision-9 program, deployment slot and upgrade vault.
-It verifies the release ELF, its zero padding and both payload hashes against
-the deployment recorded in `MAINNET_MAINLINE.md`. The disposable validator uses
-the existing revision-8 security document for the record creation test. The
-drill checks two-owner approval, buffer upload and rent refund, byte-for-byte
-readback, rejection of replay and unauthorized execution, and the update of a
-stale verification PDA to the revision-9 source commit. The old commit is a deliberate prior-state fixture created by
-transactions. Only Squads' **global fee/config** account is copied at genesis;
-its rent epoch is set to local epoch zero because web3 cannot represent
+The download checks the program, deployment slot and upgrade vault against the
+[2026-12-16 deployment](./MAINNET_MAINLINE.md#usdc-release-ceremony-2026-12-16).
+It verifies the unpadded ELF and both the raw and normalized payload hashes.
+
+The disposable validator uses the revision-8 security document to test record
+creation. The drill checks two-owner approval, buffer upload and rent refund,
+byte-for-byte readback, and rejection of replay and unauthorized execution.
+It creates a stale verification PDA through local transactions and updates it
+to the USDC release commit `f060970`.
+
+Only Squads' **global fee/config** account is copied at genesis.
+Its rent epoch is set to local epoch zero because web3 cannot represent
 `u64::MAX` exactly. No multisig, proposal, buffer or metadata lifecycle account
 is injected. No production timing constants or validator features are disabled.
 
 Evidence in `.localnet/evidence/issue-199-explorer-metadata.json` includes source
 and binary hashes, genesis, signatures, confirmed transaction metadata and
-assertions. CI uploads it. This proves the on-chain ceremony in the local SVM;
-it does not execute the real vault, submit OtterSec jobs or prove an explorer
-refresh. The live acceptance for revision 8 was recorded on 2026-10-28; the
-revision-9 state is recorded above.
+assertions. CI uploads it. The rehearsal runs in the local SVM without using
+the mainnet vault or submitting OtterSec jobs. It cannot confirm an explorer
+refresh. The last recorded live acceptance was for revision 8 on 2026-10-28.
 
 PMP JavaScript **0.7.0** is pinned in `package-lock.json` because it supports the
 repo's Kit 6.9 line; current 0.11 uses Kit 8. The deployed PMP executable is
