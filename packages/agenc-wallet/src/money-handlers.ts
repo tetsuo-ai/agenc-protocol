@@ -9,6 +9,8 @@ function owner(caller: Caller) {
 }
 export function moneyHandlers(wallet: AgencWallet): Handlers {
   return {
+    "wallet.usdcCredits": async (_p, session) => { owner(session); return wallet.listUsdcCredits(); },
+    "wallet.creditQuote": async (p, session) => { owner(session); return wallet.quoteCredit(p); },
     "wallet.transferQuote": async (p, session) => { owner(session); return wallet.quoteTransfer(p); },
     "wallet.confirmTransfer": async (p, session) => { owner(session); return wallet.confirmTransfer(p.id); },
     "wallet.pendingTransfers": async (_p, session) => { owner(session); return wallet.pendingTransfers(); },

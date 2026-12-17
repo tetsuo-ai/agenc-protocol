@@ -22,6 +22,7 @@ import {
   OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR,
   REJECT_FROZEN_EXPIRED_EVENT_DISCRIMINATOR,
   REJECT_FROZEN_RESOLVED_EVENT_DISCRIMINATOR,
+  TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR,
   REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR,
   SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR,
   TASK_COMPLETED_EVENT_DISCRIMINATOR,
@@ -117,7 +118,7 @@ describe("a settlement's instruction", () => {
   });
 
   it("keeps the settlement currency when the mint slot is present", () => {
-    expect(settlementOf(accept(TASK, USDC))).toEqual({ task: TASK, creator: at(108), worker: WORKER, operator: at(111), mint: USDC });
+    expect(settlementOf(accept(TASK, USDC))).toEqual({ task: TASK, creator: at(108), worker: WORKER, workerAuthority: at(109), operator: at(111), mint: USDC });
   });
 
   it("settles nothing when it is another instruction, another program's, or short of accounts", () => {
@@ -253,6 +254,24 @@ function paidAnswer(logs: string[], signature = "settled", task: Address = PAID_
 }
 
 describe("what a settlement paid (revision 9)", () => {
+  it.each([undefined, USDC])("only marks matching token credits on a settlement with mint %s", async mint => {
+    const deferred = (wallet: Address, amount: bigint, task = PAID_TASK) =>
+      eventLine(TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR, Uint8Array.from(getStructEncoder([
+        ["task", getAddressEncoder()], ["mint", getAddressEncoder()], ["wallet", getAddressEncoder()], ["amount", getU64Encoder()],
+      ]).encode({ task, mint: USDC, wallet, amount })));
+    const instruction = accept(PAID_TASK, mint);
+    const tx = answer([asSent(instruction)]) as { meta: Record<string, unknown> };
+    const reward = eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_850_000n, 100_000n));
+    const operator = eventLine(OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR, operatorPayload(TASK_ID, 50_000n));
+    tx.meta.logMessages = byProgram(deferred(at(6), 50_000n, OTHER_TASK), reward, operator);
+    expect((await settlementFactsIn(tx, PAID_TASK, "settled", BUYER))?.operatorPayment?.paid).toBe(50_000n);
+    tx.meta.logMessages = byProgram(deferred(at(109), 1_850_000n), deferred(at(6), 50_000n), reward, operator);
+    const result = await settlementFactsIn(tx, PAID_TASK, "settled", BUYER);
+    expect(result?.priceLamports).toBe(2_000_000n);
+    expect(result?.operatorPayment).toEqual({ address: at(6), paid: mint ? 0n : 50_000n, forfeited: 0n, sellerNet: 1_850_000n,
+      ...(mint && { credited: 50_000n, sellerCredited: 1_850_000n }) });
+  });
+
   it("is the agent's share, the fee and any operator share, from the program's own events", async () => {
     const logs = byProgram(
       eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_850_000n, 100_000n)),

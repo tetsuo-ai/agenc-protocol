@@ -7,7 +7,9 @@ import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimAc
 import { fileCorrectionAllowed } from "./service-usage.js";
 import { publishTaskReview } from "./task-review-publication.js";
 import { reviewBytes, type SignedTaskReview, type TaskReview } from "./client/task-review.js";
-import { isTransferRequest, type HistoryQuery } from "./client/money-operations.js";
+import { isTransferRequest, type CreditQuote, type CreditRequest, type HistoryQuery } from "./client/money-operations.js";
+import { creditRequest, creditTerms, creditText, listCredits } from "./usdc-credits.js";
+import type { TransferReservation } from "./operation-receipts.js";
 import { contestStake } from "./contest-retirement.js";
 import { classifyChange, indexAccountChanges } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
@@ -2008,8 +2010,13 @@ export class AgencWallet {
       const creator = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
       const facts = creator && job.role === "buying" && await this.#chain.findSettlement?.(job.task as Address, creator as Address).catch(() => null);
       if (facts && facts.reputation) Object.assign(view, { reputation: facts.reputation });
-      const split = await settledOperatorPayment(this.#chain, job.task as Address).catch(() => null);
+      if (facts && facts.mint === USDC && facts.sellerCredited)
+        view.statusText += ` The seller was credited ${creditText(facts.sellerCredited)} at settlement.`;
+      const split: import("./settlement.js").SettlementFacts["operatorPayment"] | null =
+        await settledOperatorPayment(this.#chain, job.task as Address).catch(() => null);
       if (split) view.operatorPayment = { address: split.address, paid: money(split.paid, rate,job.mint),
+        ...(split.credited && { credited: money(split.credited, null, USDC) }),
+        ...(split.sellerCredited && { sellerCredited: money(split.sellerCredited, null, USDC) }),
         forfeited: money(split.forfeited, rate,job.mint), sellerNet: money(split.sellerNet, rate,job.mint) };
     }
     return view;
@@ -2091,6 +2098,7 @@ export class AgencWallet {
       usdcEnabled: this.#usdcEnabled && !balances.offline,
       capabilities: [...WALLET_CAPABILITIES, "usdc", ...(this.#claimActivity ? ["update-status"] : []),
         ...(typeof Reflect.get(this,"quoteTransfer") === "function" ? ["money-operations", "usdc-transfers"] : []),
+        "usdc-credits",
         ...(typeof Reflect.get(this,"stageJobInputs") === "function" ? ["private-job-inputs"] : []),
         ...(Reflect.has(this,"childHires") ? ["child-hires"] : []),
       ],
@@ -2464,13 +2472,70 @@ export class AgencWallet {
     const chainExpires = await this.#chain.clusterTime() + 120;
     const quote = await this.#transferTerms(intent, operationId(), this.#now() + 120_000);
     await this.#checkTransferPending(quote);
+    this.#saveTransfer({ quote, request: intent, chainExpires });
+    return quote;
+  }
+
+  #saveTransfer(entry: TransferReservation) {
     this.#store.update(draft => {
       for (const [key, entry] of Object.entries(draft.transferQuotes ?? {})) {
         if (entry.quote.expiresAt <= this.#now() && !draft.moneyOperations?.[key]) delete draft.transferQuotes![key];
       }
-      (draft.transferQuotes ??= {})[quote.id] = { quote: structuredClone(quote), request: intent, chainExpires };
+      (draft.transferQuotes ??= {})[entry.quote.id] = structuredClone(entry);
     });
+  }
+
+  async listUsdcCredits() {
+    if (this.#polls.held() || this.#polls.backingOff())
+      throw new WalletError("NOT_AVAILABLE", "The network is busy. Check USDC credits again later.");
+    return listCredits(this.#chain, new Set(this.#walletIds().map(w => w.address)));
+  }
+
+  async #creditTerms(request: CreditRequest, id: string, expiresAt: number) {
+    const target = creditRequest(request, new Set(this.#walletIds().map(w => w.address)));
+    await this.#chain.assertSigningRevision?.();
+    await this.#checkMoneyPending(this.mainAddress);
+    if (target.recipient !== this.mainAddress) await this.#checkMoneyPending(target.recipient);
+    const [floor, keep] = await Promise.all([this.#floor(), this.#keepOnAll("main")]);
+    const reserve = keep - this.#chain.transferFeeLamports;
+    return creditTerms(this.#chain, this.mainAddress, target, id, expiresAt, reserve > floor ? reserve : floor);
+  }
+
+  async quoteCredit(request: CreditRequest): Promise<CreditQuote> {
+    const intent = structuredClone(request);
+    const chainExpires = await this.#chain.clusterTime() + 120;
+    const { quote } = await this.#creditTerms(intent, operationId(), this.#now() + 120_000);
+    this.#saveTransfer({ quote, request: null, chainExpires });
     return quote;
+  }
+
+  async #confirmCredit(quote: CreditQuote, chainExpires: number) {
+    const { id, task, recipient, expiresAt } = quote;
+    const agent = Object.values(this.#store.state.agents).find(a => a.address === recipient);
+    const confirm = async () => {
+      // Once signed, even a lost reply only permits a status check.
+      if (this.#store.operation(id)) return (await this.operationOutcome(id))!;
+      this.#checkQuoteExpiry(expiresAt);
+      if (agent) this.#checkPendingFunding(agent.id);
+      const request = { task, recipient, units: quote.credit.units! };
+      const fresh = await this.#creditTerms(request, id, expiresAt);
+      const fingerprint = operationFingerprint([quote]);
+      if (fingerprint !== operationFingerprint([fresh.quote]))
+        throw new WalletError("PRICE_CHANGED", "The collection terms changed. Review a new quote.");
+      const checkExpiry = await this.#quoteGuard(expiresAt, chainExpires);
+      checkExpiry();
+      const signer = await this.#vault.signer(MAIN_KEY);
+      const workId = agent && `earn_${agent.id}_${task}`;
+      const jobId = Object.values(this.#store.state.jobs).find(job => job.task === task &&
+        (job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address) === recipient)?.id
+        ?? (workId && this.#store.state.workRecords?.[workId] ? workId : undefined);
+      await sendOperation({ chain: this.#chain, store: this.#store, signer, id, fingerprint, checkExpiry,
+        kind: quote.kind, asset: quote.asset, recipient: address(recipient), amount: BigInt(request.units),
+        ...(jobId && { jobId }), expectedFee: BigInt(quote.fee.lamports), instructions: fresh.instructions(signer) });
+      return (await this.operationOutcome(id))!;
+    };
+    const main = () => this.#lock(MAIN_KEY, confirm);
+    return agent ? this.#lock(`wallet:${agent.id}`, main) : main();
   }
 
   async #transferTerms(request: TransferRequest, id: string, expiresAt: number): Promise<TransferQuote> {
@@ -2633,16 +2698,37 @@ export class AgencWallet {
     const pending = this.#store.operation(id)?.state === "pending";
     const saved = await reconcileOperation(this.#chain, this.#store, id, (draft, op) => this.#releaseFunding(draft, op));
     if (!saved) return null;
+    const collected = saved.kind === "collect" && saved.state === "confirmed" ? money(saved.amount, null, USDC) : undefined;
+    if (collected && !saved.recorded && !this.#store.operation(id)?.recorded) {
+      const agent = Object.values(this.#store.state.agents).find(a => a.address === saved.recipient);
+      const entry = this.#store.state.transferQuotes?.[id] ?? this.#store.archive.operation(id)?.quotes.transfer;
+      this.#store.update(draft => {
+        this.#note(draft, { kind: "note", text: `Collected a USDC credit for ${agent?.name ?? "your main balance"}.`,
+          mint: USDC, lamports: BigInt(saved.amount), agentId: agent?.id ?? null,
+          jobId: saved.jobId ?? null, signature: saved.receipt.signature });
+        (draft.moneyOperations ??= {})[id] = { ...saved, recorded: true };
+      });
+      this.#dropBalances({ keepRegistrations: true });
+      this.#emit({ type: "activity" });
+      this.#emit({ type: "overview" });
+      if (agent && entry?.quote.kind === "collect") {
+        const { task } = entry.quote;
+        this.#backgroundWork(this.#creditUsdc(agent.id, task, saved.receipt.signature, async creator =>
+          (await pendingCredit(this.#chain, address(task), address(agent.address), creator)) === null));
+      }
+    }
     if (pending && saved.asset === "USDC" && saved.state !== "pending") {
       this.#dropBalances({ keepRegistrations: true });
       this.#emit({ type: "overview" });
     }
     const { receipt, allowance: _allowance, ...outcome } = saved;
     return { ...outcome, signature: receipt.signature, lastValidBlockHeight: receipt.lastValidBlockHeight,
+      ...(collected && { collected }),
       ...(saved.state === "pending" && { canRetry: await this.#mayRetryOperation(saved) }) };
   }
 
   async #mayRetryOperation(op: MoneyOperation) {
+    if (op.kind === "collect") return false;
     const entry = this.#store.state.transferQuotes?.[op.id] ?? this.#store.archive.operation(op.id)?.quotes.transfer;
     if (entry) {
       try { (await this.#quoteGuard(entry.quote.expiresAt, entry.chainExpires))(); }
@@ -2683,6 +2769,7 @@ export class AgencWallet {
   async confirmTransfer(id: string) {
     const entry = this.#store.state.transferQuotes?.[id] ?? this.#store.archive.operation(id)?.quotes.transfer;
     if (!entry) throw new WalletError("NOT_FOUND", "That transfer quote does not exist.");
+    if (entry.request === null) return this.#confirmCredit(entry.quote, entry.chainExpires);
     const { quote, request } = entry;
     const agent = request.agentId ? this.#agentRecord(request.agentId) : null;
     const key = quote.kind === "reclaim" ? agent!.keyId : MAIN_KEY;
@@ -4883,8 +4970,8 @@ export class AgencWallet {
       delete entry.refundBlockedLamports;
       if (signature !== null) entry.signatures.cancel = signature;
       this.#note(draft, {
-        kind: "refunded",
-        text: entry.mint ? `Refund issued for ${entry.title}.` : isRequest(entry)
+        kind: entry.mint ? "note" : "refunded",
+        text: entry.mint ? `Refund recorded for ${entry.title}. Check USDC credits on Home.` : isRequest(entry)
           ? `${entry.title} was cancelled and the reward came back.`
           : `${entry.title} was cancelled and the price came back.`,
         ...(entry.mint && {mint:entry.mint}),
@@ -6714,8 +6801,8 @@ export class AgencWallet {
   }
 
   /** The job, refreshed from the chain first when it is still running. */
-  // Only an owner opening a settled job reads deferred credits. No history
-  // scan or timer, and never an automatic paid recovery transaction.
+  // An owner opening a settled job also gets a single-ledger credit check.
+  // No history scan or timer, and never an automatic paid recovery transaction.
   async #openedJob(job: JobRecord, isOwner: boolean) {
     const visible = () => isOwner && this.#polls.marketVisible && !this.#polls.held() && !this.#polls.backingOff();
     if (!visible() || job.mint !== USDC || !job.task || job.phase !== "done")
@@ -6739,8 +6826,8 @@ export class AgencWallet {
       const creator = job.role === "working" ? this.#store.state.workRecords?.[job.id]?.parties?.creatorWallet : recipient;
       const credit = await readCredit(creator ? address(creator) : undefined);
       if (credit) {
-        const rent = credit.rentLamports ? ` Withdrawal also returns ${formatMoney(money(credit.rentLamports,null))} in ledger rent.` : "";
-        view.statusText = `${formatMoney(money(credit.amount,null,USDC))} is still owed to this wallet.${rent} Restore access to its USDC account before collecting the credit.`;
+        const rent = credit.rentLamports ? ` Withdrawal also returns ${exactAmount(money(credit.rentLamports,null))} in ledger rent.` : "";
+        view.statusText = `${creditText(credit.amount)} is still owed to this wallet.${rent} Its USDC account could not receive the funds. Collect the credit on Home.`;
       }
     } catch {
       view.statusText += " The wallet could not check for a pending USDC credit.";
@@ -9479,8 +9566,8 @@ export class AgencWallet {
     if (!parties?.workerRegistration || parties.workerWallet !== agent.address) return;
     const facts = await this.#chain.findSettlement(task as Address,parties.creatorWallet as Address,{includeFrozen:true});
     if (this.#closed || facts?.mint !== USDC || facts.worker !== parties.workerRegistration || !facts.sellerUnits) return;
-    // Only an owner opening the job checks for collection. A worker event
-    // alone cannot establish that the ledger paid this seller.
+    // Opening the job or confirming a collection checks the ledger.
+    // A worker event alone cannot establish that it paid this seller.
     if (facts.deferredWallets?.includes(agent.address as Address) &&
         !(await collected?.(parties.creatorWallet as Address))) return;
     if (this.#closed || this.#polls.held()) return;
@@ -9545,6 +9632,10 @@ export class AgencWallet {
           }
           else agent.earnedLamports = (BigInt(agent.earnedLamports) + notice.earnedLamports).toString();
           agent.earn.jobsDone += 1;
+          // A collected credit already has an activity line. The earnings
+          // counters above count only the verified seller share of it.
+          if (mint === USDC && notice.signature && draft.activity.some(a =>
+            a.signature === notice.signature && a.agentId === agentId && a.mint === USDC && a.kind === "note")) return;
           this.#note(draft, {
             kind: "earned",
             text: name === null ? `${agent.name} was paid for a job.` : `${agent.name} was paid for ${name}.`,
@@ -11153,7 +11244,7 @@ export class AgencWallet {
       const own = new Set<string>(accounts);
       let received = false;
       for (const account of accounts) {
-        await indexAccountChanges(this.#chain, this.#store, account, own, (draft, row) => {
+        await indexAccountChanges(this.#chain, this.#store, account, this.mainAddress, own, (draft, row) => {
           received = true;
           this.#note(draft, { kind: "added", text: "Money arrived in your balance.", lamports: BigInt(row.delta) + BigInt(row.payerFee), signature: row.signature });
         });

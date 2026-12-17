@@ -615,7 +615,7 @@ export interface JobView {
    * Null once that record exists, or when not known.
    */
   firstRecordCost: Money | null;
-  operatorPayment?: { address: string; paid: Money; forfeited: Money; sellerNet: Money };
+  operatorPayment?: { address: string; paid: Money; credited?: Money; forfeited: Money; sellerNet: Money; sellerCredited?: Money };
   receiptUrl: string | null;
   error: string | null;
 }

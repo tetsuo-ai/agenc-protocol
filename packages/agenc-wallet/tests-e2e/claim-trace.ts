@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getSignatureFromTransaction, type Transaction } from "@solana/kit";
-import { AgencCoordinationInstruction, identifyAgencCoordinationInstruction, lighthouse, signerChecksBeforeBlockhash, type BlockhashFreeChecks } from "@tetsuo-ai/marketplace-sdk";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, AgencCoordinationInstruction, identifyAgencCoordinationInstruction, lighthouse, signerChecksBeforeBlockhash, type BlockhashFreeChecks } from "@tetsuo-ai/marketplace-sdk";
 import { loadState } from "@tetsuo-ai/agenc-worker";
 import { expect } from "vitest";
 import type { startWorld } from "./harness.js";
@@ -9,7 +9,8 @@ import { USDC } from "../src/token.js";
 function isClaim(tx: Transaction) {
   const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
   if (msg.version !== 0 || !msg.staticAccounts.includes(USDC)) return false;
-  return identifyAgencCoordinationInstruction(msg.instructions.at(-1)!.data!) === AgencCoordinationInstruction.ClaimTaskWithJobSpec;
+  return msg.instructions.some(ix => msg.staticAccounts[ix.programAddressIndex] === AGENC_COORDINATION_PROGRAM_ADDRESS &&
+    identifyAgencCoordinationInstruction(ix.data!) === AgencCoordinationInstruction.ClaimTaskWithJobSpec);
 }
 
 // Observe the worker and SDK on either side of the final VM simulation. Keep

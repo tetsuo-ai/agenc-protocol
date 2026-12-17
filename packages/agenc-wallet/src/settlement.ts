@@ -27,6 +27,7 @@ export interface SentInstruction {
 /** A job and the agent its settlement paid. */
 export interface Settlement {
   mint?: Address;
+  workerAuthority?: Address;
   task: Address;
   creator: Address;
   worker: Address;
@@ -71,9 +72,10 @@ export function settlementOf(instruction: SentInstruction, includeFrozen = false
   const { task, creator, worker, operator } = parsed.accounts;
   const mint = "rewardMint" in parsed.accounts ? parsed.accounts.rewardMint?.address
     : instruction.accounts.length >= 27 ? instruction.accounts[22] : undefined;
+  const authority = "workerAuthority" in parsed.accounts ? parsed.accounts.workerAuthority : parsed.accounts.authority;
   return {
     task: task.address, creator: creator.address, worker: worker.address,
-    ...(mint && mint !== AGENC_COORDINATION_PROGRAM_ADDRESS && { mint }),
+    ...(mint && mint !== AGENC_COORDINATION_PROGRAM_ADDRESS && { mint, workerAuthority: authority.address }),
     ...(operator && { operator: operator.address }),
   };
 }
@@ -137,6 +139,7 @@ export function settlementWorkerIn(value: unknown, task: Address, signature: str
 export interface SettlementFacts {
   mint?: Address;
   sellerUnits?: bigint;
+  sellerCredited?: bigint;
   /** A settlement can record a reward before its recipient can collect it. */
   deferredWallets?: Address[];
   reputation?: { before: number; after: number; signature?: string };
@@ -148,7 +151,7 @@ export interface SettlementFacts {
   feeLamports: bigint;
   /** An operator account named by the settlement, with no paid or forfeited fee event in its complete logs. */
   unpaidOperator?: { address: Address; sellerNet: bigint };
-  operatorPayment?: { address: Address; paid: bigint; forfeited: bigint; sellerNet: bigint };
+  operatorPayment?: { address: Address; paid: bigint; credited?: bigint; forfeited: bigint; sellerNet: bigint; sellerCredited?: bigint };
   /**
    * The service it was hired from, as the program's own hire event names it
    * (for the same job, buyer and agent), or null when no such event was read.
@@ -183,7 +186,7 @@ export async function settlementFactsIn(
   if (settlement === null) return null;
   const logs = record(record(value)?.meta)?.logMessages;
   if (!Array.isArray(logs) || !logs.every((line) => typeof line === "string")) return null;
-  return settlementFactsFromLogs(logs as string[], task, settlement.worker, creator, settlement.operator, signature, settlement.mint);
+  return settlementFactsFromLogs(logs as string[], task, settlement.worker, creator, settlement.operator, signature, settlement.mint, settlement.workerAuthority);
 }
 
 /**
@@ -199,6 +202,7 @@ export async function settlementFactsFromLogs(
   operator?: Address,
   signature?: string,
   mint?: Address,
+  workerAuthority?: Address,
 ): Promise<SettlementFacts | null> {
   const events = parseAgencCoordinationEvents(logs);
   for (const event of events) {
@@ -223,6 +227,19 @@ export async function settlementFactsFromLogs(
       }
     }
     const priceLamports = event.data.amount + event.data.protocolFee + shares;
+    // RewardDistributed and OperatorFeePaid also describe deferred legs. A
+    // deposit or bond for the same wallet need not be the reward itself.
+    const credited = (wallet: Address, units: bigint) => mint && events.some(e =>
+      e.eventName === "TokenCreditDeferred" && e.data.task === task && e.data.mint === mint &&
+      e.data.wallet === wallet && e.data.amount === units);
+    const sellerCredited = workerAuthority && credited(workerAuthority, event.data.amount);
+    if (operatorPayment) {
+      if (credited(operatorPayment.address, operatorPayment.paid)) {
+        operatorPayment.credited = operatorPayment.paid;
+        operatorPayment.paid = 0n;
+      }
+      if (sellerCredited) operatorPayment.sellerCredited = event.data.amount;
+    }
     // At one basis point or more, only a price below 10,000 can round to zero.
     // A shortened log could omit a later fee event. It cannot prove a zero leg.
     const unpaid = !operatorPayment && operator && priceLamports < 10_000n &&
@@ -242,6 +259,7 @@ export async function settlementFactsFromLogs(
     return {
       worker,
       ...(mint && { mint, sellerUnits: event.data.amount }),
+      ...(sellerCredited && { sellerCredited: event.data.amount }),
       ...(deferredWallets.length > 0 && { deferredWallets }),
       ...(reputation && { reputation }),
       ...(unpaid && { unpaidOperator: { address: operator, sellerNet: event.data.amount } }),

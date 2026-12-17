@@ -197,7 +197,7 @@ function statusText(
 ): string {
   const amount = formatMoney(price);
   if (job.mint === USDC_MINT && job.role === "buying" && status === "refunded")
-    return job.error ?? `Refund issued for ${amount}.`;
+    return job.error ?? "Refund recorded. Check USDC credits on Home.";
   if (job.role === "buying" && status === "delivered" && job.tokenReward && job.mint !== USDC_MINT) {
     return "Delivered. This wallet cannot pay token rewards.";
   }

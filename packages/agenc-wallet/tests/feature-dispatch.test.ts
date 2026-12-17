@@ -28,7 +28,7 @@ describe("feature routes use the feature owners' handlers", () => {
   it("refuses an agent every owner money route before the wallet is reached", async () => {
     const quoteTransfer = vi.fn(async () => ({ id: "q" }));
     const table = routes({ quoteTransfer, pendingTransfers: quoteTransfer, contestRegistrations: quoteTransfer });
-    for (const method of ["wallet.transferQuote", "wallet.confirmTransfer", "wallet.pendingTransfers", "wallet.operationOutcome",
+    for (const method of ["wallet.usdcCredits", "wallet.creditQuote", "wallet.transferQuote", "wallet.confirmTransfer", "wallet.pendingTransfers", "wallet.operationOutcome",
       "wallet.moneyHistory", "jobs.publishReview", "jobs.contestRegistrations", "jobs.contestStake", "jobs.retireRegistration"] as const) {
       expect(await code(() => (table[method] as (p: unknown, s: unknown) => Promise<unknown>)({ id: "x", jobId: "j" }, agent)), method).toBe("NOT_ALLOWED");
     }

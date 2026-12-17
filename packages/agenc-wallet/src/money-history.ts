@@ -1,9 +1,11 @@
 import type { Address, GetSignaturesForAddressApi, GetTransactionApi, Rpc, Signature } from "@solana/kit";
+import { parseAgencCoordinationEvents } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import type { StateStore, WalletState } from "./store.js";
 import { instructionKind, sentKind } from "./sent-records.js";
 
 import { ata, SPL, USDC } from "./token.js";
+import { money } from "./views.js";
 import type { AccountChange, HistoryRow } from "./client/money-operations.js";
 export type { AccountChange, HistoryRow } from "./client/money-operations.js";
 interface Backfill { before: string; until?: string; gap?: string }
@@ -12,6 +14,20 @@ declare module "./store.js" {
   interface WalletState { moneyCursors?: Record<string, Cursor>; moneyRows?: Record<string, HistoryRow> }
 }
 export interface ChangePage { rows: AccountChange[]; end: boolean; gap?: string }
+
+/** Only for successful transactions. The SDK attributes events to the emitting program. */
+export function creditEvents(logs: readonly string[]) {
+  const receipts = new Map<Address, NonNullable<AccountChange["usdcCredits"]>>();
+  for (const event of parseAgencCoordinationEvents(logs)) {
+    if (event.eventName !== "TokenCreditDeferred" && event.eventName !== "TokenCreditWithdrawn") continue;
+    const { task, wallet, mint, amount } = event.data;
+    if (mint !== USDC || !amount) continue;
+    const entries = receipts.get(wallet) ?? [];
+    entries.push({ kind: event.eventName === "TokenCreditDeferred" ? "credited" : "collected", task, amount: money(amount, null, USDC) });
+    receipts.set(wallet, entries);
+  }
+  return receipts;
+}
 
 export async function readChangePage(rpc: Rpc<GetTransactionApi & GetSignaturesForAddressApi>, account: Address, before?: string, until?: string): Promise<ChangePage> {
   const list = await rpc.getSignaturesForAddress(account, { limit: 12, ...(before && { before: before as Signature }),
@@ -65,7 +81,8 @@ export async function readAccountChange(rpc: Rpc<GetTransactionApi>, account: Ad
       }
     }
     const step = index === 0 && meta.err === null ? instructionKind(tx!.transaction.message.instructions) : null;
-    return { signature, account, ...(tokenDelta && {tokenDelta}), delta: String(delta), payerFee: String(fee), ...(step && { step }),
+    const usdcCredits = meta.err === null && meta.logMessages && creditEvents(meta.logMessages).get(account);
+    return { signature, account, ...(usdcCredits && { usdcCredits }), ...(tokenDelta && {tokenDelta}), delta: String(delta), payerFee: String(fee), ...(step && { step }),
       failed: meta.err !== null, at: tx!.blockTime == null ? null : Number(tx!.blockTime) * 1000,
       externalSender: meta.err === null && credits.length === 1 ? credits[0]! : null };
 }
@@ -73,8 +90,24 @@ export async function readAccountChange(rpc: Rpc<GetTransactionApi>, account: Ad
 export function classifyChange(state: WalletState, change: AccountChange, own: ReadonlySet<string>, archive?: StateStore["archive"]): HistoryRow {
   if (change.failed) return { ...change, kind: "fee" };
   const op = Object.values(state.moneyOperations ?? {}).find(row => row.receipt.signature === change.signature) ?? archive?.bySignature(change.signature);
+  if (op?.kind === "collect") {
+    const row: HistoryRow = { ...change, ...(op.jobId && { jobId: op.jobId }), kind: "collection" };
+    // Logs can be truncated. A confirmed local withdrawal guarded the entire
+    // ledger. Only its recipient, never a separate SOL sponsor, got that amount.
+    if (!row.usdcCredits?.length && op.state === "confirmed" && op.asset === "USDC" && op.recipient === change.account) {
+      const { quote } = state.transferQuotes?.[op.id] ?? archive?.operation(op.id)?.quotes.transfer ?? {};
+      if (quote?.kind === "collect" && quote.recipient === change.account && quote.credit.units === op.amount)
+        row.usdcCredits = [{ kind: "collected", task: quote.task, amount: money(op.amount, null, USDC) }];
+    }
+    return row;
+  }
   if (op) return { ...change, ...(op.jobId && { jobId: op.jobId }), kind:
     op.kind === "rating" ? "rating" : op.kind === "retirement" ? "stake return" : "transfer" };
+  if (change.usdcCredits?.length) {
+    const jobId = Object.values(state.jobs).find(job => Object.values(job.signatures).includes(change.signature))?.id
+      ?? sentKind(state, change.signature)?.jobId;
+    return { ...change, ...(jobId && { jobId }), kind: change.usdcCredits.some(c => c.kind === "collected") ? "collection" : "credit" };
+  }
   for (const job of Object.values(state.jobs)) {
     const effect = Object.entries(job.signatures).find(([, sig]) => sig === change.signature)?.[0];
     if (effect) return { ...change, jobId: job.id, kind: effect === "close" ? "rent" :
@@ -100,7 +133,7 @@ export function classifyChange(state: WalletState, change: AccountChange, own: R
   return { ...change, kind: BigInt(change.delta) === -BigInt(change.payerFee) && BigInt(change.payerFee) > 0n ? "fee" : "other" };
 }
 
-export async function indexAccountChanges(chain: Chain, store: StateStore, account: Address, own: ReadonlySet<string>, onDeposit: (draft: WalletState, row: HistoryRow) => void) {
+export async function indexAccountChanges(chain: Chain, store: StateStore, account: Address, main: Address, own: ReadonlySet<string>, onDeposit: (draft: WalletState, row: HistoryRow) => void) {
   const cursor = store.state.moneyCursors?.[account] ?? {};
   const read = async (before?: string, until?: string): Promise<ChangePage> => {
     try {
@@ -134,6 +167,19 @@ export async function indexAccountChanges(chain: Chain, store: StateStore, accou
       if (s.moneyRows?.[key] || store.archive.hasChange(account, change.signature)) continue;
       const row = classifyChange(s, change, own, store.archive);
       (s.moneyRows ??= {})[key] = row;
+      // A cancellation can award a refund and other amounts. Only change
+      // the refund line for the payer's own matching receipt.
+      const job = row.jobId && s.jobs[row.jobId];
+      if (job && job.mint === USDC && job.outcome === "refunded" && job.signatures.cancel === row.signature &&
+          !row.failed && (job.payer === "main" ? main : s.agents[job.agentId]?.address) === account) {
+        const note = s.activity.find(a => a.jobId === job.id && a.signature === row.signature && a.mint === USDC);
+        const deferred = row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports);
+        if (note && deferred) note.text = `Refund credited for ${job.title}.`;
+        else if (note && row.tokenDelta?.units === job.priceLamports) {
+          note.kind = "refunded";
+          note.text = `Refund transferred for ${job.title}.`;
+        }
+      }
       if (row.kind === "deposit") onDeposit(s, row);
     }
     const newest = live.rows[0]?.signature ?? head;

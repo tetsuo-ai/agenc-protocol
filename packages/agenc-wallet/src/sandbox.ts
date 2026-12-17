@@ -1,6 +1,6 @@
 import { USDC } from "./token.js";
 import { operationTransport } from "./operation-transport.js";
-import type { AccountChange } from "./money-history.js";
+import { creditEvents, type AccountChange } from "./money-history.js";
 import { escrowEvent } from "./child-escrow.js";
 import { balanceChanges, transactionAccounts, workSimulationMessage } from "./work-simulation.js";
 // A whole marketplace in this process, for practice and for tests: the REAL
@@ -494,13 +494,17 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       });
       const step = instructionKind(("instructions" in message ? message.instructions : [])
         .map(ix => ({ programId: message.staticAccounts[ix.programAddressIndex], data: ix.data })));
-      for (const change of changes) {
+      // Credit recipients can have a zero SOL delta, including when main sponsors collection.
+      const credits = creditEvents(result.logs);
+      const creditedOnly = [...credits.keys()].filter(address => !changes.some(row => row.address === address));
+      for (const change of [...changes, ...creditedOnly.map(address => ({ address, lamports: "0" }))]) {
+        const usdcCredits = credits.get(change.address);
         const transfers = ("instructions" in message ? message.instructions : []).filter(ix => message.staticAccounts[ix.programAddressIndex] === SYSTEM_PROGRAM_ADDRESS &&
           ix.data?.length === 12 && Buffer.from(ix.data).readUInt32LE() === 2 && keys[ix.accountIndices?.[1] ?? -1] === change.address);
         const transfer = transfers.length === 1 ? transfers[0] : null;
         const sender = transfer && String(Buffer.from(transfer.data!).readBigUInt64LE(4)) === change.lamports ?
           keys[transfer.accountIndices![0]!] : null;
-        moneyChanges.unshift({ signature: result.signature, account: change.address, delta: change.lamports,
+        moneyChanges.unshift({ signature: result.signature, account: change.address, delta: change.lamports, ...(usdcCredits && { usdcCredits }),
           payerFee: change.address === payer ? String(BASE_FEE_LAMPORTS * BigInt(Object.keys(signedTx.signatures).length)) : "0",
           at: Date.now(), failed: false, externalSender: sender ?? null, ...(step && change.address === payer && { step }) });
       }
@@ -702,7 +706,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       const logs = exit?.logs ?? settledLogs.get(task);
       if (settlement === undefined || logs === undefined) return null;
       const { worker, operator } = settlement;
-      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task), settlement.mint);
+      const facts = await settlementFactsFromLogs(logs, task, worker, creator, operator, exit ? undefined : settlementSignatures.get(task), settlement.mint, settlement.workerAuthority);
       if (facts === null || options?.listing !== true) return facts;
       return { ...facts, listing: hiredListingFromLogs(hireLogs.get(task) ?? [], task, creator, worker) };
     },

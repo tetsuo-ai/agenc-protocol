@@ -40,11 +40,24 @@ export type TransferQuote = {
   /** payer supplies the USDC. feePayer pays fee and rent and keeps retainedSol. */
   | { asset: "USDC"; feePayer: string; feeNote: string; rent: Money; createRecipientAccount: boolean; retainedSol: Money }
 );
+/** One merged entitlement per task and wallet, independent of the job journal. */
+export interface UsdcCredit {
+  task: string; recipient: string; credit: Money; rentRefund: Money;
+}
+export interface CreditRequest { task: string; recipient: string; units: string }
+export interface CreditQuote extends UsdcCredit {
+  kind: "collect"; asset: "USDC"; id: string; network: string; expiresAt: number;
+  /** Main pays only SOL. The original wallet receives the full credit. */
+  payer: string; creator: string; fee: Money; rent: Money; createRecipientAccount: boolean;
+  maximumDebit: Money; retainedSol: Money;
+}
 export interface RatingQuote {
   id: string; jobId: string; task: string; listing: string; payer: string; score: number;
   fee: Money; rent: Money; maximumDebit: Money; expiresAt: number;
 }
 export interface AccountChange {
+  /** The program's receipts. Credited units are not a change to the token balance. */
+  usdcCredits?: { kind: "credited" | "collected"; task: string; amount: Money }[];
   /** Signed change to the canonical token account, separate from the SOL delta. */
   tokenDelta?: Money;
   signature: string; account: string; delta: string; payerFee: string; at: number | null;
@@ -58,7 +71,7 @@ export interface HistoryQuery { account?: string; jobId?: string; before?: Histo
 export interface HistoryRow extends AccountChange {
   kind: "deposit" | "fee" | "refund" | "rent" | "transfer" | "settlement" | "job funding" | "job check" | "job update" | "rating" | "stake return" | "service setup" | "other"
     | "registration" | "job claim" | "job delivery" | "job release" | "dispute"
-    | "turn-down";
+    | "turn-down" | "credit" | "collection";
   jobId?: string;
 }
 
@@ -67,15 +80,18 @@ export interface ContestStakeQuote {
   reusedRegistration: boolean; obligations: string[]; stake: Money; retainedRent: Money; fee: Money; credit: Money; netCredit: Money;
 }
 export interface PaymentOutcome {
+  collected?: Money;
   canRetry?: boolean;
   asset?: TransferRequest["asset"];
   id: string; signature: string; state: "pending" | "confirmed" | "failed";
 }
 
 export interface MoneyMethods {
+  "wallet.usdcCredits": { params: Record<string, never>; result: UsdcCredit[] };
+  "wallet.creditQuote": { params: CreditRequest; result: CreditQuote };
   "wallet.transferQuote": { params: TransferRequest; result: TransferQuote };
   "wallet.confirmTransfer": { params: { id: string }; result: PaymentOutcome };
-  "wallet.pendingTransfers": { params: Record<string, never>; result: { quote: TransferQuote; outcome: PaymentOutcome }[] };
+  "wallet.pendingTransfers": { params: Record<string, never>; result: { quote: TransferQuote | CreditQuote; outcome: PaymentOutcome }[] };
   "wallet.operationOutcome": { params: { id: string }; result: PaymentOutcome | null };
   "wallet.moneyHistory": { params: HistoryQuery; result: { query: Omit<HistoryQuery, "before">; next: HistoryCursor | null; rows: HistoryRow[]; gaps: { account: string; message: string }[];
     /** True while a recent move of money this wallet made is not in the history yet. */

@@ -1,5 +1,5 @@
 import { describe, it, expect, expectTypeOf } from "vitest";
-import { address, getAddressEncoder } from "@solana/kit";
+import { address, getAddressEncoder, type Address } from "@solana/kit";
 import { formatMoney, parseUsdc, USDC_MINT } from "../src/client/format.js";
 import type { TokenInput } from "../src/client/index.js";
 import { money, approvalView } from "../src/views.js";
@@ -114,10 +114,51 @@ import {
 import { AccountRole } from "@solana/kit";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS as program } from "@tetsuo-ai/marketplace-sdk";
 import { createHash } from "node:crypto";
+import { listCredits } from "../src/usdc-credits.js";
 
 const buyer = address("11111111111111111111111111111111");
 const task = address("SysvarC1ock11111111111111111111111111111111");
 const worker = program;
+it("scans extended USDC ledgers once for all owned wallets and verifies each matching PDA", async () => {
+  const data = Buffer.alloc(861 + 48);
+  data.set(createHash("sha256").update("account:TokenLedger").digest().subarray(0, 8));
+  const key = getAddressEncoder();
+  for (const [i, address] of [task, USDC, buyer].entries()) data.set(key.encode(address!), 8 + 32 * i);
+  data.writeBigUInt64LE(1n, 104);
+  data.writeBigUInt64LE(1n, 112);
+  data.writeUInt32LE(13, 281);
+  for (let i = 0; i < 13; i++) {
+    const start = 285 + 48 * i;
+    data.set(i === 0 ? key.encode(buyer) : i === 12 ? key.encode(worker) : Buffer.alloc(32, i), start);
+    data.writeBigUInt64LE(BigInt(i + 1), start + 32);
+    data.writeBigUInt64LE(BigInt(i * 5000), start + 40);
+  }
+  const [book] = await ledger(task);
+  let calls = 0;
+  const rows = [{ address: book, data }];
+  const gpa = { async getProgramAccounts({ filters }: { filters: readonly unknown[] }) {
+    calls++;
+    expect(filters).toEqual([
+      { memcmp: { offset: 0, bytes: Uint8Array.from(data.subarray(0, 8)) } },
+      { memcmp: { offset: 40, bytes: Uint8Array.from(key.encode(USDC)) } },
+    ]);
+    return rows;
+  } };
+  const own = new Set([buyer, worker]);
+  expect(await listCredits({ gpa }, own)).toEqual([
+    { task, recipient: buyer, credit: money(1n, null, USDC), rentRefund: money(0n, null) },
+    { task, recipient: worker, credit: money(13n, null, USDC), rentRefund: money(60_000n, null) },
+  ]);
+  expect(calls).toBe(1);
+  rows[0]!.address = task;
+  await expect(listCredits({ gpa }, own)).rejects.toThrow();
+  rows[0]!.address = book;
+  data.set(key.encode(worker), 285);
+  await expect(listCredits({ gpa }, own)).rejects.toThrow();
+  data.set(key.encode(task), 40);
+  await expect(listCredits({ gpa }, own)).rejects.toThrow();
+});
+
 it("keeps the worker model budget, claim collateral and refunds independent of SOL rent", () => {
   expect(jobPayCents(1_009_999n, 123, USDC)).toBe(100);
   const details = {
@@ -283,8 +324,66 @@ it("places canonical token accounts before the original worker and signer bundle
   expect(cancel.named.creatorTokenAccount).toBe(buyerAta);
 });
 
-import { readAccountChange } from "../src/money-history.js";
+import { classifyChange, indexAccountChanges, readAccountChange } from "../src/money-history.js";
 import { workerMint } from "../src/worker-jobs.js";
+it("keeps verified credit events separate from SOL movement and transferred USDC", async () => {
+  const event = (name: string, owner: Address = buyer, mint: Address = USDC) => {
+    const data = Buffer.alloc(112);
+    data.set(createHash("sha256").update("event:" + name).digest().subarray(0, 8));
+    for (const [i, key] of [task, mint, owner].entries()) data.set(getAddressEncoder().encode(key!), 8 + 32 * i);
+    data.writeBigUInt64LE(300_000n, 104);
+    return "Program data: " + data.toString("base64");
+  };
+  const tx = (logMessages: string[], err: unknown = null) => readAccountChange({ getTransaction: () => ({ send: async () => ({
+    transaction: { signatures: ["sig"], message: { accountKeys: [{ pubkey: buyer }], instructions: [] } },
+    meta: { err, fee: 5000n, preBalances: [55_000n], postBalances: [50_000n], logMessages },
+  }) }) } as never, buyer, "sig" as never);
+  const logs = [`Program ${program} invoke [1]`, event("TokenCreditDeferred"), event("TokenCreditDeferred", worker),
+    event("TokenCreditDeferred", buyer, SPL), event("TokenCreditWithdrawn"), `Program ${program} success`];
+  const receipt = await tx(logs);
+  expect(receipt?.delta).toBe("-5000");
+  expect(receipt?.tokenDelta).toBeUndefined();
+  expect(receipt?.usdcCredits).toEqual(["credited", "collected"].map(kind => ({ kind, task, amount: money(300_000n, null, USDC) })));
+  expect((await tx(logs, {}))?.usdcCredits).toBeUndefined();
+  expect((await tx([`Program ${SPL} invoke [1]`, event("TokenCreditDeferred"), `Program ${SPL} success`]))?.usdcCredits).toBeUndefined();
+});
+
+it("recovers a collection from the confirmed receipt only for the recipient when logs are missing", () => {
+  const credit = money(300_000n, null, USDC);
+  const op = { id: "q", kind: "collect", asset: "USDC", recipient: worker, state: "confirmed",
+    amount: credit.units, receipt: { signature: "sig" } };
+  const quote = { kind: "collect", task, recipient: worker, credit };
+  const state = { moneyOperations: { q: op }, transferQuotes: { q: { quote } } };
+  const history = (account: Address, failed = false) => classifyChange(state as never, {
+    signature: "sig", delta: "0", payerFee: "0", externalSender: null, at: null, account, failed,
+  }, new Set([buyer, worker]));
+  expect(history(worker).usdcCredits).toEqual([{ kind: "collected", task, amount: credit }]);
+  expect(history(buyer).usdcCredits).toBeUndefined();
+  expect(history(worker, true).usdcCredits).toBeUndefined();
+  op.state = "pending";
+  expect(history(worker).usdcCredits).toBeUndefined();
+});
+
+it("updates a refund only from the payer's own credit or transfer receipt", async () => {
+  const job = { id: "job", task, mint: USDC, payer: "main", agentId: "agent", title: "Work",
+    outcome: "refunded", signatures: { cancel: "sig" }, priceLamports: "300000" };
+  const note = { signature: "sig", kind: "note", jobId: job.id, mint: USDC, text: "Refund recorded" };
+  const state = { jobs: { job }, agents: { agent: { address: worker } }, activity: [note] };
+  const store = { state, update: (apply: (s: typeof state) => void) => apply(state), archive: {
+    hasChange: () => false, bySignature: () => undefined,
+  } };
+  async function index(account: Address, deferred: boolean) {
+    const amount = money(300_000n, null, USDC);
+    const row = { signature: "sig", delta: "0", payerFee: "0", account, failed: false,
+      ...(deferred ? { usdcCredits: [{ kind: "credited", task, amount }] } : { tokenDelta: amount }) };
+    const chain = { accountChanges: async () => ({ end: true, rows: [row] }) };
+    await indexAccountChanges(chain as never, store as never, account, buyer, new Set([buyer, worker]), () => {});
+  }
+  await index(worker, true);
+  expect(note.text).toBe("Refund recorded");
+  await index(buyer, false);
+  expect(note).toMatchObject({ kind: "refunded", text: "Refund transferred for Work." });
+});
 import { scanMintLimits, serviceMintLimits } from "../src/earn.js";
 it("indexes a receipt's signed token and SOL deltas without another RPC", async () => {
   const accountKeys = [{ pubkey: buyer }, { pubkey: await ata(buyer) }];
