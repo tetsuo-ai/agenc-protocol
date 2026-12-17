@@ -9,6 +9,22 @@ const code = (call: () => unknown) => Promise.resolve().then(call).then(() => "o
 const routes = (wallet: object = {}) => featureRoutes(wallet as AgencWallet);
 
 describe("feature routes use the feature owners' handlers", () => {
+  it("only lets the owner announce the key door or recheck a single seller", async () => {
+    const checkRoom = vi.fn(async () => {});
+    const check = routes({ checkRoom })["earn.checkRoom"];
+    expect(AGENT_METHODS).not.toContain("earn.checkRoom");
+    for (const request of [{ ready: false }, { ready: true }, { agentId: "seller" }]) {
+      expect(await code(() => check(request, agent))).toBe("NOT_ALLOWED");
+      expect(checkRoom).not.toHaveBeenCalled();
+      expect(await check(request, owner)).toEqual({});
+      expect(checkRoom).toHaveBeenCalledExactlyOnceWith(request);
+      checkRoom.mockClear();
+    }
+    expect(await code(() => check({ agentId: "" }, owner))).toBe("BAD_REQUEST");
+    expect(await code(() => check({ ready: 1 } as never, owner))).toBe("BAD_REQUEST");
+    expect(checkRoom).not.toHaveBeenCalled();
+  });
+
   it("refuses an agent every owner money route before the wallet is reached", async () => {
     const quoteTransfer = vi.fn(async () => ({ id: "q" }));
     const table = routes({ quoteTransfer, pendingTransfers: quoteTransfer, contestRegistrations: quoteTransfer });

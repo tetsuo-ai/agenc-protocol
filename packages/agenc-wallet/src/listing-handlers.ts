@@ -4,6 +4,17 @@ import { WalletError } from "./errors.js";
 
 export function listingHandlers(wallet: AgencWallet) {
   return {
+    "earn.checkRoom": async (p: ListingMethods["earn.checkRoom"]["params"], session: { role: string }) => {
+      if (session.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only Desktop can request a room check.");
+      if ("ready" in p) {
+        if (typeof p.ready !== "boolean" || "agentId" in p) throw new WalletError("BAD_REQUEST", "Check the room status.");
+        await wallet.checkRoom({ ready: p.ready });
+      } else {
+        if (typeof p.agentId !== "string" || !p.agentId) throw new WalletError("BAD_REQUEST", "Choose a seller.");
+        await wallet.checkRoom({ agentId: p.agentId });
+      }
+      return {};
+    },
     "listings.preferences": (p: ListingMethods["listings.preferences"]["params"], session: { role: string }) => {
       if (session.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can change inquiry preferences.");
       return wallet.setListingInquiries(p.agentId, p.listing, p.inquiries);

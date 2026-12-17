@@ -229,7 +229,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready"] as const);
 
 export interface WalletOverview {
   /**
@@ -241,6 +241,7 @@ export interface WalletOverview {
    * - "job-spend-quotes": durable call outcomes, paged approvals and all-in daily limits.
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
+   * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
    * Clients may ignore this field and any capability they do not recognize.
    */
   capabilities: string[];

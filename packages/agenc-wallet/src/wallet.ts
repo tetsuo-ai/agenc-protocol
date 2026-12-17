@@ -38,7 +38,7 @@ import { childRatingSigner } from "./child-rating.js";
 import { deliveredChildShare, signChildShare, stageChildShare } from "./child-share.js";
 import { ChildHires, childDigest, childPolicyFor, readChildEvidence, refuseChild, sameGrant } from "./child-hire.js";
 import { childForJob, childHolds, childOwnsKey, childState } from "./child-hire-store.js";
-import { ExecutorCapabilityError, parseJobBrief } from "@tetsuo-ai/agenc-worker";
+import { ExecutorBudgetError, ExecutorCapabilityError, ExecutorError, parseJobBrief } from "@tetsuo-ai/agenc-worker";
 // The wallet: one main balance, one small wallet per agent, and a journal of
 // every job. It accepts plain requests ("hire this", "approve that"), decides
 // whether the agent's own allowance covers them or a person must say yes,
@@ -144,6 +144,7 @@ import {
 } from "./approval.js";
 import {
   EarnHost,
+  KeyDoorUnavailable,
   maximumOfferPrice,
   failureWords,
   type EarnedJob,
@@ -1026,6 +1027,7 @@ export class AgencWallet {
   #closePromise: Promise<void> | null = null;
   readonly #background = new Set<Promise<unknown>>();
   readonly #listingAbort = new AbortController();
+  readonly #roomFailures = new Map<string, { error: KeyDoorUnavailable | ExecutorError; at: number }>();
   /** Set while closing: every service comes off offer, since nobody will do the work. */
   #closing = false;
   /** Agents being stopped earning for good right now. */
@@ -8030,7 +8032,14 @@ export class AgencWallet {
     return this.#earn.workerLane(agentId, false, readonly);
   }
 
-  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false) {
+  /** Only a failed service check that still blocks open jobs belongs on the picker. */
+  #roomFailure(agentId: string): string | undefined {
+    const failure = this.#roomFailures.get(agentId)?.error;
+    if (!failure || !this.#earn.awaitingListings(agentId) || this.#agentRecord(agentId).earn.pendingListingSends?.length) return;
+    return failure instanceof KeyDoorUnavailable ? failure.message : "The service failed its job room check.";
+  }
+
+  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false): Promise<MethodResult<"work.list">> {
     if (!Number.isSafeInteger(offset) || offset < 0) throw new WalletError("BAD_REQUEST", "That page is not available.");
     this.#agentRecord(agentId);
     const target = task === undefined ? undefined : workAddress(task);
@@ -8053,23 +8062,40 @@ export class AgencWallet {
       }
     }
     const dispatch = this.#workLane(agentId, existing ? "held" : "claim", true);
+    const roomFailure = !existing && !resultWatch && this.#roomFailure(agentId);
+    if (roomFailure) return { jobs: [], next: null, held: null, roomFailure,
+      ...(target && { eligibility: { task: target, code: "room", message: roomFailure, retryable: true } }) };
     const rate = await this.#workRate();
     return dispatch(async (ctx, agent) => {
       // Only the passive result watcher carries a clock estimate between
       // views. An explicit look starts with a new sample. No signer uses it.
+      // The worker returns per-job eligibility only for an address. Preserve a
+      // failed check on an otherwise empty page without exposing executor text.
+      let failed = false;
       const { held, page } = await readFor("display", () => this.#workDisplays.read(ctx, this.#chain.previewWork, existing ?? target,
         resultWatch ? "watch" : existing ? "held" : "open",
         async () => (resultWatch ? this.#estimatedClock()?.seconds : undefined) ?? (await this.#readTrackingClock()).seconds,
         async display => {
+          failed = false;
           const held = await heldWork(display, agent);
+          const inspect: WorkerContext = target || !display.checkExecutionReady ? display : { ...display,
+            checkExecutionReady: async request => {
+              try { return await display.checkExecutionReady!(request); }
+              catch (error) {
+                if (!request.signal?.aborted && !(error instanceof ExecutorCapabilityError || error instanceof ExecutorBudgetError)) failed = true;
+                throw error;
+              }
+            } };
           const page = held || existing ? { jobs: [], next: null, eligibility: target ? heldWorkEligibility(target, held?.task ?? existing) : undefined }
-            : await browseOpenWork(display, agent, offset, target);
+            : await browseOpenWork(inspect, agent, offset, target);
           return { held, page };
         }));
       const view = (job: OpenWork | HeldWork) => workerJob(job, rate, this.#chain.transferFeeLamports);
       // Jobs left out only because this agent's own money cannot pay to take them (rt15-a): how many, and the least it needs.
       const short = "shortOfMoney" in page ? page.shortOfMoney : undefined;
       return { ...("eligibility" in page && page.eligibility && { eligibility: page.eligibility }),
+        ...(failed && !page.jobs.length && !short && !("shortOfUsdc" in page && page.shortOfUsdc)
+          ? { roomFailure: "The selected room cannot take this job." } : {}),
         ...("shortOfUsdc" in page && page.shortOfUsdc && { shortOfUsdc: page.shortOfUsdc }),
         // The page's listing was gone, so this is page 1 of a new one (review 0.1.17 money 8, MAJOR 1).
         ...("relisted" in page && page.relisted && { relisted: true as const }),
@@ -8362,6 +8388,8 @@ export class AgencWallet {
     const dispatch = this.#workLane(agentId, action, true);
     await readFor("action", () => this.#refreshWorkQuotes());
     await this.#reconcileWorkAllowance(agentId);
+    const failure = action === "claim" && !this.#earn.chosenClaimTask(agentId) && this.#roomFailure(agentId);
+    if (failure) throw new WalletError("NOT_ALLOWED", failure, { retryable: true });
     const rate = await this.#workRate();
     const prices = new Map<string, bigint>();
     const workSizes = new Map<string, number>();
@@ -9289,6 +9317,7 @@ export class AgencWallet {
       if (this.#closed || !current.earn.enabled || current.earn.retiredAt != null) return;
       // Reconcile stored listing intent before admitting work after a restart.
       if (!await this.#advanceOffer(agent.id, pass)) {
+        if (this.#roomFailure(agent.id)) return;
         throw new WalletError("NETWORK", "The services must be reconciled before taking jobs.");
       }
       if (this.#earn.isRecovering(agent.id)) {
@@ -10090,18 +10119,48 @@ export class AgencWallet {
     return pendingOffers;
   }
 
+  /** A launch wakes only checks stopped by a missing door. The owner can also
+   * request a new check for one seller. Neither request changes listing intent. */
+  async checkRoom(request: MethodParams<"earn.checkRoom">): Promise<void> {
+    if ("ready" in request) {
+      this.#earn.setKeyDoor(request.ready);
+      if (!request.ready) return;
+    }
+    for (const [id, { error }] of [...this.#roomFailures]) {
+      if ("ready" in request ? !(error instanceof KeyDoorUnavailable) : id !== request.agentId || !this.#roomFailure(id)) continue;
+      await this.#advanceOffer(id, "background", error);
+    }
+  }
+
   /**
    * Bring what is on the marketplace in line with what the person wants on
    * offer. Each step reads the chain first and sends at most one transaction,
    * so it can be repeated or interrupted anywhere. Never throws.
    */
-  #advanceOffer(agentId: string, pass: "requested" | "background" | "shutdown" = "requested"): Promise<boolean> {
+  #advanceOffer(agentId: string, pass: "requested" | "background" | "shutdown" = "requested", retry?: Error): Promise<boolean> {
     const shutdown = pass === "shutdown";
     if (this.#store.state.businessRecovery?.requiresConsent) return Promise.resolve(false);
     if (this.#closed && !shutdown) return Promise.resolve(false);
     // One agent's services one after another: they share its wallet.
     return this.#lock(`offer:${agentId}`, async () => {
       if (this.#closed && !shutdown) return false;
+      const failed = this.#roomFailures.get(agentId);
+      if (retry) {
+        // Check under the seller lock. A queued request must not repeat a pass,
+        // race an uncertain send or revive a seller the person switched off.
+        const earn = this.#store.state.agents[agentId]?.earn;
+        if (failed?.error !== retry || !earn?.enabled || earn.retiredAt != null ||
+            !earn.listingReconciliationRequired || earn.pendingListingSends?.length || !this.#earn.canTakeJobs(agentId) ||
+            this.#closing || this.#chain.rpcPaused || this.#polls.backingOff()) return false;
+      } else if (pass === "background" && failed && monotonicMs() - failed.at < 5_000) {
+        // openConfigured resumes sellers and start() immediately runs housekeeping.
+        // Don't probe the same blocked services twice on launch. Pauses and
+        // uncertain sends still need their normal reconciliation.
+        const agent = this.#agentRecord(agentId);
+        if (this.#earn.awaitingListings(agentId) && !agent.earn.pendingListingSends?.length &&
+            agentOffers(agent).every(offer => offer.status === "paused" || this.#wantsLive(agent, offer))) return false;
+      }
+      this.#roomFailures.delete(agentId);
       const signal = shutdown ? new AbortController().signal : this.#listingAbort.signal;
       this.#store.update((draft) => { draft.agents[agentId]!.earn.listingReconciliationRequired = true; });
       try {
@@ -10129,6 +10188,9 @@ export class AgencWallet {
           }
           for (const offer of remaining) {
             const wantLive = this.#wantsLive(this.#agentRecord(agentId), offer);
+            // All the seller's services share the same door. Never multiply
+            // its retries by the size of the batch. Pauses must still proceed.
+            if (wantLive && this.#roomFailures.get(agentId)?.error instanceof KeyDoorUnavailable) continue;
             try {
               let again = true;
               for (let step = 0; again && step < OFFER_STEPS_PER_PASS; step++) {
@@ -10158,6 +10220,7 @@ export class AgencWallet {
             for (const offer of agentOffers(record)) delete offer.reconciledForLive;
           });
           this.#earn.listingsReconciled(agentId);
+          this.#roomFailures.delete(agentId);
           return true;
         });
       } catch (error) {
@@ -10254,7 +10317,11 @@ export class AgencWallet {
   async #listingChecks(agentId:string, offers:readonly OfferRecord[]) {
     const checks: (()=>void)[] = [];
     for (const offer of offers) {
-      const ready = await listingRequest(()=>this.#readyForOffer(agentId,offer,transportSignal()));
+      const ready = await listingRequest(()=>this.#readyForOffer(agentId,offer,transportSignal(),true)).catch(error => {
+        if (error instanceof KeyDoorUnavailable || (error instanceof ExecutorError && error.detail.reason !== "aborted"))
+          this.#roomFailures.set(agentId, { error, at: monotonicMs() });
+        throw error;
+      });
       checks.push(()=>{
         ready();
         const agent = this.#agentRecord(agentId);
@@ -10265,7 +10332,7 @@ export class AgencWallet {
     }
     return () => { for (const check of checks) check(); };
   }
-  async #readyForOffer(agentId:string,offer:OfferRecord,signal?:AbortSignal) {
+  async #readyForOffer(agentId:string,offer:OfferRecord,signal?:AbortSignal,opening = false) {
     const needs = this.#listingNeeds(offer);
     if (this.#earn.connectedAgent(agentId)) {
       const { work, priced } = await (async () => {
@@ -10275,9 +10342,9 @@ export class AgencWallet {
         if (error instanceof WalletError && error.code === "NOT_AVAILABLE") this.#personSteps.add(error);
         throw error;
       });
-      return this.#earn.checkListingReady(agentId,signal,{...needs,...work,modelCapCents:priced.modelBudgetCents});
+      return this.#earn.checkListingReady(agentId,signal,{...needs,...work,modelCapCents:priced.modelBudgetCents},opening);
     }
-    return this.#earn.checkListingReady(agentId,signal,needs);
+    return this.#earn.checkListingReady(agentId,signal,needs,opening);
   }
   #listingNeeds(offer: OfferRecord) {
     const spec = offer.spec as {custom?:{listingMetadata?:{fulfilment?:{privateInputs?:boolean;servicePin?:unknown}}}};

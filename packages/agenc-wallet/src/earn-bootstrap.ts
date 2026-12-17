@@ -9,6 +9,7 @@ export interface Bootstrap {
   unlockSecret: string;
   ownerToken: string;
   earn?: {
+    waitForKeyDoor?: boolean;
     executor: {
       argv: string[];
       mode: string;
@@ -153,6 +154,7 @@ export function earnOptions(bootstrap: Bootstrap): EarnOptions {
     );
   return {
     executor: parseExecutor(executor),
+    ...(bootstrap.earn?.waitForKeyDoor === true && { waitForKeyDoor: true }),
     ...(conditional && {
       defaultExecutorEnabled: () => {
         // Only the presence of the host setting matters. Its contents stay with the host.

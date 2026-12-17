@@ -49,6 +49,7 @@ import {
   resumeOpenClaim,
   runUp,
   runExecutor,
+  ExecutorError,
   runUpkeep,
   SELLER_SETUP_FAILURE,
   type ExecutorMode,
@@ -142,6 +143,8 @@ export interface JobAdmission {
 }
 
 export interface EarnOptions {
+  /** Desktop sends the owner notification after its listener and wallet identity are ready. */
+  waitForKeyDoor?: boolean;
   assertNewClaimsOpen?: (agentId: string) => void;
   beginPaidExecution?: (agent: string, recovering?: string) => () => void;
   /** Trusted capability and pricing checks for additional in-room model adapters. */
@@ -373,7 +376,13 @@ interface Running {
   fundingShort?: { task: string; requiredLamports: bigint; at: number } | null;
 }
 
+export class KeyDoorUnavailable extends Error {
+  constructor() { super("The job room could not reach Desktop."); }
+}
+
 export class EarnHost {
+  readonly #doorAnnounced = new AbortController();
+  #doorClosed = false;
   readonly #chain: Chain;
   readonly #services: MarketServices;
   readonly #options: EarnOptions;
@@ -991,15 +1000,56 @@ export class EarnHost {
     if (entry?.discovering) entry.awaitingListings = false;
   }
 
-  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}) {
+  setKeyDoor(ready: boolean): void {
+    this.#doorClosed = !ready;
+    this.#doorAnnounced.abort();
+  }
+
+  awaitingListings(agentId: string): boolean {
+    return this.#running.get(agentId)?.awaitingListings === true && this.canTakeJobs(agentId);
+  }
+
+  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}, opening = false) {
     const entry = this.#running.get(agentId);
     if (!entry?.checkReady || !this.canTakeJobs(agentId)) throw new Error("Worker discovery is unavailable");
-    return entry.checkReady(signal ? AbortSignal.any([signal,entry.controller.signal]) : entry.controller.signal, {
+    const stop = signal ? AbortSignal.any([signal,entry.controller.signal]) : entry.controller.signal;
+    const admission: JobAdmission = {
       source:"external",privateInputs:!!needs.privateInputs,servicePin:!!needs.servicePin,...(needs.serviceDigest && {serviceDigest:needs.serviceDigest}),reviewFiles:0,
       requiredFiles:needs.requiredFiles ?? [],allowTextOnly:needs.allowTextOnly ?? true,fileTransport:!!this.#services.fileLinkPrefix,promptBytes:needs.promptBytes ?? 0, verifiedAgreement:true,
       ...(needs.extraRoomFeatures && {extraRoomFeatures:true}),
       ...(needs.modelCapCents !== undefined && admissionRounds(needs.modelCapCents,this.executorFor(agentId)?.reserveRevisionBudget === true)),
-    });
+    };
+    const local = opening && !Object.hasOwn(this.#options.agentExecutors ?? {}, agentId) &&
+      !this.#options.checkExecutionReady && this.executorFor(agentId)?.readiness?.argv[2] === "self-test";
+    if (!local) return entry.checkReady(stop, admission);
+
+    // On a fresh unlock, wait for the owner handshake. A resident wallet may already
+    // have had one. A missing handshake must never hold the listing lock indefinitely.
+    const announced = this.#doorAnnounced.signal;
+    if (this.#options.waitForKeyDoor && !announced.aborted) {
+      await delay(3_000, undefined, { signal: AbortSignal.any([stop, announced]) }).catch(() => stop.throwIfAborted());
+      if (!announced.aborted) throw new KeyDoorUnavailable();
+    }
+    // Exit 75 is the room self-test's missing key socket. Only re-run the local
+    // admission, with a fresh generation guard. No listing read, send or job is retried.
+    const waits = [500, 1500];
+    for (let attempt = 0; ; attempt++) {
+      stop.throwIfAborted();
+      if (this.#doorClosed) throw new KeyDoorUnavailable();
+      try {
+        const checked = await entry.checkReady(stop, admission);
+        return () => {
+          if (this.#doorClosed) throw new KeyDoorUnavailable();
+          checked();
+        };
+      } catch (error) {
+        stop.throwIfAborted();
+        if (!(error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === 75)) throw error;
+        const wait = waits[attempt];
+        if (wait === undefined) throw new KeyDoorUnavailable();
+        await delay(wait, undefined, { signal: stop });
+      }
+    }
   }
 
   /** Whether this agent is only draining persisted work. */
@@ -1285,6 +1335,10 @@ export class EarnHost {
           envAllowlist: executor.envAllowlist,
           maxStdoutBytes: 64 * 1024,
           ...(signal === undefined ? {} : { signal }),
+        }).catch(error => {
+          // A failed check supersedes any earlier successful preview.
+          goodProbe = undefined;
+          throw error;
         });
         if (admission && executor.readiness.argv[2] === "self-test") {
           const text = report.stdout.toString("utf8").trimStart();

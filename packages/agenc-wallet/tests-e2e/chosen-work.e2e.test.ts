@@ -579,6 +579,7 @@ it("says the room refused a take its check stopped, at the list, the claim and t
   const { wallet, id, task, first } = await setup(async () => { if (refuse) throw refuse; });
   const said = { code: "NOT_ALLOWED", retryable: true, message: "The selected room cannot take this job." };
   refuse = new Error("self-test failed");
+  expect(await wallet.openWork(id)).toMatchObject({ jobs: [], roomFailure: said.message });
   expect((await wallet.openWork(id, 0, task)).eligibility).toEqual({ task, code: "room", retryable: true, message: said.message });
   await expect(wallet.quoteWork(id, task, "claim")).rejects.toMatchObject(said);
   // A check program that exited with the seller's-setup code is kept for the job; its exit line is never the words.
