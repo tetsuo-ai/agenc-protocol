@@ -182,6 +182,7 @@ import {
   readHireableListing,
   hireableListingTerms,
   readListing,
+  readProgramAccount,
   readTask,
   readProtocolConfig,
   prepareTidy, requestDeposits,
@@ -755,6 +756,10 @@ function toAddress(value: string, what: string): Address {
   } catch {
     throw new WalletError("BAD_REQUEST", `That ${what} is not valid.`);
   }
+}
+
+function reclaimTooMuch(agent: AgentRecord, asset: "SOL" | "USDC") {
+  return new WalletError("NOT_ENOUGH_MONEY", `That is too much to give back from ${agent.name}'s ${asset} balance.`);
 }
 
 /** Reprice SOL for display only. Every approved base-unit balance and instruction must still match. */
@@ -2451,12 +2456,14 @@ export class AgencWallet {
     if (request.asset === "USDC") {
       const units = BigInt(request.amount.units);
       const feePayer = this.mainAddress;
-      const [snapshot, floor, keep, rate] = await Promise.all([
-        this.#readBalancesNow(true, from, to), this.#floor(), this.#keepOnAll("main"), this.#displayRate(),
+      const snapshot = await this.#readBalancesNow(true, from, to);
+      if (snapshot.usdc < units) {
+        if (payer !== "main") throw reclaimTooMuch(payer, "USDC");
+        throw new WalletError("NOT_ENOUGH_MONEY", "There is not enough USDC in your main balance.");
+      }
+      const [accounts, floor, keep, rate] = await Promise.all([
+        usdcTransferAccounts(this.#chain, to, snapshot), this.#floor(), this.#keepOnAll("main"), this.#displayRate(),
       ]);
-      if (snapshot.usdc < units) throw new WalletError("NOT_ENOUGH_MONEY", payer === "main"
-        ? "There is not enough USDC in your main balance." : `${payer.name} does not have enough USDC to give back.`);
-      const accounts = await usdcTransferAccounts(this.#chain, to, snapshot);
       // On a return the agent authorizes its tokens, but the main wallet pays both signatures and any rent.
       const balance = from === feePayer ? snapshot.sol : snapshot.recipient?.lamports ?? 0n;
       const extraSignature = from === feePayer ? 0n : BASE_FEE_LAMPORTS;
@@ -2502,6 +2509,8 @@ export class AgencWallet {
     // The System transfer uses the same units for every amount. For "all",
     // start with the amount that empties the spendable balance in a zero-price probe.
     const amount = all ? balance - retained - BASE_FEE_LAMPORTS : await this.#toLamports(requested);
+    // The spending balance already excludes SOL held for other jobs.
+    if (!all && payer !== "main" && amount > balance) throw reclaimTooMuch(payer, "SOL");
     const recipientMinimum = () => new WalletError("BAD_REQUEST", request.kind === "fund"
       ? `The smallest amount an agent's wallet can hold is ${formatMoney(money(floor, rate))}.`
       : "That is too little to open a new wallet at that address. Send a larger amount.");
@@ -8133,28 +8142,18 @@ export class AgencWallet {
     const late = this.#workQuoteLate(entry, now);
     if (late) return late;
     const task = workAddress(job.task);
-    const load = read ?? ((address: Address) => this.#chain.readAccountInfo(address));
-    const [taskRow, claimRow] = await Promise.all([load(task), load(entry.claim)]);
-    if (taskRow === null) return WORK_JOB_UNAVAILABLE;
-    // A malformed response is inconclusive. Keep the card for the next pass
-    // and refuse confirmation until both accounts can be verified.
-    let account, claim;
-    try {
-      const decoded = facade.decodeTaskAccount(taskRow);
-      if (decoded.kind === "closed") return WORK_JOB_UNAVAILABLE;
-      if (decoded.kind !== "task" || taskRow.executable) throw new Error("Invalid task account.");
-      account = decoded.task;
-      // An empty System account may hold advance rent for a future claim.
-      if (claimRow !== null && !(claimRow.owner === SYSTEM_PROGRAM_ADDRESS && !claimRow.executable && !claimRow.data.length)) {
-        if (claimRow.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS || claimRow.executable ||
-            !Buffer.from(claimRow.data.subarray(0, 8)).equals(Buffer.from(getTaskClaimDiscriminatorBytes())))
-          throw new Error("Invalid claim account.");
-        claim = getTaskClaimDecoder().decode(claimRow.data);
-        if (claim.task !== task) throw new Error("Claim belongs to another job.");
-      }
-    } catch (cause) {
-      throw new WalletError("NETWORK", "Market could not verify this job. Try again.", { cause, retryable: true });
-    }
+    const [account, claim] = await Promise.all([
+      readTask(this.#chain, task, read, { isAbsent: row => facade.decodeTaskAccount(row).kind === "closed" }),
+      readProgramAccount(this.#chain, entry.claim, getTaskClaimDiscriminatorBytes(), data => {
+        const held = getTaskClaimDecoder().decode(data);
+        if (held.task !== task) throw new Error("Claim belongs to another job.");
+        return held;
+      }, read, {
+        // An empty System account may hold advance rent for a future claim.
+        isAbsent: row => row.owner === SYSTEM_PROGRAM_ADDRESS && row.data.length === 0,
+      }),
+    ]);
+    if (!account) return WORK_JOB_UNAVAILABLE;
     const reassigned = entry.taskGeneration !== null && Buffer.from(account.reserved).readBigUInt64LE(3).toString() !== entry.taskGeneration;
     if (action === "claim") {
       const state = directClaimState(account, BigInt(now));

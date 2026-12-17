@@ -5,7 +5,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { address, getCompiledTransactionMessageDecoder } from "@solana/kit";
 import { ExecutorCapabilityError, ExecutorError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
-import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
+import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskMarkerEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -62,7 +62,7 @@ async function completedRoom(id: string, task: string) {
 }
 
 describe("chosen open work", () => {
-  it("keeps a claim card on failed or truncated reads and withdraws it on confirmed absence", async () => {
+  it.each(["missing", "closed"])("keeps a claim card on failed or truncated reads until the task is confirmed %s", async end => {
     let target: string | undefined;
     let failure = "";
     let checks = 0;
@@ -76,6 +76,13 @@ describe("chosen open work", () => {
           if (failure === "429" || failure === "timeout") throw new Error(failure);
           const rows = await base.readRawAccounts(keys, slot);
           if (failure === "missing") rows[index] = null;
+          if (failure === "closed") {
+            const row = rows[index]!;
+            const { creator } = getTaskDecoder().decode(row.data);
+            rows[index] = { ...row, data: Uint8Array.from(getTaskMarkerEncoder().encode({
+              creator, status: TaskStatus.Cancelled, flags: 0, closedAt: 1n, reserved: new Uint8Array(6),
+            })) };
+          }
           if (failure === "truncated") rows[index] = { ...rows[index]!, data: rows[index]!.data.slice(0, 12) };
           return rows;
         },
@@ -99,8 +106,32 @@ describe("chosen open work", () => {
     for (const problem of ["429", "timeout", "truncated"]) expect(await next(problem)).toEqual([quote]);
     await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject({ code: "NETWORK", retryable: true });
     expect(await next("")).toEqual([quote]);
-    expect(await next("missing")).toEqual([]);
+    expect(await next(end)).toEqual([]);
     await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/no longer available/);
+  }, 30_000);
+
+  it.each(["submit", "release"] as const)("keeps the same %s quote when the held claim is truncated", async action => {
+    let damaged: string | undefined;
+    const { wallet, id, task } = await setup(undefined, undefined, undefined, {
+      chain: base => ({
+        ...base,
+        async readRawAccounts(keys, slot) {
+          const rows = await base.readRawAccounts(keys, slot);
+          const index = keys.findIndex(key => key === damaged);
+          const row = rows[index];
+          if (row) rows[index] = { ...row, data: row.data.slice(0, 12) };
+          return rows;
+        },
+      }),
+    });
+    await completedRoom(id, task);
+    const quote = await wallet.quoteWork(id, task, action);
+    const [bidder] = await findAgentPda({ agentId: values.hexToBytes(journal(id).agentIdHex!) });
+    [damaged] = await findClaimPda({ task: address(task), bidder });
+    await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject({ code: "NETWORK", retryable: true });
+    expect(wallet.pendingWork()).toEqual([quote]);
+    damaged = undefined;
+    await assertBalances(quote);
   }, 30_000);
 
   it.each(["submit", "release"] as const)("claims only the chosen job, holds its room result and waits for %s", async (action) => {

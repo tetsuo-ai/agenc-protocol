@@ -341,15 +341,20 @@ it("refuses self sends, malformed amounts, mixed assets and a mint with the wron
   await expect(world.wallet.quoteTransfer(withdrawal)).rejects.toThrow(/USDC accounts/);
 });
 
-it("rechecks the main wallet's SOL before returning an agent's USDC", async () => {
+it("checks the agent's USDC before the main wallet's SOL on a return", async () => {
   world = await startWorld();
   const main = await seed();
   const { wallet } = world;
   const agent = await wallet.createAgent("Writer");
   await fund(agent.address as Address, 1_000_001n);
-  const quote = await wallet.quoteTransfer({ ...transfer, kind: "reclaim", agentId: agent.id });
+  const request = { ...transfer, kind: "reclaim", agentId: agent.id } as const;
+  const quote = await wallet.quoteTransfer(request);
   const floor = await world.sandbox.chain.getMinimumBalanceForRentExemption(0);
   put(main, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, floor + 9_999n); // One lamport short of two signatures.
+  await fund(agent.address as Address, 1_000_000n);
+  await expect(wallet.quoteTransfer(request)).rejects.toThrow(/too much to give back.*Writer.*USDC/);
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toThrow(/too much to give back.*Writer.*USDC/);
+  await fund(agent.address as Address, 1_000_001n);
   await expect(wallet.confirmTransfer(quote.id)).rejects.toThrow(/main balance.*SOL.*fee/);
   expect(await balance(agent.address as Address)).toBe(1_000_001n);
   expect(await wallet.operationOutcome(quote.id)).toBeNull();

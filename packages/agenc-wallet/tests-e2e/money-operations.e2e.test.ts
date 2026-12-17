@@ -58,6 +58,19 @@ it("rechecks all, keeps separate intentional partial transfers, and quotes the e
   expect(await w.balance(a.address)).toBe(BigInt(q.retained.lamports));
 });
 
+it("distinguishes an oversized SOL return from a shortfall for fees and the reserve", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const agent = await wallet.createAgent("Writer");
+  sandbox.fund(agent.address as Address, SOL);
+  const reclaim = (lamports: bigint) => wallet.quoteTransfer({
+    kind: "reclaim", asset: "SOL", agentId: agent.id, amount: { lamports: String(lamports) },
+  });
+  await expect(reclaim(SOL + 1n)).rejects.toThrow(/too much to give back.*Writer.*SOL/);
+  await expect(reclaim(SOL)).rejects.toThrow(/Writer needs more SOL/);
+  expect(await w.balance(agent.address)).toBe(SOL);
+});
+
 it("drains the spendable balance with the sampled fee and records the fee on the wire", async () => {
   w = await startWorld({ chain: base => ({
     ...base,
