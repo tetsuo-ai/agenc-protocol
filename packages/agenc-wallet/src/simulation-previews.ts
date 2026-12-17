@@ -1,8 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { Address, Instruction } from "@solana/kit";
-import type { WorkSimulation } from "@tetsuo-ai/agenc-worker";
-import { lighthouse } from "@tetsuo-ai/marketplace-sdk";
+import type { AccountInfoReader, WorkerContext, WorkSimulation } from "@tetsuo-ai/agenc-worker";
+import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS, COMPLETE_TASK_DISCRIMINATOR, lighthouse,
+  RELEASE_CLAIM_DISCRIMINATOR, SUBMIT_TASK_RESULT_DISCRIMINATOR,
+} from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
 import { feeQuote, writeLocks } from "./priority-fee.js";
@@ -19,6 +22,76 @@ function keep<T>(entries: Map<string, T>, key: string, value: T) {
   entries.set(key, value);
 }
 
+/** heldWork also displays the other button. Only that alternative can use
+ * the read-only preview. Unknown operations, including cleanup, stay fresh.
+ * The chosen action's size, fee and transfer checks never use this cache. */
+export function forWorkAction(ctx: WorkerContext, action: "release" | "submit", preview: Chain["previewWork"],
+  prices: Map<string, bigint>): WorkerContext {
+  const simulate = ctx.simulateWork;
+  if (!preview || !simulate) return ctx;
+  const alternatives = action === "submit" ? [RELEASE_CLAIM_DISCRIMINATOR] :
+    [SUBMIT_TASK_RESULT_DISCRIMINATOR, COMPLETE_TASK_DISCRIMINATOR];
+  return { ...ctx, simulateWork: (ix, guards) => {
+    if (ix.programAddress !== AGENC_COORDINATION_PROGRAM_ADDRESS ||
+      !alternatives.some(tag => tag.every((byte, i) => ix.data?.[i] === byte))) return simulate(ix, guards);
+    // Sample at the card's prices, but keep the other button entirely out
+    // of the approved packet's compute estimates and expected fee.
+    return feeQuote.run({ prices }, () => preview(ctx.signer.address, ix, guards, "watch"));
+  } };
+}
+
+/** Rebuild a view from a fresh observation. For a single job remember which
+ * addresses to ask for together next time, never account bytes or eligibility. */
+export class WorkDisplays {
+  readonly #last = new Map<string, { keys: Address[]; at: number; prices: Map<string, bigint> }>();
+
+  async read<T>(ctx: WorkerContext, preview: Chain["previewWork"], task: string | undefined,
+    kind: "open" | "held" | "watch", clock: () => Promise<number>, view: (display: WorkerContext) => Promise<T>) {
+    const fetch = ctx.readAccountInfo;
+    if (!preview || !fetch) return view(ctx);
+    const payer = ctx.signer.address;
+    const key = task && [payer, task, kind === "open" ? "open" : "held"].join(":");
+    const prior = key ? this.#last.get(key) : undefined;
+    const now = Date.now();
+    const fees = kind === "watch" && prior && now >= prior.at && now - prior.at < HELD_PREVIEW_MS
+      ? prior : { at: now, prices: new Map<string, bigint>() };
+    const rows = new Map<Address, ReturnType<AccountInfoReader>>();
+    // createRpcChain joins these concurrent reads before taking a turn.
+    for (const address of prior?.keys ?? []) rows.set(address, fetch(address));
+    await Promise.all(rows.values());
+    const used = new Set<Address>();
+    const read: AccountInfoReader = address => {
+      used.add(address);
+      if (!rows.has(address)) rows.set(address, fetch(address));
+      return rows.get(address)!;
+    };
+    const inputs: Chain["readRawAccounts"] = keys => Promise.all(keys.map(async address => {
+      const row = await read(address);
+      if (row === null) return null;
+      return { ...row, lamports: row.lamports ?? await ctx.getBalance!(address) };
+    }));
+    let time: Promise<{ at: number; seconds: number }> | undefined;
+    const result = await view({
+      ...ctx,
+      readAccount: async address => (await read(address))?.data ?? null,
+      readAccountInfo: read,
+      // The claim's lamports arrived with its bytes. Always respect the
+      // wallet's reservation-aware balance reader for the payer.
+      getBalance: async address => address === payer || !rows.has(address) ? ctx.getBalance!(address)
+        : (await read(address))?.lamports ?? ctx.getBalance!(address),
+      clusterTime: async () => {
+        const sample = await (time ??= clock().then(seconds => ({ at: Date.now(), seconds })));
+        return sample.seconds + Math.floor(Math.max(0, Date.now() - sample.at) / 1000);
+      },
+      simulateWork: (ix, guards) => feeQuote.run({ prices: fees.prices }, () =>
+        preview(payer, ix, guards, kind, inputs)),
+    });
+    if (key && used.size && used.size <= 100) keep(this.#last, key, { at: fees.at, prices: fees.prices, keys: [...used] });
+    else if (key) this.#last.delete(key);
+    return result;
+  }
+}
+
 /** Per connection, with no signer objects, transaction contents or account bytes retained. */
 export class SimulationPreviews {
   readonly #display = new Map<string, { at: number; result: Promise<WorkSimulation | null> }>();
@@ -28,7 +101,7 @@ export class SimulationPreviews {
 
   // Include account contents as well as metas. For instance, topping up a
   // claim can change its release quote without changing the instruction.
-  async #key(payer: Address, instructions: readonly Instruction[], held = false) {
+  async #key(payer: Address, instructions: readonly Instruction[], held = false, read?: Chain["readRawAccounts"]) {
     // heldWork rebuilds the clock guard from the current release window.
     // Its instruction bytes change at the boundary. The slot ticking inside
     // that window doesn't change the fee. Other clock reads still bind.
@@ -36,7 +109,7 @@ export class SimulationPreviews {
       ?.filter(a => !(held && ix.programAddress === lighthouse.LIGHTHOUSE && a.address === "SysvarC1ock11111111111111111111111111111111"))
       .map(a => a.address) ?? [])])];
     const [accounts, price] = await Promise.all([
-      this.chain.readRawAccounts(keys), this.chain.unitPriceFor!(writeLocks(payer, instructions)),
+      read ? read(keys) : this.chain.readRawAccounts(keys), this.chain.unitPriceFor!(writeLocks(payer, instructions)),
     ]);
     const terms = feeQuote.getStore();
     const hash = createHash("sha256").update(JSON.stringify([
@@ -51,13 +124,15 @@ export class SimulationPreviews {
     return hash.digest("hex");
   }
 
-  /** Open job offers last until an input changes. Held fee estimates also age out. */
-  display(payer: Address, instructions: readonly Instruction[], kind: "open" | "held", fresh: () => Promise<WorkSimulation | null>) {
+  /** Passive displays can keep an unchanged success. A person reopening
+   * a held job gets a new fee preview after a minute even if nothing moved. */
+  display(payer: Address, instructions: readonly Instruction[], kind: "open" | "held" | "watch",
+    fresh: () => Promise<WorkSimulation | null>, read?: Chain["readRawAccounts"]) {
     return feeQuote.run({ prices: new Map(), ...feeQuote.getStore() }, async () => {
-      const key = kind + await this.#key(payer, instructions, kind === "held");
+      const key = (kind === "open" ? "open" : "held") + await this.#key(payer, instructions, kind !== "open", read);
       const old = this.#display.get(key);
       const now = Date.now();
-      if (old && now >= old.at && (kind === "open" || now - old.at < HELD_PREVIEW_MS))
+      if (old && now >= old.at && (kind !== "held" || now - old.at < HELD_PREVIEW_MS))
         return structuredClone(await old.result);
       if (kind === "open" && this.chain.savingReserve) return null;
       const drop = () => {

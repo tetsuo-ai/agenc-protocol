@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import {
   appendTransactionMessageInstructions,
   compileTransaction,
@@ -117,6 +118,10 @@ export function operationFee(tx: Transaction) {
 // set through confirmation, while checking the job and its compute use afresh.
 export const feeQuote = new AsyncLocalStorage<{
   prices: Map<string, bigint>;
+  /** CU limits only, scoped to one work card. No balances or execution results. */
+  workSizes?: Map<string, number>;
+  /** Exact messages that passed a priced check during this decision. */
+  checked?: Set<string>;
   expectedFee?: bigint;
   maximumPriorityFee?: bigint;
 }>();
@@ -215,6 +220,17 @@ export function simulationTransaction(
   );
 }
 
+function limitFor(used: bigint) {
+  return Math.min(MAX_UNITS, Number((used * BigInt(100 + COMPUTE_MARGIN_PERCENT) + 99n) / 100n));
+}
+
+async function probe(rpc: FeeRpc, tx: Transaction) {
+  const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
+    encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
+  }).send();
+  return { tx, value };
+}
+
 /** Price the same packet used for dispatch, including all guards and signature slots. */
 export async function previewBudget(
   rpc: FeeRpc, payer: Address, instructions: readonly Instruction[], transport: Transport,
@@ -224,17 +240,24 @@ export async function previewBudget(
     getSetComputeUnitLimitInstruction(MAX_UNITS), getSetComputeUnitPriceInstruction(0n), ...instructions,
   ], transport, table);
   const tables = packet?.lookupTables;
-  const { budget, fee } = await estimateBudget(rpc, payer, instructions, configuredFloor, tables);
+  const { budget, fee, priced, key, reused } = await estimateBudget(rpc, payer, instructions, configuredFloor, tables, balances);
   if (!packet && !balances) return { budget, fee };
-  const tx = simulationTransaction(payer, instructions, budget, tables);
-  const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
-    encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
-  }).send();
+  const { tx, value } = priced ?? await probe(rpc, simulationTransaction(payer, instructions, budget, tables));
   if (value.err !== null || value.fee !== fee)
     throw new WalletError("PRICE_CHANGED", "The network fee or transaction changed. Review a new quote.");
   if (packet && (typeof value.unitsConsumed !== "bigint" || value.unitsConsumed <= 0n ||
       value.unitsConsumed * BigInt(100 + COMPUTE_MARGIN_PERCENT) > BigInt(budget.computeUnitLimit) * 100n))
     throw new WalletError("NOT_AVAILABLE", "The compute margin changed. Review a new quote.");
+  if (key && balances) {
+    const used = value.unitsConsumed;
+    const sameSize = typeof used === "bigint" && used > 0n && used <= BigInt(MAX_UNITS) && limitFor(used) === budget.computeUnitLimit;
+    if (reused && !sameSize)
+      throw new WalletError("PRICE_CHANGED", "The compute margin changed. Review a new quote.");
+    if (sameSize) {
+      feeQuote.getStore()?.workSizes?.set(key, budget.computeUnitLimit);
+      feeQuote.getStore()?.checked?.add(key);
+    }
+  }
   return { budget, fee, preview: { tx, tables, value } };
 }
 
@@ -244,20 +267,30 @@ export async function estimateBudget(
   instructions: readonly Instruction[],
   configuredFloor = 0n,
   lookupTables?: AddressesByLookupTableAddress,
+  workPreview = false,
 ) {
-  async function simulate(budget: ComputeBudget) {
-    const transaction = simulationTransaction(payer, instructions, budget, lookupTables);
-    const { value } = await rpc
-      .simulateTransaction(getBase64EncodedWireTransaction(transaction), {
-        encoding: "base64",
-        commitment: "confirmed",
-        sigVerify: false,
-        replaceRecentBlockhash: true,
-      })
-      .send();
-    return { transaction, value };
+  const transaction = simulationTransaction(payer, instructions, { computeUnitLimit: MAX_UNITS, computeUnitPrice: 0n }, lookupTables);
+  const terms = feeQuote.getStore();
+  const cap = terms?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS;
+  const key = terms?.workSizes && createHash("sha256").update(Buffer.from(transaction.messageBytes))
+    .update(JSON.stringify([lookupTables, String(configuredFloor), String(cap)])).digest("hex");
+  const priceFor = async (computeUnitLimit: number) => {
+    const price = await localUnitPrice(rpc, writeLocks(payer, instructions), configuredFloor);
+    const maxPrice = cap * MICRO_LAMPORTS / BigInt(computeUnitLimit);
+    const budget = { computeUnitLimit, computeUnitPrice: price < maxPrice ? price : maxPrice };
+    const baseFee = BASE_FEE_LAMPORTS * BigInt(Object.keys(transaction.signatures).length);
+    return { budget, fee: baseFee + priorityFee(budget) };
+  };
+  // An approval checks the priced packet again (including CU consumption,
+  // fee and transfers). The SDK may take that size only after this check,
+  // and still runs its final simulation with the dispatch blockhash.
+  const size = key && terms?.workSizes?.get(key);
+  if (key && workPreview) terms?.checked?.delete(key);
+  if (key && size && (workPreview || terms?.checked?.has(key))) {
+    return { ...await priceFor(size), key, reused: true };
   }
-  const { transaction, value } = await simulate({ computeUnitLimit: MAX_UNITS, computeUnitPrice: 0n });
+  const sizing = await probe(rpc, transaction);
+  const { value } = sizing;
   // A transfer of the entire balance leaves just its priority fee in the
   // zero-price probe. Rent is checked after execution, so its CU count is complete.
   const payerRent =
@@ -282,24 +315,13 @@ export async function estimateBudget(
         }),
       },
     );
-  const computeUnitLimit = Math.min(
-    MAX_UNITS,
-    Number((used * BigInt(100 + COMPUTE_MARGIN_PERCENT) + 99n) / 100n),
-  );
-  const price = await localUnitPrice(
-    rpc,
-    writeLocks(payer, instructions),
-    configuredFloor,
-  );
-  const maxPrice =
-    ((feeQuote.getStore()?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS) * MICRO_LAMPORTS) / BigInt(computeUnitLimit);
-  const budget = { computeUnitLimit, computeUnitPrice: price < maxPrice ? price : maxPrice };
-  if (payerRent) {
-    // Only the final price can distinguish an empty account from one left below rent.
-    const priced = await simulate(budget);
-    if (priced.value.err !== null)
-      throw new WalletError("NOT_AVAILABLE", "The transaction cannot pay the quoted network fee.");
-  }
-  const baseFee = BASE_FEE_LAMPORTS * BigInt(Object.keys(transaction.signatures).length);
-  return { budget, fee: baseFee + priorityFee(budget) };
+  const { budget, fee } = await priceFor(limitFor(used));
+  // At the limit with a zero price the first packet is already the final one.
+  // Only the final price can distinguish an empty account from one left below rent.
+  const priced = budget.computeUnitLimit === MAX_UNITS && budget.computeUnitPrice === 0n
+    ? sizing
+    : payerRent ? await probe(rpc, simulationTransaction(payer, instructions, budget, lookupTables)) : undefined;
+  if (payerRent && priced?.value.err !== null)
+    throw new WalletError("NOT_AVAILABLE", "The transaction cannot pay the quoted network fee.");
+  return { budget, fee, priced, key, reused: false };
 }

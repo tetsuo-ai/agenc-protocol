@@ -7,7 +7,7 @@
 // 281 a minute while accepted calls stayed near 100 a minute.
 //
 // Now every call takes a turn from one token bucket (for AgenC's connection
-// 1.5 calls a second, a burst of 20), and a refusal (429 or 503) starts a
+// at most 1.5 calls a second, a burst of 8), and a refusal (429 or 503) starts a
 // pause for the whole wallet before anything is asked again: 15 s, doubling on
 // every refusal that follows without an answer between, up to 2 minutes. A
 // refused call is never asked again here: the caller's own next pass is the one
@@ -20,6 +20,8 @@ export interface RpcLimitOptions {
   ratePerSecond: number;
   /** Calls that may start at once after a quiet time. */
   burst: number;
+  /** Share the IP with another starting wallet. Refill at most once a second during this time. */
+  startupMs?: number;
   /** The first pause after a refusal. Default 15 s. */
   pauseMs?: number;
   /** The longest pause. Default 2 minutes. */
@@ -155,6 +157,8 @@ const DAY_MS = 86_400_000;
 
 export class RpcLimit {
   readonly #interval: number;
+  readonly #startupMs: number;
+  #startupUntil?: number;
   readonly #tolerance: number;
   readonly #pauseMs: number;
   readonly #maxPauseMs: number;
@@ -184,6 +188,7 @@ export class RpcLimit {
     this.#maxPauseMs = Math.max(this.#pauseMs, options.maxPauseMs ?? DEFAULT_MAX_PAUSE_MS);
     this.#maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
     this.#now = options.now ?? Date.now;
+    this.#startupMs = options.startupMs ?? 0;
     this.#sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }));
     this.#nextPauseMs = this.#pauseMs;
     this.#onRefusal = options.onRefusal;
@@ -290,6 +295,14 @@ export class RpcLimit {
     this.#departures = this.#tat;
   }
 
+  // Keep the same time allowance for a burst. At the slower startup pace
+  // this admits five simultaneous starts per install, eight thereafter.
+  #spacing(at: number) {
+    if (!this.#startupMs) return this.#interval;
+    this.#startupUntil ??= at + this.#startupMs;
+    return at < this.#startupUntil ? Math.max(this.#interval, 1000) : this.#interval;
+  }
+
   /** Take a turn only if one is free right now; otherwise give up at once, unsent, and reserve nothing. */
   #idleTurn(): void {
     const now = this.#now();
@@ -298,8 +311,8 @@ export class RpcLimit {
       this.counts.heldBack += 1;
       throw new RpcBusyError(start);
     }
-    this.#tat = Math.max(this.#tat, start) + this.#interval;
-    this.#departures = Math.max(this.#departures, now) + this.#interval;
+    this.#tat = Math.max(this.#tat, start) + this.#spacing(start);
+    this.#departures = Math.max(this.#departures, now) + this.#spacing(now);
   }
 
   /** Reserve the next turn (first come, first served) and wait for it. */
@@ -312,7 +325,7 @@ export class RpcLimit {
         this.counts.heldBack += 1;
         throw new RpcBusyError(this.#pausedUntil);
       }
-      this.#tat = Math.max(this.#tat, start) + this.#interval;
+      this.#tat = Math.max(this.#tat, start) + this.#spacing(start);
       if (start > now) await this.#sleep(start - now, signal);
       // A pause may have begun while this call waited: wait it out with a new turn.
       const after = this.#now();
@@ -320,7 +333,7 @@ export class RpcLimit {
       // Timers round down fractional milliseconds. A later wake-up that
       // exhausted the burst needs a new turn, even with an old reservation.
       if (after + 1 < this.#departures - this.#tolerance) continue;
-      this.#departures = Math.max(this.#departures, after) + this.#interval;
+      this.#departures = Math.max(this.#departures, after) + this.#spacing(after);
       this.#tat = Math.max(this.#tat, this.#departures);
       return;
     }
@@ -332,7 +345,7 @@ export function rpcLimitFor(host: string, minRequestGapMs?: number): RpcLimitOpt
   if (minRequestGapMs !== undefined) {
     return minRequestGapMs > 0 ? { ratePerSecond: 1000 / minRequestGapMs, burst: 1 } : { ratePerSecond: Infinity, burst: 1 };
   }
-  if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 20 };
+  if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 8, startupMs: 60_000 };
   // 40 calls of one kind per 10 s per address: one call every 280 ms keeps under it.
   if (PUBLIC_RPC_HOSTS.has(host)) return { ratePerSecond: 1000 / 280, burst: 1 };
   // Two immediately, then another every 125 ms. Leave room on a 10/s plan.

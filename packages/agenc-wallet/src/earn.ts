@@ -1695,7 +1695,7 @@ export class EarnHost {
     if (typeof (this.#chain.gpa as { getProgramAccounts?: unknown } | undefined)?.getProgramAccounts !== "function") return this.#chain.gpa;
     this.#sharedScan ??= new SharedScan({
       reader: scanReaderFor(this.#chain.gpa, undefined, { keys: kind => this.#options.sharedProbe?.()?.keys(kind) ?? Promise.resolve(null) },
-        keys => this.#chain.readRawAccounts(keys as Address[])),
+        (keys, slot) => this.#chain.readRawAccounts(keys as Address[], slot)),
       ...this.#options.scan,
     });
     return this.#sharedScan.sourceFor({

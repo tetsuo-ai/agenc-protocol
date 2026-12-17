@@ -3,13 +3,16 @@ import {
   AccountRole, createNoopSigner, getAddressDecoder, getCompiledTransactionMessageDecoder, getTransactionDecoder,
   type Instruction, type RpcTransport, type TransactionPartialSigner,
 } from "@solana/kit";
-import { COMPUTE_BUDGET_PROGRAM_ADDRESS, lighthouse } from "@tetsuo-ai/marketplace-sdk";
+import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS, COMPUTE_BUDGET_PROGRAM_ADDRESS, COMPLETE_TASK_DISCRIMINATOR,
+  lighthouse, RELEASE_CLAIM_DISCRIMINATOR, SUBMIT_TASK_RESULT_DISCRIMINATOR,
+} from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
 import { quoteTransfers } from "../src/worker-jobs.js";
-import type { OpenWork } from "@tetsuo-ai/agenc-worker";
+import type { OpenWork, WorkerContext } from "@tetsuo-ai/agenc-worker";
 import { purchaseStepFee } from "../src/job-money.js";
 import { feeQuote, withFeeLimit } from "../src/priority-fee.js";
-import { checkingOffer } from "../src/simulation-previews.js";
+import { checkingOffer, forWorkAction } from "../src/simulation-previews.js";
 import { RpcLimit } from "../src/rpc-limit.js";
 
 const key = (n: number) => getAddressDecoder().decode(new Uint8Array(32).fill(n));
@@ -61,7 +64,8 @@ function fixture(history: unknown, units: number | null = 80_001, error: unknown
     }
     return { jsonrpc: "2.0", id, result } as never;
   };
-  return { calls, budgets, pricesFor, account, limit, chain: createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport, limit,
+  return { calls, budgets, pricesFor, account, limit, use: (next: number | null) => { units = next; },
+    chain: createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport, limit,
     ...(configuredFloor !== undefined && { computeUnitPrice: configuredFloor }) }) };
 }
 
@@ -108,6 +112,56 @@ it("ages a held job's display fee out in a minute and keeps an unchanged open of
     }
     expect(budgets).toHaveLength(6);
   } finally { vi.useRealTimers(); }
+});
+
+it("reuses unchanged automatic result previews, keeping manual and signing checks fresh", async () => {
+  const { chain, budgets, account } = fixture([]);
+  const watch = () => chain.previewWork!(payer, ix, [guard], "watch");
+  vi.useFakeTimers();
+  try {
+    for (let i = 0; i < 180; i++) {
+      expect(await watch()).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(20_000);
+    }
+    expect(budgets).toHaveLength(2);
+    await watch();
+    expect(budgets).toHaveLength(2);
+    account.lamports++;
+    await watch();
+    expect(budgets).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await chain.previewWork!(payer, ix, [guard], "held");
+    await chain.simulateWork!(payer, ix, [guard]);
+    expect(budgets).toHaveLength(8);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["release", "submit"] as const)("never supplies a preview to the selected %s, cleanup or an unknown program", async action => {
+  const { chain, account, budgets } = fixture([]);
+  const fresh = vi.fn(async () => null);
+  const ctx = { signer: { address: payer }, simulateWork: fresh } as unknown as WorkerContext;
+  const simulate = forWorkAction(ctx, action, chain.previewWork, new Map()).simulateWork!;
+  const selected = action === "submit" ? SUBMIT_TASK_RESULT_DISCRIMINATOR : RELEASE_CLAIM_DISCRIMINATOR;
+  const other = action === "submit" ? RELEASE_CLAIM_DISCRIMINATOR : SUBMIT_TASK_RESULT_DISCRIMINATOR;
+  const item = { ...ix, programAddress: AGENC_COORDINATION_PROGRAM_ADDRESS, data: other };
+  await simulate({ ...item, data: selected });
+  await simulate({ ...item, data: Uint8Array.of(1) });
+  await simulate({ ...ix, data: other });
+  if (action === "submit") await simulate({ ...item, data: COMPLETE_TASK_DISCRIMINATOR });
+  expect(fresh).toHaveBeenCalledTimes(action === "submit" ? 4 : 3);
+  expect(budgets).toHaveLength(0);
+  const workSizes = new Map<string, number>();
+  const checked = new Set<string>();
+  await feeQuote.run({ prices: new Map(), workSizes, checked }, async () => {
+    await simulate(item);
+    await simulate(item);
+    expect(budgets).toHaveLength(2);
+    account.lamports++;
+    await simulate(item);
+    expect(budgets).toHaveLength(4);
+    expect(workSizes.size).toBe(0);
+    expect(checked.size).toBe(0);
+  });
 });
 
 it("keeps a release fee within the same clock window, invalidating at the boundary", async () => {
@@ -213,6 +267,51 @@ it("sizes an all-balance transfer when only the zero-price probe leaves dust", a
   const { chain, budgets } = fixture(samples(25_000), 80_001, { InsufficientFundsForRent: { account_index: 0 } }, undefined, null);
   expect(await chain.quoteFee!(payer, [ix])).toBe(7_401n);
   expect(budgets.map(b => b.price)).toEqual([0n, 25_000n]);
+});
+
+it("uses the priced rent check for the preview of the same packet", async () => {
+  const { chain, budgets } = fixture(samples(25_000), 80_001, { InsufficientFundsForRent: { account_index: 0 } }, undefined, null);
+  expect((await chain.simulateWork!(payer, ix))?.fee).toBe("7401");
+  expect(budgets.map(b => b.price)).toEqual([0n, 25_000n]);
+});
+
+it("keeps the first result when the capped zero-price packet is already the final preview", async () => {
+  const { chain, budgets } = fixture([], 1_300_000);
+  const view = await withFeeLimit(5_000n, 5_000n, () => chain.simulateWork!(payer, ix));
+  expect(view?.fee).toBe("5000");
+  expect(budgets).toEqual([{ limit: 1_400_000, price: 0n }]);
+});
+
+it("reuses only the size of the exact quoted work and checks priced execution at every approval boundary", async () => {
+  const { chain, budgets, use } = fixture(samples(25_000));
+  const quote = { prices: new Map<string, bigint>(), workSizes: new Map<string, number>() };
+  const work = (item = ix) => chain.simulateWork!(payer, item, [guard]);
+  const original = await feeQuote.run(quote, work);
+  expect(original?.fee).toBe("7401");
+  expect(budgets).toHaveLength(2);
+  // The SDK may only skip its sizing after the exact packet has passed
+  // a fresh priced check in this decision.
+  const send = () => chain.clientFor(createNoopSigner(payer), { expectedFee: 1n }).send([guard, ix]);
+  await feeQuote.run({ ...quote, checked: new Set<string>() }, async () => {
+    await expect(send()).rejects.toThrow(/fee changed/);
+    expect(budgets).toHaveLength(3);
+    expect(await work()).toEqual(original);
+    await expect(send()).rejects.toThrow(/fee changed/);
+    expect(await work()).toEqual(original);
+    expect(budgets.map(b => b.price)).toEqual([0n, 25_000n, 0n, 25_000n, 25_000n]);
+    await work({ ...ix, data: Uint8Array.of(9) });
+    await chain.simulateWork!(payer, ix);
+    await chain.simulateWork!(key(9), ix, [guard]);
+    await withFeeLimit(5_000n, 5_000n, work);
+    expect(budgets).toHaveLength(13);
+    use(90_000);
+    expect(await work()).toBeNull();
+    use(null);
+    expect(await work()).toBeNull();
+  });
+  use(80_001);
+  await work();
+  expect(budgets.slice(-2).map(b => b.price)).toEqual([0n, 25_000n]);
 });
 
 it("rejects a payer still below rent with the final budget before reading the blockhash", async () => {

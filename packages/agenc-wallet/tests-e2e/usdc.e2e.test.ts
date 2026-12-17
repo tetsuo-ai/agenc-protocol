@@ -7,7 +7,7 @@ import {
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
-  AgencError, failedTokenPayment, toAgencError, facade,
+  AgencError, failedTokenPayment, toAgencError, facade, SURFACE_REVISION_OFFSET,
   findAgentPda, findWorkerStatsPda, findProtocolConfigPda,
   findClaimPda,
   findTaskJobSpecPda,
@@ -20,15 +20,16 @@ import {
   money,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { uploadResult } from "@tetsuo-ai/agenc-worker";
+import { loadState, uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
 import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
 import { transactionAccounts } from "../src/work-simulation.js";
 import { restoreBackup } from "../src/backup.js";
-import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { vmRpc } from "./startup-rpc.js";
 import { WalletError } from "../src/errors.js";
 import { PollPolicy } from "../src/poll-policy.js";
-import { RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
+import { RPC_UNITS, RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
 import { exactAmount, parseUsdc, formatMoney } from "../src/client/format.js";
 import { onlyPlainTransfers } from "../src/revision.js";
 import type { TransferRequest } from "../src/client/money-operations.js";
@@ -2307,6 +2308,145 @@ it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the 
   await confirmPayout(wallet, job.id);
   expect(await balance(who)).toBe(2_500_000n + BigInt(claim.job.payout.units!));
   expect(await balance(owner)).toBe(10_000_000n);
+}, 30_000);
+
+it("bounds RPC for a cold restart, nine steady minutes and two USDC owner decisions", async () => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  const earn = {
+    chosenRoomEnabled: () => true, checkExecutionReady: async () => {},
+    executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed" as const, timeoutMs: 10_000, envAllowlist: [] },
+  };
+  world = await startWorld({ ...(programPath && { programPath }), earn: { ...earn, pollIntervalMs: 100 } });
+  const { sandbox } = world;
+  await seed();
+  const worker = await world.wallet.createAgent("Worker");
+  const who = worker.address as Address;
+  world.wallet.chooseWork(worker.id, true);
+  await fund(who, 300_000n);
+  await world.wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await world.wallet.setPolicy(worker.id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(world.wallet, worker.id, true);
+  const { task } = await approvedPost(world.wallet, input);
+  await world.wallet.close();
+
+  const rpc = vmRpc(sandbox.market.svm);
+  const [protocol] = await findProtocolConfigPda();
+  const config = sandbox.market.svm.getAccount(protocol);
+  if (!config.exists) throw Error("Missing protocol");
+  const bytes = Buffer.from(config.data);
+  bytes.writeUInt16LE(9, SURFACE_REVISION_OFFSET);
+  sandbox.market.svm.setAccount({ ...config, data: Uint8Array.from(bytes) });
+  const calls: string[] = [];
+  let clocks = 0;
+  let outsideReserve = 0;
+  let previousUnits = 0;
+  const connect = () => createRpcChain({
+    network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+    transport: async ({ payload }) => {
+      const request = payload as Parameters<typeof rpc.respond>[0];
+      calls.push(request.method);
+      const key = request.params[0];
+      if (request.method === "getMultipleAccounts") {
+        const fields = Object.keys(request.params[1] ?? {});
+        if (!Array.isArray(key) || key.length < 1 || key.length > 8 ||
+          fields.some(field => !["commitment", "encoding", "minContextSlot"].includes(field))) outsideReserve++;
+      }
+      if ((request.method === "getAccountInfo" || request.method === "getMultipleAccounts") &&
+        [key].flat().includes("SysvarC1ock11111111111111111111111111111111")) clocks++;
+      return { jsonrpc: "2.0", id: request.id, result: rpc.respond(request) } as never;
+    },
+  });
+  const measure = (phase: string) => {
+    const stats = {
+      calls: calls.length, clocks, outsideReserve, reserve: rpc.reserveUnits - previousUnits,
+      units: calls.reduce((n, method) => n + (RPC_UNITS[method] ?? 1), 0),
+      methods: Object.fromEntries([...new Set(calls)].map(k => [k, calls.filter(i => i === k).length])),
+    };
+    if (process.env.RPC_VOLUME_TRACE) console.log(phase, JSON.stringify(stats));
+    calls.length = clocks = outsideReserve = 0;
+    previousUnits = rpc.reserveUnits;
+    return stats;
+  };
+  world.wallet = await world.reopen({ chain: connect(), earn: { ...earn, pollIntervalMs: 1_000 } });
+  await eventually(async () => (await world.wallet.openWork(worker.id, 0, task!).catch(() => null))?.jobs.length);
+  measure("browse");
+  expect((await world.wallet.openWork(worker.id, 0, task!)).jobs).toHaveLength(1);
+  const repeat = measure("browse again");
+  await fund(who, 0n);
+  expect((await world.wallet.openWork(worker.id, 0, task!)).jobs).toEqual([]);
+  await fund(who, 300_000n);
+  measure("deposit removed");
+  const take = await world.wallet.quoteWork(worker.id, task!, "claim");
+  const takeQuote = measure("quote claim");
+  await world.wallet.decideWork(take.id, true);
+  const claim = measure("claim");
+  expect(await balance(who)).toBe(0n);
+  await eventually(async () => loadState(join(world.dataDir, "earn", worker.id)).openClaim?.execution);
+  await world.wallet.close();
+  measure("execute");
+
+  const settle = setTimeout;
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  try {
+    // Reconnect cold, including the rent cache. The wallet also tracks the
+    // buyer's job, checks deposits and runs the Earns watcher on its own timer.
+    const wallet = world.wallet = await world.reopen({ chain: connect(), earn, now: () => Date.now() });
+    wallet.setPolls({ visible: true, looking: true });
+    wallet.start();
+    await Promise.all([wallet.overview(), wallet.listJobs({}, true), wallet.tick()]);
+    const watch = () => wallet.openWork(worker.id, 0, undefined, true);
+    const minute = async (phase: string) => {
+      for (let i = 0; i < 3; i++) {
+        await wallet.overview();
+        await wallet.readPendingWork();
+        expect((await watch()).held?.canSubmit).toBe(true);
+        sandbox.advanceClock(20);
+        await vi.advanceTimersByTimeAsync(i === 2 ? 19_999 : 20_000);
+        // Give native PDA derivations time to finish between fake clock steps.
+        await new Promise(resolve => settle(resolve, 10));
+      }
+      const result = measure(phase);
+      await vi.advanceTimersByTimeAsync(1);
+      return result;
+    };
+    const startup = await minute("restart");
+    const steady = [];
+    for (let i = 1; i < 10; i++) steady.push(await minute("steady" + i));
+    // At ten minutes the clock is due. Re-sampling the clock within
+    // the same release window must not itself consume send reserve.
+    expect((await watch()).held?.canSubmit).toBe(true);
+    const resync = measure("resync");
+    expect(resync.clocks).toBeGreaterThanOrEqual(1);
+    expect(resync.reserve).toBe(0);
+    expect((await watch()).held?.canSubmit).toBe(true);
+    expect(measure("repeat").reserve).toBe(0);
+    // Both actions remain visible, but only a new Submit needs pricing
+    // when a still-valid release preview is unchanged.
+    const quote = await wallet.quoteWork(worker.id, task!, "submit");
+    expect(quote.job).toMatchObject({ canSubmit: true, canRelease: true });
+    const deliveryQuote = measure("quote submit");
+    await wallet.decideWork(quote.id, true);
+    const submit = measure("submit");
+    expect(await balance(who)).toBe(300_000n);
+    expect(rpc.sends).toHaveLength(2);
+    expect(repeat.calls).toBeLessThanOrEqual(8);
+    expect(repeat.clocks).toBe(1);
+    expect(repeat.reserve).toBe(0);
+    expect(startup.calls).toBeLessThanOrEqual(60);
+    expect(startup.reserve).toBeLessThanOrEqual(12);
+    expect(steady.reduce((n, sample) => n + sample.calls, startup.calls)).toBeLessThanOrEqual(165);
+    for (const sample of steady) {
+      expect(sample.calls).toBeLessThanOrEqual(16);
+      expect(sample.clocks).toBeLessThanOrEqual(2);
+      expect(sample.units).toBeLessThanOrEqual(24);
+      expect(sample.reserve).toBe(0);
+    }
+    expect(takeQuote.reserve).toBe(6);
+    expect(deliveryQuote.reserve).toBe(6);
+    expect(claim.reserve + submit.reserve).toBeLessThanOrEqual(26);
+    for (const step of [takeQuote, claim, deliveryQuote, submit]) expect(step.outsideReserve).toBe(0);
+    expect(rpc.probes.filter(probe => !probe.replace)).toHaveLength(2);
+  } finally { vi.useRealTimers(); }
 }, 30_000);
 
 it.skipIf(!programPath)("rechecks admission after SDK simulation and journals a chosen USDC claim before dispatch", async () => {

@@ -1,7 +1,7 @@
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
 import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
-import { checkingOffer } from "./simulation-previews.js";
+import { checkingOffer, forWorkAction, WorkDisplays } from "./simulation-previews.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimActivity } from "./update-handover.js";
 import { fileCorrectionAllowed } from "./service-usage.js";
@@ -93,7 +93,7 @@ import { unreadableDeliveryWords } from "./client/types.js";
 import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
-import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
+import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
 import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, RpcBusyError } from "./rpc-limit.js";
 
 /**
@@ -275,6 +275,7 @@ const POSTING_GIVE_UP_MS = 30 * 60_000;
 type WorkQuoteEntry = {
   quote: WorkerQuote;
   prices: Map<string, bigint>;
+  workSizes: Map<string, number>;
   terms: string;
   deadline: number;
   generation: string;
@@ -1037,6 +1038,7 @@ export class AgencWallet {
   /** Jobs whose review decision is being sent now: until it ends, one without a receipt is not known to be unsent. */
   readonly #reviewSending = new Set<string>();
   readonly #workQuotes = new Map<string, WorkQuoteEntry>();
+  readonly #workDisplays = new WorkDisplays();
   readonly #closedWorkQuotes = new Map<string, string>();
   readonly #watchedResults = new Map<string, { task: string; claimedAt: string; hashes: Set<string> }>();
   #workQuoteCheck: Promise<void> | null = null;
@@ -2079,7 +2081,7 @@ export class AgencWallet {
     if (fresh && !balances.offline && this.#historySeen?.key !== balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
     const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
-    const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
+    const facts = await readFor("display", () => Promise.all(ordered.map((agent) => this.#registrationFacts(agent))));
     const [costs] = await Promise.all([this.#serviceCosts(), !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
     return {
       businessVersion: 1,
@@ -6013,7 +6015,7 @@ export class AgencWallet {
   /** Either side of the wallet UI can draft. Only the owner RPC can confirm the exact quote. */
   async quoteContest(jobId: string, input: { entryId: string; action: ContestAction; reason?: string }, agentId?: string) {
     this.#ownedJob(jobId, agentId);
-    await this.#advance(jobId);
+    await readFor("action", () => this.#advance(jobId));
     return this.#lock(`job:${jobId}`, async () => {
       const job = this.#ownedJob(jobId, agentId);
       if (job.contestPending) throw new WalletError("NETWORK", "Market is checking the previous contest decision.");
@@ -6023,7 +6025,8 @@ export class AgencWallet {
       const window = ["winner", "reject"].includes(input.action) ? (job.terms.contest.releaseAt - clock) * 1000 : Infinity;
       const ttl = Math.min(window, this.#config.approvalTtlMs ?? 30 * 60_000);
       const expiry = this.#now() + ttl;
-      const { quote } = await contestPlan(this.#chain, job, createNoopSigner(payer), input, newId("contest"), expiry, clock + Math.ceil(ttl / 1000), rate);
+      const { quote } = await readFor("action", () =>
+        contestPlan(this.#chain, job, createNoopSigner(payer), input, newId("contest"), expiry, clock + Math.ceil(ttl / 1000), rate));
       await this.#requireContestFiles(job, quote);
       quote.overageMicrocents = this.#contestOverage(job, quote).toString();
       quote.allowanceExceeded = quote.overageMicrocents !== "0";
@@ -6094,7 +6097,8 @@ export class AgencWallet {
         }, async () => {
           const payer = await this.#payerSigner(job, q.expiresAt);
           const rate = await abortableTransport(signal, () => this.#freshRate(true));
-          const plan = await abortableTransport(signal, () => contestPlan(this.#chain, job, payer, q, q.id, q.expiresAt, q.chainExpiry!, rate));
+          const plan = await abortableTransport(signal, () => readFor("action", () =>
+            contestPlan(this.#chain, job, payer, q, q.id, q.expiresAt, q.chainExpiry!, rate)));
           if (plan.quote.stateHash !== q.stateHash || rate === null || rate > q.rate! ||
               plan.quote.recipient !== q.recipient || plan.quote.treasury !== q.treasury || plan.quote.proof !== q.proof ||
               plan.quote.networkFee.lamports !== q.networkFee.lamports || plan.quote.recordCost.lamports !== q.recordCost.lamports ||
@@ -6111,7 +6115,7 @@ export class AgencWallet {
         this.#confirmContest(job, signature);
       });
     });
-    await this.#advance(jobId);
+    await readFor("action", () => this.#advance(jobId));
     const job = this.#jobRecord(jobId);
     const receipt = job.contestSettlements?.find(row => row.quoteId === quoteId);
     return { ...await this.#jobView(job, true), ...(receipt && { contestReceipt: receipt }) };
@@ -6674,12 +6678,12 @@ export class AgencWallet {
       throw new WalletError("NOT_FOUND", "That job cursor no longer exists. Refresh the list.");
     }
     const shown = records.slice(cursor + 1, cursor + 1 + limit);
-    await Promise.all(shown.filter((job) => job.role === "working").map((job) => this.#workDelivery(job)));
+    await readFor("display", () => Promise.all(shown.filter((job) => job.role === "working").map((job) => this.#workDelivery(job))));
     // The seller's list shows the buyer's stars as its job view does (rt8-a): kept on the work
     // record, read from the chain only until no more can come.
     await Promise.all(shown.filter((job) => job.role === "working" && job.outcome === "paid" && job.task && job.listing &&
       !this.#store.state.workRecords?.[job.id]?.servedRatingFinal).map(async (job) => {
-      const read = await servedHireRatingRead(this.#chain, job.task as Address, job.listing as Address).catch(() => null);
+      const read = await readFor("display", () => servedHireRatingRead(this.#chain, job.task as Address, job.listing as Address)).catch(() => null);
       if (read === null) return;
       this.#keepServedRating(job.id, read);
       job.rating = read.score;
@@ -6696,7 +6700,7 @@ export class AgencWallet {
     };
     // A panel reads its jobs here only: each says what a first turn-down or
     // cancel costs, as one job's own view does.
-    const recordCosts = await Promise.all(shown.map((job) => this.#firstRecordCost(job)));
+    const recordCosts = await readFor("display", () => Promise.all(shown.map((job) => this.#firstRecordCost(job))));
     return shown.map((job, index) =>
       jobListPreview(jobView(job, { ...context, firstRecordCostLamports: recordCosts[index] ?? null })),
     );
@@ -8047,14 +8051,17 @@ export class AgencWallet {
     const dispatch = this.#workLane(agentId, existing ? "held" : "claim", true);
     const rate = await this.#workRate();
     return dispatch(async (ctx, agent) => {
-      // Only display reads get the preview cache. quoteWork, decideWork and
-      // the worker's automatic claim path retain their own fresh simulator.
-      const preview = this.#chain.previewWork;
-      const display: WorkerContext = !preview ? ctx : { ...ctx,
-        simulateWork: (ix, guards) => preview(ctx.signer.address, ix, guards, existing ? "held" : "open") };
-      const held = await heldWork(display, agent);
-      const page = held || existing ? { jobs: [], next: null, eligibility: target ? heldWorkEligibility(target, held?.task ?? existing) : undefined }
-        : await browseOpenWork(display, agent, offset, target);
+      // Only the passive result watcher carries a clock estimate between
+      // views. An explicit look starts with a new sample. No signer uses it.
+      const { held, page } = await readFor("display", () => this.#workDisplays.read(ctx, this.#chain.previewWork, existing ?? target,
+        resultWatch ? "watch" : existing ? "held" : "open",
+        async () => (resultWatch ? this.#estimatedClock()?.seconds : undefined) ?? (await this.#readTrackingClock()).seconds,
+        async display => {
+          const held = await heldWork(display, agent);
+          const page = held || existing ? { jobs: [], next: null, eligibility: target ? heldWorkEligibility(target, held?.task ?? existing) : undefined }
+            : await browseOpenWork(display, agent, offset, target);
+          return { held, page };
+        }));
       const view = (job: OpenWork | HeldWork) => workerJob(job, rate, this.#chain.transferFeeLamports);
       // Jobs left out only because this agent's own money cannot pay to take them (rt15-a): how many, and the least it needs.
       const short = "shortOfMoney" in page ? page.shortOfMoney : undefined;
@@ -8349,18 +8356,20 @@ export class AgencWallet {
     if (action !== "claim" && action !== "submit" && action !== "release")
       throw new WalletError("BAD_REQUEST", "Choose a worker action.");
     const dispatch = this.#workLane(agentId, action, true);
-    await this.#refreshWorkQuotes();
+    await readFor("action", () => this.#refreshWorkQuotes());
     await this.#reconcileWorkAllowance(agentId);
     const rate = await this.#workRate();
     const prices = new Map<string, bigint>();
-    return dispatch((ctx, agent) => feeQuote.run({ prices }, async () => {
+    const workSizes = new Map<string, number>();
+    return dispatch((ctx, agent) => feeQuote.run({ prices, workSizes }, async () => {
       const generation = this.#earn.generationFor(agentId);
       // A claim reads the same page the list does (`openWork`), and its eligibility too.
       const existing = action === "claim" ? this.#earn.chosenClaimTask(agentId) : null;
       const page = action !== "claim" ? null : existing
         ? { jobs: [] as OpenWork[], eligibility: heldWorkEligibility(target, existing) }
         : await browseOpenWork(ctx, agent, 0, target);
-      const job = page ? page.jobs[0] : await heldWork(ctx, agent);
+      const job = action === "claim" ? page!.jobs[0] :
+        await heldWork(forWorkAction(ctx, action, this.#chain.previewWork, prices), agent);
       if (job?.task !== task) {
         // Why this agent cannot take it, in the page's own words (0.1.22 F2: a job it gave back, or its room's
         // refusal, read "This job is no longer available for that action."). Those words only when it names none.
@@ -8404,7 +8413,7 @@ export class AgencWallet {
       // The owner must always be able to read the entire pending list over the wallet socket.
       const pendingBytes = Buffer.byteLength(JSON.stringify([...this.pendingWork(), quote]));
       if (this.#workQuotes.size >= 24 || pendingBytes > MAX_FRAME_BYTES - 4096) throw new WalletError("NOT_ALLOWED", "Too many job requests are waiting.");
-      this.#workQuotes.set(quote.id, { quote, prices, terms, deadline, generation, taskGeneration: job.taskGeneration,
+      this.#workQuotes.set(quote.id, { quote, prices, workSizes, terms, deadline, generation, taskGeneration: job.taskGeneration,
         claim: job.claimAccount, claimedAt: "claimedAt" in job ? job.claimedAt : null, quotedAtChain: chainNow });
       this.#quoteRefreshAt = this.#now();
       this.#emit({ type: "approval", approvalId: quote.id });
@@ -8555,7 +8564,7 @@ export class AgencWallet {
       const step: ChosenStep = action === "release" && job.cleanup ? "cleanup" : action;
       try {
         if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
-        await feeQuote.run({ prices: entry.prices, expectedFee: BigInt(job.networkFee.lamports) }, () =>
+        await feeQuote.run({ prices: entry.prices, workSizes: entry.workSizes, checked: new Set(), expectedFee: BigInt(job.networkFee.lamports) }, () =>
           inTransportScope({ signal, sending, beforeSend, finalCheck, confirmed: () => {} }, async () => {
             if (action === "claim") {
               await takeOpenWork(ctx, agent, signal, task, authorize, () => sent).catch((error: unknown) => {
@@ -8565,7 +8574,8 @@ export class AgencWallet {
               });
               await this.#sellerParties(agentId, task, true);
             }
-            else await finishChosenWork(ctx, agent, signal, task, action, authorize, intent => { delivery = intent; });
+            else await finishChosenWork(forWorkAction(ctx, action, this.#chain.previewWork, entry.prices),
+              agent, signal, task, action, authorize, intent => { delivery = intent; });
         }));
       } catch (error) {
         if (refusal) throw refusal;

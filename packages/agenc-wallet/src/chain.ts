@@ -53,10 +53,13 @@ import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type Revi
 import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
 import { batchStatuses, marketplaceTransport } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
-import { assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
+import { assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
+const MAX_MULTIPLE_ACCOUNTS = 100;
+// Larger account batches cannot use the marketplace proxy's settlement reserve.
+const MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS = 8;
 
 /** A wallet with no data needs this much to exist at all (0-byte account). */
 export const WALLET_RENT_FLOOR_SPACE = 0;
@@ -88,8 +91,9 @@ export interface Chain {
   /** Total network fee for a transaction whose instructions are known. */
   quoteFee?(payer: Address, instructions: readonly Instruction[]): Promise<bigint>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
-  /** Display only. The worker's quote, authorization and send always use fresh simulations. */
-  previewWork?(payer: Address, ix: Instruction, guards: readonly Instruction[] | undefined, kind: "open" | "held"): Promise<WorkSimulation | null>;
+  /** Display only. The selected action gets a fresh priced simulation at quote, authorization and before send. */
+  previewWork?(payer: Address, ix: Instruction, guards: readonly Instruction[] | undefined,
+    kind: "open" | "held" | "watch", read?: Chain["readRawAccounts"]): Promise<WorkSimulation | null>;
   automaticClaimOutcome?: WorkerContext["automaticClaimOutcome"];
   workOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
   /**
@@ -263,11 +267,14 @@ export function isNetworkTrouble(error: unknown): boolean {
  */
 const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
-// Limit the priority change to observation calls. A decision and its fresh
-// reads run in the caller's normal context, even when a poll noticed it.
-const polling = new AsyncLocalStorage<boolean>();
+// Only polls take idle turns. Displays can also batch widely, but keep their
+// usual wait. Scope observations to the read, never to a pass that may settle.
+const readPurpose = new AsyncLocalStorage<"poll" | "display" | "action">();
 export function pollRead<T>(read: () => Promise<T>): Promise<T> {
-  return polling.run(true, read);
+  return readPurpose.run("poll", read);
+}
+export function readFor<T>(purpose: "display" | "action", read: () => Promise<T>): Promise<T> {
+  return readPurpose.run(purpose, read);
 }
 
 /**
@@ -303,7 +310,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
         return base(config);
-      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : polling.getStore() ? "poll" : "bounded" });
+      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : readPurpose.getStore() === "poll" ? "poll" : "bounded" });
     } catch (error) {
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.
@@ -373,7 +380,8 @@ export interface RpcChainOptions {
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
   limit?: RpcLimit;
   /** Told of every refusal (429 or 503, with its Retry-After) and every answer: how the wallet's housekeeping learns to wait. Ignored when `limit` is given. */
-  polls?: { noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void; noteAnswer(sentAt?: number): void };
+  polls?: { noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void; noteAnswer(sentAt?: number): void;
+    observeRpcHeaders?(headers: Headers): void };
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
@@ -428,14 +436,43 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
   const http = options.transport ?? (AGENC_RPC_HOSTS.has(host)
-    ? marketplaceTransport(options.rpcUrl, limit) : createDefaultRpcTransport({ url: options.rpcUrl }));
+    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : createDefaultRpcTransport({ url: options.rpcUrl }));
   const baseRpc = limitedTransport(http, limit, unsent);
   const rpc = createSolanaRpcFromTransport(scopedRpcTransport(batchStatuses(baseRpc)));
+  const encoding = { commitment: "confirmed", encoding: "base64" } as const;
+  const fetchOne = async (account: Address) => (await rpc.getAccountInfo(account, encoding).send()).value;
+  // Combine only peers in this microtask. Remove the batch before dispatch:
+  // even a second check while the first is in flight needs its own observation.
+  type Row = Awaited<ReturnType<typeof fetchOne>>;
+  type Batch = { keys: Address[]; result: Promise<readonly Row[]> };
+  const pending = {
+    action: new Map<AbortSignal | undefined, Batch>(),
+    display: new Map<AbortSignal | undefined, Batch>(),
+    poll: new Map<AbortSignal | undefined, Batch>(),
+  };
   const fetchInfo = async (account: Address) => {
-    const { value } = await rpc
-      .getAccountInfo(account, { commitment: "confirmed", encoding: "base64" })
-      .send();
-    return value;
+    // Unmarked lookups include automatic settlements and signing checks.
+    const purpose = readPurpose.getStore() ?? "action";
+    const groups = pending[purpose];
+    const max = purpose === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+    const signal = transportSignal();
+    let batch = groups.get(signal);
+    if (!batch) {
+      const keys: Address[] = [];
+      const result = Promise.resolve().then(async () => {
+        if (groups.get(signal) === batch) groups.delete(signal);
+        if (keys.length === 1) return [await fetchOne(account)];
+        const { value } = await rpc.getMultipleAccounts(keys, encoding).send();
+        if (value.length !== keys.length || value.some(row => row === undefined)) throw new Error("Incomplete account batch.");
+        return value;
+      });
+      batch = { keys, result };
+      groups.set(signal, batch);
+    }
+    let index = batch.keys.indexOf(account);
+    if (index < 0) index = batch.keys.push(account) - 1;
+    if (batch.keys.length === max) groups.delete(signal);
+    return (await batch.result)[index]!;
   };
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
@@ -540,8 +577,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     unitPriceFor: writable => localUnitPrice(rpc, writable, options.computeUnitPrice),
     computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions)).budget,
     quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
-    previewWork: (payer, ix, guards = [], kind) => previews.display(payer, [...guards, ix], kind,
-      () => chain.simulateWork!(payer, ix, guards)),
+    // WorkDisplays supplies its own reader. The alternative button during a
+    // Release or Submit also needs to work on the action reserve.
+    previewWork: (payer, ix, guards = [], kind, read) => previews.display(payer, [...guards, ix], kind,
+      () => chain.simulateWork!(payer, ix, guards), read ?? (keys => readFor("action", () => chain.readRawAccounts(keys)))),
     async simulateWork(payer, ix, guards = []) {
       const instructions = [...guards, ix];
       let estimate: Awaited<ReturnType<typeof budgetFor>>;
@@ -610,16 +649,19 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     readRawAccounts: (accounts, minContextSlot) =>
       network(async () => {
         const out: Array<RawAccount | null> = [];
-        // The endpoint takes at most 100 addresses at a time.
-        for (let start = 0; start < accounts.length; start += 100) {
+        // Explicit bulk snapshots keep whole jobs together. An action can
+        // also request a batch directly, e.g. the other button's preview.
+        const max = readPurpose.getStore() === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+        for (let start = 0; start < accounts.length; start += max) {
+          const keys = accounts.slice(start, start + max);
           const { value } = await rpc
-            .getMultipleAccounts(accounts.slice(start, start + 100), {
+            .getMultipleAccounts(keys, {
               ...(minContextSlot && { minContextSlot: BigInt(minContextSlot) }),
               commitment: "confirmed",
               encoding: "base64",
             })
             .send();
-          if (value.length !== Math.min(100, accounts.length - start)) throw new Error("Incomplete account batch.");
+          if (value.length !== keys.length) throw new Error("Incomplete account batch.");
           for (const account of value) {
             out.push(
               account === null
@@ -641,11 +683,13 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       ),
     getBalances: (accounts) =>
       network(async () => {
+        // The proxy excludes dataSlice from the action reserve.
+        if (readPurpose.getStore() === "action")
+          return (await chain.readRawAccounts(accounts)).map(row => row?.lamports ?? 0n);
         const out: bigint[] = [];
-        // The endpoint takes at most 100 addresses at a time.
-        for (let start = 0; start < accounts.length; start += 100) {
+        for (let start = 0; start < accounts.length; start += MAX_MULTIPLE_ACCOUNTS) {
           const { value } = await rpc
-            .getMultipleAccounts(accounts.slice(start, start + 100), {
+            .getMultipleAccounts(accounts.slice(start, start + MAX_MULTIPLE_ACCOUNTS), {
               commitment: "confirmed",
               encoding: "base64",
               dataSlice: { offset: 0, length: 0 },

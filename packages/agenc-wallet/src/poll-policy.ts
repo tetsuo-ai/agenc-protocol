@@ -3,7 +3,8 @@
 // AgenC's server tells each install how fast to poll (GET /api/client-policy:
 // walletTick, history, backgroundPolling, and Retry-After on a 429). Desktop
 // reads that policy with the install's one id and hands it to the wallet here
-// (`polls.set`); the wallet never reads the policy and never has a second id.
+// (`polls.set`). The same hints can arrive on existing marketplace RPC
+// responses. No extra policy request or second install id is needed.
 // Until Desktop says anything, and for a wallet started by something else, the
 // built-in values below hold: the same pace as 0.1.28.
 
@@ -89,6 +90,22 @@ export class PollPolicy {
   onChange(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => { this.#listeners.delete(listener); };
+  }
+
+  /** Partial hints from the marketplace proxy. Leave visibility to Desktop,
+   * and keep the last usable value on missing or malformed headers. */
+  observeRpcHeaders(headers: Headers): void {
+    const hints: Partial<PollSettings> = {};
+    for (const [field, header] of [
+      ["walletTickSeconds", "x-agenc-poll-wallet-tick-seconds"],
+      ["historySeconds", "x-agenc-poll-history-seconds"],
+    ] as const) {
+      const value = headers.get(header);
+      if (value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0) hints[field] = Number(value);
+    }
+    const background = headers.get("x-agenc-background-polling");
+    if (background === "0" || background === "1") hints.backgroundPolling = background === "1";
+    if (Object.keys(hints).length) this.set(hints);
   }
 
   /**

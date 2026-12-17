@@ -9,7 +9,7 @@ type Request = Parameters<RpcTransport>[0];
  * them before decoding the answer with Kit's lossless Solana JSON codecs.
  * Keep same-turn coalescing for identical reads with no cancellation scope.
  */
-export function marketplaceTransport(url: string, limit: RpcLimit): RpcTransport {
+export function marketplaceTransport(url: string, limit: RpcLimit, polls?: { observeRpcHeaders?(headers: Headers): void }): RpcTransport {
   const reads = new Map<string, Promise<unknown>>();
   const post = async ({ payload, signal }: Request) => {
     const response = await fetch(url, {
@@ -17,6 +17,7 @@ export function marketplaceTransport(url: string, limit: RpcLimit): RpcTransport
       body: stringifyJsonWithBigInts(payload), ...(signal && { signal }),
     });
     limit.observeReserve(response.headers);
+    polls?.observeRpcHeaders?.(response.headers);
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
       throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, {
