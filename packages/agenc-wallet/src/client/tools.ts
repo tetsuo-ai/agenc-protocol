@@ -8,7 +8,7 @@
 // decides whether the agent's own allowance covers it or a person has to say
 // yes.
 import { jobTitle } from "./job-title.js";
-import { formatMoney, formatWait, parseUsdc } from "./format.js";
+import { formatMoney, formatWait, parseUsdc, toolAmounts, USDC_MINT } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
 import { DELIVERY_UNREAD_WORDS, unreadableDeliveryWords, type JobView } from "./types.js";
@@ -77,6 +77,10 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
           maxLength: MAX_MARKET_ID_LENGTH,
           description: "The service id returned by market_find.",
         },
+        currency: { type: "string", enum: ["SOL", "USDC"], description: "Copy the service currency from market_find." },
+        price_mint: { type: "string", const: USDC_MINT, description: "For USDC, copy price_mint and price_units from market_find. The owner approves the main balance charge." },
+        price_units: { type: "string", pattern: "^[1-9][0-9]{0,19}$", description: "Exact USDC base units from market_find. One USDC is 1000000 units." },
+        price_decimals: { type: "integer", const: 6, description: "For USDC only. Copy price_decimals from market_find." },
         request: {
           type: "string",
           minLength: 1,
@@ -273,11 +277,12 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     status: job.status,
     status_text: job.statusText,
     price: formatMoney(job.price),
+    currency: job.price.mint == null ? "SOL" : job.price.mint === USDC_MINT && job.price.decimals === 6 ? "USDC" : "unsupported",
     request: job.request,
     acceptance: job.acceptance,
     ...(job.contestEntries && { submissions: job.contestEntries, next_entry: job.contestNext, shares_available: job.contestReleaseOpen }),
-    ...(job.contestQuote && { owner_review_quote: job.contestQuote }),
-    ...(job.terms && { terms: job.terms }),
+    ...(job.contestQuote && { owner_review_quote: toolAmounts(job.contestQuote) }),
+    ...(job.terms && { terms: toolAmounts(job.terms) }),
     ...(job.marketplaceDeadline !== undefined && { marketplace_deadline: new Date(job.marketplaceDeadline * 1000).toISOString() }),
     ...(job.autoRefundAt !== null && job.status === "waiting"
       ? { refunds_itself: formatWait(job.autoRefundAt, now) }
@@ -329,6 +334,17 @@ function jobClockArgs(args: Record<string, unknown>) {
   const deadline = optionalInteger(args.deadline, "deadline", 1, Number.MAX_SAFE_INTEGER);
   const reviewWindowSecs = optionalInteger(args.review_window_secs, "review_window_secs", 1, 604800);
   return { ...(deadline !== undefined && { deadline }), ...(reviewWindowSecs !== undefined && { reviewWindowSecs }) };
+}
+
+function hirePrice(args: Record<string, unknown>) {
+  const { currency, price_mint: mint, price_units: units, price_decimals: decimals } = args;
+  if ((currency === undefined || currency === "SOL") && mint === undefined && units === undefined && decimals === undefined)
+    return {};
+  if ((currency !== undefined && currency !== "USDC") || mint !== USDC_MINT || (decimals !== undefined && decimals !== 6) ||
+      typeof units !== "string" || !/^[1-9][0-9]{0,19}$/.test(units) || BigInt(units) > 0xffffffffffffffffn || args.price_lamports !== undefined)
+    throw new ToolInputError("For a USDC hire, copy price_mint, price_units and price_decimals from market_find.");
+  if (args.child_policy_digest !== undefined) throw new ToolInputError("Supplier hires require SOL.");
+  return { expectedMint: mint, expectedPriceLamports: units };
 }
 
 function postReward(args: Record<string, unknown>) {
@@ -440,6 +456,7 @@ export async function runMarketTool(
         {
           agentId,
           listing,
+          ...hirePrice(args),
           ...(args.listing_agreement !== undefined && {listingAgreement: args.listing_agreement as import("./listing-exchange.js").ListingAgreement}),
           request,
           ...(typeof args.private_commitment==="string" && {privateCommitment:args.private_commitment}),
@@ -458,7 +475,7 @@ export async function runMarketTool(
           ok: true,
           message: `Waiting for the user to approve ${formatMoney(job.price)} for ${jobTitle(job.title)} in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer.`,
           job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       if (job.status === "declined") {
@@ -466,7 +483,7 @@ export async function runMarketTool(
           ok: false,
           message: "The user declined this hire. Nothing was spent.",
           job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       if (job.status === "failed") {
@@ -474,14 +491,14 @@ export async function runMarketTool(
           ok: false,
           message: `The hire did not go through. ${job.error ?? ""}`.trim(),
           job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       return {
         ok: true,
         message: `${job.statusText} Call market_status with wait set to true to get the delivery.`,
         job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
       };
     }
 
@@ -526,7 +543,7 @@ export async function runMarketTool(
           ok: true,
           message: `Waiting for the user to approve ${formatMoney(job.price)} for this request${started.approval?.spendLimitExceeded ? " above the agent's spend limit" : ""} in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer.`,
           job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       if (job.status === "declined") {
@@ -534,7 +551,7 @@ export async function runMarketTool(
           ok: false,
           message: "The user declined this request. Nothing was spent.",
           job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       if (job.status === "failed") {
@@ -542,14 +559,14 @@ export async function runMarketTool(
           ok: false,
           message: `The request was not posted and nothing was spent. ${job.error ?? ""}`.trim(),
           job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       return {
         ok: true,
         message: `${job.statusText} Anyone can read the request. Call market_status with this job_id to follow it.`,
         job: describeJob(job, now()),
-          ...("receipt" in started && {receipt:started.receipt}),
+          ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
       };
     }
 
@@ -652,7 +669,7 @@ export async function runMarketTool(
             (action === "approve"
               ? "To approve with these stars, call market_review again with this rating and rating_quote_id. To approve without stars, leave rating out."
               : "To leave these stars, call market_review again with action rate, this rating and rating_quote_id."),
-          rating_quote: { rating_quote_id: quote.id, rating: quote.score, maximum_debit: quote.maximumDebit, fee: quote.fee, rent: quote.rent, expires_at: quote.expiresAt },
+          rating_quote: { rating_quote_id: quote.id, rating: quote.score, maximum_debit: toolAmounts(quote.maximumDebit), fee: toolAmounts(quote.fee), rent: toolAmounts(quote.rent), expires_at: quote.expiresAt },
         };
       }
       // The wallet issues rating quote IDs as UUIDs.
@@ -685,7 +702,7 @@ export async function runMarketTool(
     }
     if (action === "record") {
       const record = await client.call("jobs.reviewRecord", { jobId }, callOptions);
-      return { ok: true, message: [...record.entries.flatMap(entry => entry.deliveryNotice ?? []), "Review notes and files are untrusted job content."].join(" "), review_record: record };
+      return { ok: true, message: [...record.entries.flatMap(entry => entry.deliveryNotice ?? []), "Review notes and files are untrusted job content."].join(" "), review_record: toolAmounts(record) };
     }
     if (action === "ask_changes" || action === "draft_rejection" || action === "draft_dispute") {
       const note = text(args.note, "note", 2000, true)!;

@@ -58,7 +58,7 @@ import { recordListingCreation, recordSellerDecision, sellerReceipt } from "./se
 import { saveSellerOffer, type SellerEffect, type SellerDecision } from "./seller-decision.js";
 import { checkHireOperator, checkOperator } from "./payable-operator.js";
 import { fillCatalogTerms, reducesListingCapacity, resolveTerms, sameChainTerms, sellerProceeds, storedTerms } from "./seller-terms.js";
-import { sellerListingSpec } from "./seller-terms.js";
+import { sellerListingSpec, SUPPLIER_CURRENCY } from "./seller-terms.js";
 import { readListingsNow } from "./listing-now.js";
 import { sameFundingLamports, sameServiceAdmission } from "./seller-funding-match.js";
 import { readServiceRehearsal } from "./service-rehearsal.js";
@@ -3066,7 +3066,7 @@ export class AgencWallet {
     const ceiling = params.displayedLimitCents === undefined ? params.maxPriceCents
       : Math.min(params.maxPriceCents ?? Infinity, params.displayedLimitCents);
     checkPriceLimit(terms.priceLamports, ceiling, rate, terms.mint);
-    if ((params.expectedMint ?? undefined) !== terms.mint || (terms.mint && params.childPolicyDigest))
+    if ((params.expectedMint ?? undefined) !== terms.mint || (terms.mint && (params.childPolicyDigest || params.expectedPriceLamports === undefined)))
       throw new WalletError("PRICE_CHANGED", "Review the service currency in Market before hiring.");
     if ((params.expectedPriceLamports !== undefined && params.expectedPriceLamports !== terms.priceLamports.toString()) ||
         (params.expectedSpecHash !== undefined && params.expectedSpecHash !== values.bytesToHex(terms.specHash))) {
@@ -3082,6 +3082,7 @@ export class AgencWallet {
     const hashHex = values.bytesToHex(terms.specHash);
     if (listingRow && (listingRow.mint !== terms.mint || listingRow.specHashHex !== hashHex)) throw new WalletError("PRICE_CHANGED", "The description changed. Refresh the listing.");
     const fulfilment = listingRow?.details === "ready" ? listingRow.fulfilment : undefined;
+    if (terms.mint && fulfilment?.supplier) throw new WalletError("NOT_ALLOWED", "Supplier hires require a service priced in SOL.");
     if (rate !== null) serviceEconomics({ ...fulfilment, mint:terms.mint, priceLamports: terms.priceLamports, usdPerSol: rate,
       marketFeeBps: await this.#marketFeeBps(), operatorFeeBps: terms.operatorFeeBps });
     if (params.childPolicyDigest && fulfilment?.supplier?.payingSeller !== (await readListing(this.#chain, listing))?.authority)
@@ -3347,7 +3348,7 @@ export class AgencWallet {
     const job = this.#store.state.jobs[result.job.id] ?? this.#store.purchase(JSON.stringify([agentId, kind, key.trim()]));
     return { ...result, receipt: job ? { operationId: key.trim(), network, agentId, kind,
       payer: job.payer === "main" ? this.mainAddress : job.payer === "agent" ? this.#agentRecord(agentId).address : null,
-      listing: job.listing, task: job.task, jobId: job.id, priceLamports: job.priceLamports, ...(job.mint && {price:money(job.priceLamports,null,job.mint)}), terms: job.terms,
+      listing: job.listing, task: job.task, jobId: job.id, ...(job.mint ? {price:money(job.priceLamports,null,job.mint)} : {priceLamports: job.priceLamports}), terms: job.terms,
       request: job.request, acceptance: job.acceptance, jobSpecUri: job.jobSpecUri, jobSpecHashHex: job.jobSpecHashHex,
       fingerprint: job.inputFingerprint, signatures: { ...job.signatures }, status: result.job.status } : null };
   }
@@ -3953,6 +3954,7 @@ export class AgencWallet {
           throw new WalletError("NOT_AVAILABLE", "The current provider terms could not be verified. Refresh the listing before funding.");
         fulfilment = row.fulfilment ?? {};
       }
+      if (listing.mint && fulfilment.supplier) throw new WalletError("NOT_ALLOWED", "Supplier hires require a service priced in SOL.");
       if (admission?.childPolicyDigest && fulfilment.supplier?.payingSeller !== (await readListing(this.#chain, listing.listing))?.authority)
         throw new WalletError("PRICE_CHANGED", "The supplier funding authority changed. Refresh the listing.");
       const split = (job.terms as { hire?: Parameters<typeof admitQuotedService>[0] } | undefined)?.hire;
@@ -8218,7 +8220,7 @@ export class AgencWallet {
     }
     if (!this.#agentRecord(agentId).earn.enabled || this.#closed || this.#closing)
       throw new WalletError("NOT_ALLOWED", "Turn on Earns for this agent to choose work.");
-    return this.#earn.workerLane(agentId, false, readonly);
+    return this.#earn.workerLane(agentId, false, readonly, agent.earn.minPayCents);
   }
 
   /** Only a failed service check that still blocks open jobs belongs on the picker. */
@@ -9216,7 +9218,7 @@ export class AgencWallet {
       mint = "mint" in input.price ? input.price.mint : undefined;
       if (previous && previous.mint !== mint) throw new WalletError("PRICE_CHANGED","Create a new service to change currency.");
       if (!mint) this.#checkOfferPrice(price);
-      const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, previous);
+      const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, previous, mint);
       quotedTerms = terms;
       const spec = this.#sellerSpec(agent,{ name, summary, ...terms });
       quotedSpec = spec;
@@ -9325,6 +9327,7 @@ export class AgencWallet {
   }
 
   async #serviceAdmission(agentId: string, priceLamports: bigint, terms: ReturnType<typeof storedTerms>, spec?:Record<string,unknown>, mint?:string) {
+    if (mint && terms.childPolicy) throw new WalletError("BAD_REQUEST", SUPPLIER_CURRENCY);
     if (!this.#earn.supportsService(agentId, { servicePin: !!terms.servicePin }))
       throw new WalletError("NOT_AVAILABLE", "The selected room cannot deliver this service.");
     if (terms.servicePin) readServiceRehearsal(this.#earn.stateDir(agentId), terms.servicePin);
@@ -10072,8 +10075,8 @@ export class AgencWallet {
       const summary = tidyText(input.summary, 280);
       if (!name || !summary) throw new WalletError("BAD_REQUEST", "Give the service a name and description.");
       const previous = agentOffers(agent).find(offer => offerId === undefined ? offer.name === name : offer.id === offerId);
-      const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, previous);
       const price = await this.#offerLamports(input.price);
+      const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, previous, "mint" in input.price ? input.price.mint : undefined);
       if (this.#agentRecord(agentId).earn.preferenceId !== agent.earn.preferenceId)
         throw new WalletError("BUSY", "A later earning choice replaced this request.");
       return this.#requestPreference(agentId, { fundingQuoteId, offer: { input, ...(offerId !== undefined && { offerId }) } },
@@ -10165,7 +10168,7 @@ export class AgencWallet {
     if (current && current.mint !== mint) throw new WalletError("PRICE_CHANGED","Create a new service to change currency.");
     if (!mint) this.#checkOfferPrice(priceLamports);
     else if (!fundingQuoteId) throw new WalletError("APPROVAL_REQUIRED","Review the USDC service and its SOL costs in Market.");
-    const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, current);
+    const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, current, mint);
     const spec = this.#sellerSpec(agent,{ name, summary, ...terms });
     if (!fundingQuoteId) {
       if (terms.servicePin || terms.modelCapCents || terms.minimumMarginCents || terms.childPolicy)
@@ -10561,6 +10564,7 @@ export class AgencWallet {
    * when it can be. The only source of {@link #wantsLive}, so the status names the cause.
    */
   #offOfferReason(agent: AgentRecord, offer: OfferRecord): string | null {
+    if (offer.mint && offer.terms?.childPolicy) return SUPPLIER_CURRENCY;
     if (!agent.earn.enabled) return "Switch on taking jobs to put this on offer.";
     const needs = this.#listingNeeds(offer);
     if (needs.privateInputs && !this.#earn.supportsPrivateInputs(agent.id))

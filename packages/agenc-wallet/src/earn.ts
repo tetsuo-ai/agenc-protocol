@@ -926,7 +926,7 @@ export class EarnHost {
     return true;
   }
 
-  workerLane(agentId: string, heldOnly = false, readonly = false): WorkerDispatch {
+  workerLane(agentId: string, heldOnly = false, readonly = false, minPayCents = 0): WorkerDispatch {
     const running = this.#running.get(agentId);
     const dispatch = readonly ? running?.read : running?.dispatch;
     if (!dispatch || (heldOnly ? !this.hasChosenClaim(agentId) : !this.chosenRoomFor(agentId) || !this.canTakeJobs(agentId))) {
@@ -934,8 +934,10 @@ export class EarnHost {
     }
     // A user-selected job goes through a fresh simulation, an exact deposit
     // quote and owner authorization. These limits never reach automatic scans.
+    // One cent sets a 0.01 USDC floor. Contracted services keep their approved listing price.
+    const minimum = minPayCents > 0 ? BigInt(minPayCents) * 10_000n : 1n;
     return operation => dispatch((ctx,worker,signal) => operation({
-      ...ctx,config:{...ctx.config,...chosenMintLimits()},
+      ...ctx,config:{...ctx.config,...chosenMintLimits(minimum)},
       ...(this.#manualBudget.get(ctx.modelBudgetForTask!) && {modelBudgetForTask:this.#manualBudget.get(ctx.modelBudgetForTask!)!}),
     },worker,signal));
   }

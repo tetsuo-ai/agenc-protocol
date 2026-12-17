@@ -69,6 +69,16 @@ export function formatSol(lamports: string | bigint): string {
   return `${negative ? "-" : ""}${body} SOL`;
 }
 
+/** Keep exact quote fields for clients and label each amount for agents. */
+export function toolAmounts<T>(value: T): T {
+  if (value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(toolAmounts) as T;
+  const amount = value as Partial<Money>;
+  if (typeof amount.lamports === "string" && "usdCents" in amount)
+    return { ...value, display: exactAmount(amount as Money) };
+  return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, toolAmounts(part)])) as T;
+}
+
 /** Dollars when a price is known, SOL otherwise. */
 export function formatMoney(money: Money): string {
   if (money.mint != null) return exactAmount(money);

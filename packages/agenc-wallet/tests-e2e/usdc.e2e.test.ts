@@ -1235,6 +1235,26 @@ it.each(["SOL", "USDC"])("recovers a disputed %s hire and frees its only slot af
   });
 }, 60000);
 
+it("refuses supplier terms on a USDC quote or edit and keeps the SOL policy", async () => {
+  world = await startWorld({ earn: { executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", envAllowlist: [], timeoutMs: 10000 } } });
+  await seed();
+  const { wallet, listing } = world;
+  const seller = await wallet.createAgent("Writer");
+  const childPolicy = { allowedListings: [listing], maxDebitLamports: "10000000",
+    reviewWindowSecs: 60, returnBeforeSecs: 60, sharing: "public-brief" as const };
+  const offer = { name: "Salt report", summary: "One page.", price: input.reward };
+  const bad = { ...offer, terms: { childPolicy } };
+  const sol = await wallet.quoteEarn(seller.id, { ...bad, price: { lamports: "20000000" } });
+  expect(sol.sellerTerms?.childPolicy).toEqual(childPolicy);
+  await expect(wallet.quoteEarn(seller.id, bad)).rejects.toThrow(/supplier.*SOL/i);
+  const good = await wallet.quoteEarn(seller.id, offer);
+  await expect(wallet.setOffer(seller.id, bad, undefined, good.quoteId)).rejects.toThrow(/supplier.*SOL/i);
+  const saved = await wallet.setOffer(seller.id, offer, undefined, good.quoteId);
+  const id = saved.earn.offer!.id;
+  await expect(wallet.quoteEarn(seller.id, bad, id)).rejects.toThrow(/supplier.*SOL/i);
+  expect((await wallet.quoteEarn(seller.id, { ...offer, terms: { childPolicy: null } }, id)).offerPrice).toMatchObject(input.reward);
+});
+
 it("quotes a listing with no provider ATA, separating account rent and the per-slot token deposits", async () => {
   world = await startWorld({
     earn: {
@@ -1287,6 +1307,16 @@ it("binds the buyer's approval to both listing price and mint, including agent h
   const agent = await wallet.createAgent("Buyer");
   const buy = { agentId: agent.id, listing, request: "Write a haiku about salt.", expectedPriceLamports: "1000001" };
   await expect(wallet.hire(buy, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await expect(wallet.hire({ agentId: agent.id, listing, request: buy.request, expectedMint: USDC })).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await expect(wallet.hire({ ...buy, expectedMint: USDC, expectedPriceLamports: "1000000" })).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await expect(wallet.hire({ ...buy, expectedMint: USDC, maxPriceCents: 100 })).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const pinned = { ...buy, expectedMint: USDC, idempotencyKey: "token-order" };
+  const pending = await wallet.hire(pinned);
+  expect(pending.approval?.fromMain?.lamports).toEqual(pending.approval!.total!.lamports);
+  expect(pending.job.status).toBe("needs_approval");
+  expect((await wallet.hire(pinned)).job.id).toBe(pending.job.id);
+  await expect(wallet.hire({ ...pinned, expectedPriceLamports: "1000002" })).rejects.toThrow();
+  await wallet.decideApproval(pending.approval!.id, false);
   const found = (await wallet.find({ query: "haiku" })).services.find((row) => row.listing === listing);
   expect(found?.price.mint).toBe(USDC);
   const { job, approval } = await wallet.hire({ ...buy, expectedMint: USDC }, true);
@@ -1801,6 +1831,7 @@ it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", asy
 
 it.skipIf(!programPath).each([
   ["lists, hires, delivers and pays a USDC service through the wallet worker", "ready"],
+  ["runs a USDC tool hire below the open work floor with main balance approval and owner settlement", "tool"],
   ["confirms a USDC payout and credits the seller while Market is hidden", "hidden"],
   ["waits for collection of a deferred USDC seller payment", "frozen"],
   ["clears the automatic claim journal on an admission veto after SDK simulation", "veto"],
@@ -1835,6 +1866,10 @@ it.skipIf(!programPath).each([
       enableEarns: true as const,
       setupId: "usdc-test",
     };
+    if (state === "tool") {
+      const enable = await wallet.quoteEarn(seller.id, undefined, undefined, 200);
+      await wallet.setEarn(seller.id, true, 200, enable.quoteId);
+    }
     const old = await wallet.quoteEarn(seller.id, offer);
     put(await ata(seller.address as Address), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
     await expect(wallet.setOffer(seller.id, offer, undefined, old.quoteId)).rejects.toThrow();
@@ -1848,6 +1883,13 @@ it.skipIf(!programPath).each([
     });
     const provider = seller.address as Address;
     expect(await world.sandbox.chain.readRawAccount(await ata(provider))).not.toBeNull();
+    if (state === "tool") {
+      await expect(wallet.childHires.setPolicy(seller.id, listing, { allowedListings: [world.listing],
+        maxDebitLamports: "10000000", returnBeforeSecs: 60, reviewWindowSecs: 60, sharing: "public-brief" }))
+        .rejects.toThrow(/parent priced in SOL/i);
+      await wallet.childHires.setPolicy(seller.id, listing, null);
+      expect((await wallet.overview()).agents.find(agent => agent.id === seller.id)?.earn.minPayCents).toBe(200);
+    }
     if (state === "quote") {
       // The old offer needs a replacement listing. The second offer shares its ATA.
       const { getServiceListingDecoder, getServiceListingEncoder, ListingState } = await import("@tetsuo-ai/marketplace-sdk");
@@ -1866,12 +1908,40 @@ it.skipIf(!programPath).each([
     }
     trace.watch(world.dataDir, seller.id);
     await fund(provider, 1_000_000n);
-    const { approval } = await wallet.hire(
-      { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
-      true,
-    );
+    const approvalId = await (async () => {
+      if (state !== "tool") return (await wallet.hire(
+        { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
+        true,
+      )).approval!.id;
+      const { runMarketTool } = await import("../src/client/tools.js");
+      const client: import("../src/client/socket-client.js").WalletClient = {
+        agentId: buyer.id, role: "agent", close() {},
+        call: (async (method: string, args: unknown) => {
+          if (method === "market.find") return wallet.findPage(args as Parameters<typeof wallet.findPage>[0]);
+          if (method === "market.hire") return wallet.hire(args as Parameters<typeof wallet.hire>[0]);
+          if (method === "approvals.wait") return wallet.waitApproval((args as { approvalId: string }).approvalId, 1, buyer.id);
+          throw new Error("Unexpected method " + method);
+        }) as import("../src/client/socket-client.js").WalletClient["call"],
+      };
+      const found = await runMarketTool(client, buyer.id, "market_find", { query: "Salt report" });
+      const service = found.services!.find(row => row.id === listing)!;
+      expect(service).toMatchObject({ price: "1.000001 USDC", price_mint: USDC, price_units: "1000001" });
+      if (!("price_mint" in service)) throw new Error("Missing token price");
+      const hire = () => runMarketTool(client, buyer.id, "market_hire", {
+        service: listing, request: input.request, price_mint: service.price_mint,
+        price_units: service.price_units, price_decimals: service.price_decimals, max_price_usd: 2,
+      }, { idempotencyKey: "hire-once", approvalWaitMs: 1 });
+      const pending = await hire();
+      expect(pending.job).toMatchObject({ status: "needs_approval", price: "1.000001 USDC" });
+      expect((await hire()).job?.job_id).toBe(pending.job!.job_id);
+      const cards = await wallet.listApprovals();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.fromMain.lamports).toEqual(cards[0]!.total!.lamports);
+      expect(cards[0]!.price).toMatchObject(input.reward);
+      return cards[0]!.id;
+    })();
     const before = await world.balance(provider);
-    const job = await wallet.decideApproval(approval!.id, true);
+    const job = await wallet.decideApproval(approvalId, true);
     if (state === "veto") {
       await eventually(async () => trace.refused());
       expect(await balance(provider)).toBe(1_000_000n);
@@ -1886,6 +1956,11 @@ it.skipIf(!programPath).each([
     const displayedUsdc = async () => (await wallet.overview({ fresh: !visible })).agents.find(a => a.id === seller.id)?.usdcBalance?.units;
     expect(await displayedUsdc()).toBe("1000000");
     if (state === "frozen") await fund(provider, 1_000_000n, 2);
+    if (state === "tool") {
+      const record = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+      await expect(wallet.approveJob(job.id, undefined, false, buyer.id, record.quote!.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+      expect(await balance(provider)).toBe(1_000_000n);
+    }
     await confirmPayout(wallet, job.id);
     if (state === "frozen") {
       const task = job.task as Address;
@@ -2745,6 +2820,33 @@ it.skipIf(!programPath)("reserves the daily amount once when two USDC posts comp
   expect(await balance(payer)).toBe(25_000_000n);
   expect(await balance(owner)).toBe(10_000_000n);
 });
+
+it.skipIf(!programPath).each(["SOL", "USDC"])("checks the chosen %s minimum at the last unit for browsing and quoting", async currency => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  world = await startWorld({
+    programPath: programPath!,
+    earn: { chosenRoomEnabled: () => true, pollIntervalMs: 150,
+      executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10000, envAllowlist: [] } },
+  });
+  await seed();
+  const { wallet } = world;
+  const worker = await wallet.createAgent("Worker");
+  await fund(worker.address as Address, 1_000_000n);
+  wallet.chooseWork(worker.id, true);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await setEarnWithApproval(wallet, worker.id, true, 201);
+  const post = (reward: {lamports:string} | typeof input.reward) => approvedPost(wallet, { request: input.request, reward });
+  const low = await post(currency === "USDC" ? parseUsdc("2.009999")! : { lamports: "20099999" });
+  const exact = await post(currency === "USDC" ? parseUsdc("2.01")! : { lamports: "20100000" });
+  const page = await eventually(async () => {
+    const list = await wallet.openWork(worker.id).catch(() => null);
+    return list?.jobs.some(row => row.task === exact.task) && list;
+  });
+  expect(page.jobs.map(row => row.task)).not.toContain(low.task);
+  expect((await wallet.openWork(worker.id, 0, low.task!)).eligibility?.code).toBe("policy");
+  await expect(wallet.quoteWork(worker.id, low.task!, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  expect((await wallet.quoteWork(worker.id, exact.task!, "claim")).job.reward.units).toBe(exact.price.units);
+}, 30000);
 
 it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the worker's deposit and pays the worker", async () => {
   const { eventually, setEarnWithApproval } = await import("./harness.js");

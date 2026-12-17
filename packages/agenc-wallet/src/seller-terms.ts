@@ -28,9 +28,12 @@ export function storedTerms(offer: OfferRecord): SellerTerms {
   };
 }
 
+export const SUPPLIER_CURRENCY = "Supplier hires require SOL. Remove the supplier terms to offer this service in USDC.";
+
 export function resolveTerms(
   patch: Partial<SellerTerms> | undefined,
   previous?: OfferRecord | null,
+  mint = previous?.mint,
 ): SellerTerms {
   if (
     patch !== undefined &&
@@ -51,6 +54,7 @@ export function resolveTerms(
     ...(previous ? storedTerms(previous) : DEFAULT_SELLER_TERMS),
     ...patch,
   };
+  if (mint && terms.childPolicy != null) throw new WalletError("BAD_REQUEST", SUPPLIER_CURRENCY);
   if (terms.childPolicy != null) terms.childPolicy = checkedChildPolicy(terms.childPolicy);
   const problem = sellerTermsProblem(terms);
   if (problem) throw new WalletError("BAD_REQUEST", problem);

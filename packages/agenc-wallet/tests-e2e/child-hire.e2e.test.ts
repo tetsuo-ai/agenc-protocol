@@ -1,5 +1,8 @@
 import { afterEach, expect, it } from "vitest";
 import { rmSync } from "node:fs";
+import { address, some } from "@solana/kit";
+import { getServiceListingDecoder, getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
+import { USDC } from "../src/token.js";
 import { stageChildResult } from "@tetsuo-ai/agenc-worker";
 import {
   CHILD_LINEAGE,
@@ -22,6 +25,20 @@ async function parent(options?: ChildFixtureOptions) {
   room = fixture.room;
   return fixture;
 }
+it("refuses a USDC supplier before the seller can approve a SOL debit", async () => {
+  const { grant, request, seller } = await parent();
+  const { svm } = world.sandbox.market;
+  const row = svm.getAccount(address(request.listing));
+  if (!row.exists) throw new Error("Missing supplier listing");
+  const data = getServiceListingEncoder().encode({
+    ...getServiceListingDecoder().decode(row.data), price: 1_000_001n, priceMint: some(USDC),
+  });
+  svm.setAccount({ ...row, data: Uint8Array.from(data), space: BigInt(data.length) });
+  const before = await world.balance(seller.address);
+  await expect(world.wallet.childHires.request(grant, request)).rejects.toThrow(/supplier priced in SOL/i);
+  expect(await world.balance(seller.address)).toBe(before);
+});
+
 it("separates two escrows, recovers the same owner decision, imports only verified bytes and pays the child when the parent fails", async () => {
   const { grant, request: draft, seller, buyer, job } = await parent();
   const request = { ...draft, brief: "Supply the ﬁrst report…" };
