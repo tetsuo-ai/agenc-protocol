@@ -149,10 +149,10 @@ for (const currency of ["SOL", "USDC"] as const) {
     const history = await world.wallet.readMoneyHistory({ jobId: id });
     const receipts = history.rows.filter(row => row.kind === "refund" && row.account === world.wallet.mainAddress);
     expect(receipts).toHaveLength(1);
-    // LiteSVM has no token balance metadata in history. The USDC line stays a note until a transfer is proven.
+    // The payer's token account receipt proves the USDC transfer, so the USDC line is a refund too.
     const refunds = (await world.wallet.listActivity()).filter(a => a.jobId === id && a.signature === receipts[0]!.signature);
     expect(refunds).toHaveLength(1);
-    expect(refunds[0]!.kind).toBe(currency === "USDC" ? "note" : "refunded");
+    expect(refunds[0]!.kind).toBe("refunded");
     expect(refunds[0]!.signature).toBeTruthy();
     expect(refunds[0]!.amount).toMatchObject(currency === "USDC" ?
       { units: "1000001", mint: USDC, decimals: 6 } : { units: "3000000", mint: null, decimals: 9 });
