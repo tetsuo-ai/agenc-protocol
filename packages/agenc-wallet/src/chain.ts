@@ -50,7 +50,9 @@ import { readProtocolConfig } from "./market.js";
 import { reviewBlockhash } from "./review-blockhash.js";
 import { provenNeverLanded } from "./send-expiry.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
-import { RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
+import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
+import { batchStatuses, marketplaceTransport } from "./rpc-transport.js";
+import { SimulationPreviews } from "./simulation-previews.js";
 import { assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
@@ -71,6 +73,8 @@ export interface Chain {
   rpcCalls?: import("./rpc-limit.js").RpcCallLog;
   /** True while this connection's transport is paused, including a custom limiter. */
   readonly rpcPaused?: boolean;
+  readonly savingReserve?: boolean;
+  readonly sendPause?: { resetAt: number; message: string } | undefined;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
   accountChanges?(account: Address, before?: string, until?: string): Promise<ChangePage>;
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
@@ -84,6 +88,8 @@ export interface Chain {
   /** Total network fee for a transaction whose instructions are known. */
   quoteFee?(payer: Address, instructions: readonly Instruction[]): Promise<bigint>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
+  /** Display only. The worker's quote, authorization and send always use fresh simulations. */
+  previewWork?(payer: Address, ix: Instruction, guards: readonly Instruction[] | undefined, kind: "open" | "held"): Promise<WorkSimulation | null>;
   automaticClaimOutcome?: WorkerContext["automaticClaimOutcome"];
   workOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
   /**
@@ -278,6 +284,12 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     // never waits behind confirmation polls or other calls, and a refusal of it starts no pause.
     const copy = method === "sendTransaction" &&
       (config.payload as { params?: [unknown, { skipPreflight?: unknown }?] }).params?.[1]?.skipPreflight === true;
+    // A copy is optional. Leave the first send and its confirmation alone.
+    if (copy && limit.savingReserve) throw new WalletError("NOT_AVAILABLE", "The daily send limit is low. Skipping an extra copy.");
+    const probe = method === "simulateTransaction" &&
+      !(config.payload as { params?: [unknown, { accounts?: unknown }?] }).params?.[1]?.accounts;
+    const pause = probe ? limit.sendPause : undefined;
+    if (pause) throw new WalletError("NETWORK", pause.message);
     let handed = false;
     // A send's first copy waits for its turn only until its scope's last moment to go (an automatic change request's).
     const until = sendAdmissionSignal(config);
@@ -285,6 +297,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     try {
       return await limit.run(() => {
         assertRpcAdmission(config);
+        const stopped = probe ? limit.sendPause : undefined;
+        if (stopped) throw new WalletError("NETWORK", stopped.message);
         handed = true;
         limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
@@ -294,6 +308,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.
       if (signature !== null && !handed) unsent!.gaveUp(signature);
+      if (probe && limit.sendPause && refusedStatus(error)?.status === 429)
+        throw new WalletError("NETWORK", limit.sendPause.message, { cause: error });
       throw error;
     }
   }) as RpcTransport;
@@ -350,7 +366,7 @@ export interface RpcChainOptions {
   /**
    * Least time between two requests, in milliseconds. Unset: AgenC's
    * connection at 1.5 calls a second (a burst of 20), the free public
-   * endpoints one call every 280 ms, any other unpaced. Every connection
+   * endpoints one call every 280 ms, any other 8/s with a burst of 2. Every connection
    * pauses after a refusal.
    */
   minRequestGapMs?: number;
@@ -411,8 +427,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
-  const baseRpc = limitedTransport(options.transport ?? createDefaultRpcTransport({ url: options.rpcUrl }), limit, unsent);
-  const rpc = createSolanaRpcFromTransport(scopedRpcTransport(baseRpc));
+  const http = options.transport ?? (AGENC_RPC_HOSTS.has(host)
+    ? marketplaceTransport(options.rpcUrl, limit) : createDefaultRpcTransport({ url: options.rpcUrl }));
+  const baseRpc = limitedTransport(http, limit, unsent);
+  const rpc = createSolanaRpcFromTransport(scopedRpcTransport(batchStatuses(baseRpc)));
   const fetchInfo = async (account: Address) => {
     const { value } = await rpc
       .getAccountInfo(account, { commitment: "confirmed", encoding: "base64" })
@@ -423,6 +441,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
   const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
   const sends = createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  // Saved worker receipts and the post-expiry recheck may be older than
+  // the recent status cache. Live SDK confirmation still uses recent polls.
+  sends.getSignatureStatus = async signature => {
+    const [status] = (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value;
+    return status ? { confirmationStatus: status.confirmationStatus ?? null, err: status.err } : null;
+  };
   const simulate = sends.simulateTransaction!;
   sends.simulateTransaction = async tx => {
     const value = await simulate(tx);
@@ -452,7 +476,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     });
 
   const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false) =>
-    previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances);
+    previews.offer(payer, instructions, () =>
+      previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances));
   async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
     const status = async () => (await rpc.getSignatureStatuses([receipt.signature as Signature], {
       searchTransactionHistory: true,
@@ -515,6 +540,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     unitPriceFor: writable => localUnitPrice(rpc, writable, options.computeUnitPrice),
     computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions)).budget,
     quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
+    previewWork: (payer, ix, guards = [], kind) => previews.display(payer, [...guards, ix], kind,
+      () => chain.simulateWork!(payer, ix, guards)),
     async simulateWork(payer, ix, guards = []) {
       const instructions = [...guards, ix];
       let estimate: Awaited<ReturnType<typeof budgetFor>>;
@@ -534,6 +561,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     network: options.network,
     rpcCalls: limit.calls,
     get rpcPaused() { return limit.paused; },
+    get savingReserve() { return limit.savingReserve; },
+    get sendPause() { return limit.sendPause; },
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
     clientFor(signer, sendOptions) {
@@ -544,7 +573,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           allowResign: false,
           ...(rewardLookupTable && { rewardLookupTable }),
           async estimateComputeBudget(instructions, tables) {
-            const { budget, fee } = await estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables);
+            const { budget, fee } = await previews.offer(signer.address, instructions,
+              () => estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables));
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
             if (expected !== undefined && fee !== expected)
               throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
@@ -665,6 +695,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     findSettlement: (task, creator, options) =>
       network(() => readSettlementFacts(rpc, task, creator, options)),
   });
+  const previews = new SimulationPreviews(chain);
   return chain;
 }
 

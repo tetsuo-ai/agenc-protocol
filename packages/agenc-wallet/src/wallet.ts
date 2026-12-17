@@ -1,6 +1,7 @@
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
 import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
+import { checkingOffer } from "./simulation-previews.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { assertNewClaimsOpen, watchPaidClaims, type PaidExecutions, type ClaimActivity } from "./update-handover.js";
 import { fileCorrectionAllowed } from "./service-usage.js";
@@ -1259,7 +1260,7 @@ export class AgencWallet {
     if (agent.earn.pendingEnable) {
       await this.#lock(`earn-start:${agentId}`, () => this.#startDrain(agent));
       await this.#recoverEnable(agentId);
-    } else if (agent.earn.enabled) await this.#startEarning(agent);
+    } else if (agent.earn.enabled) await this.#startEarning(agent, "background");
     else {
       await this.#lock(`earn-start:${agent.id}`, () => this.#startDrain(agent));
       await this.#advanceOffer(agentId);
@@ -1278,7 +1279,7 @@ export class AgencWallet {
       const receipt = id && agent.earn.sellerDecisions?.[id];
       if (receipt) {
         this.#clearEnableIntent(agentId, receipt.landed ? undefined : "The earlier transfer did not land. Review a new quote.");
-        if (receipt.landed && agent.earn.enabled) await this.#startEarning(agent);
+        if (receipt.landed && agent.earn.enabled) await this.#startEarning(agent, "background");
         return;
       }
       await this.#applyEnableIntent(agentId, intent, preferenceId);
@@ -2109,6 +2110,7 @@ export class AgencWallet {
         (approval) => approval.status === "pending",
       ).length,
       offline: balances.offline,
+      ...(this.#chain.sendPause && { sendPause: this.#chain.sendPause }),
       earning: !this.#earn.available ? "off" : this.#earn.ownJobsOnly ? "own-jobs" : "open",
       backup: this.#backupStatus(),
       postCost: this.#postCost(rate),
@@ -8019,16 +8021,28 @@ export class AgencWallet {
     return this.#earn.workerLane(agentId, false, readonly);
   }
 
-  async openWork(agentId: string, offset = 0, task?: string) {
+  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false) {
     if (!Number.isSafeInteger(offset) || offset < 0) throw new WalletError("BAD_REQUEST", "That page is not available.");
+    this.#agentRecord(agentId);
     const target = task === undefined ? undefined : workAddress(task);
     const existing = this.#earn.chosenClaimTask(agentId);
+    // Desktop looks every 20 seconds. Until there is a result, it needs
+    // neither a release fee nor a page of other jobs if this claim ended.
+    if (resultWatch && (!existing || this.#chain.savingReserve || this.#polls.backingOff() ||
+        !loadWorkerState(this.#earn.stateDir(agentId)).openClaim?.execution)) {
+      return { jobs: [], next: null, held: null };
+    }
     const dispatch = this.#workLane(agentId, existing ? "held" : "claim", true);
     const rate = await this.#workRate();
     return dispatch(async (ctx, agent) => {
-      const held = await heldWork(ctx, agent);
+      // Only display reads get the preview cache. quoteWork, decideWork and
+      // the worker's automatic claim path retain their own fresh simulator.
+      const preview = this.#chain.previewWork;
+      const display: WorkerContext = !preview ? ctx : { ...ctx,
+        simulateWork: (ix, guards) => preview(ctx.signer.address, ix, guards, existing ? "held" : "open") };
+      const held = await heldWork(display, agent);
       const page = held || existing ? { jobs: [], next: null, eligibility: target ? heldWorkEligibility(target, held?.task ?? existing) : undefined }
-        : await browseOpenWork(ctx, agent, offset, target);
+        : await browseOpenWork(display, agent, offset, target);
       const view = (job: OpenWork | HeldWork) => workerJob(job, rate, this.#chain.transferFeeLamports);
       // Jobs left out only because this agent's own money cannot pay to take them (rt15-a): how many, and the least it needs.
       const short = "shortOfMoney" in page ? page.shortOfMoney : undefined;
@@ -8304,7 +8318,7 @@ export class AgencWallet {
       now = Number(Buffer.from(clock.data).readBigInt64LE(32));
       const accounts = new Map(keys.map((key, index) => [key, batch[index + 1]!]));
       read = async key => accounts.has(key) ? accounts.get(key)! : this.#chain.readRawAccount(key);
-    } else {
+    } else if (!this.#chain.rpcPaused) {
       [now, read] = await Promise.all([
         this.#chain.clusterTime().catch(() => null),
         observeAccounts(this.#chain, keys),
@@ -8648,6 +8662,7 @@ export class AgencWallet {
    * job's lane, moves nothing and asks the person again. A job that cannot be taken now is only logged.
    */
   #offerTakeAgain(agentId: string, task: string): void {
+    if (this.#chain.savingReserve || this.#polls.backingOff()) return;
     if (this.#closed || this.#closing) return;
     this.#backgroundWork(this.quoteWork(agentId, task, "claim").then(() => undefined, (error: unknown) => {
       this.#log(`earn ${agentId}: offering a take again: ${describeError(error)}`);
@@ -9224,11 +9239,11 @@ export class AgencWallet {
     });
   }
 
-  #startEarning(agent: AgentRecord): Promise<void> {
-    return this.#lock(`earn-start:${agent.id}`, () => this.#startEarningLocked(agent));
+  #startEarning(agent: AgentRecord, pass: "requested" | "background" = "requested"): Promise<void> {
+    return this.#lock(`earn-start:${agent.id}`, () => this.#startEarningLocked(agent, pass));
   }
 
-  async #startEarningLocked(agent: AgentRecord): Promise<void> {
+  async #startEarningLocked(agent: AgentRecord, pass: "requested" | "background"): Promise<void> {
     this.#checkBusinessConsent();
     if (this.#closed) return;
     // A retired agent can never take a job again, whatever older records say.
@@ -9247,7 +9262,7 @@ export class AgencWallet {
       const current = this.#agentRecord(agent.id);
       if (this.#closed || !current.earn.enabled || current.earn.retiredAt != null) return;
       // Reconcile stored listing intent before admitting work after a restart.
-      if (!await this.#advanceOffer(agent.id)) {
+      if (!await this.#advanceOffer(agent.id, pass)) {
         throw new WalletError("NETWORK", "The services must be reconciled before taking jobs.");
       }
       if (this.#earn.isRecovering(agent.id)) {
@@ -9286,7 +9301,7 @@ export class AgencWallet {
         quoteLifetimeMs: () => this.#config.prices.remainingMs?.() ?? PRICE_CACHE_MS,
       });
       if (agentOffers(current).some((offer) => offer.wanted)) {
-        const resume = started.then(() => this.#earn.canTakeJobs(agent.id) && this.#advanceOffer(agent.id));
+        const resume = started.then(() => this.#earn.canTakeJobs(agent.id) && this.#advanceOffer(agent.id, pass));
         if (this.#earn.hasUnfinishedJob(agent.id)) this.#backgroundWork(resume);
         else await resume;
       }
@@ -10015,15 +10030,22 @@ export class AgencWallet {
     const pendingOffers = new Set<string>();
     // A cancelled HTTP request may already have broadcast. Never admit
     // jobs or send a conflicting listing change while it can still land.
-    for (const receipt of this.#store.state.agents[agentId]!.earn.pendingListingSends ?? []) {
+    const receipts = this.#store.state.agents[agentId]!.earn.pendingListingSends ?? [];
+    if (receipts.some(({ operation }) => operation?.kind === "funding" && operation.decision?.network &&
+        operation.decision.network !== this.#chain.network)) return null;
+    // Only the independent status reads run together. Apply evidence in
+    // receipt order, including the first one that still blocks this pass.
+    const results = await Promise.allSettled(receipts.map(receipt => this.#chain.listingSendOutcome?.(receipt)));
+    for (const [index, receipt] of receipts.entries()) {
       const offerId = fundedOfferId(receipt.operation);
-      if (receipt.operation?.kind === "funding" && receipt.operation.decision?.network && receipt.operation.decision.network !== this.#chain.network)
-        return null;
-      let outcome = await this.#chain.listingSendOutcome?.(receipt).catch((error) => {
-        if (offerId === undefined) throw error;
-        this.#log(`funding ${offerId}: ${describeError(error)}`);
-        return "pending" as const;
-      });
+      const result = results[index]!;
+      if (result.status === "rejected") {
+        if (offerId === undefined || this.#chain.rpcPaused || rpcBusy(result.reason)) throw result.reason;
+        this.#log(`funding ${offerId}: ${describeError(result.reason)}`);
+        pendingOffers.add(offerId);
+        continue;
+      }
+      let outcome = result.value;
       // Older adapters know only that a send is terminal. That suffices
       // for legacy receipts, whose listing state is read back below.
       if (!outcome && !receipt.operation && await this.#chain.listingSendSettled?.(receipt)) outcome = "failed";
@@ -10047,7 +10069,8 @@ export class AgencWallet {
    * offer. Each step reads the chain first and sends at most one transaction,
    * so it can be repeated or interrupted anywhere. Never throws.
    */
-  #advanceOffer(agentId: string, shutdown = false): Promise<boolean> {
+  #advanceOffer(agentId: string, pass: "requested" | "background" | "shutdown" = "requested"): Promise<boolean> {
+    const shutdown = pass === "shutdown";
     if (this.#store.state.businessRecovery?.requiresConsent) return Promise.resolve(false);
     if (this.#closed && !shutdown) return Promise.resolve(false);
     // One agent's services one after another: they share its wallet.
@@ -10072,9 +10095,9 @@ export class AgencWallet {
           const remaining = agentOffers(agent).filter((offer) =>
             !pendingOffers.has(offer.id) && this.#offerNeedsStep(agent, offer));
           try {
-            await this.#offerStatesTogether(agentId, remaining);
+            await this.#offerStatesTogether(agentId, remaining, pass === "background");
           } catch (error) {
-            if (interrupted()) throw error;
+            if (interrupted() || this.#chain.rpcPaused || rpcBusy(error)) throw error;
             // Batching saves a fee. Individual steps can still make progress.
             this.#log(`offer batch ${agentId}: ${describeError(error)}`);
           }
@@ -10084,7 +10107,7 @@ export class AgencWallet {
               let again = true;
               for (let step = 0; again && step < OFFER_STEPS_PER_PASS; step++) {
                 signal.throwIfAborted();
-                again = await this.#offerStep(agentId, offer.id);
+                again = await checkingOffer.run(pass === "background" && wantLive, () => this.#offerStep(agentId, offer.id));
               }
               signal.throwIfAborted();
               this.#offerUnblocked(agentId, offer.id);
@@ -10095,7 +10118,7 @@ export class AgencWallet {
                 });
               }
             } catch (error) {
-              if (interrupted()) throw error;
+              if (interrupted() || this.#chain.rpcPaused || rpcBusy(error)) throw error;
               this.#offerFailed(agentId, offer, error);
             }
           }
@@ -10299,7 +10322,7 @@ export class AgencWallet {
    * each. What is left (one service, a new listing, new words or price, the
    * safety check) is done by the steps one at a time.
    */
-  async #offerStatesTogether(agentId: string, remaining: OfferRecord[]): Promise<void> {
+  async #offerStatesTogether(agentId: string, remaining: OfferRecord[], periodic: boolean): Promise<void> {
     const agent = this.#store.state.agents[agentId];
     if (agent === undefined) return;
     const offers = remaining.filter((offer) =>
@@ -10345,13 +10368,9 @@ export class AgencWallet {
       });
       if (listings.length < 2) continue;
       const admit = state === "Active" ? await this.#listingChecks(agentId,agentOffers(now).filter(o=>listings.includes(o.listing as Address))) : undefined;
-      await sendListingStates(
-        this.#chain,
-        await this.#signer(agent.keyId),
-        providerAgent,
-        listings,
-        state, admit,
-      );
+      const signer = await this.#signer(agent.keyId);
+      await checkingOffer.run(periodic && state === "Active", () =>
+        sendListingStates(this.#chain, signer, providerAgent, listings, state, admit));
       if (state === "Active") this.#earn.listingsReconciled(agentId);
       this.#dropBalances();
     }
@@ -10486,9 +10505,10 @@ export class AgencWallet {
     const terms = { ...storedTerms(offer), deliverySecs: offer.pendingDeliverySecs ?? landedPeriod };
     const reducingCapacity = reducesListingCapacity(account.maxOpenJobs, terms.maxOpenJobs);
     if (reducingCapacity && state === LISTING_STATE_ACTIVE) {
-      await sendListingState(this.#chain, await this.#signer(agent.keyId), {
+      // This pause protects existing hires even when the reserve is low.
+      await checkingOffer.run(false, async () => sendListingState(this.#chain, await this.#signer(agent.keyId), {
         listing, providerAgent, state: "Paused",
-      });
+      }));
       this.#patchOffer(agentId, offerId, (entry) => { entry.status = "paused"; });
       this.#dropBalances();
       return true;
@@ -10854,8 +10874,11 @@ export class AgencWallet {
     for (const agent of Object.values(this.#store.state.agents)) {
       if (agent.earn.pendingEnable) {
         await this.#recoverEnable(agent.id).catch(error => this.#log(`earning preference: ${describeError(error)}`));
-      } else if (agent.earn.enabled && this.#earn.state(agent.id).state === "off") await this.#startEarning(agent);
-      else if (agentOffers(agent).length > 0 || agent.earn.pendingListingSends?.length) await this.#advanceOffer(agent.id);
+      } else if (agent.earn.enabled && this.#earn.state(agent.id).state === "off") await this.#startEarning(agent, "background");
+      else if (agentOffers(agent).length > 0 || agent.earn.pendingListingSends?.length) {
+        if (periodic && (this.#chain.rpcPaused || this.#polls.backingOff())) continue;
+        await this.#advanceOffer(agent.id, "background");
+      }
     }
   }
 
@@ -10962,9 +10985,10 @@ export class AgencWallet {
   async #refill(): Promise<void> {
     // A top-up whose broadcast was lost holds the day's allowance. Settle it
     // first: once the chain proves it can never land, its reservation is free.
-    for (const op of Object.values(this.#store.state.moneyOperations ?? {})) {
-      if (op.state === "pending") await this.operationOutcome(op.id).catch(() => null);
-    }
+    const pending = Object.values(this.#store.state.moneyOperations ?? {}).filter(op => op.state === "pending");
+    // Independent receipts can share the same history status query.
+    await Promise.all(pending.map(op => this.operationOutcome(op.id).catch(() => null)));
+    if (this.#chain.savingReserve || this.#chain.rpcPaused) return;
     const agents = Object.values(this.#store.state.agents).filter(agent => {
       const rule = agent.policy.refill;
       return rule.enabled && rule.topUpToCents > 0 && rule.perDayCents > 0 && !allowanceUnknown(agent, this.#now());
@@ -10973,6 +10997,7 @@ export class AgencWallet {
     const rate = await this.#freshRate().catch(() => null);
     if (rate === null) return;
     for (const entry of agents) {
+      if (this.#chain.savingReserve || this.#chain.rpcPaused) return;
       const agent = this.#agentRecord(entry.id);
       const rule = agent.policy.refill;
       if (!rule.enabled || rule.topUpToCents <= 0 || rule.perDayCents <= 0) continue;
@@ -11427,7 +11452,7 @@ export class AgencWallet {
     const offering = Object.values(this.#store.state.agents).filter(
       (agent) => agentOffers(agent).some((offer) => offer.listed),
     );
-    await Promise.all(offering.map((agent) => this.#advanceOffer(agent.id, true)));
+    await Promise.all(offering.map((agent) => this.#advanceOffer(agent.id, "shutdown")));
     this.#store.close();
     this.#closing = false;
     this.#releaseLock();

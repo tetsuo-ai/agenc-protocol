@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { Chain } from "../src/chain.js";
 import { eventually, setEarnWithApproval, setOfferWithApproval, startWorld } from "./harness.js";
+import { ask, chainThrough, refusingConnection, transportThrough } from "./rpc-standin.js";
 
 const realSetImmediate = globalThis.setImmediate;
 
@@ -13,6 +14,53 @@ const executor = {
 };
 
 describe("idle selling budget", () => {
+  it("uses no send reserve in an idle hour with a live listing and offers enabled", async () => {
+    const rpc = refusingConnection({ rate: 1_000, burst: 10_000, now: () => Date.now() });
+    const connection = () => rpc.base;
+    const world = await startWorld({
+      earn: { executor, pollIntervalMs: 100 },
+      transport: base => ({
+        ...transportThrough(base, connection, () => rpc),
+        simulateTransaction: tx => ask(rpc.base, "simulateTransaction", () => base.simulateTransaction!(tx)),
+      }),
+      chain: base => chainThrough(base, connection),
+    });
+    try {
+      const { id } = await world.wallet.createAgent("Seller");
+      await setEarnWithApproval(world.wallet, id, true, 10);
+      await setOfferWithApproval(world.wallet, id, { name: "Writer", summary: "A friendly line.", price: { usdCents: 30 } });
+      await eventually(async () => {
+        await world.wallet.tick();
+        return (await world.wallet.overview()).agents[0]?.earn.offer?.status === "live";
+      });
+      expect(rpc.sent.length).toBeGreaterThan(0);
+      await world.wallet.close();
+      vi.useFakeTimers();
+      world.wallet = await world.reopen({ earn: { executor, checkExecutionReady: async () => {} } });
+      world.wallet.start();
+      // Closing paused the service. Exclude the one-time resume on restart.
+      for (let minute = 0; minute < 5; minute++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await new Promise<void>(resolve => realSetImmediate(resolve));
+      }
+      expect((await world.wallet.overview()).agents[0]?.earn.offer?.status).toBe("live");
+      rpc.calls.length = 0;
+      for (let minute = 0; minute < 60; minute++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await new Promise<void>(resolve => realSetImmediate(resolve));
+      }
+      const methods = rpc.calls.map(c => c.method);
+      expect(methods.filter(m => m === "getProgramAccounts").length).toBeGreaterThan(1);
+      expect((await world.wallet.overview()).agents[0]?.earn.offer?.status).toBe("live");
+      // Include the sandbox aliases for work previews and saved receipt reads.
+      const reserve = /^(simulateTransaction|simulateWork|quoteFee|computeBudgetFor|sendTransaction|getSignatureStatuses|.*Outcome|listingSendSettled)$/;
+      expect(methods.filter(m => reserve.test(m))).toEqual([]);
+    } finally {
+      await world.wallet.close();
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
   it("stays below the included daily allowance with one live service", async () => {
     const calls: Record<string, number> = {};
     const count = (name: string) => { calls[name] = (calls[name] ?? 0) + 1; };

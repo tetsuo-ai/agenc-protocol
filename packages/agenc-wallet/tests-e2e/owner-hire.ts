@@ -25,7 +25,7 @@ type Rpc = Awaited<ReturnType<typeof startupRpc>>;
 
 // Use the fixture's catalog and content store. Its moderator checks the published
 // words, then signs the same record with the RPC chain's two budget instructions.
-function servicesFor({ sandbox, listing, listingSpecHash, providerAgent, operator }: Hire, chain: Chain): MarketServices {
+function servicesFor({ sandbox, listing, listingSpecHash, providerAgent, operator }: Hire, chain: Chain, rpc: Rpc): MarketServices {
   const { moderator } = sandbox.market;
   return {
     ...sandbox.services,
@@ -44,7 +44,10 @@ function servicesFor({ sandbox, listing, listingSpecHash, providerAgent, operato
       const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
       if (msg.version !== 0 || msg.addressTableLookups?.length) throw Error("Unexpected moderation packet");
       const body = decompileTransactionMessage(msg);
+      // Only this fixture shares the buyer's endpoint with the moderator.
+      const before = rpc.reserveUnits;
       const budget = await chain.computeBudgetFor!(input.payer, body.instructions);
+      expect(rpc.reserveUnits - before).toBe(3);
       expect(String(budget.computeUnitPrice)).toBe(input.computeBudget.computeUnitPriceMicroLamports);
       const priced = compileTransaction({ ...body, instructions: [
         getSetComputeUnitLimitInstruction(budget.computeUnitLimit),
@@ -96,7 +99,7 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
   const dataDir = mkdtempSync(join(tmpdir(), "owner-"));
   const state = () => JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) as WalletState;
   const config = {
-    dataDir, unlockSecret: randomBytes(32), chain, services: servicesFor(fixture, chain), prices: sandbox.prices,
+    dataDir, unlockSecret: randomBytes(32), chain, services: servicesFor(fixture, chain, rpc), prices: sandbox.prices,
   };
   const signed = vi.fn();
   const original = KeyVault.prototype.signer;
@@ -128,6 +131,7 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     expect(rpc.attempts).toBe(0);
     if (mode === "configured" && process.env.AGENC_USDC_CU)
       console.log("QUOTE-REFUSED principal balance, listing price, protocol fee, rent, SOL balance", 0, 0);
+    const beforeHire = rpc.reserveUnits;
     const purchased = await buy();
     expect(purchased.status, purchased.error ?? purchased.statusText).toBe("waiting");
     const task = address(purchased.task!);
@@ -136,6 +140,8 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     const jobSpec = getTaskJobSpecDecoder().decode((await chain.readAccount(pointer))!);
     expect(await balance(payer)).toBe(8_000_000n);
     expect(rpc.sends).toHaveLength(3);
+    // Buyer has six probes, three sends and three confirmations. The fixture moderator adds one probe.
+    expect(rpc.reserveUnits - beforeHire).toBe(30 + 3);
     expect(state().jobs[job.id]).toMatchObject({
       task, payer: "main", mint: USDC, ownerApproved: true, phase: "active",
       signatures: { hire: rpc.sends[0]!.signature, approval: rpc.sends[1]!.signature, activate: rpc.sends[2]!.signature },
@@ -188,8 +194,11 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
       signature = sig;
       rpc.onSend();
     });
+    const beforeAccept = rpc.reserveUnits;
     const result = await approve();
     expect(result.status).toBe("paid");
+    // One fresh sizing probe and one final packet check before signing.
+    expect(rpc.reserveUnits - beforeAccept).toBe(10);
     expect(signature).not.toBe("");
     expect(signed).toHaveBeenCalled();
     expect(rpc.reads.filter(keys => keys.includes(table))).toContainEqual([table, protocol]);

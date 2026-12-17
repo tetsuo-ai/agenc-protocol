@@ -270,6 +270,8 @@ export interface WalletOverview {
   pendingApprovals: number;
   /** True when the chain could not be reached and figures may be stale. */
   offline: boolean;
+  /** The included connection has fewer units left than a send costs. */
+  sendPause?: { resetAt: number; message: string };
   /**
    * Whose jobs an agent of this wallet may take. "off": this host cannot run
    * jobs. "own-jobs": only jobs this wallet's own agents ask for, because the

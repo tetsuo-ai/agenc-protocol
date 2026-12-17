@@ -260,7 +260,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the shared reads.");
       return wallet.setShared(object(p ?? {})) ?? { enabled: false, baseUrl: "" };
     },
-    "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task),
+    "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task, p.resultWatch === true),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
     "work.pending": () => wallet.readPendingWork(),
     "work.decide": (p) => wallet.decideWork(text(p.id, "quote"), p.approve === true),

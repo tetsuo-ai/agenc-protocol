@@ -3,12 +3,14 @@ import {
   AccountRole, createNoopSigner, getAddressDecoder, getCompiledTransactionMessageDecoder, getTransactionDecoder,
   type Instruction, type RpcTransport, type TransactionPartialSigner,
 } from "@solana/kit";
-import { COMPUTE_BUDGET_PROGRAM_ADDRESS } from "@tetsuo-ai/marketplace-sdk";
+import { COMPUTE_BUDGET_PROGRAM_ADDRESS, lighthouse } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
 import { quoteTransfers } from "../src/worker-jobs.js";
 import type { OpenWork } from "@tetsuo-ai/agenc-worker";
 import { purchaseStepFee } from "../src/job-money.js";
 import { feeQuote, withFeeLimit } from "../src/priority-fee.js";
+import { checkingOffer } from "../src/simulation-previews.js";
+import { RpcLimit } from "../src/rpc-limit.js";
 
 const key = (n: number) => getAddressDecoder().decode(new Uint8Array(32).fill(n));
 const payer = key(1), recipient = key(2), guardAccount = key(3);
@@ -22,6 +24,8 @@ const guard: Instruction = { programAddress: SYSTEM_PROGRAM_ADDRESS, accounts: [
 function fixture(history: unknown, units: number | null = 80_001, error: unknown = null, configuredFloor?: bigint, pricedError = error) {
   const calls: string[] = [];
   const pricesFor: unknown[] = [];
+  const account = { owner: SYSTEM_PROGRAM_ADDRESS, lamports: 1_000_000, data: ["AA==", "base64"], executable: false };
+  const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1 });
   const budgets: { limit: number; price: bigint }[] = [];
   const transport: RpcTransport = async ({ payload }) => {
     const { method, params, id } = payload as { method: string; params: unknown[]; id: string };
@@ -44,6 +48,8 @@ function fixture(history: unknown, units: number | null = 80_001, error: unknown
       const preBalances = msg.staticAccounts.map(() => 1_000_000);
       result = { context: { slot: 1 }, value: { unitsConsumed: units, err: price === 0n ? error : pricedError, fee,
         preBalances, postBalances: preBalances.map((n, i) => i === 0 ? n - fee : n) } };
+    } else if (method === "getMultipleAccounts") {
+      result = { context: { slot: 1 }, value: (params[0] as unknown[]).map(() => account) };
     } else if (method === "getRecentPrioritizationFees") {
       pricesFor.push(params);
       if (history instanceof Error) throw history;
@@ -55,11 +61,108 @@ function fixture(history: unknown, units: number | null = 80_001, error: unknown
     }
     return { jsonrpc: "2.0", id, result } as never;
   };
-  return { calls, budgets, pricesFor, chain: createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport,
+  return { calls, budgets, pricesFor, account, limit, chain: createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport, limit,
     ...(configuredFloor !== undefined && { computeUnitPrice: configuredFloor }) }) };
 }
 
 const samples = (...prices: number[]) => prices.map((prioritizationFee, slot) => ({ slot, prioritizationFee }));
+
+it("shares only display simulations, keyed by instructions, payer, account contents and fee terms", async () => {
+  const history = samples(25_000);
+  const { chain, account, budgets } = fixture(history);
+  const preview = (item = ix, signer = payer) => chain.previewWork!(signer, item, [guard], "open");
+  const [a, b] = await Promise.all([preview(), preview()]);
+  expect(a).toEqual(b);
+  expect(a).not.toBe(b);
+  expect(a?.fee).toBe("7401");
+  await preview();
+  expect(budgets).toHaveLength(2);
+  await preview({ ...ix, data: Uint8Array.of(1) });
+  await preview({ ...ix, accounts: [{ address: recipient, role: AccountRole.READONLY }] });
+  await preview(ix, key(9));
+  await chain.previewWork!(payer, ix, [], "open");
+  expect(budgets).toHaveLength(10);
+  account.lamports++;
+  await preview();
+  account.data[0] = "AQ==";
+  await preview();
+  history[0]!.prioritizationFee = 1_000;
+  expect((await preview())?.fee).toBe("5097");
+  expect((await withFeeLimit(5_000n, 5_000n, () => preview()))?.fee).toBe("5000");
+  expect(budgets).toHaveLength(18);
+  await chain.simulateWork!(payer, ix, [guard]);
+  await chain.quoteFee!(payer, [guard, ix]);
+  await expect(chain.clientFor(createNoopSigner(payer), { expectedFee: 1n }).send([guard, ix])).rejects.toThrow(/fee changed/);
+  expect(budgets).toHaveLength(22);
+});
+
+it("ages a held job's display fee out in a minute and keeps an unchanged open offer", async () => {
+  const { chain, budgets } = fixture([]);
+  const preview = (kind: "open" | "held") => chain.previewWork!(payer, ix, [], kind);
+  vi.useFakeTimers();
+  try {
+    for (let i = 0; i < 6; i++) {
+      await preview("held");
+      await preview("open");
+      await vi.advanceTimersByTimeAsync(20_000);
+    }
+    expect(budgets).toHaveLength(6);
+  } finally { vi.useRealTimers(); }
+});
+
+it("keeps a release fee within the same clock window, invalidating at the boundary", async () => {
+  const { chain, budgets } = fixture([]);
+  const read = vi.spyOn(chain, "readRawAccounts");
+  const before = lighthouse.assertClockBefore(100);
+  const preview = (guard: Instruction) => chain.previewWork!(payer, ix, [guard], "held");
+  await preview(before);
+  await preview(before);
+  expect(read.mock.calls[0]![0]).not.toContain(before.accounts![0]!.address);
+  expect(budgets).toHaveLength(2);
+  await preview(lighthouse.assertClockAtLeast(100));
+  expect(budgets).toHaveLength(4);
+});
+
+it("defers repeated failed offer sizing only in housekeeping and checks again on changed inputs", async () => {
+  const { chain, account, budgets } = fixture([], 80_001, { InstructionError: [2, "InvalidArgument"] });
+  const size = () => chain.quoteFee!(payer, [ix]);
+  const check = () => checkingOffer.run(true, size);
+  await expect(check()).rejects.toThrow(/size this transaction/);
+  await expect(check()).rejects.toThrow(/inputs to change/);
+  expect(budgets).toHaveLength(1);
+  await expect(size()).rejects.toThrow(/size this transaction/);
+  account.lamports++;
+  await expect(check()).rejects.toThrow(/size this transaction/);
+  expect(budgets).toHaveLength(3);
+});
+
+it("bounds a repeated offer program failure over an hour and periodically checks for recovery", async () => {
+  const offer = () => fixture([], 80_001, { InstructionError: [2, "InvalidArgument"] });
+  const baseline = offer(), automatic = offer();
+  vi.useFakeTimers();
+  try {
+    for (let minute = 0; minute < 60; minute++) {
+      await expect(baseline.chain.quoteFee!(payer, [ix])).rejects.toThrow(/size this transaction/);
+      await expect(checkingOffer.run(true, () => automatic.chain.quoteFee!(payer, [ix]))).rejects.toThrow(/transaction/);
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(baseline.budgets).toHaveLength(60);
+    expect(automatic.budgets).toHaveLength(4);
+  } finally { vi.useRealTimers(); }
+});
+
+it("saves the last units for requested quotes and never replays a successful sizing check", async () => {
+  const { chain, budgets, limit } = fixture([]);
+  const size = () => chain.quoteFee!(payer, [ix]);
+  await checkingOffer.run(true, size);
+  await checkingOffer.run(true, size);
+  limit.observeReserve(new Headers({ "x-agenc-rpc-reserve-remaining": "30" }));
+  await expect(checkingOffer.run(true, size)).rejects.toThrow(/send limit/);
+  expect(await chain.previewWork!(payer, ix, [], "held")).toBeNull();
+  expect(budgets).toHaveLength(2);
+  await size();
+  expect(budgets).toHaveLength(3);
+});
 
 it.each([
   { name: "low", history: samples(0, 0, 5, 600), price: 1_000n, fee: 5_097 },

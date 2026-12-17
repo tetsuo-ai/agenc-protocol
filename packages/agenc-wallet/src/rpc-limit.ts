@@ -148,6 +148,10 @@ const KEY_LIMIT = 500;
 export const DEFAULT_PAUSE_MS = 15_000;
 export const DEFAULT_MAX_PAUSE_MS = 120_000;
 export const DEFAULT_MAX_WAIT_MS = 10_000;
+// Keep room for a payment and a few confirmation polls. This is a local
+// threshold for optional work, independent of the daily read allowance.
+export const RESERVE_FLOOR = 30;
+const DAY_MS = 86_400_000;
 
 export class RpcLimit {
   readonly #interval: number;
@@ -161,7 +165,10 @@ export class RpcLimit {
   readonly #onAnswer: ((sentAt: number) => void) | undefined;
   /** Theoretical arrival time of the next call (GCRA): the bucket, as one number. */
   #tat = Number.NEGATIVE_INFINITY;
+  // Timers can all wake together after sleep. Also pace actual departures.
+  #departures = Number.NEGATIVE_INFINITY;
   #pausedUntil = Number.NEGATIVE_INFINITY;
+  #reserve: { remaining: number; resetAt: number } | undefined;
   /** Calls sent when the current pause began: a refusal of one of them does not lengthen it. */
   #sentBeforePause = 0;
   /** The next pause's length; back to the first after any answer. */
@@ -192,6 +199,40 @@ export class RpcLimit {
     return this.#now() < this.#pausedUntil;
   }
 
+  /** Only the included connection reports a reserve. Never infer it from read units. */
+  observeReserve(headers: Headers): void {
+    const raw = headers.get("x-agenc-rpc-reserve-remaining");
+    if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) return;
+    const now = this.#now();
+    const date = Date.parse(headers.get("date") ?? "");
+    const resetAt = (Math.floor(now / DAY_MS) + 1) * DAY_MS;
+    // Ignore an answer from yesterday, and a slower answer from earlier today.
+    const reset = headers.get("x-agenc-rpc-daily-reset");
+    if ((reset && Number(reset) * 1000 !== resetAt) || date < resetAt - DAY_MS || date >= resetAt) return;
+    const remaining = Math.min(Number(raw), this.reserveRemaining ?? Infinity);
+    this.#reserve = { remaining, resetAt };
+  }
+
+  get reserveRemaining(): number | undefined {
+    const now = this.#now();
+    if (this.#reserve && (now >= this.#reserve.resetAt || now < this.#reserve.resetAt - DAY_MS)) this.#reserve = undefined;
+    return this.#reserve?.remaining;
+  }
+
+  get savingReserve(): boolean {
+    return (this.reserveRemaining ?? Infinity) <= RESERVE_FLOOR;
+  }
+
+  /** One or two units still buy a status check, but cannot pay for a send. */
+  get sendPause(): { resetAt: number; message: string } | undefined {
+    if ((this.reserveRemaining ?? Infinity) >= RPC_UNITS.sendTransaction!) return;
+    const { resetAt } = this.#reserve!;
+    const local = new Date(resetAt).toLocaleString(undefined, {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    });
+    return { resetAt, message: `Today's send limit was reached. Payments and sends are paused until ${local} (00:00 UTC). Wait or use your own RPC in Settings > Market.` };
+  }
+
   /**
    * Wait for a turn, then run `call` once. `wait: "always"` is for calls that
    * must not give up because of the limit (a send and its confirmation);
@@ -210,7 +251,7 @@ export class RpcLimit {
     const sentAt = this.#now();
     try {
       const value = await call();
-      this.#nextPauseMs = this.#pauseMs;
+      if (sequence > this.#sentBeforePause) this.#nextPauseMs = this.#pauseMs;
       this.#onAnswer?.(sentAt);
       return value;
     } catch (error) {
@@ -222,7 +263,7 @@ export class RpcLimit {
           ? dailyReset(error, refused.retryAfterMs, sentAt, this.#now()) : undefined);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
-        this.#nextPauseMs = this.#pauseMs;
+        if (sequence > this.#sentBeforePause) this.#nextPauseMs = this.#pauseMs;
         this.#onAnswer?.(sentAt);
       }
       throw error;
@@ -240,6 +281,7 @@ export class RpcLimit {
     this.counts.pauses += 1;
     // The connection's own bucket is empty now: start again at the steady pace, not a burst.
     this.#tat = this.#pausedUntil + this.#tolerance;
+    this.#departures = this.#tat;
   }
 
   /** Take a turn only if one is free right now; otherwise give up at once, unsent, and reserve nothing. */
@@ -251,6 +293,7 @@ export class RpcLimit {
       throw new RpcBusyError(start);
     }
     this.#tat = Math.max(this.#tat, start) + this.#interval;
+    this.#departures = Math.max(this.#departures, now) + this.#interval;
   }
 
   /** Reserve the next turn (first come, first served) and wait for it. */
@@ -267,7 +310,13 @@ export class RpcLimit {
       if (start > now) await this.#sleep(start - now, signal);
       // A pause may have begun while this call waited: wait it out with a new turn.
       const after = this.#now();
-      if (after >= this.#pausedUntil) return;
+      if (after < this.#pausedUntil) continue;
+      // Timers round down fractional milliseconds. A later wake-up that
+      // exhausted the burst needs a new turn, even with an old reservation.
+      if (after + 1 < this.#departures - this.#tolerance) continue;
+      this.#departures = Math.max(this.#departures, after) + this.#interval;
+      this.#tat = Math.max(this.#tat, this.#departures);
+      return;
     }
   }
 }
@@ -280,7 +329,8 @@ export function rpcLimitFor(host: string, minRequestGapMs?: number): RpcLimitOpt
   if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 20 };
   // 40 calls of one kind per 10 s per address: one call every 280 ms keeps under it.
   if (PUBLIC_RPC_HOSTS.has(host)) return { ratePerSecond: 1000 / 280, burst: 1 };
-  return { ratePerSecond: Infinity, burst: 1 };
+  // Two immediately, then another every 125 ms. Leave room on a 10/s plan.
+  return { ratePerSecond: 8, burst: 2 };
 }
 
 /** The marketplace's connection: 2 calls a second, a burst of 30, then 429. */

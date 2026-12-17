@@ -27,6 +27,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 
 import { WalletError } from "./errors.js";
+import { isRefusal, RpcBusyError } from "./rpc-limit.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 
 export const COMPUTE_MARGIN_PERCENT = 20;
@@ -138,7 +139,7 @@ export function withFeeLimit<T>(maximumFee: bigint, baseFee: bigint, work: () =>
 
 type FeeRpc = Rpc<GetRecentPrioritizationFeesApi & SimulateTransactionApi>;
 
-function writeLocks(payer: Address, instructions: readonly Instruction[]) {
+export function writeLocks(payer: Address, instructions: readonly Instruction[]) {
   const writable = new Set([payer]);
   for (const ix of instructions) {
     for (const account of ix.accounts ?? [])
@@ -165,7 +166,10 @@ export async function localUnitPrice(
     await rpc
       .getRecentPrioritizationFees(addresses)
       .send()
-      .catch(() => []);
+      .catch((error: unknown) => {
+        if (error instanceof RpcBusyError || isRefusal(error)) throw error;
+        return [];
+      });
   const prices = (Array.isArray(history) ? history : [])
     .filter(
       (row) =>

@@ -37,6 +37,8 @@ export async function startupRpc(svm: LiteSVM) {
 
   const reads: Address[][] = [];
   let attempts = 0;
+  let requests = 0;
+  let reserveUnits = 0;
   let beforeSend: ((signature: string, wire: string) => void) | undefined;
   let fault: "fee" | "compute" | undefined;
   const probes: (Trace & { replace: boolean; reserve: boolean })[] = [];
@@ -44,6 +46,10 @@ export async function startupRpc(svm: LiteSVM) {
   const receipts = new Map<string, unknown>();
   const errors: unknown[] = [];
   function respond({ method, params }: Request) {
+    requests++;
+    const options = params[1] as { accounts?: unknown; searchTransactionHistory?: boolean } | undefined;
+    if (method === "sendTransaction" || (method === "simulateTransaction" && !options?.accounts)) reserveUnits += 3;
+    if (method === "getSignatureStatuses" && !options?.searchTransactionHistory) reserveUnits++;
     const context = { slot: Number(svm.getClock().slot) };
     if (method === "getBalance") return { context, value: Number(svm.getBalance(params[0] as Address) ?? 0n) };
     if (method === "getMinimumBalanceForRentExemption")
@@ -183,6 +189,8 @@ export async function startupRpc(svm: LiteSVM) {
   return {
     rpcUrl: `http://127.0.0.1:${address.port}`, probes, sends, reads,
     get attempts() { return attempts; },
+    get requests() { return requests; },
+    get reserveUnits() { return reserveUnits; },
     onSend(check?: typeof beforeSend) { beforeSend = check; },
     setFault(value?: typeof fault) { fault = value; },
     async close() {
