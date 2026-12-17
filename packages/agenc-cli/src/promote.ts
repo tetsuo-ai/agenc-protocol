@@ -94,6 +94,22 @@ export const REVIEWED_MAINNET_RELEASES = [
       "baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608",
     sourceCommit: "154d286659592c799bd111bf416fdba7ccc704b4",
   },
+  // Revision 9, upgraded 2026-12-16 by Squads proposal 17 (execute tx
+  // 2sxLREz9zm6bcfN1TJAmjTDFFGQMMdyXT12SaG5qL6mZia2cLsfA4BjRnvUt53yia8dW8u1ra36D9AFkGiWs1Pko)
+  // and stamped by stamp_release_surface (tx
+  // 5Jfjbrcxwkr2V3m7r5RdvN6EZCa7KjnQtBX7BM56apbYhDTxDs6Nb5fNLSgKrgwMRkq9ensw5yJcRbTSebxJj4Rs).
+  // The 2,106,408-byte ELF fills the ProgramData payload without padding.
+  // executableHash excludes the ELF's trailing zeros. The verification
+  // record (Squads proposal 18) names sourceCommit.
+  {
+    surfaceRevision: 9,
+    programDataAddress: "E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw",
+    programDataSlot: 482_274_127,
+    upgradeAuthority: "Cj9dWtovMaAsHUkCFqsEeP7GAS86DouqFerh86Qxtnuf",
+    executableHash:
+      "befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b",
+    sourceCommit: "f06097030e8d178397fdafe1e4a468ae316f2f8f",
+  },
 ] as const;
 
 type PackageSupportMatrix = Readonly<Record<string, readonly string[]>>;
@@ -728,8 +744,12 @@ export function runPromoteChecks(input: PromoteInput): PromoteReport {
 
   const evidence = input.chainEvidence;
   const revision = evidence?.surfaceRevision;
+  // An additive upgrade can keep the same surface revision.
   const reviewedRelease = REVIEWED_MAINNET_RELEASES.find(
-    (release) => release.surfaceRevision === revision,
+    (release) =>
+      release.surfaceRevision === revision &&
+      release.programDataSlot === evidence?.programDataSlot &&
+      release.executableHash === evidence?.executableHash,
   );
   if (evidence?.genesisHash !== SOLANA_MAINNET_GENESIS_HASH) {
     checks.push({
@@ -772,9 +792,7 @@ export function runPromoteChecks(input: PromoteInput): PromoteReport {
     evidence.programDataExecutable !== false ||
     reviewedRelease === undefined ||
     evidence.programDataAddress !== reviewedRelease.programDataAddress ||
-    evidence.programDataSlot !== reviewedRelease.programDataSlot ||
     evidence.upgradeAuthority !== reviewedRelease.upgradeAuthority ||
-    evidence.executableHash !== reviewedRelease.executableHash ||
     evidence.releaseCommit !== reviewedRelease.sourceCommit
   ) {
     checks.push({

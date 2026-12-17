@@ -20,17 +20,19 @@ matrix below and `getDeployedSurface` do.
 
 ### Revision 9: accountable review (deployed 2026-11-21)
 
-Mainnet has run the 106-instruction revision-9 surface since 2026-11-21
-(`surface_revision = 9`, release commit `154d286659592c799bd111bf416fdba7ccc704b4`;
-see [`MAINNET_MAINLINE.md`](./MAINNET_MAINLINE.md)). The protocol was reopened
-on 2026-11-21 at 19:19:26 UTC. Revision 9 changes the wire of existing
+The 2026-12-16 USDC upgrade kept `surface_revision = 9` and the existing wire.
+It added the `set_reward_mint` and `withdraw_token_credit` instructions and the
+`RewardMint` and `TokenLedger` accounts. See the [deployment record](./MAINNET_MAINLINE.md).
+
+Mainnet first deployed revision 9 on 2026-11-21 at commit
+`154d286659592c799bd111bf416fdba7ccc704b4` and reopened at 19:19:26 UTC.
+Revision 9 changes the wire of existing
 instructions (appended accounts on 18 of them, `hire_from_listing` v3, a new
 `resolve_reject_frozen` discriminator) and adds `dispute_rejection` and
 `release_claim`, so revision-8 clients cannot speak it and revision-9 clients
 refuse a revision-8 program. The behavior and its known limits are in
 [Revision 9 notes](./PROGRAM_SURFACE.md#revision-9-notes). The generated
-instruction/error references describe the revision-9 IDL committed at the
-release commit.
+instruction and error references describe the November IDL.
 
 The coordinated revision-9 client set (§1.1.3) was published on 2026-11-21,
 after the revision-9 stamp and before the unpause. External store-core,
@@ -92,14 +94,13 @@ The paused reviewed upgrade, IDL publication and atomic revision-8 stamp
 completed on 2026-10-28; the ceremony record is in
 [`MAINNET_MAINLINE.md`](./MAINNET_MAINLINE.md).
 
-### 1.1 Current compatible set (as of 2026-11-21)
+### 1.1 Current compatible set (as of 2026-12-16)
 
-The live program wire is the full 106-instruction revision-9 surface
-(`surface_revision = 9`, accountable review; deployed 2026-11-21 via the
-Squads 2-of-3, release commit `154d286659592c799bd111bf416fdba7ccc704b4`),
-with 435 program error variants (6000 to 6434). The protocol was reopened on
-2026-11-21 at 19:19:26 UTC. The coordinated revision-9 client set (§1.1.3) is
-the package set that speaks the complete revision-9 wire.
+The December revision-9 release at commit
+`f06097030e8d178397fdafe1e4a468ae316f2f8f` has 108 instructions and 438
+program errors (6000 to 6437). The November clients (§1.1.3) remain compatible
+with the original 106 instructions. Both deployments use the same client matrix.
+
 Revision 9 supersedes the 104-instruction revision-8 surface
 (`surface_revision = 8`, fee-qualified ratings; live 2026-10-28 to 2026-11-21,
 release commit `f39b383e416ec5bc511b0ffb781481a658d137d8`, 418 program error
@@ -132,7 +133,7 @@ The superseded revision-5 wire artifact had 101 instructions / 43 accounts /
 superseded revision-8 IDL, committed at `f39b383`, has 104 instructions / 46
 accounts / 108 events / 418 errors and SHA-256
 `cab00d4029420c91028914cee46bc78c5b4c026b55d0e4561af9531cc8cdec59`. The
-revision-9 IDL committed at the release commit has 106 instructions / 49
+November revision-9 IDL has 106 instructions / 49
 accounts / 117 events / 435 errors and SHA-256
 `89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a`. Current
 generated references at
@@ -201,19 +202,24 @@ is intentionally outside this release train's support contract.
 finalized chain evidence reports surface revision 5; revision 4 selects only
 the published set above. The sets are never unioned.
 
-`REVIEWED_MAINNET_RELEASES` in `packages/agenc-cli/src/promote.ts` lists the
-revision-4 identity, since CLI 0.4.0 the revision-8 identity, and since CLI
-0.5.0 the revision-9 identity read from finalized mainnet after the 2026-11-21
-upgrade: ProgramData `E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw`,
-deployment slot 472177819, upgrade authority
-`Cj9dWtovMaAsHUkCFqsEeP7GAS86DouqFerh86Qxtnuf`, normalized executable hash
-`baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608` and source
-commit `154d286659592c799bd111bf416fdba7ccc704b4`. The revision-8 identity has
-the same ProgramData and authority, deployment slot 462468899, normalized
-executable hash
-`ffb8f3cb4c7abd3ee92e9e2839cf0f6cf0bc6129addf00fb529c8ec4d3995b38` and source
-commit `f39b383e416ec5bc511b0ffb781481a658d137d8`. The revision-5 identity was
-never patched in; revision 5 is no longer live. On revision 9, `promote`
+`REVIEWED_MAINNET_RELEASES` in [`promote.ts`](../packages/agenc-cli/src/promote.ts)
+retains the revision-4 identity. CLI 0.4.0 added revision 8 and CLI 0.5.0 added
+the November revision-9 deployment. The list now includes the December upgrade.
+All use ProgramData `E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw` and upgrade
+authority `Cj9dWtovMaAsHUkCFqsEeP7GAS86DouqFerh86Qxtnuf`.
+
+| Deployment | Revision | Slot | Normalized executable SHA-256 | Source commit |
+| --- | ---: | ---: | --- | --- |
+| 2026-12-16 | 9 | 482274127 | `befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b` | `f06097030e8d178397fdafe1e4a468ae316f2f8f` |
+| 2026-11-21 | 9 | 472177819 | `baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608` | `154d286659592c799bd111bf416fdba7ccc704b4` |
+| 2026-10-28 | 8 | 462468899 | `ffb8f3cb4c7abd3ee92e9e2839cf0f6cf0bc6129addf00fb529c8ec4d3995b38` | `f39b383e416ec5bc511b0ffb781481a658d137d8` |
+| 2026-07-09 | 4 | 431918664 | `c6ddc7fdc19f59bb1fcd2f0c87582e09fc1959ee3e615f299c909e07854b4199` | `097ded12b03d27e8c89d50ad6ed8813493700129` |
+
+`agenc promote` requires all fields to match one reviewed deployment. It strips
+the 45-byte loader header and trailing zero bytes before hashing. The December
+ELF fills the payload, so only its own trailing zeros are stripped.
+
+The CLI never added a revision-5 identity. On revision 9, `promote`
 selects only the revision-9 set: protocol 0.6.x, SDK 0.14.x, worker 0.4.x,
 React, tools and MCP 0.7.x and moderation 0.3.x. On revision 8 it selects only
 the revision-8 set: protocol 0.5.x, SDK 0.13.x, worker 0.3.x, React, tools and
@@ -252,15 +258,15 @@ revision-8 train above. Revision 9 has one: SDK 0.14 with the train in §1.1.3.
 
 ### 1.1.3 Revision-9 coordinated client set (published 2026-11-21)
 
-Revision 9 (106 instructions, `surface_revision = 9`) is live on mainnet since
-2026-11-21. Its coordinated client set was published that day, after the
+Revision 9 launched with 106 instructions on 2026-11-21.
+Its coordinated client set was published that day, after the
 revision-9 stamp and before the unpause, because SDK 0.13 does not speak the
 revision-9 wire. Each package was published from its tag through the
 tag-driven release workflow with npm trusted publishing and provenance, and
 each npm integrity equals its pin in `release-train.json`. The protocol and SDK
 tags are on `4ff3961`, the tools and React tags on `ff8ba1b`, and the worker,
 MCP and CLI tags on `d1e8b03`; all three commits carry the program tree of the
-release commit.
+November release commit.
 
 | Package                                        | Published (2026-11-21 train, UTC) | Coordination note                                                              |
 | ---------------------------------------------- | --------------------------------: | ------------------------------------------------------------------------------ |
@@ -270,7 +276,7 @@ release commit.
 | `@tetsuo-ai/marketplace-react`                 |                 **0.7.0** (18:53) | peer SDK `^0.14.0`                                                             |
 | `@tetsuo-ai/agenc-worker`                      |                 **0.4.0** (19:01) | depends on SDK `^0.14.0`                                                       |
 | `@tetsuo-ai/marketplace-mcp`                   |                 **0.7.0** (19:08) | depends on tools `^0.7.0` and SDK `^0.14.0`                                    |
-| `@tetsuo-ai/agenc-cli`                         |                 **0.5.0** (19:18) | pins SDK `^0.14.0` and worker `^0.4.0`; carries the revision-9 identity        |
+| `@tetsuo-ai/agenc-cli`                         |                 **0.5.0** (19:18) | pins SDK `^0.14.0` and worker `^0.4.0`. Includes the November identity.          |
 | `@tetsuo-ai/marketplace-moderation`            |            **0.3.0** (unchanged) | its policy hash did not change; published 2026-10-29 with the revision-8 train |
 | `agenc-cli` (unscoped alias)                   |    workspace **0.5.0**; npm **0.2.0** | not published yet; waits for npm trusted publishing on that package          |
 
