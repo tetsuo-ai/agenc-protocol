@@ -85,10 +85,14 @@ describe("USDC", () => {
     const raw = { owner: SPL, lamports: 42n, data };
     expect(readToken(raw, owner)).toBe(1234567n);
     expect(readToken(null, owner)).toBe(0n);
+    const prefunded = { owner, lamports: 890_000n, data: Buffer.alloc(0) };
+    expect(readToken(prefunded, owner)).toBe(0n);
+    for (const invalid of [{ owner: SPL }, { data: Buffer.alloc(1) }, { executable: true }, { lamports: -1n }])
+      expect(() => readToken({ ...prefunded, ...invalid }, owner)).toThrow(/could not be verified/);
     expect(() => readToken({ ...raw, owner }, owner)).toThrow();
     expect(() => readToken(raw, address(USDC_MINT))).toThrow();
     data[108] = 2;
-    expect(() => readToken(raw, owner)).toThrow();
+    expect(() => readToken(raw, owner)).toThrow("This USDC account is frozen.");
     expect(await ata(owner)).not.toBe(await ata(SPL));
     for (const rows of [[], new Array(1), [undefined]]) expect(() => checkedBatch(rows, 1)).toThrow();
   });

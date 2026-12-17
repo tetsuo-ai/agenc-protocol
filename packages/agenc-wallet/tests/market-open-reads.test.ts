@@ -86,7 +86,7 @@ async function panel() {
   }
   setSol(100n);
   await setUsdc(main, 29_358_594n);
-  return { ...fixture, batch, main, agent, setSol, setUsdc };
+  return { ...fixture, accounts, batch, main, agent, setSol, setUsdc };
 }
 
 it("reads USDC on a visible Market open before the delayed looking flag arrives", async () => {
@@ -142,7 +142,21 @@ it("keeps a held timer quiet and refreshes SOL and both USDC balances in one per
   expect(polls.held()).toBe(true);
 });
 
-it("keeps valid SOL and other ATAs when one is frozen, including on a hidden refresh after an outage", async () => {
+it("shows zero for prefunded main and agent USDC addresses in the same online snapshot", async () => {
+  const { wallet, main, agent, accounts, batch, getBalances } = await panel();
+  for (const owner of [main, agent]) {
+    accounts.set(await ata(owner), { owner: SYSTEM_PROGRAM_ADDRESS, lamports: 890_000n, data: Buffer.alloc(0), executable: false });
+  }
+  const view = await wallet.overview({ fresh: true });
+  expect(view.offline).toBe(false);
+  expect(view.main.balance.lamports).toBe("100");
+  expect(view.main.usdcBalance?.units).toBe("0");
+  expect(view.agents[0]!.usdcBalance?.units).toBe("0");
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("shows frozen USDC alongside SOL and other ATAs, including on a hidden refresh after an outage", async () => {
   const { wallet, polls, batch, getBalances, main, agent, setSol, setUsdc } = await panel();
   await wallet.overview();
   polls.noteRefusal(1_000);
@@ -152,7 +166,7 @@ it("keeps valid SOL and other ATAs when one is frozen, including on a hidden ref
   const view = await wallet.overview({ fresh: true });
   expect(view.offline).toBe(false);
   expect(view.main.balance.lamports).toBe("80");
-  expect(view.main.usdcBalance).toBeNull();
+  expect(view.main.usdcBalance?.units).toBe("10");
   expect(view.agents[0]!.usdcBalance?.units).toBe("4660791");
   batch.mockRejectedValueOnce(new Error("offline"));
   const offline = await wallet.overview({ fresh: true });
@@ -164,7 +178,7 @@ it("keeps valid SOL and other ATAs when one is frozen, including on a hidden ref
   const hidden = await wallet.overview({ fresh: true });
   expect(hidden.offline).toBe(false);
   expect(hidden.main.balance.lamports).toBe("80");
-  expect(hidden.main.usdcBalance).toBeNull();
+  expect(hidden.main.usdcBalance?.units).toBe("10");
   expect(hidden.agents[0]!.usdcBalance?.units).toBe("4660791");
   expect(getBalances).not.toHaveBeenCalled();
   expect(batch).toHaveBeenCalledTimes(4);

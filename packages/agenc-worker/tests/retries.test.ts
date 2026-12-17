@@ -42,6 +42,7 @@ import {
 import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, SELLER_SETUP_EXIT } from "../src/executor.js";
 import { RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
+import { browseOpenWork } from "../src/chosen.js";
 import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
 
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
@@ -195,6 +196,16 @@ async function heldJob(options: { task?: Uint8Array; inARow?: number } = {}) {
   };
   return { stateDir, accounts, ctx, events, runs, waitOut };
 }
+
+it("distinguishes this worker's claim from another worker's on a full job", async () => {
+  const { ctx, accounts, stateDir } = await heldJob();
+  const inspect = () => browseOpenWork(ctx, agent, 0, TASK);
+  expect(await inspect()).toMatchObject({ eligibility: { code: "occupied", message: "You already took this job." } });
+  saveState(stateDir, emptyState());
+  expect(await inspect()).toMatchObject({ eligibility: { message: "You already took this job." } });
+  accounts.delete((await findClaimPda({ task: TASK, bidder: WORKER }))[0]);
+  expect(await inspect()).toMatchObject({ eligibility: { code: "occupied", message: expect.stringContaining("This job was taken by someone else.") } });
+});
 
 describe("a job whose work keeps failing", () => {
   it("is tried again only after a wait that grows, and given up after three attempts with why", async () => {

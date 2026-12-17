@@ -558,6 +558,8 @@ it("answers a claim it cannot make with the list's own reason and whether to try
     if (refuse) throw new ExecutorCapabilityError("This job needs tools the selected room cannot use.");
   });
   await completedRoom(id, task);
+  expect((await wallet.openWork(id, 0, task)).eligibility).toMatchObject({ code: "held", message: "You already took this job." });
+  await expect(wallet.quoteWork(id, task, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "You already took this job." });
   await expect(wallet.quoteWork(id, first, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", retryable: true,
     message: "Finish or release the worker's current job before choosing another." });
   await assertBalances(await wallet.quoteWork(id, task, "release"));

@@ -867,13 +867,17 @@ export class EarnHost {
   }
 
   hasChosenClaim(agentId: string): boolean {
+    return this.chosenClaimTask(agentId) !== null;
+  }
+
+  chosenClaimTask(agentId: string): string | null {
     try {
       const state = loadState(this.stateDir(agentId));
-      return state.openClaim?.chosen === true || !!pendingOwnerClaim(state);
+      return state.openClaim?.chosen ? state.openClaim.task : pendingOwnerClaim(state)?.task ?? null;
     }
     catch (error) {
       this.#log(`earn ${agentId}: reading chosen work: ${describeError(error)}`);
-      return false;
+      return null;
     }
   }
 

@@ -88,7 +88,7 @@ function emptyLedger(task: Address, creator: Address, deposit: bigint, bond: big
   }));
   return data;
 }
-async function seed() {
+async function seed(mainUnits: bigint | null = 10_000_000n) {
   const mint = Buffer.alloc(82);
   mint[44] = 6;
   mint[45] = 1;
@@ -98,7 +98,7 @@ async function seed() {
   put(USDC, mint);
   await enable();
   const owner = world.wallet.mainAddress as Address;
-  await fund(owner, 10_000_000n);
+  if (mainUnits !== null) await fund(owner, mainUnits);
   await fund((await readProtocolConfig(world.sandbox.chain)).treasury, 0n);
   return owner;
 }
@@ -180,6 +180,131 @@ it("keeps enough for a new USDC account after sending all SOL, including for a l
   expect(await balance(outside)).toBe(10_000_000n);
 });
 
+it.each([0n, 890_000n])("sends all SOL then takes back Writer's 5 USDC with %s lamports at the main USDC address", async prefunded => {
+  world = await startWorld({ mainLamports: 50_000_000n });
+  const { wallet, sandbox } = world;
+  const main = await seed(null);
+  const writer = await wallet.createAgent("Writer");
+  await fund(writer.address as Address, 5_000_000n);
+  const destination = await ata(main);
+  if (prefunded) put(destination, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, prefunded);
+  const floor = await sandbox.chain.getMinimumBalanceForRentExemption(0);
+  const rent = await sandbox.chain.getMinimumBalanceForRentExemption(165);
+  const fee = 10_000n;
+  const send = await wallet.quoteTransfer({ kind: "withdraw", to: outside, amount: "all" });
+  expect(send).toMatchObject({
+    retained: { lamports: String(floor + fee + rent) },
+    reserveNote: `Keeps ${exactAmount(send.retained)} in your main balance so you can take back your agents' USDC.`,
+  });
+  expect((await wallet.confirmTransfer(send.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(floor + fee + rent);
+  const back = await wallet.quoteTransfer({ kind: "reclaim", asset: "USDC", agentId: writer.id, amount: { units: "5000000" } });
+  expect(back).toMatchObject({ feePayer: main, createRecipientAccount: true,
+    fee: { lamports: String(fee) }, rent: { lamports: String(rent - prefunded) } });
+  expect((await wallet.confirmTransfer(back.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(floor + prefunded);
+  expect(await world.balance(writer.address)).toBe(0n);
+  expect(await balance(main)).toBe(5_000_000n);
+  expect(await balance(writer.address as Address)).toBe(0n);
+  expect((await sandbox.chain.readRawAccount(destination))?.owner).toBe(SPL);
+});
+
+it.each(["withdraw", "fund"] as const)("rechecks all agents in one batch for an all-SOL %s, including the second signature only once", async kind => {
+  const batches: (readonly Address[])[] = [];
+  const maxFee = 55_000n;
+  world = await startWorld({ chain: base => ({ ...base, transferFeeLamports: maxFee,
+    quoteFee: async () => 5_000n,
+    async readRawAccounts(keys) {
+      batches.push(keys);
+      return base.readRawAccounts(keys);
+    },
+  }) });
+  const { wallet, sandbox } = world;
+  const main = await seed(0n); // An initialized, empty account needs no rent.
+  const editor = await wallet.createAgent("Editor");
+  const writer = await wallet.createAgent("Writer");
+  const request: TransferRequest = kind === "fund" ? { kind, agentId: editor.id, amount: "all" }
+    : { kind, to: outside, amount: "all" };
+  batches.length = 0;
+  const old = await wallet.quoteTransfer(request);
+  await fund(writer.address as Address, 5_000_000n);
+  await expect(wallet.confirmTransfer(old.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(await wallet.operationOutcome(old.id)).toBeNull();
+  await fund(editor.address as Address, 1n);
+  const next = await wallet.quoteTransfer(request);
+  expect(next.retained.lamports).toBe(String(await sandbox.chain.getMinimumBalanceForRentExemption(0) + maxFee + 5_000n));
+  expect((await wallet.confirmTransfer(next.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(BigInt(next.retained.lamports));
+  expect(batches).toHaveLength(4);
+  for (const keys of batches) {
+    expect(keys).toEqual(expect.arrayContaining([main, next.recipient, await ata(main),
+      await ata(editor.address as Address), await ata(writer.address as Address)]));
+    expect(new Set(keys).size).toBe(keys.length);
+  }
+});
+
+it("keeps enough for either next move when both main and an agent have USDC", async () => {
+  world = await startWorld();
+  const { wallet } = world;
+  const main = await seed();
+  const writer = await wallet.createAgent("Writer");
+  const request = { kind: "withdraw", to: outside, amount: "all" } as const;
+  const sending = await wallet.quoteTransfer(request);
+  await fund(writer.address as Address, 1_000_001n);
+  const combined = await wallet.quoteTransfer(request);
+  expect(combined).toMatchObject({ retained: sending.retained,
+    reserveNote: `Keeps ${exactAmount(combined.retained)} in your main balance to send USDC or take it back from your agents.` });
+  expect((await wallet.confirmTransfer(combined.id)).state).toBe("confirmed");
+  const back = await wallet.quoteTransfer({ ...transfer, kind: "reclaim", agentId: writer.id });
+  expect((await wallet.confirmTransfer(back.id)).state).toBe("confirmed");
+  expect(await balance(main)).toBe(11_000_001n);
+});
+
+it("takes all SOL back from an idle agent and can still take back its USDC", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const main = await seed(0n);
+  const agent = await wallet.createAgent("Writer");
+  const address = agent.address as Address;
+  sandbox.fund(address, 50_000_000n);
+  await fund(address, 1_000_001n);
+  const sol = await wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" });
+  expect(sol.retained.lamports).toBe("0");
+  expect(sol).not.toHaveProperty("reserveNote");
+  expect((await wallet.confirmTransfer(sol.id)).state).toBe("confirmed");
+  expect(await world.balance(address)).toBe(0n);
+  const back = await wallet.quoteTransfer({ ...transfer, kind: "reclaim", agentId: agent.id });
+  expect((await wallet.confirmTransfer(back.id)).state).toBe("confirmed");
+  expect(await balance(main)).toBe(1_000_001n);
+});
+
+it("shows frozen USDC and refuses its transfer without blocking SOL or reserving any of it", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const main = await seed();
+  const agent = await wallet.createAgent("Writer");
+  const writer = agent.address as Address;
+  const pending = await wallet.quoteTransfer(withdrawal);
+  await fund(main, 10_000_000n, 2);
+  await fund(writer, 5_000_000n, 2);
+  const view = await wallet.overview({ fresh: true });
+  expect(view.main.usdcBalance?.units).toBe("10000000");
+  expect(view.agents[0]!.usdcBalance?.units).toBe("5000000");
+  const frozen = "This USDC account is frozen.";
+  await expect(wallet.confirmTransfer(pending.id)).rejects.toThrow(frozen);
+  await expect(wallet.quoteTransfer(withdrawal)).rejects.toThrow(frozen);
+  await expect(wallet.quoteTransfer({ ...transfer, kind: "reclaim", agentId: agent.id })).rejects.toThrow(frozen);
+  sandbox.fund(writer, 5_000_000n);
+  const reclaim = await wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" });
+  expect(reclaim.retained.lamports).toBe("0");
+  expect((await wallet.confirmTransfer(reclaim.id)).state).toBe("confirmed");
+  const send = await wallet.quoteTransfer({ kind: "withdraw", to: outside, amount: "all" });
+  expect(send.retained.lamports).toBe("0");
+  expect(send).not.toHaveProperty("reserveNote");
+  expect((await wallet.confirmTransfer(send.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(0n);
+});
+
 it("rechecks all SOL against a new USDC deposit and refuses an unreadable batch", async () => {
   let offline = false;
   const batches: (readonly Address[])[] = [];
@@ -217,9 +342,28 @@ it("keeps the existing job reserve as well as a future USDC send", async () => {
   const quote = await wallet.quoteTransfer(all);
   expect(BigInt(quote.retained.lamports) - BigInt(busy.retained.lamports)).toBe(
     sandbox.chain.transferFeeLamports + await sandbox.chain.getMinimumBalanceForRentExemption(165));
+  expect(quote).toMatchObject({ reserveNote: `Keeps ${exactAmount(quote.retained)} so you can still move your USDC.` });
   await wallet.confirmTransfer(quote.id);
   const move = await wallet.quoteTransfer(withdrawal);
   expect(move).toMatchObject({ retainedSol: { lamports: busy.retained.lamports } });
+});
+
+it("keeps the job reserve through a take-back and names the full amount on the SOL quote", async () => {
+  world = await startWorld();
+  const { wallet } = world;
+  const main = await seed(0n);
+  const writer = await wallet.createAgent("Writer");
+  await approvedPost(wallet, { request: "Write a haiku about a lighthouse.", reward: { usdCents: 5 } });
+  const all = { kind: "withdraw", to: outside, amount: "all" } as const;
+  const busy = await wallet.quoteTransfer(all);
+  await fund(writer.address as Address, 1_000_001n);
+  const send = await wallet.quoteTransfer(all);
+  expect(send).toMatchObject({ retained: { lamports: String(BigInt(busy.retained.lamports) + 10_000n) },
+    reserveNote: `Keeps ${exactAmount(send.retained)} in your main balance so you can take back your agents' USDC.` });
+  expect((await wallet.confirmTransfer(send.id)).state).toBe("confirmed");
+  const back = await wallet.quoteTransfer({ ...transfer, kind: "reclaim", agentId: writer.id });
+  expect((await wallet.confirmTransfer(back.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(BigInt(busy.retained.lamports));
 });
 
 it("accepts only missing or empty System wallets for a USDC recipient", async () => {
@@ -358,6 +502,26 @@ it("checks the agent's USDC before the main wallet's SOL on a return", async () 
   await expect(wallet.confirmTransfer(quote.id)).rejects.toThrow(/main balance.*SOL.*fee/);
   expect(await balance(agent.address as Address)).toBe(1_000_001n);
   expect(await wallet.operationOutcome(quote.id)).toBeNull();
+});
+
+it("names the main balance when its USDC account needs rent and treats a prefunded source as empty", async () => {
+  world = await startWorld({ mainLamports: 1_500_000n });
+  const main = await seed(null);
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Writer");
+  const address = agent.address as Address;
+  const request = { ...transfer, kind: "reclaim", agentId: agent.id } as const;
+  await fund(address, 1_000_001n);
+  await expect(wallet.quoteTransfer(request)).rejects.toThrow(
+    "Your main balance needs more SOL for the network fee and the rent of its USDC account.");
+  await fund(main, 0n);
+  const quote = await wallet.quoteTransfer(request);
+  put(await ata(address), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 890_000n);
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toThrow(/too much to give back.*Writer.*USDC/);
+  await expect(wallet.quoteTransfer(request)).rejects.toThrow(/too much to give back.*Writer.*USDC/);
+  put(await ata(main), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 890_000n);
+  await expect(wallet.quoteTransfer(withdrawal)).rejects.toThrow("There is not enough USDC in your main balance.");
+  expect((await wallet.overview()).offline).toBe(false);
 });
 
 it.each(["reopen", "fresh"])("refreshes a zero agent ATA after an external deposit on %s", async mode => {
@@ -574,7 +738,7 @@ it.skipIf(!programPath).each(["short", "logged", "unrelated", "unknown", "lost r
         expect(current.statusText).toMatch(/SOL fee/);
         expect(current.statusText).not.toMatch(/USDC balance|Nothing was spent/);
       }
-      if (scenario === "logged") expect(current.statusText).toMatch(/main wallet's USDC balance.*SOL fee/);
+      if (scenario === "logged") expect(current.statusText).toMatch(/Your main balance had too little USDC for the reward.*SOL fee/);
       if (scenario === "unknown") expect(current.status).not.toBe("failed");
     }
   },
@@ -1411,12 +1575,14 @@ it.skipIf(!("withRewardAccounts" in facade))(
     await fund(worker.address as Address, 300_010n);
     await expect(wallet.decideWork(last.id, true)).rejects.toThrow();
     const unfunded = await wallet.openWork(worker.id,0,task);
-    expect(unfunded.eligibility?.message).toMatch(/deposit.*USDC.*SOL/i);
+    expect(unfunded.eligibility?.message).toBe("Not enough USDC for the claim deposit. Add 0.000001 USDC to this agent. Fees and rent use SOL.");
     expect(unfunded.shortOfUsdc).toEqual({ jobs: 1, add: "0.000001 USDC" });
     const list = await wallet.openWork(worker.id);
     expect(list.shortOfUsdc).toEqual(unfunded.shortOfUsdc);
     expect(list.shortOfMoney).toBeUndefined();
     await expect(wallet.quoteWork(worker.id, task, "claim")).rejects.toThrow(/Add 0\.000001 USDC to this agent/);
+    put(await ata(worker.address as Address), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 890_000n);
+    expect((await wallet.openWork(worker.id, 0, task)).shortOfUsdc).toEqual({ jobs: 1, add: "0.300011 USDC" });
     expect(sends).toBe(0);
   },
   15000,
