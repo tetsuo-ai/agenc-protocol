@@ -158,6 +158,44 @@ describe("a paced endpoint", () => {
 });
 
 describe("daily send reserve", () => {
+  function datedReserve() {
+    const start = Date.UTC(2026, 11, 17, 12);
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1, now: () => start + 10_000 });
+    const note = (remaining: number, second: number) => limit.observeReserve(new Headers({
+      "x-agenc-rpc-reserve-remaining": String(remaining), date: new Date(start + second * 1000).toUTCString(),
+    }));
+    return { limit, note };
+  }
+
+  it("recognizes a top-up in the next second, even when sends were paused", () => {
+    const { limit, note } = datedReserve();
+    note(61, 0);
+    expect(limit.savingReserve).toBe(false);
+    note(30, 1);
+    expect(limit.savingReserve).toBe(true);
+    note(300, 2);
+    expect(limit.reserveRemaining).toBe(300);
+    expect(limit.savingReserve).toBe(false);
+    expect(limit.sendPause).toBeUndefined();
+    note(2, 3);
+    expect(limit.sendPause).toBeDefined();
+    note(300, 4);
+    expect(limit.savingReserve).toBe(false);
+    expect(limit.sendPause).toBeUndefined();
+  });
+
+  it("takes the minimum for racing or older answers without moving the latest second back", () => {
+    const { limit, note } = datedReserve();
+    note(30, 3);
+    note(300, 3);
+    note(300, 1);
+    expect(limit.reserveRemaining).toBe(30);
+    note(2, 1);
+    note(300, 2);
+    expect(limit.reserveRemaining).toBe(2);
+    expect(limit.sendPause).toBeDefined();
+  });
+
   it("reads successful responses and a bodyless refusal without losing precision or changing the client", async () => {
     const reset = Date.UTC(2026, 11, 18);
     let now = reset - 60_000;

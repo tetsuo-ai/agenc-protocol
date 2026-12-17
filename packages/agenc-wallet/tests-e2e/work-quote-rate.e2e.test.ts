@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
@@ -21,7 +22,7 @@ import { SANDBOX_USD_PER_SOL } from "../src/sandbox.js";
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
 
-const room = (delayMs = 0) => ({ argv: [process.execPath, "-e", `setTimeout(() => process.stdout.write('Room output'), ${delayMs})`, "{prompt}"],
+const room = (delayMs = 0) => ({ argv: [process.execPath, "-e", `setTimeout(() => require('node:fs').writeSync(1, 'Room output'), ${delayMs})`, "{prompt}"],
   mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 10_000, envAllowlist: [] });
 
 async function setup(roomDelayMs = 0) {
@@ -46,10 +47,11 @@ async function setup(roomDelayMs = 0) {
 const journal = (id: string) => path.join(world!.dataDir, "earn", id);
 
 describe("a work quote's yes after something that moves no lamports", () => {
-  it("looks for room output without pricing a release on each wait", async () => {
+  it("looks once for room output at the reserve floor and still submits the job", async () => {
     const { wallet, id, task } = await setup(1500);
     await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
     await eventually(async () => (await wallet.openWork(id)).held?.canRelease);
+    Object.assign(world!.sandbox.chain, { savingReserve: true });
     const simulate = vi.spyOn(world!.sandbox.chain, "simulateWork");
     const watch = () => wallet.openWork(id, 0, undefined, true);
     expect((await watch()).held).toBeNull();
@@ -57,8 +59,38 @@ describe("a work quote's yes after something that moves no lamports", () => {
     expect(simulate).not.toHaveBeenCalled();
     expect((await wallet.openWork(id)).held?.canRelease).toBe(true);
     expect(simulate).toHaveBeenCalledTimes(1);
-    await eventually(async () => (await watch()).held?.canSubmit);
+    const held = await eventually(async () => (await watch()).held);
+    expect(held).toMatchObject({ task, canSubmit: true, canRelease: true });
     expect(simulate.mock.calls.length).toBeGreaterThan(1);
+    simulate.mockClear();
+    expect(await watch()).toEqual({ jobs: [], next: null, held: null });
+    expect(simulate).not.toHaveBeenCalled();
+    const submit = await wallet.quoteWork(id, task, "submit");
+    expect(submit.job.resultHash).toBe(held.resultHash);
+    expect(await wallet.decideWork(submit.id, true)).toEqual({ approved: true });
+    expect(world!.sandbox.deliveries.size).toBe(1);
+  }, 30000);
+
+  it("shows a revised result once at the floor and still releases the job", async () => {
+    const { wallet, id, task } = await setup();
+    await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+    Object.assign(world!.sandbox.chain, { savingReserve: true });
+    const watch = () => wallet.openWork(id, 0, undefined, true);
+    await eventually(async () => (await watch()).held?.canSubmit);
+
+    // Replace the saved output as a correction would.
+    const state = loadState(journal(id));
+    const revised = Buffer.from("Revised output");
+    const execution = state.openClaim!.execution!;
+    execution.resultBytesBase64 = revised.toString("base64");
+    execution.resultHashHex = createHash("sha256").update(revised).digest("hex");
+    saveState(journal(id), state);
+    const [first, repeat] = await Promise.all([watch(), watch()]);
+    expect(first.held).toMatchObject({ task, preview: "Revised output", canSubmit: true, canRelease: true });
+    expect(repeat.held).toBeNull();
+    const release = await wallet.quoteWork(id, task, "release");
+    expect(await wallet.decideWork(release.id, true)).toEqual({ approved: true });
+    expect((await wallet.openWork(id)).held).toBeNull();
   }, 30000);
 
   it("takes the job when only the price changed", async () => {
