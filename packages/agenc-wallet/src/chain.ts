@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { approvedRead, currentApproval, recoverSend, signedRpc, timeLeft, type Observation } from "./approved-send.js";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
@@ -53,7 +54,7 @@ import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type Revi
 import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
 import { batchStatuses, marketplaceTransport } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
-import { assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
+import { abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
@@ -277,11 +278,18 @@ export function readFor<T>(purpose: "display" | "action", read: () => Promise<T>
   return readPurpose.run(purpose, read);
 }
 
+// An approval makes unmarked bulk reads actions. A nested display or poll
+// keeps its own batch size and wait, even while the decision is in progress.
+function readContext() {
+  const purpose = readPurpose.getStore();
+  const approval = purpose === "poll" || purpose === "display" ? undefined : currentApproval();
+  return { purpose: purpose ?? (approval && "action"), approval } as const;
+}
+
 /**
  * Wrap an RPC transport so every call takes its turn from `limit`, the one
- * limit of the wallet's connection (see rpc-limit.ts). A refused call is not
- * asked again here: the pause it starts holds every call back, and the
- * caller's next pass asks again.
+ * limit of the wallet's connection (see rpc-limit.ts). Only approved reads
+ * retry here. Signed sends and confirmation are handled by recoverSend.
  */
 export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: UnsentSends): RpcTransport {
   return (async (config: Parameters<RpcTransport>[0]) => {
@@ -301,16 +309,45 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     // A send's first copy waits for its turn only until its scope's last moment to go (an automatic change request's).
     const until = sendAdmissionSignal(config);
     const waiting = until === undefined ? config.signal : config.signal === undefined ? until : AbortSignal.any([config.signal, until]);
-    try {
-      return await limit.run(() => {
+    const context = readContext();
+    const approval = copy ? undefined : context.approval;
+    const attempt = approval && signedRpc.getStore();
+    const sending = method === "sendTransaction";
+    const remaining = () => approval ? timeLeft(approval, limit) : Infinity;
+    const call = (retry = false) => limit.run(async () => {
+      // Bound the HTTP attempt separately from the whole signed operation.
+      // A stalled POST must still leave time to check its wire signature.
+      const timeout = attempt ? AbortSignal.timeout(15_000)
+        : retry ? AbortSignal.timeout(Math.max(1, Math.ceil(remaining()))) : undefined;
+      const signal = !timeout ? config.signal : config.signal ? AbortSignal.any([timeout, config.signal]) : timeout;
+      const request = () => {
         assertRpcAdmission(config);
         const stopped = probe ? limit.sendPause : undefined;
         if (stopped) throw new WalletError("NETWORK", stopped.message);
         handed = true;
         limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
         if (signature !== null) unsent!.handed(signature);
-        return base(config);
-      }, { ...(waiting && { signal: waiting }), wait: copy ? "idle" : SEND_PATH_METHODS.has(method) ? "always" : readPurpose.getStore() === "poll" ? "poll" : "bounded" });
+        return base(signal ? { ...config, signal } : config);
+      };
+      try {
+        return await (timeout ? abortableTransport(signal, request) : request());
+      } catch (error) {
+        const interrupted = timeout?.aborted || (error instanceof Error &&
+          (error.name === "TimeoutError" || error.name === "AbortError" || /timed out|timeout/i.test(error.message)));
+        if (attempt && sending && handed && (interrupted || isNetworkTrouble(error))) attempt.lostReply = true;
+        throw error;
+      }
+    }, {
+      ...(waiting && { signal: waiting }),
+      wait: copy ? "idle" : approval ? "approved" : SEND_PATH_METHODS.has(method) ? "always" : context.purpose === "poll" ? "poll" : "bounded",
+      // Quote expiry ends dispatch, never the first read of a later receipt.
+      ...(approval && (retry || sending) && { remaining }),
+    });
+    try {
+      const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
+      const result = approval && !attempt && read ? await approvedRead(approval, limit, call, waiting) : await call();
+      if (approval && method === "getLatestBlockhash") approval.checkHeight = false;
+      return result;
     } catch (error) {
       // Cancelled (a listing send's time ran out) or refused admission while it waited for
       // its turn: this transaction never left the wallet.
@@ -372,9 +409,8 @@ export interface RpcChainOptions {
   rpcUrl: string;
   /**
    * Least time between two requests, in milliseconds. Unset: AgenC's
-   * connection at 1.5 calls a second (a burst of 20), the free public
-   * endpoints one call every 280 ms, any other 8/s with a burst of 2. Every connection
-   * pauses after a refusal.
+   * connection at most 1.5 calls a second (a burst of 8), the free public
+   * endpoints one call every 280 ms, any other 8/s with a burst of 2.
    */
   minRequestGapMs?: number;
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
@@ -438,22 +474,41 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const http = options.transport ?? (AGENC_RPC_HOSTS.has(host)
     ? marketplaceTransport(options.rpcUrl, limit, options.polls) : createDefaultRpcTransport({ url: options.rpcUrl }));
   const baseRpc = limitedTransport(http, limit, unsent);
-  const rpc = createSolanaRpcFromTransport(scopedRpcTransport(batchStatuses(baseRpc)));
+  // Background checks must not set the wait or error for a signed send.
+  const confirmations = batchStatuses(baseRpc);
+  const rpc = createSolanaRpcFromTransport(scopedRpcTransport(config => {
+    const attempt = signedRpc.getStore();
+    if (!attempt) return batches().statuses(config);
+    if ((config.payload as { method?: string }).method !== "sendTransaction") attempt.confirming = true;
+    return confirmations(config);
+  }));
   const encoding = { commitment: "confirmed", encoding: "base64" } as const;
   const fetchOne = async (account: Address) => (await rpc.getAccountInfo(account, encoding).send()).value;
   // Combine only peers in this microtask. Remove the batch before dispatch:
   // even a second check while the first is in flight needs its own observation.
   type Row = Awaited<ReturnType<typeof fetchOne>>;
   type Batch = { keys: Address[]; result: Promise<readonly Row[]> };
-  const pending = {
+  const newBatches = () => ({
+    statuses: batchStatuses(baseRpc),
     action: new Map<AbortSignal | undefined, Batch>(),
     display: new Map<AbortSignal | undefined, Batch>(),
     poll: new Map<AbortSignal | undefined, Batch>(),
-  };
+  });
+  // The first caller dispatches the batch. Never let a settlement take an
+  // approval's retry budget or make an approved read wait out its pause.
+  const shared = newBatches();
+  const decisions = new WeakMap<object, ReturnType<typeof newBatches>>();
+  function batches() {
+    const { approval } = readContext();
+    if (!approval) return shared;
+    let pending = decisions.get(approval);
+    if (!pending) decisions.set(approval, pending = newBatches());
+    return pending;
+  }
   const fetchInfo = async (account: Address) => {
     // Unmarked lookups include automatic settlements and signing checks.
     const purpose = readPurpose.getStore() ?? "action";
-    const groups = pending[purpose];
+    const groups = batches()[purpose];
     const max = purpose === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
     const signal = transportSignal();
     let batch = groups.get(signal);
@@ -478,6 +533,26 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
   const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
   const sends = createRpcTransport({ rpc, pollIntervalMs: CONFIRM_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  async function confirmedHeight() {
+    const { blockHeight } = await rpc.getEpochInfo({ commitment: "confirmed" }).send();
+    if (typeof blockHeight !== "bigint" || blockHeight < 0n) throw new Error("Missing block height.");
+    return blockHeight;
+  }
+  const send = recoverSend(sends.sendAndConfirm, limit, inspectSend, transportSignal);
+  sends.sendAndConfirm = async (tx, admit) => {
+    // A refusal after the hash was read (for example the final clock check)
+    // may have consumed its lifetime. Never replace a signed transaction.
+    if (currentApproval()?.checkHeight) {
+      try {
+        if (await confirmedHeight() > tx.lifetimeConstraint.lastValidBlockHeight)
+          throw new WalletError("NETWORK", "The network could not be reached. Try again in a moment.");
+      } catch (error) {
+        unsent.gaveUp(getSignatureFromTransaction(tx));
+        throw error;
+      }
+    }
+    return send(tx, admit);
+  };
   // Saved worker receipts and the post-expiry recheck may be older than
   // the recent status cache. Live SDK confirmation still uses recent polls.
   sends.getSignatureStatus = async signature => {
@@ -515,22 +590,27 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false) =>
     previews.offer(payer, instructions, () =>
       previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances));
-  async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
-    const status = async () => (await rpc.getSignatureStatuses([receipt.signature as Signature], {
+  async function inspectSend(signature: Signature, lastValid: bigint): Promise<Observation> {
+    const status = async () => (await rpc.getSignatureStatuses([signature], {
       searchTransactionHistory: true,
     }).send()).value[0];
-    const outcome = (value: Awaited<ReturnType<typeof status>>): ListingSendOutcome => {
+    const outcome = (value: Awaited<ReturnType<typeof status>>): Observation => {
       if (value?.confirmationStatus !== "confirmed" && value?.confirmationStatus !== "finalized") return "pending";
-      return value.err === null ? "landed" : "failed";
+      return value.err === null ? "landed" : { transactionError: value.err };
     };
     const first = await status();
     const observed = outcome(first);
     if (observed !== "pending") return observed;
-    const epoch = await rpc.getEpochInfo({ commitment: "confirmed" }).send();
-    if (epoch.blockHeight <= BigInt(receipt.lastValidBlockHeight)) return "pending";
+    if (await confirmedHeight() <= lastValid) return first === null ? "unseen" : "pending";
     // The status view can lag the height. Recheck after verified expiry.
     const last = await status();
     return first == null && last == null ? "expired" : outcome(last);
+  }
+  async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
+    if (unsent.neverSent(receipt.signature)) return "expired";
+    const outcome = await inspectSend(receipt.signature as Signature, BigInt(receipt.lastValidBlockHeight));
+    if (typeof outcome === "object") return "failed";
+    return outcome === "unseen" ? "pending" : outcome;
   }
   async function listingSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome> {
     // It gave up before it was handed to the connection: it never left this wallet.
@@ -651,7 +731,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         const out: Array<RawAccount | null> = [];
         // Explicit bulk snapshots keep whole jobs together. An action can
         // also request a batch directly, e.g. the other button's preview.
-        const max = readPurpose.getStore() === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+        const max = readContext().purpose === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
         for (let start = 0; start < accounts.length; start += max) {
           const keys = accounts.slice(start, start + max);
           const { value } = await rpc
@@ -684,7 +764,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     getBalances: (accounts) =>
       network(async () => {
         // The proxy excludes dataSlice from the action reserve.
-        if (readPurpose.getStore() === "action")
+        if (readContext().purpose === "action")
           return (await chain.readRawAccounts(accounts)).map(row => row?.lamports ?? 0n);
         const out: bigint[] = [];
         for (let start = 0; start < accounts.length; start += MAX_MULTIPLE_ACCOUNTS) {

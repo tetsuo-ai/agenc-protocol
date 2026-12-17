@@ -270,6 +270,83 @@ describe("posting a request", () => {
     );
   });
 
+  it.each([1, 2, 3])("keeps the signed request step %i when its submit reply and status are lost", async step => {
+    let checking = false;
+    let armed = false;
+    let attempts = 0;
+    world = await startWorld({
+      chain: base => ({ ...base,
+        readAccountInfo: key => checking ? Promise.reject(new Error("fetch failed")) : base.readAccountInfo(key),
+        workOutcome: receipt => checking ? Promise.resolve("pending") : base.workOutcome!(receipt) }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        const dispatch = armed ? ++attempts : 0;
+        const result = await base.sendAndConfirm(tx, guard);
+        if (dispatch === step || (step === 1 && dispatch === 3)) {
+          checking = true;
+          throw new DOMException("Request timed out", "TimeoutError");
+        }
+        return result;
+      } }),
+    });
+    armed = true;
+    const posted = await approvedPost(world.wallet, { request: REQUEST, reward: { usdCents: 30 } });
+    expect(posted.statusText).toMatch(/awaiting confirmation/);
+    expect(posted.canRefund).toBe(false);
+    await expect(world.wallet.refundJob(posted.id, true)).rejects.toThrow(/previous transaction to confirm/);
+    await world.wallet.tick();
+    expect(attempts).toBe(step);
+    checking = false;
+    await world.wallet.tick();
+    if (step === 1) {
+      // Activation resumed after the first lost reply. It must keep its own receipt too.
+      expect((await world.wallet.getJob(posted.id, true)).statusText).toMatch(/awaiting confirmation/);
+      checking = false;
+      await world.wallet.tick();
+    }
+    expect((await world.wallet.getJob(posted.id, true)).status).toBe("waiting");
+    expect(attempts).toBe(3);
+  });
+
+  it("keeps a cancellation across a lost reply and restart until its signature can be checked", async () => {
+    let losing = false;
+    let task: string | null = null;
+    let stale: Awaited<ReturnType<Chain["readRawAccount"]>> = null;
+    let dispatches = 0;
+    let signature = "";
+    world = await startWorld({
+      chain: base => ({ ...base,
+        readRawAccount: key => losing && key === task ? Promise.resolve(stale) : base.readRawAccount(key),
+        workOutcome: receipt => losing ? Promise.reject(new Error("fetch failed")) : base.workOutcome!(receipt) }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (losing) dispatches++;
+        const result = await base.sendAndConfirm(tx, guard);
+        if (losing) {
+          signature = result.signature;
+          throw new DOMException("Request timed out", "TimeoutError");
+        }
+        return result;
+      } }),
+    });
+    const posted = await approvedPost(world.wallet, { request: REQUEST, reward: { usdCents: 30 } });
+    // Both the signature check and the independent task read must be inconclusive.
+    task = posted.task;
+    stale = await world.sandbox.chain.readRawAccount(task as Address);
+    losing = true;
+    await expect(world.wallet.refundJob(posted.id, true)).rejects.toThrow(/cancellation to confirm/);
+    await world.wallet.close();
+    world.wallet = await world.reopen();
+    await expect(world.wallet.refundJob(posted.id, true)).rejects.toThrow(/previous transaction to confirm/);
+    expect(await world.wallet.getJob(posted.id, true)).toMatchObject({
+      statusText: expect.stringMatching(/awaiting confirmation/), canRefund: false,
+    });
+    expect(dispatches).toBe(1);
+    losing = false;
+    expect((await world.wallet.refundJob(posted.id, true)).status).toBe("refunded");
+    const activity = (await world.wallet.listActivity()).filter(entry => entry.kind === "refunded");
+    expect(activity).toHaveLength(1);
+    expect(activity[0]?.signature).toBe(signature);
+  });
+
   it("cancels a request nobody took by the time it had to be delivered", async () => {
     world = await startWorld();
     const { wallet, sandbox } = world;

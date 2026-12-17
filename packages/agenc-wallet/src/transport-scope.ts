@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { CONFIRMATION_BUDGET_MS, currentApproval, REFUSAL_BUDGET_MS } from "./approved-send.js";
 import { allowsWirePriorityFee } from "./priority-fee.js";
 import { WalletError } from "./errors.js";
 import type { SellerDecision } from "./seller-decision.js";
@@ -108,14 +109,18 @@ export function abortableTransport<T>(signal: AbortSignal | undefined, work: () 
 }
 
 /** Bound one transport call. Its late continuations inherit the aborted signal. */
-export async function listingRequest<T>(work: () => Promise<T>, signed = false): Promise<T> {
+export async function listingRequest<T>(work: () => Promise<T>, kind?: "rpc" | "send"): Promise<T> {
   const context = scope.getStore();
   if (!context) return work();
   context.signal.throwIfAborted();
   const deadline = new AbortController();
   const signal = AbortSignal.any([context.signal, deadline.signal]);
+  // The normal per-request timeout must not cancel a requested wait or
+  // confirmation. Explicit adapter timeouts and parent cancellation still win.
+  const signed = kind === "send";
+  const extra = kind && currentApproval() ? REFUSAL_BUDGET_MS + (signed ? CONFIRMATION_BUDGET_MS : 0) : 0;
   const timer = setTimeout(() => deadline.abort(new DOMException("Listing transport timed out", "TimeoutError")),
-    context.timeoutMs ?? LISTING_TRANSPORT_TIMEOUT_MS);
+    context.timeoutMs ?? LISTING_TRANSPORT_TIMEOUT_MS + extra);
   try {
     return await scope.run({
       ...context, signal, ...(signed ? { startConfirmation: () => timer.refresh() } : {}),
@@ -180,7 +185,7 @@ export function scopedRpcTransport(base: RpcTransport): RpcTransport {
     // The SDK polls for confirmation after this RPC. Give that wait its own budget.
     if ((config.payload as { method?: string }).method === "sendTransaction") scope.getStore()?.startConfirmation?.();
     return response;
-  })) as RpcTransport;
+  }, "rpc")) as RpcTransport;
 }
 
 /**
@@ -226,7 +231,7 @@ export function scopedSendTransport(base: Transport): Transport {
     async getLatestBlockhash() {
       const context = scope.getStore();
       const check = context?.beforeSend;
-      if (context === undefined || check === undefined) return listingRequest(() => base.getLatestBlockhash());
+      if (context === undefined || check === undefined) return listingRequest(() => base.getLatestBlockhash(), "rpc");
       // The checks' own reads (simulations included) run without the checks, so they never start them again.
       const { beforeSend: _checks, ...reads } = context;
       for (let round = 1; ; round += 1) {
@@ -234,7 +239,7 @@ export function scopedSendTransport(base: Transport): Transport {
         await scope.run(reads, check);
         context.signal.throwIfAborted();
         const checkedAt = Date.now();
-        const latest = await listingRequest(() => base.getLatestBlockhash());
+        const latest = await listingRequest(() => base.getLatestBlockhash(), "rpc");
         if (Date.now() - checkedAt > CHECKS_FRESH_MS && round < CHECK_ROUNDS) continue;
         let checked = checkedBlockhashes.get(check);
         if (checked === undefined) checkedBlockhashes.set(check, checked = new Set());
@@ -243,11 +248,11 @@ export function scopedSendTransport(base: Transport): Transport {
       }
     },
     ...(base.getSignatureStatus && {
-      getSignatureStatus: (signature: string) => listingRequest(() => base.getSignatureStatus!(signature)),
+      getSignatureStatus: (signature: string) => listingRequest(() => base.getSignatureStatus!(signature), "rpc"),
     }),
     ...(base.resolveAddressLookupTables && {
       resolveAddressLookupTables: (addresses: Parameters<NonNullable<Transport["resolveAddressLookupTables"]>>[0]) =>
-        listingRequest(() => base.resolveAddressLookupTables!(addresses)),
+        listingRequest(() => base.resolveAddressLookupTables!(addresses), "rpc"),
     }),
     async sendAndConfirm(transaction, beforeSend) {
       if (!allowsWirePriorityFee(transaction))
@@ -287,7 +292,7 @@ export function scopedSendTransport(base: Transport): Transport {
         lastValidBlockHeight: transaction.lifetimeConstraint.lastValidBlockHeight.toString(),
         ...(context.operation && { operation: context.operation }),
       });
-      const result = await listingRequest(send, true);
+      const result = await listingRequest(send, "send");
       if (result.signature !== signature) throw new Error("Transport returned a different transaction signature");
       if (!context.operation) context.confirmed(signature);
       return result;

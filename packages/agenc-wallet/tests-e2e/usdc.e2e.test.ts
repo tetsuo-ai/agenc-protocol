@@ -1406,7 +1406,14 @@ it.skipIf(!programPath).each(["short", "logged", "unrelated", "unknown", "lost r
         expect(current.statusText).not.toMatch(/USDC balance|Nothing was spent/);
       }
       if (scenario === "logged") expect(current.statusText).toMatch(/Your main balance had too little USDC for the reward.*SOL fee/);
-      if (scenario === "unknown") expect(current.status).not.toBe("failed");
+      if (scenario === "logged" || scenario === "unrelated") {
+        expect(job.status).toBe("failed");
+        expect(job.statusText).toBe(current.statusText);
+      }
+      if (scenario === "unknown") {
+        expect(job.statusText).toMatch(/awaiting confirmation/);
+        expect(current.status).not.toBe("failed");
+      }
     }
   },
 );

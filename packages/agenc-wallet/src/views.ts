@@ -196,10 +196,10 @@ function statusText(
   usdPerSol: number | null,
 ): string {
   const amount = formatMoney(price);
-  if (job.postingSend?.step === "cancel") return "Waiting for cancellation to confirm. Market will check again.";
-  if (job.postingSend) return "Waiting for publication to confirm. Market will check again.";
+  if (job.postingSend?.step === "cancel") return "The cancellation is awaiting confirmation. Market will check again.";
+  if (job.postingSend) return "Publication is awaiting confirmation. Market will check again.";
   if (job.postingStopped && job.error) return job.error;
-  if (job.phase === "hiring" && job.signatures.hire) return "Checking the funding transaction. Market will check again.";
+  if (job.phase === "hiring" && job.signatures.hire) return "The funding transaction is awaiting confirmation. Market will check again.";
   if (job.phase === "hired") {
     if (job.refundBlockedLamports) return blockedRefundText(job, job.refundBlockedLamports);
     return job.error ?? "Funded. Publication is not confirmed yet.";
@@ -460,7 +460,7 @@ export function jobView(
     // delivery back with a request the provider can never read.
     canAskChanges: !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
     canRefund:
-      buying && (!job.terms?.contest || status === "needs_approval") &&
+      !job.postingSend && buying && (!job.terms?.contest || status === "needs_approval") &&
       (status === "needs_approval" ||
         refundQuote !== undefined ||
         // Turning down a delivery is a person's call, not an agent's.
