@@ -88,7 +88,7 @@ import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, browseOpenWork, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
-import { MAX_REVISION_ROUNDS, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
+import { MAX_REVISION_ROUNDS, disputeReceiptMatches, type DisputeEvidence, prepareReviewFiles, publishCheckedFiles, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
 import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
@@ -110,7 +110,7 @@ function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
 }
 import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
 import { exactAmount, formatMoney } from "./client/format.js";
-import { USDC, pendingCredit, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
+import { USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -195,6 +195,7 @@ import {
   TASK_JOB_SPEC_SPACE,
   sendApproval,
   sendCancel,
+  solText,
   sendChangesRequest,
   cancelShortfall,
   creatorRecordCost,
@@ -4839,26 +4840,26 @@ export class AgencWallet {
       payer,
       job.task as Address,
       this.#provider(job),
-      await this.#amountWords(),
     ));
     this.#recordRefund(job.id, signature, message);
   }
 
-  /**
-   * Whether the job's refund cannot be paid yet: the paying wallet's first
-   * cancel starts its marketplace record, and the wallet lacks that. The job
-   * then says how much to add, and the refund is tried again on later looks.
-   */
-  async #refundBlocked(job: JobRecord, payer: Address): Promise<boolean> {
+  /** Show the missing SOL until the payer can fund the cancellation. */
+  async #refundBlocked(job: JobRecord, payer: Address, provider: Address | null): Promise<boolean> {
     const quote = job.approvedCosts;
     const approvedRent = quote?.cancellationRent;
-    if (quote?.networkFees && approvedRent && (await creatorRecordCost(this.#chain, payer, undefined, !!job.mint) > BigInt(approvedRent) ||
+    const rent = await creatorRecordCost(this.#chain, payer, undefined, !!job.mint);
+    if (quote?.networkFees && approvedRent && (rent > BigInt(approvedRent) ||
         (!this.#chain.computeBudgetFor && jobNetworkFees(this.#chain) > BigInt(quote.networkFees)))) {
       const message = "Refund costs changed. Review the new cost before cancelling.";
       if (job.error !== message) this.#patchJob(job.id, entry => { entry.error = message; });
       return true;
     }
-    const missing = await cancelShortfall(this.#chain, payer, !!job.mint);
+    const fee = purchaseStepFee(this.#chain, quote);
+    // A supplier settlement reserves the entire approved step before dispatch.
+    const task = childForJob(this.#store.state, job) ? undefined : job.task as Address;
+    const missing = await withFeeLimit(fee, BASE_FEE_LAMPORTS, () =>
+      cancelShortfall(this.#chain, payer, !!job.mint, { rent, maximumFee: fee, task, provider }));
     const blocked = missing > 0n ? missing.toString() : undefined;
     if (blocked !== job.refundBlockedLamports) {
       this.#patchJob(job.id, (entry) => {
@@ -5113,8 +5114,8 @@ export class AgencWallet {
         // The shared poll only observes. Re-read the job and clock before spending.
         if (tracking) return this.#stepTrack(this.#jobRecord(job.id));
         const payer = await this.#payerSigner(job);
-        if (await this.#spendingJob.run(job.id, () => this.#refundBlocked(job, payer.address))) return;
-        const signature = await this.#settleChild(job, "cancel", () => sendCancel(this.#chain, payer, task, null));
+        if (await this.#spendingJob.run(job.id, () => this.#refundBlocked(job, payer.address, null))) return;
+        const signature = await this.#settleChild(job, "cancel", () => sendCancel(this.#chain, payer, task, null, job.approvedCosts?.cancellationRent));
         this.#recordRefund(
           job.id,
           signature,
@@ -5132,8 +5133,8 @@ export class AgencWallet {
       if (!observed && !waitingOnBuyer && clock > seen.deadline + NO_SHOW_GRACE_SECS) {
         if (tracking) return this.#stepTrack(this.#jobRecord(job.id));
         const payer = await this.#payerSigner(job);
-        if (await this.#spendingJob.run(job.id, () => this.#refundBlocked(job, payer.address))) return;
-        const signature = await this.#settleChild(job, "cancel", () => sendCancel(this.#chain, payer, task, provider));
+        if (await this.#spendingJob.run(job.id, () => this.#refundBlocked(job, payer.address, provider))) return;
+        const signature = await this.#settleChild(job, "cancel", () => sendCancel(this.#chain, payer, task, provider, job.approvedCosts?.cancellationRent));
         this.#recordRefund(
           job.id,
           signature,
@@ -7290,8 +7291,10 @@ export class AgencWallet {
       const { feeLamports, rentLamports, bondLamports, round, ...anchor } = entry;
       const notice = deliveryNotice(entry);
       const role = anchor.action === "dispute" ? "worker" : "buyer";
-      const envelope = anchor.action === "approve" ? null : await reviewRead(readReviewEnvelope(hash => this.#services.fetchFile(hash), task, anchor.hash, role));
-      const external = anchor.evidenceUri?.startsWith("https://") && this.#services.fetchReviewEvidence
+      // A read before upload can cache a missing file at the public store.
+      const staged = anchor.action === "dispute" && this.#store.state.reviewIntents?.[jobId]?.disputeHash === anchor.hash;
+      const envelope = anchor.action === "approve" || staged ? null : await reviewRead(readReviewEnvelope(hash => this.#services.fetchFile(hash), task, anchor.hash, role));
+      const external = !staged && anchor.evidenceUri?.startsWith("https://") && this.#services.fetchReviewEvidence
         ? await reviewRead(this.#services.fetchReviewEvidence(anchor.evidenceUri, anchor.hash)) : null;
       const deadline = anchor.action === "change"
         ? anchor.deadline ?? (revision && round === revision.round ? revision.due : saved?.revisionDeadlines?.[anchor.hash] ?? null)
@@ -7318,6 +7321,7 @@ export class AgencWallet {
     return { entries, ...(history?.continuation && { continuation: history.continuation }),
       ...(intent && { publication: { ...(intent.intendedDelivery && { intendedDelivery: intent.intendedDelivery }),
         action: intent.action as ReviewAction | "approve",
+        ...(intent.confirmed && intent.disputeHash && { evidencePending: true as const }),
         hashes: intent.hashes, published: intent.published ?? [], confirmed: intent.confirmed, ...(intent.receipt && { signature: intent.receipt.signature }),
         ...(notSent && { notSent: true as const }), ...(again && { review: again }) } }),
       historyIncomplete: history?.missing === true, historyAvailable: history?.complete === true, termsAvailable: terms !== null,
@@ -7454,10 +7458,20 @@ export class AgencWallet {
       await reconcileChildSettlement(this.#store, this.#chain, job, this.#now());
       await this.#reconcileReview(jobId);
       const prior = this.#store.state.reviewIntents?.[jobId];
-      if (prior?.confirmed && prior.quoteId === quote.id) throw new WalletError("NOT_ALLOWED", "This decision is already confirmed.");
+      if (prior?.confirmed && (prior.disputeHash || prior.quoteId === quote.id))
+        throw new WalletError("NOT_ALLOWED", "This decision is already confirmed.");
       await this.#chain.assertSigningRevision?.();
       const balance = await this.#spendingJob.run(job.id, () => this.#chain.getBalance(payer.address));
+      const tokenDispute = action === "dispute" && quote.bond.mint === USDC;
+      if (tokenDispute) {
+        // Check the worker's own account before preparing evidence. The send
+        // checks the live bond, rent and balances again against this quote.
+        const account = await this.#chain.readRawAccount(await ata(payer.address));
+        requireUsdc(readToken(account, payer.address), BigInt(quote.bond.units!), "bond");
+      }
       if (balance < cost) {
+        if (tokenDispute) throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
+          `Add ${solText(cost - balance)} to the worker for dispute rent and fees.`);
         const words = await this.#amountWords();
         throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY", `This decision needs ${words.cost(cost)}. Add at least ${words.add(cost - balance)}.`);
       }
@@ -7466,6 +7480,8 @@ export class AgencWallet {
       // takes the fee. Say so before signing anything.
       const floor = await this.#floor();
       if (balance > cost && balance - cost < floor) {
+        if (tokenDispute) throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
+          `Add ${solText(cost + floor - balance)} to the worker for dispute rent, fees and the minimum balance.`);
         const words = await this.#amountWords();
         throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
           `This decision needs ${words.cost(cost)}, and the wallet must keep ${words.cost(floor)} after it. Add at least ${words.add(cost + floor - balance)}.`);
@@ -7505,6 +7521,7 @@ export class AgencWallet {
             createdAt: prior?.quoteId === quote.id || resend ? prior!.createdAt : this.#now(),
             hashes: prior && !prior.confirmed ? prior.hashes : [], published: prior && !prior.confirmed ? prior.published ?? [] : [],
             ...(prior && !prior.confirmed && prior.unread?.length ? { unread: prior.unread } : {}),
+            ...(resend?.disputeHash && { disputeHash: resend.disputeHash }),
             ...(resend?.review && { review: resend.review }) };
         });
         await inTransportScope({
@@ -7541,7 +7558,7 @@ export class AgencWallet {
             if (intent.receipt?.signature === signature) intent.confirmed = true;
           }),
         }, () => this.#spendingJob.run(job.id, () => work(payer)));
-        await this.#reconcileReview(jobId);
+        await this.#finishReview(jobId);
       } finally {
         this.#reviewSending.delete(jobId);
       }
@@ -7551,11 +7568,17 @@ export class AgencWallet {
   #reviewError(jobId: string, quoteId: string, action: ReviewAction | "approve", cause: unknown) {
     const intent = this.#store.state.reviewIntents?.[jobId];
     if (!intent || intent.quoteId !== quoteId || intent.action !== action) return cause;
+    if (intent.confirmed && intent.disputeHash)
+      return new WalletError("NETWORK", "Your dispute was filed. The evidence upload is pending. The wallet will retry the upload.", { cause });
     const verified = intent.published?.length && intent.published.every(hash => !intent.unread?.includes(hash));
     const evidence = verified ? "The verified evidence is public. Its fingerprints are in the job record."
       : intent.hashes.length ? "Evidence may already be public. Its fingerprints are in the job record." : "";
     if (action !== "dispute" && assertionFailed(cause)) {
       return new WalletError("NOT_ALLOWED", ["The delivery changed. Review the current delivery before deciding again. A network fee may apply.", evidence].filter(Boolean).join(" "), { cause });
+    }
+    if (action === "dispute" && !intent.confirmed && intent.receipt) {
+      return new WalletError("NETWORK",
+        ["The dispute is awaiting confirmation. Check the review transaction in the job record before retrying.", evidence].filter(Boolean).join(" "), { cause });
     }
     if (action === "dispute" && !intent.confirmed && cause instanceof AgencError && this.#reviewJob(jobId).mint === USDC) {
       const short = failedTokenPayment(cause) === "bond";
@@ -7607,7 +7630,14 @@ export class AgencWallet {
     const initial = this.#reviewJob(jobId);
     if (!initial.task || !input) throw new WalletError("BAD_REQUEST", "Choose a delivery to review.");
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
-    await this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner"));
+    try {
+      await this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner"));
+    } catch (error) {
+      const intent = this.#store.state.reviewIntents?.[jobId];
+      // Refresh spent balances even if the public store is down.
+      if (intent?.confirmed && intent.disputeHash) await this.#afterReview(jobId, initial.task, "dispute");
+      throw error;
+    }
     await this.#afterReview(jobId, initial.task, review.action);
     return this.getJob(jobId, true);
   }
@@ -7628,7 +7658,9 @@ export class AgencWallet {
         const submission = await readSubmission(this.#chain, task, provider);
         if (!submission) throw this.#reviewRequired(true);
         const parent = review.action === "dispute" ? Buffer.from(submission.account.rejectionHash).toString("hex") : job.changes.at(-1)?.hashHex ?? null;
-        const reason = await this.#publishDecision(job, payer, review, parent);
+        const reason = review.action === "dispute"
+          ? await this.#stageDispute(job, payer, review, parent)
+          : await this.#publishDecision(job, payer, review, parent);
         switch (review.action) {
           case "change": {
             const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote);
@@ -7656,7 +7688,7 @@ export class AgencWallet {
           case "dispute": {
             const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
               quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined,
-              job.mint ? BigInt(quote.bond.units ?? quote.bond.lamports) : undefined);
+              quote.bond.mint ? BigInt(quote.bond.units ?? quote.bond.lamports) : undefined);
             this.#workerRecords.delete(provider);
             // rt14-a bug 3: name the person's own agent and what left it, the bond with its deposit.
             this.#store.update(state => {
@@ -7693,26 +7725,97 @@ export class AgencWallet {
     return null;
   }
 
-  async #publishDecision(job: JobRecord, payer: KeyPairSigner, review: ReviewConfirmation, parentHash: string | null) {
-    const post = this.#services.postChangeRequest;
-    if (!post) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
+  #evidenceProgress(jobId: string) {
     const publishing = (hash: string, verified = false) => this.#store.update(state => {
-      const intent = state.reviewIntents![job.id]!;
+      const intent = state.reviewIntents![jobId]!;
       if (!intent.hashes.includes(hash)) intent.hashes.push(hash);
       if (verified && !intent.published?.includes(hash)) (intent.published ??= []).push(hash);
     });
     // One time budget for every read-back of this decision; evidence the store confirmed without a read is marked.
     const options = {
       log: this.#log, budget: newReadBackBudget(),
-      trusted: [...(this.#store.state.reviewIntents![job.id]!.published ?? [])],
+      trusted: [...(this.#store.state.reviewIntents![jobId]!.published ?? [])],
       published: (hash: string, readBack: boolean) => this.#store.update(state => {
-        const intent = state.reviewIntents![job.id]!;
+        const intent = state.reviewIntents![jobId]!;
         const unread = (intent.unread ?? []).filter(entry => entry !== hash);
         intent.unread = readBack ? unread : [...unread, hash];
       }),
     };
+    return { publishing, options };
+  }
+
+  /** Prepare the exact commitment locally. No upload or public read of a new file. */
+  async #stageDispute(job: JobRecord, payer: KeyPairSigner, review: ReviewConfirmation, parentHash: string | null) {
+    if (!this.#services.postChangeRequest || !this.#services.resultUploader(payer))
+      throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
+    const intent = this.#store.state.reviewIntents![job.id]!;
+    const journal = await ExchangeJournal.open(this.#config.dataDir, payer);
+    const key = "dispute/" + job.id + "/";
+    const prior = intent.disputeHash ? journal.read<DisputeEvidence>(key + intent.disputeHash) : undefined;
+    const { attachments, uploads } = await prepareReviewFiles(this.#services, review, intent.published, prior?.uploads);
+    const envelope = taskThread.assertTaskThreadEnvelope({
+      v: 1, taskPda: job.task, parentHash, role: "worker", body: review.note, attachments,
+      ts: Math.floor(intent.createdAt / 1000),
+    });
+    const { bytes: hash, hex } = await taskThread.envelopeHash(envelope);
+    journal.write(key + hex, { envelope, uploads } satisfies DisputeEvidence);
+    this.#store.update(state => {
+      const current = state.reviewIntents![job.id]!;
+      current.disputeHash = hex;
+      current.review = { note: review.note, attachments };
+    });
+    await this.#checkReview(job, review, "dispute");
+    return { hash, hex, uri: (this.#services.fileLinkPrefix ?? "agenc://artifact/sha256/") + hex };
+  }
+
+  /** The payer lock serializes the original confirmation and recovery after a lost reply. */
+  async #finishReview(jobId: string) {
+    try {
+      await this.#reconcileReview(jobId);
+    } finally {
+      // The filing may be confirmed even while its final debit is unavailable.
+      const intent = this.#store.state.reviewIntents?.[jobId];
+      if (intent?.action === "dispute" && intent.confirmed && intent.receipt && intent.disputeHash)
+        await this.#publishFiledDispute(jobId, intent);
+    }
+  }
+
+  async #publishFiledDispute(jobId: string, intent: ReviewIntent) {
+    const post = this.#services.postChangeRequest;
+    const hash = intent.disputeHash!;
+    const uri = (this.#services.fileLinkPrefix ?? "agenc://artifact/sha256/") + hash;
+    if (!post || !intent.agentId || this.#store.state.businessRecovery?.requiresConsent ||
+        !disputeReceiptMatches(intent.receipt!, intent.payer as Address, hash, uri))
+      throw new WalletError("NOT_AVAILABLE", "The dispute receipt or evidence store is unavailable.");
+    const payer = await this.#signer(this.#agentRecord(intent.agentId).keyId);
+    if (payer.address !== intent.payer) throw new WalletError("NOT_ALLOWED", "The dispute payer changed.");
+    const journal = await ExchangeJournal.open(this.#config.dataDir, payer);
+    const saved = journal.read<DisputeEvidence>("dispute/" + jobId + "/" + hash);
+    if (!saved || saved.envelope.role !== "worker" || jobId !== "earn_" + intent.agentId + "_" + saved.envelope.taskPda ||
+        (await taskThread.envelopeHash(saved.envelope)).hex !== hash ||
+        saved.uploads.some(file => !saved.envelope.attachments.some(link => link.hash === file.hash)))
+      throw new WalletError("NOT_AVAILABLE", "The saved evidence could not be verified.");
+    const { publishing, options } = this.#evidenceProgress(jobId);
+    await publishCheckedFiles(this.#services, payer, saved.uploads, publishing, options);
+    publishing(hash);
+    await post.call(this.#services, saved.envelope, payer, options);
+    this.#store.update(state => {
+      const current = state.reviewIntents![jobId]!;
+      if (!current.published?.includes(hash)) (current.published ??= []).push(hash);
+      delete current.disputeHash;
+      if (current.reconciled) delete current.receiptRetry;
+      const work = (state.workRecords ??= {})[jobId] ??= {};
+      work.updatedAt = Math.max(this.#now(), (work.updatedAt ?? 0) + 1);
+    });
+    this.#emit({ type: "job", jobId });
+  }
+
+  async #publishDecision(job: JobRecord, payer: KeyPairSigner, review: ReviewConfirmation, parentHash: string | null) {
+    const post = this.#services.postChangeRequest;
+    if (!post) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
+    const { publishing, options } = this.#evidenceProgress(job.id);
     const envelope: taskThread.TaskThreadEnvelope = {
-      v: 1, taskPda: job.task!, parentHash, role: review.action === "dispute" ? "worker" : "buyer",
+      v: 1, taskPda: job.task!, parentHash, role: "buyer",
       body: review.note, attachments: await publishReviewFiles(this.#services, payer, review, publishing, options),
       ts: Math.floor(this.#store.state.reviewIntents![job.id]!.createdAt / 1000),
     };
@@ -7820,7 +7923,6 @@ export class AgencWallet {
           payer,
           task,
           this.#provider(job),
-          await this.#amountWords(),
         ));
         this.#recordRefund(jobId, signature, null);
       } catch (error) {
@@ -10851,10 +10953,10 @@ export class AgencWallet {
       reviews.push(this.#lock(`job:${id}`, () => this.#lock(payer, async () => {
         const current = this.#store.state.reviewIntents?.[id];
         if (!current || current.receipt?.signature !== intent.receipt?.signature || !this.#reviewDue(current)) return;
-        // Keep the reservation. Retry a pending status or missing debit after 1, 2, 4 ... minutes, up to an hour.
-        await this.#reconcileReview(id).catch(() => this.#store.update(state => {
+        // Retry only status, debit or confirmed evidence after 1, 2, 4 ... minutes, up to an hour.
+        await this.#finishReview(id).catch(() => this.#store.update(state => {
           const entry = state.reviewIntents?.[id];
-          if (!entry?.receipt || entry.receipt.signature !== intent.receipt?.signature || entry.reconciled) return;
+          if (!entry?.receipt || entry.receipt.signature !== intent.receipt?.signature || (entry.reconciled && !entry.disputeHash)) return;
           const tries = (entry.receiptRetry?.tries ?? 0) + 1;
           const at = this.#now();
           entry.receiptRetry = { tries, at, nextAt: at + Math.min(60, 2 ** Math.min(tries - 1, 6)) * 60_000 };
@@ -11291,7 +11393,7 @@ export class AgencWallet {
 
   /** Receipt history gets a targeted pass when due, even after the job is pruned. Explicit reviews can check sooner. */
   #reviewDue(intent: ReviewIntent): boolean {
-    if (!intent.receipt || intent.reconciled || this.#polls.backingOff() || this.#chain.rpcPaused) return false;
+    if (!intent.receipt || (intent.reconciled && !intent.disputeHash) || this.#polls.backingOff() || this.#chain.rpcPaused) return false;
     const retry = intent.receiptRetry;
     return !retry || this.#now() < retry.at || this.#now() >= retry.nextAt;
   }

@@ -12,7 +12,8 @@ import type {
   JobView,
   Money,
 } from "./client/types.js";
-import { SOL_AMOUNT_WORDS, type AmountWords } from "./market.js";
+import { SOL_AMOUNT_WORDS, solText, type AmountWords } from "./market.js";
+import { usdcText } from "./token.js";
 import { lamportsToCents } from "./pricing.js";
 import type { ActivityRecord, ApprovalRecord, JobRecord } from "./store.js";
 
@@ -108,7 +109,7 @@ function workingTurnDownText(job: JobRecord, now: number, usdPerSol: number | nu
         : "The buyer turned this down and nobody disputed it in time, so the price goes back to the buyer.";
     }
     if (turnDown.disputeOpen) {
-      const bond = formatMoney(money(turnDown.bondLamports, usdPerSol, job.mint));
+      const bond = job.mint === USDC_MINT ? usdcText(BigInt(turnDown.bondLamports)) : formatMoney(money(turnDown.bondLamports, usdPerSol, job.mint));
       return `The buyer turned this down. You can dispute that for a bond of ${bond}. The time to dispute it ends ${formatWait(turnDown.disputeUntil * 1000, now)}. If you do not dispute it, the price goes back to the buyer.`;
     }
     return "The buyer turned this down and nobody disputed it in time, so the price goes back to the buyer.";
@@ -182,9 +183,9 @@ function turnDownView(job: JobRecord, usdPerSol: number | null): NonNullable<Job
 }
 
 /** A refund that is due but cannot be paid yet: what to add. */
-function blockedRefundText(job: JobRecord, blocked: string, usdPerSol: number | null): string {
-  const what = job.kind === "request" ? "reward" : "price";
-  return `This job is due for its refund, which needs ${amountWords(usdPerSol).add(BigInt(blocked))} more: a first cancel starts your marketplace record. Add it and the ${what} comes back.`;
+function blockedRefundText(job: JobRecord, blocked: string): string {
+  const payer = job.payer === "agent" ? "the paying agent" : "your main balance";
+  return `Add ${solText(BigInt(blocked))} to ${payer} for the refund fee and any record rent.`;
 }
 
 function statusText(
@@ -203,9 +204,9 @@ function statusText(
   if (
     job.role === "buying" &&
     !job.terms?.contest && job.refundBlockedLamports !== undefined &&
-    (status === "waiting" || status === "working")
+    (status === "waiting" || status === "working" || status === "changes_requested")
   ) {
-    return blockedRefundText(job, job.refundBlockedLamports, usdPerSol);
+    return blockedRefundText(job, job.refundBlockedLamports);
   }
   if (job.terms?.contest && status === "delivered") return job.contestReleaseOpen
     ? "The selection window has closed. Remaining submitters can collect their shares."

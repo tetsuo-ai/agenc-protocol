@@ -216,12 +216,12 @@ describe("a turned-down job, for the provider", () => {
       refundBlockedLamports: "1000000",
     });
     expect(jobView(waiting, context).statusText).toBe(
-      "This job is due for its refund, which needs $0.10 more: a first cancel starts your marketplace record. Add it and the price comes back.",
+      "Add 0.001 SOL to the paying agent for the refund fee and any record rent.",
     );
-    // What to add is rounded up, never down; without a rate it is exact SOL.
+    // Keep even a single missing lamport, with or without a price.
     const { turnDown: _other, ...odd } = hire({ chainStatus: "open", refundBlockedLamports: "1000001" });
-    expect(jobView(odd, context).statusText).toMatch(/needs \$0\.11 more:/);
-    expect(jobView(waiting, { ...context, usdPerSol: null }).statusText).toMatch(/needs 0\.001 SOL more:/);
+    expect(jobView(odd, context).statusText).toMatch(/Add 0\.001000001 SOL/);
+    expect(jobView(waiting, { ...context, usdPerSol: null }).statusText).toMatch(/Add 0\.001 SOL/);
   });
 
   it("offers no dispute when the marketplace suspended the provider's agent", () => {

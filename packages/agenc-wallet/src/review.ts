@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import type { Address, KeyPairSigner } from "@solana/kit";
-import { facade, findClaimPda, findTaskValidationConfigPda, getTaskClaimDecoder,
+import { getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type KeyPairSigner } from "@solana/kit";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, getDisputeRejectionDiscriminatorBytes, getDisputeRejectionInstructionDataDecoder,
+  facade, findClaimPda, findTaskValidationConfigPda, getTaskClaimDecoder,
   getTaskClaimDiscriminatorBytes, getTaskValidationConfigDecoder, getTaskValidationConfigDiscriminatorBytes,
   SubmissionStatus, TaskType, ValidationMode, TaskStatus, taskThread, values } from "@tetsuo-ai/marketplace-sdk";
+import type { PendingListingSend } from "./transport-scope.js";
 import type { Chain } from "./chain.js";
 import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES } from "./client/delivery-files.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewQuote } from "./client/reviews.js";
@@ -35,7 +37,16 @@ export function reviewAttachments(input: unknown, task: string): ReviewAttachmen
   }
 }
 
-export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation, publishing: (hash: string, verified?: boolean) => void, options: PublishOptions & { trusted?: readonly string[] } = {}) {
+interface ReviewFile { hash: string; base64: string }
+export interface DisputeEvidence {
+  envelope: taskThread.TaskThreadEnvelope;
+  uploads: ReviewFile[];
+}
+
+/** Resolve every reference and check every byte before a dispute can be filed. */
+export async function prepareReviewFiles(services: MarketServices, review: ReviewConfirmation,
+  trusted: readonly string[] = [], saved: readonly ReviewFile[] = []) {
+  const uploads: ReviewFile[] = [];
   const attachments = [...review.attachments];
   const files = review.files ?? [];
   if (!Array.isArray(files) || files.length + attachments.length > 8) throw new WalletError("BAD_REQUEST", "Attach up to eight files.");
@@ -58,14 +69,17 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
     if (!deliveryFileType(name)) throw new WalletError("BAD_REQUEST", "That file name or type is unsupported.");
     // A file this wallet recorded as published for this decision needs no read of its public address: the record
     // was written after the upload, and a read can only meet a cached 404 (0.1.30).
-    if (options.trusted?.includes(file.hash)) {
+    if (trusted.includes(file.hash)) {
       names.push(name);
       continue;
     }
-    const bytes = await services.fetchFile(file.hash);
+    // An unsent dispute can be reopened with its locally staged files.
+    const local = saved.find(entry => entry.hash === file.hash);
+    const bytes = local ? Buffer.from(local.base64, "base64") : await services.fetchFile(file.hash);
     if (!bytes || createHash("sha256").update(bytes).digest("hex") !== file.hash || deliveryFileProblem(name, bytes)) {
       throw new WalletError("BAD_REQUEST", "The referenced input file could not be verified.");
     }
+    if (local) uploads.push(local);
     names.push(name);
     total += bytes.length;
   }
@@ -74,13 +88,44 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
   for (const file of checked) {
     if (!services.fileLinkPrefix) throw new WalletError("NOT_AVAILABLE", "File storage is unavailable.");
     const hash = createHash("sha256").update(file.bytes).digest("hex");
-    publishing(hash);
-    // Upload first: a read of the public address before it can leave a cached 404 at the store.
-    await publishReviewBytes(services, signer, file.bytes, options);
-    publishing(hash, true);
+    uploads.push({ hash, base64: file.bytes.toString("base64") });
     attachments.push({ uri: services.fileLinkPrefix + hash + "#" + encodeURIComponent(file.name), hash });
   }
+  return { attachments, uploads };
+}
+
+export async function publishCheckedFiles(services: MarketServices, signer: KeyPairSigner, uploads: readonly ReviewFile[],
+  publishing: (hash: string, verified?: boolean) => void, options: PublishOptions & { trusted?: readonly string[] }) {
+  for (const { hash, base64 } of uploads) {
+    if (options.trusted?.includes(hash)) continue;
+    const bytes = Buffer.from(base64, "base64");
+    if (createHash("sha256").update(bytes).digest("hex") !== hash)
+      throw new WalletError("BAD_REQUEST", "The saved file changed.");
+    publishing(hash);
+    await publishReviewBytes(services, signer, bytes, options);
+    publishing(hash, true);
+  }
+}
+
+export async function publishReviewFiles(services: MarketServices, signer: KeyPairSigner, review: ReviewConfirmation,
+  publishing: (hash: string, verified?: boolean) => void, options: PublishOptions & { trusted?: readonly string[] } = {}) {
+  const { attachments, uploads } = await prepareReviewFiles(services, review, options.trusted);
+  await publishCheckedFiles(services, signer, uploads, publishing, options);
   return attachments;
+}
+
+/** Recovery may publish only the evidence committed by this payer's original transaction. */
+export function disputeReceiptMatches(receipt: PendingListingSend, payer: Address, hash: string, uri: string) {
+  if (!receipt.signedTransaction) return false;
+  const tx = getTransactionDecoder().decode(Buffer.from(receipt.signedTransaction, "base64"));
+  const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+  if (!("instructions" in message) || getSignatureFromTransaction(tx) !== receipt.signature || message.staticAccounts[0] !== payer) return false;
+  return message.instructions.some(ix => {
+    if (message.staticAccounts[ix.programAddressIndex] !== AGENC_COORDINATION_PROGRAM_ADDRESS ||
+        !ix.data || !getDisputeRejectionDiscriminatorBytes().every((byte, i) => byte === ix.data?.[i])) return false;
+    const data = getDisputeRejectionInstructionDataDecoder().decode(ix.data);
+    return Buffer.from(data.evidenceHash).toString("hex") === hash && data.evidenceUri === uri;
+  });
 }
 
 export function reviewChargeCents(cost: bigint, usdPerSol: number): number {

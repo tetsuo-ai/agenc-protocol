@@ -503,7 +503,9 @@ export interface WalletState extends ChildHireState {
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
     quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; /** Published, but only confirmed by the store, not read back (0.1.30). */ unread?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;
-    /** Background receipt checks back off across restarts. A new review replaces this intent. */
+    /** The commitment to local evidence that still needs a confirmed filing or an upload. */
+    disputeHash?: string;
+    /** Background receipt and publication checks back off across restarts. */
     receiptRetry?: { tries: number; at: number; nextAt: number };
     /** The note and files of the decision, saved when its evidence is ready to publish, so one that was not sent can go again as it was. */
     review?: { note: string; attachments: import("./client/reviews.js").ReviewAttachment[] };

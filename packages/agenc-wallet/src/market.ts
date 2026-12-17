@@ -14,7 +14,7 @@ import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 import { claimGeneration, decisionAssertions, hireCostAssertions, laterRentWithinApproval, readHireRent, recordCostGuards, type BoundDelivery } from "./money-assertions.js";
 import { reviewMemo } from "./review-memo.js";
 import { withListingOperation } from "./transport-scope.js";
-import { address, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionSigner } from "@solana/kit";
+import { address, createNoopSigner, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgentStatus,
@@ -539,16 +539,29 @@ async function jobDeposits(
     total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
 }
 
-/**
- * Lamports `payer` still lacks to pay for its first cancel's record on top of
- * fee headroom, or 0 when it can cancel (or has its record already).
- */
-export async function cancelShortfall(chain: Chain, payer: Address, token = false): Promise<bigint> {
-  const cost = await creatorRecordCost(chain, payer, undefined, token);
-  if (cost === 0n) return 0n;
-  const needed = cost + FEE_HEADROOM_LAMPORTS;
+/** A cancel pays one transaction fee before it can return any escrow. */
+export async function cancelShortfall(
+  chain: Chain, payer: Address, token = false,
+  costs?: { rent: bigint; maximumFee: bigint; task: Address | undefined; provider: Address | null },
+): Promise<bigint> {
+  const rent = costs?.rent ?? await creatorRecordCost(chain, payer, undefined, token);
+  const maximumFee = costs?.maximumFee ?? chain.transferFeeLamports;
   const balance = await chain.getBalance(payer);
-  return balance >= needed ? 0n : needed - balance;
+  if (balance >= rent + maximumFee) return 0n;
+  // A low balance can prevent simulation itself. In that case keep the approved
+  // ceiling. Otherwise price the same instruction, including the worker accounts.
+  let fee = maximumFee;
+  if (costs?.task && chain.quoteFee && maximumFee > BASE_FEE_LAMPORTS) {
+    const { instruction } = await cancelInstruction(chain, createNoopSigner(payer), costs.task, costs.provider);
+    try {
+      fee = await chain.quoteFee(payer, [instruction]);
+    } catch (error) {
+      if (!(error instanceof WalletError && (error.code === "NOT_AVAILABLE" || error.code === "PRICE_CHANGED"))) throw error;
+    }
+    if (fee < BASE_FEE_LAMPORTS || fee > maximumFee)
+      throw new WalletError("PRICE_CHANGED", "The refund fee changed. Review the cost again.");
+  }
+  return balance < rent + fee ? rent + fee - balance : 0n;
 }
 
 /**
@@ -1553,7 +1566,7 @@ export async function sendDisputeTurnDown(
   if (balance < needed) {
     throw new WalletError(
       "NOT_ENOUGH_MONEY",
-      mint ? "Add a little SOL to the worker balance for fees and rent." : `Disputing this turn-down needs ${words.cost(needed)}: the bond of ${words.cost(turnDown.bondLamports)}, a deposit of ${words.cost(bondRent)} that comes back, and network fees. Add at least ${words.add(needed - balance)} and try again.`,
+      mint ? `Add ${solText(needed - balance)} to the worker for dispute rent and fees.` : `Disputing this turn-down needs ${words.cost(needed)}. That covers the ${words.cost(turnDown.bondLamports)} bond, the ${words.cost(bondRent)} refundable deposit and fees. Add at least ${words.add(needed - balance)} and try again.`,
     );
   }
   const client = chain.clientFor(provider);
@@ -1645,19 +1658,24 @@ export async function sendCancel(
   buyer: KeyPairSigner,
   task: Address,
   providerAgent: Address | null,
-  words: AmountWords = SOL_AMOUNT_WORDS,
+  approvedRent?: string,
 ): Promise<string> {
   await chain.assertSigningRevision?.();
+  const { instruction, token } = await cancelInstruction(chain, buyer, task, providerAgent);
+  // Both currencies pay record rent in SOL. Recheck rent and balance after
+  // quoting the fee, and bind that fee to the signed transaction.
+  const result = await tokenSend(chain, buyer, [instruction], async () => {
+    const rent = await creatorRecordCost(chain, buyer.address, undefined, token);
+    if (approvedRent !== undefined && rent > BigInt(approvedRent))
+      throw new WalletError("PRICE_CHANGED", "Refund costs changed. Review the new cost before cancelling.");
+    return [rent];
+  });
+  return result.signature;
+}
+
+async function cancelInstruction(chain: Chain, buyer: TransactionSigner, task: Address, providerAgent: Address | null) {
   const account = await readTask(chain, task);
   if (account === null) throw new WalletError("NOT_FOUND", "That job no longer exists.");
-  if (!taskMint(account)) await requireBalanceFor(
-    chain,
-    buyer.address,
-    await creatorRecordCost(chain, buyer.address),
-    "Cancelling this job",
-    words,
-  );
-  const client = chain.clientFor(buyer);
   if (Number(account.status) === TaskStatus.Open && account.currentWorkers === 0) {
     const token = taskMint(account) && await tokenCancel(task,buyer.address);
     const input = {
@@ -1666,9 +1684,8 @@ export async function sendCancel(
       authority: buyer,
       workerBondAuthority: buyer.address,
     };
-    const result = token ? await tokenSend(chain, buyer, [prefix(await facade.cancelTask(input),token.remaining,16)],
-      async () => [await creatorRecordCost(chain,buyer.address,undefined,true)]) : await client.cancelTask(input);
-    return result.signature;
+    const ix = await facade.cancelTask(input);
+    return { instruction: token ? prefix(ix, token.remaining, 16) : ix, token: !!token };
   }
   if (Number(account.status) === TaskStatus.InProgress && account.completions === 0) {
     const agent = providerAgent === null ? null : await readAgent(chain, providerAgent);
@@ -1687,9 +1704,8 @@ export async function sendCancel(
       workerAccounts: [{ claim, workerAgent: worker, workerAuthority: agent.authority }],
       treasury: config.treasury,
     };
-    const result = token ? await tokenSend(chain, buyer, [prefix(await facade.cancelTask(input),token.remaining,16)],
-      async () => [await creatorRecordCost(chain,buyer.address,undefined,true)]) : await client.cancelTask(input);
-    return result.signature;
+    const ix = await facade.cancelTask(input);
+    return { instruction: token ? prefix(ix, token.remaining, 16) : ix, token: !!token };
   }
   throw new WalletError("NOT_ALLOWED", "This job can no longer be cancelled.");
 }

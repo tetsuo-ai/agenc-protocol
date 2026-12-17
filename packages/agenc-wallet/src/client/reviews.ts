@@ -59,13 +59,15 @@ export interface ReviewEntry {
   note: string | null;
   attachments: ReviewAttachment[];
 }
-/** The person's last decision on a job that has not landed: its evidence fingerprints and where its send stands. */
+/** The last decision, its transaction status and evidence publication progress. */
 export interface ReviewPublication {
   intendedDelivery?: ReviewedDelivery;
   hashes: string[];
   published?: string[];
   signature?: string;
   confirmed: boolean;
+  /** A confirmed dispute whose files or note still need to reach the evidence store. */
+  evidencePending?: true;
   /** The decision. Absent from wallets before 0.1.22 round 6. */
   action?: ReviewAction | "approve";
   /**

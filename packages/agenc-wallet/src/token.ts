@@ -199,7 +199,13 @@ export function rentReader(chain: Chain): facade.ReadAccountSnapshot {
   return async key => allocationAccount(chain, key, await chain.readRawAccount(key));
 }
 
+export function usdcText(units: bigint): string {
+  return `${units / 1_000_000n}.${String(units % 1_000_000n).padStart(6, "0")} USDC`;
+}
+
 export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond", payer?: string) {
+  if (purpose === "bond" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
+    `The bond needs ${usdcText(due)}. Add ${usdcText(due - balance)} to the worker. Fees and rent use SOL.`);
   if (purpose === "reward" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
     `Not enough USDC for the reward. Add ${money(due - balance, USDC).display}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
   if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
