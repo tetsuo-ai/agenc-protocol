@@ -59,7 +59,7 @@ export class SimulationPreviews {
       const now = Date.now();
       if (old && now >= old.at && (kind === "open" || now - old.at < HELD_PREVIEW_MS))
         return structuredClone(await old.result);
-      if (this.chain.savingReserve) return null;
+      if (kind === "open" && this.chain.savingReserve) return null;
       const drop = () => {
         if (this.#display.get(key)?.result === result) this.#display.delete(key);
       };

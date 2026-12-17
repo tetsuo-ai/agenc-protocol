@@ -1038,6 +1038,7 @@ export class AgencWallet {
   readonly #reviewSending = new Set<string>();
   readonly #workQuotes = new Map<string, WorkQuoteEntry>();
   readonly #closedWorkQuotes = new Map<string, string>();
+  readonly #watchedResults = new Map<string, { task: string; claimedAt: string; hashes: Set<string> }>();
   #workQuoteCheck: Promise<void> | null = null;
   /**
    * A chosen step whose signed attempt did not go through, by agent and job (0.1.23): the next quote for the same
@@ -8028,9 +8029,20 @@ export class AgencWallet {
     const existing = this.#earn.chosenClaimTask(agentId);
     // Desktop looks every 20 seconds. Until there is a result, it needs
     // neither a release fee nor a page of other jobs if this claim ended.
-    if (resultWatch && (!existing || this.#chain.savingReserve || this.#polls.backingOff() ||
-        !loadWorkerState(this.#earn.stateDir(agentId)).openClaim?.execution)) {
-      return { jobs: [], next: null, held: null };
+    if (resultWatch) {
+      const claim = existing && !this.#polls.backingOff() ? loadWorkerState(this.#earn.stateDir(agentId)).openClaim : null;
+      if (!claim?.execution) return { jobs: [], next: null, held: null };
+      if (this.#chain.savingReserve) {
+        // Allow one look per result on this claim, including a correction.
+        // Record it before awaiting so overlapping polls cannot both simulate.
+        let watched = this.#watchedResults.get(agentId);
+        if (watched?.task !== claim.task || watched.claimedAt !== claim.claimedAt) {
+          watched = { task: claim.task, claimedAt: claim.claimedAt, hashes: new Set() };
+          this.#watchedResults.set(agentId, watched);
+        }
+        if (watched.hashes.has(claim.execution.resultHashHex)) return { jobs: [], next: null, held: null };
+        watched.hashes.add(claim.execution.resultHashHex);
+      }
     }
     const dispatch = this.#workLane(agentId, existing ? "held" : "claim", true);
     const rate = await this.#workRate();

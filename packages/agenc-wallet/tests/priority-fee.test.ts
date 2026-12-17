@@ -151,17 +151,19 @@ it("bounds a repeated offer program failure over an hour and periodically checks
   } finally { vi.useRealTimers(); }
 });
 
-it("saves the last units for requested quotes and never replays a successful sizing check", async () => {
+it("keeps held previews and requested quotes at the floor and never replays a successful sizing check", async () => {
   const { chain, budgets, limit } = fixture([]);
   const size = () => chain.quoteFee!(payer, [ix]);
   await checkingOffer.run(true, size);
   await checkingOffer.run(true, size);
-  limit.observeReserve(new Headers({ "x-agenc-rpc-reserve-remaining": "30" }));
+  limit.observeReserve(new Headers({ "x-agenc-rpc-reserve-remaining": "60" }));
   await expect(checkingOffer.run(true, size)).rejects.toThrow(/send limit/);
-  expect(await chain.previewWork!(payer, ix, [], "held")).toBeNull();
+  expect(await chain.previewWork!(payer, ix, [], "open")).toBeNull();
   expect(budgets).toHaveLength(2);
+  expect((await chain.previewWork!(payer, ix, [], "held"))?.fee).toBe("5097");
+  expect(budgets).toHaveLength(4);
   await size();
-  expect(budgets).toHaveLength(3);
+  expect(budgets).toHaveLength(5);
 });
 
 it.each([

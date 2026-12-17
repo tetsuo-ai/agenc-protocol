@@ -148,9 +148,9 @@ const KEY_LIMIT = 500;
 export const DEFAULT_PAUSE_MS = 15_000;
 export const DEFAULT_MAX_PAUSE_MS = 120_000;
 export const DEFAULT_MAX_WAIT_MS = 10_000;
-// Keep room for a payment and a few confirmation polls. This is a local
-// threshold for optional work, independent of the daily read allowance.
-export const RESERVE_FLOOR = 30;
+// Keep room to Submit or Release a held job plus a payment. This local
+// threshold for optional work is independent of the daily read allowance.
+export const RESERVE_FLOOR = 60;
 const DAY_MS = 86_400_000;
 
 export class RpcLimit {
@@ -168,7 +168,7 @@ export class RpcLimit {
   // Timers can all wake together after sleep. Also pace actual departures.
   #departures = Number.NEGATIVE_INFINITY;
   #pausedUntil = Number.NEGATIVE_INFINITY;
-  #reserve: { remaining: number; resetAt: number } | undefined;
+  #reserve: { remaining: number; resetAt: number; second: number } | undefined;
   /** Calls sent when the current pause began: a refusal of one of them does not lengthen it. */
   #sentBeforePause = 0;
   /** The next pause's length; back to the first after any answer. */
@@ -206,11 +206,17 @@ export class RpcLimit {
     const now = this.#now();
     const date = Date.parse(headers.get("date") ?? "");
     const resetAt = (Math.floor(now / DAY_MS) + 1) * DAY_MS;
-    // Ignore an answer from yesterday, and a slower answer from earlier today.
+    // Ignore answers from another UTC day.
     const reset = headers.get("x-agenc-rpc-daily-reset");
     if ((reset && Number(reset) * 1000 !== resetAt) || date < resetAt - DAY_MS || date >= resetAt) return;
-    const remaining = Math.min(Number(raw), this.reserveRemaining ?? Infinity);
-    this.#reserve = { remaining, resetAt };
+    // Only a later Date second can show a top-up. A racing or undated
+    // answer can lower the balance, but must never move the clock back.
+    const second = Math.floor(date / 1000);
+    if (this.#reserve?.resetAt === resetAt && (Number.isNaN(second) || second <= this.#reserve.second)) {
+      this.#reserve.remaining = Math.min(Number(raw), this.#reserve.remaining);
+      return;
+    }
+    this.#reserve = { remaining: Number(raw), resetAt, second: Number.isNaN(second) ? Math.floor(now / 1000) : second };
   }
 
   get reserveRemaining(): number | undefined {
