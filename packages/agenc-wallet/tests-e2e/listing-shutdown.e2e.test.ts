@@ -264,7 +264,7 @@ it("recovers one activity entry and allowance charge for a landed funding transf
   main = world.wallet.mainAddress;
   // Leave room for the earlier registration and listing as well as the interrupted transfer.
   await world.wallet.setPolicy(agent.id, { askAboveCents: 1500, refill: { enabled: true, topUpToCents: 0, perDayCents: 1500 } });
-  await world.wallet.confirmTransfer((await world.wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" })).id);
+  await world.wallet.confirmTransfer((await world.wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: agent.id, amount: "all" })).id);
   const before = await world.balance(main);
   const initialCharges = state().agents[agent.id]!.refills.length;
   stall = true;

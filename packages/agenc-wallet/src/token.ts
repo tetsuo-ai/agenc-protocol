@@ -4,9 +4,11 @@ import {
   address,
   getAddressEncoder,
   getProgramDerivedAddress,
+  isOffCurveAddress,
   type Address,
   type AccountMeta,
   type Instruction,
+  type TransactionSigner,
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as programAddress,
@@ -81,21 +83,73 @@ export function readToken(raw: RawAccount | null, owner: Address): bigint {
   return data.readBigUInt64LE(64);
 }
 
+function verifyUsdcMint(mint: RawAccount | null) {
+  if (!mint || mint.executable || mint.owner !== SPL || mint.data.length !== 82 ||
+      mint.data[44] !== 6 || mint.data[45] !== 1) throw unavailable();
+}
+
+async function ataRent(chain: Chain, account: Address, snapshot: RawAccount | null) {
+  const raw = await allocationAccount(chain, account, snapshot);
+  let funded: bigint;
+  try { funded = facade.initializationFunding(raw); } catch { throw unavailable(); }
+  return rentShortfall(await chain.getMinimumBalanceForRentExemption(165), funded);
+}
+
+/** The binding view of the same batch used by the panel. Never spend an offline or unverified balance. */
+export function paymentAccounts(rows: (RawAccount | null)[], bump: number, from: Address, to?: Address) {
+  const count = to ? 2 : 1;
+  checkedBatch(rows, 2 * count + 2);
+  return {
+    sol: rows[0]?.lamports ?? 0n, usdc: readToken(rows[count]!, from),
+    recipient: to ? rows[1]! : null, recipientAta: to ? rows[count + 1]! : null,
+    entry: rows[2 * count]!, mint: rows[2 * count + 1]!, bump,
+  };
+}
+
+/** Owner transfers need no marketplace listing or minimum reward. */
+export async function usdcTransferAccounts(chain: Chain, to: Address, accounts: ReturnType<typeof paymentAccounts>) {
+  const { mint, recipient, recipientAta } = accounts;
+  if (isOffCurveAddress(to) || (recipient && (recipient.owner !== "11111111111111111111111111111111" ||
+      recipient.executable || recipient.data.length !== 0)))
+    throw new WalletError("BAD_REQUEST", "Enter the recipient's Solana wallet address.");
+  verifyUsdcMint(mint);
+  if (recipientAta?.data.length) {
+    readToken(recipientAta, to);
+    return { createRecipientAccount: false, rent: 0n };
+  }
+  // An empty System account may already cover some or all of the ATA rent.
+  return { createRecipientAccount: true, rent: await ataRent(chain, await ata(to), recipientAta) };
+}
+
+/** Build the same instructions for the fee simulation and the approved dispatch. */
+export async function usdcTransferInstructions(from: TransactionSigner, to: Address, units: bigint, create: boolean, feePayer: TransactionSigner) {
+  if (units <= 0n || units > 0xffff_ffff_ffff_ffffn)
+    throw new WalletError("BAD_REQUEST", "That USDC amount cannot be sent.");
+  const [source, destination] = await Promise.all([ata(from.address), ata(to)]);
+  const instructions: Instruction[] = [];
+  const payer = { address: feePayer.address, role: AccountRole.WRITABLE_SIGNER, signer: feePayer } as const;
+  const authority = { address: from.address, role: AccountRole.READONLY_SIGNER, signer: from } as const;
+  if (create) instructions.push({
+    programAddress: ASSOCIATED,
+    accounts: [payer, write(destination), read(to), read(USDC), read(address("11111111111111111111111111111111")), read(SPL)],
+    data: Uint8Array.of(1), // CreateIdempotent
+  });
+  const data = Buffer.alloc(10);
+  data[0] = 12; // TransferChecked
+  data.writeBigUInt64LE(units, 1);
+  data[9] = 6;
+  instructions.push({
+    programAddress: SPL,
+    accounts: [write(source), read(USDC), write(destination), authority],
+    data,
+  });
+  return instructions;
+}
+
 export function mintTerms(raw: RawAccount | null, mint: RawAccount | null, bump: number) {
   if (raw === null) return null;
-  if (
-    !raw ||
-    raw.executable ||
-    raw.owner !== programAddress ||
-    raw.data.length !== 67 ||
-    !mint ||
-    mint.executable ||
-    mint.owner !== SPL ||
-    mint.data.length !== 82 ||
-    mint.data[44] !== 6 ||
-    mint.data[45] !== 1
-  )
-    throw unavailable();
+  if (!raw || raw.executable || raw.owner !== programAddress || raw.data.length !== 67) throw unavailable();
+  verifyUsdcMint(mint);
   const data = Buffer.from(raw.data);
   if (
     !data.subarray(0, 8).equals(discriminator("account:RewardMint")) ||
@@ -141,10 +195,7 @@ export async function tokenEntry(chain: Chain, owner: Address, price: bigint, li
   if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
   const source = rows[2]!;
   if (listing && (!source || !source.data.length)) {
-    const raw = await allocationAccount(chain, account, source);
-    let funded: bigint;
-    try { funded = facade.initializationFunding(raw); } catch { throw unavailable(); }
-    const rent = rentShortfall(await chain.getMinimumBalanceForRentExemption(165), funded);
+    const rent = await ataRent(chain, account, source);
     return { ...terms, missing: true, rent, balance: 0n };
   }
   const balance = readToken(source, owner);

@@ -1,14 +1,45 @@
 import type { Money } from "./types.js";
-export type TransferRequest = {
-  kind: "fund" | "reclaim" | "withdraw";
-  agentId?: string;
-  to?: string;
-  amount: { lamports: string } | { usdCents: number } | "all";
-};
-export interface TransferQuote {
-  id: string; network: string; kind: TransferRequest["kind"]; payer: string; recipient: string;
-  credit: Money; fee: Money; retained: Money; maximumDebit: Money; expiresAt: number;
+
+type Destination =
+  | { kind: "fund" | "reclaim"; agentId: string; to?: never }
+  | { kind: "withdraw"; to: string; agentId?: never };
+
+export type TransferRequest = Destination & (
+  | { asset?: "SOL"; amount: { lamports: string } | { usdCents: number } | "all" }
+  | { asset: "USDC"; amount: { units: string } }
+);
+
+/** Shared by the panel IPC and the wallet. Never infer the asset from an amount. */
+export function isTransferRequest(value: unknown): value is TransferRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const input = value as Record<string, unknown>;
+  const { kind, amount } = input;
+  // Clients before the currency selector could only request SOL.
+  const asset = Object.hasOwn(input, "asset") ? input.asset : "SOL";
+  if (Object.keys(input).length !== (Object.hasOwn(input, "asset") ? 4 : 3)) return false;
+  if (kind === "withdraw") {
+    if (typeof input.to !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(input.to)) return false;
+  } else if ((kind !== "fund" && kind !== "reclaim") ||
+      typeof input.agentId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.agentId)) return false;
+  if (amount === "all") return asset === "SOL";
+  if (!amount || typeof amount !== "object" || Array.isArray(amount) || Object.keys(amount).length !== 1) return false;
+  if (asset === "USDC") return "units" in amount && typeof amount.units === "string" &&
+    /^[1-9][0-9]{0,19}$/.test(amount.units) && BigInt(amount.units) <= 0xffff_ffff_ffff_ffffn;
+  if (asset !== "SOL") return false;
+  if ("lamports" in amount) return typeof amount.lamports === "string" && /^[1-9][0-9]{0,18}$/.test(amount.lamports);
+  return "usdCents" in amount && typeof amount.usdCents === "number" &&
+    Number.isSafeInteger(amount.usdCents) && amount.usdCents > 0;
 }
+
+export type TransferQuote = {
+  id: string; network: string; kind: TransferRequest["kind"]; payer: string; recipient: string;
+  /** Credit and retained are in the selected asset. Fee and maximumDebit are always SOL. */
+  credit: Money; fee: Money; retained: Money; maximumDebit: Money; expiresAt: number;
+} & (
+  | { asset?: "SOL"; reserveNote?: string } // Saved SOL receipts from before the selector have no asset.
+  /** payer supplies the USDC. feePayer pays fee and rent and keeps retainedSol. */
+  | { asset: "USDC"; feePayer: string; feeNote: string; rent: Money; createRecipientAccount: boolean; retainedSol: Money }
+);
 export interface RatingQuote {
   id: string; jobId: string; task: string; listing: string; payer: string; score: number;
   fee: Money; rent: Money; maximumDebit: Money; expiresAt: number;
@@ -37,6 +68,7 @@ export interface ContestStakeQuote {
 }
 export interface PaymentOutcome {
   canRetry?: boolean;
+  asset?: TransferRequest["asset"];
   id: string; signature: string; state: "pending" | "confirmed" | "failed";
 }
 

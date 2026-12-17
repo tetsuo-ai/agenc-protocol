@@ -20,7 +20,7 @@ it.each(["before send", "after send"])("persists exact transfer bytes and recove
   } }), chain: chain => ({ ...chain, reviewSendOutcome: r => unknown ? Promise.resolve("pending") : chain.reviewSendOutcome!(r) }) });
   const target = (await generateKeyPairSigner()).address;
   const original = await w.balance(w.wallet.mainAddress);
-  const q = await w.wallet.quoteTransfer({ kind: "withdraw", to: target, amount: { lamports: String(SOL) } });
+  const q = await w.wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: target, amount: { lamports: String(SOL) } });
   expect(await w.balance(w.wallet.mainAddress)).toBe(original);
   interrupt = true;
   const pending = await w.wallet.confirmTransfer(q.id);
@@ -43,11 +43,11 @@ it("rechecks all, keeps separate intentional partial transfers, and quotes the e
   const { wallet, sandbox } = w;
   const a = await wallet.createAgent("Writer");
   for (let n = 0; n < 2; n++) {
-    const q = await wallet.quoteTransfer({ kind: "fund", agentId: a.id, amount: { lamports: String(SOL) } });
+    const q = await wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: a.id, amount: { lamports: String(SOL) } });
     const pair = await Promise.all([wallet.confirmTransfer(q.id), wallet.confirmTransfer(q.id)]);
     expect(pair[0].signature).toBe(pair[1].signature);
   }
-  const request = { kind: "reclaim", agentId: a.id, amount: "all" } as const;
+  const request = { kind: "reclaim", asset: "SOL", agentId: a.id, amount: "all" } as const;
   const stale = await wallet.quoteTransfer(request);
   sandbox.fund(a.address as Address, 1000000n);
   await expect(wallet.confirmTransfer(stale.id)).rejects.toThrow(/figures/);
@@ -73,7 +73,7 @@ it("drains the spendable balance with the sampled fee and records the fee on the
   const agent = await w.wallet.createAgent("Writer");
   w.sandbox.fund(agent.address as Address, SOL);
   const before = await w.balance(w.wallet.mainAddress);
-  const quote = await w.wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" });
+  const quote = await w.wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: agent.id, amount: "all" });
   expect(quote.fee.lamports).toBe("7400");
   expect(quote.credit.lamports).toBe(String(SOL - 7_400n));
   expect(quote.retained.lamports).toBe("0");
@@ -316,7 +316,7 @@ it("keeps an expired signature with missing history reserved and rejects chat tr
   const owner = { role: "owner", agentId: null } as const;
   const agent = { role: "agent", agentId: (await w.wallet.createAgent("Observer")).id } as const;
   const methods = moneyHandlers(w.wallet);
-  const request = { kind: "withdraw", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } } as const;
+  const request = { kind: "withdraw", asset: "SOL", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } } as const;
   await expect(methods["wallet.transferQuote"](request, agent)).rejects.toThrow(/owner/);
   const quote = await methods["wallet.transferQuote"](request, owner);
   await expect(methods["wallet.confirmTransfer"]({ id: quote.id }, agent)).rejects.toThrow(/owner/);
@@ -351,7 +351,7 @@ it("holds the main balance for an unresolved seller debit, including a different
   loseReply = uncertain = true;
   await expect(w.wallet.setOffer(seller.id, offer, undefined, quote.quoteId)).rejects.toThrow();
   expect(w.wallet.sellerOperation(seller.id, quote.quoteId)?.state).toBe("pending");
-  const request = { kind: "fund", agentId: other.id, amount: { lamports: String(SOL) } } as const;
+  const request = { kind: "fund", asset: "SOL", agentId: other.id, amount: { lamports: String(SOL) } } as const;
   const before = await w.balance(w.wallet.mainAddress);
   await expect(w.wallet.quoteTransfer(request)).rejects.toThrow(/awaiting confirmation/);
   uncertain = false;

@@ -20,7 +20,9 @@ import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } fr
 import { transactionAccounts } from "../src/work-simulation.js";
 import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
 import { PollPolicy } from "../src/poll-policy.js";
-import { parseUsdc, formatMoney } from "../src/client/format.js";
+import { exactAmount, parseUsdc, formatMoney } from "../src/client/format.js";
+import { onlyPlainTransfers } from "../src/revision.js";
+import type { TransferRequest } from "../src/client/money-operations.js";
 import {
   allowlist,
   ASSOCIATED,
@@ -97,6 +99,296 @@ async function seed() {
   await fund((await readProtocolConfig(world.sandbox.chain)).treasury, 0n);
   return owner;
 }
+
+const outside = "11111111111111111111111111111113" as Address;
+const transfer = { asset: "USDC", amount: { units: "1000001" } } as const;
+const withdrawal = { ...transfer, kind: "withdraw", to: outside } as const;
+
+for (const kind of ["fund", "reclaim", "withdraw"] as const) {
+  it.each([true, false])(`moves exact USDC for ${kind} with recipient ATA present=%s`, async present => {
+    let probes = 0;
+    world = await startWorld({ chain: base => ({ ...base, async quoteFee(payer, instructions) {
+      expect(payer).toBe(main);
+      expect(onlyPlainTransfers(instructions)).toBe(true);
+      expect(instructions.map(ix => ix.programAddress).slice(0, -1)).toEqual(present ? [SPL] : [ASSOCIATED, SPL]);
+      if (!present) {
+        expect([...instructions[0]!.data!]).toEqual([1]);
+        expect(instructions[0]!.accounts![0]!.address).toBe(main);
+      }
+      const ix = instructions.at(-2)!;
+      expect([...ix.data!]).toEqual([12, 65, 66, 15, 0, 0, 0, 0, 0, 6]);
+      expect(ix.accounts!.map(a => a.address)).toEqual([await ata(sender), USDC, await ata(recipient), sender]);
+      probes++;
+      return fee;
+    } }) });
+    const { wallet, sandbox } = world;
+    const main = await seed();
+    const agent = await wallet.createAgent("Writer");
+    const address = agent.address as Address;
+    const sender = kind === "reclaim" ? address : main;
+    const recipient = kind === "withdraw" ? outside : kind === "fund" ? address : main;
+    if (kind === "reclaim") {
+      await fund(sender, 10_000_000n);
+      if (!present) put(await ata(main), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
+    }
+    if (present) await fund(recipient, 7n);
+    const before = await world.balance(main);
+    const rent = present ? 0n : await sandbox.chain.getMinimumBalanceForRentExemption(165);
+    const fee = sandbox.chain.transferFeeLamports * (kind === "reclaim" ? 2n : 1n);
+    const debit = rent + fee;
+    const request: TransferRequest = kind === "withdraw" ? withdrawal : { ...transfer, kind, agentId: agent.id };
+    const q = await wallet.quoteTransfer(request);
+    expect(q).toMatchObject({ asset: "USDC", kind, payer: sender, recipient, createRecipientAccount: !present,
+      credit: { mint: USDC, decimals: 6, units: "1000001", usdCents: null }, retained: { units: "8999999" },
+      feePayer: main, feeNote: "Fees and rent use SOL.",
+      fee: { mint: null, lamports: String(fee) }, rent: { lamports: String(rent) },
+      maximumDebit: { mint: null, lamports: String(debit) }, retainedSol: { lamports: String(before - debit) } });
+    expect(await balance(sender)).toBe(10_000_000n);
+    const outcome = await wallet.confirmTransfer(q.id);
+    expect(outcome).toMatchObject({ asset: "USDC", state: "confirmed", fee: String(fee) });
+    expect((await wallet.confirmTransfer(q.id)).signature).toBe(outcome.signature);
+    expect(probes).toBe(2);
+    expect(await balance(sender)).toBe(8_999_999n);
+    expect(await balance(recipient)).toBe(present ? 1_000_008n : 1_000_001n);
+    expect(await world.balance(main)).toBe(before - debit);
+    expect(await world.balance(address)).toBe(0n);
+    const history = (await wallet.listActivity()).filter(a => a.signature === outcome.signature);
+    expect(history).toHaveLength(1);
+    expect(formatMoney(history[0]!.amount!)).toBe("1.000001 USDC");
+  });
+}
+
+it("keeps enough for a new USDC account after sending all SOL, including for a legacy request", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const main = await seed();
+  const all = { kind: "withdraw", to: outside, amount: "all" } as const;
+  const floor = await sandbox.chain.getMinimumBalanceForRentExemption(0);
+  const reserve = floor + sandbox.chain.transferFeeLamports + await sandbox.chain.getMinimumBalanceForRentExemption(165);
+  const quote = await wallet.quoteTransfer(all);
+  expect(quote).toMatchObject({ asset: "SOL", retained: { lamports: String(reserve) },
+    reserveNote: `Keeps ${exactAmount(quote.retained)} so you can still move your USDC.` });
+  expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(reserve);
+  const move = await wallet.quoteTransfer({ ...withdrawal, amount: { units: "10000000" } });
+  expect(move).toMatchObject({ createRecipientAccount: true, retainedSol: { lamports: String(floor) } });
+  expect((await wallet.confirmTransfer(move.id)).state).toBe("confirmed");
+  expect(await world.balance(main)).toBe(floor);
+  expect(await balance(outside)).toBe(10_000_000n);
+});
+
+it("rechecks all SOL against a new USDC deposit and refuses an unreadable batch", async () => {
+  let offline = false;
+  const batches: (readonly Address[])[] = [];
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys) {
+    if (keys.includes(USDC)) {
+      batches.push(keys);
+      if (offline) throw new Error("offline");
+    }
+    return base.readRawAccounts(keys);
+  } }) });
+  const main = await seed();
+  const { wallet } = world;
+  const all = { asset: "SOL", kind: "withdraw", to: outside, amount: "all" } as const;
+  await fund(main, 0n);
+  const quote = await wallet.quoteTransfer(all);
+  expect(quote.retained.lamports).toBe("0");
+  await fund(main, 1n);
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(batches).toHaveLength(2);
+  for (const keys of batches) expect(keys).toEqual(expect.arrayContaining([main, outside, await ata(main)]));
+  offline = true;
+  await expect(wallet.quoteTransfer(all)).rejects.toMatchObject({ code: "NETWORK" });
+  await expect(wallet.quoteTransfer(withdrawal)).rejects.toMatchObject({ code: "NETWORK" });
+  expect((await wallet.overview()).offline).toBe(true);
+  expect(await wallet.operationOutcome(quote.id)).toBeNull();
+});
+
+it("keeps the existing job reserve as well as a future USDC send", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  await approvedPost(wallet, { request: "Write a haiku about a lighthouse.", reward: { usdCents: 5 } });
+  const all = { kind: "withdraw", asset: "SOL", to: outside, amount: "all" } as const;
+  const busy = await wallet.quoteTransfer(all);
+  await seed();
+  const quote = await wallet.quoteTransfer(all);
+  expect(BigInt(quote.retained.lamports) - BigInt(busy.retained.lamports)).toBe(
+    sandbox.chain.transferFeeLamports + await sandbox.chain.getMinimumBalanceForRentExemption(165));
+  await wallet.confirmTransfer(quote.id);
+  const move = await wallet.quoteTransfer(withdrawal);
+  expect(move).toMatchObject({ retainedSol: { lamports: busy.retained.lamports } });
+});
+
+it("accepts only missing or empty System wallets for a USDC recipient", async () => {
+  world = await startWorld();
+  await seed();
+  const { wallet } = world;
+  const quote = await wallet.quoteTransfer(withdrawal);
+  for (const [owner, size] of [
+    ["Stake11111111111111111111111111111111111111", 200],
+    ["Vote111111111111111111111111111111111111111", 0],
+    [SYSTEM_PROGRAM_ADDRESS, 80],
+  ] as const) {
+    put(outside, Buffer.alloc(size), owner as Address);
+    await expect(wallet.quoteTransfer(withdrawal)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  }
+  put(outside, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS);
+  expect((await wallet.quoteTransfer(withdrawal)).recipient).toBe(outside);
+});
+
+it("rechecks USDC, SOL rent, fee and account state before an owner transfer", async () => {
+  let fee = 5_000n;
+  world = await startWorld({ chain: base => ({ ...base, quoteFee: async () => fee }) });
+  const { wallet } = world;
+  const main = await seed();
+  const quote = await wallet.quoteTransfer(withdrawal);
+  fee++;
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  fee--;
+  await fund(outside, 7n);
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const next = await wallet.quoteTransfer(withdrawal);
+  await fund(main, 1_000_000n);
+  await expect(wallet.confirmTransfer(next.id)).rejects.toThrow(/enough USDC/);
+  await expect(wallet.quoteTransfer(withdrawal)).rejects.toThrow(/enough USDC/);
+  await fund(main, 10_000_000n);
+  await fund(outside, 0n, 2);
+  await expect(wallet.confirmTransfer(next.id)).rejects.toThrow(/frozen/);
+  expect(await wallet.operationOutcome(next.id)).toBeNull();
+  expect(await balance(main)).toBe(10_000_000n);
+});
+
+it("retains SOL for fees and only charges the missing part of the ATA rent", async () => {
+  world = await startWorld();
+  await seed();
+  const rent = await world.sandbox.chain.getMinimumBalanceForRentExemption(165);
+  const address = await ata(outside);
+  put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, rent - 1n);
+  const quote = await world.wallet.quoteTransfer(withdrawal);
+  expect(quote).toMatchObject({ createRecipientAccount: true, rent: { lamports: "1" } });
+  put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, rent);
+  await expect(world.wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const fresh = await world.wallet.quoteTransfer(withdrawal);
+  expect(fresh).toMatchObject({ createRecipientAccount: true, rent: { lamports: "0" } });
+  expect((await world.wallet.confirmTransfer(fresh.id)).state).toBe("confirmed");
+  expect(await balance(outside)).toBe(1_000_001n);
+});
+
+it.each(["withdraw", "reclaim"] as const)("keeps a pending USDC %s bound to its receipt after restart", async kind => {
+  let interrupted = false;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (interrupted) throw new Error("Lost connection");
+      return base.sendAndConfirm(tx, guard);
+    } }),
+    chain: base => ({ ...base, reviewSendOutcome: receipt =>
+      interrupted ? Promise.resolve("pending") : base.reviewSendOutcome!(receipt) }),
+  });
+  const main = await seed();
+  const agent = await world.wallet.createAgent("Writer");
+  const source = kind === "reclaim" ? agent.address as Address : main;
+  const request = kind === "reclaim" ? { ...transfer, kind, agentId: agent.id } as const : withdrawal;
+  if (kind === "reclaim") await fund(source, 10_000_000n);
+  const quote = await world.wallet.quoteTransfer(request);
+  interrupted = true;
+  const pending = await world.wallet.confirmTransfer(quote.id);
+  expect(pending).toMatchObject({ asset: "USDC", state: "pending" });
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  expect(await world.wallet.pendingTransfers()).toMatchObject([
+    { quote, outcome: { asset: "USDC", signature: pending.signature, state: "pending" } },
+  ]);
+  await expect(world.wallet.quoteTransfer(withdrawal)).rejects.toThrow(/awaiting confirmation/);
+  await expect(world.wallet.quoteTransfer(request)).rejects.toThrow(/awaiting confirmation/);
+  interrupted = false;
+  const twice = await Promise.all([world.wallet.confirmTransfer(quote.id), world.wallet.confirmTransfer(quote.id)]);
+  for (const result of twice) expect(result).toMatchObject({ asset: "USDC", signature: pending.signature, state: "confirmed" });
+  expect(await balance(source)).toBe(8_999_999n);
+  expect(await balance(kind === "reclaim" ? main : outside)).toBe(kind === "reclaim" ? 11_000_001n : 1_000_001n);
+});
+
+it.each([["fee", 1_000_000n], ["rent", 1_500_000n]] as const)(
+  "refuses insufficient SOL for the %s before dispatch", async (why, mainLamports) => {
+    world = await startWorld({ mainLamports, chain: base => ({ ...base,
+      getMinimumBalanceForRentExemption: async size => size === 0 ? 1_000_000n : 2_000_000n,
+    }) });
+    await seed();
+    await expect(world.wallet.quoteTransfer(withdrawal)).rejects.toThrow(new RegExp("SOL.*" + why));
+  },
+);
+
+it("refuses self sends, malformed amounts, mixed assets and a mint with the wrong decimals", async () => {
+  world = await startWorld();
+  const main = await seed();
+  const agent = await world.wallet.createAgent("Writer");
+  for (const to of [main, agent.address, await ata(main), "11111111111111111111111111111112", "bad"])
+    await expect(world.wallet.quoteTransfer({ ...withdrawal, to })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  put(outside, Buffer.alloc(165));
+  await expect(world.wallet.quoteTransfer(withdrawal)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  put(outside, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS);
+  for (const patch of [{ asset: "XYZ" }, { asset: undefined }, { asset: "SOL" }, { amount: "all" },
+      { amount: { usdCents: 2 } }, { amount: { units: "1", lamports: "1" } },
+      ...[1, "0", "01", "1.1", "1e2", "-1", "18446744073709551616"].map(units => ({ amount: { units } }))])
+    await expect(world.wallet.quoteTransfer({ ...withdrawal, ...patch } as TransferRequest)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  const mint = Buffer.alloc(82);
+  mint[44] = 9;
+  mint[45] = 1;
+  put(USDC, mint);
+  await expect(world.wallet.quoteTransfer(withdrawal)).rejects.toThrow(/USDC accounts/);
+});
+
+it("rechecks the main wallet's SOL before returning an agent's USDC", async () => {
+  world = await startWorld();
+  const main = await seed();
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Writer");
+  await fund(agent.address as Address, 1_000_001n);
+  const quote = await wallet.quoteTransfer({ ...transfer, kind: "reclaim", agentId: agent.id });
+  const floor = await world.sandbox.chain.getMinimumBalanceForRentExemption(0);
+  put(main, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, floor + 9_999n); // One lamport short of two signatures.
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toThrow(/main balance.*SOL.*fee/);
+  expect(await balance(agent.address as Address)).toBe(1_000_001n);
+  expect(await wallet.operationOutcome(quote.id)).toBeNull();
+});
+
+it.each(["reopen", "fresh"])("refreshes a zero agent ATA after an external deposit on %s", async mode => {
+  world = await startWorld();
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Writer");
+  wallet.setPolls({ visible: true, looking: true });
+  expect((await wallet.overview({ fresh: true })).agents[0]!.usdcBalance?.units).toBe("0");
+  if (mode === "reopen") wallet.setPolls({ visible: false, looking: false });
+  await fund(agent.address as Address, 28_410_000n);
+  if (mode === "reopen") {
+    await wallet.overview({ fresh: true }); // An explicit refresh also reads tokens before presence arrives.
+    wallet.setPolls({ visible: true, looking: true });
+  }
+  const overview = await wallet.overview({ fresh: mode === "fresh" });
+  expect(overview.capabilities).toContain("usdc-transfers");
+  expect(formatMoney(overview.agents[0]!.usdcBalance!)).toBe("28.41 USDC");
+});
+
+it("reclaims a token balance without changing the agent's spending policy or charging its allowance", async () => {
+  world = await startWorld();
+  const { wallet } = world;
+  const main = await seed();
+  const agent = await wallet.createAgent("Writer");
+  const policy = { askAboveCents: 0, refill: { enabled: false, topUpToCents: 0, perDayCents: 0 } };
+  await wallet.setPolicy(agent.id, policy);
+  await enable(false); // The job allowlist does not control the owner's transfers.
+  const move = async (kind: "fund" | "reclaim") =>
+    wallet.confirmTransfer((await wallet.quoteTransfer({ ...transfer, kind, agentId: agent.id })).id);
+  await move("fund");
+  const before = await world.balance(main);
+  await move("reclaim");
+  expect(before - await world.balance(main)).toBe(10_000n);
+  expect(await world.balance(agent.address)).toBe(0n);
+  await expect(move("reclaim")).rejects.toThrow(/Writer.*USDC/);
+  expect(await balance(agent.address as Address)).toBe(0n);
+  expect(await balance(main)).toBe(10_000_000n);
+  expect((await wallet.overview()).agents[0]).toMatchObject({ policy, budgetCents: 0, spent: { lamports: "0" } });
+});
 
 it("reads the entry, mint and ATA in the visible balance batch and skips them on a hidden poll", async () => {
   let reads = 0;

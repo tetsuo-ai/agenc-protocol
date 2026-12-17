@@ -38,11 +38,11 @@ it("requires a choice for ambiguous legacy transfers and exact approval for all"
   await w.wallet.fundAgent(agent.id, amount);
   await restart();
   await expect(w.wallet.fundAgent(agent.id, amount)).rejects.toThrow(/quote|receipt/i);
-  const next = await w.wallet.quoteTransfer({ kind: "fund", agentId: agent.id, amount });
+  const next = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: agent.id, amount });
   await w.wallet.confirmTransfer(next.id);
   expect(await w.balance(agent.address)).toBe(2n * SOL);
   await expect(w.wallet.reclaimFromAgent(agent.id, "all")).rejects.toThrow(/quote/i);
-  const all = await w.wallet.quoteTransfer({ kind: "reclaim", agentId: agent.id, amount: "all" });
+  const all = await w.wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: agent.id, amount: "all" });
   const before = await w.balance(w.wallet.mainAddress);
   await w.wallet.confirmTransfer(all.id);
   expect(await w.balance(w.wallet.mainAddress) - before).toBe(BigInt(all.credit.lamports));
@@ -59,7 +59,7 @@ it("releases a proven first preflight refusal and never retries that operation",
   } }) } as unknown as RpcTransportRpc });
   let refuse = false;
   w = await startWorld({ transport: base => ({ ...base, sendAndConfirm: tx => refuse ? refusal.sendAndConfirm(tx) : base.sendAndConfirm(tx) }) });
-  const request = { kind: "withdraw", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } } as const;
+  const request = { kind: "withdraw", asset: "SOL", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } } as const;
   const q = await w.wallet.quoteTransfer(request);
   refuse = true;
   const failed = await w.wallet.confirmTransfer(q.id);
@@ -81,7 +81,7 @@ it.each(["transfer", "rating", "retirement"])("rejects %s expiry during the last
   const { wallet, sandbox } = w;
   let confirm: () => Promise<unknown>, id: string;
   if (kind === "transfer") {
-    const q = await wallet.quoteTransfer({ kind: "withdraw", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } });
+    const q = await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: (await generateKeyPairSigner()).address, amount: { lamports: String(SOL) } });
     id = q.id;
     confirm = () => wallet.confirmTransfer(id);
   } else if (kind === "rating") {
@@ -189,7 +189,7 @@ it("advances the live head during a pruned backfill and later fills the gap", as
 it("pages same-time signatures by account and archives terminal evidence outside the signing journal", async () => {
   w = await startWorld();
   const agent = await w.wallet.createAgent("Writer");
-  const q = await w.wallet.quoteTransfer({ kind: "fund", agentId: agent.id, amount: { lamports: String(SOL) } });
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: agent.id, amount: { lamports: String(SOL) } });
   const outcome = await w.wallet.confirmTransfer(q.id);
   for (let i = 0; i < 8; i++) w.sandbox.fund(w.wallet.mainAddress, 1000n + BigInt(i));
   await w.wallet.tick();
@@ -214,7 +214,7 @@ it("restores the archived operation, its quote and a legacy replay key from back
   const a = await w.wallet.createAgent("Writer");
   const amount = { lamports: String(SOL) };
   await w.wallet.fundAgent(a.id, amount);
-  const q = await w.wallet.quoteTransfer({ kind: "fund", agentId: a.id, amount });
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: a.id, amount });
   const first = await w.wallet.confirmTransfer(q.id);
   await w.wallet.tick();
   const page = w.wallet.moneyHistory({ account: a.address });
@@ -243,7 +243,7 @@ it("restores owner-only pending transfers without sending, and disables retry af
   const { moneyHandlers } = await import("../src/money-handlers.js");
   const a = await w.wallet.createAgent();
   const owner = { role: "owner", agentId: null } as const;
-  const q = await w.wallet.quoteTransfer({ kind: "fund", agentId: a.id, amount: { lamports: String(SOL) } });
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: a.id, amount: { lamports: String(SOL) } });
   drop = true;
   const pending = await w.wallet.confirmTransfer(q.id);
   await restart();

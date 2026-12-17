@@ -17,7 +17,7 @@ describe("feature routes use the feature owners' handlers", () => {
       expect(await code(() => (table[method] as (p: unknown, s: unknown) => Promise<unknown>)({ id: "x", jobId: "j" }, agent)), method).toBe("NOT_ALLOWED");
     }
     expect(quoteTransfer).not.toHaveBeenCalled();
-    expect(await table["wallet.transferQuote"]({ kind: "fund", agentId: "agent_1", amount: { usdCents: 5 } }, owner)).toEqual({ id: "q" });
+    expect(await table["wallet.transferQuote"]({ kind: "fund", asset: "SOL", agentId: "agent_1", amount: { usdCents: 5 } }, owner)).toEqual({ id: "q" });
     expect(await code(() => table["wallet.pendingTransfers"]({}, owner))).toBe("ok");
   });
 

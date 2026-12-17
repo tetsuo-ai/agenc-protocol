@@ -1035,7 +1035,7 @@ it("pays exactly the late quote when nothing changed, with the landing clock ass
 // with $1.50 both jobs showed. The log had "work.list: Error: Refresh the jobs list for a new page." twice.
 it("says how many jobs the agent's own money cannot take and the least it needs, then lists them once it has it", async () => {
   const { wallet, id, task } = await setup();
-  const back = await wallet.quoteTransfer({ kind: "reclaim", agentId: id, amount: "all" });
+  const back = await wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: id, amount: "all" });
   await wallet.confirmTransfer(back.id);
   const short = await wallet.openWork(id);
   expect(short.jobs).toEqual([]);
@@ -1047,7 +1047,7 @@ it("says how many jobs the agent's own money cannot take and the least it needs,
   expect(exact.eligibility).toMatchObject({ code: "funds" });
   expect(exact.shortOfMoney).toMatchObject({ jobs: 1 });
   // Exactly the least it needs is enough for one job.
-  const give = await wallet.quoteTransfer({ kind: "fund", agentId: id, amount: { lamports: String(needs) } });
+  const give = await wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: id, amount: { lamports: String(needs) } });
   await wallet.confirmTransfer(give.id);
   const after = await wallet.openWork(id);
   expect(after.jobs.length).toBeGreaterThanOrEqual(1);
