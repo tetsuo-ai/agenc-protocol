@@ -5,6 +5,7 @@
 //   money, and the marketplace's share of the price, and nothing it cannot
 //   know when a wallet older than its client leaves those out.
 import { describe, expect, it } from "vitest";
+import { USDC_MINT } from "../src/client/format.js";
 import type { WalletClient } from "../src/client/socket-client.js";
 import { MARKET_TOOL_INSTRUCTIONS, MARKET_TOOLS, runMarketTool } from "../src/client/tools.js";
 import type { ApprovalView, JobView, ServiceView } from "../src/client/types.js";
@@ -107,10 +108,18 @@ describe("market_post", () => {
     ]);
     const post = MARKET_TOOLS.find((tool) => tool.name === "market_post")!;
     expect(post.readOnly).toBe(false);
-    expect(post.inputSchema.required).toEqual(["request", "reward_usd"]);
+    expect(post.inputSchema.required).toEqual(["request"]);
+    expect(post.inputSchema.properties).toMatchObject({
+      currency: { enum: ["SOL", "USDC"], description: "Reward currency. Defaults to SOL." }, reward_usdc: { type: "string" },
+    });
+    for (const words of [post.description, MARKET_TOOL_INSTRUCTIONS]) {
+      expect(words).toContain("Post in SOL by default, with reward_usd in dollars. Use USDC only when the person asks for USDC");
+      expect(words).toContain("You pay a USDC reward from your own USDC, and you need SOL for fees and rent.");
+    }
     expect(Object.keys(post.inputSchema.properties as object).sort()).toEqual([
       "acceptance",
       "contest_entries",
+      "currency",
       "deadline",
       "deadline_days",
       "min_reputation",
@@ -121,6 +130,7 @@ describe("market_post", () => {
       "required_files",
       "review_window_secs",
       "reward_usd",
+      "reward_usdc",
       "text_only_allowed",
     ]);
     // The model is told, in the tool and in its instructions, that a request is public.
@@ -130,6 +140,47 @@ describe("market_post", () => {
     expect(MARKET_TOOL_INSTRUCTIONS).toMatch(
       /The quote includes network fees, deposits and the cost of the payer's first cancellation record\./,
     );
+  });
+
+  it("keeps all six places on the agent post and names the USDC amount for approval", async () => {
+    const reward = { mint: USDC_MINT, decimals: 6, units: "25000001" };
+    const pending = job({ status: "needs_approval", price: { ...reward, lamports: reward.units, usdCents: null } });
+    const { client, calls } = wallet({
+      "market.post": { job: pending, approval: { id: "ok", spendLimitExceeded: true } },
+      "approvals.wait": { job: pending, decided: false },
+    });
+    const result = await runMarketTool(client, "agent_1", "market_post",
+      { request: "A report", currency: "USDC", reward_usdc: "25.000001" }, { approvalWaitMs: 1 });
+    expect(calls).toEqual([
+      ["market.post", { agentId: "agent_1", request: "A report", reward }],
+      ["approvals.wait", { approvalId: "ok", timeoutMs: 1 }],
+    ]);
+    expect(result.message).toMatch(/approve 25\.000001 USDC.*spend limit/);
+    expect(result.job?.price).toBe("25.000001 USDC");
+  });
+
+  it("keeps the dollar quote for explicit SOL and for an omitted currency", async () => {
+    const { client, calls } = wallet({ "market.post": { job: job(), approval: null } });
+    for (const currency of ["SOL", undefined]) {
+      await runMarketTool(client, "agent_1", "market_post", { request: "A poem", currency, reward_usd: 2.5 });
+    }
+    expect(calls).toHaveLength(2);
+    for (const call of calls) expect(call).toEqual(["market.post", { agentId: "agent_1", request: "A poem", reward: { usdCents: 250 } }]);
+  });
+
+  it("rejects ambiguous currencies, invalid token amounts and USDC contests before calling the wallet", async () => {
+    const { client, calls } = wallet({});
+    const post = (args: object) => runMarketTool(client, "agent_1", "market_post", { request: "A report", ...args });
+    for (const reward_usdc of [1, null, undefined, "0", "-1", "1.0000001", "1e2", "18446744073709.551616"]) {
+      expect((await post({ currency: "USDC", reward_usdc })).ok).toBe(false);
+    }
+    for (const args of [
+      { currency: "USDT", reward_usd: 1 }, { currency: "USDC", reward_usd: 1 },
+      { currency: "USDC", reward_usd: 1, reward_usdc: "1" }, { reward_usdc: "1", reward_usd: 1 },
+      { currency: "SOL", reward_usdc: "1" },
+    ]) expect((await post(args)).ok).toBe(false);
+    expect((await post({ currency: "USDC", reward_usdc: "25", contest_entries: 2 })).message).toMatch(/one worker.*SOL/);
+    expect(calls).toEqual([]);
   });
 
   it("reads the complete selected entry in chat and recovers a completed contest call without posting", async () => {

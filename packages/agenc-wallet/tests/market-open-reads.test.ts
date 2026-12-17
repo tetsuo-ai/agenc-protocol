@@ -210,6 +210,41 @@ async function panelWithNotices() {
   return { ...fixture, notify: host.mock.calls[0]![0].notify };
 }
 
+it("keeps a hidden fresh read when payout arrives before the batch leaves", async () => {
+  const { wallet, batch, agent, setUsdc, notify, getBalances } = await panelWithNotices();
+  await setUsdc(agent, 1_000_000n);
+  const worker = (await wallet.overview()).agents[0]!;
+  expect(worker.usdcBalance?.units).toBe("1000000");
+  wallet.setPolls({ visible: false, looking: false });
+  await setUsdc(agent, 1_950_001n);
+  batch.mockClear();
+  const reading = wallet.overview({ fresh: true });
+  // The token addresses are being derived. The pending RPC will see the payout.
+  expect(batch).not.toHaveBeenCalled();
+  notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 950_001n, signature: null });
+  const paid = (await reading).agents[0]!;
+  expect(paid.usdcBalance?.units).toBe("1950001");
+  expect(paid.usdcEarned?.units).toBe("950001");
+  expect(batch).toHaveBeenCalledTimes(1);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("discards a batch already in flight at payout and leaves the next refresh due", async () => {
+  const { wallet, batch, agent, setUsdc, notify } = await panelWithNotices();
+  await setUsdc(agent, 1_000_000n);
+  const worker = (await wallet.overview()).agents[0]!;
+  const read = batch.getMockImplementation()!;
+  batch.mockImplementationOnce(async keys => {
+    const stale = await read(keys);
+    await setUsdc(agent, 1_950_001n);
+    notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 950_001n, signature: null });
+    return stale;
+  });
+  expect((await wallet.overview({ fresh: true })).agents[0]!.usdcBalance).toBeNull();
+  expect((await wallet.overview()).agents[0]!.usdcBalance?.units).toBe("1950001");
+  expect(batch).toHaveBeenCalledTimes(3);
+});
+
 it("logs once and shows offline balances when a read fails after a payout invalidates it", async () => {
   const { wallet, batch, notify, log } = await panelWithNotices();
   const before = await wallet.overview();

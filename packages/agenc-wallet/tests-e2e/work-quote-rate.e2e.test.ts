@@ -142,9 +142,22 @@ describe("a work quote's yes after something that moves no lamports", () => {
       await wallet.tick();
       expect(wallet.pendingWork()).toEqual([]);
       expect(approvals).toContain(take.id);
+      expect((await wallet.openWork(id, 0, task)).eligibility).toMatchObject({
+        code: "occupied", message: expect.stringContaining("This job was taken by someone else."),
+      });
       await expect(wallet.decideWork(take.id, true)).rejects.toThrow("This job is no longer available to take.");
     } finally { unsubscribe(); }
   }, 30000);
+
+  it("explains an expired claim card on the agent's next exact job read", async () => {
+    const { wallet, id, task } = await setup();
+    const take = await wallet.quoteWork(id, task, "claim");
+    const { sandbox } = world!;
+    sandbox.advanceClock(take.job.deadline - await sandbox.chain.clusterTime() + 1);
+    await wallet.tick();
+    expect(wallet.pendingWork()).toEqual([]);
+    expect((await wallet.openWork(id, 0, task)).eligibility).toMatchObject({ code: "expired", message: "This job expired." });
+  }, 30_000);
 
   it("gives the job back when the worker handed the job to its owner between the card and the yes", async () => {
     const { wallet, id, task } = await setup();

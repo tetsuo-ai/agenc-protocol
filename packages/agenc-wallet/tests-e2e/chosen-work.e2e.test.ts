@@ -62,6 +62,47 @@ async function completedRoom(id: string, task: string) {
 }
 
 describe("chosen open work", () => {
+  it("keeps a claim card on failed or truncated reads and withdraws it on confirmed absence", async () => {
+    let target: string | undefined;
+    let failure = "";
+    let checks = 0;
+    const { wallet, id, task } = await setup(undefined, undefined, undefined, {
+      chain: base => ({
+        ...base,
+        async readRawAccounts(keys, slot) {
+          const index = keys.findIndex(key => key === target);
+          if (index < 0) return base.readRawAccounts(keys, slot);
+          checks++;
+          if (failure === "429" || failure === "timeout") throw new Error(failure);
+          const rows = await base.readRawAccounts(keys, slot);
+          if (failure === "missing") rows[index] = null;
+          if (failure === "truncated") rows[index] = { ...rows[index]!, data: rows[index]!.data.slice(0, 12) };
+          return rows;
+        },
+        async readAccountInfo(key) {
+          if (key === target && failure) throw new Error(failure);
+          return base.readAccountInfo(key);
+        },
+      }),
+    });
+    wallet.setPolls({ visible: true, looking: true });
+    const quote = await wallet.quoteWork(id, task, "claim");
+    target = task;
+    const next = async (problem: string) => {
+      failure = problem;
+      const before = checks;
+      world!.clock.now += 61_000;
+      const cards = await wallet.readPendingWork();
+      expect(checks).toBeGreaterThan(before);
+      return cards;
+    };
+    for (const problem of ["429", "timeout", "truncated"]) expect(await next(problem)).toEqual([quote]);
+    await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject({ code: "NETWORK", retryable: true });
+    expect(await next("")).toEqual([quote]);
+    expect(await next("missing")).toEqual([]);
+    await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/no longer available/);
+  }, 30_000);
+
   it.each(["submit", "release"] as const)("claims only the chosen job, holds its room result and waits for %s", async (action) => {
     const { wallet, id, task, first, sandbox } = await setup();
     expect((await wallet.openWork(id, 0, first)).jobs.map((job) => job.task)).toEqual([first]);

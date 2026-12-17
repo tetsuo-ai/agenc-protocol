@@ -1,5 +1,5 @@
 import { tokenInput, workerTerms, tokenClaimCosts, tokenDeferred } from "./token-reward.js";
-import { money, TokenPaymentShortfall } from "@tetsuo-ai/marketplace-sdk";
+import { money, TokenPaymentShortfall, USDC_MINT } from "@tetsuo-ai/marketplace-sdk";
 // The picker and the executor use the same verified spec, policy filters and claim instruction.
 import { unwrapOption, type Address } from "@solana/kit";
 import { join } from "node:path";
@@ -132,8 +132,8 @@ const eligibilityReasons = {
   available: ["This worker can request a claim.", false],
   missing: ["No task exists at this address. Check the task ID.", false],
   closed: ["This task no longer accepts direct claims.", false],
-  expired: ["The claim deadline has passed.", false],
-  occupied: ["All claim slots are occupied. Check again if a worker releases one.", true],
+  expired: ["This job expired.", false],
+  occupied: ["This job was taken by someone else. Check again if a worker releases it.", true],
   bid_only: ["This task requires an accepted bid.", false],
   capability: ["This worker lacks a required capability. Choose a worker that supports the task.", false],
   reputation: ["This worker's current reputation is below the task minimum.", false],
@@ -229,7 +229,11 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address) {
     if (job && "shortLamports" in job) return { ...refused("funds"), shortLamports: job.shortLamports };
     return job ? { job, eligibility: workEligibility(task, "available") } : refused("unavailable");
   } catch (error) {
-    if (error instanceof TokenPaymentShortfall) return refused("funds", error.message);
+    if (error instanceof TokenPaymentShortfall) {
+      if (error.shortfall?.mint !== USDC_MINT) return refused("funds", error.message);
+      const reason = `Not enough USDC for the claim deposit. Add ${error.shortfall.display} to this agent. Keep SOL for rent and fees.`;
+      return { ...refused("funds", reason), shortUsdc: BigInt(error.shortfall.amount) };
+    }
     return refused("unavailable");
   }
 }
@@ -256,7 +260,8 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   if (task) {
     const exact = await inspect(ctx, agent, task);
     return { jobs: exact.job ? [exact.job] : [], next: null, eligibility: exact.eligibility,
-      ...("shortLamports" in exact && { shortOfMoney: { jobs: 1, neededLamports: exact.shortLamports!.toString() } }) };
+      ...("shortLamports" in exact && { shortOfMoney: { jobs: 1, neededLamports: exact.shortLamports!.toString() } }),
+      ...("shortUsdc" in exact && { shortOfUsdc: { jobs: 1, add: money(exact.shortUsdc!, USDC_MINT).display } }) };
   }
   const now = Date.now();
   for (const [gen, entry] of listings) if (entry.used < now - LISTING_TTL_MS) listings.delete(gen);
@@ -284,6 +289,8 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   let index = Math.min(start, page.addresses.length);
   let shortJobs = 0;
   let needed: bigint | null = null;
+  let usdcJobs = 0;
+  let neededUsdc: bigint | null = null;
   // Leave room in the wallet's 1 MiB frame for prices and the response envelope.
   let bytes = 0;
   pageRows: while (jobs.length < 10 && index < page.addresses.length) {
@@ -299,12 +306,16 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
       } else if ("shortLamports" in result) {
         shortJobs++;
         if (needed === null || result.shortLamports! < needed) needed = result.shortLamports!;
+      } else if ("shortUsdc" in result) {
+        usdcJobs++;
+        if (neededUsdc === null || result.shortUsdc! < neededUsdc) neededUsdc = result.shortUsdc!;
       }
       index++;
     }
   }
   const shortOfMoney: ShortOfMoneyJobs | undefined = needed === null ? undefined : { jobs: shortJobs, neededLamports: needed.toString() };
   return { jobs, next: index >= page.addresses.length ? null : current * PAGE_SPAN + index,
+    ...(neededUsdc !== null && { shortOfUsdc: { jobs: usdcJobs, add: money(neededUsdc, USDC_MINT).display } }),
     ...(relisted && { relisted: true as const }), ...(shortOfMoney && { shortOfMoney }) };
 }
 

@@ -181,18 +181,25 @@ export function rentReader(chain: Chain): facade.ReadAccountSnapshot {
   return async key => allocationAccount(chain, key, await chain.readRawAccount(key));
 }
 
-export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond") {
+export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond", payer?: string) {
+  if (purpose === "reward" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
+    `Not enough USDC for the reward. Add ${money(due - balance, USDC).display}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
   if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
-    `The ${purpose} needs ${money(due, USDC).display} in the paying balance. Keep SOL for rent and fees.`);
+    `The ${purpose} needs ${money(due, USDC).display} in ${payer ?? "the paying balance"}. Fees and rent use SOL.`);
+}
+
+function rewardTerms(entry: RawAccount | null, mint: RawAccount | null, bump: number, price: bigint) {
+  const terms = mintTerms(entry, mint, bump);
+  if (!terms) throw unsupported();
+  if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
+  return terms;
 }
 
 /** Binding ingress always reads the chain. Optional display data never authorizes payment. */
 export async function tokenEntry(chain: Chain, owner: Address, price: bigint, listing = false) {
   const [[entry, bump], account] = await Promise.all([allowlist(), ata(owner)]);
   const rows = checkedBatch(await chain.readRawAccounts([entry, USDC, account]), 3);
-  const terms = mintTerms(rows[0]!, rows[1]!, bump);
-  if (!terms) throw unsupported();
-  if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
+  const terms = rewardTerms(rows[0]!, rows[1]!, bump, price);
   const source = rows[2]!;
   if (listing && (!source || !source.data.length)) {
     const rent = await ataRent(chain, account, source);
@@ -203,8 +210,9 @@ export async function tokenEntry(chain: Chain, owner: Address, price: bigint, li
   return { ...terms, missing: false, rent: 0n, balance };
 }
 
-export async function tokenRent(chain: Chain, owner: Address, price: bigint, task: Address) {
-  await tokenEntry(chain, owner, price);
+export async function tokenRent(chain: Chain, accounts: ReturnType<typeof paymentAccounts>, price: bigint, task: Address, payer: string) {
+  rewardTerms(accounts.entry, accounts.mint, accounts.bump, price);
+  requireUsdc(accounts.usdc, price, "reward", payer);
   const rent = await facade.tokenCustodyRent(rentReader(chain),
     size => chain.getMinimumBalanceForRentExemption(size), task, USDC);
   return rent.vault + rent.ledger;

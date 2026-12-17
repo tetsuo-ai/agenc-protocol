@@ -254,6 +254,12 @@ it("requires the failing classic Transfer inside the paying instruction to expla
   }
 });
 
+it("reports the missing deposit in USDC when a worker has no token account", async () => {
+  const owner = address("11111111111111111111111111111111");
+  await expect(facade.requireTokenPayment(async () => null, owner, address(USDC_MINT), 2_500_000n, "deposit", 6))
+    .rejects.toMatchObject({ name: "TokenPaymentShortfall", shortfall: { mint: USDC_MINT, amount: "2500000", display: "2.5 USDC" } });
+});
+
 it("prices only a missing allocation and rejects invalid records and token accounts", async () => {
   const { getAgentStatsSize, getAgentStatsEncoder, tokenLedgerGrowth } = await import("../src/index.js");
   const owner = address("11111111111111111111111111111111");

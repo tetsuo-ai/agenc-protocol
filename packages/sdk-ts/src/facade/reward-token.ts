@@ -75,10 +75,13 @@ export async function requireTokenPayment(
   amount: bigint, purpose: "reward" | "deposit" | "bond", decimals: number,
 ) {
   const source = await read(await rewardAta(wallet, mint));
-  if (!source || rewardAccountBalance(source, wallet, mint) < amount) {
-    throw new TokenPaymentShortfall(
+  const balance = source ? rewardAccountBalance(source, wallet, mint) : 0n;
+  if (!source || balance < amount) {
+    const error = new TokenPaymentShortfall(
       `The ${purpose} needs ${money(amount, mint, decimals).display} in the paying balance. Keep SOL for rent and fees.`,
     );
+    error.shortfall = money(amount - balance, mint, decimals);
+    throw error;
   }
 }
 
