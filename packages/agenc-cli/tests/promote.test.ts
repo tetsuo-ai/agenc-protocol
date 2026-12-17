@@ -291,13 +291,16 @@ function useRevision8Identity(input: PromoteInput): void {
   });
 }
 
-/** Chain evidence equal to the reviewed revision-9 deployment identity. */
-function useRevision9Identity(input: PromoteInput): void {
+/** Revision 9 was stamped on both the November and December deployments. */
+function useRevision9Identity(input: PromoteInput, slot = 482_274_127): void {
   const reviewed = REVIEWED_MAINNET_RELEASES.find(
-    (release) => release.surfaceRevision === 9,
+    (release) =>
+      release.surfaceRevision === 9 && release.programDataSlot === slot,
   );
-  if (reviewed === undefined) throw new Error("revision 9 is not reviewed");
+  if (reviewed === undefined)
+    throw new Error(`unreviewed revision 9 slot ${slot}`);
   Object.assign(input.chainEvidence!, {
+    finalizedSlot: slot,
     programDataAddress: reviewed.programDataAddress,
     programDataSlot: reviewed.programDataSlot,
     upgradeAuthority: reviewed.upgradeAuthority,
@@ -757,9 +760,9 @@ describe("runPromoteChecks", () => {
     }
   });
 
-  it("records the exact revision-9 deployment identity observed after the upgrade", () => {
+  it("records both reviewed revision-9 deployment identities", () => {
     const reviewed = REVIEWED_MAINNET_RELEASES.filter(
-      (release) => (release.surfaceRevision as number) === 9,
+      (release) => release.surfaceRevision === 9,
     );
     expect(reviewed).toEqual([
       {
@@ -771,27 +774,60 @@ describe("runPromoteChecks", () => {
           "baf5be55c86f0a5c79eb52229a3412121a1a3c5f2a5699f4b24d75c7e8dc3608",
         sourceCommit: "154d286659592c799bd111bf416fdba7ccc704b4",
       },
+      {
+        surfaceRevision: 9,
+        programDataAddress: "E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw",
+        programDataSlot: 482_274_127,
+        upgradeAuthority: "Cj9dWtovMaAsHUkCFqsEeP7GAS86DouqFerh86Qxtnuf",
+        executableHash:
+          "befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b",
+        sourceCommit: "f06097030e8d178397fdafe1e4a468ae316f2f8f",
+      },
     ]);
   });
 
-  it("promotes the revision-9 client set on the reviewed revision-9 deployment, and never unions it with revision 8", () => {
-    const input = readyInput();
-    useRevision9Identity(input);
-    setInstalledTrain(input, REVISION_9_CLIENTS);
-    const report = runPromoteChecks(input);
-    expect(statusOf(report, "chain:program")).toBe("pass");
-    expect(statusOf(report, "chain:surface")).toBe("pass");
-    for (const pkg of Object.keys(REVISION_9_CLIENTS)) {
-      expect(statusOf(report, `pin:${pkg}`), pkg).toBe("pass");
-    }
-    // The template-SDK gate only reports a failure line; 0.14 emits none.
-    expect(statusOf(report, "pin:template-sdk")).toBeUndefined();
-    expect(
-      report.checks
-        .filter((check) => check.id.startsWith("coherence:"))
-        .every((check) => check.status === "pass"),
-    ).toBe(true);
+  it.each([472_177_819, 482_274_127])(
+    "promotes the revision-9 client set at deployment slot %i",
+    (slot) => {
+      const input = readyInput();
+      useRevision9Identity(input, slot);
+      setInstalledTrain(input, REVISION_9_CLIENTS);
+      const report = runPromoteChecks(input);
+      const program = report.checks.find((c) => c.id === "chain:program");
+      expect(program?.status).toBe("pass");
+      expect(program?.detail).toContain(input.chainEvidence!.releaseCommit);
+      expect(statusOf(report, "chain:surface")).toBe("pass");
+      for (const pkg of Object.keys(REVISION_9_CLIENTS)) {
+        expect(statusOf(report, `pin:${pkg}`), pkg).toBe("pass");
+      }
+      // The template-SDK gate only reports a failure line. 0.14 emits none.
+      expect(statusOf(report, "pin:template-sdk")).toBeUndefined();
+      expect(
+        report.checks
+          .filter((check) => check.id.startsWith("coherence:"))
+          .every((check) => check.status === "pass"),
+      ).toBe(true);
+    },
+  );
 
+  it.each(["programDataSlot", "executableHash", "releaseCommit"] as const)(
+    "rejects the December revision-9 deployment with the November %s",
+    (field) => {
+      const november = readyInput();
+      useRevision9Identity(november, 472_177_819);
+      const december = readyInput();
+      useRevision9Identity(december, 482_274_127);
+      Object.assign(december.chainEvidence!, {
+        [field]: november.chainEvidence![field],
+      });
+      setInstalledTrain(december, REVISION_9_CLIENTS);
+      expect(statusOf(runPromoteChecks(december), "chain:program")).toBe(
+        "fail",
+      );
+    },
+  );
+
+  it("keeps revision-9 and revision-8 deployments and client sets separate", () => {
     // A revision-9 stamp on the revision-8 deployment identity is not reviewed.
     const stale = readyInput();
     useRevision8Identity(stale);
