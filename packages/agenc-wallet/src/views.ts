@@ -12,7 +12,7 @@ import type {
   JobView,
   Money,
 } from "./client/types.js";
-import { SOL_AMOUNT_WORDS, solText, type AmountWords } from "./market.js";
+import { FEE_HEADROOM_LAMPORTS, SOL_AMOUNT_WORDS, solText, type AmountWords } from "./market.js";
 import { usdcText } from "./token.js";
 import { lamportsToCents } from "./pricing.js";
 import type { ActivityRecord, ApprovalRecord, JobRecord } from "./store.js";
@@ -196,6 +196,14 @@ function statusText(
   usdPerSol: number | null,
 ): string {
   const amount = formatMoney(price);
+  if (job.postingSend?.step === "cancel") return "Waiting for cancellation to confirm. Market will check again.";
+  if (job.postingSend) return "Waiting for publication to confirm. Market will check again.";
+  if (job.postingStopped && job.error) return job.error;
+  if (job.phase === "hiring" && job.signatures.hire) return "Checking the funding transaction. Market will check again.";
+  if (job.phase === "hired") {
+    if (job.refundBlockedLamports) return blockedRefundText(job, job.refundBlockedLamports);
+    return job.error ?? "Funded. Publication is not confirmed yet.";
+  }
   if (job.mint === USDC_MINT && job.role === "buying" && status === "refunded")
     return job.error ?? "Refund recorded. Check USDC credits on Home.";
   if (job.role === "buying" && status === "delivered" && job.tokenReward && job.mint !== USDC_MINT) {
@@ -318,6 +326,20 @@ export function receiptUrlFor(job: JobRecord, network: string): string | null {
   return `https://agenc.ag/receipt/${signature}`;
 }
 
+function unclaimedRefund(job: JobRecord, record: bigint, fee: bigint): string {
+  const units = BigInt(job.priceLamports);
+  const amount = job.mint === USDC_MINT ? usdcText(units) : solText(units);
+  // The quote includes accounts that an unpublished job might never have opened.
+  const quote = job.approvedCosts;
+  const rent = quote?.networkFees
+    ? BigInt(quote.total) - BigInt(quote.kept) - BigInt(quote.networkFees) - FEE_HEADROOM_LAMPORTS : 0n;
+  const deposits = rent > 0n ? ` The original quote included ${solText(rent)} in refundable rent.` : "";
+  const cost = record > 0n ? ` The one-time marketplace record costs ${solText(record)}.` : "";
+  return `Cancelling refunds the full ${job.kind === "request" ? "reward" : "price"} of ${amount} to the payer.${deposits} ` +
+    `Cleanup returns the refundable SOL rent actually paid. Cancellation and cleanup each cost up to ${solText(fee)} in network fees.${cost} ` +
+    "Fees and permanent rent stay paid.";
+}
+
 export function jobView(
   job: JobRecord,
   context: {
@@ -339,6 +361,7 @@ export function jobView(
      * Null when not known.
      */
     firstRecordCostLamports?: bigint | null;
+    refundFeeLamports?: bigint;
     /** Settings > Market: turn down deliveries that cannot be read, by itself (on unless false). */
     turnDownUnreadable?: boolean;
   },
@@ -347,6 +370,11 @@ export function jobView(
   const price = money(job.priceLamports, context.usdPerSol, job.mint ?? (job.tokenReward ? "unknown" : null));
   const buying = job.role === "buying";
   const kind = job.kind ?? "hire";
+  const canCancel = buying && !job.terms?.contest && job.unclaimed && !job.postingSend && job.task && job.payer &&
+    (context.isOwner || job.payer === "agent") && (status === "waiting" || (status === "starting" && job.phase === "hired")) &&
+    (!job.mint || job.mint === USDC_MINT) && (!job.tokenReward || job.mint === USDC_MINT);
+  const refundQuote = canCancel && context.firstRecordCostLamports != null && context.refundFeeLamports !== undefined
+    ? unclaimedRefund(job, context.firstRecordCostLamports, context.refundFeeLamports) : undefined;
   // Only a hired service can be rated: a rating is kept on its listing.
   const canRate = buying && kind === "hire" && status === "paid" && job.rating === null && !job.tidied;
   // Turning a delivery down is a person's call.
@@ -376,6 +404,8 @@ export function jobView(
     ...(typeof job.hiredAt === "number" && job.hiredAt > 0 && { hiredAt: job.hiredAt }),
     price,
     status,
+    ...(buying && (job.publicationVerified !== undefined || job.postingSend) &&
+      { publicationVerified: job.publicationVerified === true && !job.postingSend }),
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
     // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).
@@ -430,10 +460,10 @@ export function jobView(
     canRefund:
       buying && (!job.terms?.contest || status === "needs_approval") &&
       (status === "needs_approval" ||
-        // An agent cancels only a job it paid for itself.
-        (status === "waiting" && (context.isOwner || job.payer === "agent")) ||
+        refundQuote !== undefined ||
         // Turning down a delivery is a person's call, not an agent's.
         canTurnDown),
+    ...(refundQuote && { refundQuote }),
     canRate,
     rating: job.rating,
     ratingCost:

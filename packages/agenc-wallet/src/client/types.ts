@@ -598,6 +598,10 @@ export interface JobView {
   canApprove: boolean;
   canAskChanges: boolean;
   canRefund: boolean;
+  /** Full unclaimed refund and maximum costs in their original currencies. */
+  refundQuote?: string;
+  /** Only true after reading back the expected on-chain job spec. */
+  publicationVerified?: boolean;
   canRate: boolean;
   /** 1 to 5 once rated. */
   rating: number | null;

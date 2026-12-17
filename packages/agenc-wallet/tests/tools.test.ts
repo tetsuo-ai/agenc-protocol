@@ -241,7 +241,7 @@ describe("market_post", () => {
   });
 
   it("posts as the agent, in cents, and passes the call's key", async () => {
-    const { client, calls } = wallet({ "market.post": { job: job(), approval: null } });
+    const { client, calls } = wallet({ "market.post": { job: job({ publicationVerified: true }), approval: null } });
     const result = await runMarketTool(
       client,
       "agent_1",
@@ -315,8 +315,18 @@ describe("market_post", () => {
     const broke = await runMarketTool(failed.client, "agent_1", "market_post", { request: "A sonnet.", reward_usd: 6 });
     expect(broke).toMatchObject({
       ok: false,
-      message: "The request was not posted and nothing was spent. There was not enough money to post the request. Nothing was spent.",
+      message: "There was not enough money to post the request. Nothing was spent.",
     });
+  });
+
+  it("reports publication and payment uncertainty without claiming success or zero spend", async () => {
+    for (const status of ["starting", "failed", "refunded", "waiting"] as const) {
+      const statusText = status === "refunded" ? "Refund issued." : "Check the task and balances.";
+      const client = wallet({ "market.post": { job: job({ status, error: statusText, statusText }), approval: null } }).client;
+      const result = await runMarketTool(client, "agent_1", "market_post", { request: "A sonnet.", reward_usd: 6 });
+      expect(result.message).toContain(statusText);
+      expect(result.message).not.toMatch(/Anyone can read|nothing was spent/i);
+    }
   });
 });
 

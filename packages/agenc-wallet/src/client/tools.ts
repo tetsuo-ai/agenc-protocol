@@ -276,6 +276,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.kind === "request" ? { posted_request: jobTitle(job.title) } : { service: jobTitle(job.title) }),
     status: job.status,
     status_text: job.statusText,
+    ...(job.refundQuote && { refund_quote: job.refundQuote }),
     price: formatMoney(job.price),
     currency: job.price.mint == null ? "SOL" : job.price.mint === USDC_MINT && job.price.decimals === 6 ? "USDC" : "unsupported",
     request: job.request,
@@ -557,14 +558,14 @@ export async function runMarketTool(
       if (job.status === "failed") {
         return {
           ok: false,
-          message: `The request was not posted and nothing was spent. ${job.error ?? ""}`.trim(),
+          message: job.error ?? "The request could not be confirmed. Check it in Market.",
           job: describeJob(job, now()),
           ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };
       }
       return {
         ok: true,
-        message: `${job.statusText} Anyone can read the request. Call market_status with this job_id to follow it.`,
+        message: `${job.statusText}${job.status === "waiting" && job.publicationVerified === true ? " Anyone can read the request." : ""} Call market_status with this job_id to follow it.`,
         job: describeJob(job, now()),
           ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
       };

@@ -865,13 +865,42 @@ export async function requestWorker(chain: Chain, task: Address): Promise<Addres
   return null;
 }
 
-/** True once the job spec is pinned and providers can start. */
-export async function isActivated(chain: Chain, task: Address): Promise<boolean> {
+/** Only the funded task we created can authorize publication or an unclaimed refund. */
+export async function inspectFunding(chain: Chain, task: Address, creator: Address,
+  job: Pick<import("./store.js").JobRecord, "kind" | "mint" | "priceLamports" | "jobSpecHashHex">) {
+  const found = await facade.readTask(snapshotReader(chain), task);
+  if (found.kind === "missing") return null;
+  const mismatch = () => new WalletError("NOT_ALLOWED", "The funded job does not match the wallet's records.");
+  if (found.kind === "closed") {
+    if (found.marker.creator !== creator) throw mismatch();
+    return { status: found.status, unclaimed: false, deadline: 0 };
+  }
+  const row = found.task;
+  const status = STATUS_NAMES[Number(row.status)];
+  const hash = values.hexToBytes(job.jobSpecHashHex);
+  const description = new Uint8Array(row.description);
+  if (!status || row.creator !== creator || row.rewardAmount !== BigInt(job.priceLamports) || taskMint(row) !== job.mint ||
+      !(job.kind === "request" ? bytesEqual(description, requestDescription(hash)) : bytesEqual(description.subarray(32), hash)))
+    throw mismatch();
+  return { status, unclaimed: status === "open" && row.currentWorkers === 0 && row.completions === 0, deadline: Number(row.deadline) };
+}
+
+/** A different commitment is neither proof of publication nor permission to overwrite it. */
+export async function activationState(chain: Chain, task: Address,
+  expected?: { creator: Address; hash: Uint8Array; uri: string | null }) {
   const [pda] = await findTaskJobSpecPda({ task });
   const spec = await readProgramAccount(chain, pda, getTaskJobSpecDiscriminatorBytes(), (data) =>
     getTaskJobSpecDecoder().decode(data),
-  );
-  return spec !== null && spec.jobSpecUri.trim().length > 0;
+  undefined, expected && { isAbsent: row => row.owner === SYSTEM_PROGRAM_ADDRESS && !row.data.length });
+  if (!spec) return "missing";
+  if (spec.task !== task || !spec.jobSpecUri.trim() || (expected && (spec.creator !== expected.creator ||
+      !bytesEqual(spec.jobSpecHash, expected.hash) || (expected.uri !== null && spec.jobSpecUri !== expected.uri)))) return "different";
+  return "verified";
+}
+
+/** Cleanup only needs to know whether a pointer exists. */
+export async function isActivated(chain: Chain, task: Address): Promise<boolean> {
+  return await activationState(chain, task) === "verified";
 }
 
 /** Pin the attested job spec so providers can read it and start. */

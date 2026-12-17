@@ -29,7 +29,7 @@ import { CENT, eventually, setEarnWithApproval, startWorld, type World } from ".
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
 
-const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"],
+const executor = { argv: [process.execPath, "-e", "require('node:fs').writeSync(1, 'Room output')", "{prompt}"],
   mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
 const EARN = { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 100 };
 
@@ -209,7 +209,8 @@ it("keeps a Submit refused in its preflight for another reason until it is known
   expect(sends.signatures.length - before).toBe(1);
   expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(sends.signatures.at(-1));
   expect(await world!.balance(quote.job.worker)).toBe(worker);
-  const line = log.find(entry => entry.includes("did not go through"));
+  const line = log.find(entry => entry.includes("awaiting confirmation"));
+  expect(log.some(entry => entry.includes("did not go through"))).toBe(false);
   expect(line).toContain("SolanaError #-32002 (preflight refused) unitsConsumed 200000 <- SolanaError #4615038 (compute budget exceeded) index 3");
   expect(line).toContain("program logs: AgenC invoke [1] | Instruction: SubmitTaskResult | AgenC consumed 200000 of 200000 compute units");
   world!.sandbox.market.expireBlockhash();
@@ -316,11 +317,12 @@ it("looks at a pending step again by itself while the worker's own loop is slow,
 }, 30_000);
 
 it("records a Submit that landed although its send had no answer, as a confirmed send", async () => {
-  const { wallet, id, task, sends } = await setup();
+  const { wallet, id, task, sends, log } = await setup();
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
   sends.plan = ["land-then-lose"];
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(log.some(entry => entry.includes("did not go through"))).toBe(false);
   expect(sends.count).toBeGreaterThan(0);
   expect(journal(id).openClaim).toBeNull();
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);

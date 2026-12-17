@@ -54,13 +54,17 @@ function hire(patch: Partial<JobRecord> = {}): JobRecord {
 
 describe("a held-up hire, for the buyer", () => {
   it("says the provider gave it back and when the price comes back", () => {
-    const view = jobView(hire({ providerGaveBack: true, autoRefundAt: NOW + 45 * 60_000, deadline: NOW_SECS + 45 * 60 }), context);
+    const returned = hire({ providerGaveBack: true, autoRefundAt: NOW + 45 * 60_000, deadline: NOW_SECS + 45 * 60 });
+    const quoted = { ...context, firstRecordCostLamports: 0n, refundFeeLamports: 5_000n };
+    expect(jobView(returned, quoted).canRefund).toBe(false);
+    const view = jobView({ ...returned, unclaimed: true }, quoted);
     expect(view.status).toBe("waiting");
     expect(view.statusText).toBe(
       "The provider took this job and gave it back without doing it. The price comes back in 45 minutes, when the job is cancelled. You can cancel it now in Jobs to get it back sooner.",
     );
     expect(view.statusText).not.toMatch(/Waiting for the provider to start/);
     expect(view.canRefund).toBe(true);
+    expect(view.refundQuote).toContain("0.002 SOL");
   });
 
   it("still says waiting to start for a hire nobody took", () => {

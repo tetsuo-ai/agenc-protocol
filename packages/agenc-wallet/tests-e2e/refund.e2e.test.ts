@@ -105,7 +105,7 @@ describe("refunds", () => {
     expect(refunded.status).toBe("refunded");
   });
 
-  it("cancels after the deadline when the provider started and never delivered", async () => {
+  it.each(["automatic", "manual"])("cancels after the deadline when the provider started and never delivered (%s)", async mode => {
     world = await startWorld();
     const { wallet, sandbox, clock } = world;
     const listing = await sandbox.addService({
@@ -122,15 +122,18 @@ describe("refunds", () => {
     await sandbox.workOnce();
     const working = await wallet.getJob(job.id, true);
     expect(working.status).toBe("working");
+    expect(working.canRefund).toBe(false);
+    expect(working.refundQuote).toBeUndefined();
     // A started job cannot be cancelled before the provider's deadline.
     await expect(wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
 
     sandbox.advanceClock(600 + 180);
     clock.now += 13 * 60_000;
-    await wallet.tick();
+    if (mode === "manual") await wallet.refundJob(job.id, true);
+    else await wallet.tick();
     const refunded = await wallet.getJob(job.id, true);
     expect(refunded.status).toBe("refunded");
-    expect(refunded.statusText).toMatch(/did not deliver in time/);
+    if (mode === "automatic") expect(refunded.statusText).toMatch(/did not deliver in time/);
   });
 
   it("holds the price when a person turns a delivery down, and refunds the buyer when the provider does not dispute", async () => {
