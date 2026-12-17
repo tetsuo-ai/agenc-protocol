@@ -83,6 +83,7 @@ import {
   type AgentRegistration,
   type HireRecord,
   type ProtocolConfig,
+  type SendOptions,
   type ServiceListing,
   type Task,
   type TaskSubmission,
@@ -637,7 +638,7 @@ function gateArgs(gate: GateAccounts): { moderator: Address; moderatorIsAttestor
 /** Only the allocations in this instruction leave the payer now. Later work keeps its separate reserve. */
 async function tokenSend(
   chain: Chain, signer: KeyPairSigner, instructions: Instruction[], rent: () => Promise<bigint[]>,
-  options?: { assertAuthorized?: () => void; maxRetries?: number },
+  options?: Pick<SendOptions, "assertAuthorized" | "maxRetries" | "onSigned">,
 ) {
   const quoted = await rent();
   const total = quoted.reduce((sum, amount) => sum + amount, 0n);
@@ -689,6 +690,7 @@ export async function sendHire(
   gate: GateAccounts,
   protocolFeeBps: number,
   rentTerms: string,
+  options?: Pick<SendOptions, "onSigned">,
 ): Promise<string> {
   const guards = await hireCostAssertions(protocolFeeBps, rentTerms);
   const ix = await facade.hireFromListingHumanless({
@@ -708,9 +710,9 @@ export async function sendHire(
   if (intent.mint) {
     const task = await taskAddressFor(buyer.address, intent.taskId);
     return (await tokenSend(chain, buyer, [...guards, hire],
-      () => tokenCreationRent(chain, buyer.address, task, intent.priceLamports, true))).signature;
+      () => tokenCreationRent(chain, buyer.address, task, intent.priceLamports, true), options)).signature;
   }
-  return (await chain.clientFor(buyer).send([...guards, hire])).signature;
+  return (await chain.clientFor(buyer).send([...guards, hire], options)).signature;
 }
 
 /**
@@ -776,6 +778,7 @@ export async function sendRequest(
   chain: Chain,
   creator: KeyPairSigner,
   intent: RequestIntent,
+  options?: Pick<SendOptions, "onSigned">,
 ): Promise<string> {
   const client = chain.clientFor(creator);
   const ix = await facade.createTaskHumanless({
@@ -792,9 +795,9 @@ export async function sendRequest(
   if (intent.mint) {
     const task = await taskAddressFor(creator.address, intent.taskId);
     return (await tokenSend(chain, creator, [create],
-      () => tokenCreationRent(chain, creator.address, task, intent.rewardLamports, false))).signature;
+      () => tokenCreationRent(chain, creator.address, task, intent.rewardLamports, false), options)).signature;
   }
-  const result = await client.send([create]);
+  const result = await client.send([create], options);
   return result.signature;
 }
 
