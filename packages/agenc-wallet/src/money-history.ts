@@ -230,12 +230,20 @@ export function indexChange(store: StateStore, s: WalletState, change: AccountCh
   if (!previous?.usdcMovements && change.usdcMovements) onMovement?.(s, row);
 }
 
+export function historyUnfinished(cursor?: Cursor): boolean {
+  return Boolean(cursor?.backfill?.length || cursor?.before || cursor?.gap || cursor?.missingCheckpoint);
+}
+
 export async function indexAccountChanges(chain: Chain, store: StateStore, account: Address, main: Address, own: ReadonlySet<string>,
   onDeposit: (draft: WalletState, row: HistoryRow) => void, reads: HistoryReads = new Map(),
-  onMovement?: (draft: WalletState, row: HistoryRow) => void) {
-  for (const address of [account, await ata(account)]) {
-    await indexAddress(chain, store, address, account, main, own, onDeposit, reads, onMovement);
-  }
+  onMovement?: (draft: WalletState, row: HistoryRow) => void, options?: { token: boolean; unfinishedOnly: boolean }) {
+  const index = (address: Address) => indexAddress(chain, store, address, account, main, own, onDeposit, reads, onMovement);
+  const foundToken = (!options?.unfinishedOnly || historyUnfinished(store.state.moneyCursors?.[account])) && await index(account);
+  // An owner receipt can prove the ATA existed before a balance panel ever saw it.
+  if (options && !options.token && !foundToken) return;
+  const token = await ata(account);
+  const cursor = store.state.moneyCursors?.[token];
+  if (!options?.unfinishedOnly || !cursor || historyUnfinished(cursor)) await index(token);
 }
 
 async function indexAddress(chain: Chain, store: StateStore, address: Address, account: Address, main: Address, own: ReadonlySet<string>,
@@ -244,7 +252,12 @@ async function indexAddress(chain: Chain, store: StateStore, address: Address, a
   const cursor = store.state.moneyCursors?.[address] ?? {};
   const read = async (before?: string, until?: string): Promise<ChangePage> => {
     try {
-      if (chain.accountChanges) return await chain.accountChanges(address, before, until, account, reads);
+      if (chain.accountChanges) {
+        const page = await chain.accountChanges(address, before, until, account, reads);
+        // Never advance either checkpoint past a row we cannot attribute or record.
+        if (page.rows.every(row => row.account === account && row.signature &&
+            /^-?\d+$/.test(row.delta) && /^\d+$/.test(row.payerFee))) return page;
+      }
     } catch { /* Retain the checkpoint for the next tick. */ }
     return { rows: [], end: false, gap: "Transaction history is unavailable." };
   };
@@ -267,13 +280,14 @@ async function indexAddress(chain: Chain, store: StateStore, address: Address, a
   retain(live, undefined, head);
   if (back && range) retain(back, range.before, range.until);
   const gap = (!live.end && live.gap) || ranges.find(r => r.gap)?.gap;
-  if (!live.rows.length && !range && !gap && !cursor.gap && !missingCheckpoint) return;
+  // Keep the owner of a verified ATA even if its first page is empty.
+  if (!live.rows.length && !range && !gap && !cursor.gap && !missingCheckpoint && (address === account || cursor.owner)) return false;
+  const changes = [...live.rows, ...(back?.rows ?? [])];
   store.update(s => {
-    for (const change of [...live.rows, ...(back?.rows ?? [])]) {
-      if (change.account === account) indexChange(store, s, change, main, own, onDeposit, onMovement);
-    }
+    for (const change of changes) indexChange(store, s, change, main, own, onDeposit, onMovement);
     const newest = live.rows[0]?.signature ?? head;
     (s.moneyCursors ??= {})[address] = { ...(address !== account && { owner: account }), ...(newest && { head: newest }), ...(ranges.length && { backfill: ranges }),
       ...(gap && { gap }), ...(missingCheckpoint && { missingCheckpoint }) };
   });
+  return changes.some(change => change.tokenDelta?.mint === USDC);
 }

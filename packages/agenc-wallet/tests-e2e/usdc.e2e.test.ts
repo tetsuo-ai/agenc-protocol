@@ -55,6 +55,7 @@ import {
 import { cancelShortfall, creatorRecordCost, readListing, readProtocolConfig, readTask, sendDisputeTurnDown, solText } from "../src/market.js";
 import { readSettledDelivery } from "../src/delivery-history.js";
 import { readSettlementFacts } from "../src/settlement.js";
+import { money as walletMoney } from "../src/views.js";
 import { createHostedServices } from "../src/services.js";
 import { reviewRpc } from "./review-rpc.js";
 import { claimTrace } from "./claim-trace.js";
@@ -1228,6 +1229,138 @@ it("reads the entry, mint and ATA in the visible balance batch and skips them on
   expect(overview.usdcEnabled).toBe(true);
   expect(formatMoney(overview.main.usdcBalance!)).toBe("10.000000 USDC");
   expect(reads).toBe(1);
+});
+
+it.each([false, true])("finds an ATA-only receipt on a cold history request (first batch offline %s)", async offline => {
+  const reads: Address[] = [];
+  let probes = 0;
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys) {
+    probes++;
+    if (offline && probes === 1) throw Error("offline");
+    return base.readRawAccounts(keys);
+  }, async accountChanges(...args) {
+    const [address, , until, owner] = args;
+    reads.push(address);
+    if (!owner || address === owner) return base.accountChanges!(...args);
+    return { rows: until ? [] : [{ signature: "incoming", account: owner, delta: "0", payerFee: "0",
+      at: 1, failed: false, externalSender: null, tokenDelta: walletMoney(123n, null, USDC) }], end: true };
+  } }) });
+  const owner = await seed(123n);
+  const { wallet } = world;
+  const page = await wallet.readMoneyHistory();
+  expect(page.rows.some(row => row.kind === "deposit")).toBe(true);
+  expect(page.catchingUp).toBe(offline);
+  if (offline) {
+    expect(reads).toEqual([owner]);
+    reads.length = 0;
+    world.clock.now += 5 * 60_000;
+    await wallet.tick();
+  }
+  expect(reads).toEqual([owner, await ata(owner)]);
+  expect(probes).toBe(offline ? 2 : 1);
+  expect(wallet.moneyHistory().rows.filter(row => row.signature === "incoming"))
+    .toMatchObject([{ account: owner, tokenDelta: { units: "123" } }]);
+});
+
+it("skips missing and rent-only token addresses, then indexes an empty frozen account", async () => {
+  const reads: Address[] = [];
+  world = await startWorld({ chain: base => ({ ...base,
+    accountChanges: (...args) => { reads.push(args[0]); return base.accountChanges!(...args); },
+  }) });
+  const owner = await seed(null);
+  const { wallet } = world;
+  const agent = (await wallet.createAgent("Writer")).address as Address;
+  put(await ata(owner), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS);
+  await wallet.tick();
+  expect(reads).toEqual([owner, agent]);
+  reads.length = 0;
+  await wallet.overview({ fresh: true });
+  await wallet.tick();
+  await wallet.overview({});
+  await wallet.tick();
+  expect(reads).toEqual([]);
+  await fund(agent, 0n, 2);
+  await wallet.overview({ fresh: true });
+  await wallet.tick();
+  expect(reads).toEqual([owner, agent, await ata(agent)]);
+  reads.length = 0;
+  world.clock.now += 5 * 60_000;
+  await wallet.tick();
+  expect(reads).toEqual([]);
+});
+
+it.each(["offline", "wrong owner"])("retries only the failed token history at the next idle pass (%s)", async failure => {
+  const reads: Address[] = [];
+  let balances = 0;
+  let deposit = false, failing = false;
+  world = await startWorld({ chain: base => ({ ...base,
+    readRawAccounts: (...args) => { balances++; return base.readRawAccounts(...args); },
+    getBalances: keys => { balances++; return base.getBalances(keys); },
+    async accountChanges(...args) {
+      const [address, , until, owner] = args;
+      reads.push(address);
+      if (!deposit || !owner || address === owner) return base.accountChanges!(...args);
+      if (failing && failure === "offline") throw Error("offline");
+      const row = { signature: "incoming", account: failing ? address : owner, delta: "0", payerFee: "0",
+        at: 1, failed: false, externalSender: null, tokenDelta: walletMoney(321_000n, null, USDC) };
+      return { rows: until === row.signature ? [] : [row], end: true };
+    },
+  }) });
+  const owner = await seed(0n);
+  const token = await ata(owner);
+  const { wallet } = world;
+  wallet.setPolls({ visible: true, looking: true });
+  await wallet.tick();
+  await wallet.tick();
+  reads.length = 0;
+  deposit = failing = true;
+  await fund(owner, 321_000n);
+  await wallet.overview({ fresh: true });
+  await wallet.tick();
+  expect(reads).toEqual([owner, token]);
+  expect(wallet.moneyHistory().gaps).toEqual([{ account: owner, message: expect.stringContaining("USDC") }]);
+  failing = false;
+  reads.length = 0;
+  balances = 0;
+  world.clock.now += 5 * 60_000;
+  await wallet.tick();
+  expect(reads).toEqual([token]);
+  expect(balances).toBe(0);
+  expect(wallet.moneyHistory().gaps).toEqual([]);
+  expect(wallet.moneyHistory().rows.filter(r => r.signature === "incoming"))
+    .toMatchObject([{ account: owner, tokenDelta: { units: "321000" } }]);
+});
+
+it("advances a token head and fills its gap after restart and account closure", async () => {
+  const pages: [string | undefined, string | undefined][] = [];
+  let pruned = true;
+  world = await startWorld({ chain: base => ({ ...base, async accountChanges(...args) {
+    const [address, before, until, owner] = args;
+    if (!owner || address === owner) return base.accountChanges!(...args);
+    pages.push([before, until]);
+    const row = (signature: string) => ({ signature, account: owner, delta: "0", payerFee: "0",
+      at: 1, failed: false, externalSender: null, tokenDelta: walletMoney(1_000_000n, null, USDC) });
+    if (before === "older" && !pruned) return { rows: [row("missing")], end: true };
+    if (until) return { rows: until === "older" ? [row("new")] : [], end: true };
+    return { rows: before ? [] : [row("older")], end: false, gap: "Receipt is pruned." };
+  } }) });
+  const owner = await seed();
+  await world.wallet.overview({ fresh: true });
+  await world.wallet.tick();
+  await world.wallet.close();
+  put(await ata(owner), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS);
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  const page = world.wallet.moneyHistory({ account: owner });
+  expect(page.gaps).toEqual([{ account: owner, message: "USDC history. Receipt is pruned." }]);
+  expect(page.rows.map(r => r.signature)).toContain("new");
+  pruned = false;
+  await world.wallet.tick();
+  expect(pages).toEqual([[undefined, undefined], [undefined, "older"], ["older", undefined],
+    [undefined, "new"], ["older", undefined]]);
+  const caught = world.wallet.moneyHistory({ account: owner });
+  expect(caught.gaps).toEqual([]);
+  expect(caught.rows.filter(r => r.tokenDelta).map(r => r.signature).sort()).toEqual(["missing", "new", "older"]);
 });
 
 it.skipIf(!programPath)("does not rescan history on a SOL-only pass and detects the next USDC change", async () => {

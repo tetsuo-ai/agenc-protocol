@@ -11,7 +11,7 @@ import { isTransferRequest, type CreditQuote, type CreditRequest, type HistoryQu
 import { creditRequest, creditTerms, creditText, listCredits } from "./usdc-credits.js";
 import type { TransferReservation } from "./operation-receipts.js";
 import { contestStake } from "./contest-retirement.js";
-import { classifyChange, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type HistoryReads } from "./money-history.js";
+import { classifyChange, historyUnfinished, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type HistoryReads } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, operationMemo, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
 import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
@@ -1455,8 +1455,11 @@ export class AgencWallet {
     catch { this.#usdcEnabled = false; return null; }
     const balances = new Map<string, { units: bigint; frozen: boolean }>();
     wallets.forEach(({ id, address }, i) => {
-      try { balances.set(id, tokenAccount(rows[count + i]!, address) ?? { units: 0n, frozen: false }); }
-      catch { /* An unverifiable ATA is unavailable, never zero. */ }
+      try {
+        const token = tokenAccount(rows[count + i]!, address);
+        this.#historyTokens.set(id, token?.units ?? (this.#historyTokens.get(id) != null ? "closed" : null));
+        balances.set(id, token ?? { units: 0n, frozen: false });
+      } catch { /* An unverifiable ATA is unavailable, never zero. */ }
     });
     try { this.#usdcEnabled = !!mintTerms(rows[count * 2]!, rows[count * 2 + 1]!, bump); }
     catch { this.#usdcEnabled = false; return balances; }
@@ -1504,7 +1507,6 @@ export class AgencWallet {
     const values = new Map<string, bigint>(this.#balances?.values ?? []);
     wallets.forEach((wallet, index) => values.set(wallet.id, amounts[index]!));
     const usdc = rows && bump !== undefined ? this.#panelTokens(wallets, rows, bump) : null;
-    if (usdc) for (const [id, token] of usdc) this.#historyTokens.set(id, token.units);
     this.#balances = { at: this.#now(), values, usdc, offline: false };
     // Remembered across restarts, so a busy network never shows an agent
     // with nothing when it has money.
@@ -11532,16 +11534,17 @@ export class AgencWallet {
    * still missing, say so instead of showing a history that disagrees with Home.
    */
   async readMoneyHistory(input: HistoryQuery = {}) {
-    const caught = input.before ? true : await catchUp(() => this.#noticeDeposits());
+    const caught = input.before ? true : await catchUp(() => this.#noticeDeposits("requested"));
     const page = this.moneyHistory(input);
     const accounts = this.#walletIds().map(account => String(account.address));
-    return { ...page, catchingUp: !caught || historyBehind(this.#store.state, this.#store.archive, accounts, this.#now()) };
+    return { ...page, catchingUp: !caught || this.#tokenCheckDue || historyBehind(this.#store.state, this.#store.archive, accounts, this.#now()) };
   }
 
   #historySeen: { key: string; at: number } | null = null;
-  // An intentional SOL-only batch is not a USDC movement. Remember the last
-  // verified units for history comparison only, never for display or spending.
-  readonly #historyTokens = new Map<string, bigint>();
+  // Zero is an initialized ATA, null a verified absence. A SOL-only batch
+  // preserves these history hints. Never use them for display or spending.
+  readonly #historyTokens = new Map<string, bigint | "closed" | null>();
+  #tokenCheckDue = false;
   #balanceKey(balances: BalanceSnapshot): string {
     return [...balances.values].map(([id, lamports]) =>
       `${id}:${lamports}:${this.#historyTokens.get(id) ?? "?"}`).sort().join(",");
@@ -11563,25 +11566,26 @@ export class AgencWallet {
     const wallets = this.#walletIds().map(wallet => wallet.id).sort().join(",");
     const last = this.#balancePass;
     if (quiet && !this.#balanceReadDue && last !== null && last.wallets === wallets && now >= last.at && now - last.at < IDLE_BALANCE_PASS_MS &&
-        this.#balances?.offline === false && !this.#historyUnfinished()) return;
+        this.#balances?.offline === false) {
+      if (this.#historyUnfinished()) await this.#noticeDeposits("unfinished");
+      return;
+    }
     this.#balanceReadDue = false;
     const balances = shared && this.#balances === shared && now >= shared.at && now - shared.at < MARKET_JOB_MS
       ? shared : await this.#readBalances("pass");
     this.#balancePass = balances.offline ? null : { at: now, wallets };
     const key = this.#balanceKey(balances);
     const seen = this.#historySeen;
-    if (!balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs() &&
-        !this.#historyUnfinished()) return;
-    // A failed history read is tried again at the next idle pass, not 30 minutes later.
-    try { await this.#noticeDeposits(); } catch (error) { this.#balanceReadDue = true; throw error; }
-    // A pass that failed throws before this line and is tried again next time.
-    this.#historySeen = { key, at: now };
+    const kept = !balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs();
+    if (kept && !this.#historyUnfinished()) return;
+    await this.#noticeDeposits(kept ? "unfinished" : "all");
+    // Retrying one address must not extend the check interval for the others.
+    if (!kept) this.#historySeen = { key, at: now };
   }
 
   /** A read of the history that stopped part way (a page left, a gap, a missing checkpoint) goes on at every pass. */
   #historyUnfinished(): boolean {
-    return Object.values(this.#store.state.moneyCursors ?? {}).some(cursor =>
-      Boolean(cursor.backfill?.length || cursor.before || cursor.gap || cursor.missingCheckpoint));
+    return this.#tokenCheckDue || Object.values(this.#store.state.moneyCursors ?? {}).some(historyUnfinished);
   }
 
   #usdcActivity(draft: WalletState, row: HistoryRow): boolean {
@@ -11603,26 +11607,51 @@ export class AgencWallet {
     return received;
   }
 
-  async #noticeDeposits(): Promise<void> {
+  /** History can open before the first balance panel. Batch unknown ATAs on
+   * that request, retrying a failed batch without blocking SOL history. */
+  async #checkHistoryTokens(unknown: { id: string; address: Address }[]): Promise<void> {
+    this.#tokenCheckDue = unknown.length > 0;
+    if (!this.#tokenCheckDue || this.#polls.backingOff() || this.#chain.rpcPaused || this.#chain.savingReserve) return;
+    const keys = await Promise.all(unknown.map(w => ata(w.address)));
+    const rows = await this.#chain.readRawAccounts(keys).then(batch => checkedBatch(batch, keys.length)).catch(() => null);
+    if (!rows) return;
+    this.#tokenCheckDue = false;
+    unknown.forEach(({ id, address }, i) => {
+      if (this.#historyTokens.has(id)) return; // A panel answered during this read.
+      try { this.#historyTokens.set(id, tokenAccount(rows[i]!, address)?.units ?? null); }
+      catch { /* An invalid account cannot establish a token history. */ }
+    });
+  }
+
+  async #noticeDeposits(mode: "all" | "unfinished" | "requested" = "all"): Promise<void> {
     // One reader of the history checkpoints at a time: the housekeeping pass, or a send that just landed.
     await this.#lock("money-history", async () => {
-      const accounts = this.#walletIds().map(a => a.address);
-      const own = new Set<string>(accounts);
+      const wallets = this.#walletIds();
+      const own = new Set<string>(wallets.map(a => a.address));
+      const tokenOwners = new Set(Object.values(this.#store.state.moneyCursors ?? {}).map(cursor => cursor.owner));
+      if (mode === "requested" || this.#tokenCheckDue)
+        await this.#checkHistoryTokens(wallets.filter(w => !this.#historyTokens.has(w.id) && !tokenOwners.has(w.address)));
       const reads: HistoryReads = new Map();
       let received = false;
-      for (const account of accounts) {
+      for (const { id, address: account } of wallets) {
         await indexAccountChanges(this.#chain, this.#store, account, this.mainAddress, own, (draft, row) => {
           received = true;
           this.#note(draft, { kind: "added", text: "Money arrived in your balance.", lamports: BigInt(row.delta) + BigInt(row.payerFee), signature: row.signature });
         }, reads, (draft, row) => {
           if (this.#usdcActivity(draft, row)) received = true;
-        });
+        }, { token: this.#historyTokens.get(id) != null || tokenOwners.has(account), unfinishedOnly: mode === "unfinished" });
       }
       if (received) {
         this.#dropBalances();
         this.#emit({ type: "activity" });
         this.#emit({ type: "overview" });
       }
+    }).catch(error => {
+      // A store failure leaves no gap marker. Retry even an on-demand read
+      // at the next idle pass, including when the balances are unchanged.
+      this.#balanceReadDue = true;
+      this.#historySeen = null;
+      throw error;
     });
   }
 

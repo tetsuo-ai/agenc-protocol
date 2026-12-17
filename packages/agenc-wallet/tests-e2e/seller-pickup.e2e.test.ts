@@ -415,7 +415,7 @@ it("counts a hidden idle hour with one live service and no hires", async () => {
   console.log("Seller idle hour", connection.calls.length, methods);
   expect(methods.sendTransaction).toBeUndefined();
   expect(methods.getProgramAccounts).toBe(40);
-  // Both half-hour passes still read the main and agent wallets and their USDC accounts.
-  expect(methods.accountChanges).toBe(8);
+  // Two half-hour passes over the main and agent wallets. Neither has a USDC account.
+  expect(methods.accountChanges).toBe(4);
   expect(connection.calls.length).toBeLessThanOrEqual(170);
 }, 30_000);
