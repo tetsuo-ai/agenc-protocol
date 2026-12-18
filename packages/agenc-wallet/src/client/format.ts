@@ -17,13 +17,14 @@ export function trimTrailingZeros(digits: string): string {
   return digits.slice(0, end);
 }
 
+/** Never rounded, trailing zeros dropped: "0.0475 SOL", "1 SOL". USDC keeps two decimals: "1.00 USDC", "0.0475 USDC". */
 export function exactAmount(amount: Money): string {
   const token = amount.mint != null;
   if (token && (amount.mint !== USDC_MINT || amount.decimals !== 6)) return "Unsupported token";
   const places = token ? 6 : 9;
   const raw = amount.units ?? amount.lamports;
   const digits = raw.replace(/^-/, "").padStart(places + 1, "0");
-  const fraction = token ? digits.slice(-places) : trimTrailingZeros(digits.slice(-places));
+  const fraction = trimTrailingZeros(digits.slice(-places)).padEnd(token ? 2 : 0, "0");
   return (raw.startsWith("-") ? "-" : "") + digits.slice(0, -places) +
     (fraction ? "." + fraction : "") + (token ? " USDC" : " SOL");
 }

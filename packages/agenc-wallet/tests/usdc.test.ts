@@ -4,7 +4,7 @@ import { formatMoney, parseUsdc, USDC_MINT } from "../src/client/format.js";
 import type { TokenInput } from "../src/client/index.js";
 import { money, approvalView } from "../src/views.js";
 import { jobIdentity } from "../src/job-terms.js";
-import { ASSOCIATED, ata, checkedBatch, readToken, SPL, tokenInput } from "../src/token.js";
+import { ASSOCIATED, ata, checkedBatch, readToken, requireUsdc, SPL, tokenInput, usdcText } from "../src/token.js";
 import { sellerProceeds } from "../src/seller-terms.js";
 import { buildJobQuote, checkPriceLimit } from "../src/job-quote.js";
 import { fractionalQuoteUsd } from "../src/job-money.js";
@@ -41,7 +41,7 @@ describe("USDC", () => {
       ["18446744073709.551615", "18446744073709551615"],
     ] as const) {
       expect(parseUsdc(text)).toEqual({ mint: USDC_MINT, decimals: 6, units });
-      expect(formatMoney(money(units, 137, USDC_MINT))).toBe((text === "1" ? "1.000000" : text) + " USDC");
+      expect(formatMoney(money(units, 137, USDC_MINT))).toBe((text === "1" ? "1.00" : text) + " USDC");
     }
   });
   it("refuses ambiguous, noncanonical and overflowing inputs", () => {
@@ -59,6 +59,21 @@ describe("USDC", () => {
     expect(jobIdentity({ request: "a", reward: parseUsdc("1")! }, true)).not.toBe(
       jobIdentity({ request: "a", reward: { lamports: "1000000" } }, true),
     );
+  });
+  it("writes an amount the same way everywhere: two to six decimals, never rounded", () => {
+    for (const [units, text] of [
+      [1_000_000n, "1.00 USDC"],
+      [950_000n, "0.95 USDC"],
+      [47_500n, "0.0475 USDC"],
+      [30_210_791n, "30.210791 USDC"],
+      [0n, "0.00 USDC"],
+    ] as const) {
+      expect(usdcText(units)).toBe(text);
+      expect(formatMoney(money(units, null, USDC_MINT))).toBe(text);
+    }
+    expect(() => requireUsdc(300_000n, 600_000n, "bond")).toThrow("The bond needs 0.60 USDC. Add 0.30 USDC to the worker.");
+    expect(() => requireUsdc(0n, 300_000n, "reward", "Writer")).toThrow("Add 0.30 USDC to Writer.");
+    expect(() => requireUsdc(0n, 1_000_000n, "deposit", "this agent's balance")).toThrow("The deposit needs 1.00 USDC in this agent's balance.");
   });
   it("enforces a one-dollar cap to the last USDC unit or lamport at both SOL rates", () => {
     for (const [rate, solLimit] of [[100, 10_000_000n], [250, 4_000_000n]] as const) {
@@ -204,7 +219,7 @@ it("keeps the worker model budget, claim collateral and refunds independent of S
   } as never;
   const job = workerJob(open, 123, 5000n);
   expect(formatMoney(job.reward)).toBe("1.000001 USDC");
-  expect(formatMoney(job.deposit)).toBe("0.300000 USDC");
+  expect(formatMoney(job.deposit)).toBe("0.30 USDC");
   const { flows, charge } = quoteTransfers(open, "claim", 123);
   expect(charge.lamports).toBe("5100");
   expect(flows.find((f) => f.amount.mint)?.amount.units).toBe("300000");

@@ -12,11 +12,11 @@ import {
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as programAddress,
-  findEscrowPda, facade, decodeBoundTokenLedger, money, rentShortfall,
+  findEscrowPda, facade, decodeBoundTokenLedger, rentShortfall,
   type Task,
 } from "@tetsuo-ai/marketplace-sdk";
 import { SYSTEM_PROGRAM_ADDRESS, type Chain, type RawAccount } from "./chain.js";
-import { USDC_MINT } from "./client/format.js";
+import { exactAmount, USDC_MINT } from "./client/format.js";
 import type { TokenInput } from "./client/protocol.js";
 import { WalletError } from "./errors.js";
 
@@ -204,16 +204,16 @@ export function rentReader(chain: Chain): facade.ReadAccountSnapshot {
 }
 
 export function usdcText(units: bigint): string {
-  return `${units / 1_000_000n}.${String(units % 1_000_000n).padStart(6, "0")} USDC`;
+  return exactAmount({ mint: USDC, decimals: 6, lamports: String(units), usdCents: null });
 }
 
 export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond", payer?: string) {
   if (purpose === "bond" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
     `The bond needs ${usdcText(due)}. Add ${usdcText(due - balance)} to the worker. Fees and rent use SOL.`);
   if (purpose === "reward" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
-    `Not enough USDC for the reward. Add ${money(due - balance, USDC).display}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
+    `Not enough USDC for the reward. Add ${usdcText(due - balance)}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
   if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
-    `The ${purpose} needs ${money(due, USDC).display} in ${payer ?? "the paying balance"}. Fees and rent use SOL.`);
+    `The ${purpose} needs ${usdcText(due)} in ${payer ?? "the paying balance"}. Fees and rent use SOL.`);
 }
 
 function rewardTerms(entry: RawAccount | null, mint: RawAccount | null, bump: number, price: bigint) {

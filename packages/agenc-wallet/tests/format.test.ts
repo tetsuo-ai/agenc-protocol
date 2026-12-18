@@ -12,16 +12,20 @@ import {
 import { createLineReader } from "../src/client/socket-client.js";
 
 describe("money and time in plain words", () => {
-  it("keeps every significant SOL and USDC digit, including the sign and whole zeros", () => {
+  it("keeps every significant SOL and USDC digit, including the sign and whole zeros, and at least two USDC decimals", () => {
     for (const [raw, sol, usdc] of [
-      ["0", "0", "0.000000"],
-      ["-0", "-0", "-0.000000"],
-      ["000000000000", "000", "000000.000000"],
+      ["0", "0", "0.00"],
+      ["-0", "-0", "-0.00"],
+      ["000000000000", "000", "000000.00"],
       ["1", "0.000000001", "0.000001"],
-      ["1000000", "0.001", "1.000000"],
-      ["1000000000", "1", "1000.000000"],
-      ["-1234005000", "-1.234005", "-1234.005000"],
-      ["1000000100", "1.0000001", "1000.000100"],
+      ["47500", "0.0000475", "0.0475"],
+      ["950000", "0.00095", "0.95"],
+      ["1000000", "0.001", "1.00"],
+      ["1200000", "0.0012", "1.20"],
+      ["30210791", "0.030210791", "30.210791"],
+      ["1000000000", "1", "1000.00"],
+      ["-1234005000", "-1.234005", "-1234.005"],
+      ["1000000100", "1.0000001", "1000.0001"],
       ["18446744073709551615", "18446744073.709551615", "18446744073709.551615"],
     ] as const) {
       expect(exactAmount({ lamports: raw, usdCents: null })).toBe(sol + " SOL");
@@ -37,7 +41,7 @@ describe("money and time in plain words", () => {
       const amount = { lamports, usdCents: null };
       expect(exactAmount(amount)).toBe(lamports.slice(0, -9) + (tail ? ".000000001 SOL" : " SOL"));
       expect(exactAmount({ ...amount, mint: USDC_MINT, decimals: 6 })).toBe(
-        lamports.slice(0, -6) + (tail ? ".000001 USDC" : ".000000 USDC"),
+        lamports.slice(0, -6) + (tail ? ".000001 USDC" : ".00 USDC"),
       );
     }
     expect(performance.now() - start).toBeLessThan(1_000);

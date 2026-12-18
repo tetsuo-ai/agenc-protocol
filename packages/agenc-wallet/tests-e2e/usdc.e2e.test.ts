@@ -395,7 +395,7 @@ for (const currency of ["SOL", "USDC"] as const) {
     if (currency === "USDC") await seed();
     const job = await approvedPost(world.wallet, { request: input.request,
       reward: currency === "USDC" ? parseUsdc("1")! : { usdCents: 30 } });
-    expect(job.refundQuote).toContain(currency === "USDC" ? "1.000000 USDC" : "0.003 SOL");
+    expect(job.refundQuote).toContain(currency === "USDC" ? "1.00 USDC" : "0.003 SOL");
     extraRent = 1000n;
     await expect(world.wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
     expect(cancels).toBe(0);
@@ -1181,7 +1181,7 @@ it.each(["reopen", "fresh"])("refreshes a zero agent ATA after an external depos
   }
   const overview = await wallet.overview({ fresh: mode === "fresh" });
   expect(overview.capabilities).toContain("usdc-transfers");
-  expect(formatMoney(overview.agents[0]!.usdcBalance!)).toBe("28.410000 USDC");
+  expect(formatMoney(overview.agents[0]!.usdcBalance!)).toBe("28.41 USDC");
 });
 
 it("reclaims a token balance without changing the agent's spending policy or charging its allowance", async () => {
@@ -1227,7 +1227,7 @@ it("reads the entry, mint and ATA in the visible balance batch and skips them on
   world.wallet.setPolls({ visible: true, looking: true });
   const overview = await world.wallet.overview({ fresh: true });
   expect(overview.usdcEnabled).toBe(true);
-  expect(formatMoney(overview.main.usdcBalance!)).toBe("10.000000 USDC");
+  expect(formatMoney(overview.main.usdcBalance!)).toBe("10.00 USDC");
   expect(reads).toBe(1);
 });
 
@@ -1937,7 +1937,7 @@ it("quotes a listing with no provider ATA, separating account rent and the per-s
   const quote = await world.wallet.quoteEarn(seller.id, offer);
   expect(formatMoney(quote.offerPrice!)).toBe("1.000001 USDC");
   expect(quote.sellerFunding!.listingRent.lamports).toBe("5742000");
-  expect(formatMoney(quote.sellerFunding!.usdcDeposits!)).toBe("0.600000 USDC");
+  expect(formatMoney(quote.sellerFunding!.usdcDeposits!)).toBe("0.60 USDC");
   expect(quote.sellerFunding!.claimDeposits.lamports).toBe("0");
   expect(quote.sellerFunding!.usdcAccountRent!.lamports).toBe(
     String(await world.sandbox.chain.getMinimumBalanceForRentExemption(165)),
@@ -2764,7 +2764,7 @@ it("keeps dispute evidence private until the USDC bond and SOL rent have landed"
   put(await ata(provider), foreign);
   await expect(confirm()).rejects.toThrow(/USDC accounts could not be verified/);
   put(await ata(provider), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
-  await expect(confirm()).rejects.toThrow(/0.600000 USDC/);
+  await expect(confirm()).rejects.toThrow(/0\.60 USDC/);
   await fund(provider, 600_000n);
   sol = BigInt(terms.disputeTotal.lamports) - 1n;
   await expect(confirm()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY", message: expect.stringContaining("0.000000001 SOL") });
@@ -3586,10 +3586,10 @@ it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the 
   expect((await wallet.overview()).agents.find(a => a.id === worker.id)?.earn.workDailyEmpty).toBe(true);
   const task = job.task!;
   const open = await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.find(row => row.task === task));
-  expect(formatMoney(open.reward)).toBe("25.000000 USDC");
+  expect(formatMoney(open.reward)).toBe("25.00 USDC");
   const claim = await wallet.quoteWork(worker.id, task, "claim");
-  expect(formatMoney(claim.job.deposit)).toBe("2.500000 USDC");
-  expect(formatMoney(claim.job.payout)).toBe("23.750000 USDC");
+  expect(formatMoney(claim.job.deposit)).toBe("2.50 USDC");
+  expect(formatMoney(claim.job.payout)).toBe("23.75 USDC");
   expect(claim.dailyRemaining.lamports).toBe("0");
   expect((await wallet.readPendingWork()).map(quote => quote.id)).toContain(claim.id);
   expect(claim.charge.mint).toBeNull();
