@@ -423,6 +423,8 @@ const FRESH_REGISTRATION_MIN_MS = 30_000;
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const MARKET_JOB_MS = 60_000;
 const IDLE_JOB_MS = 5 * 60_000;
+/** A saved refund time stays while the chain's clock gives one less than this away from it. */
+const REFUND_TIME_SLACK_MS = 60_000;
 const FROZEN_JOB_MS = 15 * 60_000;
 /** While someone looks, the cards waiting for the person are read from the chain at most this often. */
 const QUOTE_REFRESH_LOOKING_MS = 60_000;
@@ -5506,6 +5508,11 @@ export class AgencWallet {
       const chainRefundAt = seen.deadline > 0 ? clock.readAt + (seen.deadline - clock.seconds) * 1000 : null;
       autoRefundAt = chainRefundAt === null ? configuredAt
         : configuredAt === null ? chainRefundAt : Math.min(chainRefundAt, configuredAt);
+      // The chain's clock counts whole seconds, so one deadline comes out some milliseconds apart at each reading. That is no
+      // change: saving it at every look told the open card to read the job again for good (0.1.34).
+      if (autoRefundAt !== null && job.autoRefundAt !== null && Math.abs(autoRefundAt - job.autoRefundAt) < REFUND_TIME_SLACK_MS) {
+        autoRefundAt = job.autoRefundAt;
+      }
       // Migrate before any early return (including a refund blocked by funding).
       if (job.autoRefundAt !== autoRefundAt || (configuredAt !== null && job.autoRefundTimeoutAt !== configuredAt)) {
         this.#patchJob(job.id, (entry) => {
@@ -6245,7 +6252,12 @@ export class AgencWallet {
       }
       return due(IDLE_JOB_MS);
     }
-    if (job.autoRefundAt != null && served < job.autoRefundAt && now >= job.autoRefundAt) return true;
+    if (job.autoRefundAt != null) {
+      // The saved time may be up to a minute off, so the chain's own deadline and clock say when to look.
+      const refundAt = Math.min(job.deadline ? now + job.deadline * 1000 - this.#chainNowMs() : job.autoRefundAt,
+        job.autoRefundTimeoutAt ?? Infinity);
+      if (served < refundAt && now >= refundAt) return true;
+    }
     return due(first);
   }
 
