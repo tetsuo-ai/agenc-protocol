@@ -126,8 +126,9 @@ it("charges approved turns at the startup pace even across the end of a pause", 
   expect(await limit.run(startTime, { wait: "approved" })).toBe(13_500);
   expect(await limit.run(startTime, { wait: "approved" })).toBeCloseTo(14_500);
   now = limit.pausedUntil;
-  await expect(limit.run(startTime, { wait: "poll" })).rejects.toBeInstanceOf(RpcBusyError);
-  expect(await limit.run(startTime)).toBeCloseTo(15_500);
+  // A background check pays for its turn at the same pace.
+  expect(await limit.run(startTime, { wait: "poll" })).toBeCloseTo(15_500);
+  expect(await limit.run(startTime)).toBeCloseTo(16_500);
 });
 
 it.each([true, false])("isolates an approved account read from a concurrent settlement (approved first %s)", async first => {

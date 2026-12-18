@@ -80,6 +80,8 @@ export interface Chain {
   /** True while this connection's transport is paused, including a custom limiter. */
   readonly rpcPaused?: boolean;
   readonly savingReserve?: boolean;
+  /** While {@link savingReserve}: until when a service waits off offer, in one sentence for the person. */
+  readonly savingNotice?: { resetAt: number; message: string } | undefined;
   readonly sendPause?: { resetAt: number; message: string } | undefined;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
   accountChanges?(account: Address, before?: string, until?: string, owner?: Address, reads?: import("./money-history.js").HistoryReads): Promise<ChangePage>;
@@ -690,6 +692,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     rpcCalls: limit.calls,
     get rpcPaused() { return limit.paused; },
     get savingReserve() { return limit.savingReserve; },
+    get savingNotice() { return limit.savingNotice; },
     get sendPause() { return limit.sendPause; },
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,

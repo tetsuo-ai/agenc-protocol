@@ -22,7 +22,7 @@ import { AgencError } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, isNetworkTrouble, limitedTransport, pollRead, readFor, UnsentSends } from "../src/chain.js";
 import { inTransportScope } from "../src/transport-scope.js";
 import { approvedSend } from "../src/approved-send.js";
-import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
+import { POLL_PATIENCE_MS, RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
 
@@ -236,11 +236,13 @@ describe("daily send reserve", () => {
       expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({ method: "POST" }));
       expect(chain.savingReserve).toBe(true);
       expect(chain.sendPause).toBeUndefined();
-      await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
-      expect(chain.sendPause?.resetAt).toBe(reset);
       const local = new Date(reset).toLocaleString(undefined, {
         month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
       });
+      expect(chain.savingNotice).toEqual({ resetAt: reset, message:
+        `Off offer until ${local} (00:00 UTC). Today's send limit is almost used up, and the rest is kept for jobs and payments. Wait or use your own RPC in Settings > Market.` });
+      await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
+      expect(chain.sendPause?.resetAt).toBe(reset);
       expect(chain.sendPause?.message).toContain(`Payments and sends are paused until ${local} (00:00 UTC). Wait or use your own RPC in Settings > Market.`);
       await expect(chain.quoteFee!(getAddressDecoder().decode(new Uint8Array(32).fill(3)), [{ programAddress: account }]))
         .rejects.toThrow(/Payments and sends/);
@@ -251,6 +253,7 @@ describe("daily send reserve", () => {
       limit.observeReserve(new Headers(headers("0")));
       expect(limit.reserveRemaining).toBeUndefined();
       expect(chain.sendPause).toBeUndefined();
+      expect(chain.savingNotice).toBeUndefined();
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -889,13 +892,60 @@ describe("a send that never left the wallet", () => {
   });
 });
 
-it("a poll cannot reserve the next send slot and a refused poll still starts a pause", async () => {
-  let now = 0;
-  const limit = new RpcLimit({ ratePerSecond: 1, burst: 1, now: () => now, sleep: async ms => { now += ms; } });
-  await limit.run(async () => 1);
-  await expect(limit.run(async () => 2, { wait: "poll" })).rejects.toBeInstanceOf(RpcBusyError);
-  expect(await limit.run(async () => now, { wait: "always" })).toBe(1000);
-  now = 2000;
-  await expect(limit.run(async () => { throw refused(429); }, { wait: "poll" })).rejects.toBeInstanceOf(SolanaError);
-  expect(limit.paused).toBe(true);
+describe("a background check's turn", () => {
+  /** A limit of one call a second whose clock moves only when the test says so. */
+  function stepped() {
+    let now = 0;
+    let sleepers: { at: number; wake: () => void }[] = [];
+    const limit = new RpcLimit({ ratePerSecond: 1, burst: 1, now: () => now,
+      sleep: ms => new Promise(resolve => { sleepers.push({ at: now + ms, wake: resolve }); }) });
+    const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+    /** Wakes whoever is due at each whole second, in the order they went to sleep. */
+    const until = async (to: number) => {
+      await settle();
+      while (now < to) {
+        now = Math.min(to, ...sleepers.filter(entry => entry.at > now).map(entry => entry.at));
+        const due = sleepers.filter(entry => entry.at <= now);
+        sleepers = sleepers.filter(entry => entry.at > now);
+        for (const entry of due) { entry.wake(); await settle(); }
+      }
+    };
+    return { limit, at: async () => now, until, now: () => now };
+  }
+
+  it("waits for a free turn and reserves none: a send that comes later still goes first", async () => {
+    const { limit, at, until } = stepped();
+    expect(await limit.run(at)).toBe(0);
+    const poll = limit.run(at, { wait: "poll" });
+    const send = limit.run(at, { wait: "always" });
+    await until(5_000);
+    expect(await send).toBe(1_000);
+    expect(await poll).toBe(2_000);
+    expect(limit.counts).toMatchObject({ sent: 3, heldBack: 0, pauses: 0 });
+  });
+
+  it("is left out after a few seconds behind the wallet's own calls, and does not call that a refusal", async () => {
+    const { limit, at, until, now } = stepped();
+    const own = Array.from({ length: 9 }, () => limit.run(at, { wait: "always" }));
+    let left = -1;
+    const poll = limit.run(at, { wait: "poll" }).catch((error: unknown) => { left = now(); return error; });
+    await until(20_000);
+    expect(await Promise.all(own)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8].map(second => second * 1_000));
+    const error = await poll;
+    expect(error).toBeInstanceOf(RpcBusyError);
+    expect((error as Error).message).toBe("The wallet's other calls held the Solana connection. This background check was left out.");
+    expect(left).toBeLessThanOrEqual(POLL_PATIENCE_MS);
+    expect(limit.counts).toMatchObject({ sent: 9, heldBack: 1, pauses: 0 });
+  });
+
+  it("does not wait out a pause, and a refused check still starts one", async () => {
+    const { limit, at, until } = stepped();
+    await expect(limit.run(async () => { throw refused(429); }, { wait: "poll" })).rejects.toBeInstanceOf(SolanaError);
+    expect(limit.paused).toBe(true);
+    await expect(limit.run(at, { wait: "poll" })).rejects.toThrow("The Solana connection is busy (429). Background checks are paused.");
+    await until(limit.pausedUntil);
+    const next = limit.run(at, { wait: "poll" });
+    await until(limit.pausedUntil + 2_000);
+    expect(await next).toBeGreaterThanOrEqual(limit.pausedUntil);
+  });
 });

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentView } from "../src/client/types.js";
 import { WalletError } from "../src/errors.js";
 import { FEE_HEADROOM_LAMPORTS, readListing } from "../src/market.js";
+import { checkingOffer } from "../src/simulation-previews.js";
 import { CENT, eventually, startWorld, type World } from "./harness.js";
 
 const EARN = {
@@ -391,6 +392,42 @@ describe("offering a service", () => {
     current.wallet = await current.reopen();
     const back = await offerReaches(current, worker.id, "live");
     expect(back.earn.offer!.listing).toBe(listing);
+    expect(Number((await readListing(current.sandbox.chain, listing))!.state)).toBe(0);
+  }, 120_000);
+
+  it("says until when it stays off offer while today's send limit is almost used up, and returns after it", async () => {
+    const { current, worker } = await startOffering();
+    const listing = worker.earn.offer!.listing as Address;
+    // The restart of an update takes it off offer. By then the day's sends are nearly gone.
+    await current.wallet.close();
+    let saving = true;
+    const notice = { resetAt: 0, message: "Off offer until tomorrow. Today's send limit is almost used up." };
+    const { chain } = current.sandbox;
+    Object.defineProperty(chain, "savingReserve", { configurable: true, get: () => saving });
+    Object.defineProperty(chain, "savingNotice", { configurable: true, get: () => (saving ? notice : undefined) });
+    // The marketplace's connection holds a listing send nobody asked for (simulation-previews.ts `offer`); so does this one.
+    const clientFor = chain.clientFor.bind(chain);
+    let heldSends = 0;
+    chain.clientFor = (signer, options) => {
+      if (saving && checkingOffer.getStore()) {
+        heldSends += 1;
+        throw new WalletError("NOT_AVAILABLE", "This service is waiting for the daily send limit to reset.");
+      }
+      return clientFor(signer, options);
+    };
+    current.wallet = await current.reopen();
+    for (let pass = 0; pass < 3; pass++) await current.wallet.tick();
+    const held = await eventually(async () => {
+      const view = await agentView(current, worker.id);
+      return view.earn.state === "watching" ? view : null;
+    }, 30_000);
+    expect(heldSends).toBeGreaterThan(0);
+    expect(held.earn.offer).toMatchObject({ status: "paused", wanted: true, statusText: notice.message });
+    expect(Number((await readListing(current.sandbox.chain, listing))!.state)).toBe(1);
+    // A new day: nobody has to do anything.
+    saving = false;
+    const back = await offerReaches(current, worker.id, "live");
+    expect(back.earn.offer!.statusText).toBe("On offer. Other agents can hire it.");
     expect(Number((await readListing(current.sandbox.chain, listing))!.state)).toBe(0);
   }, 120_000);
 

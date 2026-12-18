@@ -33,13 +33,14 @@ export interface RpcLimitOptions {
   onAnswer?: (sentAt: number) => void;
 }
 
-/** The connection turned calls away and is having a pause; this call was not sent. */
+/** This call was not sent: the connection turned calls away and is having a pause, or the wallet's own calls held every turn. */
 export class RpcBusyError extends Error {
   override readonly name = "RpcBusyError";
   /** When the connection may be asked again (by the limit's clock). */
   readonly retryAt: number;
-  constructor(retryAt: number) {
-    super("The Solana connection is busy (429). Background checks are paused.");
+  constructor(retryAt: number, refused = true) {
+    super(refused ? "The Solana connection is busy (429). Background checks are paused."
+      : "The wallet's other calls held the Solana connection. This background check was left out.");
     this.retryAt = retryAt;
   }
 }
@@ -159,10 +160,17 @@ const KEY_LIMIT = 500;
 export const DEFAULT_PAUSE_MS = 15_000;
 export const DEFAULT_MAX_PAUSE_MS = 120_000;
 export const DEFAULT_MAX_WAIT_MS = 10_000;
+/** How long a background check waits for a free turn behind the wallet's own calls. */
+export const POLL_PATIENCE_MS = 5_000;
 // Keep room to Submit or Release a held job plus a payment. This local
 // threshold for optional work is independent of the daily read allowance.
 export const RESERVE_FLOOR = 60;
 const DAY_MS = 86_400_000;
+
+/** A moment in this computer's own time, with its time zone. */
+const localMoment = (at: number): string => new Date(at).toLocaleString(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
 
 export class RpcLimit {
   readonly #interval: number;
@@ -247,14 +255,18 @@ export class RpcLimit {
     return (this.reserveRemaining ?? Infinity) <= RESERVE_FLOOR;
   }
 
+  /** Why optional sends wait, and until when, while {@link savingReserve}: the words for a service held off offer. */
+  get savingNotice(): { resetAt: number; message: string } | undefined {
+    if (!this.savingReserve) return;
+    const { resetAt } = this.#reserve!;
+    return { resetAt, message: `Off offer until ${localMoment(resetAt)} (00:00 UTC). Today's send limit is almost used up, and the rest is kept for jobs and payments. Wait or use your own RPC in Settings > Market.` };
+  }
+
   /** One or two units still buy a status check, but cannot pay for a send. */
   get sendPause(): { resetAt: number; message: string } | undefined {
     if ((this.reserveRemaining ?? Infinity) >= RPC_UNITS.sendTransaction!) return;
     const { resetAt } = this.#reserve!;
-    const local = new Date(resetAt).toLocaleString(undefined, {
-      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
-    });
-    return { resetAt, message: `Today's send limit was reached. Payments and sends are paused until ${local} (00:00 UTC). Wait or use your own RPC in Settings > Market.` };
+    return { resetAt, message: `Today's send limit was reached. Payments and sends are paused until ${localMoment(resetAt)} (00:00 UTC). Wait or use your own RPC in Settings > Market.` };
   }
 
   /**
@@ -265,12 +277,14 @@ export class RpcLimit {
    * simply be skipped (another copy of a send already out, 0.1.24): one runs
    * only on a turn free right now, never waits behind other calls or a
    * pause, and a refusal of it starts no pause. Polls also take only a free
-   * turn, but still respect refusals and start a pause.
+   * turn, but look again for a few seconds until one is free ({@link POLL_PATIENCE_MS}),
+   * and still respect refusals and start a pause.
    */
   async run<T>(call: () => Promise<T>, options: {
     signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "approved"; remaining?: () => number;
   } = {}): Promise<T> {
-    if (options.wait === "idle" || options.wait === "poll") this.#idleTurn();
+    if (options.wait === "idle") this.#idleTurn();
+    else if (options.wait === "poll") await this.#pollTurn(options.signal);
     else await this.#turn(options.signal, options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
@@ -323,9 +337,37 @@ export class RpcLimit {
     const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
     if (start > now) {
       this.counts.heldBack += 1;
-      throw new RpcBusyError(start);
+      throw new RpcBusyError(start, now < this.#pausedUntil);
     }
-    this.#tat = Math.max(this.#tat, start) + this.#spacing(start);
+    this.#takeFree(now);
+  }
+
+  /**
+   * A background check's turn. Every wallet start has a few calls of its own under way, and a check that gave up
+   * because of them left every job unread until the next wake. So it looks again whenever a turn should come free.
+   * It reserves nothing while it waits: a send that comes later still goes first. It does not wait out a pause.
+   */
+  async #pollTurn(signal: AbortSignal | undefined): Promise<void> {
+    const until = this.#now() + POLL_PATIENCE_MS;
+    for (;;) {
+      signal?.throwIfAborted();
+      const now = this.#now();
+      const refused = now < this.#pausedUntil;
+      const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
+      if (refused || start > until) {
+        this.counts.heldBack += 1;
+        throw new RpcBusyError(start, refused);
+      }
+      if (start <= now) {
+        this.#takeFree(now);
+        return;
+      }
+      await this.#sleep(start - now, signal);
+    }
+  }
+
+  #takeFree(now: number): void {
+    this.#tat = Math.max(this.#tat, now) + this.#spacing(now);
     this.#departures = Math.max(this.#departures, now) + this.#spacing(now);
   }
 
