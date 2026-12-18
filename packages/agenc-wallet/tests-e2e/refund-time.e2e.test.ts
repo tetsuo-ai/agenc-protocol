@@ -4,11 +4,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
-import { getTaskDecoder, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { getTaskDecoder, getTaskMarkerDecoder, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { PollPolicy } from "../src/poll-policy.js";
 import { StateStore } from "../src/store.js";
-import { approvedPost, startWorld, type World } from "./harness.js";
+import { approvedPost, MARKER_SPACE, startWorld, type World } from "./harness.js";
 
 const realTimeout = setTimeout;
 let world: World | undefined;
@@ -90,5 +90,7 @@ it.each([["early", -55_000], ["late", 55_000]])("refunds at the chain's deadline
   expect(await status()).toBe("refunded");
   // The wallet checks every five seconds which job is due.
   expect(late).toBeLessThanOrEqual(8);
-  expect(getTaskDecoder().decode((await w.sandbox.chain.readAccount(task as Address))!).status).toBe(TaskStatus.Cancelled);
+  // The wallet tidies a refunded job right away. On a busy computer only the job's marker is left by now.
+  const record = (await w.sandbox.chain.readAccount(task as Address))!;
+  expect((record.length === MARKER_SPACE ? getTaskMarkerDecoder() : getTaskDecoder()).decode(record).status).toBe(TaskStatus.Cancelled);
 }, 60_000);
