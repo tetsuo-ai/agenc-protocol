@@ -389,6 +389,7 @@ export const AGENT_METHODS: readonly WalletMethod[] = [
   "agents.self", "jobs.inbox", "jobs.dismiss", "listings.inquiries", "listings.message", "jobs.ratingQuote", "earn.operation", "jobs.readDeliveryChunk", "jobs.exchange", "jobs.acknowledgeDeliveryChunk",
   "work.list",
   "work.quote",
+  "work.write",
   "market.find",
   "market.hire",
   "market.post",

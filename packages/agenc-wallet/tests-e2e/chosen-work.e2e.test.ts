@@ -250,7 +250,7 @@ describe("chosen open work", () => {
     world = await startWorld({ earn: { executor, ownJobsOnly: true, chosenRoomEnabled: () => true } });
     const { id } = await world.wallet.createAgent("Worker");
     expect(() => world!.wallet.chooseWork(id, true)).toThrow(/room/);
-    expect(AGENT_METHODS.filter((m) => m.startsWith("work."))).toEqual(["work.list", "work.quote"]);
+    expect(AGENT_METHODS.filter((m) => m.startsWith("work."))).toEqual(["work.list", "work.quote", "work.write"]);
   });
 });
 

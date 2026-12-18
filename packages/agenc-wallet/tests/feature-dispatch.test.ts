@@ -52,6 +52,19 @@ describe("feature routes use the feature owners' handlers", () => {
     expect(sellerOperation).toHaveBeenCalledWith("agent_1", "q");
   });
 
+  it("lets an agent write a delivery for its own job only, and the owner for any agent", async () => {
+    const writeWork = vi.fn(async () => ({ hash: "h" }));
+    const table = routes({ writeWork });
+    expect(await code(() => table["work.write"]({ agentId: "agent_2", task: "t", text: "Done." }, agent))).toBe("NOT_ALLOWED");
+    expect(writeWork).not.toHaveBeenCalled();
+    expect(await table["work.write"]({ agentId: "agent_1", task: "t", text: "Done." }, agent)).toEqual({ hash: "h" });
+    await table["work.write"]({ agentId: "agent_2", task: "t", text: "Mine." }, owner);
+    expect(writeWork.mock.calls).toEqual([["agent_1", "t", "Done."], ["agent_2", "t", "Mine."]]);
+    expect(AGENT_METHODS).toContain("work.write");
+    expect(AGENT_METHODS).not.toContain("work.correct");
+    expect(AGENT_METHODS).not.toContain("work.decide");
+  });
+
   it("routes listing preferences for the owner only", async () => {
     const setListingInquiries = vi.fn(async () => ({ inquiries: true }));
     const table = routes({ setListingInquiries });

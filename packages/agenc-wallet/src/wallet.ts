@@ -28,7 +28,9 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { buildPrompt, correctChosenWork, decodeTaskDescription } from "@tetsuo-ai/agenc-worker";
+import { buildPrompt, correctChosenWork, decodeTaskDescription, keepOwnResult, openJobReward, OwnResultRefused, readJobEvidence } from "@tetsuo-ai/agenc-worker";
+import { prepareOutbox } from "./outbox.js";
+import { ownDelivery } from "./own-delivery.js";
 import { checkWorkFiles, correctionInputs, inspectWorkChunk, workFileSource } from "./work-inspection.js";
 import { readJobParties } from "./job-parties.js";
 import { projectInbox } from "./action-inbox.js";
@@ -67,6 +69,7 @@ import { findAgentStatsPda, getAgentStatsSize } from "@tetsuo-ai/marketplace-sdk
 import type { SellerOfferInput } from "./client/protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner } from "@solana/kit";
@@ -8732,6 +8735,45 @@ export class AgencWallet {
         return result;
       } finally { finish?.(); }
     });
+  }
+
+  /**
+   * The owner's own delivery for a job this agent took, in place of its room's result (0.1.37). A room has no internet,
+   * so a job that needs a pull request is done outside it. A room still at work is stopped. Nothing is sent or paid
+   * here: `quoteWork` submit shows the text with its costs and waits for the owner's yes.
+   */
+  async writeWork(agentId: string, task: string, text: string): Promise<{ hash: string }> {
+    this.#agentRecord(agentId);
+    const target = workAddress(task);
+    if (typeof text !== "string") throw new WalletError("BAD_REQUEST", "Write the delivery first.");
+    const stateDir = this.#earn.stateDir(agentId);
+    const marker = loadWorkerState(stateDir).openClaim;
+    if (!marker?.chosen || marker.task !== target) throw new WalletError("NOT_FOUND", "This agent does not hold this job.");
+    const evidence = readJobEvidence(stateDir, marker);
+    // Its room reads the job before it starts: without that, the files it asks for are unknown.
+    if (!evidence) throw new WalletError("NOT_AVAILABLE", "The job room is still reading this job. Try again in a minute.", { retryable: true });
+    const { body, file } = ownDelivery(text, evidence.acceptance, this.#services.fileLinkPrefix);
+    const refused = (error: unknown): never => {
+      throw error instanceof OwnResultRefused ? new WalletError("NOT_ALLOWED", error.message) : error;
+    };
+    // The one network read comes before the room stops.
+    const reward = await this.#workLane(agentId, "correct", true)(ctx => openJobReward(ctx, target)).catch(refused);
+    const release = this.#earn.holdRoom(agentId);
+    try {
+      return await this.#workLane(agentId, "correct")(async ctx => {
+        if (file) {
+          const outbox = path.join(ctx.stateDir, "outbox");
+          prepareOutbox(outbox);
+          writeFileSync(path.join(outbox, file.sha256), file.content, { mode: 0o600 });
+        }
+        const kept = keepOwnResult(ctx.stateDir, target, body, reward);
+        for (const [id, { quote }] of this.#workQuotes) {
+          if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
+        }
+        this.#emit({ type: "overview" });
+        return kept;
+      }).catch(refused);
+    } finally { release(); }
   }
 
   #checkBusinessConsent() {

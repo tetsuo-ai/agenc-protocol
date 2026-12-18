@@ -37,6 +37,10 @@ export function businessHandlers(wallet: AgencWallet): Handlers {
       owner(s);
       return wallet.correctWork(p.agentId, p.task, p.hash, p.note);
     },
+    "work.write": async (p, s) => {
+      if ((scope(s) ?? p.agentId) !== p.agentId) throw new WalletError("NOT_ALLOWED", "An agent can only write a delivery for its own job.");
+      return wallet.writeWork(p.agentId, p.task, p.text);
+    },
     "work.quoteManual": async (p, s) => {
       owner(s);
       return wallet.quoteManualWork(p.agentId);

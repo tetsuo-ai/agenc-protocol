@@ -192,4 +192,5 @@ export { decodeHostedBrief } from "./hosted-brief.js";
 export { readReviewEnvelope } from "./review-artifact.js";
 
 export { correctChosenWork } from "./chosen-correction.js";
+export { keepOwnResult, openJobReward, OwnResultRefused } from "./chosen-own.js";
 export { stageChildResult, parkChildRun, enqueueChildResume, takeChildResume } from "./child-result.js";
