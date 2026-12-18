@@ -182,7 +182,7 @@ export function agentOffers(agent: Pick<AgentRecord, "earn">): OfferRecord[] {
  * needs_approval -> (declined) | cleared -> hiring -> hired -> active -> done
  *
  * "hiring" means a hire transaction may have been sent; only the chain says
- * whether it landed. "failed" always means no money left the wallet.
+ * whether it landed. A failed confirmation alone does not prove zero spend.
  */
 export type JobPhase =
   | "needs_approval"
@@ -310,12 +310,22 @@ export interface JobRecord {
   phase: JobPhase;
   /** When the hire transaction was first handed to the network. */
   hireAttemptAt: number | null;
+  /** While the funding signature can still land, keep checking its task. */
+  hireLastValidBlockHeight?: string;
   /** Times the network was too busy to take the hire at all. It is sent again a few times. */
   hireRetries?: number;
   /** Earliest retry of a refused creation, only while no transaction is in flight. */
   hireRetryAt?: number;
   /** When the task was confirmed to exist (start of the posting clock). */
   hiredAt: number | null;
+  /** One signed purchase step at a time, persisted before dispatch. */
+  postingSend?: import("./transport-scope.js").PendingListingSend & { step: "approval" | "activate" | "cancel" };
+  /** A failed on-chain step may already have used its quoted fee. */
+  postingStopped?: "approval" | "activate" | "cancel";
+  /** Only a successful task read can expose unclaimed cancellation. */
+  unclaimed?: boolean;
+  /** A claim may arrive before this wallet has read back the publication. */
+  publicationVerified?: boolean;
   /**
    * When this wallet last signed and sent a payment for the safety check of
    * the job's request. A payment that may still be on its way is not made a
@@ -503,7 +513,9 @@ export interface WalletState extends ChildHireState {
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
     quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; /** Published, but only confirmed by the store, not read back (0.1.30). */ unread?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;
-    /** Background receipt checks back off across restarts. A new review replaces this intent. */
+    /** The commitment to local evidence that still needs a confirmed filing or an upload. */
+    disputeHash?: string;
+    /** Background receipt and publication checks back off across restarts. */
     receiptRetry?: { tries: number; at: number; nextAt: number };
     /** The note and files of the decision, saved when its evidence is ready to publish, so one that was not sent can go again as it was. */
     review?: { note: string; attachments: import("./client/reviews.js").ReviewAttachment[] };

@@ -85,7 +85,8 @@ export function buildJobQuote(record: JobRecord, input: {
       listingVersion: service.listingVersion, price: money(price, rate, record.mint),
       operator: service.operator, operatorFeeBps: service.operatorFeeBps, operatorFee: proceeds.operatorFee,
       marketplaceFeeBps: protocolFeeBps, maximumMarketplaceFee: proceeds.marketFee!,
-      minimumSellerNet: proceeds.sellerNet!, minimumSellerNetIfOperatorCannotReceive: proceeds.sellerNetIfForfeited!,
+      minimumSellerNet: proceeds.sellerNet!,
+      minimumSellerNetIfOperatorCannotReceive: proceeds.sellerNetIfForfeited ?? proceeds.sellerNet!,
     };
     service = { ...service, proceeds };
   }

@@ -102,6 +102,11 @@ export class MoneyArchive {
     return !!this.#db.prepare("SELECT 1 FROM history WHERE account=? AND signature=?").get(account, signature);
   }
 
+  change(account: string, signature: string): HistoryRow | undefined {
+    const row = this.#db.prepare("SELECT body FROM history WHERE account=? AND signature=?").get(account, signature);
+    return row && JSON.parse(String(row.body));
+  }
+
   page(query: HistoryQuery, jobSignatures: string[]) {
     const limit = Math.max(1, Math.min(100, Number.isSafeInteger(query.limit) ? query.limit! : 50));
     const where: string[] = [], args: SQLInputValue[] = [];
@@ -141,7 +146,8 @@ export class MoneyArchive {
         !contests.length && !sellers.length) return false;
     this.#db.exec("BEGIN IMMEDIATE");
     try {
-      const saveHistory = this.#db.prepare("INSERT OR IGNORE INTO history VALUES (?,?,?,?,?)");
+      // Replaying the ATA stream can enrich an older SOL-only row for this owner.
+      const saveHistory = this.#db.prepare("INSERT OR REPLACE INTO history VALUES (?,?,?,?,?)");
       for (const row of rows) saveHistory.run(row.account, row.signature, row.at ?? 0, row.jobId ?? null, JSON.stringify(row));
       const saveOperation = this.#db.prepare("INSERT OR REPLACE INTO operations VALUES (?,?,?,?)");
       for (const op of operations) {

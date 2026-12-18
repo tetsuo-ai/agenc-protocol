@@ -14,7 +14,67 @@ window or before the deploy is announced publicly.
 
 ## Current Mainnet Deployment
 
-> **As of 2026-11-21 the revision-9 surface is LIVE on mainnet**
+> **Squads proposal 17 deployed the USDC release on 2026-12-16** at slot
+> 482274127 (16:39:39 UTC). The protocol was paused from slot 482240468 to
+> slot 482277227 (16:50:59 UTC). USDC was enabled later at slot 482294555.
+
+- Program `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` runs the SBPF v3
+  build of commit `f06097030e8d178397fdafe1e4a468ae316f2f8f`.
+- The upgrade authority is vault `Cj9dWtovMaAsHUkCFqsEeP7GAS86DouqFerh86Qxtnuf`
+  of Squads v4 multisig `7VNP3JwLede86xgfG13pzyTKhTiuZkirJPxULrTce5DY`
+  (threshold 2).
+- ProgramData `E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw` contains
+  2,106,453 bytes. The 45-byte loader header is followed by the 2,106,408-byte
+  release ELF with no zero padding.
+- The release artifact and ProgramData payload both have SHA-256
+  `f3b501b44cfebeb246c71b6b82ca2fcc571c5d39e4d28a0a6ba3509ca3d93d50`.
+  The normalized SHA-256 is
+  `befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b`.
+- Squads proposal 18 updated the verified-build record
+  `CVV2Lu42qvCm8PrkzQYaKeHYSvAUjvRc6jBTawtuPfWQ` at slot 482278208.
+
+### USDC release ceremony (2026-12-16)
+
+1. Pause the protocol (slot 482240468, tx
+   `7ZMKgSR6QHSH9LoMcmvYQzvf9SPKiuYWPNWS8GwHZ8Mdb5A9FG4p5q29x5tL1ebTeEoT9qfg13FgezZqD6cv9dc`).
+2. Create upload buffer
+   `8F8pasuJARa4TEtBdwF4BpRBU76cqde8A38uznDViRZX` (slot 482242781, tx
+   `4moKHmbcT62Hg1WrkSQmU5Fs2snjytS3uNzE2oSaz5yeAuiTaGph2TxzLkZ5HAcU1J8ynr45cYB1R58xvcuoDhv`).
+3. Transfer buffer authority to the Squads vault (slot 482266820, tx
+   `3UcPGVbhUc3Zz6dqZXN4zKjLb6KmbJb2cKvpLrK3p57fh3k3fK2Ca2ip1EhfBfyYjbFnVEuTWrmBpQNi9qMpiXc4`).
+4. Create Squads proposal 17 for the upgrade (slot 482267600, tx
+   `35VCkdmG2SJNmkuDFc63n5JGgvqcDJ5CaQsdoc8cLj1ugjjAUh4rDzh3pRKeKYwjTekLuNfBm58bRFUEBa7WRytB`).
+5. First approval of proposal 17 (slot 482268187, tx
+   `4xiYSBcpPetyMQBomcirazxirUFZueBDKFZkW2KUR8R7ikHDXGanVwdqkofat3tZKYEMCtY5xxB1Ye7Fys5ji6wG`).
+6. Second approval of proposal 17 (slot 482268590, tx
+   `5GMT4tcFSGgUWmNf9PD15TT4UY8Ca1QYEH65YY4wuXqZ8b49d5w1fJunUBSHXUfDtYu1rAppwVkrVk4kmfcGWtv5`).
+7. Execute proposal 17 (slot 482274127, tx
+   `2sxLREz9zm6bcfN1TJAmjTDFFGQMMdyXT12SaG5qL6mZia2cLsfA4BjRnvUt53yia8dW8u1ra36D9AFkGiWs1Pko`).
+8. Create the IDL buffer (slot 482274683, tx
+   `jV8mqhZCukF77Na4rDQLu1hcgYtbWVCo3Wmy36SsjemKg5dBJSbysYHjpizb7t2yz8KLBvWCKcumpo11vZXXGEp`).
+9. Publish the IDL to
+   `GGj5xvRY6vuvWt3NkNhdtntDipBnAXEDaVVUcyqL7mJ1` (slot 482275808, tx
+   `9q8Sqhbif7uEy1CGQYQhwmuiiB2mzghCL1Db5ohB5419We77P7czABp6krtTrZq2dPfPDA9YU6uRVKz1WWGrL76`).
+10. Close the IDL buffer (slot 482276068, tx
+    `64hWQ9UsNVtZUCBc6kD1AJ36b2TEbR9y4f6FmqF4hUmkU47o7L326FPWcF9McHSHWQDR4wuF9dnSSD5VrNCG88e9`).
+11. Stamp `surface_revision = 9` with `stamp_release_surface` (slot 482276718, tx
+    `5Jfjbrcxwkr2V3m7r5RdvN6EZCa7KjnQtBX7BM56apbYhDTxDs6Nb5fNLSgKrgwMRkq9ensw5yJcRbTSebxJj4Rs`).
+12. Unpause the protocol (slot 482277227, tx
+    `5LBYLNzPqQmKxyWmjwUHoYmvu8s8JU6Bp1KSazvhK7c77gjTm2h3hfgp9LZgxsTRXVbfLULYeDVAKuH4qygE2Lm6`).
+13. Create Squads proposal 18 for the verified-build record (slot 482277514, tx
+    `3pezKmVkHDhtUcvUesZ5SCFPTc3ayHBTwYjnP4kxNy4MPhpz5m3o9Zp9D78gXdUvugG8Xj8mynsrDYbERE5zrsTX`).
+14. First approval of proposal 18 (slot 482277738, tx
+    `4e7H7bh9sj41BSGwRBm7KDwfNA6h9Jd334fn61igRYKji4wM7oFBAFDzXbuJKFq9LfL5ngF3GzBX8geVM5Pz6UPh`).
+15. Second approval of proposal 18 (slot 482277894, tx
+    `4HHVvKLUSCnJrhDwRiDhVr961GL3maJG6rtSGNvHgcBq9gK6t9qpYYo1516EJmKZkp4ewYF7y7kPhGRCEK6YoyXM`).
+16. Execute proposal 18 (slot 482278208, tx
+    `5vgqratz6ikHFkrXsEekNBjR64K9fncoaNwQUxBUPYj1pHaqEqRGF5R8VLtG4pFRQXYaJeTQedS5ycZ4jvLdcubp`).
+17. Enable USDC (slot 482294555, tx
+    `5s5BzKKEe4WZurFxwf4DoJmNT9YjMEoGZVHdAwQVJx9MBzjLSPvzJb367Jv3cE8vm7zHgSkNCc8HvtYZJTbhz9rf`).
+
+## Initial revision 9 deployment (2026-11-21, superseded 2026-12-16)
+
+> **The first revision-9 deployment ran from 2026-11-21 to 2026-12-16**
 > (`surface_revision = 9` / `SURFACE_REVISION_ACCOUNTABLE_REVIEW`). The
 > upgrade was Squads v4 proposal (transaction index) 15 on multisig
 > `7VNP3JwLede86xgfG13pzyTKhTiuZkirJPxULrTce5DY`, approved by
@@ -44,11 +104,11 @@ window or before the deploy is announced publicly.
 - Program ID: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK`
 - Program source path: `programs/agenc-coordination/`
 - `declare_id!` location: `programs/agenc-coordination/src/lib.rs`
-- Live surface: 106-instruction revision-9 surface (default features),
-  `surface_revision = 9` (ACCOUNTABLE_REVIEW)
+- The November build had 106 instructions with default features and
+  `surface_revision = 9` (ACCOUNTABLE_REVIEW).
 - Release commit: `154d286659592c799bd111bf416fdba7ccc704b4` on `main` (git
   tree `a5618409dd63be37dfde6dd6f0c161ca0d0b7149`). The verification record,
-  OtterSec and `agenc promote` name this commit. It is the last commit of PR
+  OtterSec and `agenc promote` named this commit. It is the last commit of PR
   #351, which rebase-merged `release/rev9` into `main` on 2026-11-21 at
   15:51:24 UTC. The binary was frozen and signed against
   `e62c82bf1a12b04ef37ef1f1bb6b5ce1058c03a3` (git tree
@@ -66,16 +126,16 @@ window or before the deploy is announced publicly.
   on a macOS and a Linux machine with the same bytes. OtterSec reproduced it
   independently.
 - ProgramData `E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw`: capacity unchanged
-  at 2,303,653 account-data bytes. The 2,303,608-byte payload has SHA-256
-  `5d1ff9c667f9825194974c3f98f5766cc39628f98b290198df634eb78321db68`; it is the
+  at 2,303,653 account-data bytes. The 2,303,608-byte payload had SHA-256
+  `5d1ff9c667f9825194974c3f98f5766cc39628f98b290198df634eb78321db68`. It was the
   release binary followed only by zero padding (120,160 bytes of headroom).
-  ProgramData still holds 11.703207480 SOL, its rent floor, so nothing spilled
+  ProgramData held 11.703207480 SOL, its rent floor, so nothing spilled
   from it. The loader closed the upload buffer and returned its 11.092754041 SOL
   to the spill account `HcecpKXMwkZuaBByA1drmW2t2xxu18iRL6HHTJTLGLqh`.
 - Deployment slot: 472177819 (block time 2026-11-21 14:47:17 UTC). The upload
   buffer `2QdWbkiRXVHc7YzYuZWRmeVr7hLjDS9BuMGYWoKsaa9f` was consumed by the
   upgrade.
-- On-chain IDL: `GGj5xvRY6vuvWt3NkNhdtntDipBnAXEDaVVUcyqL7mJ1` holds the
+- The IDL account `GGj5xvRY6vuvWt3NkNhdtntDipBnAXEDaVVUcyqL7mJ1` held the
   106-instruction release IDL. The rail published it from the committed
   `artifacts/anchor/idl/agenc_coordination.json` (SHA-256
   `89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a`, with the
@@ -87,7 +147,7 @@ window or before the deploy is announced publicly.
 - `ProtocolConfig` `DeBPkxhzE6MJr66HhEgcHBv5rBFoHWysb6uyK4skufUs`: 351 bytes
   (layout unchanged), `surface_revision = 9`, `disabled_task_type_mask = 0`.
   `protocol_paused` was true from 14:19:54 UTC until the 19:19:26 UTC unpause.
-- Verified build: OtterSec reports `is_verified: true` for commit `154d286…`,
+- OtterSec reported `is_verified: true` for commit `154d286…`,
   with `on_chain_hash` and `executable_hash` both `baf5be55…` (last verified
   2026-11-21T15:56:30Z). See [`VERIFIABLE_BUILDS.md`](./VERIFIABLE_BUILDS.md).
 - Upgrade authority: unchanged, the Squads vault above. See
@@ -99,11 +159,10 @@ window or before the deploy is announced publicly.
   names commit `f39b383…`. The revision-9 update is deferred. See
   [`EXPLORER_METADATA.md`](./EXPLORER_METADATA.md).
 
-## Revision 9 (deployed 2026-11-21)
+### Revision-9 surface (2026-11-21)
 
-The production/default `#[program]` surface contains 106 Rust entrypoints. That
-number is derived from the cfg-gated source at the release commit, not this
-document:
+The production/default `#[program]` surface contained 106 Rust entrypoints.
+The counts come from the cfg-gated source at the November release commit.
 
 - production defaults: 106 (`spl-token-rewards`; `private-zk` off);
 - explicit development `private-zk`: 109;
@@ -116,7 +175,7 @@ stale artifacts. The three private-proof entrypoints stay quarantined.
 
 Revision 9 (accountable review) changes the wire of existing instructions, so
 revision-8 clients cannot speak it and revision-9 clients refuse a revision-8
-program. The wire changes now live are:
+program. The November release introduced these wire changes.
 
 - two new instructions: `dispute_rejection` and `release_claim`;
 - three new account types: `CreatorStats`, `DisputeBond` and the 56-byte
@@ -367,9 +426,8 @@ account as `E5w1ZkgC5ysWWBECHHzqsL4s6dDUoyWBnUMRptm5cEAw`, with data length
 2,183,269 bytes (45 loader metadata + 2,183,224 executable payload). The
 reviewed final production SBF is 2,303,608 bytes, SHA-256
 `049a66e30da166c1e02ee379993425c32386f774fd9ff8861153e21900b496f2`,
-and exceeded that payload by exactly 120,384 bytes. The extension ran; live
-ProgramData is now 2,303,653 account-data bytes (see Current Mainnet
-Deployment above). That target superseded
+and exceeded that payload by exactly 120,384 bytes. The extension increased
+ProgramData to 2,303,653 account-data bytes on 2026-07-22. That target superseded
 the pre-close-task-fix 2,284,496-byte `79f55a68…` identity: the 2026-07-20
 close-task fix build and two isolated 2026-07-21 rebuilds of the canonical
 `programs/agenc-coordination/target/deploy/agenc_coordination.so` all
@@ -518,10 +576,11 @@ document was added, the deployed mainnet source tree matched `main`, so `main`
 remains the only branch downstream integrators should treat as canonical.
 
 Historical branches may remain in the repo for auditability, but they are not
-the branch of record once `main` matches the deployed tree. The deployed
-revision-9 program was built from the program tree
-`df10b3fc66c2707b58305311da6b060c928b594f`, which `main` has carried since
-commit `154d286659592c799bd111bf416fdba7ccc704b4` (PR #351). As of 2026-11-21
+the branch of record once `main` matches the deployed tree. The 2026-12-16
+deployment used release commit `f06097030e8d178397fdafe1e4a468ae316f2f8f`.
+The 2026-11-21 deployment used the program tree
+`df10b3fc66c2707b58305311da6b060c928b594f` at `main` commit
+`154d286659592c799bd111bf416fdba7ccc704b4` (PR #351). As of 2026-11-21
 the revision-9 client train is released from `main` through the tag-driven
 release workflow. The published revision-8 set (protocol 0.5.2, SDK 0.13.0 and
 the rest) and the older revision-5 set are superseded: SDK 0.13 treats revision

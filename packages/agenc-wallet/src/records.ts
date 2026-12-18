@@ -53,6 +53,7 @@ import {
 import type { Chain, RawAccount } from "./chain.js";
 import type { MarketServices } from "./services.js";
 import type { SettlementFacts } from "./settlement.js";
+import { USDC_MINT } from "./client/format.js";
 import { isFirstPartyJob, tally, type FirstParty, type PaidJob, type TrustRecord } from "./trust.js";
 
 /** What is known of the agent behind a service. */
@@ -125,9 +126,10 @@ function decoded<T>(
   }
 }
 
-/** What a finished job's own record says, when it says the job was finished and paid in SOL. */
+/** A completed sale. The mint distinguishes token units from lamports. */
 interface FinishedTask {
   buyer: string;
+  mint?: string;
   priceLamports: bigint;
   feeLamports: bigint;
 }
@@ -157,12 +159,13 @@ function finishedTask(account: RawAccount | null): FinishedTask | CompactedTask 
   const task = decoded(account, getTaskDiscriminatorBytes(), (data) => getTaskDecoder().decode(data));
   if (task === null) return null;
   if (Number(task.status) !== TaskStatus.Completed) return null;
-  // A token-priced job's fee is not in SOL and is not weighed here.
-  if (task.rewardMint.__option === "Some") return null;
+  const mint = task.rewardMint.__option === "Some" ? task.rewardMint.value : undefined;
+  if (mint && mint !== USDC_MINT) return null;
   const bps = BigInt(task.protocolFeeBps);
   if (bps <= 0n || bps > 10_000n || task.rewardAmount <= 0n) return null;
   return {
     buyer: task.creator,
+    ...(mint && { mint }),
     priceLamports: task.rewardAmount,
     feeLamports: (task.rewardAmount * bps) / 10_000n,
   };
@@ -444,7 +447,7 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
     if (!provider) continue;
 
     let listing = ratedProvider ? rating!.listing : hiredFrom.get(task) ?? null;
-    let payment: Pick<FinishedTask, "priceLamports" | "feeLamports"> | null = "compacted" in record ? null : record;
+    let payment: Pick<FinishedTask, "mint" | "priceLamports" | "feeLamports"> | null = "compacted" in record ? null : record;
     // Tidying removes the hire record. Its historical hire event still names the
     // listing; compacted tasks also need the settlement for their price and fee.
     if (payment === null || listing === null) {
@@ -460,7 +463,7 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
         }
         factLookups++;
         try {
-          paid = await chain.findSettlement(task as Address, record.buyer as Address, { listing: listing === null });
+          paid = await chain.findSettlement(task as Address, record.buyer as Address, { listing: listing === null, includeFrozen: true });
         } catch {
           factsFailed = true;
           unread.add(provider);
@@ -469,7 +472,7 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
         factsCache.set(task, paid);
       }
       if (paid) {
-        if (paid.mint || paid.worker !== provider) continue;
+        if (paid.worker !== provider || (paid.mint && paid.mint !== USDC_MINT) || (payment && payment.mint !== paid.mint)) continue;
         listing ??= paid.listing;
         payment ??= paid;
       }
@@ -481,6 +484,7 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
       listing,
       provider,
       buyer: record.buyer,
+      ...(payment.mint && { mint: payment.mint }),
       priceLamports: payment.priceLamports,
       feeLamports: payment.feeLamports,
       score: rating?.buyer === record.buyer ? rating.score : null,

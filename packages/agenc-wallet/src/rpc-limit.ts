@@ -1,17 +1,8 @@
-// One limit for every Solana call the wallet makes on one connection.
-//
-// 0.1.20 (W1): on mainnet the marketplace's connection admits 2 calls a second
-// with a burst of 30 and answers 429 above that. The 0.1.19 wallet sent its
-// calls unpaced and asked every refused call again up to six times, while the
-// layers above it asked again on their own next pass: refusals grew from 50 to
-// 281 a minute while accepted calls stayed near 100 a minute.
-//
-// Now every call takes a turn from one token bucket (for AgenC's connection
-// 1.5 calls a second, a burst of 20), and a refusal (429 or 503) starts a
-// pause for the whole wallet before anything is asked again: 15 s, doubling on
-// every refusal that follows without an answer between, up to 2 minutes. A
-// refused call is never asked again here: the caller's own next pass is the one
-// layer that asks again.
+// Every call takes a turn from the same bucket. AgenC's connection allows
+// at most 1.5 calls a second with a burst of 8. Startup is slower.
+// A 429 or 503 pauses background work for 15 seconds by default. Repeated
+// refusals double the pause up to two minutes. An approved send can use
+// its own bounded wait during the pause. Each retry still takes a turn.
 import { setTimeout as delay } from "node:timers/promises";
 import { isSolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR } from "@solana/kit";
 
@@ -20,6 +11,8 @@ export interface RpcLimitOptions {
   ratePerSecond: number;
   /** Calls that may start at once after a quiet time. */
   burst: number;
+  /** Share the IP with another starting wallet. Refill at most once a second during this time. */
+  startupMs?: number;
   /** The first pause after a refusal. Default 15 s. */
   pauseMs?: number;
   /** The longest pause. Default 2 minutes. */
@@ -46,19 +39,37 @@ export class RpcBusyError extends Error {
   /** When the connection may be asked again (by the limit's clock). */
   readonly retryAt: number;
   constructor(retryAt: number) {
-    super("The Solana connection turned calls away (429); nothing is asked until its pause is over.");
+    super("The Solana connection is busy (429). Background checks are paused.");
     this.retryAt = retryAt;
   }
 }
 
-/** The HTTP status and Retry-After of a refused call, when that is what happened. */
-export function refusedStatus(error: unknown): { status: number; retryAfterMs: number | null } | null {
+/** Retry-After takes precedence. A reset can be a Unix timestamp or seconds from now. */
+function retryDelay(headers: Headers | undefined, now: number): number | null {
+  const retry = headers?.get?.("retry-after");
+  if (retry) {
+    const seconds = Number(retry);
+    if (Number.isFinite(seconds)) {
+      if (seconds > 0) return seconds * 1000;
+    } else {
+      const date = Date.parse(retry);
+      if (date > now) return date - now;
+    }
+  }
+  const reset = Number(headers?.get?.("x-ratelimit-reset") ?? headers?.get?.("ratelimit-reset"));
+  if (!Number.isSafeInteger(reset) || reset <= 0) return null;
+  const ms = reset >= 1e12 ? reset : reset * 1000;
+  if (reset < 1e9) return ms;
+  return ms > now ? ms - now : null;
+}
+
+/** The HTTP status and requested wait, when the connection refused a call. */
+export function refusedStatus(error: unknown, now = Date.now()): { status: number; retryAfterMs: number | null } | null {
   if (!isSolanaError(error, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR)) return null;
   const context = error.context as { statusCode?: number; headers?: Headers };
-  const seconds = Number(context.headers?.get?.("retry-after") ?? "");
   return {
     status: context.statusCode ?? 0,
-    retryAfterMs: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null,
+    retryAfterMs: retryDelay(context.headers, now),
   };
 }
 
@@ -155,6 +166,8 @@ const DAY_MS = 86_400_000;
 
 export class RpcLimit {
   readonly #interval: number;
+  readonly #startupMs: number;
+  #startupUntil?: number;
   readonly #tolerance: number;
   readonly #pauseMs: number;
   readonly #maxPauseMs: number;
@@ -184,13 +197,18 @@ export class RpcLimit {
     this.#maxPauseMs = Math.max(this.#pauseMs, options.maxPauseMs ?? DEFAULT_MAX_PAUSE_MS);
     this.#maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
     this.#now = options.now ?? Date.now;
+    this.#startupMs = options.startupMs ?? 0;
     this.#sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }));
     this.#nextPauseMs = this.#pauseMs;
     this.#onRefusal = options.onRefusal;
     this.#onAnswer = options.onAnswer;
   }
 
-  /** Until when everything waits after a refusal; in the past when not paused. */
+  /** Use the same clock for turns and a send's backoff. */
+  now(): number { return this.#now(); }
+  sleep(ms: number, signal?: AbortSignal): Promise<void> { return this.#sleep(ms, signal); }
+
+  /** Until when background work waits after a refusal. */
   get pausedUntil(): number {
     return this.#pausedUntil;
   }
@@ -241,30 +259,31 @@ export class RpcLimit {
 
   /**
    * Wait for a turn, then run `call` once. `wait: "always"` is for calls that
-   * must not give up because of the limit (a send and its confirmation);
-   * any other call fails at once with {@link RpcBusyError} while a pause has
+   * must not give up because of the limit. An approved call can take a
+   * paced turn during a pause. A bounded call fails at once with {@link RpcBusyError} while a pause has
    * longer than the longest wait to go. `wait: "idle"` is for calls that may
    * simply be skipped (another copy of a send already out, 0.1.24): one runs
    * only on a turn free right now, never waits behind other calls or a
    * pause, and a refusal of it starts no pause. Polls also take only a free
    * turn, but still respect refusals and start a pause.
    */
-  async run<T>(call: () => Promise<T>, options: { signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" } = {}): Promise<T> {
-    const idle = options.wait === "idle";
-    if (idle || options.wait === "poll") this.#idleTurn();
-    else await this.#turn(options.signal, options.wait === "always");
+  async run<T>(call: () => Promise<T>, options: {
+    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "approved"; remaining?: () => number;
+  } = {}): Promise<T> {
+    if (options.wait === "idle" || options.wait === "poll") this.#idleTurn();
+    else await this.#turn(options.signal, options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
     try {
       const value = await call();
       if (sequence > this.#sentBeforePause) this.#nextPauseMs = this.#pauseMs;
-      this.#onAnswer?.(sentAt);
+      if (!this.paused) this.#onAnswer?.(sentAt);
       return value;
     } catch (error) {
-      const refused = refusedStatus(error);
+      const refused = refusedStatus(error, this.#now());
       if (refused !== null && (refused.status === 429 || refused.status === 503)) {
         this.counts.refused += 1;
-        if (!idle) this.#refused(sequence, refused.retryAfterMs);
+        if (options.wait !== "idle" && !(options.wait === "approved" && this.paused)) this.#refused(sequence, refused.retryAfterMs);
         this.#onRefusal?.(refused.retryAfterMs, refused.status === 429
           ? dailyReset(error, refused.retryAfterMs, sentAt, this.#now()) : undefined);
       } else if (refused !== null && refused.status < 500) {
@@ -287,7 +306,15 @@ export class RpcLimit {
     this.counts.pauses += 1;
     // The connection's own bucket is empty now: start again at the steady pace, not a burst.
     this.#tat = this.#pausedUntil + this.#tolerance;
-    this.#departures = this.#tat;
+    this.#departures = Math.max(this.#departures, now + this.#tolerance);
+  }
+
+  // Keep the same time allowance for a burst. At the slower startup pace
+  // this admits five simultaneous starts per install, eight thereafter.
+  #spacing(at: number) {
+    if (!this.#startupMs) return this.#interval;
+    this.#startupUntil ??= at + this.#startupMs;
+    return at < this.#startupUntil ? Math.max(this.#interval, 1000) : this.#interval;
   }
 
   /** Take a turn only if one is free right now; otherwise give up at once, unsent, and reserve nothing. */
@@ -298,29 +325,51 @@ export class RpcLimit {
       this.counts.heldBack += 1;
       throw new RpcBusyError(start);
     }
-    this.#tat = Math.max(this.#tat, start) + this.#interval;
-    this.#departures = Math.max(this.#departures, now) + this.#interval;
+    this.#tat = Math.max(this.#tat, start) + this.#spacing(start);
+    this.#departures = Math.max(this.#departures, now) + this.#spacing(now);
   }
 
   /** Reserve the next turn (first come, first served) and wait for it. */
-  async #turn(signal: AbortSignal | undefined, always: boolean): Promise<void> {
+  async #turn(signal: AbortSignal | undefined, wait?: "always" | "bounded" | "approved", remaining?: () => number): Promise<void> {
     for (;;) {
       signal?.throwIfAborted();
       const now = this.#now();
-      const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
-      if (!always && this.#pausedUntil - now > this.#maxWaitMs) {
+      const left = remaining?.() ?? Infinity;
+      if (left <= 0) {
         this.counts.heldBack += 1;
         throw new RpcBusyError(this.#pausedUntil);
       }
-      this.#tat = Math.max(this.#tat, start) + this.#interval;
+      // Future reservations are behind the pause. Use the actual departure
+      // clock here and charge the same bucket, even across the end of the pause.
+      if (wait === "approved" && now < this.#pausedUntil) {
+        const gap = this.#departures - this.#tolerance - now;
+        if (gap > 1) {
+          await this.#sleep(Math.min(gap, left), signal);
+          continue;
+        }
+        this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#spacing(now);
+        this.#tat = Math.max(this.#tat, this.#departures);
+        return;
+      }
+      const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
+      if (wait !== "always" && this.#pausedUntil - now > this.#maxWaitMs) {
+        this.counts.heldBack += 1;
+        throw new RpcBusyError(this.#pausedUntil);
+      }
+      if (start - now >= left) {
+        await this.#sleep(left, signal);
+        continue;
+      }
+      this.#tat = Math.max(this.#tat, start) + this.#spacing(start);
       if (start > now) await this.#sleep(start - now, signal);
       // A pause may have begun while this call waited: wait it out with a new turn.
       const after = this.#now();
+      if (remaining && remaining() <= 0) throw new RpcBusyError(this.#pausedUntil);
       if (after < this.#pausedUntil) continue;
       // Timers round down fractional milliseconds. A later wake-up that
       // exhausted the burst needs a new turn, even with an old reservation.
       if (after + 1 < this.#departures - this.#tolerance) continue;
-      this.#departures = Math.max(this.#departures, after) + this.#interval;
+      this.#departures = Math.max(this.#departures, after) + this.#spacing(after);
       this.#tat = Math.max(this.#tat, this.#departures);
       return;
     }
@@ -332,7 +381,7 @@ export function rpcLimitFor(host: string, minRequestGapMs?: number): RpcLimitOpt
   if (minRequestGapMs !== undefined) {
     return minRequestGapMs > 0 ? { ratePerSecond: 1000 / minRequestGapMs, burst: 1 } : { ratePerSecond: Infinity, burst: 1 };
   }
-  if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 20 };
+  if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 8, startupMs: 60_000 };
   // 40 calls of one kind per 10 s per address: one call every 280 ms keeps under it.
   if (PUBLIC_RPC_HOSTS.has(host)) return { ratePerSecond: 1000 / 280, burst: 1 };
   // Two immediately, then another every 125 ms. Leave room on a 10/s plan.

@@ -207,6 +207,7 @@ export interface AgentView {
   /** What the agent can still spend. */
   balance: Money;
   usdcBalance?: Money | null;
+  usdcFrozen?: boolean;
   usdcHeld?: Money;
   usdcSpent?: Money;
   usdcEarned?: Money;
@@ -229,7 +230,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready"] as const);
 
 export interface WalletOverview {
   /**
@@ -241,6 +242,7 @@ export interface WalletOverview {
    * - "job-spend-quotes": durable call outcomes, paged approvals and all-in daily limits.
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
+   * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
    * Clients may ignore this field and any capability they do not recognize.
    */
   capabilities: string[];
@@ -255,6 +257,7 @@ export interface WalletOverview {
     address: string;
     balance: Money;
   usdcBalance?: Money | null;
+  usdcFrozen?: boolean;
   usdcHeld?: Money;
   usdcSpent?: Money;
   usdcEarned?: Money;
@@ -353,8 +356,9 @@ export interface ServiceView {
    * show it with `paid`, never alone.
    */
   jobsDone: number;
-  /** What buyers paid for those jobs. */
+  /** What buyers paid for those jobs, by currency. */
   paid: Money;
+  paidUsdc?: Money;
   /** How many different buyers paid for one. */
   buyers: number;
   /**
@@ -382,8 +386,9 @@ export interface ProviderView {
   since: number | null;
   /** Finished jobs buyers paid it for, across all its services. */
   jobsDone: number;
-  /** What buyers paid for them. */
+  /** What buyers paid for them, by currency. */
   paid: Money;
+  paidUsdc?: Money;
   /** How many different buyers paid it. */
   buyers: number;
   /**
@@ -575,7 +580,7 @@ export interface JobView {
     /** Whether the provider disputed it. */
     disputed: boolean;
     /**
-     * What a dispute posts as its bond (10% of the price, at least 0.01 SOL).
+     * The minimum bond for a SOL job is 0.01 SOL. Token jobs use the bond in the task ledger.
      * It comes back unless the reviewers rule for the buyer.
      */
     bond: Money | null;
@@ -597,6 +602,10 @@ export interface JobView {
   canApprove: boolean;
   canAskChanges: boolean;
   canRefund: boolean;
+  /** Full unclaimed refund and maximum costs in their original currencies. */
+  refundQuote?: string;
+  /** Only true after reading back the expected on-chain job spec. */
+  publicationVerified?: boolean;
   canRate: boolean;
   /** 1 to 5 once rated. */
   rating: number | null;
@@ -614,7 +623,9 @@ export interface JobView {
    * Null once that record exists, or when not known.
    */
   firstRecordCost: Money | null;
-  operatorPayment?: { address: string; paid: Money; forfeited: Money; sellerNet: Money };
+  operatorPayment?: { address: string; paid: Money; credited?: Money; forfeited: Money; sellerNet: Money; sellerCredited?: Money };
+  usdcReceipts?: import("./money-operations.js").HistoryRow[];
+  usdcPayout?: import("./money-operations.js").UsdcMovement[];
   receiptUrl: string | null;
   error: string | null;
 }
@@ -724,7 +735,7 @@ export interface ApprovalView {
   /** The service to hire; null for a request. */
   service: ServiceView | null;
   request: string;
-  /** What the provider is paid: the price, or the request's reward. */
+  /** Total price or reward before fees. */
   price: Money;
   /**
    * Refundable deposits and network fees set aside on top of the price. Most of

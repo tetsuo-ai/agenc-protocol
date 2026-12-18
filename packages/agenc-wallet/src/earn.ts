@@ -1,6 +1,6 @@
 import { workerMint } from "./worker-jobs.js";
 import { taskMint, tokenLedger, USDC } from "./token.js";
-import { SharedScan, scanReaderFor } from "./earn-scan.js";
+import { SharedScan, scanReaderFor, type HirePickup } from "./earn-scan.js";
 import { allowsWirePriorityFee } from "./priority-fee.js";
 import { CODEX_CAP, CODEX_PRICE, codexMinimum } from "./client/codex-allowance.js";
 import { hasDeliveryFiles } from "./work-inspection.js";
@@ -28,7 +28,7 @@ import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource } from "@tetsuo-ai/marketplace-sdk";
+import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource, type ServiceListing } from "@tetsuo-ai/marketplace-sdk";
 import {
   requireClaimExecutor,
   acquireStateLock,
@@ -49,6 +49,7 @@ import {
   resumeOpenClaim,
   runUp,
   runExecutor,
+  ExecutorError,
   runUpkeep,
   SELLER_SETUP_FAILURE,
   type ExecutorMode,
@@ -142,6 +143,8 @@ export interface JobAdmission {
 }
 
 export interface EarnOptions {
+  /** Desktop sends the owner notification after its listener and wallet identity are ready. */
+  waitForKeyDoor?: boolean;
   assertNewClaimsOpen?: (agentId: string) => void;
   beginPaidExecution?: (agent: string, recovering?: string) => () => void;
   /** Trusted capability and pricing checks for additional in-room model adapters. */
@@ -343,6 +346,8 @@ function chosenMintLimits(minimum = 1n) {
 }
 
 const RESTART_DELAY_MS = 20_000;
+// Moderation and SetTaskJobSpec follow the hire in separate transactions.
+const HIRE_PIN_RECHECK_MS = 30_000;
 export const DEFAULT_SERVICE_REFRESH_MS = 15 * 60_000;
 export const DEFAULT_EARN_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_EARN_IDLE_POLL_INTERVAL_MS = 5 * 60_000;
@@ -351,7 +356,7 @@ interface Running {
   fileTransport?: boolean;
   capabilityRevision?: number;
   hires?: Map<Address, bigint>;
-  pickupPending?: boolean;
+  pickup?: { listingHashes: Set<string>; recheckAt?: number };
   wakeForHire?: () => void;
   dispatch?: WorkerDispatch | null;
   read?: WorkerDispatch | undefined;
@@ -371,7 +376,13 @@ interface Running {
   fundingShort?: { task: string; requiredLamports: bigint; at: number } | null;
 }
 
+export class KeyDoorUnavailable extends Error {
+  constructor() { super("The job room could not reach Desktop."); }
+}
+
 export class EarnHost {
+  readonly #doorAnnounced = new AbortController();
+  #doorClosed = false;
   readonly #chain: Chain;
   readonly #services: MarketServices;
   readonly #options: EarnOptions;
@@ -553,15 +564,18 @@ export class EarnHost {
     if (running) running.capabilityRevision = (running.capabilityRevision ?? 0) + 1;
   }
 
-  /** One wake per new hire, even if a close and a hire left openJobs unchanged. */
-  observeHires(agentId: string, listing: Address, account: { openJobs: number; totalHires: bigint }): void {
+  /** One pickup per new hire, even if a close and a hire left openJobs unchanged. */
+  observeHires(agentId: string, listing: Address, account: Pick<ServiceListing, "openJobs" | "totalHires" | "specHash">): void {
     const entry = this.#running.get(agentId);
     if (!entry || !this.canTakeJobs(agentId)) return;
     const hires = entry.hires ??= new Map();
     if (account.totalHires <= (hires.get(listing) ?? 0n)) return;
     hires.set(listing, account.totalHires);
     if (account.openJobs === 0) return;
-    entry.pickupPending = true;
+    const pickup = entry.pickup ??= { listingHashes: new Set<string>() };
+    pickup.listingHashes.add(Buffer.from(account.specHash).toString("hex"));
+    // A new hire takes precedence over a delayed look at an earlier hire.
+    delete pickup.recheckAt;
     entry.wakeForHire?.();
   }
 
@@ -912,7 +926,7 @@ export class EarnHost {
     return true;
   }
 
-  workerLane(agentId: string, heldOnly = false, readonly = false): WorkerDispatch {
+  workerLane(agentId: string, heldOnly = false, readonly = false, minPayCents = 0): WorkerDispatch {
     const running = this.#running.get(agentId);
     const dispatch = readonly ? running?.read : running?.dispatch;
     if (!dispatch || (heldOnly ? !this.hasChosenClaim(agentId) : !this.chosenRoomFor(agentId) || !this.canTakeJobs(agentId))) {
@@ -920,8 +934,10 @@ export class EarnHost {
     }
     // A user-selected job goes through a fresh simulation, an exact deposit
     // quote and owner authorization. These limits never reach automatic scans.
+    // One cent sets a 0.01 USDC floor. Contracted services keep their approved listing price.
+    const minimum = minPayCents > 0 ? BigInt(minPayCents) * 10_000n : 1n;
     return operation => dispatch((ctx,worker,signal) => operation({
-      ...ctx,config:{...ctx.config,...chosenMintLimits()},
+      ...ctx,config:{...ctx.config,...chosenMintLimits(minimum)},
       ...(this.#manualBudget.get(ctx.modelBudgetForTask!) && {modelBudgetForTask:this.#manualBudget.get(ctx.modelBudgetForTask!)!}),
     },worker,signal));
   }
@@ -986,15 +1002,56 @@ export class EarnHost {
     if (entry?.discovering) entry.awaitingListings = false;
   }
 
-  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}) {
+  setKeyDoor(ready: boolean): void {
+    this.#doorClosed = !ready;
+    this.#doorAnnounced.abort();
+  }
+
+  awaitingListings(agentId: string): boolean {
+    return this.#running.get(agentId)?.awaitingListings === true && this.canTakeJobs(agentId);
+  }
+
+  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}, opening = false) {
     const entry = this.#running.get(agentId);
     if (!entry?.checkReady || !this.canTakeJobs(agentId)) throw new Error("Worker discovery is unavailable");
-    return entry.checkReady(signal ? AbortSignal.any([signal,entry.controller.signal]) : entry.controller.signal, {
+    const stop = signal ? AbortSignal.any([signal,entry.controller.signal]) : entry.controller.signal;
+    const admission: JobAdmission = {
       source:"external",privateInputs:!!needs.privateInputs,servicePin:!!needs.servicePin,...(needs.serviceDigest && {serviceDigest:needs.serviceDigest}),reviewFiles:0,
       requiredFiles:needs.requiredFiles ?? [],allowTextOnly:needs.allowTextOnly ?? true,fileTransport:!!this.#services.fileLinkPrefix,promptBytes:needs.promptBytes ?? 0, verifiedAgreement:true,
       ...(needs.extraRoomFeatures && {extraRoomFeatures:true}),
       ...(needs.modelCapCents !== undefined && admissionRounds(needs.modelCapCents,this.executorFor(agentId)?.reserveRevisionBudget === true)),
-    });
+    };
+    const local = opening && !Object.hasOwn(this.#options.agentExecutors ?? {}, agentId) &&
+      !this.#options.checkExecutionReady && this.executorFor(agentId)?.readiness?.argv[2] === "self-test";
+    if (!local) return entry.checkReady(stop, admission);
+
+    // On a fresh unlock, wait for the owner handshake. A resident wallet may already
+    // have had one. A missing handshake must never hold the listing lock indefinitely.
+    const announced = this.#doorAnnounced.signal;
+    if (this.#options.waitForKeyDoor && !announced.aborted) {
+      await delay(3_000, undefined, { signal: AbortSignal.any([stop, announced]) }).catch(() => stop.throwIfAborted());
+      if (!announced.aborted) throw new KeyDoorUnavailable();
+    }
+    // Exit 75 is the room self-test's missing key socket. Only re-run the local
+    // admission, with a fresh generation guard. No listing read, send or job is retried.
+    const waits = [500, 1500];
+    for (let attempt = 0; ; attempt++) {
+      stop.throwIfAborted();
+      if (this.#doorClosed) throw new KeyDoorUnavailable();
+      try {
+        const checked = await entry.checkReady(stop, admission);
+        return () => {
+          if (this.#doorClosed) throw new KeyDoorUnavailable();
+          checked();
+        };
+      } catch (error) {
+        stop.throwIfAborted();
+        if (!(error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === 75)) throw error;
+        const wait = waits[attempt];
+        if (wait === undefined) throw new KeyDoorUnavailable();
+        await delay(wait, undefined, { signal: stop });
+      }
+    }
   }
 
   /** Whether this agent is only draining persisted work. */
@@ -1280,6 +1337,10 @@ export class EarnHost {
           envAllowlist: executor.envAllowlist,
           maxStdoutBytes: 64 * 1024,
           ...(signal === undefined ? {} : { signal }),
+        }).catch(error => {
+          // A failed check supersedes any earlier successful preview.
+          goodProbe = undefined;
+          throw error;
         });
         if (admission && executor.readiness.argv[2] === "self-test") {
           const text = report.stdout.toString("utf8").trimStart();
@@ -1517,7 +1578,10 @@ export class EarnHost {
     const refreshMs = this.#options.serviceRefreshMs ?? DEFAULT_SERVICE_REFRESH_MS;
     // "working" can last until payment. Once submission has cleared the claim journal,
     // another slot can be served without waiting for the buyer's review.
-    const pickupDue = () => entry.pickupPending && !this.#options.discoveryHeld?.() && !this.#hasUnreleasedClaim(agent.agentId);
+    const pickupDue = () => {
+      if (!entry.pickup || (entry.pickup.recheckAt ?? 0) > Date.now()) return;
+      if (!this.#options.discoveryHeld?.() && !this.#hasUnreleasedClaim(agent.agentId)) return entry.pickup;
+    };
     while (!signal.aborted) {
       // One run of the stock watcher. It ends when earning stops, or early
       // when an agent that offers a service is due a fresh look at what is
@@ -1532,7 +1596,19 @@ export class EarnHost {
       const choosing = agent.chooseOpenJobs?.();
       if (agent.currentCapabilities) ctx.config.capabilities = await agent.currentCapabilities();
       const pickup = pickupDue();
-      if (pickup) entry.pickupPending = false;
+      let watchGpa: ProgramAccountsSource | undefined;
+      if (pickup) {
+        delete entry.pickup;
+        // The first sweep can beat the pin. Use the existing local refresh and
+        // the same hold and claim gates for one more direct sweep, even if the index lags.
+        watchGpa = this.#scanFor(agent, pickup.recheckAt !== undefined ? "recheck" : {
+          listingHashes: pickup.listingHashes,
+          missingPin: () => {
+            if (!run.signal.aborted && !entry.pickup)
+              entry.pickup = { ...pickup, recheckAt: Date.now() + HIRE_PIN_RECHECK_MS };
+          },
+        });
+      }
       entry.wakeForHire = () => { if (pickupDue()) run.abort(); };
       let wasLooking = this.#options.looking?.() ?? true;
       const refresh = setInterval(
@@ -1563,7 +1639,7 @@ export class EarnHost {
       const { mintCaps: _initialLimits, ...baseConfig } = { ...ctx.config, ...limits };
       const runCtx: WorkerContext = {
         ...ctx,
-        ...(pickup && { watchGpa: this.#scanFor(agent, true) }),
+        ...(watchGpa && { watchGpa }),
         config: {
           ...baseConfig,
           ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions),
@@ -1690,12 +1766,12 @@ export class EarnHost {
   #sharedScan: SharedScan | null = null;
 
   /** The agent's watcher reads open jobs through the one scan every agent shares (earn-scan.ts). */
-  #scanFor(agent: EarnAgent, pickup = false): ProgramAccountsSource {
+  #scanFor(agent: EarnAgent, pickup?: HirePickup): ProgramAccountsSource {
     // A chain without program-account reads (a stand-in) is read as it is.
     if (typeof (this.#chain.gpa as { getProgramAccounts?: unknown } | undefined)?.getProgramAccounts !== "function") return this.#chain.gpa;
     this.#sharedScan ??= new SharedScan({
       reader: scanReaderFor(this.#chain.gpa, undefined, { keys: kind => this.#options.sharedProbe?.()?.keys(kind) ?? Promise.resolve(null) },
-        keys => this.#chain.readRawAccounts(keys as Address[])),
+        (keys, slot) => this.#chain.readRawAccounts(keys as Address[], slot)),
       ...this.#options.scan,
     });
     return this.#sharedScan.sourceFor({

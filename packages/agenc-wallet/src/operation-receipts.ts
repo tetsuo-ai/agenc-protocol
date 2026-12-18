@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { address, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type Blockhash, type Instruction, type KeyPairSigner } from "@solana/kit";
 import { AgencError, type SignedTransaction } from "@tetsuo-ai/marketplace-sdk";
 import { type Chain } from "./chain.js";
-import type { TransferRequest, TransferQuote, RatingQuote } from "./client/money-operations.js";
+import type { CreditQuote, TransferRequest, TransferQuote, RatingQuote } from "./client/money-operations.js";
 export type { TransferRequest, TransferQuote, RatingQuote } from "./client/money-operations.js";
 import type { WalletState, StateStore } from "./store.js";
 import type { PendingListingSend } from "./transport-scope.js";
@@ -18,7 +18,9 @@ export interface MoneyOperation {
   allowance?: { agentId: string; usdPerSol: number };
   receipt: PendingListingSend; amount: string; fee: string; recorded?: boolean; jobId?: string;
 }
-export interface TransferReservation { quote: TransferQuote; request: TransferRequest; chainExpires?: number }
+export type TransferReservation =
+  | { quote: TransferQuote; request: TransferRequest; chainExpires?: number }
+  | { quote: CreditQuote; request: null; chainExpires: number };
 export interface OperationState {
   purchaseBindings?: Record<string, string | { network: string; fingerprint: string }>;
   moneyOperations?: Record<string, MoneyOperation>;
@@ -87,7 +89,11 @@ export async function reconcileOperation(chain: Chain, store: StateStore, id: st
   if (!saved) return saved;
   if (saved.network && saved.network !== chain.network)
     throw new WalletError("NOT_ALLOWED", "This receipt belongs to a different network.");
-  const outcome = saved.state === "pending" ? await chain.reviewSendOutcome?.(saved.receipt) : null;
+  const outcome = saved.state === "pending" ? await chain.reviewSendOutcome?.(saved.receipt).catch(error => {
+    // Keep a collection's signature visible even when the status reader is offline.
+    if (saved.kind === "collect") return "pending";
+    throw error;
+  }) : null;
   // A missing or pruned signature, even after expiry, is not proof of failure.
   if (outcome === "landed" || outcome === "failed")
     settleOperation(store, id, outcome === "landed" ? "confirmed" : "failed");

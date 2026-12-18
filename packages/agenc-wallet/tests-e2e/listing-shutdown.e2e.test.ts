@@ -1,8 +1,10 @@
 import path from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, it } from "vitest";
 import { getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
 import { readListing } from "../src/market.js";
+import { earnOptions } from "../src/earn-bootstrap.js";
 import { StateStore } from "../src/store.js";
 import { abortableTransport, transportSignal } from "../src/transport-scope.js";
 import { CENT, eventually, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
@@ -50,6 +52,128 @@ function state() {
 function saved(id: string) {
   return state().agents[id]!.earn;
 }
+
+// Use the worker's executor, including its nonzero exit handling. Start housekeeping
+// as the CLI does. The file controls only the local self-test's exit status.
+async function reopenSeller(count: number, exit: number, waitForKeyDoor = false) {
+  world = await startWorld({ earn: EARN });
+  const { agent, offers } = await liveOffers(count);
+  await world.wallet.close();
+  const script = path.join(world.dataDir, "probe.mjs");
+  const attempts = path.join(world.dataDir, "attempts");
+  const status = path.join(world.dataDir, "status");
+  const setExit = (code: number) => writeFileSync(status, String(code));
+  setExit(exit);
+  writeFileSync(script, `
+    import { appendFileSync, readFileSync } from "node:fs";
+    if (process.argv[2] !== "self-test" || !process.argv.includes("admit")) process.exit(1);
+    const code = Number(readFileSync(process.argv[4], "utf8"));
+    appendFileSync(process.argv[3], String(code) + "\\n");
+    process.exit(code);
+  `);
+  const earn = earnOptions({ ownerToken: "", unlockSecret: "", earn: {
+    executor: { ...EARN.executor, readiness: { argv: [process.execPath, script, "self-test", attempts, status] } },
+    waitForKeyDoor,
+  } });
+  world.wallet = await world.reopen({ earn: { ...earn, chosenRoomEnabled: () => true } });
+  world.wallet.start();
+  const calls = () => existsSync(attempts) ? readFileSync(attempts, "utf8").trim().split("\n").map(Number) : [];
+  const states = async () => Promise.all(offers.map(async offer =>
+    Number((await readListing(world!.sandbox.chain, offer.listing as Address))!.state)));
+  return { wallet: world.wallet, id: agent.id, states, calls, setExit };
+}
+
+it("waits for Desktop before probing and retries only a missing key door before restoring four offers", async () => {
+  const { wallet, id, calls, states, setExit } = await reopenSeller(4, 75, true);
+  await eventually(async () => saved(id).listingReconciliationRequired);
+  await delay(350);
+  expect(calls()).toEqual([]);
+  expect(await states()).toEqual([1, 1, 1, 1]);
+  await wallet.checkRoom({ ready: true });
+  await eventually(async () => calls().length >= 1, 3000);
+  expect(await states()).toEqual([1, 1, 1, 1]);
+  setExit(0);
+  await eventually(async () => saved(id).offers!.every(o => o.status === "live"), 6500);
+  expect(calls()).toEqual([75, 0, 0, 0, 0]);
+  expect(await states()).toEqual([0, 0, 0, 0]);
+  await wallet.checkRoom({ ready: true });
+  expect(calls()).toHaveLength(5);
+}, 20_000);
+
+it("keeps a resident seller paused during quit until the next key door announcement", async () => {
+  const { wallet, id, calls, states } = await reopenSeller(1, 0, true);
+  await wallet.checkRoom({ ready: false });
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.roomFailure === "The job room could not reach Desktop.", 3500);
+  expect(calls()).toEqual([]);
+  expect(await states()).toEqual([1]);
+  await wallet.checkRoom({ ready: true });
+  expect(calls()).toEqual([0]);
+  expect(await states()).toEqual([0]);
+}, 12_000);
+
+it("releases the listing lock if the key door announcement never comes and accepts a late one", async () => {
+  const { wallet, id, calls, states } = await reopenSeller(1, 0, true);
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.roomFailure === "The job room could not reach Desktop.", 5500);
+  expect(calls()).toEqual([]);
+  expect(await states()).toEqual([1]);
+  await wallet.checkRoom({ ready: true });
+  expect(calls()).toEqual([0]);
+  expect(await states()).toEqual([0]);
+}, 12_000);
+
+it("bounds door retries for the whole batch and wakes a waiting background seller on reconnect", async () => {
+  const { wallet, id, states, calls, setExit } = await reopenSeller(4, 75);
+  const why = "The job room could not reach Desktop.";
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.roomFailure === why, 6500);
+  await delay(700);
+  expect(calls()).toEqual([75, 75, 75]);
+  expect((await wallet.openWork(id, 0, world!.listing)).eligibility).toMatchObject({ code: "room", message: why, retryable: true });
+  expect(saved(id).listingReconciliationRequired).toBe(true);
+  expect(await states()).toEqual([1, 1, 1, 1]);
+  await expect(wallet.quoteWork(id, world!.listing, "claim")).rejects.toMatchObject({ message: why, code: "NOT_ALLOWED" });
+  expect(wallet.pendingWork()).toEqual([]);
+  setExit(0);
+  await Promise.all([wallet.checkRoom({ ready: true }), wallet.checkRoom({ ready: true })]);
+  await eventually(async () => saved(id).offers!.every(o => o.status === "live"), 5000);
+  expect(calls()).toEqual([75, 75, 75, 0, 0, 0, 0]);
+  expect(await states()).toEqual([0, 0, 0, 0]);
+  expect((await wallet.openWork(id)).roomFailure).toBeUndefined();
+}, 20_000);
+
+it("keeps a failed self-test off offer until the owner checks again", async () => {
+  const { wallet, id, states, calls, setExit } = await reopenSeller(1, 1);
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.roomFailure === "The service failed its job room check.", 3500);
+  setExit(0);
+  await wallet.checkRoom({ ready: true });
+  expect(calls()).toEqual([1]);
+  expect(await states()).toEqual([1]);
+  await wallet.checkRoom({ agentId: id });
+  expect(calls()).toEqual([1, 0]);
+  expect(await states()).toEqual([0]);
+  expect((await wallet.openWork(id)).roomFailure).toBeUndefined();
+}, 15_000);
+
+it("cancels the key door retry on shutdown", async () => {
+  const { wallet, states, calls, setExit } = await reopenSeller(1, 75);
+  await eventually(async () => calls().length === 1);
+  setExit(0);
+  await wallet.close();
+  await delay(600);
+  expect(calls()).toEqual([75]);
+  expect(await states()).toEqual([1]);
+}, 15_000);
+
+it("keeps an agent switched off during a key door retry off after reconnect", async () => {
+  const { wallet, id, calls, states, setExit } = await reopenSeller(1, 75);
+  await eventually(async () => calls().length === 1);
+  await wallet.setEarn(id, false);
+  setExit(0);
+  await wallet.checkRoom({ ready: true });
+  await delay(700);
+  expect(saved(id).enabled).toBe(false);
+  expect(calls()).toEqual([75]);
+  expect(await states()).toEqual([1]);
+}, 15_000);
 
 it.each(["background", "shutdown"])("cancels a stalled %s listing read, releases ownership within the bound, and reconciles before discovery", async (where) => {
   const read = gate();

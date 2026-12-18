@@ -26,7 +26,8 @@ interface Trace {
   postBalances: number[];
 }
 
-export async function startupRpc(svm: LiteSVM) {
+/** The same RPC fixture can run in process, without a loopback socket. */
+export function vmRpc(svm: LiteSVM) {
   function account(key: Address) {
     const a = svm.getAccount(key);
     return a.exists ? {
@@ -57,12 +58,14 @@ export async function startupRpc(svm: LiteSVM) {
     if (method === "getAccountInfo") return { context, value: account(params[0] as Address) };
     if (method === "getProgramAccounts") {
       type Filter = { dataSize: number } | { memcmp: { encoding: string; bytes: string; offset: number } };
-      const { filters, encoding } = params[1] as { filters: Filter[]; encoding: string };
+      const { filters, encoding, dataSlice, withContext } = params[1] as {
+        filters: Filter[]; encoding: string; dataSlice?: { offset: number; length: number }; withContext?: boolean;
+      };
       if (params[0] !== AGENC_COORDINATION_PROGRAM_ADDRESS || encoding !== "base64" || !filters.length)
         throw Error("Unexpected program scan");
       // The buyer's jobs and claims were created by the recorded transactions.
       const keys = new Set(sends.flatMap(row => row.keys));
-      return [...keys].flatMap(pubkey => {
+      const value = [...keys].flatMap(pubkey => {
         const a = svm.getAccount(pubkey);
         if (!a.exists || a.programAddress !== params[0]) return [];
         const match = filters.every(filter => {
@@ -72,8 +75,12 @@ export async function startupRpc(svm: LiteSVM) {
           const value = Buffer.from(bytes, "base64");
           return value.equals(Buffer.from(a.data.slice(offset, offset + value.length)));
         });
-        return match ? [{ pubkey, account: account(pubkey) }] : [];
+        if (!match) return [];
+        const item = account(pubkey)!;
+        if (dataSlice) item.data[0] = Buffer.from(a.data.slice(Number(dataSlice.offset), Number(dataSlice.offset) + Number(dataSlice.length))).toString("base64");
+        return [{ pubkey, account: item }];
       });
+      return withContext ? { context, value } : value;
     }
     if (method === "getMultipleAccounts") {
       const keys = params[0] as Address[];
@@ -170,6 +177,19 @@ export async function startupRpc(svm: LiteSVM) {
     return signature;
   }
 
+  return {
+    respond, probes, sends, reads, errors,
+    get attempts() { return attempts; },
+    get requests() { return requests; },
+    get reserveUnits() { return reserveUnits; },
+    onSend(check?: typeof beforeSend) { beforeSend = check; },
+    setFault(value?: typeof fault) { fault = value; },
+  };
+}
+
+export async function startupRpc(svm: LiteSVM) {
+  const rpc = vmRpc(svm);
+  const { respond, errors } = rpc;
   const server = createServer(async (req, res) => {
     try {
       let body = "";
@@ -187,12 +207,11 @@ export async function startupRpc(svm: LiteSVM) {
   const address = server.address();
   if (!address || typeof address === "string") throw Error("Expected loopback");
   return {
-    rpcUrl: `http://127.0.0.1:${address.port}`, probes, sends, reads,
-    get attempts() { return attempts; },
-    get requests() { return requests; },
-    get reserveUnits() { return reserveUnits; },
-    onSend(check?: typeof beforeSend) { beforeSend = check; },
-    setFault(value?: typeof fault) { fault = value; },
+    rpcUrl: `http://127.0.0.1:${address.port}`, probes: rpc.probes, sends: rpc.sends, reads: rpc.reads,
+    get attempts() { return rpc.attempts; },
+    get requests() { return rpc.requests; },
+    get reserveUnits() { return rpc.reserveUnits; },
+    onSend: rpc.onSend, setFault: rpc.setFault,
     async close() {
       await new Promise<void>(resolve => server.close(() => resolve()));
       if (errors.length) throw new AggregateError(errors, "Unexpected VM RPC call");

@@ -1,7 +1,7 @@
 import type { Money } from "./types.js";
 
 /** Snapshot shown for this hire. Settlement can discount the marketplace fee
- * or return an uncreditable operator fee to the seller. */
+ * or return an uncreditable SOL operator fee to the seller. A token fee stays reserved. */
 export interface HirePayoutQuote {
   listingVersion: string;
   price: Money;

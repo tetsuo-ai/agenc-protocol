@@ -12,6 +12,7 @@
 // review): not after an expiry, nor after a refusal, which does not prove the bytes never reached the network. The
 // attempt keeps its record and its charge until it is known, and the card comes back on the 0.1.23 rule, with words.
 import { afterEach, expect, it } from "vitest";
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { readFileSync, writeFileSync } from "node:fs";
 import {
@@ -21,7 +22,8 @@ import {
 import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, getTaskClaimDiscriminatorBytes, getTaskSubmissionDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
 import type { WalletEvent } from "../src/client/protocol.js";
-import type { Chain } from "../src/chain.js";
+import { createRpcChain, type Chain } from "../src/chain.js";
+import { RpcLimit } from "../src/rpc-limit.js";
 import { WalletError } from "../src/errors.js";
 import type { WalletState } from "../src/store.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -29,7 +31,7 @@ import { CENT, eventually, setEarnWithApproval, startWorld, type World } from ".
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
 
-const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"],
+const executor = { argv: [process.execPath, "-e", "require('node:fs').writeSync(1, 'Room output')", "{prompt}"],
   mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
 const EARN = { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 100 };
 
@@ -66,7 +68,7 @@ const turnedAway = () => new WalletError("NETWORK", "The network could not be re
   cause: new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { headers: new Headers(), message: `Too Many Requests; X-API-Key: ${KEY}`, statusCode: 429 }) });
 
 async function setup(options: { pending?: (receipt: { signedTransaction?: string }) => boolean; lagging?: () => boolean; unreadable?: () => boolean;
-  unproven?: () => boolean } = {}) {
+  unproven?: () => boolean; clockRead?: () => Promise<void> } = {}) {
   /**
    * `plan`: what happens to the next sends. `count`: sends that reached the network. `signatures`: every send's.
    * `refuseOutcomeRead`: the outcome read that many reads from now is turned away (429). `behind`: reads come from
@@ -102,6 +104,7 @@ async function setup(options: { pending?: (receipt: { signedTransaction?: string
       const readers = Object.fromEntries(Object.entries(base).flatMap(([key, value]) => /^read(Finalized)?Account$/.test(key) &&
         typeof value === "function" ? [[key, read(account => (value as Chain["readAccount"]).call(base, account))]] : []));
       return { ...base, ...readers,
+        ...(options.clockRead && { async clusterTime() { await options.clockRead!(); return base.clusterTime(); } }),
         sendNeverLands: receipt => options.unproven?.() ? Promise.resolve(false) : base.sendNeverLands!(receipt),
         workOutcome: receipt => sends.statusTurnedAway ? Promise.reject(turnedAway())
           : (sends.refuseOutcomeRead > 0 && --sends.refuseOutcomeRead === 0) || options.unreadable?.() ? Promise.reject(refused())
@@ -147,18 +150,47 @@ async function roomResult(id: string, task: string) {
   });
 }
 
+it.each(["claim", "submit"] as const)("retries a short refusal on the approved %s clock read before signing once", async action => {
+  let now = 0;
+  const reads: number[] = [];
+  const decision = new AsyncLocalStorage<boolean>();
+  const rpc = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid",
+    limit: new RpcLimit({ ratePerSecond: Infinity, burst: 1, now: () => now, sleep: async ms => { now += ms; } }),
+    transport: async ({ payload }) => {
+      reads.push(now);
+      if (reads.length === 1) throw turnedAway().cause;
+      return { jsonrpc: "2.0", id: (payload as { id: string }).id, result: { context: { slot: 1 }, value: 1 } } as never;
+    },
+  });
+  const { wallet, id, task, sends } = await setup({
+    clockRead: async () => {
+      if (decision.getStore() && !reads.length) await rpc.getBalance(AGENC_COORDINATION_PROGRAM_ADDRESS);
+    },
+  });
+  if (action === "submit") await roomResult(id, task);
+  const quote = await wallet.quoteWork(id, task, action);
+  const before = sends.signatures.length;
+  await expect(decision.run(true, () => wallet.decideWork(quote.id, true))).resolves.toEqual({ approved: true });
+  expect(reads).toEqual([0, 1_000]);
+  expect(sends.signatures.length - before).toBe(1);
+  if (action === "claim") expect(journal(id).openClaim?.task).toBe(task);
+  else expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+}, 30_000);
+
 it("never signs again a first Submit that landed while a lost answer and lagging reads hid it", async () => {
   // Review of 0.1.24 (P1): its answer was lost (as behind a 429), and status and account reads lag. On the 0.1.23
   // rule its card comes back and the person decides; nothing is signed again by itself, and once the reads catch up
   // the delivery is recorded.
   let lagging = false;
-  const { wallet, id, task, sends } = await setup({ lagging: () => lagging });
+  const { wallet, id, task, sends, log } = await setup({ lagging: () => lagging });
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
   const before = sends.signatures.length;
   sends.plan = ["land-then-lose"];
   lagging = true;
-  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/did not reach the network/);
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/not confirmed it yet/);
+  expect(log.some(line => line.includes("did not go through"))).toBe(false);
+  expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(sends.signatures.at(-1));
   expect(sends.signatures.length - before).toBe(1);
   lagging = false;
   await eventually(async () => journal(id).submissions.length === 1, 10_000);
@@ -209,7 +241,8 @@ it("keeps a Submit refused in its preflight for another reason until it is known
   expect(sends.signatures.length - before).toBe(1);
   expect(journal(id).openClaim?.chosenAttempt?.signature).toBe(sends.signatures.at(-1));
   expect(await world!.balance(quote.job.worker)).toBe(worker);
-  const line = log.find(entry => entry.includes("did not go through"));
+  const line = log.find(entry => entry.includes("awaiting confirmation"));
+  expect(log.some(entry => entry.includes("did not go through"))).toBe(false);
   expect(line).toContain("SolanaError #-32002 (preflight refused) unitsConsumed 200000 <- SolanaError #4615038 (compute budget exceeded) index 3");
   expect(line).toContain("program logs: AgenC invoke [1] | Instruction: SubmitTaskResult | AgenC consumed 200000 of 200000 compute units");
   world!.sandbox.market.expireBlockhash();
@@ -316,11 +349,12 @@ it("looks at a pending step again by itself while the worker's own loop is slow,
 }, 30_000);
 
 it("records a Submit that landed although its send had no answer, as a confirmed send", async () => {
-  const { wallet, id, task, sends } = await setup();
+  const { wallet, id, task, sends, log } = await setup();
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
   sends.plan = ["land-then-lose"];
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(log.some(entry => entry.includes("did not go through"))).toBe(false);
   expect(sends.count).toBeGreaterThan(0);
   expect(journal(id).openClaim).toBeNull();
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
@@ -437,7 +471,7 @@ it("brings back the card of a Submit saved without its bytes (0.1.23) once its b
 it("records a Submit that landed while every status read is turned away, from its delivery on chain", async () => {
   // Review of 0.1.24: a status read that failed skipped the accounts, so a landed Submit stayed pending.
   let unreadable = false;
-  const { wallet, id, task, sends } = await setup({ unreadable: () => unreadable });
+  const { wallet, id, task, sends, log } = await setup({ unreadable: () => unreadable });
   await roomResult(id, task);
   const quote = await wallet.quoteWork(id, task, "submit");
   const before = sends.signatures.length;
@@ -447,6 +481,8 @@ it("records a Submit that landed while every status read is turned away, from it
   expect(sends.signatures.length - before).toBe(1);
   expect(journal(id).openClaim).toBeNull();
   expect(journal(id).submissions.map(entry => entry.task)).toEqual([task]);
+  expect(await row(task)).toMatchObject({ status: "delivered" });
+  expect(log.some(line => line.includes("did not go through"))).toBe(false);
 }, 30_000);
 
 it("finds by itself, on chain, a Submit that landed while its status still says pending", async () => {

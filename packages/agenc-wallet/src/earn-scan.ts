@@ -7,7 +7,9 @@
 //
 // This wraps the read source the watcher uses (and only that one) and keeps the answers of one sweep:
 //
-//  - A sweep first asks the two sets that tell whether anything new can exist: the keys of the Open
+//  - On the wallet RPC, read just the status byte of every task. Fetch the live tasks and their pins
+//    in one batch (7 units total). A healthy storefront index still skips unchanged sweeps.
+//  - On other transports or a large market, ask the two key sets: the keys of the Open
 //    tasks and the keys of the pins, each with `dataSlice` length 0, so no account data travels. When
 //    both sets are the ones seen at the last full read, the sweep is answered from that read (0 more
 //    calls): 10 units instead of 20. When either set changed, or the full read is older than
@@ -21,15 +23,39 @@
 //  - Agents asking in the same few seconds share one sweep.
 //
 // Reads that are not one of those two kinds go straight through.
-import { AGENC_COORDINATION_PROGRAM_ADDRESS, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { address, type Base64EncodedBytes, type GetProgramAccountsApi, type Rpc } from "@solana/kit";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_JOB_SPEC_TASK_OFFSET, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { ProgramAccountsSource } from "@tetsuo-ai/marketplace-sdk";
+import { TASK_DESCRIPTION_OFFSET } from "./records.js";
 
 export type ScanFilter = { dataSize: number } | { memcmp: { offset: number; bytes: Uint8Array } };
 export type ScanRow = { address: string; data: Uint8Array };
 
+/** Only the first direct look for a new hire can request a second one. */
+export type HirePickup = "recheck" | {
+  listingHashes: ReadonlySet<string>;
+  missingPin(): void;
+};
+
+// HireFromListingHumanless writes the listing hash followed by the buyer's job hash.
+// This match only schedules a read. The worker verifies the hire record and both specs.
+function matchingHires(open: ScanRow[], listingHashes: ReadonlySet<string>): Set<string> {
+  const tasks = new Set<string>();
+  for (const { address, data } of open) {
+    const description = data.subarray(TASK_DESCRIPTION_OFFSET, TASK_DESCRIPTION_OFFSET + 64);
+    if (description.length === 64 && listingHashes.has(Buffer.from(description.subarray(0, 32)).toString("hex")) &&
+        description.subarray(32).some(byte => byte !== 0)) tasks.add(address);
+  }
+  return tasks;
+}
+
+const pinnedTask = (data: Uint8Array) => base58(data.subarray(TASK_JOB_SPEC_TASK_OFFSET, TASK_JOB_SPEC_TASK_OFFSET + 32));
+
 /** What a sweep needs from the chain: the full rows, or only the keys (a slice of length 0). */
 export interface ScanReader {
   rows(filters: readonly ScanFilter[]): Promise<ScanRow[]>;
+  /** All four live sets at once. Null if they no longer fit one batch. */
+  snapshot?(stand: ScanStand): Promise<Record<Kind, ScanRow[]> | null>;
   /**
    * The keys of the accounts the filters match. `liveOnly` marks a pin answer from the storefront's index: it lists
    * the pins of open, in-progress and pending tasks only, while the chain keeps the pin of a finished task too
@@ -105,15 +131,12 @@ export function classifyScan(filters: readonly ScanFilter[]): Kind | null {
   if (filters.length !== 2 || !same(first.memcmp.bytes, TASK_DISCRIMINATOR)) return null;
   const second = filters[1]!;
   if (!("memcmp" in second) || second.memcmp.bytes.length !== 1) return null;
-  const status = second.memcmp.bytes[0];
-  if (status === TaskStatus.Open) return "open";
-  if (status === TaskStatus.InProgress) return "inProgress";
-  if (status === TaskStatus.PendingValidation) return "pending";
-  return null;
+  return liveStatus(second.memcmp.bytes[0]);
 }
 
 interface Epoch {
   at: number;
+  snapshot?: Record<Kind, ScanRow[]>;
   mode: "fresh" | "cached";
   reads: Map<Kind, Promise<ScanRow[]>>;
   /** Fresh epochs: the index's answers taken before the chain was read. Kept here until the Open and the pins read have both landed. */
@@ -127,6 +150,8 @@ interface Epoch {
 
 export class SharedScan {
   readonly #reader: ScanReader;
+  #compact = true;
+  #snapshotFailures = 0;
   readonly #now: () => number;
   readonly #fullEvery: number;
   readonly #idleFullEvery: number;
@@ -163,32 +188,41 @@ export class SharedScan {
   }
 
   /** The source one agent's watcher reads through. Anything but a sweep read goes to `fallback`. */
-  sourceFor(stand: ScanStand, fallback: ProgramAccountsSource, pickup = false): ProgramAccountsSource {
+  sourceFor(stand: ScanStand, fallback: ProgramAccountsSource, pickup?: HirePickup): ProgramAccountsSource {
     const direct = resolveProgramAccountsTransport(fallback);
+    let waiting: Set<string> | undefined;
     // An empty sweep tells the watcher to forget every job. An interrupted sweep keeps the last snapshot
     // and uses the watcher's existing retry backoff. Claims and settlements use the direct source.
-    const check = () => {
-      if (stand.held?.()) throw new Error("Discovery paused until the daily RPC reset.");
-    };
     return {
       getProgramAccounts: async ({ filters }: { filters: readonly ScanFilter[] }) => {
         const kind = classifyScan(filters);
         if (kind === null) return direct.getProgramAccounts({ filters: filters as never });
-        check();
+        checkDiscovery(stand);
         // A listing advanced on chain. An overlapping sweep or the index may still predate
         // the hire. Read this watcher's first sweep directly, then resume sharing.
         if (pickup) {
           this.#onCall?.({ kind: "rows", what: kind });
           const rows = await this.#reader.rows(filters);
-          check();
-          if (kind === "pins") pickup = false;
+          checkDiscovery(stand);
+          if (kind === "open" && pickup !== "recheck") waiting = matchingHires(rows, pickup.listingHashes);
+          if (kind === "pins") {
+            if (pickup !== "recheck" && waiting?.size) {
+              for (const { data } of rows) {
+                waiting.delete(pinnedTask(data));
+                if (!waiting.size) break;
+              }
+              if (waiting.size) pickup.missingPin();
+            }
+            waiting = undefined;
+            pickup = undefined;
+          }
           return rows;
         }
         // The sweep begins with the Open read; the others follow the same decision.
         const epoch = kind === "open" ? await this.#begin(stand) : this.#epoch ?? (await this.#begin(stand));
-        check();
+        checkDiscovery(stand);
         const rows = await this.#read(epoch, kind, filters);
-        check();
+        checkDiscovery(stand);
         return rows;
       },
     } as never;
@@ -208,12 +242,29 @@ export class SharedScan {
     const now = this.#now();
     const quick = stand.looking() || stand.urgent();
     const cached: Epoch = { at: now, mode: "cached", reads: new Map() };
-    const fresh = async (): Promise<Epoch> => {
+    const fresh = async (probeOnFailure?: () => Promise<boolean>): Promise<Epoch> => {
       // The index is asked before the chain is read, so a task it lists after this is a change to its own answer.
       // The epoch is numbered before the wait: a full read of an earlier epoch that lands during it stores nothing.
       const id = ++this.#freshSeq;
       const baseline = await this.#takeIndexBaseline();
-      return { at: now, mode: "fresh", reads: new Map(), baseline, landed: new Map(), id, addedSeq: this.#addedSeq };
+      const epoch: Epoch = { at: now, mode: "fresh", reads: new Map(), baseline, landed: new Map(), id, addedSeq: this.#addedSeq };
+      if (!this.#compact || !this.#reader.snapshot) return epoch;
+      try {
+        const snapshot = await this.#reader.snapshot(stand);
+        // Do not pay for an extra probe on every sweep of a large market.
+        if (snapshot === null) this.#compact = false;
+        else {
+          this.#snapshotFailures = 0;
+          epoch.snapshot = snapshot;
+        }
+      } catch (error) {
+        if (error instanceof DiscoveryPaused) throw error;
+        checkDiscovery(stand);
+        if (++this.#snapshotFailures >= 2) this.#compact = false;
+        // Only a sweep that could have used the cache can fall back to key probes.
+        if (probeOnFailure && await probeOnFailure()) return cached;
+      }
+      return epoch;
     };
     // The person chooses jobs by hand and nobody looks: nothing is read.
     if (!quick && !stand.automatic()) return cached;
@@ -231,14 +282,18 @@ export class SharedScan {
       if (verdict === "changed") return fresh();
       // The index did not answer: the chain's own key sets decide, as without an index.
     }
-    this.#onCall?.({ kind: "keys", what: "open" });
-    const openKeys = await this.#reader.keys(open);
-    if (stand.held?.()) return cached;
-    if (!sameKeys(openKeys, this.#openKeys)) return fresh();
-    this.#onCall?.({ kind: "keys", what: "pins" });
-    const pinKeys = await this.#reader.keys(pins);
-    if (sameKeys(pinKeys, pinKeys.liveOnly === true ? this.#livePinKeys : this.#pinKeys)) return cached;
-    return fresh();
+    const keysUnchanged = async () => {
+      this.#onCall?.({ kind: "keys", what: "open" });
+      const openKeys = await this.#reader.keys(open);
+      checkDiscovery(stand);
+      if (!sameKeys(openKeys, this.#openKeys)) return false;
+      this.#onCall?.({ kind: "keys", what: "pins" });
+      const pinKeys = await this.#reader.keys(pins);
+      return sameKeys(pinKeys, pinKeys.liveOnly === true ? this.#livePinKeys : this.#pinKeys);
+    };
+    // At 5 + 2 units a fresh snapshot costs less than two key probes (10).
+    if (this.#compact && this.#reader.snapshot) return fresh(keysUnchanged);
+    return await keysUnchanged() ? cached : fresh();
   }
 
   /**
@@ -339,7 +394,7 @@ export class SharedScan {
   #livePins(rows: readonly ScanRow[]): string[] {
     const live = new Set<string>();
     for (const kind of ["open", "inProgress", "pending"] as const) for (const row of this.#cache.get(kind) ?? []) live.add(row.address);
-    return rows.filter(row => row.data.length < 40 || live.has(base58(row.data.subarray(8, 40)))).map(row => row.address).sort();
+    return rows.filter(row => row.data.length < TASK_JOB_SPEC_TASK_OFFSET + 32 || live.has(pinnedTask(row.data))).map(row => row.address).sort();
   }
 
   #read(epoch: Epoch, kind: Kind, filters: readonly ScanFilter[]): Promise<ScanRow[]> {
@@ -348,7 +403,7 @@ export class SharedScan {
     const read = (async (): Promise<ScanRow[]> => {
       if (epoch.mode === "cached") return this.#cache.get(kind) ?? [];
       this.#onCall?.({ kind: "rows", what: kind });
-      const rows = await this.#reader.rows(filters);
+      const rows = epoch.snapshot?.[kind] ?? await this.#reader.rows(filters);
       // A read of an older epoch that lands after a newer epoch's read of the same kind is older data: it answers its own
       // caller and changes nothing kept.
       if (epoch.id !== undefined) {
@@ -392,6 +447,68 @@ function sameKeys(left: readonly string[], right: readonly string[] | null): boo
 
 const toBase64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64");
 
+type ScanBatch = (keys: readonly string[], minContextSlot?: number) =>
+  Promise<Array<{ data: Uint8Array; owner?: string } | null>>;
+
+class DiscoveryPaused extends Error {}
+
+function checkDiscovery(stand: ScanStand) {
+  if (stand.held?.()) throw new DiscoveryPaused("Discovery paused until the daily RPC reset.");
+}
+
+function liveStatus(status: number | undefined) {
+  if (status === TaskStatus.Open) return "open";
+  if (status === TaskStatus.InProgress) return "inProgress";
+  if (status === TaskStatus.PendingValidation) return "pending";
+  return null;
+}
+
+/** One status byte per task, then a confirmed batch no older than that scan.
+ * Job specs have canonical addresses, so no search over historical pins is needed. */
+async function liveTasks(rpc: Rpc<GetProgramAccountsApi>, readAccounts: ScanBatch, stand: ScanStand) {
+  const program = AGENC_COORDINATION_PROGRAM_ADDRESS;
+  checkDiscovery(stand);
+  const response = await rpc.getProgramAccounts(program, {
+    commitment: "confirmed", encoding: "base64", withContext: true,
+    dataSlice: { offset: TASK_STATUS_OFFSET, length: 1 },
+    filters: [{ memcmp: { offset: 0n, encoding: "base64", bytes: toBase64(Uint8Array.from(TASK_DISCRIMINATOR)) as Base64EncodedBytes } }],
+  }).send();
+  checkDiscovery(stand);
+  // Providers that ignore withContext cannot give a minimum slot for the
+  // second read. Keep using their original filtered scans instead.
+  if (Array.isArray(response)) return null;
+  const { context, value } = response;
+  const slot = Number(context.slot);
+  if (!Number.isSafeInteger(slot) || slot < 0) throw new Error("Missing task scan slot.");
+  const live = value.filter(({ account }) => {
+    const bytes = Buffer.from(account.data[0], "base64");
+    if (bytes.length !== 1) throw new Error("Incomplete task status.");
+    return liveStatus(bytes[0]) !== null;
+  }).map(row => address(row.pubkey));
+  if (live.length > 50) return null;
+  const result: Record<Kind, ScanRow[]> = { open: [], inProgress: [], pending: [], pins: [] };
+  if (!live.length) return result;
+  const pins = await Promise.all(live.map(async task => (await findTaskJobSpecPda({ task }))[0]));
+  checkDiscovery(stand);
+  const rows = await readAccounts([...live, ...pins], slot);
+  if (rows.length !== 2 * live.length) throw new Error("Incomplete task batch.");
+  // The task may have moved on. Classify the batch's current bytes,
+  // never the earlier slice. Ignore dust at a not-yet-pinned PDA.
+  for (const [i, task] of live.entries()) {
+    const row = rows[i];
+    if (!row) continue;
+    if (row.owner !== program || row.data.length <= TASK_STATUS_OFFSET || !same(row.data.subarray(0, TASK_DISCRIMINATOR.length), TASK_DISCRIMINATOR))
+      throw new Error("Invalid task account.");
+    const group = liveStatus(row.data[TASK_STATUS_OFFSET]);
+    if (!group) continue;
+    result[group].push({ address: task, data: row.data });
+    const pin = rows[i + live.length];
+    if (pin?.owner === program && same(pin.data.subarray(0, TASK_JOB_SPEC_DISCRIMINATOR.length), TASK_JOB_SPEC_DISCRIMINATOR) &&
+        base58(pin.data.subarray(8, 40)) === task) result.pins.push({ address: pins[i]!, data: pin.data });
+  }
+  return result;
+}
+
 /**
  * The reader over the chain's program-account source. A kit RPC answers the key sets with
  * `dataSlice` length 0 (no account data travels); a plain transport (the practice chain) has no
@@ -403,7 +520,7 @@ export function scanReaderFor(
   /** The storefront's index of open tasks and pins. It answers the two key probes when it can; any other read, and any probe it cannot answer, goes to the chain. */
   probe?: { keys(kind: "open" | "pins"): Promise<string[] | null> },
   /** One batch read of accounts by key (at most 100 at a time is split here). Lets a sweep fetch only the keys that are new. */
-  readAccounts?: (keys: readonly string[]) => Promise<Array<{ data: Uint8Array } | null>>,
+  readAccounts?: ScanBatch,
 ): ScanReader {
   const transport = resolveProgramAccountsTransport(source);
   const rpc = source as unknown as {
@@ -412,6 +529,9 @@ export function scanReaderFor(
   };
   const sliced = typeof rpc.getAccountInfo === "function" && typeof rpc.getProgramAccounts === "function";
   return {
+    ...(sliced && readAccounts && program === AGENC_COORDINATION_PROGRAM_ADDRESS && {
+      snapshot: (stand: ScanStand) => liveTasks(source as Rpc<GetProgramAccountsApi>, readAccounts, stand),
+    }),
     ...(probe && {
       indexKeys: async (filters: readonly ScanFilter[]) => {
         const kind = classifyScan(filters);

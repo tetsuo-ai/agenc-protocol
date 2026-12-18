@@ -1,5 +1,5 @@
 import { availabilityView } from "./listing-exchange.js";
-import { formatMoney, formatDuration, formatSol } from "./format.js";
+import { exactAmount, formatMoney, formatDuration, toolAmounts, USDC_MINT } from "./format.js";
 import type { ListedSupplier } from "./purchase-input.js";
 import type { ServiceView } from "./types.js";
 
@@ -63,12 +63,16 @@ export function describeService(service: ServiceView) {
     // The seller's verified supplier terms. A hire repeats the digest as child_policy_digest once the user agrees.
     ...supplierView((service as ServiceView & { supplier?: ListedSupplier }).supplier),
     price: formatMoney(service.price),
+    ...(service.price.mint == null
+      ? { currency: "SOL", price_lamports: service.price.lamports }
+      : { currency: service.price.mint === USDC_MINT && service.price.decimals === 6 ? "USDC" : "unsupported",
+          price_mint: service.price.mint, price_units: service.price.units ?? service.price.lamports, price_decimals: service.price.decimals }),
     ...(service.maxPriceCents !== undefined && { max_price_usd: service.maxPriceCents / 100 }),
     listing_version: service.listingVersion,
     availability: availabilityView(service.availability?.heartbeat ?? null, Date.now()),
     ...(service.maxOpenJobs !== undefined && { max_open_jobs: service.maxOpenJobs, delivery_secs: service.deliverySecs,
-      price_lamports: service.price.lamports, tags: service.tags, operator: service.operator,
-      operator_fee_bps: service.operatorFeeBps, proceeds: service.proceeds }),
+      tags: service.tags, operator: service.operator,
+      operator_fee_bps: service.operatorFeeBps, proceeds: toolAmounts(service.proceeds) }),
     // A wallet older than this client sends no fee and no record: those are left out, not guessed.
     ...(service.marketFee != null
       ? { marketplace_fee: `${formatMoney(service.marketFee.amount)} of the price (${service.marketFee.bps / 100}%)` }
@@ -82,7 +86,7 @@ export function describeService(service: ServiceView) {
 function supplierView(supplier: ListedSupplier | undefined) {
   if (!supplier) return {};
   return { supplier: { digest: supplier.digest, paying_seller: supplier.payingSeller,
-    allowed_listings: supplier.policy.allowedListings, max_supplier_spend: formatSol(supplier.policy.maxDebitLamports),
+    allowed_listings: supplier.policy.allowedListings, max_supplier_spend: exactAmount({ lamports: supplier.policy.maxDebitLamports, usdCents: null }),
     return_before: formatDuration(supplier.policy.returnBeforeSecs), review_window: formatDuration(supplier.policy.reviewWindowSecs),
     sharing: supplier.policy.sharing } };
 }
@@ -92,10 +96,11 @@ function plural(count: number, one: string, many: string): string {
 }
 
 /** "5 jobs, $2.00 paid by 3 buyers" */
-function paidJobs(jobs: number, paid: ServiceView["paid"], buyers: number): string {
+function paidJobs({ jobsDone: jobs, paid, paidUsdc, buyers }: Pick<ServiceView, "jobsDone" | "paid" | "paidUsdc" | "buyers">): string {
+  const total = paidUsdc ? [paid.lamports === "0" ? "" : exactAmount(paid), exactAmount(paidUsdc)].filter(Boolean).join(" + ") : formatMoney(paid);
   return jobs === 0
     ? "none yet"
-    : `${plural(jobs, "job", "jobs")}, ${formatMoney(paid)} paid by ${plural(buyers, "buyer", "buyers")}`;
+    : `${plural(jobs, "job", "jobs")}, ${total} paid by ${plural(buyers, "buyer", "buyers")}`;
 }
 
 /** A service's record and its provider's, as far as they are known. */
@@ -114,14 +119,14 @@ function describeRecord(service: ServiceView): Record<string, unknown> {
       service.rating === null
         ? "not rated yet"
         : `${service.rating.toFixed(1)} of 5 from ${plural(service.ratingCount, "rating", "ratings")}`,
-    paid_jobs: paidJobs(service.jobsDone, service.paid, service.buyers),
+    paid_jobs: paidJobs(service),
     ...(provider !== null
       ? {
           provider: {
             ...(provider.since !== null
               ? { on_the_marketplace_since: new Date(provider.since).toISOString().slice(0, 10) }
               : {}),
-            paid_jobs: paidJobs(provider.jobsDone, provider.paid, provider.buyers),
+            paid_jobs: paidJobs(provider),
             ...(provider.otherServiceCount !== undefined ? { other_service_count: provider.otherServiceCount } : {}),
             // A provider without a stats record has not been counted, not cleared.
             turned_down: provider.turnedDown ?? "no record kept",
@@ -206,6 +211,8 @@ export async function findServices(client: { call(method: "market.find", params:
   }
   if (!answer.cursor && end < total) messages.push(DISCOVERY_UPDATE);
   if (maxPriceCents !== undefined) messages.push("Pass the same max_price_usd to market_hire.");
+  if (services.some(row => row.price.mint === USDC_MINT))
+    messages.push("For a USDC hire, copy price_mint, price_units and price_decimals into market_hire. The owner approves payment from the main balance.");
   if (pending) messages.push("More matches may appear as details load. Search again in a moment.");
   if (recordsUnavailable) messages.push("Some service records could not be checked.");
   return {

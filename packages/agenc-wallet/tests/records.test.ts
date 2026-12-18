@@ -11,6 +11,7 @@ import {
   getHireRatingEncoder,
   getServiceListingEncoder,
   getTaskEncoder,
+  getTaskMarkerEncoder,
   TaskStatus,
   type GpaFilter,
 } from "@tetsuo-ai/marketplace-sdk";
@@ -26,6 +27,9 @@ import {
 } from "../src/records.js";
 import type { SettlementFacts } from "../src/settlement.js";
 import { NO_FIRST_PARTY, type FirstParty } from "../src/trust.js";
+import { USDC } from "../src/token.js";
+import { describeService } from "../src/client/discovery-tool.js";
+import { serviceView } from "../src/service-discovery.js";
 
 const PROGRAM = AGENC_COORDINATION_PROGRAM_ADDRESS;
 const at = (seed: number): Address => getAddressDecoder().decode(new Uint8Array(32).fill(seed));
@@ -264,6 +268,27 @@ async function statsAddress(agent: Address): Promise<Address> {
 }
 
 describe("reading a service's record", () => {
+  it("counts verified USDC purchases before and after compaction without mixing fees or prices", async () => {
+    const [native, open, closed] = [at(20), at(21), at(22)];
+    const marker = Uint8Array.from(getTaskMarkerEncoder().encode({ creator: BUYER, status: TaskStatus.Completed,
+      flags: 0, closedAt: 1n, reserved: new Uint8Array(6) }));
+    const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [native, taskData({})],
+      [open, taskData({ mint: USDC, reward: 1000001n })], [closed, marker]],
+      finished: { [PROVIDER]: [native, open, closed] } });
+    const input = source();
+    input.chain.findSettlement = async task => ({ worker: PROVIDER, listing: LISTING,
+      ...(task !== native && { mint: USDC }), priceLamports: task === native ? PRICE : 1000001n, feeLamports: 50000n });
+    const record = await readMarketRecord(input, [ROW]);
+    for (const row of [record.providers.get(PROVIDER), record.listings.get(LISTING)])
+      expect(row).toMatchObject({ jobs: 3, buyers: 1, paidLamports: PRICE, feeLamports: PRICE / 20n,
+        paidUsdcUnits: 2000002n, feeUsdcUnits: 100000n });
+    const service = serviceView({ listing: LISTING, providerAgent: PROVIDER, specHashHex: SPEC, name: "Report", category: "writing", summary: "Short.", description: "Short.",
+      tags: [], inputs: [], outputs: [], terms: [], details: "ready", priceLamports: PRICE, rating: null,
+      ratingCount: 0, jobsDone: 0, deliverySecs: 3600 },
+      { known: {record, reading: false}, byProvider: new Map(), rate: 100, feeBps: 500 }, false);
+    const paid_jobs = "3 jobs, 0.01 SOL + 2.000002 USDC paid by 1 buyer";
+    expect(describeService(service)).toMatchObject({ paid_jobs, provider: { paid_jobs } });
+  });
   it("counts a job only when its own record says it was finished and paid in SOL", async () => {
     const [done, running, inToken, missing, foreign] = [at(20), at(21), at(22), at(23), at(24)];
     const { read } = await world({

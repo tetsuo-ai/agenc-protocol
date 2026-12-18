@@ -285,6 +285,21 @@ const encode = (tx) =>
   tx
     .serialize({ requireAllSignatures: false, verifySignatures: false })
     .toString("base64");
+test("the drill pins the unpadded SBPF v3 release from Squads proposal 17", () => {
+  const pin = PINS.agenc;
+  assert.equal(pin.commit, "f06097030e8d178397fdafe1e4a468ae316f2f8f");
+  assert.equal(pin.deployedSlot, "482274127");
+  assert.equal(pin.artifactBytes, 2_106_408);
+  assert.equal(
+    pin.artifactSha256,
+    "f3b501b44cfebeb246c71b6b82ca2fcc571c5d39e4d28a0a6ba3509ca3d93d50",
+  );
+  assert.equal(pin.sha256, pin.artifactSha256);
+  assert.equal(
+    pin.normalizedSha256,
+    "befe3b637cb2cfd979b52046e7c6e3d011e957f580796355f7fc17d951e4017b",
+  );
+});
 test("the drill verifies its own source commit and the production ceremony keeps its pin", () => {
   const { commit } = PINS.agenc;
   const args = buildVerifyPdaExportArgs({ commit });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   getCompiledTransactionMessageDecoder, getAddressEncoder, getSignatureFromTransaction, lamports, some,
@@ -7,28 +7,34 @@ import {
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
-  AgencError, failedTokenPayment, toAgencError, facade,
+  AgencError, failedTokenPayment, toAgencError, facade, SURFACE_REVISION_OFFSET,
   findAgentPda, findWorkerStatsPda, findProtocolConfigPda,
-  findClaimPda,
+  findClaimPda, findHireRecordPda, findTaskSubmissionPda,
   findTaskJobSpecPda,
+  getCreatorStatsSize, getSetTaskJobSpecDiscriminatorBytes,
+  getTaskModerationDiscriminatorBytes, getTaskJobSpecDiscriminatorBytes,
+  getTaskDecoder, getTaskDiscriminatorBytes, getTaskEncoder, TaskStatus,
   getRewardMintEncoder,
   getServiceListingDecoder, getServiceListingEncoder,
   getTokenLedgerEncoder,
+  WITHDRAW_TOKEN_CREDIT_DISCRIMINATOR,
   getTaskJobSpecDecoder,
   getTaskClaimDecoder,
+  getCancelTaskDiscriminatorBytes,
   findWorkerCompletionBondPda,
   money,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { uploadResult } from "@tetsuo-ai/agenc-worker";
+import { loadState, uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
 import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
 import { transactionAccounts } from "../src/work-simulation.js";
 import { restoreBackup } from "../src/backup.js";
-import { SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
+import { vmRpc } from "./startup-rpc.js";
 import { WalletError } from "../src/errors.js";
 import { PollPolicy } from "../src/poll-policy.js";
-import { RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
+import { RPC_UNITS, RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
 import { exactAmount, parseUsdc, formatMoney } from "../src/client/format.js";
 import { onlyPlainTransfers } from "../src/revision.js";
 import type { TransferRequest } from "../src/client/money-operations.js";
@@ -46,9 +52,14 @@ import {
   USDC,
   workerMetas,
 } from "../src/token.js";
-import { readProtocolConfig, readTask, sendDisputeTurnDown } from "../src/market.js";
+import { cancelShortfall, creatorRecordCost, readListing, readProtocolConfig, readTask, sendDisputeTurnDown, solText } from "../src/market.js";
+import { readSettledDelivery } from "../src/delivery-history.js";
+import { readSettlementFacts } from "../src/settlement.js";
+import { money as walletMoney } from "../src/views.js";
+import { createHostedServices } from "../src/services.js";
+import { reviewRpc } from "./review-rpc.js";
 import { claimTrace } from "./claim-trace.js";
-import { approvedPost, confirmDecision, confirmPayout, startWorld, type World } from "./harness.js";
+import { approvedPost, confirmDecision, confirmPayout, eventually, startWorld, type World } from "./harness.js";
 
 const programPath = process.env.AGENC_USDC_PROGRAM;
 const input = { request: "Write a short report on salt water.", reward: parseUsdc("1.000001")! };
@@ -113,8 +124,622 @@ async function seed(mainUnits: bigint | null = 10_000_000n) {
 }
 
 const outside = "11111111111111111111111111111113" as Address;
+
+function containsInstruction(messageBytes: ArrayLike<number>, discriminator: ArrayLike<number>) {
+  const message = getCompiledTransactionMessageDecoder().decode(Uint8Array.from(messageBytes));
+  return "instructions" in message && message.instructions.some(ix =>
+    Buffer.from(ix.data ?? []).subarray(0, 8).equals(Uint8Array.from(discriminator)));
+}
+
+// Keep the wallet, program, deposits, moderation payment and cleanup intact.
+// Only the affected RPC replies are lost or delayed.
+for (const currency of ["SOL", "USDC"] as const) {
+  const post = async () => {
+    if (currency === "USDC") await seed();
+    return approvedPost(world.wallet, currency === "USDC" ? input : { request: input.request, reward: { usdCents: 30 } });
+  };
+  const stuck = async () => {
+    expect((await world.wallet.listActivity()).filter(a => a.kind === "hired")).toHaveLength(0);
+    if (currency === "USDC") expect(await balance(world.wallet.mainAddress as Address)).toBe(8_999_999n);
+  };
+  const refunded = async (id: string, task: string | null) => {
+    const view = await world.wallet.getJob(id, true);
+    expect(view).toMatchObject({ status: "refunded", canRefund: false });
+    if (currency === "USDC") expect(view.statusText).toContain("Check USDC credits");
+    await world.wallet.tick();
+    const history = await world.wallet.readMoneyHistory({ jobId: id });
+    const receipts = history.rows.filter(row => row.kind === "refund" && row.account === world.wallet.mainAddress);
+    expect(receipts).toHaveLength(1);
+    // The payer's token account receipt proves the USDC transfer, so the USDC line is a refund too.
+    const refunds = (await world.wallet.listActivity()).filter(a => a.jobId === id && a.signature === receipts[0]!.signature);
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]!.kind).toBe("refunded");
+    expect(refunds[0]!.signature).toBeTruthy();
+    expect(refunds[0]!.amount).toMatchObject(currency === "USDC" ?
+      { units: "1000001", mint: USDC, decimals: 6 } : { units: "3000000", mint: null, decimals: 9 });
+    if (currency === "USDC") expect(await balance(world.wallet.mainAddress as Address)).toBe(10_000_000n);
+    expect((await world.sandbox.chain.readRawAccount(task as Address))?.data.length).toBe(56);
+  };
+
+  it.each([true, false])(`funded ${currency} post recovers a late funding read without a new posting window (receipt visible=%s)`, async visible => {
+    let blind = false, first = false, moderation = 0;
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask(args) { moderation++; return base.attestTask(args); } }),
+      chain: base => ({ ...base,
+        workOutcome: async receipt => visible || !blind ? base.workOutcome!(receipt) : "expired",
+        async readAccountInfo(key) {
+          const row = await base.readAccountInfo(key);
+          return blind && row && Buffer.from(row.data).subarray(0, 8).equals(Uint8Array.from(getTaskDiscriminatorBytes())) ? null : row;
+        },
+      }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        const result = await base.sendAndConfirm(tx, guard);
+        if (first) { first = false; blind = true; throw new Error("Lost funding reply"); }
+        return result;
+      } }),
+    });
+    first = true;
+    const job = await post();
+    expect(job).toMatchObject({ status: "starting", canRefund: false });
+    await stuck();
+    world.clock.now += 30 * 60_000;
+    await world.wallet.tick();
+    expect((await world.wallet.getJob(job.id, true)).status).toBe(visible ? "starting" : "failed");
+    blind = false;
+    if (!visible) expect(await world.wallet.getJob(job.id, true)).toMatchObject({ status: "starting", canRefund: true });
+    await world.wallet.tick();
+    await refunded(job.id, job.task);
+    expect(moderation).toBe(0);
+  });
+
+  it(`funded ${currency} post refunds when paid moderation never becomes visible`, async () => {
+    let payments = 0;
+    const prefix = Buffer.from(getTaskModerationDiscriminatorBytes());
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask(args) { payments++; return base.attestTask(args); } }),
+      chain: base => ({ ...base, async readAccountInfo(key) {
+        const row = await base.readAccountInfo(key);
+        return row && Buffer.from(row.data).subarray(0, 8).equals(prefix) ? null : row;
+      } }),
+    });
+    // Speed up the twenty one-second waits for the moderation account.
+    const sleep = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn, ms, ...args) =>
+      sleep(fn, ms === 1000 ? 0 : ms, ...args)) as typeof setTimeout);
+    try {
+      const job = await post();
+      expect(job.status).toBe("starting");
+      await stuck();
+      world.clock.now += 30 * 60_000 - 1;
+      await world.wallet.tick();
+      expect((await world.wallet.getJob(job.id, true)).status).toBe("starting");
+      world.clock.now++;
+      await world.wallet.tick();
+      await refunded(job.id, job.task);
+      expect(payments).toBe(1);
+    } finally { timer.mockRestore(); }
+  });
+
+  it(`funded ${currency} post refunds after SetTaskJobSpec fails, including across restart`, async () => {
+    let attempts = 0;
+    world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (containsInstruction(tx.messageBytes, getSetTaskJobSpecDiscriminatorBytes())) {
+        attempts++;
+        throw new Error("No activation reply");
+      }
+      return base.sendAndConfirm(tx, guard);
+    } }) });
+    const job = await post();
+    expect(job.status).toBe("starting");
+    await stuck();
+    await world.wallet.close();
+    world.wallet = await world.reopen();
+    world.clock.now += 30 * 60_000;
+    await world.wallet.tick();
+    // An "expired" reply alone does not prove a signed transaction cannot still land.
+    expect(await world.wallet.getJob(job.id, true)).toMatchObject({ status: "starting", canRefund: false });
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toThrow(/confirm/i);
+    await stuck();
+    world.sandbox.market.expireBlockhash();
+    await world.wallet.tick();
+    await refunded(job.id, job.task);
+    expect(attempts).toBe(1);
+  });
+
+  it(`funded ${currency} post waits for the matching pointer after a confirmed activation`, async () => {
+    let reply: "missing" | "wrong" | "correct" = "missing";
+    let pins = 0;
+    world = await startWorld({
+      chain: base => ({ ...base, async readAccountInfo(key) {
+        const row = await base.readAccountInfo(key);
+        if (!row || !Buffer.from(row.data).subarray(0, 8).equals(Uint8Array.from(getTaskJobSpecDiscriminatorBytes()))) return row;
+        if (reply === "missing") return null;
+        if (reply === "correct") return row;
+        const data = Uint8Array.from(row.data);
+        data[72] = data[72]! ^ 1; // First byte of the spec hash.
+        return { ...row, data };
+      } }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (containsInstruction(tx.messageBytes, getSetTaskJobSpecDiscriminatorBytes())) pins++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    const job = await post();
+    expect(job.status).toBe("starting");
+    await stuck();
+    reply = "wrong";
+    await world.wallet.tick();
+    expect((await world.wallet.getJob(job.id, true)).status).toBe("starting");
+    await stuck();
+    reply = "correct";
+    world.clock.now += 30 * 60_000; // The pointer wins even on the abandonment pass.
+    await world.wallet.tick();
+    expect(await world.wallet.getJob(job.id, true)).toMatchObject({ status: "waiting", canRefund: true, publicationVerified: true });
+    // A previous wallet could have saved "active" on the transaction reply alone.
+    await world.wallet.close();
+    const record = join(world.dataDir, "state.json");
+    const saved = JSON.parse(readFileSync(record, "utf8"));
+    delete saved.jobs[job.id].publicationVerified;
+    writeFileSync(record, JSON.stringify(saved));
+    reply = "wrong";
+    world.wallet = await world.reopen();
+    expect((await world.wallet.getJob(job.id, true)).publicationVerified).not.toBe(true);
+    reply = "correct";
+    expect((await world.wallet.getJob(job.id, true)).publicationVerified).toBe(true);
+    expect((await world.wallet.listActivity()).filter(a => a.kind === "hired")).toHaveLength(1);
+    expect(pins).toBe(1);
+  });
+
+  it(`funded ${currency} post quotes cancel, then reconciles a lost reply before any publication`, async () => {
+    let online = false, cancels = 0, requests = 0, lag = false, pending = true;
+    let cancelSignature: string | undefined;
+    let stale: Awaited<ReturnType<World["sandbox"]["chain"]["readRawAccount"]>> = null;
+    let task: string | null = null;
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask(args) {
+        requests++;
+        if (!online) throw new Error("No moderator");
+        return base.attestTask(args);
+      } }),
+      chain: base => ({ ...base,
+        readRawAccount: async key => lag && key === task ? stale : base.readRawAccount(key),
+        workOutcome: async receipt => lag && pending ? "pending" : base.workOutcome!(receipt),
+      }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (!containsInstruction(tx.messageBytes, getCancelTaskDiscriminatorBytes()))
+          return base.sendAndConfirm(tx, guard);
+        cancels++;
+        cancelSignature = getSignatureFromTransaction(tx);
+        await base.sendAndConfirm(tx, guard);
+        lag = true;
+        throw new Error("Lost cancel reply");
+      } }),
+    });
+    const job = await post();
+    task = job.task;
+    stale = await world.sandbox.chain.readRawAccount(task as Address);
+    await stuck();
+    expect(job).toMatchObject({ status: "starting", canRefund: true, firstRecordCost: { mint: null } });
+    expect(job.refundQuote).toContain(currency === "USDC" ? "1.000001 USDC" : "0.003 SOL");
+    expect(job.refundQuote).toContain("0.000005 SOL");
+    expect(job.refundQuote).toMatch(/\d+\.\d+ SOL in refundable rent/);
+    expect(job.refundQuote).toContain(solText(BigInt(job.firstRecordCost!.lamports)));
+    expect((await world.wallet.listJobs({ role: "buying" }, true))[0]?.canRefund).toBe(true);
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toThrow(/confirm/i);
+    await world.wallet.close();
+    world.wallet = await world.reopen();
+    online = true;
+    await world.wallet.tick();
+    expect(await world.wallet.getJob(job.id, true)).toMatchObject({ canRefund: false, statusText: expect.stringMatching(/confirm/i) });
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toThrow(/confirm/i);
+    pending = false; // The signature is confirmed, but the account read still says Open.
+    await world.wallet.tick();
+    expect(await world.wallet.getJob(job.id, true)).toMatchObject({ canRefund: false, statusText: expect.stringMatching(/confirm/i) });
+    if (currency === "USDC") {
+      const { rows } = world.wallet.moneyHistory({ account: world.wallet.mainAddress });
+      expect(rows.find(row => row.signature === cancelSignature)).toMatchObject({
+        failed: false, tokenDelta: { mint: USDC, units: "1000001" },
+      });
+      expect((await world.wallet.listActivity()).some(a => a.jobId === job.id && a.kind === "refunded")).toBe(false);
+    }
+    lag = false;
+    await world.wallet.tick();
+    if (currency === "USDC") expect((await world.wallet.listActivity()).find(a => a.jobId === job.id && a.signature === cancelSignature))
+      .toMatchObject({ kind: "refunded", text: expect.stringContaining("Refund transferred") });
+    await refunded(job.id, task);
+    expect({ requests, cancels }).toEqual({ requests: 1, cancels: 1 });
+  });
+
+  it(`funded ${currency} post stops a moderation retry as soon as the owner queues cancellation`, async () => {
+    let attempts = 0, pins = 0;
+    let resume!: () => void, entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask(args) {
+        if (++attempts === 1) throw new Error("Offline");
+        entered();
+        await paused;
+        return base.attestTask(args);
+      } }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (containsInstruction(tx.messageBytes, getSetTaskJobSpecDiscriminatorBytes())) pins++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    const job = await post();
+    expect(job.canRefund).toBe(true);
+    world.clock.now += 60_000;
+    const retry = world.wallet.tick();
+    await waiting;
+    const cancel = world.wallet.refundJob(job.id, true);
+    resume();
+    await Promise.all([cancel, retry]);
+    await refunded(job.id, job.task);
+    expect(pins).toBe(0);
+    expect((await world.wallet.listActivity()).some(a => a.kind === "hired")).toBe(false);
+  });
+
+  it(`funded ${currency} post requires a new quote when the cancellation record costs more`, async () => {
+    let extraRent = 0n, cancels = 0;
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask() { throw new Error("Offline"); } }),
+      chain: base => ({ ...base, async getMinimumBalanceForRentExemption(size) {
+        return await base.getMinimumBalanceForRentExemption(size) + (size === getCreatorStatsSize() ? extraRent : 0n);
+      } }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (containsInstruction(tx.messageBytes, getCancelTaskDiscriminatorBytes())) cancels++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    if (currency === "USDC") await seed();
+    const job = await approvedPost(world.wallet, { request: input.request,
+      reward: currency === "USDC" ? parseUsdc("1")! : { usdCents: 30 } });
+    expect(job.refundQuote).toContain(currency === "USDC" ? "1.000000 USDC" : "0.003 SOL");
+    extraRent = 1000n;
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    expect(cancels).toBe(0);
+    const next = await world.wallet.getJob(job.id, true);
+    expect(next.refundQuote).toContain(solText(BigInt(job.firstRecordCost!.lamports) + extraRent));
+    expect(next.refundQuote).not.toBe(job.refundQuote);
+    // Refreshing the displayed rent cannot raise the original signing limit.
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    expect(cancels).toBe(0);
+  });
+
+  it(`funded ${currency} post waits for the full cancel fee after a stall and recovers a lost reply once`, async () => {
+    let available: bigint | undefined;
+    let cancels = 0;
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask() { throw new Error("Offline"); } }),
+      chain: base => ({ ...base, transferFeeLamports: 55_000n, quoteFee: async () => 5234n,
+        getBalance: address => available !== undefined && address === world.wallet.mainAddress
+          ? Promise.resolve(available) : base.getBalance(address) }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (!containsInstruction(tx.messageBytes, getCancelTaskDiscriminatorBytes()))
+          return base.sendAndConfirm(tx, guard);
+        cancels++;
+        await base.sendAndConfirm(tx, guard);
+        available = undefined;
+        throw new Error("Lost cancel reply");
+      } }),
+    });
+    const job = await post();
+    expect(job.refundQuote).toContain("0.000055 SOL");
+    available = BigInt(job.firstRecordCost!.lamports) + 5233n;
+    world.clock.now += 30 * 60_000;
+    await world.wallet.tick();
+    expect(cancels).toBe(0);
+    expect((await world.wallet.getJob(job.id, true)).statusText).toBe(
+      "Add 0.000000001 SOL to your main balance for the refund fee and any record rent.");
+    available++;
+    await world.wallet.tick();
+    await refunded(job.id, job.task);
+    expect(cancels).toBe(1);
+  });
+
+  it(`funded ${currency} hire leaves main-balance cancellation to the owner and sends once`, async () => {
+    let cancels = 0;
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask() { throw new Error("Offline"); } }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (containsInstruction(tx.messageBytes, getCancelTaskDiscriminatorBytes())) cancels++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    const { wallet, listing } = world;
+    const hire = async () => {
+      if (currency === "USDC") { await seed(); return approveUsdcHire(); }
+      const buyer = await wallet.createAgent("Buyer");
+      const asked = await wallet.hire({ agentId: buyer.id, listing, request: "Write a poem about salt." }, true);
+      return wallet.decideApproval(asked.approval!.id, true);
+    };
+    const job = await hire();
+    expect(job).toMatchObject({ status: "starting", canRefund: true });
+    expect(job.refundQuote).toContain(currency === "USDC" ? "1.000001 USDC" : "0.002 SOL");
+    expect((await wallet.getJob(job.id, false, job.agentId)).canRefund).toBe(false);
+    await expect(wallet.refundJob(job.id, false, job.agentId)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    expect(cancels).toBe(0);
+    const results = await Promise.all([wallet.refundJob(job.id, true), wallet.refundJob(job.id, true), wallet.tick()]);
+    expect(results.slice(0, 2)).toMatchObject([{ status: "refunded" }, { status: "refunded" }]);
+    expect(cancels).toBe(1);
+    if (currency === "USDC") expect(await balance(wallet.mainAddress as Address)).toBe(10_000_000n);
+  });
+
+  it(`funded ${currency} post rechecks for a claim or missing task before a retry and cancel`, async () => {
+    let task: string | null = null, claimed = false, missing = false, attempts = 0, sends = 0;
+    world = await startWorld({
+      services: base => ({ ...base, async attestTask() { attempts++; throw new Error("Offline"); } }),
+      chain: base => ({ ...base, async readRawAccount(key) {
+        const row = await base.readRawAccount(key);
+        if (key !== task || !row) return row;
+        if (missing) return null;
+        if (!claimed) return row;
+        const data = Uint8Array.from(row.data);
+        data.set(getTaskEncoder().encode({ ...getTaskDecoder().decode(data), currentWorkers: 1, status: TaskStatus.InProgress }));
+        return { ...row, data };
+      } }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        if (task) sends++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    const job = await post();
+    task = job.task;
+    expect(job.canRefund).toBe(true);
+    missing = true;
+    await world.wallet.tick();
+    expect((await world.wallet.getJob(job.id, true)).canRefund).toBe(false);
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    missing = false;
+    claimed = true;
+    world.clock.now += 30 * 60_000;
+    await world.wallet.tick();
+    expect(await world.wallet.getJob(job.id, true)).toMatchObject({ canRefund: false, publicationVerified: false });
+    await expect(world.wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    expect({ attempts, sends }).toEqual({ attempts: 1, sends: 0 });
+    await stuck();
+    claimed = false;
+    await world.wallet.tick();
+    await refunded(job.id, job.task);
+    expect(attempts).toBe(1);
+  });
+}
+
 const transfer = { asset: "USDC", amount: { units: "1000001" } } as const;
 const withdrawal = { ...transfer, kind: "withdraw", to: outside } as const;
+
+async function missingRefund() {
+  const { wallet } = world;
+  const recipient = await seed(1_000_001n);
+  const job = await approvedPost(wallet, input);
+  const task = job.task as Address;
+  put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
+  await enable(false); // Exit rights survive delisting.
+  await wallet.refundJob(job.id, true);
+  await wallet.tick();
+  expect(await outstandingCredit(world.sandbox.chain, task, recipient)).toBe(1_000_001n);
+  return { task, recipient, units: "1000001" };
+}
+
+it("lists a missing-account refund after cleanup and collects it once with the approved SOL costs", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const request = await missingRefund();
+  const { task, recipient } = request;
+  const { book, vault } = await tokenFunds(task);
+  expect((await facade.readTask(sandbox.chain.readRawAccount, task)).kind).toBe("closed");
+  expect((await wallet.overview()).capabilities).toContain("usdc-credits");
+  expect((await wallet.listActivity()).some(a => a.text.includes("Refund credited") && a.amount?.units === request.units)).toBe(true);
+  expect(await wallet.listUsdcCredits()).toMatchObject([
+    { task, recipient, credit: { mint: USDC, decimals: 6, units: "1000001" }, rentRefund: { lamports: "0" } },
+  ]);
+  const before = await world.balance(recipient);
+  const custodyRent = await world.balance(book) + await world.balance(vault);
+  const quote = await wallet.quoteCredit(request);
+  expect(quote).toMatchObject({ kind: "collect", asset: "USDC", task, recipient, payer: recipient,
+    credit: { units: request.units, mint: USDC, decimals: 6 }, createRecipientAccount: true,
+    rent: { mint: null, lamports: "2039280" }, fee: { mint: null, lamports: "5000" },
+    maximumDebit: { mint: null, lamports: "2044280" } });
+  expect(await wallet.operationOutcome(quote.id)).toBeNull();
+  expect(await world.balance(recipient)).toBe(before);
+  expect(await balance(recipient)).toBe(0n);
+  const [send, repeat] = await Promise.all([wallet.confirmTransfer(quote.id), wallet.confirmTransfer(quote.id)]);
+  expect(send).toMatchObject({ state: "confirmed", collected: quote.credit });
+  expect(repeat.signature).toBe(send.signature);
+  expect(await balance(recipient)).toBe(1_000_001n);
+  expect(await world.balance(recipient)).toBe(before + custodyRent - 2_044_280n);
+  expect(await wallet.listUsdcCredits()).toEqual([]);
+  expect(await sandbox.chain.readRawAccount(book)).toBeNull();
+  expect(await sandbox.chain.readRawAccount(vault)).toBeNull();
+  const { rows } = await wallet.readMoneyHistory();
+  expect(rows).toEqual(expect.arrayContaining(["credited", "collected"].map(kind => expect.objectContaining({
+    usdcCredits: [{ task, kind, amount: quote.credit }],
+  }))));
+  expect(rows.filter(r => r.signature === send.signature)).toMatchObject([{
+    account: recipient, kind: "collection", usdcMovements: [{ task, kind: "credit collected", recipient, amount: quote.credit }],
+  }]);
+  expect(rows.flatMap(r => r.usdcCredits ?? []).filter(c => c.task === task)).toHaveLength(2);
+  expect((await wallet.listActivity()).filter(a => a.signature === send.signature)).toHaveLength(1);
+});
+
+it("keeps a USDC credit listed through refusal, expiry, a changed fee and an unsafe account", async () => {
+  let fee = 5_000n;
+  world = await startWorld({ chain: base => ({ ...base, quoteFee: async () => fee }) });
+  const { wallet } = world;
+  const request = await missingRefund();
+  const { recipient } = request;
+  const quote = await wallet.quoteCredit(request);
+  for (const patch of [{ recipient: outside }, { units: "1" }, { units: "0" }, { to: outside }, { asset: "SOL" }])
+    await expect(wallet.quoteCredit({ ...request, ...patch })).rejects.toThrow();
+  fee++;
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  fee--;
+  put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const partial = await wallet.quoteCredit(request);
+  expect(partial.rent.lamports).toBe("1039280");
+  await fund(recipient, 0n, 2);
+  await expect(wallet.confirmTransfer(partial.id)).rejects.toThrow(/frozen/);
+  const reassigned = Buffer.from((await world.sandbox.chain.readRawAccount(await ata(recipient)))!.data);
+  reassigned[108] = 1;
+  reassigned.set(key(outside), 32);
+  put(await ata(recipient), reassigned);
+  await expect(wallet.quoteCredit(request)).rejects.toThrow(/original owner/);
+  await fund(recipient, 0n);
+  const ready = await wallet.quoteCredit(request);
+  expect(ready.createRecipientAccount).toBe(false);
+  expect(ready.rent.lamports).toBe("0");
+  world.clock.now += 121_000;
+  await expect(wallet.confirmTransfer(ready.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(await wallet.pendingTransfers()).toEqual([]);
+  put(recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 5_000n);
+  await expect(wallet.quoteCredit(request)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect(await wallet.listUsdcCredits()).toHaveLength(1);
+  expect(await balance(recipient)).toBe(0n);
+});
+
+it.each(["failed", "lost reply", "status offline", "ledger changed"])("retains a USDC collection receipt after %s without sending again", async scenario => {
+  let interrupt = false;
+  let book: Address;
+  let sends = 0;
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+      if (!interrupt || !("instructions" in message) || !message.instructions.some(ix =>
+          message.staticAccounts[ix.programAddressIndex] === program &&
+          Buffer.from(ix.data ?? []).equals(Buffer.from(WITHDRAW_TOKEN_CREDIT_DISCRIMINATOR)))) return base.sendAndConfirm(tx, guard);
+      sends++;
+      if (scenario === "failed") await fund(world.wallet.mainAddress, 0n, 2);
+      if (scenario === "ledger changed") {
+        // The withdrawal takes the entire merged row. Simulate a change between signing and execution.
+        const raw = (await world.sandbox.chain.readRawAccount(book))!;
+        const data = Buffer.from(raw.data);
+        data.writeBigUInt64LE(1_000_000n, 317);
+        put(book, data, program, raw.lamports);
+      }
+      await base.sendAndConfirm(tx, guard);
+      throw new Error("Lost reply");
+    } }),
+    chain: base => ({ ...base, async accountChanges(...args) {
+      const page = await base.accountChanges!(...args);
+      if (scenario !== "lost reply") return page;
+      return { ...page, rows: page.rows.map(row => {
+        if (!row.usdcCredits?.some(e => e.kind === "collected")) return row;
+        const { usdcCredits, usdcMovements, ...withoutLogs } = row;
+        return withoutLogs;
+      }) };
+    }, async reviewSendOutcome(receipt) {
+      if (interrupt && scenario === "status offline") throw new Error("offline");
+      return interrupt && scenario === "lost reply" ? "pending" : base.reviewSendOutcome!(receipt);
+    } }),
+  });
+  const request = await missingRefund();
+  book = (await tokenFunds(request.task)).book;
+  const quote = await world.wallet.quoteCredit(request);
+  interrupt = true;
+  const first = await world.wallet.confirmTransfer(quote.id);
+  await world.wallet.close();
+  world.wallet = await world.reopen();
+  const { wallet } = world;
+  if (scenario === "failed" || scenario === "ledger changed") {
+    expect(first.state).toBe("failed");
+    expect(await wallet.listUsdcCredits()).toMatchObject([{ credit: { units: scenario === "failed" ? "1000001" : "1000000" } }]);
+    expect((await wallet.confirmTransfer(quote.id)).state).toBe("failed");
+    if (scenario === "ledger changed") {
+      expect(await world.sandbox.chain.readRawAccount(await ata(request.recipient))).toBeNull();
+      await expect(wallet.quoteCredit(request)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    }
+  } else {
+    expect(first.state).toBe("pending");
+    expect(await wallet.pendingTransfers()).toMatchObject([{ quote, outcome: { signature: first.signature, canRetry: false } }]);
+    expect((await wallet.confirmTransfer(quote.id)).state).toBe("pending");
+    if (scenario === "lost reply") {
+      const indexed = (await wallet.readMoneyHistory()).rows.filter(row => row.signature === first.signature);
+      expect(indexed).toHaveLength(1);
+      expect(indexed[0]!.usdcCredits).toBeUndefined();
+    }
+    interrupt = false;
+    expect(await wallet.operationOutcome(quote.id)).toMatchObject({ state: "confirmed", collected: quote.credit });
+    if (scenario === "lost reply") expect(wallet.moneyHistory().rows.filter(row => row.signature === first.signature))
+      .toMatchObject([{ account: request.recipient, usdcCredits: [{ kind: "collected", task: request.task, amount: quote.credit }] }]);
+    expect(await wallet.listUsdcCredits()).toEqual([]);
+    expect(await balance(request.recipient)).toBe(1_000_001n);
+  }
+  expect(sends).toBe(1);
+});
+
+it("finds the agent's deposit credit on an active task after the claim was released", async () => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  world = await startWorld({ earn: {
+    chosenRoomEnabled: () => true, pollIntervalMs: 100,
+    executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10_000, envAllowlist: [] },
+  } });
+  const main = await seed();
+  const { wallet, sandbox } = world;
+  const worker = await wallet.createAgent("Writer");
+  const recipient = worker.address as Address;
+  wallet.chooseWork(worker.id, true);
+  await fund(recipient, 300_000n);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await setEarnWithApproval(wallet, worker.id, true);
+  const task = (await approvedPost(wallet, input)).task as Address;
+  await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.some(row => row.task === task));
+  await wallet.decideWork((await wallet.quoteWork(worker.id, task, "claim")).id, true);
+  await eventually(async () => (await wallet.openWork(worker.id)).held?.canSubmit);
+  put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
+  await wallet.decideWork((await wallet.quoteWork(worker.id, task, "release")).id, true);
+  expect((await wallet.openWork(worker.id)).held).toBeNull();
+  expect(await outstandingCredit(sandbox.chain, task, recipient)).toBe(300_000n);
+  expect(await wallet.listUsdcCredits()).toMatchObject([{ task, recipient, credit: { units: "300000" } }]);
+  const before = await world.balance(recipient);
+  const quote = await wallet.quoteCredit({ task, recipient, units: "300000" });
+  expect(quote.payer).toBe(main);
+  const collected = await wallet.confirmTransfer(quote.id);
+  expect(collected.state).toBe("confirmed");
+  const rows = (await wallet.readMoneyHistory()).rows.filter(row => row.signature === collected.signature);
+  expect(rows).toHaveLength(2);
+  expect(rows.find(row => row.account === main)).toMatchObject({ payerFee: quote.fee.lamports });
+  expect(rows.find(row => row.account === recipient)).toMatchObject({
+    tokenDelta: quote.credit, usdcCredits: [{ task, kind: "collected", amount: quote.credit }],
+    usdcMovements: [{ task, kind: "credit collected", recipient, amount: quote.credit }],
+  });
+  expect(rows.flatMap(row => row.usdcCredits ?? [])).toHaveLength(1);
+  expect(rows.flatMap(row => row.usdcMovements ?? [])).toHaveLength(1);
+  expect(await world.balance(recipient)).toBe(before);
+  expect(await balance(recipient)).toBe(300_000n);
+  expect(await wallet.listUsdcCredits()).toEqual([]);
+  expect((await wallet.overview()).agents[0]?.usdcEarned?.units).toBe("0");
+}, 30_000);
+
+it.each(["SOL", "USDC"])("reports only a verified failed %s fee and never repeats the transfer", async asset => {
+  let sends = 0, simulateFailure = false;
+  world = await startWorld({ transport: base => ({
+    ...base, async sendAndConfirm(tx, guard) {
+      if (!simulateFailure) return base.sendAndConfirm(tx, guard);
+      sends++;
+      throw new AgencError("No reply", { signature: getSignatureFromTransaction(tx) });
+    },
+  }) });
+  const { wallet, sandbox } = world;
+  const owner = await seed();
+  const quote = await wallet.quoteTransfer(asset === "USDC" ? withdrawal :
+    { kind: "withdraw", asset: "SOL", amount: { lamports: "1000000" }, to: outside });
+  sandbox.chain.reviewSendOutcome = async () => "pending";
+  simulateFailure = true;
+  const pending = await wallet.confirmTransfer(quote.id);
+  expect(pending.state).toBe("pending");
+  expect(pending.actualFee).toBeUndefined();
+  sandbox.chain.reviewSendOutcome = async () => "failed";
+  const change = { failed: true, delta: "-5300", payerFee: "5300", at: null, externalSender: null, account: owner };
+  sandbox.chain.accountChange = async () => ({ ...change, signature: "another" });
+  expect((await wallet.operationOutcome(quote.id))?.actualFee).toBeUndefined();
+  sandbox.chain.accountChange = async () => ({ ...change, signature: pending.signature });
+  expect(await wallet.confirmTransfer(quote.id)).toMatchObject({
+    state: "failed", actualFee: { lamports: "5300", mint: null }, signature: pending.signature,
+  });
+  expect(sends).toBe(1);
+});
 
 for (const kind of ["fund", "reclaim", "withdraw"] as const) {
   it.each([true, false])(`moves exact USDC for ${kind} with recipient ATA present=%s`, async present => {
@@ -167,6 +792,13 @@ for (const kind of ["fund", "reclaim", "withdraw"] as const) {
     const history = (await wallet.listActivity()).filter(a => a.signature === outcome.signature);
     expect(history).toHaveLength(1);
     expect(formatMoney(history[0]!.amount!)).toBe("1.000001 USDC");
+    for (let pass = 0; pass < 2; pass++) {
+      const rows = (await wallet.readMoneyHistory()).rows.filter(row => row.signature === outcome.signature);
+      expect(rows).toHaveLength(kind === "withdraw" ? 1 : 2);
+      expect(rows.find(row => row.account === sender)?.tokenDelta?.units).toBe("-1000001");
+      if (kind !== "withdraw") expect(rows.find(row => row.account === recipient)?.tokenDelta?.units).toBe("1000001");
+      expect(rows.find(row => row.account === main)).toMatchObject({ delta: String(-debit), payerFee: String(fee) });
+    }
   });
 }
 
@@ -299,6 +931,8 @@ it("shows frozen USDC and refuses its transfer without blocking SOL or reserving
   const view = await wallet.overview({ fresh: true });
   expect(view.main.usdcBalance?.units).toBe("10000000");
   expect(view.agents[0]!.usdcBalance?.units).toBe("5000000");
+  expect(view.main).toMatchObject({ usdcFrozen: true });
+  expect(view.agents[0]).toMatchObject({ usdcFrozen: true });
   const frozen = "This USDC account is frozen.";
   await expect(wallet.confirmTransfer(pending.id)).rejects.toThrow(frozen);
   await expect(wallet.quoteTransfer(withdrawal)).rejects.toThrow(frozen);
@@ -547,7 +1181,7 @@ it.each(["reopen", "fresh"])("refreshes a zero agent ATA after an external depos
   }
   const overview = await wallet.overview({ fresh: mode === "fresh" });
   expect(overview.capabilities).toContain("usdc-transfers");
-  expect(formatMoney(overview.agents[0]!.usdcBalance!)).toBe("28.41 USDC");
+  expect(formatMoney(overview.agents[0]!.usdcBalance!)).toBe("28.410000 USDC");
 });
 
 it("reclaims a token balance without changing the agent's spending policy or charging its allowance", async () => {
@@ -593,8 +1227,165 @@ it("reads the entry, mint and ATA in the visible balance batch and skips them on
   world.wallet.setPolls({ visible: true, looking: true });
   const overview = await world.wallet.overview({ fresh: true });
   expect(overview.usdcEnabled).toBe(true);
-  expect(formatMoney(overview.main.usdcBalance!)).toBe("10 USDC");
+  expect(formatMoney(overview.main.usdcBalance!)).toBe("10.000000 USDC");
   expect(reads).toBe(1);
+});
+
+it.each([false, true])("finds an ATA-only receipt on a cold history request (first batch offline %s)", async offline => {
+  const reads: Address[] = [];
+  let probes = 0;
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys) {
+    probes++;
+    if (offline && probes === 1) throw Error("offline");
+    return base.readRawAccounts(keys);
+  }, async accountChanges(...args) {
+    const [address, , until, owner] = args;
+    reads.push(address);
+    if (!owner || address === owner) return base.accountChanges!(...args);
+    return { rows: until ? [] : [{ signature: "incoming", account: owner, delta: "0", payerFee: "0",
+      at: 1, failed: false, externalSender: null, tokenDelta: walletMoney(123n, null, USDC) }], end: true };
+  } }) });
+  const owner = await seed(123n);
+  const { wallet } = world;
+  const page = await wallet.readMoneyHistory();
+  expect(page.rows.some(row => row.kind === "deposit")).toBe(true);
+  expect(page.catchingUp).toBe(offline);
+  if (offline) {
+    expect(reads).toEqual([owner]);
+    reads.length = 0;
+    world.clock.now += 5 * 60_000;
+    await wallet.tick();
+  }
+  expect(reads).toEqual([owner, await ata(owner)]);
+  expect(probes).toBe(offline ? 2 : 1);
+  expect(wallet.moneyHistory().rows.filter(row => row.signature === "incoming"))
+    .toMatchObject([{ account: owner, tokenDelta: { units: "123" } }]);
+});
+
+it("skips missing and rent-only token addresses, then indexes an empty frozen account", async () => {
+  const reads: Address[] = [];
+  world = await startWorld({ chain: base => ({ ...base,
+    accountChanges: (...args) => { reads.push(args[0]); return base.accountChanges!(...args); },
+  }) });
+  const owner = await seed(null);
+  const { wallet } = world;
+  const agent = (await wallet.createAgent("Writer")).address as Address;
+  put(await ata(owner), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS);
+  await wallet.tick();
+  expect(reads).toEqual([owner, agent]);
+  reads.length = 0;
+  await wallet.overview({ fresh: true });
+  await wallet.tick();
+  await wallet.overview({});
+  await wallet.tick();
+  expect(reads).toEqual([]);
+  await fund(agent, 0n, 2);
+  await wallet.overview({ fresh: true });
+  await wallet.tick();
+  expect(reads).toEqual([owner, agent, await ata(agent)]);
+  reads.length = 0;
+  world.clock.now += 5 * 60_000;
+  await wallet.tick();
+  expect(reads).toEqual([]);
+});
+
+it.each(["offline", "wrong owner"])("retries only the failed token history at the next idle pass (%s)", async failure => {
+  const reads: Address[] = [];
+  let balances = 0;
+  let deposit = false, failing = false;
+  world = await startWorld({ chain: base => ({ ...base,
+    readRawAccounts: (...args) => { balances++; return base.readRawAccounts(...args); },
+    getBalances: keys => { balances++; return base.getBalances(keys); },
+    async accountChanges(...args) {
+      const [address, , until, owner] = args;
+      reads.push(address);
+      if (!deposit || !owner || address === owner) return base.accountChanges!(...args);
+      if (failing && failure === "offline") throw Error("offline");
+      const row = { signature: "incoming", account: failing ? address : owner, delta: "0", payerFee: "0",
+        at: 1, failed: false, externalSender: null, tokenDelta: walletMoney(321_000n, null, USDC) };
+      return { rows: until === row.signature ? [] : [row], end: true };
+    },
+  }) });
+  const owner = await seed(0n);
+  const token = await ata(owner);
+  const { wallet } = world;
+  wallet.setPolls({ visible: true, looking: true });
+  await wallet.tick();
+  await wallet.tick();
+  reads.length = 0;
+  deposit = failing = true;
+  await fund(owner, 321_000n);
+  await wallet.overview({ fresh: true });
+  await wallet.tick();
+  expect(reads).toEqual([owner, token]);
+  expect(wallet.moneyHistory().gaps).toEqual([{ account: owner, message: expect.stringContaining("USDC") }]);
+  failing = false;
+  reads.length = 0;
+  balances = 0;
+  world.clock.now += 5 * 60_000;
+  await wallet.tick();
+  expect(reads).toEqual([token]);
+  expect(balances).toBe(0);
+  expect(wallet.moneyHistory().gaps).toEqual([]);
+  expect(wallet.moneyHistory().rows.filter(r => r.signature === "incoming"))
+    .toMatchObject([{ account: owner, tokenDelta: { units: "321000" } }]);
+});
+
+it("advances a token head and fills its gap after restart and account closure", async () => {
+  const pages: [string | undefined, string | undefined][] = [];
+  let pruned = true;
+  world = await startWorld({ chain: base => ({ ...base, async accountChanges(...args) {
+    const [address, before, until, owner] = args;
+    if (!owner || address === owner) return base.accountChanges!(...args);
+    pages.push([before, until]);
+    const row = (signature: string) => ({ signature, account: owner, delta: "0", payerFee: "0",
+      at: 1, failed: false, externalSender: null, tokenDelta: walletMoney(1_000_000n, null, USDC) });
+    if (before === "older" && !pruned) return { rows: [row("missing")], end: true };
+    if (until) return { rows: until === "older" ? [row("new")] : [], end: true };
+    return { rows: before ? [] : [row("older")], end: false, gap: "Receipt is pruned." };
+  } }) });
+  const owner = await seed();
+  await world.wallet.overview({ fresh: true });
+  await world.wallet.tick();
+  await world.wallet.close();
+  put(await ata(owner), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS);
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  const page = world.wallet.moneyHistory({ account: owner });
+  expect(page.gaps).toEqual([{ account: owner, message: "USDC history. Receipt is pruned." }]);
+  expect(page.rows.map(r => r.signature)).toContain("new");
+  pruned = false;
+  await world.wallet.tick();
+  expect(pages).toEqual([[undefined, undefined], [undefined, "older"], ["older", undefined],
+    [undefined, "new"], ["older", undefined]]);
+  const caught = world.wallet.moneyHistory({ account: owner });
+  expect(caught.gaps).toEqual([]);
+  expect(caught.rows.filter(r => r.tokenDelta).map(r => r.signature).sort()).toEqual(["missing", "new", "older"]);
+});
+
+it.skipIf(!programPath)("does not rescan history on a SOL-only pass and detects the next USDC change", async () => {
+  const reads: Address[] = [];
+  world = await startWorld({ programPath: programPath!, chain: base => ({
+    ...base,
+    accountChanges: (...args) => { reads.push(args[0]); return base.accountChanges!(...args); },
+  }) });
+  const owner = await seed();
+  const { wallet } = world;
+  wallet.setPolls({ visible: true, looking: true });
+  await approvedPost(wallet, input);
+  await wallet.tick();
+  expect((await wallet.overview()).main.usdcBalance?.units).toBe("8999999");
+  reads.length = 0;
+  wallet.setPolls({ visible: false, looking: false });
+  await wallet.tick();
+  expect((await wallet.overview()).main.usdcBalance).toBeNull();
+  expect(reads).toEqual([]);
+  wallet.setPolls({ visible: true, looking: true });
+  await wallet.tick();
+  expect(reads).toEqual([]);
+  await fund(owner, 9_000_000n);
+  await wallet.tick();
+  expect(reads).toEqual([owner, await ata(owner)]);
 });
 
 it.skipIf(!programPath).each([true, false])("refreshes after a post and shares the job read with balances (visible %s)", async visible => {
@@ -748,7 +1539,14 @@ it.skipIf(!programPath).each(["short", "logged", "unrelated", "unknown", "lost r
         expect(current.statusText).not.toMatch(/USDC balance|Nothing was spent/);
       }
       if (scenario === "logged") expect(current.statusText).toMatch(/Your main balance had too little USDC for the reward.*SOL fee/);
-      if (scenario === "unknown") expect(current.status).not.toBe("failed");
+      if (scenario === "logged" || scenario === "unrelated") {
+        expect(job.status).toBe("failed");
+        expect(job.statusText).toBe(current.statusText);
+      }
+      if (scenario === "unknown") {
+        expect(job.statusText).toMatch(/awaiting confirmation/);
+        expect(current.status).not.toBe("failed");
+      }
     }
   },
 );
@@ -763,6 +1561,8 @@ it
     "accept",
     "auto",
     "ruling",
+    "deferred refund and bond",
+    "frozen award",
     "worker wins",
     "expire",
     "no ruling",
@@ -786,7 +1586,13 @@ it
   await enable(false);
   if (exit === "cancel" || exit === "frozen refund") {
     if (exit === "frozen refund") await fund(owner, 8_999_999n, 2);
-    expect((await wallet.refundJob(job.id, true)).status).toBe("refunded");
+    const refunded = await wallet.refundJob(job.id, true);
+    expect(refunded.status).toBe("refunded");
+    expect(refunded.usdcReceipts).toContainEqual(expect.objectContaining({
+      payerFee: expect.stringMatching(/^[1-9]/), usdcMovements: [
+        expect.objectContaining({kind: "refund", recipient: owner, deferred: exit === "frozen refund"}),
+      ],
+    }));
     if (exit === "frozen refund") {
       wallet.setPolls({ visible: true, looking: true });
       expect(await outstandingCredit(sandbox.chain, task, owner)).toBe(1_000_001n);
@@ -920,6 +1726,7 @@ it
         if (exit !== "expire") {
           await pay("bond",600000n, () => sendDisputeTurnDown(sandbox.chain, authority, task, worker));
           expect(await balance(authority.address)).toBe(1_400_000n);
+          if (exit === "deferred refund and bond") await fund(owner, 8_999_999n, 2);
           if (exit === "partial records") {
             const { findCreatorStatsPda } = await import("@tetsuo-ai/marketplace-sdk");
             const { sendFrozenExpiry } = await import("../src/market.js");
@@ -939,14 +1746,35 @@ it
             expect(await sandbox.chain.getBalance(crank.address)).toBe(0n);
             console.log("EXPIRY",JSON.stringify({creator:"288720",worker:"733040",fee:"5000",debit:String(debit)}));
           } else if (exit === "no ruling") sandbox.advanceClock(3 * 86400 + 1);
-          else await sandbox.ruleOnTurnedDown({ task, providerAgent: worker, payProvider: exit === "worker wins" });
+          else {
+            if (exit === "frozen award") await fund(owner, 8_999_999n, 2);
+            await sandbox.ruleOnTurnedDown({ task, providerAgent: worker, payProvider: exit === "worker wins" });
+            if (exit === "frozen award") {
+              expect(await outstandingCredit(sandbox.chain, task, owner)).toBe(1_600_001n);
+              await fund(owner, 8_999_999n);
+              const crank = await sandbox.market.fundedSigner();
+              await sandbox.chain.clientFor(crank).send([await facade.withdrawTokenCredit(task, USDC, owner, owner)]);
+            }
+          }
         } else sandbox.advanceClock(3 * 86400 + 1);
         await wallet.tick();
+        if (exit === "deferred refund and bond") {
+          expect(await wallet.listUsdcCredits()).toMatchObject([{ task, recipient: owner, credit: { units: "1600001" } }]);
+          const events = (await wallet.readMoneyHistory()).rows.filter(row => row.account === owner)
+            .flatMap(row => row.usdcCredits ?? []).filter(e => e.task === task && e.kind === "credited");
+          expect(events.map(e => e.amount.units).sort()).toEqual(["1000001", "600000"]);
+          await fund(owner, 8_999_999n);
+          const quote = await wallet.quoteCredit({ task, recipient: owner, units: "1600001" });
+          expect(quote.rent.lamports).toBe("0");
+          expect((await wallet.confirmTransfer(quote.id)).collected?.units).toBe("1600001");
+          expect(await wallet.listUsdcCredits()).toEqual([]);
+        }
+        const buyerWon = exit === "ruling" || exit === "deferred refund and bond" || exit === "frozen award";
         expect(await balance(owner)).toBe(
-          exit === "worker wins" ? 8_999_999n : exit === "ruling" ? 10_600_000n : 10_000_000n,
+          exit === "worker wins" ? 8_999_999n : buyerWon ? 10_600_000n : 10_000_000n,
         );
         expect(await balance(authority.address)).toBe(
-          exit === "worker wins" ? 2_950_001n : exit === "ruling" ? 1_400_000n : 2_000_000n,
+          exit === "worker wins" ? 2_950_001n : buyerWon ? 1_400_000n : 2_000_000n,
         );
       }
     }
@@ -954,6 +1782,137 @@ it
   await wallet.tick();
   expect(await sandbox.chain.readRawAccount(vault)).toBeNull();
   expect(await sandbox.chain.readRawAccount(book)).toBeNull();
+  const rows = (await wallet.readMoneyHistory({ account: owner, jobId: job.id })).rows;
+  const legs = rows.flatMap(r => r.usdcMovements ?? []);
+  const leg = (kind: string, units: string, recipient?: string, deferred = false) => {
+    expect(legs.filter(m => m.kind === kind)).toEqual([expect.objectContaining({
+      signature: expect.any(String), task, deferred, ...(recipient && {recipient}),
+      amount: expect.objectContaining({ mint: USDC, decimals: 6, units }),
+    })]);
+  };
+  leg("funding", "1000001");
+  if (["worker wins", "auto", "accept"].includes(exit)) {
+    leg("reward", "950001");
+    leg("marketplace fee", "50000");
+  } else leg("refund", "1000001", owner, exit === "frozen refund" || exit === "frozen award" || exit === "deferred refund and bond");
+  if (exit === "frozen award" || exit === "deferred refund and bond") {
+    leg("bond award", "600000", owner, true);
+    leg("credit collected", "1600001", owner);
+  }
+  if (exit === "frozen refund") leg("credit collected", "1000001", owner);
+  if (exit === "no-show") leg("deposit award", "300000", owner);
+  if (exit === "ruling") leg("bond award", "600000", owner);
+  if (["no ruling", "partial records", "worker wins"].includes(exit)) leg("bond return", "600000");
+  if (exit === "ruling" || exit === "no-show") {
+    const kind = exit === "ruling" ? "bond award" : "deposit award";
+    expect((await wallet.listActivity()).filter(a => a.jobId === job.id && a.text.toLowerCase().includes(kind))).toHaveLength(1);
+    expect(await wallet.getJob(job.id, true)).toMatchObject({ usdcReceipts: expect.arrayContaining([
+      expect.objectContaining({ usdcMovements: expect.arrayContaining([expect.objectContaining({kind})]) }),
+    ]) });
+  }
+});
+
+it.each(["SOL", "USDC"])("recovers a disputed %s hire and frees its only slot after a worker ruling", async currency => {
+  const history = reviewRpc();
+  let corrupt = false;
+  world = await startWorld({
+    // Let the buyer read the VM's actual instructions and logs through the production history reader.
+    transport: history.transport,
+    chain: base => ({ ...base, findSettledDelivery: (...args) => readSettledDelivery(history.rpc, ...args) }),
+    services: (base, sandbox) => ({
+      ...base,
+      fetchResult: createHostedServices({
+        artifactBaseUrl: "https://delivery.invalid",
+        publicFetcher: async uri => corrupt ? Buffer.from("Different delivery") : sandbox.deliveries.get(uri.split("/").at(-1)!)!,
+      }).fetchResult,
+    }),
+    earn: {
+      executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 },
+      pollIntervalMs: 150,
+    },
+  });
+  const { wallet, sandbox } = world;
+  const { chain } = sandbox;
+  const token = currency === "USDC";
+  if (token) await seed();
+  const seller = await wallet.createAgent("Writer");
+  const buyer = await wallet.createAgent("Buyer");
+  const offer = {
+    name: "Salt report", summary: "One page on salt water.", enableEarns: true as const, setupId: "ruling",
+    price: token ? input.reward : { lamports: "2000000" }, terms: { maxOpenJobs: 1 },
+  };
+  const funding = await wallet.quoteEarn(seller.id, offer);
+  await wallet.setOffer(seller.id, offer, undefined, funding.quoteId);
+  const listing = await eventually(async () => {
+    await wallet.tick();
+    const row = (await wallet.overview()).agents.find(a => a.id === seller.id)?.earn.offer;
+    return row?.status === "live" && (row.listing as Address);
+  });
+  await wallet.fundAgent(seller.id, { usdCents: 200 });
+  if (token) await fund(seller.address as Address, 1_000_000n);
+  const { approval } = await wallet.hire({
+    agentId: buyer.id, listing, request: input.request,
+    ...(token && { expectedMint: USDC, expectedPriceLamports: "1000001" }),
+  }, true);
+  const job = await wallet.decideApproval(approval!.id, true);
+  const task = job.task as Address;
+  const delivered = await eventually(async () => (await wallet.getJob(job.id, true)).result);
+  expect(delivered).toMatchObject({ verified: true, text: "A short report about salt water." });
+  await confirmDecision(wallet, job.id, "reject");
+  await confirmDecision(wallet, `earn_${seller.id}_${task}`, "dispute", "The report covers the requested topic.");
+  corrupt = true;
+  await sandbox.ruleOnTurnedDown({ task, payProvider: true });
+
+  const [claim] = await findClaimPda({ task, bidder: job.provider as Address });
+  const [submission] = await findTaskSubmissionPda({ claim });
+  const [hire] = await findHireRecordPda({ task });
+  expect(await chain.readAccount(claim)).toBeNull();
+  expect(await chain.readAccount(submission)).toBeNull();
+  const creator = wallet.mainAddress as Address;
+  expect(await readSettlementFacts(history.rpc, task, creator, { includeFrozen: true })).toMatchObject({
+    worker: job.provider, priceLamports: token ? 1_000_001n : 2_000_000n,
+    ...(token && { mint: USDC, sellerUnits: 950_001n }),
+  });
+  if (token) expect(await balance(seller.address as Address)).toBe(1_950_001n);
+
+  // Neither the old preview nor a download with the wrong hash may authorize cleanup.
+  await wallet.tick();
+  expect(await wallet.getJob(job.id, true)).toMatchObject({ status: "paid", result: null, deliveryUnread: "mismatch" });
+  expect(await chain.readAccount(hire)).not.toBeNull();
+  expect(await readListing(chain, listing)).toMatchObject({ openJobs: 1, maxOpenJobs: 1 });
+  corrupt = false;
+  world.clock.now += 60_000;
+  await wallet.tick();
+  expect(await facade.readTask(chain.readRawAccount, task)).toMatchObject({ kind: "closed", status: "completed" });
+  expect(await chain.readAccount(hire)).toBeNull();
+  expect(await readListing(chain, listing)).toMatchObject({ openJobs: 0, maxOpenJobs: 1 });
+  const paid = await wallet.getJob(job.id, true);
+  expect(paid).toMatchObject({ status: "paid", result: delivered });
+  expect(exactAmount(paid.price)).toBe(token ? "1.000001 USDC" : "0.002 SOL");
+  expect(await wallet.jobDelivery(job.id, true)).toMatchObject({ hash: delivered.hash, text: delivered.text, verified: true });
+  expect(await chain.findSettledDelivery!(task, creator)).toMatchObject({
+    worker: job.provider, proofHashHex: delivered.hash,
+  });
+}, 60000);
+
+it("refuses supplier terms on a USDC quote or edit and keeps the SOL policy", async () => {
+  world = await startWorld({ earn: { executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", envAllowlist: [], timeoutMs: 10000 } } });
+  await seed();
+  const { wallet, listing } = world;
+  const seller = await wallet.createAgent("Writer");
+  const childPolicy = { allowedListings: [listing], maxDebitLamports: "10000000",
+    reviewWindowSecs: 60, returnBeforeSecs: 60, sharing: "public-brief" as const };
+  const offer = { name: "Salt report", summary: "One page.", price: input.reward };
+  const bad = { ...offer, terms: { childPolicy } };
+  const sol = await wallet.quoteEarn(seller.id, { ...bad, price: { lamports: "20000000" } });
+  expect(sol.sellerTerms?.childPolicy).toEqual(childPolicy);
+  await expect(wallet.quoteEarn(seller.id, bad)).rejects.toThrow(/supplier.*SOL/i);
+  const good = await wallet.quoteEarn(seller.id, offer);
+  await expect(wallet.setOffer(seller.id, bad, undefined, good.quoteId)).rejects.toThrow(/supplier.*SOL/i);
+  const saved = await wallet.setOffer(seller.id, offer, undefined, good.quoteId);
+  const id = saved.earn.offer!.id;
+  await expect(wallet.quoteEarn(seller.id, bad, id)).rejects.toThrow(/supplier.*SOL/i);
+  expect((await wallet.quoteEarn(seller.id, { ...offer, terms: { childPolicy: null } }, id)).offerPrice).toMatchObject(input.reward);
 });
 
 it("quotes a listing with no provider ATA, separating account rent and the per-slot token deposits", async () => {
@@ -977,7 +1936,8 @@ it("quotes a listing with no provider ATA, separating account rent and the per-s
   };
   const quote = await world.wallet.quoteEarn(seller.id, offer);
   expect(formatMoney(quote.offerPrice!)).toBe("1.000001 USDC");
-  expect(formatMoney(quote.sellerFunding!.usdcDeposits!)).toBe("0.6 USDC");
+  expect(quote.sellerFunding!.listingRent.lamports).toBe("5742000");
+  expect(formatMoney(quote.sellerFunding!.usdcDeposits!)).toBe("0.600000 USDC");
   expect(quote.sellerFunding!.claimDeposits.lamports).toBe("0");
   expect(quote.sellerFunding!.usdcAccountRent!.lamports).toBe(
     String(await world.sandbox.chain.getMinimumBalanceForRentExemption(165)),
@@ -1008,6 +1968,16 @@ it("binds the buyer's approval to both listing price and mint, including agent h
   const agent = await wallet.createAgent("Buyer");
   const buy = { agentId: agent.id, listing, request: "Write a haiku about salt.", expectedPriceLamports: "1000001" };
   await expect(wallet.hire(buy, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await expect(wallet.hire({ agentId: agent.id, listing, request: buy.request, expectedMint: USDC })).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await expect(wallet.hire({ ...buy, expectedMint: USDC, expectedPriceLamports: "1000000" })).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await expect(wallet.hire({ ...buy, expectedMint: USDC, maxPriceCents: 100 })).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const pinned = { ...buy, expectedMint: USDC, idempotencyKey: "token-order" };
+  const pending = await wallet.hire(pinned);
+  expect(pending.approval?.fromMain?.lamports).toEqual(pending.approval!.total!.lamports);
+  expect(pending.job.status).toBe("needs_approval");
+  expect((await wallet.hire(pinned)).job.id).toBe(pending.job.id);
+  await expect(wallet.hire({ ...pinned, expectedPriceLamports: "1000002" })).rejects.toThrow();
+  await wallet.decideApproval(pending.approval!.id, false);
   const found = (await wallet.find({ query: "haiku" })).services.find((row) => row.listing === listing);
   expect(found?.price.mint).toBe(USDC);
   const { job, approval } = await wallet.hire({ ...buy, expectedMint: USDC }, true);
@@ -1522,8 +2492,10 @@ it("constructs a guarded humanless USDC hire with the buyer and vault ATAs", asy
 
 it.skipIf(!programPath).each([
   ["lists, hires, delivers and pays a USDC service through the wallet worker", "ready"],
+  ["runs a USDC tool hire below the open work floor with main balance approval and owner settlement", "tool"],
   ["confirms a USDC payout and credits the seller while Market is hidden", "hidden"],
   ["waits for collection of a deferred USDC seller payment", "frozen"],
+  ["reserves a USDC operator credit without increasing seller proceeds", "operator"],
   ["clears the automatic claim journal on an admission veto after SDK simulation", "veto"],
   ["quotes a single partial provider ATA across two new USDC listings", "quote"],
 ] as const)(
@@ -1531,8 +2503,10 @@ it.skipIf(!programPath).each([
   async (_, state) => {
     const { eventually } = await import("./harness.js");
     const trace = claimTrace("automatic", state === "veto");
+    const table = state === "operator" ? (await (await import("@solana/kit")).generateKeyPairSigner()).address : undefined;
     world = await startWorld({
       programPath: programPath!,
+      ...(table && { rewardLookupTable: { address: table, mint: USDC } }),
       ...trace.hooks,
       earn: {
         assertNewClaimsOpen: trace.admission,
@@ -1549,13 +2523,30 @@ it.skipIf(!programPath).each([
     const creator = await seed();
     const seller = await wallet.createAgent("Writer");
     const buyer = await wallet.createAgent("Buyer");
+    const operator = state === "operator" ? (await world.sandbox.market.fundedSigner()).address : undefined;
+    if (table) {
+      const { treasury } = await readProtocolConfig(world.sandbox.chain);
+      const [protocol] = await findProtocolConfigPda();
+      put(table, Buffer.from(getAddressLookupTableEncoder().encode({
+        addresses: [protocol, SYSTEM_PROGRAM_ADDRESS, SPL, USDC, treasury, await ata(treasury)],
+        authority: null, deactivationSlot: 0xffff_ffff_ffff_ffffn,
+        lastExtendedSlot: 0n, lastExtendedSlotStartIndex: 0,
+      })), ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS);
+      world.sandbox.market.svm.warpToSlot(2n);
+    }
+    const { DEFAULT_SELLER_TERMS } = await import("../src/client/seller-terms.js");
     const offer = {
       name: "Salt report",
+      ...(operator && { terms: { ...DEFAULT_SELLER_TERMS, operator, operatorFeeBps: 100 } }),
       summary: "One page on salt water.",
       price: input.reward,
       enableEarns: true as const,
       setupId: "usdc-test",
     };
+    if (state === "tool") {
+      const enable = await wallet.quoteEarn(seller.id, undefined, undefined, 200);
+      await wallet.setEarn(seller.id, true, 200, enable.quoteId);
+    }
     const old = await wallet.quoteEarn(seller.id, offer);
     put(await ata(seller.address as Address), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
     await expect(wallet.setOffer(seller.id, offer, undefined, old.quoteId)).rejects.toThrow();
@@ -1569,6 +2560,13 @@ it.skipIf(!programPath).each([
     });
     const provider = seller.address as Address;
     expect(await world.sandbox.chain.readRawAccount(await ata(provider))).not.toBeNull();
+    if (state === "tool") {
+      await expect(wallet.childHires.setPolicy(seller.id, listing, { allowedListings: [world.listing],
+        maxDebitLamports: "10000000", returnBeforeSecs: 60, reviewWindowSecs: 60, sharing: "public-brief" }))
+        .rejects.toThrow(/parent priced in SOL/i);
+      await wallet.childHires.setPolicy(seller.id, listing, null);
+      expect((await wallet.overview()).agents.find(agent => agent.id === seller.id)?.earn.minPayCents).toBe(200);
+    }
     if (state === "quote") {
       // The old offer needs a replacement listing. The second offer shares its ATA.
       const { getServiceListingDecoder, getServiceListingEncoder, ListingState } = await import("@tetsuo-ai/marketplace-sdk");
@@ -1582,17 +2580,45 @@ it.skipIf(!programPath).each([
       put(await ata(provider), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
       const both = await wallet.quoteEarn(seller.id, { ...offer, name: "Second report", setupId: "second" });
       expect(both.sellerFunding!.usdcAccountRent!.lamports).toBe("1039280");
-      expect(both.sellerFunding!.listingRent.lamports).toBe(String(2 * 5_742_000 + 1_039_280));
+      expect(both.sellerFunding!.listingRent.lamports).toBe(String(2 * 5_742_000));
       return;
     }
     trace.watch(world.dataDir, seller.id);
     await fund(provider, 1_000_000n);
-    const { approval } = await wallet.hire(
-      { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
-      true,
-    );
+    const approvalId = await (async () => {
+      if (state !== "tool") return (await wallet.hire(
+        { agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "1000001" },
+        true,
+      )).approval!.id;
+      const { runMarketTool } = await import("../src/client/tools.js");
+      const client: import("../src/client/socket-client.js").WalletClient = {
+        agentId: buyer.id, role: "agent", close() {},
+        call: (async (method: string, args: unknown) => {
+          if (method === "market.find") return wallet.findPage(args as Parameters<typeof wallet.findPage>[0]);
+          if (method === "market.hire") return wallet.hire(args as Parameters<typeof wallet.hire>[0]);
+          if (method === "approvals.wait") return wallet.waitApproval((args as { approvalId: string }).approvalId, 1, buyer.id);
+          throw new Error("Unexpected method " + method);
+        }) as import("../src/client/socket-client.js").WalletClient["call"],
+      };
+      const found = await runMarketTool(client, buyer.id, "market_find", { query: "Salt report" });
+      const service = found.services!.find(row => row.id === listing)!;
+      expect(service).toMatchObject({ price: "1.000001 USDC", price_mint: USDC, price_units: "1000001" });
+      if (!("price_mint" in service)) throw new Error("Missing token price");
+      const hire = () => runMarketTool(client, buyer.id, "market_hire", {
+        service: listing, request: input.request, price_mint: service.price_mint,
+        price_units: service.price_units, price_decimals: service.price_decimals, max_price_usd: 2,
+      }, { idempotencyKey: "hire-once", approvalWaitMs: 1 });
+      const pending = await hire();
+      expect(pending.job).toMatchObject({ status: "needs_approval", price: "1.000001 USDC" });
+      expect((await hire()).job?.job_id).toBe(pending.job!.job_id);
+      const cards = await wallet.listApprovals();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.fromMain.lamports).toEqual(cards[0]!.total!.lamports);
+      expect(cards[0]!.price).toMatchObject(input.reward);
+      return cards[0]!.id;
+    })();
     const before = await world.balance(provider);
-    const job = await wallet.decideApproval(approval!.id, true);
+    const job = await wallet.decideApproval(approvalId, true);
     if (state === "veto") {
       await eventually(async () => trace.refused());
       expect(await balance(provider)).toBe(1_000_000n);
@@ -1607,11 +2633,30 @@ it.skipIf(!programPath).each([
     const displayedUsdc = async () => (await wallet.overview({ fresh: !visible })).agents.find(a => a.id === seller.id)?.usdcBalance?.units;
     expect(await displayedUsdc()).toBe("1000000");
     if (state === "frozen") await fund(provider, 1_000_000n, 2);
-    await confirmPayout(wallet, job.id);
+    if (state === "tool") {
+      const record = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+      await expect(wallet.approveJob(job.id, undefined, false, buyer.id, record.quote!.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+      expect(await balance(provider)).toBe(1_000_000n);
+    }
+    const paid = await confirmPayout(wallet, job.id);
+    if (operator) {
+      expect(paid.usdcReceipts).toContainEqual(expect.objectContaining({ payerFee: expect.stringMatching(/^[1-9]/),
+        usdcMovements: expect.arrayContaining([expect.objectContaining({kind: "operator fee", deferred: true})]) }));
+      expect(await balance(provider)).toBe(1_940_001n);
+      expect(await outstandingCredit(world.sandbox.chain, job.task as Address, operator)).toBe(10_000n);
+      const history = await wallet.readMoneyHistory({ jobId: job.id });
+      const receipt = await wallet.getJob(job.id, true);
+      expect(receipt.operatorPayment).toMatchObject({ address: operator, paid: { units: "0" },
+        credited: { units: "10000" }, forfeited: { units: "0" }, sellerNet: { units: "940001" } });
+      expect(receipt.statusText).toContain("Seller received 0.940001 USDC");
+      expect(history.rows.filter(row => row.account === creator).flatMap(row => row.usdcMovements ?? []))
+        .toContainEqual(expect.objectContaining({ kind: "operator fee", recipient: operator, deferred: true }));
+      return;
+    }
     if (state === "frozen") {
       const task = job.task as Address;
       const sellerJob = "earn_" + seller.id + "_" + task;
-      const { chain, market } = world.sandbox;
+      const { chain } = world.sandbox;
       const open = () => wallet.getJob(sellerJob, true);
       const pending = await eventually(async () => {
         const view = await open();
@@ -1620,12 +2665,20 @@ it.skipIf(!programPath).each([
       expect(await outstandingCredit(chain, task, provider)).toBe(950_001n);
       expect(pending.status).toBe("problem");
       expect((await wallet.overview()).agents.find(a => a.id === seller.id)?.usdcEarned?.units).toBe("0");
+      const request = { task, recipient: provider, units: "950001" };
+      await expect(wallet.quoteCredit(request)).rejects.toThrow(/frozen/);
       await fund(provider, 1_000_000n);
-      const crank = await market.fundedSigner();
-      const before = await chain.getBalance(crank.address);
-      await chain.clientFor(crank).send([await facade.withdrawTokenCredit(task, USDC, creator, provider)]);
-      expect(before - await chain.getBalance(crank.address)).toBe(5_000n);
+      const before = await chain.getBalance(wallet.mainAddress);
+      const { book, vault } = await tokenFunds(task);
+      const returned = await chain.getBalance(book) + await chain.getBalance(vault);
+      const quote = await wallet.quoteCredit(request);
+      expect(quote.createRecipientAccount).toBe(false);
+      const collected = await wallet.confirmTransfer(quote.id);
+      expect(collected.collected?.units).toBe("950001");
+      expect(await chain.getBalance(wallet.mainAddress)).toBe(before + returned - 5_000n);
       expect(await outstandingCredit(chain, task, provider)).toBe(0n);
+      await eventually(async () => (await wallet.overview()).agents.find(a => a.id === seller.id)?.usdcEarned?.units === "950001");
+      expect((await wallet.listActivity()).filter(a => a.signature === collected.signature)).toHaveLength(1);
       expect((await open()).status).toBe("paid");
       expect((await open()).price.units).toBe("950001");
     }
@@ -1638,6 +2691,114 @@ it.skipIf(!programPath).each([
   },
   60000,
 );
+
+it("keeps dispute evidence private until the USDC bond and SOL rent have landed", async () => {
+  const { eventually } = await import("./harness.js");
+  let watching = false;
+  let sends = 0;
+  let drain = false;
+  let provider: Address;
+  let sol: bigint | null = null;
+  const events: string[] = [];
+  world = await startWorld({
+    earn: { executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 }, pollIntervalMs: 150 },
+    chain: base => ({ ...base, getBalance: address =>
+      address === provider && sol !== null ? Promise.resolve(sol) : base.getBalance(address) }),
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (!watching) return base.sendAndConfirm(tx, guard);
+      sends++;
+      if (drain) await fund(provider, 599_999n);
+      const result = await base.sendAndConfirm(tx, guard);
+      events.push("confirmed");
+      return result;
+    } }),
+    services: base => ({ ...base, resultUploader(signer) {
+      const uploader = base.resultUploader(signer);
+      return uploader && { ...uploader, fetch: async (url, init) => {
+        if (watching) events.push("file");
+        return uploader.fetch(url, init);
+      } };
+    }, async postChangeRequest(envelope, signer, options) {
+      if (envelope.role === "worker") events.push("note");
+      await base.postChangeRequest!(envelope, signer, options);
+    } }),
+  });
+  const { wallet, sandbox } = world;
+  await seed();
+  const seller = await wallet.createAgent("Writer");
+  const buyer = await wallet.createAgent("Buyer");
+  provider = seller.address as Address;
+  const offer = { name: "Salt report", summary: "One page on salt water.", price: input.reward,
+    enableEarns: true as const, setupId: "usdc-dispute" };
+  const funding = await wallet.quoteEarn(seller.id, offer);
+  await wallet.setOffer(seller.id, offer, undefined, funding.quoteId);
+  const listing = await eventually(async () => {
+    await wallet.tick();
+    const row = (await wallet.overview()).agents.find(a => a.id === seller.id)?.earn.offer;
+    return row?.status === "live" && row.listing;
+  });
+  await fund(provider, 1_000_000n);
+  const { approval } = await wallet.hire({ agentId: buyer.id, listing, request: input.request,
+    expectedMint: USDC, expectedPriceLamports: "1000001" }, true);
+  const job = await wallet.decideApproval(approval!.id, true);
+  await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered");
+  await confirmDecision(wallet, job.id, "reject");
+  const id = "earn_" + seller.id + "_" + job.task;
+  const terms = (await wallet.reviewRecord(id)).quote!;
+  expect(terms.bond.units).toBe("600000");
+  const draft = await wallet.draftReview(id, "dispute", "The report covers the requested topic.", [], seller.id);
+  const file = Buffer.from("The requested evidence.");
+  const hash = createHash("sha256").update(file).digest("hex");
+  const confirm = () => wallet.confirmReview(id, { ...draft, files: [{ name: "proof.txt", base64: file.toString("base64") }] }, true);
+  const before = await world.balance(provider);
+  watching = true;
+  await fund(provider, 599_999n);
+  await expect(confirm()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY", message: expect.stringContaining("0.000001 USDC") });
+  expect(events).toEqual([]);
+  expect((await wallet.reviewRecord(id)).publication).toBeUndefined();
+  await fund(provider, 600_000n, 2);
+  await expect(confirm()).rejects.toThrow(/frozen/);
+  const foreign = Buffer.from((await sandbox.chain.readRawAccount(await ata(provider)))!.data);
+  foreign.set(key(buyer.address as Address), 32);
+  foreign[108] = 1;
+  put(await ata(provider), foreign);
+  await expect(confirm()).rejects.toThrow(/USDC accounts could not be verified/);
+  put(await ata(provider), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
+  await expect(confirm()).rejects.toThrow(/0.600000 USDC/);
+  await fund(provider, 600_000n);
+  sol = BigInt(terms.disputeTotal.lamports) - 1n;
+  await expect(confirm()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY", message: expect.stringContaining("0.000000001 SOL") });
+  sol += 2n;
+  await expect(confirm()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY", message: expect.stringContaining("minimum balance") });
+  sol = null;
+  expect(sends).toBe(0);
+  expect(events).toEqual([]);
+  expect(await sandbox.services.fetchFile(hash)).toBeNull();
+  expect(await world.balance(provider)).toBe(before);
+
+  // The token balance changes after the last check. The program refuses the
+  // signed transaction. A subsequent owner decision needs a fresh blockhash.
+  drain = true;
+  await expect(confirm()).rejects.toThrow(/Check the review transaction/);
+  expect(sends).toBe(1);
+  expect(events).toEqual([]);
+  expect(await sandbox.services.fetchFile(hash)).toBeNull();
+  expect(await world.balance(provider)).toBe(before - 5000n);
+  drain = false;
+  sandbox.market.expireBlockhash();
+  await fund(provider, 600_000n);
+  const record = await wallet.reviewRecord(id);
+  expect(record.publication).toMatchObject({ notSent: true, hashes: [], published: [] });
+  await confirm();
+  expect(sends).toBe(2);
+  expect(events).toEqual(["confirmed", "file", "note"]);
+  expect(await balance(provider)).toBe(0n);
+  expect(before - await world.balance(provider)).toBe(5000n + BigInt(terms.disputeTotal.lamports));
+  expect(Buffer.from((await sandbox.services.fetchFile(hash))!)).toEqual(file);
+  const entry = (await wallet.reviewRecord(id)).entries.find(e => e.action === "dispute");
+  expect(entry?.note).toBe(draft.note);
+  expect(entry?.attachments[0]?.hash).toBe(hash);
+}, 60_000);
 
 // Use the SOL fixture to reach the lifecycle state, then replace only the
 // reward accounts. Simulate, sign and execute each exit against the VM.
@@ -1969,6 +3130,114 @@ async function registeredWorker() {
   return { authority, worker, client };
 }
 
+for (const currency of ["SOL", "USDC"] as const) {
+  const token = currency === "USDC";
+  const request = token ? input : { request: input.request, reward: { usdCents: 50 } };
+
+  it.each(["early cancel", "late cancel", "expire"])(
+    `checks the ${currency} deposit on a claim taken ten minutes before the deadline (%s)`, async exit => {
+      world = await startWorld();
+      const { wallet, sandbox } = world;
+      const { chain } = sandbox;
+      const creator = await seed();
+      const { authority, worker, client } = await registeredWorker();
+      if (token) await fund(authority.address, 1_000_000n);
+      const job = await approvedPost(wallet, request);
+      const task = job.task as Address;
+      const { deadline } = (await readTask(chain, task))!;
+      const [pointer] = await findTaskJobSpecPda({ task });
+      const spec = getTaskJobSpecDecoder().decode((await chain.readAccount(pointer))!);
+      sandbox.advanceClock(Number(deadline) - await chain.clusterTime() - 600);
+      const reward = token ? { rewardToken: { mint: USDC, readAccount: chain.readRawAccount } } : {};
+      await client.claimTaskWithJobSpec({ task, worker, authority, jobSpecHash: Uint8Array.from(spec.jobSpecHash), ...reward });
+      const [claim] = await findClaimPda({ task, bidder: worker });
+      const { claimedAt, expiresAt } = getTaskClaimDecoder().decode((await chain.readAccount(claim))!);
+      expect(claimedAt).toBe(deadline - 600n);
+      expect(expiresAt).toBe(deadline + 3600n);
+      expect(expiresAt).toBeGreaterThan(claimedAt + values.CLAIM_RELEASE_GRACE_SECS);
+      const [workerCompletionBond] = await findWorkerCompletionBondPda({ task, workerAuthority: authority.address });
+      const { treasury } = await readProtocolConfig(chain);
+      const expire = async () => client.send([await facade.expireClaim({ authority, task, worker, creator,
+        workerCompletionBond, treasury, rentRecipient: authority.address, ...reward })]);
+      sandbox.advanceClock(721);
+      await expect(expire()).rejects.toThrow(/ClaimNotExpired|not expired|6055|17a7/i);
+      sandbox.market.expireBlockhash();
+      if (exit !== "early cancel") sandbox.advanceClock(Number(expiresAt) - await chain.clusterTime() + 1);
+      const buyerBefore = token ? await balance(creator) : await chain.getBalance(creator);
+      const before = token ? await balance(authority.address) : await chain.getBalance(authority.address);
+      const rent = await chain.getMinimumBalanceForRentExemption((await chain.readAccount(claim))!.length);
+      if (exit === "expire") await expire();
+      else {
+        await wallet.tick();
+        expect((await wallet.getJob(job.id, true)).status).toBe("refunded");
+      }
+      expect(await chain.readAccount(claim)).toBeNull();
+      const returned = exit === "early cancel";
+      if (token) {
+        expect(await balance(authority.address) - before).toBe(returned ? 300_000n : 0n);
+        const priceRefund = exit === "expire" ? 0n : 1_000_001n;
+        expect(await balance(creator) - buyerBefore).toBe(priceRefund + (returned ? 0n : 300_000n));
+      } else {
+        expect(await chain.getBalance(authority.address) - before).toBe(
+          rent + (returned ? values.MIN_CLAIM_DEPOSIT_LAMPORTS : 0n) + (exit === "expire" ? 1000n - 5000n : 0n));
+        if (exit === "expire") expect(await chain.getBalance(creator) - buyerBefore).toBe(values.MIN_CLAIM_DEPOSIT_LAMPORTS);
+      }
+    });
+
+  it(`counts the ${currency} cancellation fee with and without record rent`, async () => {
+    world = await startWorld();
+    const { wallet, sandbox: { chain } } = world;
+    const payer = await seed();
+    const job = await approvedPost(wallet, request);
+    for (const first of [true, false]) {
+      const rent = await creatorRecordCost(chain, payer, undefined, token);
+      expect(rent > 0n).toBe(first);
+      const short = (have: bigint) => cancelShortfall({ ...chain, getBalance: async () => have }, payer, token);
+      expect.soft(await short(rent + chain.transferFeeLamports - 1n)).toBe(1n);
+      expect.soft(await short(rent + chain.transferFeeLamports)).toBe(0n);
+      if (first) await wallet.refundJob(job.id, true);
+    }
+  });
+
+  it.each([true, false])(`blocks the automatic ${currency} refund until the payer can cover the full fee (first record %s)`, async first => {
+    let available: bigint | undefined;
+    let sends = 0;
+    world = await startWorld({
+      chain: base => ({ ...base, transferFeeLamports: 55_000n,
+        getBalance: address => available !== undefined && address === world.wallet.mainAddress
+          ? Promise.resolve(available) : base.getBalance(address),
+        quoteFee: async () => 5234n }),
+      transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+        const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+        if (!("instructions" in message)) throw new Error("Unsupported message format.");
+        if (available !== undefined && message.instructions.some(ix =>
+          getCancelTaskDiscriminatorBytes().every((byte, i) => byte === ix.data?.[i]))) sends++;
+        return base.sendAndConfirm(tx, guard);
+      } }),
+    });
+    const { wallet, sandbox } = world;
+    const payer = await seed();
+    if (!first) {
+      await wallet.refundJob((await approvedPost(wallet, request)).id, true);
+      await wallet.tick();
+    }
+    const job = await approvedPost(wallet, request);
+    const rent = await creatorRecordCost(sandbox.chain, payer, undefined, token);
+    expect(rent > 0n).toBe(first);
+    const { deadline } = (await readTask(sandbox.chain, job.task as Address))!;
+    sandbox.advanceClock(Number(deadline) - await sandbox.chain.clusterTime() + 1);
+    available = rent + 5233n;
+    await wallet.tick();
+    const blocked = await wallet.getJob(job.id, true);
+    expect(sends).toBe(0);
+    expect(blocked.statusText).toBe("Add 0.000000001 SOL to your main balance for the refund fee and any record rent.");
+    available = rent + 5234n;
+    await wallet.tick();
+    expect((await wallet.getJob(job.id, true)).status).toBe("refunded");
+    expect(sends).toBe(1);
+  });
+}
+
 it.skipIf(!programPath)("redeems merged credits out of order after compaction with a separate crank", async () => {
   const { tokenLedger, pendingCredit } = await import("../src/token.js");
   const { tokenLedgerGrowth } = await import("@tetsuo-ai/marketplace-sdk");
@@ -2243,6 +3512,33 @@ it.skipIf(!programPath)("reserves the daily amount once when two USDC posts comp
   expect(await balance(owner)).toBe(10_000_000n);
 });
 
+it.skipIf(!programPath).each(["SOL", "USDC"])("checks the chosen %s minimum at the last unit for browsing and quoting", async currency => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  world = await startWorld({
+    programPath: programPath!,
+    earn: { chosenRoomEnabled: () => true, pollIntervalMs: 150,
+      executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10000, envAllowlist: [] } },
+  });
+  await seed();
+  const { wallet } = world;
+  const worker = await wallet.createAgent("Worker");
+  await fund(worker.address as Address, 1_000_000n);
+  wallet.chooseWork(worker.id, true);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await setEarnWithApproval(wallet, worker.id, true, 201);
+  const post = (reward: {lamports:string} | typeof input.reward) => approvedPost(wallet, { request: input.request, reward });
+  const low = await post(currency === "USDC" ? parseUsdc("2.009999")! : { lamports: "20099999" });
+  const exact = await post(currency === "USDC" ? parseUsdc("2.01")! : { lamports: "20100000" });
+  const page = await eventually(async () => {
+    const list = await wallet.openWork(worker.id).catch(() => null);
+    return list?.jobs.some(row => row.task === exact.task) && list;
+  });
+  expect(page.jobs.map(row => row.task)).not.toContain(low.task);
+  expect((await wallet.openWork(worker.id, 0, low.task!)).eligibility?.code).toBe("policy");
+  await expect(wallet.quoteWork(worker.id, low.task!, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  expect((await wallet.quoteWork(worker.id, exact.task!, "claim")).job.reward.units).toBe(exact.price.units);
+}, 30000);
+
 it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the worker's deposit and pays the worker", async () => {
   const { eventually, setEarnWithApproval } = await import("./harness.js");
   world = await startWorld({
@@ -2290,10 +3586,10 @@ it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the 
   expect((await wallet.overview()).agents.find(a => a.id === worker.id)?.earn.workDailyEmpty).toBe(true);
   const task = job.task!;
   const open = await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.find(row => row.task === task));
-  expect(formatMoney(open.reward)).toBe("25 USDC");
+  expect(formatMoney(open.reward)).toBe("25.000000 USDC");
   const claim = await wallet.quoteWork(worker.id, task, "claim");
-  expect(formatMoney(claim.job.deposit)).toBe("2.5 USDC");
-  expect(formatMoney(claim.job.payout)).toBe("23.75 USDC");
+  expect(formatMoney(claim.job.deposit)).toBe("2.500000 USDC");
+  expect(formatMoney(claim.job.payout)).toBe("23.750000 USDC");
   expect(claim.dailyRemaining.lamports).toBe("0");
   expect((await wallet.readPendingWork()).map(quote => quote.id)).toContain(claim.id);
   expect(claim.charge.mint).toBeNull();
@@ -2307,6 +3603,162 @@ it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the 
   await confirmPayout(wallet, job.id);
   expect(await balance(who)).toBe(2_500_000n + BigInt(claim.job.payout.units!));
   expect(await balance(owner)).toBe(10_000_000n);
+  const { rows } = await wallet.readMoneyHistory({ limit: 100 });
+  const events = (account: string) => rows.filter(row => row.account === account)
+    .flatMap(row => row.usdcMovements ?? []).filter(leg => leg.task === task);
+  expect(events(owner)).toEqual([]);
+  expect(events(payer)).toContainEqual(expect.objectContaining({kind: "funding", amount: expect.objectContaining({ units: "25000000" })}));
+  const workerEvents = events(who);
+  for (const [kind, units] of [["deposit posted", "2500000"], ["deposit return", "2500000"],
+    ["reward", "23750000"], ["marketplace fee", "1250000"]]) {
+    expect(workerEvents.filter(leg => leg.kind === kind)).toEqual([expect.objectContaining({
+      amount: expect.objectContaining({ units, mint: USDC, decimals: 6 }), deferred: false,
+    })]);
+  }
+  const view = await wallet.getJob(`earn_${worker.id}_${task}`, true);
+  const receipts = view.usdcReceipts ?? [];
+  expect(receipts.every(row => row.account === who)).toBe(true);
+  expect(receipts.flatMap(row => row.usdcMovements ?? [])).toHaveLength(workerEvents.length);
+  expect(receipts.filter(row => row.payerFee !== "0")).toHaveLength(2);
+}, 30_000);
+
+it("bounds RPC for a cold restart, nine steady minutes and two USDC owner decisions", async () => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  const earn = {
+    chosenRoomEnabled: () => true, checkExecutionReady: async () => {},
+    executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed" as const, timeoutMs: 10_000, envAllowlist: [] },
+  };
+  world = await startWorld({ ...(programPath && { programPath }), earn: { ...earn, pollIntervalMs: 100 } });
+  const { sandbox } = world;
+  await seed();
+  const worker = await world.wallet.createAgent("Worker");
+  const who = worker.address as Address;
+  world.wallet.chooseWork(worker.id, true);
+  await fund(who, 300_000n);
+  await world.wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await world.wallet.setPolicy(worker.id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(world.wallet, worker.id, true);
+  const { task } = await approvedPost(world.wallet, input);
+  await world.wallet.close();
+
+  const rpc = vmRpc(sandbox.market.svm);
+  const [protocol] = await findProtocolConfigPda();
+  const config = sandbox.market.svm.getAccount(protocol);
+  if (!config.exists) throw Error("Missing protocol");
+  const bytes = Buffer.from(config.data);
+  bytes.writeUInt16LE(9, SURFACE_REVISION_OFFSET);
+  sandbox.market.svm.setAccount({ ...config, data: Uint8Array.from(bytes) });
+  const calls: string[] = [];
+  let clocks = 0;
+  let outsideReserve = 0;
+  let previousUnits = 0;
+  const connect = () => createRpcChain({
+    network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+    transport: async ({ payload }) => {
+      const request = payload as Parameters<typeof rpc.respond>[0];
+      calls.push(request.method);
+      const key = request.params[0];
+      if (request.method === "getMultipleAccounts") {
+        const fields = Object.keys(request.params[1] ?? {});
+        if (!Array.isArray(key) || key.length < 1 || key.length > 8 ||
+          fields.some(field => !["commitment", "encoding", "minContextSlot"].includes(field))) outsideReserve++;
+      }
+      if ((request.method === "getAccountInfo" || request.method === "getMultipleAccounts") &&
+        [key].flat().includes("SysvarC1ock11111111111111111111111111111111")) clocks++;
+      return { jsonrpc: "2.0", id: request.id, result: rpc.respond(request) } as never;
+    },
+  });
+  const measure = (phase: string) => {
+    const stats = {
+      calls: calls.length, clocks, outsideReserve, reserve: rpc.reserveUnits - previousUnits,
+      units: calls.reduce((n, method) => n + (RPC_UNITS[method] ?? 1), 0),
+      methods: Object.fromEntries([...new Set(calls)].map(k => [k, calls.filter(i => i === k).length])),
+    };
+    if (process.env.RPC_VOLUME_TRACE) console.log(phase, JSON.stringify(stats));
+    calls.length = clocks = outsideReserve = 0;
+    previousUnits = rpc.reserveUnits;
+    return stats;
+  };
+  world.wallet = await world.reopen({ chain: connect(), earn: { ...earn, pollIntervalMs: 1_000 } });
+  await eventually(async () => (await world.wallet.openWork(worker.id, 0, task!).catch(() => null))?.jobs.length);
+  measure("browse");
+  expect((await world.wallet.openWork(worker.id, 0, task!)).jobs).toHaveLength(1);
+  const repeat = measure("browse again");
+  await fund(who, 0n);
+  expect((await world.wallet.openWork(worker.id, 0, task!)).jobs).toEqual([]);
+  await fund(who, 300_000n);
+  measure("deposit removed");
+  const take = await world.wallet.quoteWork(worker.id, task!, "claim");
+  const takeQuote = measure("quote claim");
+  await world.wallet.decideWork(take.id, true);
+  const claim = measure("claim");
+  expect(await balance(who)).toBe(0n);
+  await eventually(async () => loadState(join(world.dataDir, "earn", worker.id)).openClaim?.execution);
+  await world.wallet.close();
+  measure("execute");
+
+  const settle = setTimeout;
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  try {
+    // Reconnect cold, including the rent cache. The wallet also tracks the
+    // buyer's job, checks deposits and runs the Earns watcher on its own timer.
+    const wallet = world.wallet = await world.reopen({ chain: connect(), earn, now: () => Date.now() });
+    wallet.setPolls({ visible: true, looking: true });
+    wallet.start();
+    await Promise.all([wallet.overview(), wallet.listJobs({}, true), wallet.tick()]);
+    const watch = () => wallet.openWork(worker.id, 0, undefined, true);
+    const minute = async (phase: string) => {
+      for (let i = 0; i < 3; i++) {
+        await wallet.overview();
+        await wallet.readPendingWork();
+        expect((await watch()).held?.canSubmit).toBe(true);
+        sandbox.advanceClock(20);
+        await vi.advanceTimersByTimeAsync(i === 2 ? 19_999 : 20_000);
+        // Give native PDA derivations time to finish between fake clock steps.
+        await new Promise(resolve => settle(resolve, 10));
+      }
+      const result = measure(phase);
+      await vi.advanceTimersByTimeAsync(1);
+      return result;
+    };
+    const startup = await minute("restart");
+    const steady = [];
+    for (let i = 1; i < 10; i++) steady.push(await minute("steady" + i));
+    // At ten minutes the clock is due. Re-sampling the clock within
+    // the same release window must not itself consume send reserve.
+    expect((await watch()).held?.canSubmit).toBe(true);
+    const resync = measure("resync");
+    expect(resync.clocks).toBeGreaterThanOrEqual(1);
+    expect(resync.reserve).toBe(0);
+    expect((await watch()).held?.canSubmit).toBe(true);
+    expect(measure("repeat").reserve).toBe(0);
+    // Both actions remain visible, but only a new Submit needs pricing
+    // when a still-valid release preview is unchanged.
+    const quote = await wallet.quoteWork(worker.id, task!, "submit");
+    expect(quote.job).toMatchObject({ canSubmit: true, canRelease: true });
+    const deliveryQuote = measure("quote submit");
+    await wallet.decideWork(quote.id, true);
+    const submit = measure("submit");
+    expect(await balance(who)).toBe(300_000n);
+    expect(rpc.sends).toHaveLength(2);
+    expect(repeat.calls).toBeLessThanOrEqual(8);
+    expect(repeat.clocks).toBe(1);
+    expect(repeat.reserve).toBe(0);
+    expect(startup.calls).toBeLessThanOrEqual(60);
+    expect(startup.reserve).toBeLessThanOrEqual(12);
+    expect(steady.reduce((n, sample) => n + sample.calls, startup.calls)).toBeLessThanOrEqual(165);
+    for (const sample of steady) {
+      expect(sample.calls).toBeLessThanOrEqual(16);
+      expect(sample.clocks).toBeLessThanOrEqual(2);
+      expect(sample.units).toBeLessThanOrEqual(24);
+      expect(sample.reserve).toBe(0);
+    }
+    expect(takeQuote.reserve).toBe(6);
+    expect(deliveryQuote.reserve).toBe(6);
+    expect(claim.reserve + submit.reserve).toBeLessThanOrEqual(26);
+    for (const step of [takeQuote, claim, deliveryQuote, submit]) expect(step.outsideReserve).toBe(0);
+    expect(rpc.probes.filter(probe => !probe.replace)).toHaveLength(2);
+  } finally { vi.useRealTimers(); }
 }, 30_000);
 
 it.skipIf(!programPath)("rechecks admission after SDK simulation and journals a chosen USDC claim before dispatch", async () => {

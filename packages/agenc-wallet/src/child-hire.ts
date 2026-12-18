@@ -150,6 +150,7 @@ export async function parentClaim(
   ]);
   if (!account || account.status !== TaskStatus.InProgress || !hire || hire.task !== task)
     refuseChild("The parent needs a live service claim.");
+  if (account.rewardMint.__option === "Some") refuseChild("Supplier hires require a parent priced in SOL.");
   const worker = hire.designatedProvider;
   const [claimPda] = await findClaimPda({ task, bidder: worker });
   const [claim, agent, spec] = await Promise.all([
@@ -357,6 +358,7 @@ export class ChildHires {
     )
       refuseChild("Choose the funded parent order and its original private files.");
     const service = await readHireableListing(this.p.chain, address(request.listing));
+    if (job.mint || service.mint) refuseChild("The parent and supplier must both use SOL.");
     if ((await readAgent(this.p.chain, service.providerAgent))?.authority !== binding.supplier)
       refuseChild("The selected supplier changed.");
     return this.p.authorizeShare(job, { ...binding, request });
@@ -372,6 +374,7 @@ export class ChildHires {
     if (!offer || (await readAgent(this.p.chain, offer.providerAgent))?.authority !== agent.address)
       refuseChild("Choose a service sold by the paying agent.");
     const policy = input === null ? null : checkedChildPolicy(input);
+    if (policy && offer.priceMint.__option === "Some") refuseChild("Supplier hires require a parent priced in SOL.");
     if (policy?.allowedListings.includes(listing)) refuseChild("The parent service cannot supply itself.");
     this.p.store.update((state) => {
       const policies = (childState(state).childPolicies ??= {});
@@ -385,6 +388,7 @@ export class ChildHires {
       parentClaim(this.p.chain, this.p.services, grant, payer.address),
       readHireableListing(this.p.chain, address(input.listing)),
     ]);
+    if (service.mint) refuseChild("Choose a supplier priced in SOL. The supplier cap covers SOL only.");
     const policy = childPolicyFor(childState(this.p.store.state), payer, parent.listing);
     if (
       !policy ||

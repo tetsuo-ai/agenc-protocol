@@ -56,7 +56,8 @@ it("records the stars the person paid with the approval of an agent-paid hire", 
 });
 
 it("frees a one-job service for a new hire once its only hire is paid without stars", async () => {
-  w = await startWorld({ earn: { executor: { argv: [process.execPath, "-e", "process.stdout.write('Done work.')", "{prompt}"],
+  // Finish the fixture's write before exit. An empty delivery must keep the slot occupied.
+  w = await startWorld({ earn: { executor: { argv: [process.execPath, "-e", "require('node:fs').writeSync(1, 'Done work.')", "{prompt}"],
     mode: "sandboxed", envAllowlist: [], timeoutMs: 30_000 }, pollIntervalMs: 150 } });
   const { wallet } = w;
   const worker = await wallet.createAgent("My assistant");
@@ -76,6 +77,7 @@ it("frees a one-job service for a new hire once its only hire is paid without st
   await wallet.tick();
   const second = await wallet.hire({ agentId: buyer.id, listing: offer.listing!, request: "Another line about rain." });
   expect(second.job.status).not.toBe("failed");
+  expect((await wallet.getJob(first.job.id, true)).result).toMatchObject({ verified: true, text: "Done work." });
   await eventually(async () => (await wallet.getJob(second.job.id, true)).status === "delivered", 60_000);
 }, 120_000);
 

@@ -19,7 +19,8 @@ import {
   type RpcTransport,
 } from "@solana/kit";
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
-import { createRpcChain, isNetworkTrouble, limitedTransport, UnsentSends } from "../src/chain.js";
+import { createRpcChain, isNetworkTrouble, limitedTransport, pollRead, readFor, UnsentSends } from "../src/chain.js";
+import { inTransportScope } from "../src/transport-scope.js";
 import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
@@ -136,24 +137,41 @@ describe("a paced endpoint", () => {
     expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
   });
 
-  // W1 (0.1.20): AgenC's connection admits 2 calls a second with a burst of 30. The
-  // wallet sent its calls unpaced: 60 calls at once were 30 refusals.
-  it("keeps AgenC's connection to a burst of 20, then 1.5 calls a second", async () => {
+  it("spreads two cold starts on one IP, then returns to the ordinary pace", async () => {
     const { starts, base, options, call, run } = setup();
-    const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
-    await run(Promise.all(Array.from({ length: 50 }, (_, id) => call(transport, id))));
-    const at = starts.map((entry) => entry.at);
-    expect(at.slice(0, 20).every((time) => time === 0)).toBe(true);
-    for (let i = 20; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeCloseTo(1000 / 1.5, 0);
-    // Under the connection's own limit at every moment: at most 30 + 2 a second.
-    for (const time of at) expect(at.filter((t) => t <= time).length).toBeLessThanOrEqual(30 + 2 * time / 1000 + 1e-9);
+    const boot = (offset: number) => {
+      const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
+      return Promise.all(Array.from({ length: 180 }, (_, id) => call(transport, id + offset)));
+    };
+    await run(Promise.all([boot(0), boot(180)]));
+    const first = starts.filter(s => s.at < 60_000);
+    expect(first.filter(s => s.at === 0).length).toBeLessThanOrEqual(16);
+    expect(first.filter(s => Number(s.id) < 180).length).toBeLessThanOrEqual(68);
+    expect(first.length).toBeLessThanOrEqual(136);
+    expect(starts.filter(s => s.at < 120_000).length).toBeLessThanOrEqual(310);
+    for (const { at } of first)
+      expect(first.filter(s => s.at <= at).length).toBeLessThanOrEqual(30 + 2 * at / 1000);
+    expect(starts).toHaveLength(360);
+    const times = starts.filter(s => Number(s.id) < 180).map(s => s.at);
+    expect(times.at(-1)! - times.at(-2)!).toBeCloseTo(1000 / 1.5, 0);
+    for (const at of times)
+      expect(times.filter(t => t > at - 60_000 && t <= at).length).toBeLessThanOrEqual(98);
   });
 
   it("is the pace a connection gets from its host", () => {
-    expect(rpcLimitFor("marketplace.agenc.tech")).toEqual({ ratePerSecond: 1.5, burst: 20 });
+    expect(rpcLimitFor("marketplace.agenc.tech")).toMatchObject({ ratePerSecond: 1.5, burst: 8 });
     expect(rpcLimitFor("api.mainnet-beta.solana.com").ratePerSecond).toBeCloseTo(1000 / 280);
     expect(rpcLimitFor("rpc.example")).toEqual({ ratePerSecond: 8, burst: 2 });
     expect(rpcLimitFor("marketplace.agenc.tech", 0).ratePerSecond).toBe(Infinity);
+  });
+
+  it("counts startup from the first request even after a long unlock", async () => {
+    const { starts, base, options, call, run, stall } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
+    stall(90_000);
+    await run(Promise.all(Array.from({ length: 10 }, (_, id) => call(transport, id))));
+    expect(starts.filter(s => s.at === 90_000)).toHaveLength(5);
+    expect(starts[9]!.at - starts[8]!.at).toBeCloseTo(1000);
   });
 });
 
@@ -273,6 +291,38 @@ describe("an endpoint that is too busy", () => {
     expect(calls).toEqual(["simulateTransaction", "getRecentPrioritizationFees"]);
   });
 
+  it("uses only marketplace RPC polling headers, including refusals, without changing presence", async () => {
+    const polls = new PollPolicy();
+    polls.set({ visible: false, looking: false });
+    const headers = { "x-agenc-background-polling": "0", "x-agenc-poll-wallet-tick-seconds": "200",
+      "x-agenc-poll-history-seconds": "800" };
+    const ok = (fields: Record<string, string>) => Response.json({
+      jsonrpc: "2.0", id: 1, result: { context: { slot: 1 }, value: 42 },
+    }, { headers: fields });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(ok(headers)).mockResolvedValueOnce(ok(headers))
+      .mockResolvedValueOnce(ok({ "x-agenc-poll-wallet-tick-seconds": "0", "x-agenc-poll-history-seconds": "bad",
+        "x-agenc-background-polling": "unknown" }))
+      .mockResolvedValueOnce(Response.json({}, { status: 429, headers: { "x-agenc-poll-wallet-tick-seconds": "8000" } })));
+    try {
+      const read = (rpcUrl: string) => createRpcChain({ network: "mainnet", rpcUrl, polls });
+      const key = address("11111111111111111111111111111111");
+      await read("https://rpc.example").getBalance(key);
+      expect(polls.busyTickMs()).toBe(60_000);
+      const chain = read("https://marketplace.agenc.tech/api/rpc");
+      for (let i = 0; i < 2; i++) {
+        expect(await chain.getBalance(key)).toBe(42n);
+        expect(polls.busyTickMs()).toBe(200_000);
+        expect(polls.idleTickMs()).toBe(800_000);
+        expect(polls.historyRecheckMs()).toBe(4_800_000);
+        expect(polls.idlePassAllowed()).toBe(false);
+        expect(polls.settings.looking).toBe(false);
+      }
+      await expect(chain.getBalance(key)).rejects.toMatchObject({ code: "NETWORK" });
+      expect(polls.busyTickMs()).toBe(900_000);
+      expect(polls.backingOff()).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it.each([[true, 300], [true, 30], [false, 300]] as const)(
     "distinguishes a marketplace daily refusal (daily %s, %i seconds to reset)", async (daily, seconds) => {
       const reset = Date.UTC(2026, 11, 13);
@@ -364,8 +414,8 @@ describe("an endpoint that is too busy", () => {
     expect(later.map((answer) => answer.result)).toEqual([5, 6, 7]);
     const times = starts.filter((entry) => (entry.id as number) >= 5).map((entry) => entry.at);
     expect(times[0]).toBeGreaterThanOrEqual(15_000);
-    expect(times[1]! - times[0]!).toBeCloseTo(1000 / 1.5, 0);
-    expect(times[2]! - times[1]!).toBeCloseTo(1000 / 1.5, 0);
+    expect(times[1]! - times[0]!).toBeCloseTo(1000, 0);
+    expect(times[2]! - times[1]!).toBeCloseTo(1000, 0);
   });
 
   it("refuses at once, unsent, a read while a pause has more than 10 s to go; a send waits", async () => {
@@ -435,6 +485,110 @@ describe("telling a busy network from a no", () => {
 });
 
 describe("reading many accounts", () => {
+  function counter(short = false) {
+    type ReadCall = { method: string; params: [string | string[], unknown] };
+    const batches: ReadCall[] = [];
+    const keys = Array.from({ length: 101 }, (_, i) => getAddressDecoder().decode(new Uint8Array(32).fill(i + 1)));
+    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+      transport: async ({ payload }) => {
+        const { method, params, id } = payload as ReadCall & { id: string };
+        const group = Array.isArray(params[0]) ? params[0] : [params[0]];
+        batches.push({ method, params });
+        const rows = group.map(key => key === keys[1] ? null : {
+          owner: keys[0], executable: false, lamports: keys.findIndex(k => k === key) + 1,
+          data: [Buffer.from(key).toString("base64"), "base64"],
+        });
+        const value = method === "getAccountInfo" ? rows[0] : short ? rows.slice(1) : rows;
+        return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value } } as never;
+      } });
+    return { batches, keys, chain };
+  }
+
+  it("batches concurrent account lookups before pacing and isolates later observations", async () => {
+    const { chain, batches, keys } = counter();
+    const [data, info, rows] = await Promise.all([chain.readAccount(keys[0]!), chain.readAccountInfo(keys[0]!),
+      Promise.all(keys.map(key => chain.readRawAccount(key)))]);
+    const count = Math.ceil(keys.length / 8);
+    expect(batches.map(call => call.params[0])).toEqual(Array.from({ length: count }, (_, i) => keys.slice(i * 8, i * 8 + 8)));
+    expect(info).toMatchObject({ owner: keys[0], executable: false, lamports: 1n, data });
+    data![0] = 0;
+    expect(info!.data[0]).not.toBe(0);
+    expect(rows[1]).toBeNull();
+    expect(rows.at(-1)).toMatchObject({ lamports: 101n });
+    await chain.readAccount(keys[0]!);
+    expect(batches).toHaveLength(count + 1);
+  });
+
+  it("keeps nine concurrent reads within the settlement reserve as eight plus one", async () => {
+    const { chain, batches, keys } = counter();
+    await Promise.all(keys.slice(0, 9).map(key => chain.readRawAccount(key)));
+    const config = { commitment: "confirmed", encoding: "base64" };
+    expect(batches).toStrictEqual([
+      { method: "getMultipleAccounts", params: [keys.slice(0, 8), config] },
+      { method: "getAccountInfo", params: [keys[8], config] },
+    ]);
+  });
+
+  it("merges poll reads up to 100 without absorbing a concurrent owner read", async () => {
+    const { chain, batches, keys } = counter();
+    const [rows, owner] = await Promise.all([
+      pollRead(() => Promise.all(keys.map(key => chain.readRawAccount(key)))),
+      chain.readRawAccount(keys[0]!),
+    ]);
+    expect(batches.map(call => call.params[0])).toEqual([keys.slice(0, 100), keys[100], keys[0]]);
+    expect(rows[0]).toEqual(owner);
+    expect(rows[1]).toBeNull();
+    expect(rows.at(-1)?.lamports).toBe(101n);
+  });
+
+  it("isolates wide display reads from the same keys in an action", async () => {
+    const { chain, batches, keys } = counter();
+    const group = keys.slice(0, 19);
+    const read = () => Promise.all(group.map(key => chain.readRawAccount(key)));
+    const [display, action] = await Promise.all([readFor("display", read), read()]);
+    expect(batches.map(call => call.params[0])).toEqual([group, group.slice(0, 8), group.slice(8, 16), group.slice(16)]);
+    expect(action).toEqual(display);
+  });
+
+  it("bounds explicit action batches too and preserves the minimum slot on every part", async () => {
+    const { chain, batches, keys } = counter();
+    const group = keys.slice(0, 19);
+    const rows = await readFor("action", () => chain.readRawAccounts(group, 123));
+    const config = { commitment: "confirmed", encoding: "base64", minContextSlot: 123 };
+    expect(batches).toStrictEqual([group.slice(0, 8), group.slice(8, 16), group.slice(16)].map(part =>
+      ({ method: "getMultipleAccounts", params: [part, config] })));
+    expect(rows.map(row => row?.lamports ?? null)).toEqual(group.map((_, i) => i === 1 ? null : BigInt(i + 1)));
+  });
+
+  it("uses a data slice only for background balances", async () => {
+    const { chain, batches, keys } = counter();
+    const group = keys.slice(0, 10);
+    const panel = await chain.getBalances(group);
+    const balances = await readFor("action", () => chain.getBalances(group));
+    const config = { commitment: "confirmed", encoding: "base64" };
+    expect(batches.map(call => call.params)).toStrictEqual([
+      [group, { ...config, dataSlice: { offset: 0, length: 0 } }],
+      [group.slice(0, 8), config], [group.slice(8), config],
+    ]);
+    expect(balances).toEqual(panel);
+    expect(balances[1]).toBe(0n);
+  });
+
+  it("never splits or treats a short batch as missing accounts", async () => {
+    const { chain, batches, keys } = counter(true);
+    const answers = await Promise.allSettled(keys.slice(0, 3).map(key => chain.readAccount(key)));
+    expect(answers.map(r => r.status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(batches).toHaveLength(1);
+  });
+
+  it("keeps polls and separately cancellable reads out of an owner's batch", async () => {
+    const { chain, batches, keys } = counter();
+    const request = () => chain.readAccount(keys[0]!);
+    const scoped = () => inTransportScope({ signal: new AbortController().signal, sending() {}, confirmed() {} }, request);
+    await Promise.all([request(), request(), pollRead(request), scoped(), scoped()]);
+    expect(batches).toHaveLength(4);
+  });
+
   it("asks for at most a hundred at a time and keeps the order", async () => {
     const asked: string[][] = [];
     const transport = (async (config: { payload: { id: unknown; method: string; params: unknown[] } }) => {

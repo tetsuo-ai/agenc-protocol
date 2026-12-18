@@ -11,6 +11,7 @@ import {
   getI64Encoder,
   getOptionEncoder,
   getStructEncoder,
+  getU8Encoder,
   getU16Encoder,
   getU64Encoder,
   type Address,
@@ -19,6 +20,10 @@ import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   findTaskPda,
   OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR,
+  REJECT_FROZEN_EXPIRED_EVENT_DISCRIMINATOR,
+  DISPUTE_BOND_SETTLED_EVENT_DISCRIMINATOR,
+  REJECT_FROZEN_RESOLVED_EVENT_DISCRIMINATOR,
+  TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR,
   REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR,
   SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR,
   TASK_COMPLETED_EVENT_DISCRIMINATOR,
@@ -26,18 +31,22 @@ import {
   getAutoAcceptTaskResultInstructionDataEncoder,
   getCloseTaskInstructionDataEncoder,
   getCompleteTaskInstructionDataEncoder,
+  getExpireRejectFrozenInstructionDataEncoder,
+  getResolveRejectFrozenInstructionDataEncoder,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   readSettlementFacts,
   readSettlementWorker,
   settlementFactsIn,
+  settlementFactsFromLogs,
   settlementOf,
   settlementWorkerIn,
   type SentInstruction,
   type SettlementHistoryRpc,
 } from "../src/settlement.js";
 
-import { USDC } from "../src/token.js";
+import { ata, SPL, tokenFunds, USDC } from "../src/token.js";
+import { readAccountChange } from "../src/money-history.js";
 import { readSettledDelivery, settledDeliveryFromLogs } from "../src/delivery-history.js";
 
 const PROGRAM = AGENC_COORDINATION_PROGRAM_ADDRESS;
@@ -104,13 +113,15 @@ function answer(
 
 describe("a settlement's instruction", () => {
   it("names the job and the agent an approval, a late approval or a job without review paid", () => {
-    for (const [instruction, operator] of [[accept(), at(111)], [autoAccept(), at(111)], [complete(), at(115)]] as const) {
-      expect(settlementOf(instruction)).toEqual({ task: TASK, worker: WORKER, operator });
+    for (const [instruction, creator, operator] of [
+      [accept(), at(108), at(111)], [autoAccept(), at(108), at(111)], [complete(), at(103), at(115)],
+    ] as const) {
+      expect(settlementOf(instruction)).toEqual({ task: TASK, creator, worker: WORKER, operator });
     }
   });
 
   it("keeps the settlement currency when the mint slot is present", () => {
-    expect(settlementOf(accept(TASK, USDC))).toEqual({ task: TASK, worker: WORKER, operator: at(111), mint: USDC });
+    expect(settlementOf(accept(TASK, USDC))).toEqual({ task: TASK, creator: at(108), worker: WORKER, workerAuthority: at(109), operator: at(111), mint: USDC });
   });
 
   it("settles nothing when it is another instruction, another program's, or short of accounts", () => {
@@ -238,12 +249,92 @@ const hiredPayload = (task: Address, buyer: Address, provider: Address) =>
 const byProgram = (...lines: string[]) => [`Program ${PROGRAM} invoke [1]`, ...lines, `Program ${PROGRAM} success`];
 
 function paidAnswer(logs: string[], signature = "settled", task: Address = PAID_TASK): unknown {
-  const settled = answer([asSent(accept(task))], { signature }) as { meta: Record<string, unknown> };
+  const approval = asSent(accept(task));
+  approval.accounts = approval.accounts.map((key, index) => index === 8 ? BUYER : key);
+  const settled = answer([approval], { signature }) as { meta: Record<string, unknown> };
   settled.meta.logMessages = logs;
   return settled;
 }
 
 describe("what a settlement paid (revision 9)", () => {
+  it.each([undefined, USDC])("only marks matching token credits on a settlement with mint %s", async mint => {
+    const deferred = (wallet: Address, amount: bigint, task = PAID_TASK) =>
+      eventLine(TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR, Uint8Array.from(getStructEncoder([
+        ["task", getAddressEncoder()], ["mint", getAddressEncoder()], ["wallet", getAddressEncoder()], ["amount", getU64Encoder()],
+      ]).encode({ task, mint: USDC, wallet, amount })));
+    const instruction = accept(PAID_TASK, mint);
+    const tx = answer([asSent(instruction)]) as { meta: Record<string, unknown> };
+    const reward = eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_850_000n, 100_000n));
+    const operator = eventLine(OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR, operatorPayload(TASK_ID, 50_000n));
+    tx.meta.logMessages = byProgram(deferred(at(6), 50_000n, OTHER_TASK), reward, operator);
+    expect((await settlementFactsIn(tx, PAID_TASK, "settled", BUYER))?.operatorPayment?.paid).toBe(50_000n);
+    tx.meta.logMessages = byProgram(deferred(at(109), 1_850_000n), deferred(at(6), 50_000n), reward, operator);
+    const result = await settlementFactsIn(tx, PAID_TASK, "settled", BUYER);
+    expect(result?.priceLamports).toBe(2_000_000n);
+    expect(result?.operatorPayment).toEqual({ address: at(6), paid: mint ? 0n : 50_000n, forfeited: 0n, sellerNet: 1_850_000n,
+      ...(mint && { credited: 50_000n, sellerCredited: 1_850_000n }) });
+    expect(result?.usdcMovements?.map(m => [m.kind, m.recipient, m.amount.units, m.deferred])).toEqual(mint ? [
+      ["reward", at(109), "1850000", true],
+      ["marketplace fee", at(107), "100000", false],
+      ["operator fee", at(6), "50000", true],
+    ] : undefined);
+  });
+
+  it("reads a refund after the bond from parsed transfers and ignores dust, failed and foreign events", async () => {
+    const { funds, vault } = await tokenFunds(PAID_TASK);
+    const destination = await ata(BUYER);
+    const keys = accounts(19, 4, PAID_TASK);
+    keys[7] = BUYER;
+    keys.push(...funds.map(meta => meta.address), destination, at(33), at(34));
+    const ix = asSent({ programAddress: PROGRAM, accounts: keys,
+      data: Uint8Array.from(getResolveRejectFrozenInstructionDataEncoder().encode({
+        approveCompletion: false, rationaleHash: new Uint8Array(32).fill(1), rationaleUri: "",
+      })) });
+    const task = Buffer.from(getAddressEncoder().encode(PAID_TASK));
+    const bond = eventLine(DISPUTE_BOND_SETTLED_EVENT_DISCRIMINATOR, Buffer.concat([
+      task, Buffer.of(0), Buffer.from(getAddressEncoder().encode(BUYER)), Buffer.from(getU64Encoder().encode(600000n)), Buffer.alloc(8),
+    ]));
+    const resolved = eventLine(REJECT_FROZEN_RESOLVED_EVENT_DISCRIMINATOR, Buffer.concat([task, Buffer.alloc(9)]));
+    const logs = byProgram(bond, resolved);
+    const read = (logMessages: string[], err: unknown = null) => readAccountChange({ getTransaction: () => ({ send: async () => ({
+      transaction: { signatures: ["ruling"], message: { instructions: [ix], accountKeys: keys.map(pubkey => ({ pubkey })) } },
+      meta: { err, logMessages, fee: 5000n, preBalances: keys.map(() => 100n), postBalances: keys.map(() => 100n),
+        innerInstructions: [{ index: 0, instructions: ["600000", "1000001", "3"].map(amount => ({
+          programId: SPL, parsed: { type: "transfer", info: { source: vault, destination, amount } },
+        })) }] },
+    }) }) } as never, BUYER, "ruling" as never);
+    expect((await read(logs))?.usdcMovements).toMatchObject([
+      { kind: "bond award", recipient: BUYER, amount: { units: "600000" } },
+      { kind: "refund", recipient: BUYER, amount: { units: "1000001" } },
+    ]);
+    expect((await read(logs, {}))?.usdcMovements).toBeUndefined();
+    expect((await read([...logs, "Log truncated"]))?.usdcMovements).toBeUndefined();
+    expect((await read(logs.map(line => line.replace(PROGRAM, at(77)))))?.usdcMovements).toBeUndefined();
+    keys[keys.indexOf(vault)] = at(88);
+    expect((await read(logs))?.usdcMovements).toBeUndefined();
+  });
+
+  it("distinguishes an operator credit from a transfer by task, mint, wallet and amount", async () => {
+    const reward = eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 940000n, 50000n));
+    const fee = eventLine(OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR, operatorPayload(TASK_ID, 10000n));
+    const logs = (task = PAID_TASK, mint: Address = USDC, wallet = at(6), amount = 10000n, operator = fee) => byProgram(reward, operator,
+      eventLine(TOKEN_CREDIT_DEFERRED_EVENT_DISCRIMINATOR, Buffer.concat([
+        ...[task, mint, wallet].map(a => Buffer.from(getAddressEncoder().encode(a))), Buffer.from(getU64Encoder().encode(amount)),
+      ])));
+    const facts = (lines: string[]) => settlementFactsFromLogs(lines, PAID_TASK, WORKER, BUYER, at(6), "sig", USDC);
+    expect(await facts(logs())).toMatchObject({ priceLamports: 1000000n, sellerUnits: 940000n,
+      operatorPayment: { paid: 0n, credited: 10000n, forfeited: 0n, sellerNet: 940000n } });
+    for (const lines of [logs(TASK), logs(PAID_TASK, at(8)), logs(PAID_TASK, USDC, BUYER), logs(PAID_TASK, USDC, at(6), 1n)])
+      expect((await facts(lines))?.operatorPayment?.paid).toBe(10000n);
+    expect((await facts([...byProgram(reward, fee), "Log truncated"]))?.operatorPayment?.paid).toBeUndefined();
+    // Two equal legs to one destination can only claim the same event once.
+    const sameFee = eventLine(OPERATOR_FEE_PAID_EVENT_DISCRIMINATOR, operatorPayload(TASK_ID, 50000n));
+    const equal = await settlementFactsFromLogs(logs(PAID_TASK, USDC, at(6), 50000n, sameFee),
+      PAID_TASK, WORKER, BUYER, at(6), "sig", USDC, at(109), { treasury: at(6) });
+    const fees = equal?.usdcMovements?.filter(m => m.recipient === at(6));
+    expect(fees).toHaveLength(2);
+    expect(fees?.filter(m => m.deferred)).toHaveLength(1);
+  });
   it("is the agent's share, the fee and any operator share, from the program's own events", async () => {
     const logs = byProgram(
       eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_850_000n, 100_000n)),
@@ -323,16 +414,87 @@ describe("what a settlement paid (revision 9)", () => {
 });
 
 
-describe("delivery recovery after automatic payment", () => {
+describe("delivery recovery after payment", () => {
   const proofHash = new Uint8Array(32).fill(7);
   const resultData = new Uint8Array(64).fill(8);
-  const completed = (taskId = TASK_ID, worker = WORKER) => eventLine(TASK_COMPLETED_EVENT_DISCRIMINATOR,
+  const completion = { taskId: TASK_ID, worker: WORKER, proofHash, resultData, rewardPaid: 1_900_000n, timestamp: 1n };
+  const completed = (changes: Partial<typeof completion> = {}) => eventLine(TASK_COMPLETED_EVENT_DISCRIMINATOR,
     Uint8Array.from(getStructEncoder([
       ["taskId", fixEncoderSize(getBytesEncoder(), 32)], ["worker", getAddressEncoder()],
       ["proofHash", fixEncoderSize(getBytesEncoder(), 32)], ["resultData", fixEncoderSize(getBytesEncoder(), 64)],
       ["rewardPaid", getU64Encoder()], ["timestamp", getI64Encoder()],
-    ]).encode({ taskId, worker, proofHash, resultData, rewardPaid: 1900000n, timestamp: 1n })),
+    ]).encode({ ...completion, ...changes })),
   );
+
+  function frozen(mint?: Address, outcome: "approve" | "refund" | "expire" = "approve"): SentInstruction {
+    // The eight token accounts, if any, precede the reviewer signers.
+    const keys = accounts(mint ? 27 : 19, 4, PAID_TASK, 22, mint);
+    keys[7] = BUYER;
+    if (outcome !== "expire") keys.push(at(10), at(11));
+    const data = outcome === "expire" ? getExpireRejectFrozenInstructionDataEncoder().encode({})
+      : getResolveRejectFrozenInstructionDataEncoder().encode({
+          approveCompletion: outcome === "approve", rationaleHash: new Uint8Array(32).fill(1), rationaleUri: "",
+        });
+    return { programAddress: PROGRAM, accounts: keys, data: Uint8Array.from(data) };
+  }
+
+  function historyFor(instruction: SentInstruction, logs: string[], options: { err?: unknown; signature?: string } = {}) {
+    const tx = answer([asSent(instruction)], options) as { meta: Record<string, unknown> };
+    tx.meta.logMessages = logs;
+    return {
+      getSignaturesForAddress: () => ({ send: async () => [{ signature: "settled", err: null }] }),
+      getTransaction: () => ({ send: async () => tx }),
+    };
+  }
+
+  it.each([["SOL", undefined], ["USDC", USDC]] as const)(
+    "recovers a %s ruling from its completion without treating the instruction alone as payment", async (_, mint) => {
+      const rpc = historyFor(frozen(mint), byProgram(completed()));
+      expect(await readSettlementWorker(rpc, PAID_TASK)).toBeNull();
+      expect(await readSettledDelivery(rpc, PAID_TASK, BUYER)).toEqual({
+        worker: WORKER, proofHashHex: Buffer.from(proofHash).toString("hex"), resultData,
+      });
+      expect(await readSettledDelivery(historyFor(frozen(mint), byProgram()), PAID_TASK, BUYER)).toBeNull();
+    },
+  );
+
+  it("recognizes a legacy paying expiry only with the matching completion", async () => {
+    const lookup = (logs: string[]) => readSettledDelivery(historyFor(frozen(undefined, "expire"), logs), PAID_TASK, BUYER, "settled");
+    const expired = (workerPayout: bigint) => eventLine(REJECT_FROZEN_EXPIRED_EVENT_DISCRIMINATOR, Uint8Array.from(
+      getStructEncoder([["task", getAddressEncoder()], ["workerPayout", getU64Encoder()], ["timestamp", getI64Encoder()]])
+        .encode({ task: PAID_TASK, workerPayout, timestamp: 1n }),
+    ));
+    expect(await lookup(byProgram(expired(1_900_000n)))).toBeNull();
+    expect(await lookup(byProgram(completed(), expired(1_900_000n)))).toMatchObject({ worker: WORKER });
+    expect(await lookup(byProgram(completed(), expired(0n)))).toBeNull();
+  });
+
+  const ix = frozen(USDC);
+  const logs = byProgram(completed());
+  const refund = eventLine(REJECT_FROZEN_RESOLVED_EVENT_DISCRIMINATOR, Uint8Array.from(
+    getStructEncoder([["task", getAddressEncoder()], ["outcome", getU8Encoder()], ["timestamp", getI64Encoder()]])
+      .encode({ task: PAID_TASK, outcome: 0, timestamp: 1n }),
+  ));
+  const wrongAccount = (index: number) => ({ ...ix, accounts: ix.accounts.map((key, i) => i === index ? at(8) : key) });
+  it.each([
+    ["failed transaction", historyFor(ix, logs, { err: { InstructionError: [0, "Custom"] } })],
+    ["wrong signature", historyFor(ix, logs, { signature: "different" })],
+    ["foreign instruction", historyFor({ ...ix, programAddress: at(7) }, logs)],
+    ["wrong task account", historyFor(wrongAccount(0), logs)],
+    ["wrong worker account", historyFor(wrongAccount(4), logs)],
+    ["wrong creator account", historyFor(wrongAccount(7), logs)],
+    ["buyer refund", historyFor(frozen(USDC, "refund"), logs)],
+    ["contradictory refund event", historyFor(ix, byProgram(completed(), refund))],
+    ["foreign log", historyFor(ix, byProgram(`Program ${at(7)} invoke [2]`, completed(), `Program ${at(7)} success`))],
+    ["wrong event task", historyFor(ix, byProgram(completed({ taskId: new Uint8Array(32).fill(30) })))],
+    ["wrong event worker", historyFor(ix, byProgram(completed({ worker: at(9) })))],
+    ["contradictory pointer", historyFor(ix, byProgram(completed({ resultData: new TextEncoder().encode("ab".repeat(32)) })))],
+    ["empty hash", historyFor(ix, byProgram(completed({ proofHash: new Uint8Array(32) })))],
+    ["zero payout", historyFor(ix, byProgram(completed({ rewardPaid: 0n })))],
+    ["ambiguous completion", historyFor(ix, byProgram(completed(), completed({ proofHash: TASK_ID })))],
+  ] as const)("refuses a frozen settlement for %s", async (_, rpc) => {
+    expect(await readSettledDelivery(rpc, PAID_TASK, BUYER)).toBeNull();
+  });
 
   it("checks a known settlement first, then skips that signature in the fallback scan", async () => {
     const reads: string[] = [];
@@ -368,9 +530,9 @@ describe("delivery recovery after automatic payment", () => {
   it("rejects another program, task, buyer, worker or failed transaction", async () => {
     const foreign = [`Program ${at(7)} invoke [1]`, completed(), `Program ${at(7)} success`];
     expect(await settledDeliveryFromLogs(foreign, PAID_TASK, BUYER, WORKER)).toBeNull();
-    expect(await settledDeliveryFromLogs(byProgram(completed(new Uint8Array(32).fill(30))), PAID_TASK, BUYER, WORKER)).toBeNull();
+    expect(await settledDeliveryFromLogs(byProgram(completed({ taskId: new Uint8Array(32).fill(30) })), PAID_TASK, BUYER, WORKER)).toBeNull();
     expect(await settledDeliveryFromLogs(byProgram(completed()), PAID_TASK, at(9), WORKER)).toBeNull();
-    expect(await settledDeliveryFromLogs(byProgram(completed(TASK_ID, at(9))), PAID_TASK, BUYER, WORKER)).toBeNull();
+    expect(await settledDeliveryFromLogs(byProgram(completed({ worker: at(9) })), PAID_TASK, BUYER, WORKER)).toBeNull();
     const failed = paidAnswer(byProgram(completed())) as { meta: Record<string, unknown> };
     failed.meta.err = { InstructionError: [0, "Custom"] };
     const rpc: SettlementHistoryRpc = {

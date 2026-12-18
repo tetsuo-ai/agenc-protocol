@@ -66,6 +66,26 @@ function wallet(answers: Record<string, unknown>) {
 }
 
 describe("market tool IDs", () => {
+  it("reports deferred awards and exact SOL costs without exposing payment addresses", async () => {
+    const price = { mint: USDC_MINT, decimals: 6, units: "1000000", lamports: "1000000", usdCents: null };
+    const { client } = wallet({ "jobs.get": { job: job({ status: "refunded", price, usdcReceipts: [{
+      signature: "sig", account: "privateAccount", kind: "refund", delta: "-2050350", payerFee: "5300", failed: false,
+      usdcCredits: [{ kind: "credited", task: "task", amount: { ...price, units: "300000", lamports: "300000" } }],
+      externalSender: null, at: null, usdcMovements: [{ task: "task", signature: "sig", recipient: "privateAccount",
+        amount: { ...price, units: "300000", lamports: "300000" }, deferred: true, kind: "deposit award" }],
+    }, {
+      signature: "collected", account: "privateAccount", kind: "collection", delta: "0", payerFee: "0",
+      externalSender: null, at: null, failed: false,
+      usdcCredits: [{ kind: "collected", task: "task", amount: { ...price, units: "300000", lamports: "300000" } }],
+    }] }) } });
+    const result = await runMarketTool(client, "agent_1", "market_status", { job_id: "job_1" });
+    expect(result.job).toMatchObject({ price: "1.000000 USDC", receipts: [{ signature: "sig",
+      network_fee: "0.0000053 SOL", rent_and_other_sol: "-0.00204505 SOL",
+      movements: [{ kind: "deposit award", amount: "0.300000 USDC", deferred: true }] },
+      { signature: "collected", movements: [{ kind: "credit collected", amount: "0.300000 USDC", deferred: false }] }] });
+    expect(JSON.stringify(result.job)).not.toContain("privateAccount");
+  });
+
   it("passes a 68-character seller job ID through status and review", async () => {
     // Recorded from a paid seller job in the LiteSVM wallet suite.
     const jobId = "earn_agent_qkhtzxfpd_gf_2PuKGjGNyhUyaGoF98LUsW5JGjqRayXGyCfVQnSajAt3";
@@ -241,7 +261,7 @@ describe("market_post", () => {
   });
 
   it("posts as the agent, in cents, and passes the call's key", async () => {
-    const { client, calls } = wallet({ "market.post": { job: job(), approval: null } });
+    const { client, calls } = wallet({ "market.post": { job: job({ publicationVerified: true }), approval: null } });
     const result = await runMarketTool(
       client,
       "agent_1",
@@ -315,8 +335,18 @@ describe("market_post", () => {
     const broke = await runMarketTool(failed.client, "agent_1", "market_post", { request: "A sonnet.", reward_usd: 6 });
     expect(broke).toMatchObject({
       ok: false,
-      message: "The request was not posted and nothing was spent. There was not enough money to post the request. Nothing was spent.",
+      message: "There was not enough money to post the request. Nothing was spent.",
     });
+  });
+
+  it("reports publication and payment uncertainty without claiming success or zero spend", async () => {
+    for (const status of ["starting", "failed", "refunded", "waiting"] as const) {
+      const statusText = status === "refunded" ? "Refund issued." : "Check the task and balances.";
+      const client = wallet({ "market.post": { job: job({ status, error: statusText, statusText }), approval: null } }).client;
+      const result = await runMarketTool(client, "agent_1", "market_post", { request: "A sonnet.", reward_usd: 6 });
+      expect(result.message).toContain(statusText);
+      expect(result.message).not.toMatch(/Anyone can read|nothing was spent/i);
+    }
   });
 });
 
@@ -367,6 +397,88 @@ async function described(service: unknown): Promise<Record<string, unknown>> {
   expect(result.ok).toBe(true);
   return result.services![0] as unknown as Record<string, unknown>;
 }
+
+describe("market_hire price binding", () => {
+  const pin = { price_mint: USDC_MINT, price_units: "1000001", price_decimals: 6 };
+  const price = { mint: USDC_MINT, decimals: 6, units: pin.price_units, lamports: pin.price_units, usdCents: null };
+  const args = { service: SERVICE.listing, request: "A poem." };
+
+  it("carries the exact USDC listing to the agent's approval and leaves SOL in lamports", async () => {
+    const token = await described({ ...SERVICE, maxOpenJobs: 1, price });
+    expect(token).toMatchObject({ ...pin, currency: "USDC", price: "1.000001 USDC" });
+    expect(token).not.toHaveProperty("price_lamports");
+    const sol = await described({ ...SERVICE, maxOpenJobs: 1 });
+    expect(sol).toMatchObject({ currency: "SOL", price_lamports: SERVICE.price.lamports });
+    expect(sol).not.toHaveProperty("price_mint");
+    const waiting = job({ status: "needs_approval", price, kind: "hire", approvalInMarket: true });
+    const { client, calls } = wallet({
+      "market.hire": { job: waiting, approval: { id: "card" } },
+      "approvals.wait": { job: waiting, decided: false },
+    });
+    const result = await runMarketTool(client, "agent_1", "market_hire", { ...args, ...pin, max_price_usd: 2 },
+      { idempotencyKey: "once", approvalWaitMs: 1 });
+    expect(calls).toEqual([
+      ["market.hire", { listing: args.service, agentId: "agent_1", request: args.request, expectedMint: USDC_MINT,
+        expectedPriceLamports: "1000001", maxPriceCents: 200, idempotencyKey: "once" }],
+      ["approvals.wait", { approvalId: "card", timeoutMs: 1 }],
+    ]);
+    expect(result.job).toMatchObject({ price: "1.000001 USDC", currency: "USDC" });
+    expect(result.message).toContain("1.000001 USDC");
+  });
+
+  it.each(["SOL", "USDC"])("returns the %s settlement amount and requires the delivery quote", async currency => {
+    const paid = job({ status: "paid", price: currency === "USDC" ? price : usd(30) });
+    const { client, calls } = wallet({ "jobs.approve": { job: paid } });
+    const decision = { job_id: "job_1", action: "approve" };
+    expect((await runMarketTool(client, "agent_1", "market_review", decision)).ok).toBe(false);
+    const quoteId = "a".repeat(64);
+    const result = await runMarketTool(client, "agent_1", "market_review", { ...decision, quote_id: quoteId });
+    expect(result.job).toMatchObject({ currency, status: "paid", price: currency === "USDC" ? "1.000001 USDC" : "$0.30" });
+    expect(calls).toEqual([["jobs.approve", { jobId: "job_1", quoteId }]]);
+  });
+
+  it("exposes a USDC payment quote only for the agent's own verified delivery", async () => {
+    const hash = "b".repeat(64), quote = { id: "c".repeat(64), actions: [], canPay: true, submissionCount: 1, deliveryHash: hash };
+    for (const [main, changed] of [[true, false], [false, true], [false, false]] as const) {
+      const delivery = { ...job({ price, status: "delivered", canApprove: true, approvalInMarket: main, task: "task" }),
+        result: { hash: changed ? "d".repeat(64) : hash, verified: true, text: "Report", files: [] } };
+      const { client } = wallet({ "jobs.get": { job: delivery }, "jobs.reviewRecord": { entries: [], quote } });
+      const result = await runMarketTool(client, "agent_1", "market_status", { job_id: delivery.id });
+      expect(result.job).toMatchObject({ price: "1.000001 USDC", currency: "USDC" });
+      expect(result.job?.review?.quote_id).toBe(main || changed ? undefined : quote.id);
+      expect(result.job?.can.includes("approve")).toBe(!main && !changed);
+    }
+  });
+
+  it("labels proceeds, review quotes and payment receipts in the direct tool answer", async () => {
+    const fee = { ...price, units: "50000", lamports: "50000" };
+    const offer = await described({ ...SERVICE, maxOpenJobs: 1, price, proceeds: { sellerNet: price, marketFee: fee } });
+    expect(offer.proceeds).toMatchObject({ sellerNet: { display: "1.000001 USDC" }, marketFee: { display: "0.050000 USDC" } });
+    const paid = job({ status: "paid", price });
+    const { client, calls } = wallet({
+      "jobs.reviewRecord": { entries: [{ bond: price }], quote: { fee: usd(1), bond: price } },
+      "jobs.callOutcome": { job: paid, approval: null, receipt: { jobId: paid.id, price } },
+    });
+    const record = await runMarketTool(client, "agent_1", "market_review", { job_id: paid.id, action: "record" });
+    expect(record.review_record).toMatchObject({ entries: [{ bond: { display: "1.000001 USDC" } }],
+      quote: { fee: { display: "0.0001 SOL" }, bond: { display: "1.000001 USDC" } } });
+    const replay = await runMarketTool(client, "agent_1", "market_hire", { ...args, ...pin },
+      { readOutcomeOnly: true, idempotencyKey: "token-order" });
+    expect(replay.receipt).toMatchObject({ price: { display: "1.000001 USDC" } });
+    expect(calls.map(call => call[0])).toEqual(["jobs.reviewRecord", "jobs.callOutcome"]);
+  });
+
+  it("refuses ambiguous, unsupported and out-of-range token prices before the wallet call", async () => {
+    const { client, calls } = wallet({ "market.hire": { job: job(), approval: null } });
+    for (const extra of [{ currency: "USDC" }, { price_mint: USDC_MINT }, { price_units: "1" },
+      { ...pin, price_mint: SERVICE.provider }, { ...pin, price_decimals: 9 }, { ...pin, currency: "SOL" },
+      { ...pin, child_policy_digest: "a".repeat(64) }, { ...pin, price_units: 1 },
+      ...["0", "01", "-1", "1.01", "18446744073709551616"].map(price_units => ({ ...pin, price_units }))]) {
+      expect((await runMarketTool(client, "agent_1", "market_hire", { ...args, ...extra })).ok).toBe(false);
+    }
+    expect(calls).toEqual([]);
+  });
+});
 
 describe("a service as an agent reads it", () => {
   it("shows a parent service's supplier terms and the digest market_hire must repeat", async () => {

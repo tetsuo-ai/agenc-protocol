@@ -23,7 +23,7 @@ export function exactAmount(amount: Money): string {
   const places = token ? 6 : 9;
   const raw = amount.units ?? amount.lamports;
   const digits = raw.replace(/^-/, "").padStart(places + 1, "0");
-  const fraction = trimTrailingZeros(digits.slice(-places));
+  const fraction = token ? digits.slice(-places) : trimTrailingZeros(digits.slice(-places));
   return (raw.startsWith("-") ? "-" : "") + digits.slice(0, -places) +
     (fraction ? "." + fraction : "") + (token ? " USDC" : " SOL");
 }
@@ -67,6 +67,16 @@ export function formatSol(lamports: string | bigint): string {
   const digits = trimTrailingZeros(fraction.toString().padStart(6, "0"));
   const body = digits.length > 0 ? `${carriedWhole}.${digits}` : `${carriedWhole}`;
   return `${negative ? "-" : ""}${body} SOL`;
+}
+
+/** Keep exact quote fields for clients and label each amount for agents. */
+export function toolAmounts<T>(value: T): T {
+  if (value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(toolAmounts) as T;
+  const amount = value as Partial<Money>;
+  if (typeof amount.lamports === "string" && "usdCents" in amount)
+    return { ...value, display: exactAmount(amount as Money) };
+  return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, toolAmounts(part)])) as T;
 }
 
 /** Dollars when a price is known, SOL otherwise. */

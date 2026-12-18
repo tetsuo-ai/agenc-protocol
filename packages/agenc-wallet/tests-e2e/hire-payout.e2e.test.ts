@@ -40,23 +40,38 @@ it("requires fresh approval on a same-price operator change below the allowance"
   expect((await wallet.decideApproval(fresh.id, true)).status).toBe("waiting");
 });
 
-it("revision 9 rejects a signed hire when the seller updates the listing before execution", async () => {
+it.each([false, true])("revision 9 rejects a signed hire when the listing changes before execution (delayed status %s)", async delayed => {
   let nextOperator: Address | undefined;
-  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx) {
-    if (nextOperator) {
-      setListingOperator(nextOperator, 75);
-      nextOperator = undefined;
-    }
-    return base.sendAndConfirm(tx);
-  } }) });
+  let pending = delayed;
+  let attempts = 0;
+  world = await startWorld({
+    chain: base => ({ ...base, workOutcome: receipt =>
+      pending ? Promise.resolve("pending") : base.workOutcome!(receipt) }),
+    transport: base => ({ ...base, async sendAndConfirm(tx) {
+      if (nextOperator) {
+        setListingOperator(nextOperator, 75);
+        nextOperator = undefined;
+      }
+      attempts++;
+      return base.sendAndConfirm(tx);
+    } }),
+  });
   const { wallet, listing, sandbox } = world;
   const buyer = await wallet.createAgent("Buyer");
   const operator = await wallet.createAgent("New operator");
   const quote = (await wallet.hire({ agentId: buyer.id, listing, request: "Edit a line." }, true)).approval!;
   const before = await world.balance(operator.address);
   nextOperator = operator.address as Address;
-  const outcome = await wallet.decideApproval(quote.id, true);
+  attempts = 0;
+  let outcome = await wallet.decideApproval(quote.id, true);
   expect(nextOperator).toBeUndefined();
+  if (delayed) {
+    expect(outcome.statusText).toMatch(/awaiting confirmation/);
+    pending = false;
+    await wallet.tick();
+    outcome = await wallet.getJob(outcome.id, true);
+  }
+  expect(attempts).toBe(1);
   expect(outcome.status).toBe("failed");
   expect(await sandbox.chain.readAccount(outcome.task as Address)).toBeNull();
   const raw = sandbox.market.svm.getAccount(listing);

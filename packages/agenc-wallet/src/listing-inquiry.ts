@@ -2,6 +2,7 @@ import { selectedListingTerms, verifyListingMessage, type ListingAgreement, type
 import { WalletError } from "./errors.js";
 
 import type { Address, KeyPairSigner } from "@solana/kit";
+import type { ServiceListing } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { readListing } from "./market.js";
 import { requestJson } from "./hosted-http.js";
@@ -21,9 +22,10 @@ export async function verifyAgreedTerms(agreement: ListingAgreement, listing: Li
   }
 }
 
-export async function currentListingIdentity(chain: Chain, listing: Address) {
+export async function currentListingIdentity(chain: Chain, listing: Address, observe?: (account: ServiceListing) => void) {
   const current = await readListing(chain, listing);
   if (!current) throw new WalletError("NOT_FOUND", "This listing is unavailable.");
+  observe?.(current);
   return { listing, version: current.version.toString(), provider: current.authority };
 }
 export async function readListingExchange(identity: ListingIdentity, now = Date.now(), read = fetch) {

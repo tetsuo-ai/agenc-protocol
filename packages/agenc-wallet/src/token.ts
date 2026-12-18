@@ -125,7 +125,7 @@ export function paymentAccounts(
 }
 
 /** Owner transfers need no marketplace listing or minimum reward. */
-export async function usdcTransferAccounts(chain: Chain, to: Address, accounts: ReturnType<typeof paymentAccounts>) {
+export async function usdcTransferAccounts(chain: Chain, to: Address, accounts: Pick<ReturnType<typeof paymentAccounts>, "mint" | "recipient" | "recipientAta">) {
   const { mint, recipient, recipientAta } = accounts;
   if (isOffCurveAddress(to) || (recipient && (recipient.owner !== SYSTEM_PROGRAM_ADDRESS ||
       recipient.executable || recipient.data.length !== 0)))
@@ -139,19 +139,23 @@ export async function usdcTransferAccounts(chain: Chain, to: Address, accounts: 
   return { createRecipientAccount: true, rent: await ataRent(chain, await ata(to), recipientAta) };
 }
 
+export function createUsdcAccount(feePayer: TransactionSigner, to: Address, destination: Address): Instruction {
+  const payer = { address: feePayer.address, role: AccountRole.WRITABLE_SIGNER, signer: feePayer } as const;
+  return {
+    programAddress: ASSOCIATED,
+    accounts: [payer, write(destination), read(to), read(USDC), read(SYSTEM_PROGRAM_ADDRESS), read(SPL)],
+    data: Uint8Array.of(1), // CreateIdempotent
+  };
+}
+
 /** Build the same instructions for the fee simulation and the approved dispatch. */
 export async function usdcTransferInstructions(from: TransactionSigner, to: Address, units: bigint, create: boolean, feePayer: TransactionSigner) {
   if (units <= 0n || units > 0xffff_ffff_ffff_ffffn)
     throw new WalletError("BAD_REQUEST", "That USDC amount cannot be sent.");
   const [source, destination] = await Promise.all([ata(from.address), ata(to)]);
   const instructions: Instruction[] = [];
-  const payer = { address: feePayer.address, role: AccountRole.WRITABLE_SIGNER, signer: feePayer } as const;
   const authority = { address: from.address, role: AccountRole.READONLY_SIGNER, signer: from } as const;
-  if (create) instructions.push({
-    programAddress: ASSOCIATED,
-    accounts: [payer, write(destination), read(to), read(USDC), read(SYSTEM_PROGRAM_ADDRESS), read(SPL)],
-    data: Uint8Array.of(1), // CreateIdempotent
-  });
+  if (create) instructions.push(createUsdcAccount(feePayer, to, destination));
   const data = Buffer.alloc(10);
   data[0] = 12; // TransferChecked
   data.writeBigUInt64LE(units, 1);
@@ -199,7 +203,13 @@ export function rentReader(chain: Chain): facade.ReadAccountSnapshot {
   return async key => allocationAccount(chain, key, await chain.readRawAccount(key));
 }
 
+export function usdcText(units: bigint): string {
+  return `${units / 1_000_000n}.${String(units % 1_000_000n).padStart(6, "0")} USDC`;
+}
+
 export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond", payer?: string) {
+  if (purpose === "bond" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
+    `The bond needs ${usdcText(due)}. Add ${usdcText(due - balance)} to the worker. Fees and rent use SOL.`);
   if (purpose === "reward" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
     `Not enough USDC for the reward. Add ${money(due - balance, USDC).display}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
   if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
@@ -254,7 +264,7 @@ export async function outstandingCredit(chain: Pick<Chain, "readRawAccount">, ta
   return (await pendingCredit(chain, task, recipient))?.amount ?? 0n;
 }
 
-function ledgerValues(raw: RawAccount | null, task: Address, creator?: Address) {
+export function ledgerValues(raw: RawAccount | null, task: Address, creator?: Address) {
   if (!raw || raw.owner !== programAddress || raw.executable) throw unavailable();
   try {
     const terms = decodeBoundTokenLedger(raw.data, bytes(task), bytes(USDC), creator && bytes(creator));

@@ -102,6 +102,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
       since: facts.since,
       jobsDone: provider.jobs,
       paid: money(provider.paidLamports, rate),
+      ...(provider.paidUsdcUnits && { paidUsdc: money(provider.paidUsdcUnits, null, USDC_MINT) }),
       buyers: provider.buyers,
       turnedDown: facts.turnedDown,
       disputesLost: facts.disputesLost,
@@ -139,6 +140,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
     ratingCount: listing.ratings,
     jobsDone: listing.jobs,
     paid: money(listing.paidLamports, rate),
+    ...(listing.paidUsdcUnits && { paidUsdc: money(listing.paidUsdcUnits, null, USDC_MINT) }),
     buyers: listing.buyers,
     record: record !== null ? "ready" : (context.known.reading || row.recordPending) ? "loading" : "unavailable",
     provider: row.providerAgent,
@@ -270,8 +272,8 @@ export class ServiceDiscovery {
     if (row.details !== "ready") row.summary = null;
     const result = serviceView(row, { rate, feeBps, known: { reading: false, record: null }, byProvider: new Map() }, this.source.publicNetwork);
     if (!verified) return result;
-    const { rating, ratingCount, jobsDone, paid, buyers, offeredBy, record } = verified.view;
-    return { ...result, rating, ratingCount, jobsDone, paid, buyers, offeredBy, record };
+    const { rating, ratingCount, jobsDone, paid, paidUsdc, buyers, offeredBy, record } = verified.view;
+    return { ...result, rating, ratingCount, jobsDone, paid, ...(paidUsdc && { paidUsdc }), buyers, offeredBy, record };
   }
 
   currentCatalogRow(terms: ListingTerms) {
