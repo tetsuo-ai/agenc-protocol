@@ -1,7 +1,7 @@
 // How the wallet talks to a Solana endpoint that turns away anyone who asks
 // too fast: it keeps to the endpoint's pace, and after a "too many requests"
 // pauses every call before anything is asked again (0.1.20).
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   appendTransactionMessageInstruction,
   createTransactionMessage,
@@ -21,6 +21,7 @@ import {
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, isNetworkTrouble, limitedTransport, pollRead, readFor, UnsentSends } from "../src/chain.js";
 import { inTransportScope } from "../src/transport-scope.js";
+import { approvedSend } from "../src/approved-send.js";
 import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
@@ -630,6 +631,106 @@ describe("reading many accounts", () => {
       lamports: 7n,
       executable: false,
     });
+  });
+});
+
+// On 0.1.34 (2026-12-18) 265 of a wallet's 651 requests in ten minutes read the clock, each one by itself.
+describe("the chain's clock", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** A connection whose clock answers when the test says so. */
+  function clock() {
+    const asked: ((answer: number | Error) => void)[] = [];
+    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid",
+      limit: new RpcLimit({ ratePerSecond: Infinity, burst: 1, now: () => 0 }),
+      transport: ({ payload }) => new Promise((resolve, reject) => {
+        asked.push(answer => {
+          if (answer instanceof Error) return reject(answer);
+          const data = Buffer.alloc(40);
+          data.writeBigInt64LE(BigInt(answer), 32);
+          resolve({ jsonrpc: "2.0", id: (payload as { id: string }).id, result: { context: { slot: 1 }, value: {
+            owner: "Sysvar1111111111111111111111111111111111111", executable: false, lamports: 1, data: [data.toString("base64"), "base64"],
+          } } } as never);
+        });
+      }) });
+    /** The requests sent so far, once everything asked for has gone out. */
+    const sent = async () => { await new Promise(resolve => setTimeout(resolve, 5)); return asked.length; };
+    const read = async (answer: number, options?: { fresh: boolean }) => {
+      const before = asked.length;
+      const seconds = chain.clusterTime(options);
+      if (await sent() > before) asked.at(-1)!(answer);
+      return seconds;
+    };
+    return { chain, asked, sent, read };
+  }
+
+  it("is read once for everyone who asks before the answer", async () => {
+    const { chain, asked, sent } = clock();
+    const first = chain.clusterTime();
+    expect(await sent()).toBe(1);
+    const second = chain.clusterTime();
+    expect(await sent()).toBe(1);
+    asked[0]!(1_000);
+    expect(await Promise.all([first, second])).toEqual([1_000, 1_000]);
+  });
+
+  it("is kept for under two seconds, as it was read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 50_000 });
+    const { asked, read } = clock();
+    expect(await read(1_000)).toBe(1_000);
+    vi.setSystemTime(51_999);
+    expect(await read(1_002)).toBe(1_000);
+    expect(asked).toHaveLength(1);
+    vi.setSystemTime(52_000);
+    expect(await read(1_002)).toBe(1_002);
+    // This computer's clock was set back: how old the answer is cannot be told.
+    vi.setSystemTime(51_000);
+    expect(await read(1_003)).toBe(1_003);
+    expect(asked).toHaveLength(3);
+  });
+
+  it("is read again for whoever needs it now, and that answer serves the others", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 50_000 });
+    const { chain, asked, sent, read } = clock();
+    expect(await read(1_000)).toBe(1_000);
+    expect(await read(1_001, { fresh: true })).toBe(1_001);
+    expect(await read(1_002)).toBe(1_001);
+    const waiting = chain.clusterTime({ fresh: true });
+    expect(await sent()).toBe(3);
+    const fresh = chain.clusterTime({ fresh: true });
+    expect(await sent()).toBe(4);
+    // The older request answers last.
+    asked[3]!(1_003);
+    asked[2]!(1_002);
+    expect(await Promise.all([waiting, fresh])).toEqual([1_002, 1_003]);
+    expect(await read(1_004)).toBe(1_003);
+  });
+
+  it("is never kept from a failed read", async () => {
+    const { chain, asked, sent, read } = clock();
+    const failed = Promise.allSettled([chain.clusterTime(), chain.clusterTime()]);
+    expect(await sent()).toBe(1);
+    asked[0]!(new Error("offline"));
+    expect((await failed).map(result => result.status)).toEqual(["rejected", "rejected"]);
+    expect(await read(1_000)).toBe(1_000);
+    expect(asked).toHaveLength(2);
+  });
+
+  it("is not awaited with a check that waits or gives up on its own terms", async () => {
+    const { chain, asked, sent } = clock();
+    const read = () => chain.clusterTime();
+    const stop = new AbortController();
+    const scoped = () => inTransportScope({ signal: stop.signal, sending() {}, confirmed() {} }, read);
+    const all = [read(), pollRead(read), readFor("display", read), scoped(), approvedSend(read)];
+    expect(await sent()).toBe(5);
+    const later = [read(), pollRead(read), readFor("display", read), scoped()];
+    expect(await sent()).toBe(5);
+    stop.abort();
+    for (const answer of asked) answer(1_000);
+    const results = await Promise.allSettled([...all, ...later]);
+    expect(results.map(result => result.status === "fulfilled")).toEqual([true, true, true, false, true, true, true, true, false]);
+    // A check that was told to stop does not go on with a kept clock.
+    await expect(scoped()).rejects.toThrow();
   });
 });
 

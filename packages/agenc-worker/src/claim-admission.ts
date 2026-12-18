@@ -16,9 +16,10 @@ import { enrollClaimBudget } from "./revision-budget.js";
 import { monotonicMs } from "./boot-clock.js";
 export { monotonicMs };
 
-export async function chainDeadline(clock:()=>Promise<number>,timeoutMs:number,...expiries:bigint[]):Promise<number> {
+export async function chainDeadline(clock:(options?:{fresh?:boolean})=>Promise<number>,timeoutMs:number,...expiries:bigint[]):Promise<number> {
   const start = monotonicMs();
-  return deadlineFromChain(start,await clock(),timeoutMs,...expiries);
+  // The end is counted from this moment, so an older clock would put it past the chain's.
+  return deadlineFromChain(start,await clock({fresh:true}),timeoutMs,...expiries);
 }
 
 export function deadlineFromChain(start:number,chainNow:number,timeoutMs:number,...expiries:bigint[]):number {

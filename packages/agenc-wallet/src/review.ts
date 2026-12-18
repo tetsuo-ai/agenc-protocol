@@ -165,7 +165,7 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   }
   const actions: ReviewAction[] = [];
   const pending = buying && held && !held.isCompleted && held.task === task && held.worker === provider && account.status === TaskStatus.PendingValidation && submission.account.status === SubmissionStatus.Submitted;
-  const now = pending ? await chain.clusterTime() : null;
+  const now = pending ? await chain.clusterTime({ fresh: true }) : null;
   const reviewOpen = now !== null && now <= Number(submission.account.reviewDeadlineAt);
   const mint = account.rewardMint.__option === "Some" ? account.rewardMint.value : undefined;
   const supported = !mint || mint === USDC;

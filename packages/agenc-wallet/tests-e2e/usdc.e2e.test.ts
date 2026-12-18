@@ -3742,7 +3742,8 @@ it("bounds RPC for a cold restart, nine steady minutes and two USDC owner decisi
     expect(await balance(who)).toBe(300_000n);
     expect(rpc.sends).toHaveLength(2);
     expect(repeat.calls).toBeLessThanOrEqual(8);
-    expect(repeat.clocks).toBe(1);
+    // The first look's clock sample can still serve the second.
+    expect(repeat.clocks).toBeLessThanOrEqual(1);
     expect(repeat.reserve).toBe(0);
     expect(startup.calls).toBeLessThanOrEqual(60);
     expect(startup.reserve).toBeLessThanOrEqual(12);

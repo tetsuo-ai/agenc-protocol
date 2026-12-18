@@ -146,7 +146,7 @@ export async function parentClaim(
     readProgramAccount(chain, hirePda, getHireRecordDiscriminatorBytes(), (b) =>
       getHireRecordDecoder().decode(b),
     ),
-    chain.clusterTime(),
+    chain.clusterTime({ fresh: true }),
   ]);
   if (!account || account.status !== TaskStatus.InProgress || !hire || hire.task !== task)
     refuseChild("The parent needs a live service claim.");
@@ -972,7 +972,7 @@ export class ChildHires {
       if (!sameGrant(r.grant, grant) || !r.delivered || r.delivered.receipt !== receipt)
         refuseChild("The room did not import this verified delivery.");
       await parentClaim(this.p.chain, this.p.services, grant, r.view.payer);
-      if (!r.view.importReceipt && (await this.p.chain.clusterTime()) >= r.view.cutoff)
+      if (!r.view.importReceipt && (await this.p.chain.clusterTime({ fresh: true })) >= r.view.cutoff)
         refuseChild("The supplier return cutoff has passed.");
       await this.#currentSubmission(r, { deliveryHash: r.delivered.hash, round: r.delivered.round });
       this.p.store.update((state) => {

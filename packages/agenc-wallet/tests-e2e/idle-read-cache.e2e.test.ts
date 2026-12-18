@@ -98,7 +98,8 @@ it("slows the check of an open job while nothing changes, and is quick again whe
   world!.wallet = await world!.reopen({ now: () => Date.now() });
   world!.wallet.start();
   const step = async () => { await vi.advanceTimersByTimeAsync(5_000); await new Promise<void>(resolve => realTimeout(resolve, 3)); };
-  const taskReads = () => connection.calls.filter(call => call.method === "readRawAccount").length;
+  // An open job is one account, read by itself. A taken one is read with its worker's accounts in one request.
+  const taskReads = () => connection.calls.filter(call => /^readRawAccounts?$/.test(call.method)).length;
   for (let i = 0; i < 12; i++) await step(); // a minute
   const before = taskReads();
   for (let i = 0; i < 24; i++) await step(); // two more minutes with nothing changed

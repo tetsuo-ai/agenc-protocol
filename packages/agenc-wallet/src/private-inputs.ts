@@ -16,7 +16,7 @@ const fail = (): never => { throw new Error("The private job exchange could not 
 export async function confirmedParties(chain: Chain, task: Address, worker: Address, room: string): Promise<Parties> {
   const [claim] = await findClaimPda({ task, bidder: worker });
   const [job, agent, held, now] = await Promise.all([readTask(chain, task), readAgent(chain, worker),
-    readProgramAccount(chain, claim, getTaskClaimDiscriminatorBytes(), bytes => getTaskClaimDecoder().decode(bytes)), chain.clusterTime()]);
+    readProgramAccount(chain, claim, getTaskClaimDiscriminatorBytes(), bytes => getTaskClaimDecoder().decode(bytes)), chain.clusterTime({ fresh: true })]);
   if (!job || !agent || !held || held.task !== task || held.worker !== worker || held.isCompleted ||
       ![TaskStatus.InProgress, TaskStatus.PendingValidation].includes(job.status) ||
       (job.status === TaskStatus.InProgress && (now === null || [held.expiresAt, job.deadline].some(end => end > 0n && BigInt(now) >= end)))) return fail();

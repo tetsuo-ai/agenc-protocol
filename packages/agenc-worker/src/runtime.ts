@@ -290,9 +290,9 @@ export type WorkerContext = {
   /**
    * The cluster's clock, unix seconds. Optional: without it the worker reads
    * the Clock sysvar through `readAccount`, and failing that uses this
-   * computer's clock.
+   * computer's clock. The answer may be a moment old unless `fresh` is asked.
    */
-  clusterTime?: () => Promise<number>;
+  clusterTime?: (options?: { fresh?: boolean }) => Promise<number>;
   /**
    * Aborted when whoever runs the worker shuts down. A job program in
    * progress is then killed at once instead of outliving it; that is not a
@@ -2642,7 +2642,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         if (duration <= 0n) throw new Error("The claim duration is unavailable.");
         timeout = Math.min(timeout, Number(duration) * 1000);
       }
-      const start=monotonicMs(), chainNow=await ctx.clusterTime();
+      const start=monotonicMs(), chainNow=await ctx.clusterTime({fresh:true});
       deadlineMs=deadlineFromChain(start,chainNow,timeout,decodedTask.deadline);
       if (ctx.expiringExecutorLogin?.()) {
         // The chain may extend a reviewed claim while it awaits the buyer. A finite bearer cannot cover it.

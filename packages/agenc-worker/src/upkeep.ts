@@ -59,7 +59,7 @@ export async function claimChainTime(read: WorkerContext["readAccount"]): Promis
 
 async function releaseClock(ctx:WorkerContext): Promise<number> {
   try {
-    const now=await ctx.clusterTime?.();
+    const now=await ctx.clusterTime?.({fresh:true});
     if (typeof now === "number" && Number.isSafeInteger(now) && now > 0) return now;
   } catch {}
   return claimChainTime(ctx.readAccount);

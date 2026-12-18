@@ -1492,7 +1492,7 @@ export class EarnHost {
         // D's paired peer gets the verified request, usage reservation and the buyer-approved processing (or null).
         const privateProcessing = paired ? await this.#privateProcessing(agent.agentId, address).catch(() => null) : undefined;
         const deadline = executor.argv.includes("{jobDeadline}") ? Math.min(earlierDeadlineMs ?? Infinity,
-          await chainDeadline(() => this.#chain.clusterTime(),executor.timeoutMs,task.deadline,claimExpires ?? 0n)) : earlierDeadlineMs;
+          await chainDeadline(options => this.#chain.clusterTime(options),executor.timeoutMs,task.deadline,claimExpires ?? 0n)) : earlierDeadlineMs;
         let legacyExpiry: bigint | undefined;
         if (executor.argv.includes("{jobExpires}")) {
           const ends = [task.deadline, claimExpires ?? 0n].filter(time => time > 0n);
@@ -1824,7 +1824,7 @@ export class EarnHost {
       getMinimumBalanceForRentExemption: (space) =>
         this.#chain.getMinimumBalanceForRentExemption(space),
       // Review windows and claim times run on the chain's clock.
-      clusterTime: () => this.#chain.clusterTime(),
+      clusterTime: (options) => this.#chain.clusterTime(options),
       signal: this.#shutdown.signal,
       ...(this.#chain.findSettlementSignature !== undefined
         ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }

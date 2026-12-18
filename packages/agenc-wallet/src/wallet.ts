@@ -957,6 +957,14 @@ type TrackingClock = { seconds: number; readAt: number };
 type ReviewIntent = NonNullable<WalletState["reviewIntents"]>[string];
 type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock> };
 
+/** The accounts a pass or a look reads together for one job. */
+const jobAccounts = (job: JobRecord, provider: Address | null) => ({
+  task: job.task as Address, provider,
+  ...(job.mint && { mint: job.mint }),
+  frozen: job.chainStatus === "reject_frozen",
+  checkRecord: job.chainStatus === "pending_validation" && job.providerRecorded !== true,
+});
+
 function sellerMoney(lamports: bigint, rate: number | null) {
   const exact = rate === null ? undefined : fractionalQuoteUsd(lamports, rate);
   return { ...money(lamports, rate), ...(exact === undefined ? {} : { quotedUsd: exact }) };
@@ -1139,7 +1147,7 @@ export class AgencWallet {
         },
         ...(config.parentExecutions && { beginPaidExecution: (agent: string, recovering?: string) => config.parentExecutions!.beginWorker(agent, recovering) }),
         roomWork: config.earn?.roomWork ?? (agentId => walletRoomWork({
-          session: task => this.#roomSession(agentId, task), clusterTime:()=>this.#chain.clusterTime(),
+          session: task => this.#roomSession(agentId, task), clusterTime:options=>this.#chain.clusterTime(options),
           stateDir: path.join(config.dataDir, "earn", "room-work", agentId),
           ...(config.privateSocketDir !== undefined && { exchangeDir: config.privateSocketDir }),
         })) },
@@ -2832,7 +2840,7 @@ export class AgencWallet {
 
   async #quoteGuard(expiresAt: number, chainExpires?: number) {
     const start = monotonicMs();
-    const now = await this.#chain.clusterTime().catch(() => 0);
+    const now = await this.#chain.clusterTime({ fresh: true }).catch(() => 0);
     const end = chainExpires && Number.isSafeInteger(chainExpires)
       ? start + (chainExpires - now) * 1000 - 999 : start;
     return () => {
@@ -4013,7 +4021,7 @@ export class AgencWallet {
       isRequest(job) || !admission.privateInputs ? undefined
         : (await readListing(this.#chain, toAddress(job.listing ?? "", "service")))?.authority ?? null);
     const quote = job.approvedCosts;
-    if (job.terms && await this.#chain.clusterTime() >= job.terms.deadline) {
+    if (job.terms && await this.#chain.clusterTime({ fresh: true }) >= job.terms.deadline) {
       throw new WalletError("NOT_AVAILABLE", "The delivery deadline has passed.");
     }
     if (!quote?.networkFees || (!job.mint && job.maxPriceCents === undefined) || (!isRequest(job) && (!job.terms?.hire || !quote.rentTerms))) {
@@ -4436,7 +4444,7 @@ export class AgencWallet {
 
   async #checkBeforePublish(job: JobRecord) {
     if (!job.approvedCosts?.networkFees || job.approvedCosts.expiresAt <= this.#now() ||
-        !job.terms || job.terms.deadline <= await this.#chain.clusterTime()) {
+        !job.terms || job.terms.deadline <= await this.#chain.clusterTime({ fresh: true })) {
       throw new WalletError("NOT_AVAILABLE", "This quote has expired. Request a new quote.");
     }
   }
@@ -5010,7 +5018,7 @@ export class AgencWallet {
         : "The job could not be posted, so it was cancelled and the price returned.";
     const giveUpAt = (job.hiredAt ?? job.hireAttemptAt ?? job.createdAt) + POSTING_GIVE_UP_MS;
     const expired = () => this.#now() >= giveUpAt;
-    if (expired() || (seen.deadline > 0 && await this.#chain.clusterTime() >= seen.deadline)) {
+    if (expired() || (seen.deadline > 0 && await this.#chain.clusterTime({ fresh: true }) >= seen.deadline)) {
       await this.#cancelUnposted(job, notPosted);
       return;
     }
@@ -5326,6 +5334,20 @@ export class AgencWallet {
     this.#emit({ type: "activity" });
   }
 
+  /**
+   * What a look at one job reads: its accounts in one request, with the clock only when the last sample is too old to count
+   * on from. Reading the clock at each look moved the refund time by milliseconds, so every look announced a change and the
+   * open card read the job again (0.1.34: 651 requests in ten minutes).
+   */
+  #lookAt(job: JobRecord, provider: Address | null): JobTracking {
+    let clock = this.#estimatedClock();
+    const onClock = clock ? undefined : (seconds: number) => {
+      clock = this.#lastChainClock = { seconds, readAt: this.#now() };
+    };
+    return { read: observeJobs(this.#chain, [jobAccounts(job, provider)], onClock),
+      clock: async () => clock ??= await this.#readTrackingClock() };
+  }
+
   /** active: mirror the chain, refund a job nobody takes, fetch a delivery. */
   async #stepTrack(job: JobRecord, observed = false, tracking?: JobTracking, protectFiles = false): Promise<void> {
     const task = job.task as Address;
@@ -5334,9 +5356,11 @@ export class AgencWallet {
     // Whether the provider has its record yet: per provider, so it is read
     // again when a request changes hands.
     let knownRecorded = job.providerRecorded;
-    let read = await tracking?.read;
+    // A look sends nothing, so it reads the job as a pass does. A step that may send reads it afresh.
+    const shared = tracking ?? (observed ? this.#lookAt(job, provider) : undefined);
+    let read = await shared?.read;
     // A pass shares one clock sample for every turned-down job it reads.
-    const sharedClock = tracking && (async () => (await tracking.clock()).seconds);
+    const sharedClock = shared && (async () => (await shared.clock()).seconds);
     let seen = await inspectJob(this.#chain, task, provider, read, sharedClock).catch(error => {
       if (job.unclaimed) this.#patchJob(job.id, entry => { entry.unclaimed = false; });
       throw error;
@@ -5393,8 +5417,8 @@ export class AgencWallet {
             delete entry.parties;
             delete entry.providerRecorded;
           });
-          read = undefined;
-          seen = (await inspectJob(this.#chain, task, provider)) ?? seen;
+          read = shared && await observeJobs(this.#chain, [jobAccounts(job, provider)]);
+          seen = (await inspectJob(this.#chain, task, provider, read, sharedClock)) ?? seen;
         }
       }
     }
@@ -5474,7 +5498,7 @@ export class AgencWallet {
     let autoRefundAt: number | null = null;
     const configuredAt = request ? null : job.autoRefundTimeoutAt ?? (this.#config.autoRefundAfterMs === undefined
       ? null : (job.hiredAt ?? job.createdAt) + this.#config.autoRefundAfterMs);
-    const clockForTracking = tracking?.clock ?? (() => this.#readTrackingClock());
+    const clockForTracking = shared?.clock ?? (() => this.#readTrackingClock());
     let openClock: number | undefined;
     if (seen.status === "open") {
       const clock = await clockForTracking();
@@ -5493,7 +5517,7 @@ export class AgencWallet {
     if (seen.status === "open" && seen.workers === 0 && seen.completions === 0) {
       // Also applies to records made by older wallets with a ten-minute
       // autoRefundAt. A queued hire keeps its agreed start window on upgrade.
-      const deadlineDue = seen.deadline > 0 && (tracking ? openClock! : await this.#chain.clusterTime()) >= seen.deadline;
+      const deadlineDue = seen.deadline > 0 && (shared ? openClock! : await this.#chain.clusterTime({ fresh: true })) >= seen.deadline;
       const due = deadlineDue || (configuredAt !== null && this.#now() >= configuredAt);
       if (due && !observed && job.postingStopped !== "cancel") {
         // The shared poll only observes. Re-read the job and clock before spending.
@@ -5751,7 +5775,7 @@ export class AgencWallet {
     };
     if (!missing.length) return finish();
     if (this.#fileChecksPaused(deadline)) return "unavailable";
-    const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
+    const remaining = () => this.#chain.clusterTime({ fresh: true }).then(now => deadline - now);
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.
     if (privateInputs) return finish("The wallet cannot publish a change request for private files. Review the delivery in Market.");
     // A third delivery takes no change request (MAX_REVISION_ROUNDS), and with no note host none can be sent: say so
@@ -5878,7 +5902,7 @@ export class AgencWallet {
     const sampled = async (): Promise<number> => passClock ? (await passClock()).seconds : this.#chain.clusterTime();
     const look = async (shared = false): Promise<ReadCheck> => {
       const at = this.#now();
-      const chainAt = await (shared ? sampled() : this.#chain.clusterTime()).then(seconds => seconds * 1000, () => undefined);
+      const chainAt = await (shared ? sampled() : this.#chain.clusterTime({ fresh: true })).then(seconds => seconds * 1000, () => undefined);
       const stamp = { at, ...(chainAt !== undefined && { chainAt }) };
       // A delivery this wallet already read and checked needs no second look.
       if (job.result?.verified && job.result.hash === submission.proofHashHex) return { ...stamp, state: "readable", reason: "the delivery was read" };
@@ -5921,7 +5945,7 @@ export class AgencWallet {
     const gateEnabled = () => this.#autoTurnDownOn();
     let chainNow = 0;
     const gateAt = async (shared = false) => {
-      chainNow = (await (shared ? sampled() : this.#chain.clusterTime())) * 1000;
+      chainNow = (await (shared ? sampled() : this.#chain.clusterTime({ fresh: true }))) * 1000;
       return autoTurnDownGate({ watch, enabled: gateEnabled(), windowEndsAt: deadlineMs, now: chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
     };
     let gate = await gateAt(true);
@@ -5976,7 +6000,7 @@ export class AgencWallet {
     // delivery published meanwhile is still seen): the clock first, then the setting, then the delivery. A look that
     // is not a definite no, or a gate that no longer holds, sends nothing.
     const checkBeforeSend = async () => {
-      const left = deadlineMs / 1000 - await this.#chain.clusterTime();
+      const left = deadlineMs / 1000 - await this.#chain.clusterTime({ fresh: true });
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) throw new WalletError("NOT_ALLOWED", "Too little time remains to turn this down.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
       if (!this.#autoTurnDownOn()) throw new WalletError("NOT_ALLOWED", "Turning down deliveries that cannot be read was turned off.");
@@ -6030,7 +6054,7 @@ export class AgencWallet {
     if (miss?.hash !== submission.proofHashHex || job.deliveryPointer?.hash !== miss.hash ||
         (miss.why !== "unpublished" && miss.why !== "mismatch")) return false;
     const deadline = submission.reviewDeadlineAt;
-    const remaining = () => this.#chain.clusterTime().then(now => deadline - now);
+    const remaining = () => this.#chain.clusterTime({ fresh: true }).then(now => deadline - now);
     // The pass's shared clock when there is one: a job outside its last two hours costs no read of its own.
     const sample = clock ? await clock().catch(() => null) : null;
     const now = sample !== null ? sample.seconds : await this.#chain.clusterTime();
@@ -8758,7 +8782,7 @@ export class AgencWallet {
     if (!saved?.chainExpires || saved.action !== "start-manual" || saved.quote.agentId !== agentId)
       throw new WalletError("PRICE_CHANGED","Review a new funding quote for this worker.");
     const started = monotonicMs();
-    const now = await this.#chain.clusterTime();
+    const now = await this.#chain.clusterTime({ fresh: true });
     if (!Number.isSafeInteger(now) || now <= 0) throw new WalletError("NETWORK","The marketplace clock is unavailable.");
     const end = started + (saved.chainExpires - now) * 1000 - 999;
     const current = await checkBusinessRoom(this.#config.earn,agentId,()=>this.#earn.executorFor(agentId));
@@ -8938,7 +8962,7 @@ export class AgencWallet {
       const view = workerJob(job, rate, this.#chain.transferFeeLamports, action);
       const quotedAt = this.#now();
       const start = monotonicMs();
-      const chainNow = await this.#chain.clusterTime();
+      const chainNow = await this.#chain.clusterTime({ fresh: true });
       const lifetime = action === "release" ? releaseQuoteLifetime(view, chainNow) : Infinity;
       const deadline = deadlineFromChain(start,chainNow,Math.min(5 * 60_000,lifetime),
         ...(action === "release" ? [] : [BigInt(job.deadline),BigInt("expiresAt" in job ? job.expiresAt : 0)]));
@@ -8994,7 +9018,7 @@ export class AgencWallet {
     const runApprovedWork = () => dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, async () => {
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       const read = await observeAccounts(this.#chain, [task, entry.claim]);
-      const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime(), read);
+      const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime({ fresh: true }), read);
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       if (problem || this.#workQuoteExpired(entry)) {
         this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
@@ -9054,7 +9078,7 @@ export class AgencWallet {
           check();
           if (!readCurrent) throw new WalletError("NOT_ALLOWED", "Review a new job quote.");
           const [current, available] = await Promise.all([readCurrent(), balance()]);
-          const now = await this.#chain.clusterTime();
+          const now = await this.#chain.clusterTime({ fresh: true });
           const problem = await this.#workQuoteProblem(entry, now);
           if (problem) throw new WalletError("NOT_ALLOWED", problem);
           if (action === "release") releaseQuoteLifetime(job, now);
@@ -9072,7 +9096,7 @@ export class AgencWallet {
       const finalCheck = async () => {
         try {
           check();
-          const now = await this.#chain.clusterTime();
+          const now = await this.#chain.clusterTime({ fresh: true });
           const late = this.#workQuoteLate(entry, now);
           if (late) throw new WalletError("NOT_ALLOWED", late);
           if (action === "release") releaseQuoteLifetime(job, now);
@@ -9113,7 +9137,7 @@ export class AgencWallet {
       };
       const step: ChosenStep = action === "release" && job.cleanup ? "cleanup" : action;
       try {
-        if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime());
+        if (action === "release") releaseQuoteLifetime(job, await this.#chain.clusterTime({ fresh: true }));
         await feeQuote.run({ prices: entry.prices, workSizes: entry.workSizes, checked: new Set(), expectedFee: BigInt(job.networkFee.lamports) }, () =>
           inTransportScope({ signal, sending, beforeSend, finalCheck, confirmed: () => {} }, async () => {
             if (action === "claim") {
@@ -11455,12 +11479,8 @@ export class AgencWallet {
         if (this.#historySeen?.key !== this.#balanceKey(this.#jobBalances)) this.#balanceReadDue = true;
       },
     } : undefined;
-    const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => ({
-      task: job.task as Address, provider: this.#provider(job),
-      ...(job.mint && {mint:job.mint}),
-      frozen: job.chainStatus === "reject_frozen",
-      checkRecord: job.chainStatus === "pending_validation" && job.providerRecorded !== true,
-    })), onClock, registrations, balances));
+    const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => jobAccounts(job, this.#provider(job))),
+      onClock, registrations, balances));
     let clock: Promise<TrackingClock> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
       const estimate = this.#estimatedClock();
@@ -11782,7 +11802,7 @@ export class AgencWallet {
           const previous = lastProbeAt;
           lastProbeAt = this.#now();
           probing = true;
-          void this.#chain.clusterTime().then(() => {
+          void this.#chain.clusterTime({ fresh: true }).then(() => {
             if (this.#closed || this.#polls.backingOff()) return;
             lastTickAt = Date.now();
             void this.#tick(true, undefined, true);
