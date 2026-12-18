@@ -904,6 +904,19 @@ export class EarnHost {
     };
   }
 
+  /** Whether this agent's worker takes no steps yet. It first goes on with the job it holds, so its room may be at work. */
+  isStarting(agentId: string): boolean {
+    const entry = this.#running.get(agentId);
+    return entry !== undefined && !entry.controller.signal.aborted && entry.paused === null &&
+      !(entry.dispatch && (entry.discovering || entry.recoveryOnly));
+  }
+
+  /** Wait until the worker takes steps, for a little while. The step itself says what is wrong when it still does not. */
+  async started(agentId: string, withinMs = 15_000): Promise<void> {
+    for (const until = Date.now() + withinMs; this.isStarting(agentId) && Date.now() < until;)
+      await new Promise(resolve => setTimeout(resolve, 50));
+  }
+
   get chosenRoom(): boolean {
     return this.chosenRoomFor();
   }

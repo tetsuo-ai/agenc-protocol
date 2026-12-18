@@ -19,6 +19,7 @@ import {
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
 import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } from "./state.js";
 import { decodeHostedBrief } from "./hosted-brief.js";
+import { isOwnResult } from "./chosen-own.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
 import { resultDataFromHashHex, resultPlaceholderUri, uploadResult } from "./result.js";
 import { redactSensitiveText } from "./redact.js";
@@ -499,8 +500,10 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const noPendingSend = !marker.chosenAttempt && !marker.releaseRequestedAt;
   const idle = noPendingSend && (marker.phase === "claimed" || marker.phase === "executed");
   const canDeliver = !cleanup && idle && marker.execution && (terms.deadline === 0 || now <= terms.deadline);
-  let room = ctx.checkChosenRoom !== undefined;
-  try { checkResultExecutor(ctx, claimPda); } catch { room = false; }
+  // The room that took the job must be the one that hands in its result. The owner's own result needs no room.
+  const own = isOwnResult(ctx.stateDir, task, marker.execution?.resultHashHex);
+  let room = own || ctx.checkChosenRoom !== undefined;
+  if (!own) try { checkResultExecutor(ctx, claimPda); } catch { room = false; }
   const enoughTime = now + RELEASE_LANDING_MARGIN_SECS < expiresAt;
   const claimGuards = heldClaimGuards(task, read.task, claimPda, claim.claimedAt);
   const guards = [...claimGuards, ...releaseGuards(terms.contest || cleanup ? null : window, releaseState, terms)];
@@ -556,7 +559,7 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
   const assertAuthorized = () => {
     signal.throwIfAborted();
     if (quote) quote();
-    if (action === "submit") checkResultExecutor(ctx, held.claimAccount);
+    if (action === "submit" && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined)) checkResultExecutor(ctx, held.claimAccount);
     if (action === "submit" && (ctx.admissionGeneration?.() !== generation || ctx.chosenRoomCurrent?.() === false))
       throw new Error("This claim's room changed.");
   };

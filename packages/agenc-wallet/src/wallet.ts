@@ -14,7 +14,7 @@ import { contestStake } from "./contest-retirement.js";
 import { classifyChange, historyUnfinished, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type HistoryReads } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, operationMemo, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
-import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, checkPublicFiles, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
+import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, checkPublicFiles, knownMissingFiles, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
 import { reviewerScope, roomImportEvidence, type RequiredFileCheck, type RoomImportScope } from "./delivery-evidence.js";
 import { localExchangeHistory, rememberExchange } from "./exchange-history.js";
 import { JobExchangeSession } from "./job-exchange-session.js";
@@ -28,7 +28,7 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { buildPrompt, correctChosenWork, decodeTaskDescription, keepOwnResult, openJobReward, OwnResultRefused, readJobEvidence } from "@tetsuo-ai/agenc-worker";
+import { buildPrompt, correctChosenWork, decodeTaskDescription, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused } from "@tetsuo-ai/agenc-worker";
 import { prepareOutbox } from "./outbox.js";
 import { ownDelivery } from "./own-delivery.js";
 import { checkWorkFiles, correctionInputs, inspectWorkChunk, workFileSource } from "./work-inspection.js";
@@ -542,10 +542,11 @@ const UNREAD_CHANGE_BEFORE_SECS = CHANGE_REQUEST_WITHIN_MS / 1000;
 /**
  * 0.1.37: a delivery that is one plain text, for a job that names one text file. The marketplace's command line hands a
  * file in that way, so the person reads it and may pay for it. Without their answer the wallet asks for changes, as for
- * any missing file: in the second half of the review time, and with at least this much of it left to start from. Half,
- * so a computer that is off at night still gets its chance to ask.
+ * any missing file: once a third of the review time is gone, and with at least this much of it left to start from. A
+ * third, so a computer that is off up to 16 hours a day still gets its chance to ask within a one-day review.
  */
 const TEXT_AS_FILE_ASK_SECS = 3 * 60 * 60;
+const TOO_LATE_TO_ASK = "There is too little time left to safely ask for changes. Review it in Market now.";
 /**
  * How often a send for an unreadable delivery that did not go (the money, the costs or the note host not there just
  * now) is tried again: each try reads the decision's costs, about 13 Solana calls, and housekeeping looks every minute.
@@ -5717,9 +5718,16 @@ export class AgencWallet {
     const deadline = submission.reviewDeadlineAt;
     const key = [task, provider, submission.address, seen.claimGeneration ?? job.parties?.claimGeneration,
       submission.submissionCount, deadline, submission.proofHashHex, Buffer.from(submission.resultData).toString("base64")].join(":");
-    const saved = job.requiredFileVerdict?.key === key &&
-      !(job.requiredFileVerdict.missing === null && job.result?.verified && job.result.hash === submission.proofHashHex) &&
-      !this.#asksForFileNow(job) ? job.requiredFileVerdict : undefined;
+    // A wait for the person has its own key. A version before 0.1.37 takes any verdict under the plain one for its last
+    // word and would never ask; like this it asks at once.
+    const waitKey = `${key}:wait`;
+    const kept = job.requiredFileVerdict;
+    const waiting = kept?.key === waitKey && kept.missing?.length && kept.askAt !== undefined
+      ? { missing: kept.missing, askAt: kept.askAt } : undefined;
+    const asking = waiting !== undefined && this.#asksForFileNow(job);
+    const saved = waiting ? (asking ? undefined : kept)
+      : kept?.key === key && !(kept.missing === null && job.result?.verified && job.result.hash === submission.proofHashHex)
+        ? kept : undefined;
     let check = this.#fileChecks.get(job.id);
     if (check?.key && check.key !== key) {
       this.#finishFileCheck(job.id);
@@ -5774,10 +5782,15 @@ export class AgencWallet {
     if (this.#fileChecksPaused(deadline)) return "unavailable";
     const privateQuote = privateInputs ? await reviewRead(currentQuote()) : null;
     if (privateInputs && !privateQuote) return retry(quoteError ?? new Error("The review quote is unavailable."));
-    const found = privateQuote
+    const read = asking ? null : privateQuote
       ? await reviewRead(this.#missingReviewFiles(job, provider, privateQuote))
       : await reviewRead(checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required,
           why => { deliveryMissing = why === "unpublished" || why === "mismatch"; }, check?.files));
+    // What this delivery lacked when its text was read. The text is bound by its fingerprint, so that stays true, and a
+    // provider who takes the text down later switches nothing off.
+    const known = asking ? { missing: waiting!.missing, textAsFile: true }
+      : !read && deliveryMissing ? knownMissingFiles(job.result, submission.proofHashHex, required) : null;
+    const found = read ?? known;
     // A definite miss for the whole delivery still gets the ordinary readability checks.
     if (!found) {
       if (!deliveryMissing) return retry();
@@ -5792,7 +5805,7 @@ export class AgencWallet {
       if (reason) await warn(reason, missing);
       else this.#requiredFileWarning(job, null, null);
       this.#patchJob(job.id, entry => {
-        entry.requiredFileVerdict = { key, missing, ...(reason && { reason }), ...(askAt !== undefined && { askAt }) };
+        entry.requiredFileVerdict = { key: askAt === undefined ? key : waitKey, missing, ...(reason && { reason }), ...(askAt !== undefined && { askAt }) };
       }, false);
       this.#finishFileCheck(job.id);
     };
@@ -5808,12 +5821,12 @@ export class AgencWallet {
       return finish(`The wallet cannot ask for changes on this delivery. ${textAsFile ? "Its text may be that file. Read" : "Review"} it in Market.`);
     // The person may take one text for the one text file the job names. They decide first, and the wallet asks later.
     if (textAsFile) {
-      const askBefore = Math.max(TEXT_AS_FILE_ASK_SECS, Math.ceil(this.#reviewWindowSecs(job) / 2));
-      if (await remaining() > askBefore) {
-        const askAt = deadline - askBefore;
+      const left = await remaining();
+      if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return finish(TOO_LATE_TO_ASK);
+      const askAt = waiting?.askAt ?? deadline - Math.max(TEXT_AS_FILE_ASK_SECS, Math.ceil(this.#reviewWindowSecs(job) * 2 / 3));
+      if (deadline - left < askAt)
         return finish("The text of the delivery may be that file. Read it in Market, then pay or ask for changes. " +
           `Without an answer, the wallet asks for changes from ${requiredFileDeadline.format(askAt * 1000)}.`, askAt);
-      }
     }
     const quote = await reviewRead(currentQuote());
     if (!quote) return retry(quoteError ?? new Error("The review quote is unavailable."));
@@ -5822,8 +5835,7 @@ export class AgencWallet {
       return retry(new Error("The submission changed during the check."));
     if (!quote.actions.includes("change"))
       return finish("The wallet cannot ask for changes on this delivery. Review it in Market.");
-    if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS)
-      return finish("There is too little time left to safely ask for changes. Review it in Market now.");
+    if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS) return finish(TOO_LATE_TO_ASK);
     const prior = this.#store.state.reviewIntents?.[job.id];
     if (prior?.automaticChange?.attempted && prior.automaticChange.claimGeneration === quote.claimGeneration &&
         prior.intendedDelivery?.submissionCount === quote.submissionCount && prior.intendedDelivery.deliveryHash === quote.deliveryHash)
@@ -5841,7 +5853,8 @@ export class AgencWallet {
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS)
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
-      const current = await reviewRead(this.#missingReviewFiles(job, provider, quote));
+      const current = await reviewRead(known ? this.#quotedSubmission(job, provider, quote).then(() => known)
+        : this.#missingReviewFiles(job, provider, quote));
       if (!current) {
         readFailed = true;
         throw new WalletError("NOT_AVAILABLE", "The required files could not be verified.", { retryable: true });
@@ -7708,11 +7721,17 @@ export class AgencWallet {
         throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
       return { missing: required.filter(name => !evidence.files.some(file => file.name === name)), textAsFile: false };
     }
+    const submission = await this.#quotedSubmission(job, provider, quote);
+    return checkPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required);
+  }
+
+  /** The delivery a review quote is about, as the network holds it now. Refused when it changed since. */
+  async #quotedSubmission(job: JobRecord, provider: Address, quote: ReviewQuote) {
     const submission = await readSubmission(this.#chain, job.task as Address, provider);
     if (!submission || submission.account.submissionCount !== quote.submissionCount ||
         Buffer.from(submission.account.proofHash).toString("hex") !== quote.deliveryHash)
       throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
-    return checkPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required);
+    return submission;
   }
 
   async reviewRecord(jobId: string, agentId?: string, options: { before?: string; termsOnly?: boolean } = {}): Promise<ReviewRecord> {
@@ -8746,34 +8765,38 @@ export class AgencWallet {
     this.#agentRecord(agentId);
     const target = workAddress(task);
     if (typeof text !== "string") throw new WalletError("BAD_REQUEST", "Write the delivery first.");
-    const stateDir = this.#earn.stateDir(agentId);
-    const marker = loadWorkerState(stateDir).openClaim;
-    if (!marker?.chosen || marker.task !== target) throw new WalletError("NOT_FOUND", "This agent does not hold this job.");
-    const evidence = readJobEvidence(stateDir, marker);
-    // Its room reads the job before it starts: without that, the files it asks for are unknown.
-    if (!evidence) throw new WalletError("NOT_AVAILABLE", "The job room is still reading this job. Try again in a minute.", { retryable: true });
-    const { body, file } = ownDelivery(text, evidence.acceptance, this.#services.fileLinkPrefix);
+    const held = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
+    if (!held?.chosen || held.task !== target) throw new WalletError("NOT_FOUND", "This agent does not hold this job.");
     const refused = (error: unknown): never => {
-      throw error instanceof OwnResultRefused ? new WalletError("NOT_ALLOWED", error.message) : error;
+      if (error instanceof OwnResultRefused) throw new WalletError("NOT_ALLOWED", error.message);
+      if (error instanceof JobSpecError) throw new WalletError("NOT_AVAILABLE", "The job's text could not be read. Try again in a minute.", { retryable: true });
+      throw error;
     };
-    // The one network read comes before the room stops.
-    const reward = await this.#workLane(agentId, "correct", true)(ctx => openJobReward(ctx, target)).catch(refused);
-    const release = this.#earn.holdRoom(agentId);
+    // Right after a start the room goes on before the worker takes steps. Then the room has to stop first.
+    let release = this.#earn.isStarting(agentId) ? this.#earn.holdRoom(agentId) : undefined;
     try {
+      if (release) await this.#earn.started(agentId);
+      // Every other fault comes before the room stops: the network, the text itself, a full disk.
+      const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target)).catch(refused);
+      const { body, file } = ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);
+      const keepFile = () => {
+        if (!file) return;
+        const outbox = path.join(this.#earn.stateDir(agentId), "outbox");
+        prepareOutbox(outbox);
+        writeFileSync(path.join(outbox, file.sha256), file.content, { mode: 0o600 });
+      };
+      keepFile();
+      release ??= this.#earn.holdRoom(agentId);
       return await this.#workLane(agentId, "correct")(async ctx => {
-        if (file) {
-          const outbox = path.join(ctx.stateDir, "outbox");
-          prepareOutbox(outbox);
-          writeFileSync(path.join(outbox, file.sha256), file.content, { mode: 0o600 });
-        }
-        const kept = keepOwnResult(ctx.stateDir, target, body, reward);
+        keepFile(); // A room empties the outbox when it starts, and one may have started again just now.
+        const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount);
         for (const [id, { quote }] of this.#workQuotes) {
           if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
         }
         this.#emit({ type: "overview" });
         return kept;
       }).catch(refused);
-    } finally { release(); }
+    } finally { release?.(); }
   }
 
   #checkBusinessConsent() {
@@ -12043,7 +12066,9 @@ export class AgencWallet {
       if (served > now) served = 0;
       if (job.chainStatus === "pending_validation" && typeof job.reviewDeadlineAt === "number") {
         const left = job.reviewDeadlineAt * 1000 - this.#chainNowMs();
-        if (left <= 0 || (!this.#asksForFileNow(job) &&
+        // A request for the file counts only once it may use the reserve: before that a pass could not send it anyway.
+        const asks = this.#asksForFileNow(job) && !this.#fileChecksPaused(job.reviewDeadlineAt);
+        if (left <= 0 || (!asks &&
             (job.deliveryRead?.everReadable || left > Math.max(AUTO_TURN_DOWN_WITHIN_MS, CHANGE_REQUEST_WITHIN_MS)))) continue;
         if (now - served >= Math.min(this.#polls.idleTickMs(), Math.max(this.#polls.busyTickMs(), left / 6)) - 1_000) ids.add(job.id);
         continue;

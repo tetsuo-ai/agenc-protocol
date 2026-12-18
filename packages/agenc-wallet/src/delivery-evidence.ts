@@ -8,6 +8,7 @@ import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
 import { digest, type ExchangeJournal, type PrivateBundle } from "./private-inputs.js";
 import type { DeliveryMiss, MarketServices } from "./services.js";
+import type { JobResult } from "./client/types.js";
 
 const CHUNK = 24 * 1024;
 const unavailable = (): never => { throw new WalletError("NOT_AVAILABLE", "The current delivery could not be verified. Retry before the review deadline.", { retryable: true }); };
@@ -44,6 +45,23 @@ export interface RequiredFileCheck {
 /** The heading of a delivery's file list. A list that cannot be read is a mistake in the delivery, not a plain text. */
 const FILE_LIST = "\n---\nFiles with this delivery:\n";
 
+/** One text, for a job that names one file, and that file is a text. Every other kind of file comes in a list. */
+function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
+  const [name] = required;
+  return files.length === 0 && required.length === 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name!) ?? "") &&
+    raw.trim() !== "" && !raw.includes(FILE_LIST) && deliveryFileProblem(name!, Buffer.from(raw)) === null;
+}
+
+/**
+ * What a delivery lacks by the copy the wallet read and verified before, when its text cannot be read again. The text is
+ * bound by its fingerprint: a file it did not list stays missing. So nobody switches a check off by taking a text down.
+ */
+export function knownMissingFiles(result: JobResult | null, proofHashHex: string, required: readonly string[]): RequiredFileCheck | null {
+  if (!result?.verified || result.hash !== proofHashHex || result.text === null) return null;
+  const missing = required.filter(name => !result.files.some(file => file.name === name));
+  return missing.length ? { missing, textAsFile: !result.textTruncated && textMayBeFile(result.text, result.files, required) } : null;
+}
+
 /** The files missing from a delivery, for decisions nobody reads first: one text never stands for a file here. */
 export async function missingPublicFiles(...args: Parameters<typeof checkPublicFiles>): Promise<string[]> {
   return (await checkPublicFiles(...args)).missing;
@@ -57,8 +75,7 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
   const { files } = splitDelivery(raw);
-  const textAsFile = files.length === 0 && required.length === 1 && raw.trim() !== "" && !raw.includes(FILE_LIST) &&
-    deliveryFileProblem(required[0]!, result.bytes) === null;
+  const textAsFile = textMayBeFile(raw, files, required);
   const listed = files.filter(file => required.includes(file.name));
   const missing = await Promise.all(listed.map(async file => {
     // Only background retries supply this map. A throw leaves this attachment inconclusive.

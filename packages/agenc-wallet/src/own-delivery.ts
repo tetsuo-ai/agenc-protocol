@@ -17,7 +17,7 @@ export function ownDelivery(text: string, acceptance: readonly string[], linkPre
   const content = Buffer.from(`${words}\n`);
   if (content.length > MAX_OWN_DELIVERY_BYTES) throw new WalletError("BAD_REQUEST", "This delivery is too long. Keep it under 100 KB.");
   if (deliveryFileProblem("delivery.txt", content) !== null) throw new WalletError("BAD_REQUEST", "A delivery can hold plain text only.");
-  if (`\n${words}`.includes("\n---\nFiles with this delivery:\n"))
+  if (`\n${words}\n`.includes("\n---\nFiles with this delivery:\n"))
     throw new WalletError("BAD_REQUEST", "Leave out the list of files. Market adds it when the job asks for one.");
   if (acceptance.some(line => line.startsWith("Private input handoff v1: ")))
     throw new WalletError("NOT_ALLOWED", "This job has private files. Only its job room can deliver it.");

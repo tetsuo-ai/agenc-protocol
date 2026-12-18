@@ -33,6 +33,7 @@ describe("an owner's own delivery (0.1.37)", () => {
     ["a zero byte", "a\0b", asks([]), "BAD_REQUEST", /plain text only/],
     ["too much", "é".repeat(MAX_OWN_DELIVERY_BYTES / 2), asks([]), "BAD_REQUEST", /under 100 KB/],
     ["its own list of files", "Done.\n\n---\nFiles with this delivery:\n1. a.md (text/markdown, 1 bytes)\n   https://x.test/a", asks(["a.md"]), "BAD_REQUEST", /Leave out the list/],
+    ["only the heading of a list", "Done.\n\n---\nFiles with this delivery:", asks(["a.md"]), "BAD_REQUEST", /Leave out the list/],
     ["two files", "Done.", asks(["a.md", "b.md"]), "NOT_ALLOWED", /asks for a\.md, b\.md/],
     ["a picture", "Done.", asks(["shot.png"]), "NOT_ALLOWED", /asks for shot\.png/],
     ["private files", "Done.", ["Private input handoff v1: abc"], "NOT_ALLOWED", /private files/],
