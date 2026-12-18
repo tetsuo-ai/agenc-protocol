@@ -296,6 +296,14 @@ const WORK_JOB_UNAVAILABLE = "This job is no longer available for that action.";
 const WORK_JOB_REASSIGNED = "This job is no longer assigned to this worker.";
 
 /**
+ * The claim clock in a timer or in a pass nobody awaits, where a throw would end the whole wallet. One that cannot be
+ * read counts as past every deadline: a card is dropped, and nothing is sent on a guess.
+ */
+function clockOrPast(): number {
+  try { return monotonicMs(); } catch { return Infinity; }
+}
+
+/**
  * A chosen step whose send ended without an answer (0.1.23: on mainnet a
  * Submit expired unconfirmed and the person was told nothing). The wallet
  * checks what became of its one signed attempt and says it, by the step: it
@@ -8770,7 +8778,7 @@ export class AgencWallet {
 
   #workQuoteExpired({ deadline, quote }: WorkQuoteEntry): boolean {
     // Neither a clock adjustment nor a suspended process may extend a Submit past the time shown.
-    return deadline <= monotonicMs() || (quote.action === "submit" && this.#now() >= quote.expiresAt);
+    return deadline <= clockOrPast() || (quote.action === "submit" && this.#now() >= quote.expiresAt);
   }
 
   pendingWork() {
@@ -10677,7 +10685,7 @@ export class AgencWallet {
         if (failed?.error !== retry || !earn?.enabled || earn.retiredAt != null ||
             !earn.listingReconciliationRequired || earn.pendingListingSends?.length || !this.#earn.canTakeJobs(agentId) ||
             this.#closing || this.#chain.rpcPaused || this.#polls.backingOff()) return false;
-      } else if (pass === "background" && failed && monotonicMs() - failed.at < 5_000) {
+      } else if (pass === "background" && failed && clockOrPast() - failed.at < 5_000) {
         // openConfigured resumes sellers and start() immediately runs housekeeping.
         // Don't probe the same blocked services twice on launch. Pauses and
         // uncertain sends still need their normal reconciliation.
@@ -11854,7 +11862,7 @@ export class AgencWallet {
     // A card waits for the person: it is read again when they answer, once a minute while someone looks and at the idle
     // pace otherwise. Only a card that runs out before the next wake keeps the busy pace.
     if (this.#workQuotes.size > 0) {
-      const soon = monotonicMs() + this.#polls.checkEveryMs();
+      const soon = clockOrPast() + this.#polls.checkEveryMs();
       for (const { deadline } of this.#workQuotes.values()) if (deadline <= soon) return true;
     }
     for (const job of Object.values(state.jobs)) {

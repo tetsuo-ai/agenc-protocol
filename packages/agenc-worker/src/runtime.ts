@@ -2133,6 +2133,8 @@ async function runAndSaveResult(
     listing: (evidenceState.openClaim?.listing as Address | undefined) ?? null };
   let stdout: Buffer;
   let watch: ReturnType<typeof setInterval> | undefined;
+  /** Why the claim clock could not be read while this run was under way. */
+  let clockFailure: unknown;
   let activeModelRound: { directory: string; round: number } | undefined;
   try {
     // A queued recovery tick can drain after shutdown. Cancellation must not
@@ -2151,7 +2153,12 @@ async function runAndSaveResult(
     const expired = new AbortController();
     const running = ctx.signal ? AbortSignal.any([ctx.signal,expired.signal]) : expired.signal;
     const expireIfDue = () => {
-      if (monotonicMs() >= cutoff) expired.abort(new DOMException("The claim expired.", "TimeoutError"));
+      try {
+        if (monotonicMs() >= cutoff) expired.abort(new DOMException("The claim expired.", "TimeoutError"));
+      } catch (error) {
+        // Thrown from the timer it would end the whole wallet. It ends this run only.
+        if (!running.aborted) expired.abort(clockFailure = error);
+      }
     };
     const checkTime = () => { expireIfDue(); running.throwIfAborted(); };
     watch = setInterval(expireIfDue, 100);
@@ -2291,7 +2298,9 @@ async function runAndSaveResult(
     // B binds the v2 pointer to the claim generation; v1 remains for earlier rooms.
     if (privateInputs && (stdout.length !== "agenc.private-output.v1:".length + 64 || !/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(stdout.toString("utf8"))))
       throw new Error("The room has not produced a protected delivery.");
-  } catch (error) {
+  } catch (caught) {
+    // The room only knows that it was stopped. A clock that failed is this try's own failure, and it counts.
+    const error = clockFailure ?? caught;
     const reason = formatDiagnosticError(error);
     if (error instanceof ExecutorError && error.detail.reason === "aborted") {
       // Stopped from outside, not the job failing: nothing is counted and the

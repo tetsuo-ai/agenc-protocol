@@ -45,6 +45,15 @@ import { emptyState, loadState, saveState } from "../src/state.js";
 import { browseOpenWork } from "../src/chosen.js";
 import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
 
+const clock = vi.hoisted(() => ({ broken: false }));
+vi.mock("../src/boot-clock.js", async (load) => {
+  const { monotonicMs } = await load<typeof import("../src/boot-clock.js")>();
+  return { monotonicMs: () => {
+    if (clock.broken) throw new Error("The claim clock is unavailable.");
+    return monotonicMs();
+  } };
+});
+
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const CREATOR = address("7Y9dRMi8ZtyDjLdSpzUCsxDgHooZTfp3RyYs2eZWmL39");
 const WORKER = address("HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK");
@@ -763,6 +772,52 @@ describe("a job in progress when the worker is stopped", () => {
         // already gone
       }
     }
+  });
+});
+
+// 2026-12-18: the clock failed inside the timer that watches the deadline, and the wallet ended with a paid job running.
+describe("a job in progress when the claim clock cannot be read", () => {
+  it("ends that one try, counted and with why, and the worker goes on", async () => {
+    const { stateDir, ctx, events, runs, waitOut } = await heldJob();
+    const pidFile = path.join(stateDir, "job.pid");
+    const failing = ctx.config.executor;
+    // A job program that would run for half a minute.
+    ctx.config.executor = [
+      process.execPath,
+      "-e",
+      'require("node:fs").writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},30000)',
+      pidFile,
+      "{prompt}",
+    ];
+    const resuming = resumeOpenClaim(ctx, agent);
+    let pid = 0;
+    try {
+      await vi.waitFor(() => { pid = Number(readFileSync(pidFile, "utf8")); expect(pid).toBeGreaterThan(0); }, 5_000);
+      clock.broken = true;
+      const outcome = await Promise.race([
+        resuming,
+        new Promise((resolve) => setTimeout(() => resolve("still running"), 3_000)),
+      ]);
+      expect(outcome).toMatchObject({ status: "execution-failed", task: TASK, reason: "The claim clock is unavailable." });
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      clock.broken = false;
+      try {
+        if (pid > 0) process.kill(-pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    // Counted as a failed try, not as a stop from outside, so a clock that stays broken cannot run the job for ever.
+    expect(events.some((event) => event.event === "task.execution-stopped")).toBe(false);
+    expect(loadState(stateDir).openClaim).toMatchObject({
+      task: TASK, phase: "claimed", failures: 1, lastFailure: "The claim clock is unavailable.",
+    });
+    // The clock answers again: the next try runs the work.
+    ctx.config.executor = failing;
+    waitOut();
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ reason: expect.stringMatching(/exited with code 3/) });
+    expect(runs()).toBe(2);
   });
 });
 
