@@ -153,6 +153,7 @@ import {
   type EarnedJob,
   type EarnNotice,
   type EarnOptions,
+  type PassedChecks,
 } from "./earn.js";
 import { firstPartyAccounts } from "./first-party.js";
 import { checkBackup, createBackup, readBackupFile, writeBackupFile } from "./backup.js";
@@ -3907,6 +3908,8 @@ export class AgencWallet {
   /** The service hosting the actual worker can keep publishing while the panel is closed. */
   startListingHeartbeats() {
     if (this.#chain.network !== "mainnet" && !this.#config.listingRelay) return () => {};
+    // Services of one agent with the same needs share a room check, within one pass only: every check starts after its roomChecked.
+    let passed: PassedChecks = new Map();
     return startProviderHeartbeat(async () => {
       const candidates = Object.values(this.#store.state.agents).flatMap(agent => {
         if (!agent.earn.enabled || !this.#earn.canTakeJobs(agent.id) || this.#earn.ownJobsOnly) return [];
@@ -3914,6 +3917,7 @@ export class AgencWallet {
           ? [{ agent, listing: toAddress(offer.listing, "service") }] : []);
       });
       const roomChecked = this.#now();
+      passed = new Map();
       const read = await observeAccounts(this.#chain, candidates.map(({ listing }) => listing));
       const serving: ServingListing[] = [];
       for (const { agent, listing } of candidates) {
@@ -3930,7 +3934,7 @@ export class AgencWallet {
         } catch { /* An unreadable or unavailable listing cannot advertise. */ }
       }
       return serving;
-    }, (id, message) => this.#postListingMessage(id, message, message), this.#now);
+    }, (id, message) => this.#postListingMessage(id, message, message, passed), this.#now);
   }
 
   async listingExchange(listing: string) {
@@ -3944,14 +3948,14 @@ export class AgencWallet {
     return this.#postListingMessage(agentId, message);
   }
 
-  async #postListingMessage(agentId: string, message: ListingMessage, observedIdentity?: ListingIdentity) {
+  async #postListingMessage(agentId: string, message: ListingMessage, observedIdentity?: ListingIdentity, passed?: PassedChecks) {
     const agent = this.#agentRecord(agentId);
     const listing = toAddress(message.listing, "service");
     let admitted: (() => void) | undefined;
     if (message.kind === "availability") {
       const offer = agentOffers(agent).find(offer=>offer.listing === listing && offer.status === "live");
       if (!offer || !this.#wantsLive(agent,offer)) throw new WalletError("NOT_ALLOWED","This agent is not serving that listing.");
-      const checked = await this.#readyForOffer(agentId,offer,AbortSignal.timeout(30_000));
+      const checked = await this.#readyForOffer(agentId,offer,AbortSignal.timeout(30_000),false,passed);
       admitted = () => {
         checked();
         const current = this.#agentRecord(agentId);
@@ -10865,7 +10869,7 @@ export class AgencWallet {
     }
     return () => { for (const check of checks) check(); };
   }
-  async #readyForOffer(agentId:string,offer:OfferRecord,signal?:AbortSignal,opening = false) {
+  async #readyForOffer(agentId:string,offer:OfferRecord,signal?:AbortSignal,opening = false,passed?:PassedChecks) {
     const needs = this.#listingNeeds(offer);
     if (this.#earn.connectedAgent(agentId)) {
       const { work, priced } = await (async () => {
@@ -10875,9 +10879,9 @@ export class AgencWallet {
         if (error instanceof WalletError && error.code === "NOT_AVAILABLE") this.#personSteps.add(error);
         throw error;
       });
-      return this.#earn.checkListingReady(agentId,signal,{...needs,...work,modelCapCents:priced.modelBudgetCents},opening);
+      return this.#earn.checkListingReady(agentId,signal,{...needs,...work,modelCapCents:priced.modelBudgetCents},opening,passed);
     }
-    return this.#earn.checkListingReady(agentId,signal,needs,opening);
+    return this.#earn.checkListingReady(agentId,signal,needs,opening,passed);
   }
   #listingNeeds(offer: OfferRecord) {
     const spec = offer.spec as {custom?:{listingMetadata?:{fulfilment?:{privateInputs?:boolean;servicePin?:unknown}}}};

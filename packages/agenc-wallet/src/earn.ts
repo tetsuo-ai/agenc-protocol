@@ -121,6 +121,8 @@ const codexFirstTurn = (plan: boolean) => (cents: number, promptBytes: number, c
 /** Agents that bill per call at a published first-call price and keep an identified, expiring login. */
 const pricedAgent = (agent?: string): boolean => agent === "acp" || agent === "pi";
 type ListingNeeds = {promptBytes?:number; requiredFiles?:readonly string[]; allowTextOnly?:boolean; privateInputs?:boolean; servicePin?:boolean; serviceDigest?:string; modelCapCents?:number; extraRoomFeatures?:boolean};
+/** The room checks that passed in one availability pass, each with the least model money its room named. */
+export type PassedChecks = Map<string, number>;
 export interface JobAdmission {
   claimCounts?: () => {tokens:number; calls:number};
   source: "own" | "external";
@@ -365,7 +367,7 @@ interface Running {
   firstDiscovery: Promise<void>;
   finishStartup: () => void;
   awaitingListings: boolean;
-  checkReady?: (signal?: AbortSignal, requirements?: JobAdmission) => Promise<() => void>;
+  checkReady?: (signal?: AbortSignal, requirements?: JobAdmission, preview?: boolean, policyOnly?: boolean, passed?: PassedChecks) => Promise<() => void>;
   controller: AbortController;
   done: Promise<void>;
   state: EarnState;
@@ -1011,7 +1013,7 @@ export class EarnHost {
     return this.#running.get(agentId)?.awaitingListings === true && this.canTakeJobs(agentId);
   }
 
-  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}, opening = false) {
+  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}, opening = false, passed?: PassedChecks) {
     const entry = this.#running.get(agentId);
     if (!entry?.checkReady || !this.canTakeJobs(agentId)) throw new Error("Worker discovery is unavailable");
     const stop = signal ? AbortSignal.any([signal,entry.controller.signal]) : entry.controller.signal;
@@ -1023,7 +1025,7 @@ export class EarnHost {
     };
     const local = opening && !Object.hasOwn(this.#options.agentExecutors ?? {}, agentId) &&
       !this.#options.checkExecutionReady && this.executorFor(agentId)?.readiness?.argv[2] === "self-test";
-    if (!local) return entry.checkReady(stop, admission);
+    if (!local) return entry.checkReady(stop, admission, false, false, passed);
 
     // On a fresh unlock, wait for the owner handshake. A resident wallet may already
     // have had one. A missing handshake must never hold the listing lock indefinitely.
@@ -1270,7 +1272,7 @@ export class EarnHost {
       };
     };
     let goodProbe: string | undefined;
-    const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false) => {
+    const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false, passed?: PassedChecks) => {
       const admission = requested && { ...requested, fileTransport: requested.fileTransport && !!fileLinkPrefix };
       const current = guard();
       current();
@@ -1328,6 +1330,12 @@ export class EarnHost {
         const proof = JSON.stringify([generation(),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
         const tracked = !named && !!(this.#options.defaultExecutorGeneration || this.#options.liveRoomState);
         if (preview && tracked && proof === goodProbe) return check;
+        const known = passed?.get(agent.agentId + proof);
+        if (known !== undefined) {
+          reportedMinimum = known;
+          check();
+          return check;
+        }
         const report = await runExecutor({
           argv: [...executor.readiness.argv.map(fill), ...admissionArgs(executor.readiness.argv,named ? undefined : this.#options.liveRoomState?.()), ...(admission && executor.readiness.argv[2] === "self-test" ?
             [...(admission.deadlineMs === undefined ? [] : ["boot:" + admission.deadlineMs]),
@@ -1355,6 +1363,7 @@ export class EarnHost {
         }
         check();
         goodProbe = proof;
+        passed?.set(agent.agentId + proof, reportedMinimum);
       } else if (executor.mode === "sandboxed") {
         throw new Error("The host must configure a job room readiness self-test before taking jobs.");
       }
