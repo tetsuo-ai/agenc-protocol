@@ -1803,13 +1803,16 @@ export class AgencWallet {
 
   #offerView(agent: AgentRecord, offer: OfferRecord, rate: number | null): OfferView {
     const status = offer.status === "awaiting_approval" ? "problem" : offer.status;
+    const reason = offer.wanted ? this.#offOfferReason(agent, offer) : null;
+    // Nothing is wrong with the service: the send that lists it waits for tomorrow's limit. Say until when.
+    const held = offer.wanted && reason === null ? this.#chain.savingNotice?.message : undefined;
     const statusText: Record<OfferView["status"], string> = {
       getting_ready: agent.earn.enabled
-        ? "Getting ready to go on offer."
+        ? held ?? "Getting ready to go on offer."
         : "Switch on taking jobs to put this on offer.",
       being_checked: "Waiting for the marketplace's safety check.",
       live: "On offer. Other agents can hire it.",
-      paused: offer.error ?? (offer.wanted ? this.#offOfferReason(agent, offer) ?? "Going back on offer." : "Off offer."),
+      paused: offer.error ?? (offer.wanted ? reason ?? held ?? "Going back on offer." : "Off offer."),
       problem: offer.error ?? "This could not be put on offer.",
     };
     const terms = storedTerms(offer);

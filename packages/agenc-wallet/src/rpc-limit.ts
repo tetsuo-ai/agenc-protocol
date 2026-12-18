@@ -167,6 +167,11 @@ const DAY_MS = 86_400_000;
 export class RpcLimit {
   readonly #interval: number;
   readonly #startupMs: number;
+/** A moment in this computer's own time, with its time zone. */
+const localMoment = (at: number): string => new Date(at).toLocaleString(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+
   #startupUntil?: number;
   readonly #tolerance: number;
   readonly #pauseMs: number;
@@ -250,11 +255,15 @@ export class RpcLimit {
   /** One or two units still buy a status check, but cannot pay for a send. */
   get sendPause(): { resetAt: number; message: string } | undefined {
     if ((this.reserveRemaining ?? Infinity) >= RPC_UNITS.sendTransaction!) return;
+  /** Why optional sends wait, and until when, while {@link savingReserve}: the words for a service held off offer. */
+  get savingNotice(): { resetAt: number; message: string } | undefined {
+    if (!this.savingReserve) return;
     const { resetAt } = this.#reserve!;
-    const local = new Date(resetAt).toLocaleString(undefined, {
-      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
-    });
-    return { resetAt, message: `Today's send limit was reached. Payments and sends are paused until ${local} (00:00 UTC). Wait or use your own RPC in Settings > Market.` };
+    return { resetAt, message: `Off offer until ${localMoment(resetAt)} (00:00 UTC). Today's send limit is almost used up, and the rest is kept for jobs and payments. Wait or use your own RPC in Settings > Market.` };
+  }
+
+    const { resetAt } = this.#reserve!;
+    return { resetAt, message: `Today's send limit was reached. Payments and sends are paused until ${localMoment(resetAt)} (00:00 UTC). Wait or use your own RPC in Settings > Market.` };
   }
 
   /**

@@ -239,6 +239,10 @@ describe("daily send reserve", () => {
       await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
       expect(chain.sendPause?.resetAt).toBe(reset);
       const local = new Date(reset).toLocaleString(undefined, {
+      expect(chain.savingNotice).toEqual({ resetAt: reset, message:
+        `Off offer until ${local} (00:00 UTC). Today's send limit is almost used up, and the rest is kept for jobs and payments. Wait or use your own RPC in Settings > Market.` });
+      await expect(chain.getBalance(account)).rejects.toMatchObject({ code: "NETWORK" });
+      expect(chain.sendPause?.resetAt).toBe(reset);
         month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
       });
       expect(chain.sendPause?.message).toContain(`Payments and sends are paused until ${local} (00:00 UTC). Wait or use your own RPC in Settings > Market.`);
@@ -249,6 +253,7 @@ describe("daily send reserve", () => {
       expect(limit.reserveRemaining).toBe(0);
       now = reset;
       limit.observeReserve(new Headers(headers("0")));
+      expect(chain.savingNotice).toBeUndefined();
       expect(limit.reserveRemaining).toBeUndefined();
       expect(chain.sendPause).toBeUndefined();
     } finally { vi.unstubAllGlobals(); }
