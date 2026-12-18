@@ -2,7 +2,7 @@
 // longer wait, and then given up with the reason kept, instead of being run
 // again every poll in silence. Several given-up jobs in a row stop the worker
 // from taking new ones until whoever runs it clears that.
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -43,7 +43,8 @@ import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, SELLER_SETU
 import { RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
 import { browseOpenWork } from "../src/chosen.js";
-import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
+import { enrollClaimBudget, pinClaim, spendClaimRound } from "../src/revision-budget.js";
+import { releaseOwnClaims } from "../src/upkeep.js";
 
 const clock = vi.hoisted(() => ({ broken: false }));
 vi.mock("../src/boot-clock.js", async (load) => {
@@ -946,5 +947,38 @@ describe("a Core room try that failed with its spend written down", () => {
     expect(events.filter(event => event.event === "task.execution-failed").at(-1)).toMatchObject({
       reason: expect.stringMatching(/no model budget remaining/),
     });
+  });
+
+  // 2026-12-18: the wallet ended with a room at work, so nobody knows what it spent. No later try could run the job, and
+  // the worker still made three of them over 7 minutes before the buyer got the claim back.
+  it.each(["ended", "was killed"])("gives the job up at once when its wallet ended under it and its room %s, and the next pass gives the claim back", async room => {
+    const { stateDir, accounts, ctx, calls, ledger, events } = await budgetedJob("missing-usage");
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claim, claimData(1_800_000_000n - 600n));
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    ctx.client = { send } as unknown as MarketplaceClient;
+    // What such a run leaves: its whole reservation taken, and a model call whose cost was never written down.
+    spendClaimRound(path.dirname(ledger), WALLET, claim, 0, 6);
+    writeFileSync(path.join(ledger, "0.counts"), JSON.stringify({ tokens: 1_000_000, calls: 64 }));
+    writeFileSync(path.join(ledger, "0.usage"), JSON.stringify({ reservedCents: 6, costUsd: null }));
+    if (room === "was killed") writeFileSync(path.join(ledger, ".agent-active"), "");
+    const state = loadState(stateDir);
+    state.openClaim!.modelBudget = { totalCents: 10, remainingCents: 0 };
+    saveState(stateDir, state);
+
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({
+      status: "execution-failed", reason: expect.stringMatching(/no model budget remaining/),
+    });
+    expect(events.some(event => event.event === "task.retry-scheduled")).toBe(false);
+    expect(loadState(stateDir).openClaim).toBeNull();
+    expect(loadState(stateDir).failedJobs).toEqual([expect.objectContaining({
+      task: TASK, cause: "attempts", attempts: 1, claimReleased: false, reason: expect.stringMatching(/no model budget remaining/),
+    })]);
+    expect(await releaseOwnClaims(ctx, agent)).toEqual([{ task: TASK, how: "released" }]);
+    expect(send).toHaveBeenCalledTimes(1);
+    // An unknown spend is never given again: no room started, and no second reservation.
+    expect(calls).toEqual([]);
+    expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
+    expect(existsSync(path.join(ledger, "1"))).toBe(false);
   });
 });

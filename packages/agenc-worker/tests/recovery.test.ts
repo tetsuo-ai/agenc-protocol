@@ -2128,7 +2128,9 @@ describe("transaction-boundary recovery", () => {
       expect(loadState(stateDir).openClaim?.modelBudget).toEqual({ totalCents: 50, remainingCents: 0 });
       expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
       expect(submitTaskResult).not.toHaveBeenCalled();
-      expect(loadState(stateDir).openClaim?.modelBudget?.remainingCents).toBe(0);
+      // It never gets a new budget, so no later try can run it: the job is given up and its claim can go back.
+      expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [],
+        failedJobs: [{ task: TASK, claimReleased: false, reason: expect.stringMatching(/no model budget remaining/) }] });
       return;
     }
     expect((await resumeOpenClaim(ctx, agent))?.status).toBe("submitted");

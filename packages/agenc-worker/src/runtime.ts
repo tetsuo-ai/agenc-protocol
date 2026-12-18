@@ -2136,6 +2136,8 @@ async function runAndSaveResult(
   /** Why the claim clock could not be read while this run was under way. */
   let clockFailure: unknown;
   let activeModelRound: { directory: string; round: number } | undefined;
+  /** Its model money is gone, or nobody knows what it spent, and neither is given again: no later try can run it. */
+  let noBudgetLeft = false;
   try {
     // A queued recovery tick can drain after shutdown. Cancellation must not
     // turn an already-spent reservation into an additional failed attempt.
@@ -2250,7 +2252,10 @@ async function runAndSaveResult(
           const again = resumableClaimRound(join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress), round);
           if (again !== null) { reservedCents = again; resumeRound = true; }
         }
-        if (reservedCents <= 0) throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
+        if (reservedCents <= 0) {
+          noBudgetLeft = true;
+          throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
+        }
         if (ctx.modelSpendDir) {
           const directory = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
           activeModelRound = { directory, round };
@@ -2321,7 +2326,7 @@ async function runAndSaveResult(
     noteJobFailure(ctx, task, reason, {
       rewardAmount: decodedTask.rewardAmount,
       ranWork: true,
-      ...(noCallFits && { noRetry: true }),
+      ...((noCallFits || noBudgetLeft) && { noRetry: true }),
     });
     return { status: "execution-failed", task, reason };
   } finally { clearInterval(watch); }
