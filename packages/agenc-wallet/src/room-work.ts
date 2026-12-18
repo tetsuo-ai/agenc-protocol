@@ -138,7 +138,7 @@ export interface RoomWorkPorts {
   /** The wallet's private socket folder, where each run's exchange is served. Default: the standalone wallet's. */
   exchangeDir?: string;
   execute?: Execute;
-  clusterTime?: () => Promise<number>;
+  clusterTime?: (options?: { fresh?: boolean }) => Promise<number>;
 }
 
 const runFile = (dir: string, task: string) => join(dir, "room-runs", task + ".json");

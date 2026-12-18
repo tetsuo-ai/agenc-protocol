@@ -290,9 +290,9 @@ export type WorkerContext = {
   /**
    * The cluster's clock, unix seconds. Optional: without it the worker reads
    * the Clock sysvar through `readAccount`, and failing that uses this
-   * computer's clock.
+   * computer's clock. The answer may be a moment old unless `fresh` is asked.
    */
-  clusterTime?: () => Promise<number>;
+  clusterTime?: (options?: { fresh?: boolean }) => Promise<number>;
   /**
    * Aborted when whoever runs the worker shuts down. A job program in
    * progress is then killed at once instead of outliving it; that is not a
@@ -347,9 +347,12 @@ export type WorkerContext = {
   candidateHashes?: Map<Address,string>;
   candidateScan?: number;
   refusals?: Map<string,{hash:string; snapshot?:string | undefined; scan?:number; generation:string; reason:string; expires?:number; retryAt?:number; unchanged:()=>boolean}>;
-  /** Synchronous local revision. Checking a refused job must not fetch the price again. */
   quoteLifetimeMs?: () => number;
-  allowanceGeneration?: (task:Task, metadata:Uint8Array|null, lastBudget?:number)=>string;
+  /**
+   * What the last seen price gives a job: its model budget in cents (at most `limit`), its cap and its margin. Synchronous:
+   * checking a refused job must not fetch the price again.
+   */
+  allowanceGeneration?: (task:Task, metadata:Uint8Array|null, limit?:number)=>string;
   revisionRefusals?: Map<Address,string>;
   budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
   checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; listing?: Address; signal?: AbortSignal; creator?: Address;
@@ -972,9 +975,12 @@ export type ProcessOutcome =
   | { status: "submitted"; task: Address; record: SubmissionRecord }
   | { status: "held"; task: Address }
   | { status: "dry-run"; task: Address }
-  /** `room`: the room refused the job (its check, its terms or its budget), not a read that failed. */
-  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true }
-  | { status: "claim-failed"; task: Address; reason: string }
+  /**
+   * `room`: the room refused the job (its check, its terms or its budget), not a read that failed.
+   * `repriced`: only the price moved, and it gives the job another model budget. Nothing was signed.
+   */
+  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true; repriced?: true }
+  | { status: "claim-failed"; task: Address; reason: string; repriced?: true }
   | { status: "execution-failed"; task: Address; reason: string };
 
 /**
@@ -2133,7 +2139,11 @@ async function runAndSaveResult(
     listing: (evidenceState.openClaim?.listing as Address | undefined) ?? null };
   let stdout: Buffer;
   let watch: ReturnType<typeof setInterval> | undefined;
+  /** Why the claim clock could not be read while this run was under way. */
+  let clockFailure: unknown;
   let activeModelRound: { directory: string; round: number } | undefined;
+  /** Its model money is gone, or nobody knows what it spent, and neither is given again: no later try can run it. */
+  let noBudgetLeft = false;
   try {
     // A queued recovery tick can drain after shutdown. Cancellation must not
     // turn an already-spent reservation into an additional failed attempt.
@@ -2151,7 +2161,12 @@ async function runAndSaveResult(
     const expired = new AbortController();
     const running = ctx.signal ? AbortSignal.any([ctx.signal,expired.signal]) : expired.signal;
     const expireIfDue = () => {
-      if (monotonicMs() >= cutoff) expired.abort(new DOMException("The claim expired.", "TimeoutError"));
+      try {
+        if (monotonicMs() >= cutoff) expired.abort(new DOMException("The claim expired.", "TimeoutError"));
+      } catch (error) {
+        // Thrown from the timer it would end the whole wallet. It ends this run only.
+        if (!running.aborted) expired.abort(clockFailure = error);
+      }
     };
     const checkTime = () => { expireIfDue(); running.throwIfAborted(); };
     watch = setInterval(expireIfDue, 100);
@@ -2243,7 +2258,10 @@ async function runAndSaveResult(
           const again = resumableClaimRound(join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress), round);
           if (again !== null) { reservedCents = again; resumeRound = true; }
         }
-        if (reservedCents <= 0) throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
+        if (reservedCents <= 0) {
+          noBudgetLeft = true;
+          throw new Error("This job has no model budget remaining. Previous spend is exhausted or unknown.");
+        }
         if (ctx.modelSpendDir) {
           const directory = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
           activeModelRound = { directory, round };
@@ -2291,7 +2309,9 @@ async function runAndSaveResult(
     // B binds the v2 pointer to the claim generation; v1 remains for earlier rooms.
     if (privateInputs && (stdout.length !== "agenc.private-output.v1:".length + 64 || !/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(stdout.toString("utf8"))))
       throw new Error("The room has not produced a protected delivery.");
-  } catch (error) {
+  } catch (caught) {
+    // The room only knows that it was stopped. A clock that failed is this try's own failure, and it counts.
+    const error = clockFailure ?? caught;
     const reason = formatDiagnosticError(error);
     if (error instanceof ExecutorError && error.detail.reason === "aborted") {
       // Stopped from outside, not the job failing: nothing is counted and the
@@ -2312,7 +2332,7 @@ async function runAndSaveResult(
     noteJobFailure(ctx, task, reason, {
       rewardAmount: decodedTask.rewardAmount,
       ranWork: true,
-      ...(noCallFits && { noRetry: true }),
+      ...((noCallFits || noBudgetLeft) && { noRetry: true }),
     });
     return { status: "execution-failed", task, reason };
   } finally { clearInterval(watch); }
@@ -2404,6 +2424,8 @@ interface CandidateOptions {
   inspect?: (facts: VerifiedCandidate) => void;
   reachedChosenTransport?: () => boolean;
   authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void | (() => void)>;
+  /** The model budget the person saw, in cents. A price that rose since gives the take no more. */
+  budgetLimit?: number;
 }
 
 export async function processCandidate(
@@ -2607,6 +2629,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   let budget: number | undefined;
   let expires: number | undefined;
   let priced = false;
+  let repriced = false as boolean;
   // Set while the host's room check runs: what it throws is the room's refusal of this job, not a failed read.
   let roomCheck = false;
   const acceptance = parseJobBrief(verifiedSpec).acceptance;
@@ -2628,7 +2651,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         if (duration <= 0n) throw new Error("The claim duration is unavailable.");
         timeout = Math.min(timeout, Number(duration) * 1000);
       }
-      const start=monotonicMs(), chainNow=await ctx.clusterTime();
+      const start=monotonicMs(), chainNow=await ctx.clusterTime({fresh:true});
       deadlineMs=deadlineFromChain(start,chainNow,timeout,decodedTask.deadline);
       if (ctx.expiringExecutorLogin?.()) {
         // The chain may extend a reviewed claim while it awaits the buyer. A finite bearer cannot cover it.
@@ -2660,12 +2683,14 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     budget = await ctx.modelBudgetForTask?.(decodedTask, task, listingMetadata);
     if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0))
       throw Object.assign(new Error("This job has no valid model budget."),{name:"ExecutorBudgetError"});
+    if (budget !== undefined && options.budgetLimit !== undefined) budget = Math.min(budget, options.budgetLimit);
+    // The offer is the budget in cents, its cap and its margin, not the price: a price that gives the same ones changes nothing.
+    const offer = () => ctx.allowanceGeneration?.(decodedTask,listingMetadata,options.budgetLimit);
+    const pricedOffer = budget !== undefined ? offer() : undefined;
     roomCheck = true;
     const guard = await ctx.checkExecutionReady?.({...requirements, preview:ctx.dryRun === true,
       ...(budget !== undefined && rounds(budget))});
     roomCheck = false;
-    // The budget was priced at this rate: signing at another one is a different offer.
-    const pricedGeneration = budget !== undefined ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) : undefined;
     assertAdmission = () => {
       try { ctx.assertNewClaimsOpen?.(); }
       catch (error) { admissionsClosed = true; throw error; }
@@ -2677,10 +2702,12 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
           (!hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) ||
           (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)))
         throw new Error("The claim admission changed.");
-      // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
-      if (pricedGeneration !== undefined && ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) !== pricedGeneration)
-        throw new Error("The claim admission changed: the price its budget was set at moved.");
       if (guard) guard();
+      // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
+      if (pricedOffer !== undefined && offer() !== pricedOffer) {
+        repriced = true;
+        throw new Error("The claim admission changed: the price its budget was set at moved.");
+      }
     };
     await admitExchange();
     if (ctx.dryRun) return {status:"dry-run",task};
@@ -2690,7 +2717,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     const kept = error instanceof Error && (["ExecutorBudgetError","ExecutorCapabilityError","RoomImageError"].includes(error.name) ||
         (error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === SELLER_SETUP_EXIT));
     if (kept) {
-      const current = () => error.name === "ExecutorBudgetError" ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) ?? "" : "";
+      const current = () => error.name === "ExecutorBudgetError" ? ctx.allowanceGeneration?.(decodedTask,listingMetadata) ?? "" : "";
       const allowance = current();
       const quoteMs = priced && error.name === "ExecutorBudgetError" ? ctx.quoteLifetimeMs?.() : undefined;
       refused.set(task+(chosen?"/chosen":"/automatic"),{hash:bytesToHex(new Uint8Array(verified.jobSpecHash)),snapshot:observedHash,scan,generation,reason,
@@ -2806,7 +2833,8 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
   try { assertAdmission?.(); }
-  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true }; }
+  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true,
+    ...(repriced && { repriced: true as const }) }; }
   // One parent-loss checkpoint covers the first dispatch, confirmation,
   // execution and durable submission. Recovery takes its own checkpoint.
   beforeClaim();
@@ -2910,7 +2938,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         state.openClaim = null;
         saveState(ctx.stateDir, state);
       }
-      return { status: "claim-failed", task, reason };
+      return { status: "claim-failed", task, reason, ...(repriced && !reservedSignature && { repriced: true as const }) };
     }
     const ambiguousSignature =
       error instanceof AgencError && error.signature !== null

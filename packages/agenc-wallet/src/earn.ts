@@ -28,7 +28,7 @@ import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource, type ServiceListing } from "@tetsuo-ai/marketplace-sdk";
+import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource, type ServiceListing, type Task } from "@tetsuo-ai/marketplace-sdk";
 import {
   requireClaimExecutor,
   acquireStateLock,
@@ -121,6 +121,8 @@ const codexFirstTurn = (plan: boolean) => (cents: number, promptBytes: number, c
 /** Agents that bill per call at a published first-call price and keep an identified, expiring login. */
 const pricedAgent = (agent?: string): boolean => agent === "acp" || agent === "pi";
 type ListingNeeds = {promptBytes?:number; requiredFiles?:readonly string[]; allowTextOnly?:boolean; privateInputs?:boolean; servicePin?:boolean; serviceDigest?:string; modelCapCents?:number; extraRoomFeatures?:boolean};
+/** The room checks that passed in one availability pass, each with the least model money its room named. */
+export type PassedChecks = Map<string, number>;
 export interface JobAdmission {
   claimCounts?: () => {tokens:number; calls:number};
   source: "own" | "external";
@@ -365,7 +367,7 @@ interface Running {
   firstDiscovery: Promise<void>;
   finishStartup: () => void;
   awaitingListings: boolean;
-  checkReady?: (signal?: AbortSignal, requirements?: JobAdmission) => Promise<() => void>;
+  checkReady?: (signal?: AbortSignal, requirements?: JobAdmission, preview?: boolean, policyOnly?: boolean, passed?: PassedChecks) => Promise<() => void>;
   controller: AbortController;
   done: Promise<void>;
   state: EarnState;
@@ -1011,7 +1013,7 @@ export class EarnHost {
     return this.#running.get(agentId)?.awaitingListings === true && this.canTakeJobs(agentId);
   }
 
-  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}, opening = false) {
+  async checkListingReady(agentId: string, signal?: AbortSignal, needs: ListingNeeds = {}, opening = false, passed?: PassedChecks) {
     const entry = this.#running.get(agentId);
     if (!entry?.checkReady || !this.canTakeJobs(agentId)) throw new Error("Worker discovery is unavailable");
     const stop = signal ? AbortSignal.any([signal,entry.controller.signal]) : entry.controller.signal;
@@ -1023,7 +1025,7 @@ export class EarnHost {
     };
     const local = opening && !Object.hasOwn(this.#options.agentExecutors ?? {}, agentId) &&
       !this.#options.checkExecutionReady && this.executorFor(agentId)?.readiness?.argv[2] === "self-test";
-    if (!local) return entry.checkReady(stop, admission);
+    if (!local) return entry.checkReady(stop, admission, false, false, passed);
 
     // On a fresh unlock, wait for the owner handshake. A resident wallet may already
     // have had one. A missing handshake must never hold the listing lock indefinitely.
@@ -1270,7 +1272,7 @@ export class EarnHost {
       };
     };
     let goodProbe: string | undefined;
-    const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false) => {
+    const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false, passed?: PassedChecks) => {
       const admission = requested && { ...requested, fileTransport: requested.fileTransport && !!fileLinkPrefix };
       const current = guard();
       current();
@@ -1328,6 +1330,12 @@ export class EarnHost {
         const proof = JSON.stringify([generation(),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
         const tracked = !named && !!(this.#options.defaultExecutorGeneration || this.#options.liveRoomState);
         if (preview && tracked && proof === goodProbe) return check;
+        const known = passed?.get(agent.agentId + proof);
+        if (known !== undefined) {
+          reportedMinimum = known;
+          check();
+          return check;
+        }
         const report = await runExecutor({
           argv: [...executor.readiness.argv.map(fill), ...admissionArgs(executor.readiness.argv,named ? undefined : this.#options.liveRoomState?.()), ...(admission && executor.readiness.argv[2] === "self-test" ?
             [...(admission.deadlineMs === undefined ? [] : ["boot:" + admission.deadlineMs]),
@@ -1355,6 +1363,7 @@ export class EarnHost {
         }
         check();
         goodProbe = proof;
+        passed?.set(agent.agentId + proof, reportedMinimum);
       } else if (executor.mode === "sandboxed") {
         throw new Error("The host must configure a job room readiness self-test before taking jobs.");
       }
@@ -1370,6 +1379,17 @@ export class EarnHost {
       if (!terms || typeof terms !== "object" || (terms.servicePin !== undefined && !validServicePin(terms.servicePin)))
         throw new Error("The hired service has invalid fulfilment terms.");
       return terms;
+    };
+    /** A job's model budget in cents at a SOL price. */
+    const modelBudget = (task: Task, metadata: Uint8Array | null | undefined, rate: number | null): number => {
+      const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
+      if (!terms) return jobPayCents(task.rewardAmount, rate, taskMint(task));
+      return serviceEconomics({
+        mint:taskMint(task), priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
+        operatorFeeBps: task.operatorFeeBps, referrerFeeBps: task.referrerFeeBps,
+        ...(terms.minimumMarginCents !== undefined && { minimumMarginCents: terms.minimumMarginCents }),
+        ...(terms.modelCapCents !== undefined && { modelCapCents: terms.modelCapCents }),
+      }).modelBudgetCents;
     };
     const roomWork = executor.isolatedJobRoom && executor.mode === "sandboxed" ? this.#options.roomWork?.(agent.agentId) : undefined;
     const ctx: WorkerContext = {
@@ -1393,10 +1413,14 @@ export class EarnHost {
       executorIdentity, executorProgram, refusals:new Map(),candidateHashes:new Map(),revisionRefusals:new Map(),
       modelBudgetCeiling:(task,metadata)=>(metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities))?.modelCapCents,
       ...(agent.quoteLifetimeMs && {quoteLifetimeMs:agent.quoteLifetimeMs}),
-      allowanceGeneration:(task,metadata,budget)=>{
+      // What the price gives, never the price itself: a move that leaves the same budget in cents changes nothing, and no
+      // SOL price changes a USDC job's.
+      allowanceGeneration:(task,metadata,limit)=>{
         const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
-        const cap = terms?.modelCapCents;
-        return JSON.stringify([cap,terms?.minimumMarginCents,cap !== undefined && budget !== undefined && budget >= cap ? null : agent.lastSolUsd?.()]);
+        let budget: number | string;
+        try { budget = Math.min(limit ?? Infinity,modelBudget(task,metadata,agent.lastSolUsd?.() ?? null)); }
+        catch (error) { budget = String(error); }
+        return JSON.stringify([terms?.modelCapCents,terms?.minimumMarginCents,budget]);
       },
       ...(roomWork && { roomWork }),
       checkTextRevision: async delivery => {
@@ -1442,17 +1466,7 @@ export class EarnHost {
       modelSpendDir: path.resolve(this.#dataDir, "..", "model-spend"),
       reserveAtLaunch: true,
       reserveRevisionBudget: executor.reserveRevisionBudget === true,
-      modelBudgetForTask: async (task, _address, metadata) => {
-        const rate = await agent.solUsd?.() ?? null;
-        const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
-        if (!terms) return jobPayCents(task.rewardAmount, rate, taskMint(task));
-        return serviceEconomics({
-          mint:taskMint(task), priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
-          operatorFeeBps: task.operatorFeeBps, referrerFeeBps: task.referrerFeeBps,
-          ...(terms.minimumMarginCents !== undefined && { minimumMarginCents: terms.minimumMarginCents }),
-          ...(terms.modelCapCents !== undefined && { modelCapCents: terms.modelCapCents }),
-        }).modelBudgetCents;
-      },
+      modelBudgetForTask: async (task, _address, metadata) => modelBudget(task, metadata, await agent.solUsd?.() ?? null),
       executorForTask: async (task, address, reservedCents, listing, metadata, request, acceptance, budgetTotalCents, claimExpires, claimRound, beforeLaunch, earlierDeadlineMs, resumeRound) => {
         // The room enforces the public job's agreed outputs on export. A private job's are in its staged bundle.
         const outputs = acceptance ? outputAgreementFromSpec({ acceptance: [...acceptance] }) : undefined;
@@ -1483,7 +1497,7 @@ export class EarnHost {
         // D's paired peer gets the verified request, usage reservation and the buyer-approved processing (or null).
         const privateProcessing = paired ? await this.#privateProcessing(agent.agentId, address).catch(() => null) : undefined;
         const deadline = executor.argv.includes("{jobDeadline}") ? Math.min(earlierDeadlineMs ?? Infinity,
-          await chainDeadline(() => this.#chain.clusterTime(),executor.timeoutMs,task.deadline,claimExpires ?? 0n)) : earlierDeadlineMs;
+          await chainDeadline(options => this.#chain.clusterTime(options),executor.timeoutMs,task.deadline,claimExpires ?? 0n)) : earlierDeadlineMs;
         let legacyExpiry: bigint | undefined;
         if (executor.argv.includes("{jobExpires}")) {
           const ends = [task.deadline, claimExpires ?? 0n].filter(time => time > 0n);
@@ -1815,7 +1829,7 @@ export class EarnHost {
       getMinimumBalanceForRentExemption: (space) =>
         this.#chain.getMinimumBalanceForRentExemption(space),
       // Review windows and claim times run on the chain's clock.
-      clusterTime: () => this.#chain.clusterTime(),
+      clusterTime: (options) => this.#chain.clusterTime(options),
       signal: this.#shutdown.signal,
       ...(this.#chain.findSettlementSignature !== undefined
         ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }

@@ -2128,7 +2128,9 @@ describe("transaction-boundary recovery", () => {
       expect(loadState(stateDir).openClaim?.modelBudget).toEqual({ totalCents: 50, remainingCents: 0 });
       expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
       expect(submitTaskResult).not.toHaveBeenCalled();
-      expect(loadState(stateDir).openClaim?.modelBudget?.remainingCents).toBe(0);
+      // It never gets a new budget, so no later try can run it: the job is given up and its claim can go back.
+      expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [],
+        failedJobs: [{ task: TASK, claimReleased: false, reason: expect.stringMatching(/no model budget remaining/) }] });
       return;
     }
     expect((await resumeOpenClaim(ctx, agent))?.status).toBe("submitted");
@@ -3871,6 +3873,82 @@ it("signs an automatic claim when a rate refresh leaves the price unchanged",asy
     });
   expect(refreshes).toBeGreaterThan(0);
   expect(result.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+});
+
+describe("the price moves during a claim",()=>{
+  const snapshot={owner:PARENT,executable:false,data:new Uint8Array()};
+  const candidate={task:TASK,creator:CREATOR,rewardAmount:REWARD,rewardMint:null,requiredCapabilities:1n,parentTask:PARENT};
+  type Guard={assertAuthorized(stage:"sign"|"send",signature?:string):void};
+
+  it("refuses a budget that changed while the room was checked",async()=>{
+    let cents=45;
+    const result=await attemptFreshClaimWithHireSnapshot(snapshot,async()=>{cents=44;},ctx=>{
+      ctx.modelBudgetForTask=async()=>cents;
+      ctx.allowanceGeneration=()=>String(cents);
+    });
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(result.outcome).toMatchObject({status:"skipped",retryable:true,repriced:true,reason:expect.stringContaining("the price its budget was set at moved")});
+    expect(loadState(result.stateDir).openClaim).toBeNull();
+  });
+
+  it("does not call a claim repriced when something else changed too",async()=>{
+    let cents=45;
+    const result=await attemptFreshClaimWithHireSnapshot(snapshot,async()=>()=>{throw new Error("This job room is no longer selected.");},ctx=>{
+      ctx.modelBudgetForTask=async()=>cents;
+      ctx.allowanceGeneration=()=>String(cents);
+      ctx.executorForTask=async()=>{cents=44;return undefined as never;};
+    });
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(result.outcome).toMatchObject({status:"skipped",reason:expect.stringContaining("no longer selected")});
+    expect(result.outcome).not.toHaveProperty("repriced");
+  });
+
+  it.each(["sign","send"] as const)("says a claim was only repriced when nothing was signed (moved before %s)",async moved=>{
+    let cents=45;
+    const result=await attemptFreshClaimWithHireSnapshot(snapshot,async()=>{},ctx=>{
+      ctx.modelSpendDir=path.join(ctx.stateDir,"outside-restore");
+      ctx.assertNewClaimsOpen=()=>{throw new Error("Stop before the claim of the first look.");};
+    });
+    const {ctx}=result;
+    delete ctx.assertNewClaimsOpen;
+    ctx.modelBudgetForTask=async()=>cents;
+    ctx.allowanceGeneration=()=>String(cents);
+    ctx.client={claimTaskWithJobSpec:async(_input:unknown,guard:Guard)=>{
+      if(moved==="sign") cents=44;
+      guard.assertAuthorized("sign");
+      cents=44;
+      guard.assertAuthorized("send","stand-in-signature");
+    }} as unknown as MarketplaceClient;
+    const outcome=await processCandidate(ctx,agent,candidate,{reachedChosenTransport:()=>false});
+    expect(outcome).toMatchObject({status:"claim-failed",reason:expect.stringContaining("the price its budget was set at moved")});
+    expect("repriced" in outcome).toBe(moved==="sign");
+    expect(loadState(result.stateDir).openClaim).toBeNull();
+  });
+
+  it("gives a take no more than the budget the person saw",async()=>{
+    let cents=45;
+    const ready=vi.fn(async(_input:Parameters<NonNullable<WorkerContext["checkExecutionReady"]>>[0])=>{});
+    const result=await attemptFreshClaimWithHireSnapshot(snapshot,ready,ctx=>{
+      ctx.assertNewClaimsOpen=()=>{throw new Error("Stop before the claim of the first look.");};
+    });
+    const {ctx}=result;
+    delete ctx.assertNewClaimsOpen;
+    ready.mockClear();
+    ctx.modelBudgetForTask=async()=>cents;
+    ctx.allowanceGeneration=(_task,_metadata,limit=Infinity)=>String(Math.min(limit,cents));
+    let saved:unknown;
+    ctx.client={claimTaskWithJobSpec:async(_input:unknown,guard:Guard)=>{
+      // It rises again before the signature: still the budget the person saw.
+      cents=47;
+      guard.assertAuthorized("sign");
+      saved=loadState(result.stateDir).openClaim?.modelBudget;
+      throw new AgencError("stop after the signature check",{signature:null});
+    }} as unknown as MarketplaceClient;
+    cents=46;
+    await processCandidate(ctx,agent,candidate,{budgetLimit:45});
+    expect(ready.mock.calls[0]?.[0].firstRoundCents).toBe(45);
+    expect(saved).toEqual({totalCents:45,remainingCents:45});
+  });
 });
 
 it("rechecks a restored discovery hash after a newer scan",async()=>{

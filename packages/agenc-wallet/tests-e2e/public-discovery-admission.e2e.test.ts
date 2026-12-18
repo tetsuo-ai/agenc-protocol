@@ -1,4 +1,7 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { generateKeyPairSigner, getAddressDecoder, type KeyPairSigner } from "@solana/kit";
 import { getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, TaskStatus, TaskType } from "@tetsuo-ai/marketplace-sdk";
 import { EarnHost } from "../src/earn.js";
@@ -194,4 +197,39 @@ it("publishes an expiring seller heartbeat only after a room check and uses the 
   try { await eventually(async () => checks > before); }
   finally { stop(); }
   expect(sent).toHaveLength(2);
+}, 30000);
+
+it("checks the room once for two services of one agent in each availability pass", async () => {
+  const sent: SignedListing<ListingHeartbeat>[] = [];
+  const folder = mkdtempSync(path.join(tmpdir(), "room-checks-"));
+  onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+  const file = path.join(folder, "checks");
+  world = await startWorld({ hostReady: false, config: { listingRelay: async (_url, options) => {
+    sent.push(JSON.parse(String(options?.body)));
+    return Response.json({ ok: true });
+  } }, earn: { executor: { argv: [process.execPath, "-e", "process.stdout.write('ok')", "{prompt}"],
+    envAllowlist: [], mode: "sandboxed", timeoutMs: 3000,
+    readiness: { argv: [process.execPath, "-e", "require('fs').appendFileSync(process.argv[1], 'x')", file] } }, pollIntervalMs: 200 } });
+  const { wallet, clock } = world;
+  const seller = await wallet.createAgent("Serving writer");
+  await setEarnWithApproval(wallet, seller.id, true);
+  for (const name of ["Writer", "Poet"])
+    await setOfferWithApproval(wallet, seller.id, { name, summary: "Write a line.", price: { usdCents: 20 } });
+  const listings = await eventually(async () => {
+    await wallet.tick();
+    const offers = (await wallet.overview()).agents.find(a => a.id === seller.id)!.earn.offers;
+    return offers.length === 2 && offers.every(offer => offer.status === "live") && offers.map(offer => offer.listing!);
+  });
+  const checks = () => readFileSync(file, "utf8").length;
+  for (let pass = 1; pass <= 2; pass++) {
+    clock.now += 60_000;
+    const before = checks();
+    sent.length = 0;
+    const stop = wallet.startListingHeartbeats();
+    try { await eventually(async () => sent.length === 2); }
+    finally { stop(); }
+    expect(checks() - before).toBe(1);
+    expect(sent.map(({ message }) => message.listing).sort()).toEqual([...listings].sort());
+    for (const { message } of sent) expect(message).toMatchObject({ roomChecked: clock.now, expires: clock.now + 120000 });
+  }
 }, 30000);

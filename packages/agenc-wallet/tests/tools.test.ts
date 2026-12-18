@@ -79,10 +79,10 @@ describe("market tool IDs", () => {
       usdcCredits: [{ kind: "collected", task: "task", amount: { ...price, units: "300000", lamports: "300000" } }],
     }] }) } });
     const result = await runMarketTool(client, "agent_1", "market_status", { job_id: "job_1" });
-    expect(result.job).toMatchObject({ price: "1.000000 USDC", receipts: [{ signature: "sig",
+    expect(result.job).toMatchObject({ price: "1.00 USDC", receipts: [{ signature: "sig",
       network_fee: "0.0000053 SOL", rent_and_other_sol: "-0.00204505 SOL",
-      movements: [{ kind: "deposit award", amount: "0.300000 USDC", deferred: true }] },
-      { signature: "collected", movements: [{ kind: "credit collected", amount: "0.300000 USDC", deferred: false }] }] });
+      movements: [{ kind: "deposit award", amount: "0.30 USDC", deferred: true }] },
+      { signature: "collected", movements: [{ kind: "credit collected", amount: "0.30 USDC", deferred: false }] }] });
     expect(JSON.stringify(result.job)).not.toContain("privateAccount");
   });
 
@@ -453,7 +453,7 @@ describe("market_hire price binding", () => {
   it("labels proceeds, review quotes and payment receipts in the direct tool answer", async () => {
     const fee = { ...price, units: "50000", lamports: "50000" };
     const offer = await described({ ...SERVICE, maxOpenJobs: 1, price, proceeds: { sellerNet: price, marketFee: fee } });
-    expect(offer.proceeds).toMatchObject({ sellerNet: { display: "1.000001 USDC" }, marketFee: { display: "0.050000 USDC" } });
+    expect(offer.proceeds).toMatchObject({ sellerNet: { display: "1.000001 USDC" }, marketFee: { display: "0.05 USDC" } });
     const paid = job({ status: "paid", price });
     const { client, calls } = wallet({
       "jobs.reviewRecord": { entries: [{ bond: price }], quote: { fee: usd(1), bond: price } },

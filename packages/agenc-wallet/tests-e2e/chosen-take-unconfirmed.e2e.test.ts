@@ -7,10 +7,13 @@
 // network, logs why, and its card comes back by itself; a take the network has not confirmed says "Taking the job.";
 // its row says so from the moment its claim is written ahead; a read of the claim that fails after the send keeps it
 // pending, never "taken", and it is settled by itself either way.
+//
+// 0.1.35 (2026-12-18, a 1 USDC job): any move of the SOL price during a take refused it. A move now counts only when it
+// gives the job another model budget in cents, and the take then tries once more by itself before it says so.
 import { afterEach, expect, it } from "vitest";
 import path from "node:path";
 import type { Address } from "@solana/kit";
-import { loadState } from "@tetsuo-ai/agenc-worker";
+import { ExecutorBudgetError, loadState } from "@tetsuo-ai/agenc-worker";
 import type { WorkerQuote } from "../src/client/types.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -19,7 +22,7 @@ afterEach(async () => { await world?.wallet.close(); world = undefined; });
 
 const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"],
   mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
-const EARN = { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 100 };
+const EARN = { executor, chosenRoomEnabled: () => true, pollIntervalMs: 100 };
 
 const NOT_SENT = "The take did not reach the network. Nothing was sent and nothing was spent. Take it again.";
 const TAKING = "Taking the job. Waiting for the network to confirm.";
@@ -29,14 +32,21 @@ type Next = "drop" | "land-then-lose" | null;
 
 async function setup() {
   const sends = { next: null as Next, count: 0 };
-  /** Dollars per SOL. While `moving`, every read finds a new one, as a live price feed does between reads. */
-  const price = { usd: 150, moving: false };
+  /** Dollars per SOL. Every read moves it by `step`, as a live price feed does between reads. */
+  const price = { usd: 151, step: 0, onRead: () => {} };
+  /** The first round's budgets the room was asked about, in cents, and what it does about one. */
+  const room = { asked: [] as number[], check: (_cents: number) => {} };
   /** While set, the network has not told whether a send landed: its blockhash has not run out yet. */
-  const network = { pending: false, failClaimReads: null as string | null, blockhash: null as Promise<void> | null };
+  const network = { pending: false, failClaimReads: null as string | null, blockhash: null as Promise<void> | null, extraRent: 0n };
   const log: string[] = [];
   world = await startWorld({
-    earn: EARN,
-    config: { prices: { solUsd: async () => price.moving ? (price.usd += 0.37) : price.usd }, log: line => { log.push(line); } },
+    earn: { ...EARN, checkExecutionReady: async ({ admission }) => {
+      const cents = admission?.firstRoundCents;
+      if (cents === undefined) return;
+      room.asked.push(cents);
+      room.check(cents);
+    } },
+    config: { prices: { solUsd: async () => { price.onRead(); return price.usd += price.step; } }, log: line => { log.push(line); } },
     chain: base => ({
       ...base,
       workOutcome: receipt => network.pending ? Promise.resolve("pending" as const) : base.workOutcome!(receipt),
@@ -45,6 +55,7 @@ async function setup() {
         if (network.failClaimReads !== null && account === network.failClaimReads) throw new Error("HTTP error (429): Too Many Requests");
         return base.readAccount(account);
       },
+      getMinimumBalanceForRentExemption: async space => await base.getMinimumBalanceForRentExemption(space) + network.extraRent,
     }),
     transport: base => ({ ...base,
       // While `blockhash` is set, the take waits before it is signed (a slow connection).
@@ -67,7 +78,7 @@ async function setup() {
   await wallet.setPolicy(id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
   await setEarnWithApproval(wallet, id, true);
   await eventually(async () => (await wallet.openWork(id).catch(() => null))?.jobs.length === 1);
-  return { wallet, id, task: job.task, sends, price, network, log };
+  return { wallet, id, task: job.task, sends, price, room, network, log };
 }
 
 const journal = (id: string) => loadState(path.join(world!.dataDir, "earn", id));
@@ -78,14 +89,17 @@ const takeCardBack = (id: string, task: string, before: string) => eventually(as
   world!.wallet.pendingWork().find(quote => quote.agentId === id && quote.action === "claim" && quote.job.task === task && quote.id !== before));
 
 it("says a take stopped before its claim was sent did not reach the network, and offers it again by itself", async () => {
-  const { wallet, id, task, sends, price, log } = await setup();
+  const { wallet, id, task, sends, price, room, log } = await setup();
   const quote = await wallet.quoteWork(id, task, "claim");
   const worker = await world!.balance(quote.job.worker);
   const before = sends.count;
-  // The incident: the dollar price moves while the take is under way, so its admission refuses it before the send.
-  price.moving = true;
+  room.asked.length = 0;
+  // The incident: the dollar price moves while the take is under way and gives the room another budget at every read, so
+  // the take's admission refuses it before the send, and refuses its second try too.
+  price.step = -4;
   await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(NOT_SENT);
-  price.moving = false;
+  price.step = 0;
+  expect(room.asked).toHaveLength(2);
   // Nothing was signed, sent or spent, and the job was never held.
   expect(sends.count).toBe(before);
   expect(journal(id).openClaim).toBeNull();
@@ -101,6 +115,78 @@ it("says a take stopped before its claim was sent did not reach the network, and
   expect(journal(id).openClaim).toMatchObject({ task });
   expect(await row(task)).toMatchObject({ status: "working" });
   expect((await row(task))?.sending).toBeUndefined();
+}, 30_000);
+
+it.each([
+  ["falls and leaves the same budget", -0.02],
+  ["rises", 4],
+])("takes a job at once while the price %s", async (_move, step) => {
+  const { wallet, id, task, sends, price, room } = await setup();
+  const quote = await wallet.quoteWork(id, task, "claim");
+  expect(quote.job.modelBudgetCents).toBe(67);
+  const before = sends.count;
+  room.asked.length = 0;
+  price.step = step;
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(sends.count - before).toBe(1);
+  // Once, and with no more than its card said.
+  expect(room.asked).toEqual([51]);
+  expect(journal(id).openClaim).toMatchObject({ task, modelBudget: { totalCents: 67 } });
+}, 30_000);
+
+it.each(["while the room is checked", "after its claim was written ahead"])(
+  "tries a take once more by itself when the price moves %s and gives the room another budget", async when => {
+  const { wallet, id, task, sends, price, room, network, log } = await setup();
+  const quote = await wallet.quoteWork(id, task, "claim");
+  const before = sends.count;
+  room.asked.length = 0;
+  if (when.startsWith("while")) room.check = () => { price.usd = 144; };
+  let sign = () => {};
+  if (when.startsWith("after")) network.blockhash = new Promise(resolve => { sign = resolve; });
+  const decided = wallet.decideWork(quote.id, true);
+  if (when.startsWith("after")) {
+    await eventually(async () => journal(id).openClaim?.phase === "claiming");
+    // The jobs list is read meanwhile, and the price with it.
+    price.usd = 144;
+    await wallet.openWork(id);
+    network.blockhash = null;
+    sign();
+  }
+  expect(await decided).toEqual({ approved: true });
+  expect(room.asked.at(0)).toBe(51);
+  expect(room.asked.at(-1)).toBe(48);
+  expect(sends.count - before).toBe(1);
+  expect(journal(id).openClaim).toMatchObject({ task, modelBudget: { totalCents: 64 } });
+  expect(log.some(line => line.includes("a take was not sent"))).toBe(false);
+}, 30_000);
+
+it.each(["the room cannot work for the new budget", "an approved amount changed too"])(
+  "ends a take whose price moved as before when %s", async why => {
+  const { wallet, id, task, sends, price, room, network, log } = await setup();
+  const quote = await wallet.quoteWork(id, task, "claim");
+  const worker = await world!.balance(quote.job.worker);
+  const before = sends.count;
+  room.asked.length = 0;
+  if (why.startsWith("the room")) {
+    room.check = cents => {
+      price.usd = 144;
+      if (cents < 51) throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
+    };
+  } else {
+    // The second price read after the room's check is the one for the yes. The first try has its amounts by then.
+    let reads = 0;
+    price.onRead = () => {
+      if (!room.asked.length || ++reads !== 2) return;
+      price.usd = 144;
+      network.extraRent = 1_000n;
+    };
+  }
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(NOT_SENT);
+  expect(room.asked).toEqual([51, 48]);
+  expect(sends.count).toBe(before);
+  expect(journal(id).openClaim).toBeNull();
+  expect(await world!.balance(quote.job.worker)).toBe(worker);
+  expect(log.find(line => line.includes("a take was not sent"))).toMatch(/price .*moved/);
 }, 30_000);
 
 it("keeps a take whose claim could not be read after a send that did not land, says it waits for the network, and offers it again once known", async () => {

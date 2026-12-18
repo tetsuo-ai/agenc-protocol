@@ -3,18 +3,22 @@
 import { afterEach, expect, it, vi } from "vitest";
 
 // The cards' time is on the machine's monotonic clock (/proc/uptime), which fake timers do not move: a test moves it here.
-const clock = vi.hoisted(() => ({ skewMs: 0 }));
+const clock = vi.hoisted(() => ({ skewMs: 0, broken: false }));
 vi.mock("@tetsuo-ai/agenc-worker", async importOriginal => {
   const original = await importOriginal<typeof import("@tetsuo-ai/agenc-worker")>();
-  return { ...original, monotonicMs: () => original.monotonicMs() + clock.skewMs };
+  return { ...original, monotonicMs: () => {
+    if (clock.broken) throw new Error("The claim clock is unavailable.");
+    return original.monotonicMs() + clock.skewMs;
+  } };
 });
-import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { ExecutorError } from "@tetsuo-ai/agenc-worker";
+import { CENT, eventually, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
 import { chainThrough, refusingConnection } from "./rpc-standin.js";
 
 const realTimeout = setTimeout;
 const executor = { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"], mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
 let world: World | undefined;
-afterEach(async () => { clock.skewMs = 0; vi.useRealTimers(); await world?.wallet.close(); world = undefined; });
+afterEach(async () => { clock.skewMs = 0; clock.broken = false; vi.useRealTimers(); await world?.wallet.close(); world = undefined; });
 
 /** One pending claim quote; 10 minutes at the server's 20 s tick; the app asks for the cards every 20 s (readPendingWork). */
 async function measure(looking: boolean, minutes = 10) {
@@ -140,3 +144,54 @@ it("finding 5: an expired card nobody reads is dropped by the pass and the walle
   expect(wallet.pendingWork()).toEqual([]);
   expect(connection.calls.length).toBeLessThanOrEqual(10);
 }, 240_000);
+
+// 2026-12-18: the claim clock failed inside a timer and the wallet ended. A pending card puts that clock in the wallet's
+// own pace timer, in its passes and in its 5 s check, and nobody awaits those.
+it("a claim clock that cannot be read drops the card, and the wallet goes on", async () => {
+  const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
+  world = await startWorld({ chain: chain => chainThrough(chain, () => connection.base), config: { now: () => Date.now() },
+    earn: { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 3_600_000 } });
+  const { wallet, sandbox } = world;
+  const { id } = await wallet.createAgent("Worker");
+  wallet.chooseWork(id, true);
+  const job = await sandbox.postOpenJob({ title: "Job", instructions: "Write one line.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await wallet.fundAgent(id, { usdCents: 2000 });
+  await wallet.setPolicy(id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(wallet, id, true);
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.jobs.length === 1);
+  const card = await wallet.quoteWork(id, job.task, "claim");
+  vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
+  wallet.setPolls({ looking: true, walletTickSeconds: 20 });
+  const step = async () => { await vi.advanceTimersByTimeAsync(5_000); await new Promise<void>(r => realTimeout(r, 3)); };
+  wallet.start();
+  await step();
+  expect(wallet.pendingWork()).toHaveLength(1);
+  clock.broken = true;
+  // Every look at the clock fails for a minute: no timer throws and no pass is left rejected (either ends the process).
+  for (let i = 0; i < 12; i++) await step();
+  expect(wallet.pendingWork()).toEqual([]);
+  // Nothing is sent on a clock that cannot be read.
+  await expect(wallet.decideWork(card.id, true)).rejects.toThrow(/expired/i);
+  // It answers again: the job is quoted anew, and the wallet's own timers still read that card once a minute.
+  clock.broken = false;
+  const again = wallet.quoteWork(id, job.task, "claim");
+  for (let i = 0; i < 12; i++) await step();
+  expect((await again).job.task).toBe(job.task);
+  connection.calls.length = 0;
+  for (let i = 0; i < 24; i++) await step();
+  expect(wallet.pendingWork()).toHaveLength(1);
+  expect(connection.calls.length).toBeGreaterThan(0);
+}, 120_000);
+
+it("a claim clock that cannot be read does not end the pass of a seller whose room just failed", async () => {
+  world = await startWorld({ earn: { executor, pollIntervalMs: 3_600_000, checkExecutionReady: async () => {
+    throw new ExecutorError("The room did not start.", { exitCode: 1, signal: null, reason: "exit" });
+  } } });
+  const { wallet } = world;
+  const { id } = await wallet.createAgent("Writer");
+  await setEarnWithApproval(wallet, id, true);
+  await setOfferWithApproval(wallet, id, { name: "Writer", summary: "Write a line.", price: { usdCents: 20 } });
+  await wallet.tick();
+  clock.broken = true;
+  await expect(wallet.tick()).resolves.toBeUndefined();
+}, 120_000);

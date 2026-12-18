@@ -2,7 +2,7 @@
 // longer wait, and then given up with the reason kept, instead of being run
 // again every poll in silence. Several given-up jobs in a row stop the worker
 // from taking new ones until whoever runs it clears that.
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -43,7 +43,17 @@ import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, SELLER_SETU
 import { RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
 import { browseOpenWork } from "../src/chosen.js";
-import { enrollClaimBudget, pinClaim } from "../src/revision-budget.js";
+import { enrollClaimBudget, pinClaim, spendClaimRound } from "../src/revision-budget.js";
+import { releaseOwnClaims } from "../src/upkeep.js";
+
+const clock = vi.hoisted(() => ({ broken: false }));
+vi.mock("../src/boot-clock.js", async (load) => {
+  const { monotonicMs } = await load<typeof import("../src/boot-clock.js")>();
+  return { monotonicMs: () => {
+    if (clock.broken) throw new Error("The claim clock is unavailable.");
+    return monotonicMs();
+  } };
+});
 
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const CREATOR = address("7Y9dRMi8ZtyDjLdSpzUCsxDgHooZTfp3RyYs2eZWmL39");
@@ -766,6 +776,52 @@ describe("a job in progress when the worker is stopped", () => {
   });
 });
 
+// 2026-12-18: the clock failed inside the timer that watches the deadline, and the wallet ended with a paid job running.
+describe("a job in progress when the claim clock cannot be read", () => {
+  it("ends that one try, counted and with why, and the worker goes on", async () => {
+    const { stateDir, ctx, events, runs, waitOut } = await heldJob();
+    const pidFile = path.join(stateDir, "job.pid");
+    const failing = ctx.config.executor;
+    // A job program that would run for half a minute.
+    ctx.config.executor = [
+      process.execPath,
+      "-e",
+      'require("node:fs").writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},30000)',
+      pidFile,
+      "{prompt}",
+    ];
+    const resuming = resumeOpenClaim(ctx, agent);
+    let pid = 0;
+    try {
+      await vi.waitFor(() => { pid = Number(readFileSync(pidFile, "utf8")); expect(pid).toBeGreaterThan(0); }, 5_000);
+      clock.broken = true;
+      const outcome = await Promise.race([
+        resuming,
+        new Promise((resolve) => setTimeout(() => resolve("still running"), 3_000)),
+      ]);
+      expect(outcome).toMatchObject({ status: "execution-failed", task: TASK, reason: "The claim clock is unavailable." });
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      clock.broken = false;
+      try {
+        if (pid > 0) process.kill(-pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    // Counted as a failed try, not as a stop from outside, so a clock that stays broken cannot run the job for ever.
+    expect(events.some((event) => event.event === "task.execution-stopped")).toBe(false);
+    expect(loadState(stateDir).openClaim).toMatchObject({
+      task: TASK, phase: "claimed", failures: 1, lastFailure: "The claim clock is unavailable.",
+    });
+    // The clock answers again: the next try runs the work.
+    ctx.config.executor = failing;
+    waitOut();
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ reason: expect.stringMatching(/exited with code 3/) });
+    expect(runs()).toBe(2);
+  });
+});
+
 describe("several jobs given up in a row", () => {
   it("stop the worker taking new jobs until that is cleared", async () => {
     const { stateDir, ctx, events, waitOut } = await heldJob({ inARow: 2 });
@@ -891,5 +947,38 @@ describe("a Core room try that failed with its spend written down", () => {
     expect(events.filter(event => event.event === "task.execution-failed").at(-1)).toMatchObject({
       reason: expect.stringMatching(/no model budget remaining/),
     });
+  });
+
+  // 2026-12-18: the wallet ended with a room at work, so nobody knows what it spent. No later try could run the job, and
+  // the worker still made three of them over 7 minutes before the buyer got the claim back.
+  it.each(["ended", "was killed"])("gives the job up at once when its wallet ended under it and its room %s, and the next pass gives the claim back", async room => {
+    const { stateDir, accounts, ctx, calls, ledger, events } = await budgetedJob("missing-usage");
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claim, claimData(1_800_000_000n - 600n));
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    ctx.client = { send } as unknown as MarketplaceClient;
+    // What such a run leaves: its whole reservation taken, and a model call whose cost was never written down.
+    spendClaimRound(path.dirname(ledger), WALLET, claim, 0, 6);
+    writeFileSync(path.join(ledger, "0.counts"), JSON.stringify({ tokens: 1_000_000, calls: 64 }));
+    writeFileSync(path.join(ledger, "0.usage"), JSON.stringify({ reservedCents: 6, costUsd: null }));
+    if (room === "was killed") writeFileSync(path.join(ledger, ".agent-active"), "");
+    const state = loadState(stateDir);
+    state.openClaim!.modelBudget = { totalCents: 10, remainingCents: 0 };
+    saveState(stateDir, state);
+
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({
+      status: "execution-failed", reason: expect.stringMatching(/no model budget remaining/),
+    });
+    expect(events.some(event => event.event === "task.retry-scheduled")).toBe(false);
+    expect(loadState(stateDir).openClaim).toBeNull();
+    expect(loadState(stateDir).failedJobs).toEqual([expect.objectContaining({
+      task: TASK, cause: "attempts", attempts: 1, claimReleased: false, reason: expect.stringMatching(/no model budget remaining/),
+    })]);
+    expect(await releaseOwnClaims(ctx, agent)).toEqual([{ task: TASK, how: "released" }]);
+    expect(send).toHaveBeenCalledTimes(1);
+    // An unknown spend is never given again: no room started, and no second reservation.
+    expect(calls).toEqual([]);
+    expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
+    expect(existsSync(path.join(ledger, "1"))).toBe(false);
   });
 });

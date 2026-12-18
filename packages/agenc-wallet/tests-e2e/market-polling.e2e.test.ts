@@ -312,7 +312,9 @@ it("sees a delivery on Home in a minute and another while hidden in five minutes
   await advance(w, 120);
   await settle(250);
   expect(await status(w, second.id)).toBe("delivered");
-  expect(rpc.counts().batched.second).toBe(1);
+  // One check in five minutes. It found a worker, so it read the job once more with that worker's accounts, in one request.
+  expect(rpc.counts().batched.second).toBe(2);
+  expect(rpc.counts().singles.second ?? 0).toBe(0);
 }, 90_000);
 
 it("sees an automatic payment just after the third delivery's deadline and stops reading the closed job", async () => {

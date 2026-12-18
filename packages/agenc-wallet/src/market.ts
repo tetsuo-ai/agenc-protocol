@@ -358,7 +358,7 @@ export async function findListingGate(
 ): Promise<GateAccounts | null> {
   const { root, candidates } = moderators ?? await candidateModerators(chain, services);
   if (!root.enabled) return { moderator: root.authority, moderatorIsAttestor: false };
-  const nowSecs = await chain.clusterTime();
+  const nowSecs = await chain.clusterTime({ fresh: true });
   for (const moderator of candidates) {
     const isAuthority = moderator === root.authority;
     if (!isAuthority && !(await isLiveAttestor(chain, moderator))) continue;
@@ -407,7 +407,7 @@ export async function findTaskGate(
   input: { task: Address; creator: Address; jobSpecHash: Uint8Array },
 ): Promise<GateAccounts | null> {
   const { root, candidates } = await candidateModerators(chain, services);
-  const nowSecs = await chain.clusterTime();
+  const nowSecs = await chain.clusterTime({ fresh: true });
   for (const moderator of candidates) {
     const isAuthority = moderator === root.authority;
     if (!isAuthority && !(await isLiveAttestor(chain, moderator))) continue;
@@ -1033,7 +1033,7 @@ export async function readTurnDownOnChain(
   if (!source) throw new WalletError("NETWORK","The job terms could not be verified.");
   const bond = taskMint(source)
     ? (await tokenLedger(read ? {readRawAccount: read} : chain,task,source.creator)).bond : turnDown.bondToDispute;
-  const stage = facade.turnDownStage(turnDown, await (clock ? clock() : chain.clusterTime()));
+  const stage = facade.turnDownStage(turnDown, await (clock ? clock() : chain.clusterTime({ fresh: true })));
   const agent = await readAgent(chain, providerAgent, read);
   return {
     disputable: turnDown.disputable,
@@ -1078,7 +1078,8 @@ export async function observeAccounts(chain: Chain, addresses: readonly Address[
   if (!unique.length || (fallback && unique.length === 1) || unique.length > 100) return undefined;
   let accounts: Awaited<ReturnType<Chain["readRawAccounts"]>>;
   try {
-    accounts = await chain.readRawAccounts(unique);
+    // One account costs less by itself than in a batch.
+    accounts = unique.length === 1 ? [await chain.readRawAccount(unique[0]!)] : await chain.readRawAccounts(unique);
     if (accounts.length !== unique.length || unique.some((_, i) => accounts[i] === undefined)) {
       throw new WalletError("NETWORK", "The network returned an incomplete batch.");
     }
@@ -1571,7 +1572,7 @@ export async function sendDisputeTurnDown(
       "The marketplace has suspended this agent, and a suspended agent cannot dispute a turn-down. If nobody disputes it in time, the price goes back to the buyer.",
     );
   }
-  if ((await chain.clusterTime()) > turnDown.disputeUntil) {
+  if ((await chain.clusterTime({ fresh: true })) > turnDown.disputeUntil) {
     throw new WalletError("NOT_ALLOWED", "The time to dispute this turn-down is over.");
   }
   const submission = await readSubmission(chain, task, providerAgent);

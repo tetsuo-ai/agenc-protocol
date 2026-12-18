@@ -739,6 +739,47 @@ it("requires the current native image probe to show a picker result",async()=>{
   } finally {await earn.stopAll();}
 });
 
+it("shares one room check between services with the same needs, inside one pass only", async () => {
+  const fs = await import("node:fs"), dir = mkdtempSync(path.join(tmpdir(), "shared-check-")); folders.push(dir);
+  const runs = path.join(dir, "runs"), bad = path.join(dir, "bad"), program = path.join(dir, "room.mjs");
+  fs.writeFileSync(program, `import { appendFileSync, existsSync } from "node:fs";
+    appendFileSync(process.argv[3], process.argv.at(-1) + " ");
+    process.stdout.write('{"minimumModelCents":5}');
+    process.exitCode = existsSync(process.argv[4]) ? 1 : 0;`);
+  let generation = "1";
+  const earn = host({ executor: { ...local, mode: "sandboxed", jobRoom: true, isolatedJobRoom: true,
+    readiness: { argv: [process.execPath, program, "self-test", runs, bad] } }, defaultExecutorGeneration: () => generation });
+  void earn.start({ agentId: "seller", signer: { address: "fixture" } as never, minRewardLamports: 0n });
+  try {
+    await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
+    (seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext).log({ event: "watch.started" });
+    const ran = () => fs.readFileSync(runs, "utf8").trim().split(" ");
+    const pass = new Map<string, number>();
+    const check = (needs = {}, passed = pass) => earn.checkListingReady("seller", undefined, needs, false, passed);
+    await check();
+    await check({ promptBytes: 400 });
+    expect(ran()).toEqual(["public"]);
+    // The least model money the room named holds for every service that shares its check.
+    await expect(check({ modelCapCents: 4 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    expect(ran()).toEqual(["public"]);
+    // Other needs, another pass and another room each get their own.
+    await check({ servicePin: true });
+    await check({}, new Map());
+    const shared = await check();
+    generation = "2";
+    expect(shared).toThrow(/no longer selected/);
+    await check();
+    expect(ran()).toEqual(["public", "service", "public", "public"]);
+    // A check that failed is never shared.
+    fs.writeFileSync(bad, "");
+    generation = "3";
+    for (const runsSoFar of [5, 6]) {
+      await expect(check()).rejects.toThrow();
+      expect(ran()).toHaveLength(runsSoFar);
+    }
+  } finally { await earn.stopAll(); }
+});
+
 it("keeps the full chosen file delivery allowance and both buyer revisions", async () => {
   const earn=host({executor:{...local,mode:"sandboxed",isolatedJobRoom:true},roomWork:()=>({} as never),checkExecutionReady:async()=>{},
     liveRoomState:()=>({agent:"acp",identity:"acp:grok:"+"b".repeat(64),ready:true,coreCommand:null,generation:"one",

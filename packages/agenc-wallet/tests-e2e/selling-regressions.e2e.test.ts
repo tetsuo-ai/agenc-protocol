@@ -126,5 +126,6 @@ it("authorizes at most one job price across failing attempts and a wallet restar
   world.wallet = await world.reopen({ earn });
   await eventually(async () => loadState(stateDir).failedJobs.length === 1);
   expect(readFileSync(logFile, "utf8")).toBe("50\n");
-  expect(loadState(stateDir).failedJobs[0]?.attempts).toBe(3);
+  // The second try finds no budget, so it is the last one.
+  expect(loadState(stateDir).failedJobs[0]?.attempts).toBe(2);
 }, 15_000);

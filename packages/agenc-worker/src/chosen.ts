@@ -335,14 +335,16 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
     ...(relisted && { relisted: true as const }), ...(shortOfMoney && { shortOfMoney }) };
 }
 
+/** `budgetLimit`: the model budget the person saw, in cents. A take never gets more. */
 export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal, task: Address,
   authorize: (job: OpenWork, readCurrent: () => Promise<OpenWork | null>) => Promise<void | (() => void)>,
-  reachedTransport?: () => boolean) {
+  reachedTransport?: () => boolean, budgetLimit?: number) {
   const read = await readTaskAccount(ctx, task);
   if (read.kind !== "task") throw notTakeable(read.kind);
   if (!ctx.withChosenRoom) throw new Error("This job is unavailable.");
-  const result = await ctx.withChosenRoom(room => processCandidate({ ...ctx, signal: room }, agent, candidate(task, read.task), {
-    signal, ...(reachedTransport && { reachedChosenTransport: reachedTransport }), authorizeChosen: async (facts, budget) => {
+  const take = () => ctx.withChosenRoom!(room => processCandidate({ ...ctx, signal: room }, agent, candidate(task, read.task), {
+    signal, ...(reachedTransport && { reachedChosenTransport: reachedTransport }), ...(budgetLimit !== undefined && { budgetLimit }),
+    authorizeChosen: async (facts, budget) => {
       const job = await openTerms(ctx, agent, task, facts, budget);
       if (!job) throw new Error("The chosen job changed.");
       return authorize(job, async () => {
@@ -352,6 +354,14 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
       });
     },
   }));
+  let result = await take();
+  // The price moved meanwhile and gives this job another model budget. Nothing was signed, so it is tried once more at the
+  // new price: every check runs again, and `authorize` compares the amounts the person approved again.
+  if ("repriced" in result) {
+    const again = await take();
+    // Refused by the agent's own rules at that price: the take ends as its first try did.
+    if (again.status !== "skipped" || !again.room) result = again;
+  }
   // The room refused it before anything was signed: in the words the jobs list gives (`inspect`).
   if (result.status === "skipped" && result.room) {
     const cached = cachedJobRefusal(ctx, task, true);

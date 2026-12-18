@@ -46,7 +46,7 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
   if ((input.action === "cancel" || input.action === "cleanup") && input.entryId !== "") return contestUnavailable("This action applies to the whole contest.");
   const task = job.task as Address;
   const { treasury } = await readProtocolConfig(chain);
-  const clock = await chain.clusterTime();
+  const clock = await chain.clusterTime({ fresh: true });
   const claims = await contestClaims(chain, task);
   const entry = job.contestEntries?.find(e => e.id === input.entryId && e.status === "submitted");
   const selected = claims.find(c => input.action === "reclaim" ? c.claim === input.entryId : c.workerAgent === entry?.worker);

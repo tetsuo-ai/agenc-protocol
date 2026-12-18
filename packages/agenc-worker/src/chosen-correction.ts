@@ -49,7 +49,7 @@ async function runCorrection(ctx: WorkerContext, agent: WorkerAgent, signal: Abo
     const admit = await ctx.checkExecutionReady?.({task,creator:read.task.creator,requiredCapabilities:read.task.requiredCapabilities,
       acceptance:marker.jobEvidence?.acceptance ?? [],revision:true,reviewFiles:reviewInputs.length,firstRoundCents:cents,promptBytes:Buffer.byteLength(JSON.stringify(prompt)),signal:stop});
     const start = monotonicMs();
-    const now = await ctx.clusterTime!();
+    const now = await ctx.clusterTime!({ fresh: true });
     // Stop early enough to submit, and before the early release pause, so the
     // owner can still deliver or give the claim back after the correction.
     const cutoff = correctionCutoff(held);
@@ -96,7 +96,7 @@ async function runCorrection(ctx: WorkerContext, agent: WorkerAgent, signal: Abo
     if (revised === hash) throw new Error("The room returned the same result. Review it before submitting.");
     const current = await heldWork(ctx, agent);
     if (current?.task !== task || !current.canSubmit || current.resultHash !== hash ||
-        await ctx.clusterTime!() >= end) throw new Error("The claim changed before the correction finished.");
+        await ctx.clusterTime!({ fresh: true }) >= end) throw new Error("The claim changed before the correction finished.");
     const latest = loadState(ctx.stateDir);
     if (latest.openClaim?.execution?.resultHashHex !== hash) throw new Error("The result changed.");
     stop.throwIfAborted();

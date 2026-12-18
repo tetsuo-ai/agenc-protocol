@@ -210,9 +210,10 @@ describe("earning on practice money", () => {
       const job = (await wallet.listJobs({ role: "working" }, true)).find((entry) => entry.id === jobId);
       return job?.status === "failed" ? job : null;
     }, 30_000);
+    // Its model money went with the first run, so the second try is the last one.
     expect(failed).toMatchObject({
       title: "Write a line",
-      statusText: "Your agent stopped after 3 tries: the program that does the work kept failing.",
+      statusText: "Your agent stopped after 2 tries: the program that does the work kept failing.",
     });
     // It shows what the job would have paid.
     expect(failed.price.lamports).toBe((50n * CENT).toString());

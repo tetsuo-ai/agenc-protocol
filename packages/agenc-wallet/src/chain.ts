@@ -58,6 +58,8 @@ import { abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcT
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
+/** How long a clock that was read serves the callers that did not ask for a fresh one. */
+const CLOCK_SAMPLE_MS = 2_000;
 const MAX_MULTIPLE_ACCOUNTS = 100;
 // Larger account batches cannot use the marketplace proxy's settlement reserve.
 const MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS = 8;
@@ -143,8 +145,11 @@ export interface Chain {
   /** Several balances in one request, in the order asked. */
   getBalances(accounts: readonly Address[]): Promise<bigint[]>;
   getMinimumBalanceForRentExemption(space: number): Promise<bigint>;
-  /** The cluster's clock, unix seconds. */
-  clusterTime(): Promise<number>;
+  /**
+   * The cluster's clock, unix seconds, as it was read: up to 2 s ago, or now when `fresh` is asked. Ask for a fresh one
+   * right before a signature and wherever time must still be left: an older clock shows more time than there is.
+   */
+  clusterTime(options?: { fresh?: boolean }): Promise<number>;
   /** Program-account scans (task discovery for the earn side). */
   readonly gpa: ProgramAccountsSource;
   /**
@@ -488,11 +493,13 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // even a second check while the first is in flight needs its own observation.
   type Row = Awaited<ReturnType<typeof fetchOne>>;
   type Batch = { keys: Address[]; result: Promise<readonly Row[]> };
+  const newClocks = () => new Map<AbortSignal | undefined, Promise<number>>();
   const newBatches = () => ({
     statuses: batchStatuses(baseRpc),
     action: new Map<AbortSignal | undefined, Batch>(),
     display: new Map<AbortSignal | undefined, Batch>(),
     poll: new Map<AbortSignal | undefined, Batch>(),
+    clocks: { action: newClocks(), display: newClocks(), poll: newClocks() },
   });
   // The first caller dispatches the batch. Never let a settlement take an
   // approval's retry budget or make an approved read wait out its pause.
@@ -529,6 +536,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (batch.keys.length === max) groups.delete(signal);
     return (await batch.result)[index]!;
   };
+  let clock: { seconds: number; at: number } | undefined;
+  const keptClock = () => clock && Date.now() >= clock.at && Date.now() - clock.at < CLOCK_SAMPLE_MS ? clock.seconds : undefined;
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
   const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
@@ -798,14 +807,33 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       });
       return read;
     },
-    async clusterTime() {
-      return network(async () => {
+    // Many checks ask for the clock at once. They share the read on its way, with the same company as an account
+    // batch, then its answer for a moment. The answer is never moved on by the time since: a clock ahead of the
+    // chain's could start a step too early.
+    clusterTime: (options) => {
+      const signal = transportSignal();
+      const reads = batches().clocks[readPurpose.getStore() ?? "action"];
+      if (!options?.fresh && !signal?.aborted) {
+        const kept = keptClock();
+        if (kept !== undefined) return Promise.resolve(kept);
+        const reading = reads.get(signal);
+        if (reading) return reading;
+      }
+      const read = network(async () => {
         const value = await fetchInfo(CLOCK_SYSVAR_ADDRESS);
         if (value === null) throw new Error("clock sysvar is missing");
         const bytes = Buffer.from(value.data[0], "base64");
         if (bytes.length < 40) throw new Error("clock sysvar is malformed");
         return Number(bytes.readBigInt64LE(32));
       });
+      reads.set(signal, read);
+      const done = () => { if (reads.get(signal) === read) reads.delete(signal); };
+      read.then(seconds => {
+        done();
+        // An older read can answer last. It does not take the place of a newer clock.
+        if (seconds >= (keptClock() ?? 0)) clock = { seconds, at: Date.now() };
+      }, done);
+      return read;
     },
     gpa: rpc,
     contestHistory: (task, since, checkpoint) => network(() => readContestHistory(rpc, task, since, checkpoint)),
