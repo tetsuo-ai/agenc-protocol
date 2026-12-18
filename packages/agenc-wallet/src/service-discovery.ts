@@ -515,6 +515,8 @@ export class ServiceDiscovery {
     const recordOf = (row: CatalogRow): TrustRecord => knownRecord(context.known, row) ?? EMPTY_RECORD;
     scored.sort(
       (a, b) =>
+        // A service without a delivery period cannot be hired: last, whatever order the person chose.
+        Number(a.row.deliverySecs === null) - Number(b.row.deliverySecs === null) ||
         selectedOrder(params.sort, a.row, b.row, recordOf) ||
         b.inName - a.inName ||
         // A service nobody can read about goes below the ones that say what they do.

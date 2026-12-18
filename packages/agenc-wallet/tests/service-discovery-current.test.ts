@@ -158,6 +158,22 @@ describe("a search checks the site's list against the chain", () => {
     expect(service).toMatchObject({ price: { lamports: "30000000", usdCents: 300 }, deliverySecs: 7200, listingVersion: "2", maxPriceCents: 300 });
   });
 
+  it("puts a service without a delivery period last in every order: nobody can hire it", async () => {
+    const m = market();
+    // The cheapest of the three, with a better record than the others.
+    const stuck = { deliverySecs: null, priceLamports: 1_000_000n };
+    m.setList([row(10, { ...stuck, rating: 5, ratingCount: 9, jobsDone: 9 }), row(11), row(12, { priceLamports: 20_000_000n })]);
+    m.chain.set(at(10), onChain(10, stuck));
+    m.chain.set(at(11), onChain(11));
+    m.chain.set(at(12), onChain(12, { priceLamports: 20_000_000n }));
+    const order = async (params: Parameters<typeof m.find>[0]) => (await m.find(params)).services.map((s) => s.name);
+    expect((await order({ limit: 50 })).at(-1)).toBe("Service 10");
+    expect(await order({ limit: 50, sort: "price_low" })).toEqual(["Service 11", "Service 12", "Service 10"]);
+    expect(await order({ limit: 50, sort: "price_high" })).toEqual(["Service 12", "Service 11", "Service 10"]);
+    // The words of the search do not lift it either.
+    expect((await order({ limit: 50, query: "service" })).at(-1)).toBe("Service 10");
+  });
+
   it("asks the chain once a search, and only about the services it may show", async () => {
     const m = market();
     m.setList([row(10), row(11), row(12)]);
