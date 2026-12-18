@@ -1,7 +1,7 @@
 import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
 import { expect, it } from "vitest";
 import { MAX_DELIVERY_FILE_BYTES, withFiles } from "../src/client/delivery-files.js";
-import { missingPublicFiles } from "../src/delivery-evidence.js";
+import { checkPublicFiles, missingPublicFiles } from "../src/delivery-evidence.js";
 import { createHostedServices, sha256Hex } from "../src/services.js";
 
 const bytes = Buffer.from("Welcome aboard!");
@@ -83,4 +83,27 @@ it.each([503, 429, "DNS", "offline"])("retries a hosted file after %s and a regi
   await expect(check()).rejects.toMatchObject(retry);
   restored = true;
   expect(await check()).toEqual(["absent.txt"]);
+});
+
+/** What a delivery whose recorded text is `body` lacks, for a job that names `required`. */
+const asDelivered = (body: string, required: readonly string[], check: typeof checkPublicFiles | typeof missingPublicFiles = checkPublicFiles) => {
+  const text = Buffer.from(body);
+  return check({ ...createHostedServices(), fetchResult: async () => ({ bytes: text, uri: null }) }, sha256Hex(text), Buffer.from(sha256Hex(text)), required);
+};
+const summary = "Pull request 27 is ready.\nThree lines about the change.";
+
+// 0.1.37: the marketplace's command line hands in one file as the delivery itself, without a list.
+it.each(["result.md", "notes.txt", "rows.csv", "data.json"])("a plain text may be the one required file %s, and still counts as missing it", async name => {
+  expect(await asDelivered(summary, [name])).toEqual({ missing: [name], textAsFile: true });
+  expect(await asDelivered(summary, [name], missingPublicFiles)).toEqual([name]);
+});
+
+it.each([
+  ["the job names two files", summary, ["result.md", "notes.txt"]],
+  ["the job names a picture", summary, ["chart.png"]],
+  ["the text is blank", " \n\n", ["result.md"]],
+  ["the delivery lists other files", withFiles("Here it is.", [file], "https://store.test/artifacts/"), ["result.md"]],
+  ["its file list cannot be read", `${summary}\n\n---\nFiles with this delivery:\n1. result.md\n`, ["result.md"]],
+] as const)("a delivery is not the required file when %s", async (_, body, required) => {
+  expect(await asDelivered(body, required)).toEqual({ missing: required, textAsFile: false });
 });

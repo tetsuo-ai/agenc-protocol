@@ -83,6 +83,8 @@ it("warns about a third delivery that still lacks a required file without a revi
   const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
   expect(quote?.submissionCount).toBe(3);
   expect(quote?.actions).not.toContain("change");
+  // Its text may be the one file the job names, so the person can still pay after reading it (0.1.37).
+  expect(quote).toMatchObject({ missingRequiredFiles: ["welcome.txt"], textAsFile: true, canPay: true });
 
   const [validation] = await findTaskValidationConfigPda({ task });
   const buyerBefore = await world.balance(wallet.mainAddress);
@@ -96,7 +98,7 @@ it("warns about a third delivery that still lacks a required file without a revi
   expect(watched.status).toBe("delivered");
   expect(watched.canApprove).toBe(true);
   expect(watched.requiredFileNotice).toMatch(/Missing required file: welcome\.txt\. The wallet cannot ask for changes on this delivery\./);
-  expect(watched.requiredFileNotice).toContain("Payment may be collected from");
+  expect(watched.requiredFileNotice).toContain("Its text may be that file. Read it in Market. Payment may be collected from");
   // Nothing was sent: no third change request, no payment.
   expect(await world.balance(wallet.mainAddress)).toBe(buyerBefore);
   expect(await world.balance(authority.address)).toBe(workerBefore);

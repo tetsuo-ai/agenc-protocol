@@ -211,6 +211,32 @@ it("a review ending in 10 minutes is protected in time", async () => {
   expect(secondsToProtect).toBeLessThanOrEqual(15);
 }, 120_000);
 
+// 0.1.37: the marketplace's command line hands in the one text file a job names as the delivery itself. The person reads
+// it first. Without an answer the wallet asks for the file when half of the review time is gone, nobody looking.
+it("a plain text in place of the one file waits for the person, then goes back on time", async () => {
+  beatMs = 50;
+  const halfSecs = 4 * 3600, earlySecs = 6 * 60;
+  let task!: Address, worker!: Address, jobId = "", askedAt = -1;
+  let before: { status: string; requiredFileNotice?: string | undefined } | undefined;
+  await counted(async w => {
+    const job = await postedAndDelivered(w, 2 * halfSecs);
+    [jobId, task, worker] = [job.id, job.task as Address, job.workerAgent];
+    w.sandbox.advanceClock(halfSecs - earlySecs);
+  }, async w => {
+    before = await w.wallet.getJob(jobId, true);
+    // Read from the chain, not through the wallet: a look in Market must not be what wakes it.
+    for (let t = 30; t <= 15 * 60 && askedAt < 0; t += 30) {
+      await advanceBoth(w, 30_000);
+      if ((await inspectJob(w.sandbox.chain, task, worker))?.status !== "pending_validation") askedAt = t;
+    }
+    expect(await w.wallet.getJob(jobId, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: "Asked for changes: welcome.txt is missing." });
+  }, p => p.set({ looking: false, visible: false, walletTickSeconds: 20 }));
+  expect(before?.status).toBe("delivered");
+  expect(before?.requiredFileNotice).toContain("Missing required file: welcome.txt. The text of the delivery may be that file.");
+  expect(askedAt).toBeGreaterThanOrEqual(earlySecs - 60);
+  expect(askedAt).toBeLessThanOrEqual(earlySecs + 150);
+}, 120_000);
+
 it("does not accelerate an unchanged text job when the review is shorter than the landing margin", async () => {
   beatMs = 50;
   await counted(async w => {
