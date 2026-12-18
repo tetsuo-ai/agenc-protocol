@@ -9067,7 +9067,13 @@ export class AgencWallet {
           await checkWorkFiles(Buffer.from(execution.resultBytesBase64, "base64"), workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha)));
         }
         rate = await this.#workRate();
-        checkTerms(current);
+        try { checkTerms(current); }
+        catch (error) {
+          // A take tries once more by itself when the price moved. With other amounts than the approved ones it ends as
+          // its first try did, and its card comes back with them.
+          if (action === "claim" && readCurrent) throw new ChosenTakeNotSent("The price moved, and the amounts changed before the second try.");
+          throw error;
+        }
         checkBalance((await balance()).sol);
         check();
         readCurrent = reread;
@@ -9141,7 +9147,7 @@ export class AgencWallet {
         await feeQuote.run({ prices: entry.prices, workSizes: entry.workSizes, checked: new Set(), expectedFee: BigInt(job.networkFee.lamports) }, () =>
           inTransportScope({ signal, sending, beforeSend, finalCheck, confirmed: () => {} }, async () => {
             if (action === "claim") {
-              await takeOpenWork(ctx, agent, signal, task, authorize, () => sent).catch((error: unknown) => {
+              await takeOpenWork(ctx, agent, signal, task, authorize, () => sent, job.modelBudgetCents ?? undefined).catch((error: unknown) => {
                 // The room refused it before anything was signed: its words, not "could not confirm" (0.1.23).
                 if (!sent && error instanceof ChosenWorkRefused) throw new WalletError("NOT_ALLOWED", error.message, { retryable: error.retryable, cause: error });
                 throw error;

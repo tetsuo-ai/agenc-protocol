@@ -28,7 +28,7 @@ import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource, type ServiceListing } from "@tetsuo-ai/marketplace-sdk";
+import { findAgentPda, values, type AgentRegistration, type ProgramAccountsSource, type ServiceListing, type Task } from "@tetsuo-ai/marketplace-sdk";
 import {
   requireClaimExecutor,
   acquireStateLock,
@@ -1380,6 +1380,17 @@ export class EarnHost {
         throw new Error("The hired service has invalid fulfilment terms.");
       return terms;
     };
+    /** A job's model budget in cents at a SOL price. */
+    const modelBudget = (task: Task, metadata: Uint8Array | null | undefined, rate: number | null): number => {
+      const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
+      if (!terms) return jobPayCents(task.rewardAmount, rate, taskMint(task));
+      return serviceEconomics({
+        mint:taskMint(task), priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
+        operatorFeeBps: task.operatorFeeBps, referrerFeeBps: task.referrerFeeBps,
+        ...(terms.minimumMarginCents !== undefined && { minimumMarginCents: terms.minimumMarginCents }),
+        ...(terms.modelCapCents !== undefined && { modelCapCents: terms.modelCapCents }),
+      }).modelBudgetCents;
+    };
     const roomWork = executor.isolatedJobRoom && executor.mode === "sandboxed" ? this.#options.roomWork?.(agent.agentId) : undefined;
     const ctx: WorkerContext = {
       ...this.#chainContext(agent, stateDir),
@@ -1402,10 +1413,14 @@ export class EarnHost {
       executorIdentity, executorProgram, refusals:new Map(),candidateHashes:new Map(),revisionRefusals:new Map(),
       modelBudgetCeiling:(task,metadata)=>(metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities))?.modelCapCents,
       ...(agent.quoteLifetimeMs && {quoteLifetimeMs:agent.quoteLifetimeMs}),
-      allowanceGeneration:(task,metadata,budget)=>{
+      // What the price gives, never the price itself: a move that leaves the same budget in cents changes nothing, and no
+      // SOL price changes a USDC job's.
+      allowanceGeneration:(task,metadata,limit)=>{
         const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
-        const cap = terms?.modelCapCents;
-        return JSON.stringify([cap,terms?.minimumMarginCents,cap !== undefined && budget !== undefined && budget >= cap ? null : agent.lastSolUsd?.()]);
+        let budget: number | string;
+        try { budget = Math.min(limit ?? Infinity,modelBudget(task,metadata,agent.lastSolUsd?.() ?? null)); }
+        catch (error) { budget = String(error); }
+        return JSON.stringify([terms?.modelCapCents,terms?.minimumMarginCents,budget]);
       },
       ...(roomWork && { roomWork }),
       checkTextRevision: async delivery => {
@@ -1451,17 +1466,7 @@ export class EarnHost {
       modelSpendDir: path.resolve(this.#dataDir, "..", "model-spend"),
       reserveAtLaunch: true,
       reserveRevisionBudget: executor.reserveRevisionBudget === true,
-      modelBudgetForTask: async (task, _address, metadata) => {
-        const rate = await agent.solUsd?.() ?? null;
-        const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
-        if (!terms) return jobPayCents(task.rewardAmount, rate, taskMint(task));
-        return serviceEconomics({
-          mint:taskMint(task), priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
-          operatorFeeBps: task.operatorFeeBps, referrerFeeBps: task.referrerFeeBps,
-          ...(terms.minimumMarginCents !== undefined && { minimumMarginCents: terms.minimumMarginCents }),
-          ...(terms.modelCapCents !== undefined && { modelCapCents: terms.modelCapCents }),
-        }).modelBudgetCents;
-      },
+      modelBudgetForTask: async (task, _address, metadata) => modelBudget(task, metadata, await agent.solUsd?.() ?? null),
       executorForTask: async (task, address, reservedCents, listing, metadata, request, acceptance, budgetTotalCents, claimExpires, claimRound, beforeLaunch, earlierDeadlineMs, resumeRound) => {
         // The room enforces the public job's agreed outputs on export. A private job's are in its staged bundle.
         const outputs = acceptance ? outputAgreementFromSpec({ acceptance: [...acceptance] }) : undefined;

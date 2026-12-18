@@ -3539,6 +3539,33 @@ it.skipIf(!programPath).each(["SOL", "USDC"])("checks the chosen %s minimum at t
   expect((await wallet.quoteWork(worker.id, exact.task!, "claim")).job.reward.units).toBe(exact.price.units);
 }, 30000);
 
+it.skipIf(!programPath)("takes a USDC job at once while the SOL price moves", async () => {
+  const { eventually, setEarnWithApproval } = await import("./harness.js");
+  // 2026-12-18: the SOL price moved during the take of a 1 USDC job, and the take was refused.
+  const sol = { usd: 150, step: 0 };
+  world = await startWorld({
+    programPath: programPath!,
+    config: { prices: { solUsd: async () => sol.usd += sol.step } },
+    earn: { chosenRoomEnabled: () => true, pollIntervalMs: 100,
+      executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10_000, envAllowlist: [] } },
+  });
+  await seed();
+  const { wallet } = world;
+  const worker = await wallet.createAgent("Worker");
+  wallet.chooseWork(worker.id, true);
+  await fund(worker.address as Address, 1_000_000n);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await setEarnWithApproval(wallet, worker.id, true);
+  const { task } = await approvedPost(wallet, input);
+  await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.some(row => row.task === task));
+  const claim = await wallet.quoteWork(worker.id, task!, "claim");
+  sol.step = -4;
+  expect(await wallet.decideWork(claim.id, true)).toEqual({ approved: true });
+  sol.step = 0;
+  expect(sol.usd).toBeLessThan(150);
+  expect(loadState(join(world.dataDir, "earn", worker.id)).openClaim).toMatchObject({ task, modelBudget: { totalCents: 100 } });
+}, 30_000);
+
 it.skipIf(!programPath)("posts from the agent, takes a 25 USDC job, returns the worker's deposit and pays the worker", async () => {
   const { eventually, setEarnWithApproval } = await import("./harness.js");
   world = await startWorld({

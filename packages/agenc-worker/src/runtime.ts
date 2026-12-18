@@ -347,9 +347,12 @@ export type WorkerContext = {
   candidateHashes?: Map<Address,string>;
   candidateScan?: number;
   refusals?: Map<string,{hash:string; snapshot?:string | undefined; scan?:number; generation:string; reason:string; expires?:number; retryAt?:number; unchanged:()=>boolean}>;
-  /** Synchronous local revision. Checking a refused job must not fetch the price again. */
   quoteLifetimeMs?: () => number;
-  allowanceGeneration?: (task:Task, metadata:Uint8Array|null, lastBudget?:number)=>string;
+  /**
+   * What the last seen price gives a job: its model budget in cents (at most `limit`), its cap and its margin. Synchronous:
+   * checking a refused job must not fetch the price again.
+   */
+  allowanceGeneration?: (task:Task, metadata:Uint8Array|null, limit?:number)=>string;
   revisionRefusals?: Map<Address,string>;
   budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
   checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; listing?: Address; signal?: AbortSignal; creator?: Address;
@@ -972,9 +975,12 @@ export type ProcessOutcome =
   | { status: "submitted"; task: Address; record: SubmissionRecord }
   | { status: "held"; task: Address }
   | { status: "dry-run"; task: Address }
-  /** `room`: the room refused the job (its check, its terms or its budget), not a read that failed. */
-  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true }
-  | { status: "claim-failed"; task: Address; reason: string }
+  /**
+   * `room`: the room refused the job (its check, its terms or its budget), not a read that failed.
+   * `repriced`: only the price moved, and it gives the job another model budget. Nothing was signed.
+   */
+  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true; repriced?: true }
+  | { status: "claim-failed"; task: Address; reason: string; repriced?: true }
   | { status: "execution-failed"; task: Address; reason: string };
 
 /**
@@ -2418,6 +2424,8 @@ interface CandidateOptions {
   inspect?: (facts: VerifiedCandidate) => void;
   reachedChosenTransport?: () => boolean;
   authorizeChosen?: (facts: VerifiedCandidate, budget: number | undefined) => Promise<void | (() => void)>;
+  /** The model budget the person saw, in cents. A price that rose since gives the take no more. */
+  budgetLimit?: number;
 }
 
 export async function processCandidate(
@@ -2621,6 +2629,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   let budget: number | undefined;
   let expires: number | undefined;
   let priced = false;
+  let repriced = false as boolean;
   // Set while the host's room check runs: what it throws is the room's refusal of this job, not a failed read.
   let roomCheck = false;
   const acceptance = parseJobBrief(verifiedSpec).acceptance;
@@ -2674,12 +2683,14 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     budget = await ctx.modelBudgetForTask?.(decodedTask, task, listingMetadata);
     if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0))
       throw Object.assign(new Error("This job has no valid model budget."),{name:"ExecutorBudgetError"});
+    if (budget !== undefined && options.budgetLimit !== undefined) budget = Math.min(budget, options.budgetLimit);
+    // The offer is the budget in cents, its cap and its margin, not the price: a price that gives the same ones changes nothing.
+    const offer = () => ctx.allowanceGeneration?.(decodedTask,listingMetadata,options.budgetLimit);
+    const pricedOffer = budget !== undefined ? offer() : undefined;
     roomCheck = true;
     const guard = await ctx.checkExecutionReady?.({...requirements, preview:ctx.dryRun === true,
       ...(budget !== undefined && rounds(budget))});
     roomCheck = false;
-    // The budget was priced at this rate: signing at another one is a different offer.
-    const pricedGeneration = budget !== undefined ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) : undefined;
     assertAdmission = () => {
       try { ctx.assertNewClaimsOpen?.(); }
       catch (error) { admissionsClosed = true; throw error; }
@@ -2691,10 +2702,12 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
           (!hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) ||
           (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)))
         throw new Error("The claim admission changed.");
-      // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
-      if (pricedGeneration !== undefined && ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) !== pricedGeneration)
-        throw new Error("The claim admission changed: the price its budget was set at moved.");
       if (guard) guard();
+      // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
+      if (pricedOffer !== undefined && offer() !== pricedOffer) {
+        repriced = true;
+        throw new Error("The claim admission changed: the price its budget was set at moved.");
+      }
     };
     await admitExchange();
     if (ctx.dryRun) return {status:"dry-run",task};
@@ -2704,7 +2717,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     const kept = error instanceof Error && (["ExecutorBudgetError","ExecutorCapabilityError","RoomImageError"].includes(error.name) ||
         (error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === SELLER_SETUP_EXIT));
     if (kept) {
-      const current = () => error.name === "ExecutorBudgetError" ? ctx.allowanceGeneration?.(decodedTask,listingMetadata,budget) ?? "" : "";
+      const current = () => error.name === "ExecutorBudgetError" ? ctx.allowanceGeneration?.(decodedTask,listingMetadata) ?? "" : "";
       const allowance = current();
       const quoteMs = priced && error.name === "ExecutorBudgetError" ? ctx.quoteLifetimeMs?.() : undefined;
       refused.set(task+(chosen?"/chosen":"/automatic"),{hash:bytesToHex(new Uint8Array(verified.jobSpecHash)),snapshot:observedHash,scan,generation,reason,
@@ -2820,7 +2833,8 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
   try { assertAdmission?.(); }
-  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true }; }
+  catch (error) { return { status: "skipped", task, reason: `The selected job room changed: ${formatDiagnosticError(error)}`, retryable: true,
+    ...(repriced && { repriced: true as const }) }; }
   // One parent-loss checkpoint covers the first dispatch, confirmation,
   // execution and durable submission. Recovery takes its own checkpoint.
   beforeClaim();
@@ -2924,7 +2938,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         state.openClaim = null;
         saveState(ctx.stateDir, state);
       }
-      return { status: "claim-failed", task, reason };
+      return { status: "claim-failed", task, reason, ...(repriced && !reservedSignature && { repriced: true as const }) };
     }
     const ambiguousSignature =
       error instanceof AgencError && error.signature !== null
