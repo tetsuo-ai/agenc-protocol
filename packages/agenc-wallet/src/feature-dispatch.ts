@@ -75,6 +75,10 @@ export function featureRoutes(
       ),
     "work.correct": (p) =>
       featureCall(wallet, "correctWork", p.agentId, p.task, p.hash, p.note),
+    "work.write": (p, s) => {
+      if (s.role !== "owner" && p.agentId !== s.agentId) throw new WalletError("NOT_ALLOWED", "An agent can only write a delivery for its own job.");
+      return featureCall(wallet, "writeWork", agent(s, p.agentId), p.task, p.text);
+    },
     "work.quoteManual": (p) =>
       featureCall(wallet, "quoteManualWork", p.agentId),
     "work.startManual": (p) =>

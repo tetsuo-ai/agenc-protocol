@@ -395,6 +395,8 @@ export class EarnHost {
   readonly #ownAddresses: () => Address[];
   readonly #privateProcessing: (agentId: string, task: Address) => Promise<string | null>;
   readonly #running = new Map<string, Running>();
+  /** Agents whose owner hands in a delivery of their own: their room stops, and none starts until it is kept (0.1.37). */
+  readonly #heldRooms = new Map<string, number>();
   readonly #manualBudget = new WeakMap<object, WorkerContext["modelBudgetForTask"]>();
   /**
    * Aborted when the wallet closes. A job program in progress is then killed
@@ -887,6 +889,32 @@ export class EarnHost {
     } catch {
       return false;
     }
+  }
+
+  /** Stop this agent's room for a chosen job, and start none, until the returned call. */
+  holdRoom(agentId: string): () => void {
+    this.#heldRooms.set(agentId, (this.#heldRooms.get(agentId) ?? 0) + 1);
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      const left = this.#heldRooms.get(agentId)! - 1;
+      if (left > 0) this.#heldRooms.set(agentId, left);
+      else this.#heldRooms.delete(agentId);
+    };
+  }
+
+  /** Whether this agent's worker takes no steps yet. It first goes on with the job it holds, so its room may be at work. */
+  isStarting(agentId: string): boolean {
+    const entry = this.#running.get(agentId);
+    return entry !== undefined && !entry.controller.signal.aborted && entry.paused === null &&
+      !(entry.dispatch && (entry.discovering || entry.recoveryOnly));
+  }
+
+  /** Wait until the worker takes steps, for a little while. The step itself says what is wrong when it still does not. */
+  async started(agentId: string, withinMs = 15_000): Promise<void> {
+    for (const until = Date.now() + withinMs; this.isStarting(agentId) && Date.now() < until;)
+      await new Promise(resolve => setTimeout(resolve, 50));
   }
 
   get chosenRoom(): boolean {
@@ -1443,6 +1471,7 @@ export class EarnHost {
           const unwatch = this.#options.watchChosenRoom?.(revoke);
           const selected = guard();
           const check = () => {
+            if (this.#heldRooms.has(agent.agentId)) { stop.abort(new Error("The owner hands in this delivery.")); return; }
             try { selected(); if (!this.chosenRoomFor(agent.agentId) || (entry.recoveryOnly && !agent.resumeChosen?.())) revoke(); }
             catch { revoke(); }
           };

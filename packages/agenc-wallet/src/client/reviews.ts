@@ -29,6 +29,11 @@ export interface ReviewQuote {
   canPay: boolean | null;
   /** Required file names that are absent from this delivery or could not be verified. */
   missingRequiredFiles?: string[];
+  /**
+   * The delivery is one plain text, and the job names one text file (0.1.37). The marketplace's command line hands a
+   * file in this way. A person who read the text may pay for it, so `canPay` is true for them and stays false for an agent.
+   */
+  textAsFile?: true;
   /** The buyer decision checks this round and hash during execution. */
   submissionBound?: true;
   submissionCount: number;

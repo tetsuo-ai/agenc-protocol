@@ -49,7 +49,41 @@ describe("a delivery with a picture", () => {
     else {
       await expect(confirmPayout(wallet, jobId)).rejects.toThrow("This delivery is missing welcome.txt. Ask for changes or turn it down.");
       expect((await wallet.getJob(jobId, true)).status).toBe("delivered");
+      // The delivery lists another file, so this one was forgotten: the wallet asks for it at once.
+      expect(quote).not.toHaveProperty("textAsFile");
+      await wallet.tick();
+      expect(await wallet.getJob(jobId, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: "Asked for changes: welcome.txt is missing." });
     }
+  }, 30000);
+
+  // 0.1.37: the marketplace's command line hands in the one text file a job names as the delivery itself.
+  it("lets the person pay for a plain text in place of the one text file, never an agent", async () => {
+    world = await startWorld();
+    const { wallet, sandbox } = world;
+    const listing = await sandbox.addService(PRACTICE_SERVICES.find((service) => service.picture !== true)!);
+    const agent = await wallet.createAgent("My assistant");
+    await wallet.setPolicy(agent.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+    await wallet.fundAgent(agent.id, { usdCents: 400 });
+    const { job, approval } = await wallet.hire({ agentId: agent.id, listing, request: "Three lines about a lighthouse.",
+      outputs: { requiredFiles: ["result.md"], allowTextOnly: false } });
+    if (approval) await wallet.decideApproval(approval.id, true);
+    expect(await sandbox.workOnce()).toBe(1);
+
+    // The wallet leaves it to the person first: no change request by itself yet.
+    await wallet.tick();
+    const waiting = await wallet.getJob(job.id, true);
+    expect(waiting).toMatchObject({ status: "delivered", canApprove: true });
+    expect(waiting.result?.files).toEqual([]);
+    expect(waiting.requiredFileNotice).toMatch(/^Missing required file: result\.md\. The text of the delivery may be that file\. Read it in Market, then pay or ask for changes\. Without an answer, the wallet asks for changes from .+\. Payment may be collected from .+\.$/);
+
+    const terms = async (agentId?: string) => (await wallet.reviewRecord(job.id, agentId, { termsOnly: true })).quote!;
+    expect(await terms(agent.id)).toMatchObject({ missingRequiredFiles: ["result.md"], textAsFile: true, canPay: false });
+    const quote = await terms();
+    expect(quote).toMatchObject({ missingRequiredFiles: ["result.md"], textAsFile: true, canPay: true });
+    await expect(wallet.approveJob(job.id, undefined, false, agent.id, quote.id)).rejects
+      .toThrow("This delivery is missing result.md. Its text may be that file. Only the owner can decide that and pay, in Market.");
+    expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+    expect((await confirmPayout(wallet, job.id)).status).toBe("paid");
   }, 30000);
 
   it("shows the words, lists the picture, and hands the picture over checked", async () => {

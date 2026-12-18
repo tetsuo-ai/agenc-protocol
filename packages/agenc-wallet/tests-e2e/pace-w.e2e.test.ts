@@ -1,7 +1,8 @@
 // 0.1.29 pace: the wallet's background reads follow the server's pace. Fake timers; calls are counted through the
 // stand-in connection. A review deadline within 15 minutes keeps the busy tracking pass.
 import { createHash } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { Address } from "@solana/kit";
 import { findTaskJobSpecPda, getTaskJobSpecDecoder, findAgentPda, findClaimPda, facade, values } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
@@ -209,6 +210,46 @@ it("a review ending in 10 minutes is protected in time", async () => {
   expect(status).toBe("changes_requested");
   expect(notice).toBe("Asked for changes: welcome.txt is missing.");
   expect(secondsToProtect).toBeLessThanOrEqual(15);
+}, 120_000);
+
+// 0.1.37: the marketplace's command line hands in the one text file a job names as the delivery itself. The person reads
+// it first. Without an answer the wallet asks for the file once a third of the review time is gone, nobody looking. The
+// provider's server cannot change that: not by taking the text down, not by answering only the wallet's other read.
+it.each(["stays up", "is taken down", "is there for one of two reads"] as const)("a plain text in place of the one file waits for the person, then goes back on time (the text %s)", async host => {
+  beatMs = 50;
+  const windowSecs = 9 * 3600, thirdSecs = 3 * 3600, earlySecs = 6 * 60;
+  let task!: Address, worker!: Address, jobId = "", askedAt = -1, dark = false, reads = 0;
+  let before: { status: string; requiredFileNotice?: string | undefined } | undefined;
+  let verdict: { key: string; askAt?: number } | undefined;
+  const saved = () => (JSON.parse(readFileSync(path.join(world!.dataDir, "state.json"), "utf8")).jobs[jobId]).requiredFileVerdict;
+  await counted(async w => {
+    const job = await postedAndDelivered(w, windowSecs);
+    [jobId, task, worker] = [job.id, job.task as Address, job.workerAgent];
+    w.sandbox.advanceClock(thirdSecs - earlySecs);
+  }, async w => {
+    if (host === "is there for one of two reads") for (let s = 0; s < 120 && !(await w.wallet.getJob(jobId, true)).requiredFileNotice?.includes("may be that file"); s += 5) await advanceBoth(w, 5_000);
+    before = await w.wallet.getJob(jobId, true);
+    verdict = saved();
+    dark = host === "is taken down";
+    // Read from the chain, not through the wallet: a look in Market must not be what wakes it.
+    for (let t = 30; t <= 15 * 60 && askedAt < 0; t += 30) {
+      await advanceBoth(w, 30_000);
+      if ((await inspectJob(w.sandbox.chain, task, worker))?.status !== "pending_validation") askedAt = t;
+    }
+    expect(await w.wallet.getJob(jobId, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: "Asked for changes: welcome.txt is missing." });
+  }, p => p.set({ looking: false, visible: false, walletTickSeconds: 20 }), undefined, base => ({ ...base,
+    async fetchResult(input) {
+      const missing = dark || (host === "is there for one of two reads" && reads++ % 2 === 0);
+      if (!missing) return base.fetchResult(input);
+      input.onMiss?.("unpublished");
+      return null;
+    } }));
+  expect(before?.status).toBe("delivered");
+  expect(before?.requiredFileNotice).toContain("Missing required file: welcome.txt. The text of the delivery may be that file.");
+  // A version before 0.1.37 takes a verdict under the plain key for its last word. Under this key it checks again and asks.
+  expect(verdict).toMatchObject({ key: expect.stringMatching(/:wait$/), askAt: expect.any(Number) });
+  expect(askedAt).toBeGreaterThanOrEqual(earlySecs - 150);
+  expect(askedAt).toBeLessThanOrEqual(earlySecs + 150);
 }, 120_000);
 
 it("does not accelerate an unchanged text job when the review is shorter than the landing margin", async () => {

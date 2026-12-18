@@ -349,7 +349,14 @@ export interface JobRecord {
   outcome: "paid" | "refunded" | "problem" | null;
   changesRequested: boolean;
   /** Background evidence only. A payment must still verify the current submission afresh. */
-  requiredFileVerdict?: { key: string; missing: string[] | null; reason?: string };
+  requiredFileVerdict?: {
+    key: string; missing: string[] | null; reason?: string;
+    /**
+     * Unix seconds. The delivery is one text that may be the file: from then on the wallet asks for changes by itself.
+     * Such a verdict has its own key (0.1.37), so a version that does not know it checks the delivery again.
+     */
+    askAt?: number;
+  };
   requiredFileWarning?: { key: string; text: string };
   requiredFileChange?: string;
   result: JobResult | null;

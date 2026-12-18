@@ -8,6 +8,7 @@ import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
 import { digest, type ExchangeJournal, type PrivateBundle } from "./private-inputs.js";
 import type { DeliveryMiss, MarketServices } from "./services.js";
+import type { JobResult } from "./client/types.js";
 
 const CHUNK = 24 * 1024;
 const unavailable = (): never => { throw new WalletError("NOT_AVAILABLE", "The current delivery could not be verified. Retry before the review deadline.", { retryable: true }); };
@@ -30,14 +31,51 @@ async function verifiedFile(services: MarketServices, file: DeliveryFile, local?
   return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : null;
 }
 
+/** What a delivery lacks of the files its job names. */
+export interface RequiredFileCheck {
+  missing: string[];
+  /**
+   * The delivery is one text without a file list, and that text can be the single file the job names. The
+   * marketplace's command line hands a file in this way. A seller who forgot the file looks the same, so nothing
+   * counts it as delivered: a person reads it and decides.
+   */
+  textAsFile: boolean;
+}
+
+/** The heading of a delivery's file list. A list that cannot be read is a mistake in the delivery, not a plain text. */
+const FILE_LIST = "\n---\nFiles with this delivery:\n";
+
+/** One text, for a job that names one file, and that file is a text. Every other kind of file comes in a list. */
+function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
+  const [name] = required;
+  return files.length === 0 && required.length === 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name!) ?? "") &&
+    raw.trim() !== "" && !raw.includes(FILE_LIST) && deliveryFileProblem(name!, Buffer.from(raw)) === null;
+}
+
+/**
+ * What a delivery lacks by the copy the wallet read and verified before, when its text cannot be read again. The text is
+ * bound by its fingerprint: a file it did not list stays missing. So nobody switches a check off by taking a text down.
+ */
+export function knownMissingFiles(result: JobResult | null, proofHashHex: string, required: readonly string[]): RequiredFileCheck | null {
+  if (!result?.verified || result.hash !== proofHashHex || result.text === null) return null;
+  const missing = required.filter(name => !result.files.some(file => file.name === name));
+  return missing.length ? { missing, textAsFile: !result.textTruncated && textMayBeFile(result.text, result.files, required) } : null;
+}
+
+/** The files missing from a delivery, for decisions nobody reads first: one text never stands for a file here. */
+export async function missingPublicFiles(...args: Parameters<typeof checkPublicFiles>): Promise<string[]> {
+  return (await checkPublicFiles(...args)).missing;
+}
+
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
-export async function missingPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
-  onMiss?: (why: DeliveryMiss) => void, checked?: Map<string, boolean>) {
+export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
+  onMiss?: (why: DeliveryMiss) => void, checked?: Map<string, boolean>): Promise<RequiredFileCheck> {
   const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
   if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
   const { files } = splitDelivery(raw);
+  const textAsFile = textMayBeFile(raw, files, required);
   const listed = files.filter(file => required.includes(file.name));
   const missing = await Promise.all(listed.map(async file => {
     // Only background retries supply this map. A throw leaves this attachment inconclusive.
@@ -46,7 +84,7 @@ export async function missingPublicFiles(services: MarketServices, proofHashHex:
     checked?.set(key, verified);
     return verified ? null : file.name;
   }));
-  return required.filter(name => !listed.some(file => file.name === name) || missing.includes(name));
+  return { missing: required.filter(name => !listed.some(file => file.name === name) || missing.includes(name)), textAsFile };
 }
 
 export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {
@@ -78,7 +116,7 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
   const match = /^agenc\.private-output\.v2:([a-f0-9]{64})$/.exec(raw);
   if (requiresPrivate && !match) return unavailable();
   let { text, files } = splitDelivery(raw);
-  if (!match && !files.length && raw.includes("\n---\nFiles with this delivery:\n")) return unavailable();
+  if (!match && !files.length && raw.includes(FILE_LIST)) return unavailable();
   const parts = new Map<string, Buffer>();
   if (match) {
     if (!bundle) return unavailable();

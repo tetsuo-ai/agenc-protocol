@@ -95,6 +95,8 @@ const welcome = Buffer.from("Welcome aboard!");
 const listedText = (name: string, bytes: Buffer): DeliveryFile =>
   ({ name, type: "text/plain", bytes: bytes.length, sha256: sha256Hex(bytes) });
 const welcomeFile = listedText("welcome.txt", welcome);
+/** Not the file the job names: a delivery that lists it is sent back at once. A plain text waits for the person (0.1.37). */
+const otherFile = listedText("notes.txt", welcome);
 const listedDelivery = (...files: DeliveryFile[]) => withFiles("Here is the note.", files, "https://store.test/artifacts/");
 
 // Use the hosted reader for the listed files only. The sandbox still serves the manifest and review notes.
@@ -239,7 +241,7 @@ it.each([false, true])("retries a missing file change after the buyer restores t
   const lines: string[] = [];
   world = await startWorld({ config: { log: line => lines.push(line) } });
   const { wallet, clock, sandbox } = world;
-  const job = await postedWithFile(["report.txt"], "A note without its attachment.");
+  const job = await postedWithFile(["report.txt"], listedDelivery(welcomeFile));
   const floor = await sandbox.chain.getMinimumBalanceForRentExemption(0);
   const { svm } = sandbox.market;
   svm.setAccount({ ...svm.getAccount(wallet.mainAddress), lamports: floor } as never);
@@ -270,7 +272,7 @@ it("a failed review quote backs off without spending even when a file is absent"
     },
   }) });
   const { wallet, clock, sandbox } = world;
-  const job = await postedWithFile(outputs.requiredFiles, "A note without its attachment.");
+  const job = await postedWithFile(outputs.requiredFiles, listedDelivery(otherFile));
   const before = await world.balance(wallet.mainAddress);
   refuse = true;
   await wallet.tick();
@@ -389,7 +391,8 @@ it("does not turn a delivery down on a conflicting probe while evidence reads fa
   expect((await wallet.reviewRecord(job.id)).entries).toEqual([]);
 });
 
-it.each([false, true])("checks a posted job's required files before payment (file attached: %s)", async attached => {
+it.each(["the file", "another file", "a plain text"] as const)("checks a posted job's required file before payment (delivered: %s)", async delivered => {
+  const attached = delivered === "the file", plain = delivered === "a plain text";
   world = await startWorld();
   const { wallet, sandbox } = world;
   const { approval } = await wallet.quotePost({ request: "Send a welcome note as welcome.txt.", reward: { usdCents: 50 }, outputs });
@@ -397,13 +400,14 @@ it.each([false, true])("checks a posted job's required files before payment (fil
   const task = job.task as Address;
   const [pointer] = await findTaskJobSpecPda({ task });
   const hash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!).jobSpecHash;
-  const worker = await enter(task, Uint8Array.from(hash), true, attached ? await welcomeDelivery() : "Welcome aboard!");
-  expect((await wallet.getJob(job.id, true)).result?.files.map(file => file.name)).toEqual(attached ? ["welcome.txt"] : []);
+  const worker = await enter(task, Uint8Array.from(hash), true, attached ? await welcomeDelivery() : plain ? "Welcome aboard!" : listedDelivery(otherFile));
+  expect((await wallet.getJob(job.id, true)).result?.files.map(file => file.name)).toEqual(attached ? ["welcome.txt"] : plain ? [] : ["notes.txt"]);
   const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
-  expect.soft(quote).toMatchObject({ missingRequiredFiles: attached ? [] : ["welcome.txt"], canPay: attached });
+  expect.soft(quote).toMatchObject({ missingRequiredFiles: attached ? [] : ["welcome.txt"], canPay: attached || plain });
+  expect.soft(quote?.textAsFile).toBe(plain ? true : undefined);
   const before = await world.balance(worker.authority);
   const approve = () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id);
-  if (attached) {
+  if (attached || plain) {
     expect((await approve()).status).toBe("paid");
     expect(await world.balance(worker.authority)).toBeGreaterThan(before);
   } else {

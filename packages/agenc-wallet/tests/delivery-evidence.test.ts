@@ -1,7 +1,8 @@
 import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
 import { expect, it } from "vitest";
 import { MAX_DELIVERY_FILE_BYTES, withFiles } from "../src/client/delivery-files.js";
-import { missingPublicFiles } from "../src/delivery-evidence.js";
+import type { JobResult } from "../src/client/types.js";
+import { checkPublicFiles, knownMissingFiles, missingPublicFiles } from "../src/delivery-evidence.js";
 import { createHostedServices, sha256Hex } from "../src/services.js";
 
 const bytes = Buffer.from("Welcome aboard!");
@@ -83,4 +84,47 @@ it.each([503, 429, "DNS", "offline"])("retries a hosted file after %s and a regi
   await expect(check()).rejects.toMatchObject(retry);
   restored = true;
   expect(await check()).toEqual(["absent.txt"]);
+});
+
+/** What a delivery whose recorded text is `body` lacks, for a job that names `required`. */
+const asDelivered = (body: string, required: readonly string[], check: typeof checkPublicFiles | typeof missingPublicFiles = checkPublicFiles) => {
+  const text = Buffer.from(body);
+  return check({ ...createHostedServices(), fetchResult: async () => ({ bytes: text, uri: null }) }, sha256Hex(text), Buffer.from(sha256Hex(text)), required);
+};
+const summary = "Pull request 27 is ready.\nThree lines about the change.";
+
+// 0.1.37: the marketplace's command line hands in one file as the delivery itself, without a list.
+it.each(["result.md", "notes.txt", "rows.csv", "data.json"])("a plain text may be the one required file %s, and still counts as missing it", async name => {
+  expect(await asDelivered(summary, [name])).toEqual({ missing: [name], textAsFile: true });
+  expect(await asDelivered(summary, [name], missingPublicFiles)).toEqual([name]);
+});
+
+it.each([
+  ["the job names two files", summary, ["result.md", "notes.txt"]],
+  ["the job names a picture", summary, ["chart.png"]],
+  ["the job names a document and the text starts like one", `%PDF-1.7\n${summary}`, ["report.pdf"]],
+  ["the job names an archive and the text starts like one", `PK\u0003\u0004${summary}`, ["site.zip"]],
+  ["the text is blank", " \n\n", ["result.md"]],
+  ["the delivery lists other files", withFiles("Here it is.", [file], "https://store.test/artifacts/"), ["result.md"]],
+  ["its file list cannot be read", `${summary}\n\n---\nFiles with this delivery:\n1. result.md\n`, ["result.md"]],
+] as const)("a delivery is not the required file when %s", async (_, body, required) => {
+  expect(await asDelivered(body, required)).toEqual({ missing: required, textAsFile: false });
+});
+
+// The text is bound by its fingerprint. A provider who takes it down, or whose server answers only the second read, must
+// not switch the check off: what the delivery lacked when the wallet read it, it lacks for good.
+const held = (over: Partial<JobResult> = {}): JobResult => ({ text: summary, uri: null, hash: proof, verified: true, files: [], ...over });
+
+it.each([
+  ["one text for one text file", held(), ["result.md"], { missing: ["result.md"], textAsFile: true }],
+  ["a text of which only the start was kept", held({ textTruncated: true }), ["result.md"], { missing: ["result.md"], textAsFile: false }],
+  ["a file list that cannot be read", held({ text: `${summary}\n\n---\nFiles with this delivery:\n1. result.md\n` }), ["result.md"], { missing: ["result.md"], textAsFile: false }],
+  ["two files, one of them listed", held({ files: [file] }), [file.name, "absent.txt"], { missing: ["absent.txt"], textAsFile: false }],
+  ["every file listed", held({ files: [file] }), [file.name], null],
+  ["another delivery's text", held({ hash: "0".repeat(64) }), ["result.md"], null],
+  ["a text that never matched its fingerprint", held({ verified: false }), ["result.md"], null],
+  ["a delivery that is no text", held({ text: null }), ["result.md"], null],
+  ["nothing read yet", null, ["result.md"], null],
+] as const)("knows what a delivery lacks from the copy it read before: %s", (_, result, required, known) => {
+  expect(knownMissingFiles(result as JobResult | null, proof, required)).toEqual(known);
 });
