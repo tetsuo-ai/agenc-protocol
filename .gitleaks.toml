@@ -14,3 +14,10 @@ regexTarget = "match"
 regexes = [
   '''^createKey": "5UJUUFZnbGpS65nTrwenvzGNTffkUDrsjGAGg894uZqr"$'''
 ]
+
+[[allowlists]]
+description = "Made-up owner tokens typed out in the wallet's own tests (packages/agenc-wallet/tests-e2e); they open nothing"
+regexTarget = "match"
+regexes = [
+  '''^ownerToken = "test-(owner-socket-01234567890123456789|separate-proposals-0123456789|separated-submit-0123456789|scoped-owner-0123456789012345|old-watcher-0123456789012345)"$'''
+]
