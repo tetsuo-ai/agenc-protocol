@@ -4,10 +4,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { getAddressDecoder, getAddressEncoder, type Address } from "@solana/kit";
+import { SolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, getAddressDecoder, getAddressEncoder, type Address } from "@solana/kit";
 import * as market from "../src/market.js";
-import { SYSTEM_PROGRAM_ADDRESS, type Chain, type RawAccount } from "../src/chain.js";
+import { createRpcChain, pollRead, SYSTEM_PROGRAM_ADDRESS, type Chain, type RawAccount } from "../src/chain.js";
 import * as earn from "../src/earn.js";
+import { WalletError } from "../src/errors.js";
+import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { fixedPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
@@ -88,6 +90,99 @@ async function panel() {
   await setUsdc(main, 29_358_594n);
   return { ...fixture, accounts, batch, main, agent, setSol, setUsdc };
 }
+
+it.each([429, 503, "held"] as const)("distinguishes a busy balance read (%s) from an outage", async status => {
+  const { wallet, batch, setSol } = await panel();
+  await wallet.overview();
+  const cause = status === "held" ? new RpcBusyError(1_800_000_120_000) :
+    new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode: status, headers: new Headers(), message: "Busy" });
+  batch.mockRejectedValueOnce(new WalletError("NETWORK", "Unavailable", { cause }));
+  const failed = await wallet.overview({ fresh: true });
+  expect(failed).toMatchObject({ offline: true, rpcBusy: true, usdcEnabled: false,
+    main: { balance: { lamports: "100" }, usdcBalance: null } });
+  expect((await wallet.overview()).rpcBusy).toBe(true);
+  for (const error of [new Error("fetch failed"), new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+    { statusCode: 500, headers: new Headers(), message: "Unavailable" })]) {
+    batch.mockRejectedValueOnce(error);
+    const down = await wallet.overview({ fresh: true });
+    expect(down.offline).toBe(true);
+    expect(down.rpcBusy).toBeUndefined();
+  }
+  setSol(77n);
+  const online = await wallet.overview({ fresh: true });
+  expect(online.rpcBusy).toBeUndefined();
+  expect(online.offline).toBe(false);
+  expect(online.main.balance.lamports).toBe("77");
+});
+
+it.each([true, false])("waits once for a short pause on a fresh panel read (recovers: %s)", async recovers => {
+  const { wallet, getBalances, advance } = await open();
+  getBalances.mockClear();
+  const denied = new WalletError("NETWORK", "Unavailable", { cause: new RpcBusyError(1_800_000_015_000) });
+  getBalances.mockRejectedValueOnce(denied);
+  if (!recovers) getBalances.mockRejectedValueOnce(new RpcBusyError(1_800_000_030_000));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const ready = vi.fn();
+    const read = wallet.overview({ fresh: true }).then(view => { ready(); return view; });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(getBalances).toHaveBeenCalledTimes(1);
+    expect(ready).not.toHaveBeenCalled();
+    advance(15_000);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(getBalances).toHaveBeenCalledTimes(2);
+    const view = await read;
+    expect(view.offline).toBe(!recovers);
+    expect(view.rpcBusy).toBe(recovers ? undefined : true);
+  } finally { vi.useRealTimers(); }
+});
+
+it("leaves a passive balance check behind the pause and reads again on the next timer", async () => {
+  const { wallet, getBalances, advance } = await open();
+  advance(121_000);
+  getBalances.mockClear().mockRejectedValueOnce(new RpcBusyError(1_800_000_136_000));
+  expect(await wallet.overview()).toMatchObject({ offline: true, rpcBusy: true });
+  expect(getBalances).toHaveBeenCalledTimes(1);
+  advance(15_000);
+  getBalances.mockResolvedValueOnce([75n, 0n, 0n]);
+  expect(await wallet.overview()).toMatchObject({ offline: false, main: { balance: { lamports: "75" } } });
+});
+
+it("waits for the limiter on the visible page while a poll stays unsent", async () => {
+  const { wallet, getBalances, advance } = await open();
+  wallet.setPolls({ visible: true, looking: true });
+  let now = 1_800_000_000_000;
+  const limit = new RpcLimit({ ...rpcLimitFor("rpc.invalid"), now: () => now });
+  const rpc = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", limit,
+    transport: async ({ payload }) => {
+      if (limit.counts.sent === 1) throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+        { statusCode: 429, headers: new Headers(), message: "Too many calls" });
+      return { jsonrpc: "2.0", id: (payload as { id: string }).id, result: {
+        context: { slot: 1 }, value: [null, null, null],
+      } } as never;
+    },
+  });
+  getBalances.mockImplementation(keys => rpc.getBalances(keys as Address[]));
+  expect(await wallet.overview({ fresh: true })).toMatchObject({ offline: true, rpcBusy: true });
+  // The short cache has expired. Eleven seconds of the pause remain.
+  now += 4_000;
+  advance(4_000);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const read = wallet.overview();
+    await vi.advanceTimersByTimeAsync(10_999);
+    await expect(pollRead(() => rpc.getBalances([address as Address]))).rejects.toMatchObject({ code: "NETWORK" });
+    expect(limit.counts.sent).toBe(1);
+    now += 11_000;
+    advance(11_000);
+    await vi.advanceTimersByTimeAsync(1);
+    const fresh = await read;
+    expect(fresh.offline).toBe(false);
+    expect(fresh.rpcBusy).toBeUndefined();
+    expect(fresh.main.balance.lamports).toBe("0");
+    expect(limit.counts.sent).toBe(2);
+  } finally { vi.useRealTimers(); }
+});
 
 it("reads USDC on a visible Market open before the delayed looking flag arrives", async () => {
   const { wallet, polls, main, setUsdc, batch, getBalances } = await panel();

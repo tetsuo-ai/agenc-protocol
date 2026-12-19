@@ -100,17 +100,17 @@ import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_RE
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
-import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, RpcBusyError } from "./rpc-limit.js";
+import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
 import { approvedSend, currentApproval, sendDeadlines } from "./approved-send.js";
 
 /**
- * Find the limiter's own error and its retry time. On the wallet's chain it arrives wrapped
+ * Find the limiter's own error and its retry time, or for balances a direct refusal. On the wallet's chain it arrives wrapped
  * in WalletError("NETWORK") (chain.ts network()), so the top error alone is not enough.
  */
-function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
+function rpcBusy(error: unknown, includeRefusals = false): (Error & { retryAt?: number }) | undefined {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 6; depth += 1) {
-    if (current instanceof RpcBusyError || current.name === "RpcBusyError") return current;
+    if (current instanceof RpcBusyError || current.name === "RpcBusyError" || (includeRefusals && isRefusal(current))) return current;
     current = current.cause;
   }
   return undefined;
@@ -749,12 +749,15 @@ export interface WalletConfig {
   shared?: SharedReads;
 }
 
+type BalanceRead = "cached" | "panel" | "refresh" | "pass";
+
 interface BalanceSnapshot {
   at: number;
   values: Map<string, bigint>;
   /** Only verified ATAs from the same batch as these SOL balances. */
   usdc: ReadonlyMap<string, { units: bigint; frozen: boolean }> | null;
   offline: boolean;
+  rpcBusy?: boolean;
 }
 
 function newId(prefix: string): string {
@@ -1529,7 +1532,7 @@ export class AgencWallet {
   #balancesReading: Promise<BalanceSnapshot> | null = null;
 
   /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
-  #readBalances(mode: "cached" | "refresh" | "pass"): Promise<BalanceSnapshot> {
+  #readBalances(mode: BalanceRead): Promise<BalanceSnapshot> {
     const force = mode !== "cached";
     if (!force && this.#balances !== null &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
@@ -1543,7 +1546,7 @@ export class AgencWallet {
     }
     // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
     if (!force && this.#balancesReading !== null) return this.#balancesReading;
-    const reading = this.#readBalancesNow(mode === "refresh").finally(() => {
+    const reading = this.#readBalancesNow(mode).finally(() => {
       if (this.#balancesReading === reading) this.#balancesReading = null;
     });
     this.#balancesReading = reading;
@@ -1576,9 +1579,10 @@ export class AgencWallet {
 
   // A payment needs a fresh, complete batch. Never publish a partial panel or
   // let a cached figure authorize a transfer.
-  async #readBalancesNow(refresh: boolean): Promise<BalanceSnapshot>;
-  async #readBalancesNow(refresh: true, from: Address, to?: Address, reserveOwners?: readonly Address[]): Promise<ReturnType<typeof paymentAccounts>>;
-  async #readBalancesNow(refresh: boolean, from?: Address, to?: Address, reserveOwners?: readonly Address[]) {
+  async #readBalancesNow(mode: BalanceRead): Promise<BalanceSnapshot>;
+  async #readBalancesNow(mode: "payment", from: Address, to?: Address, reserveOwners?: readonly Address[]): Promise<ReturnType<typeof paymentAccounts>>;
+  async #readBalancesNow(mode: BalanceRead | "payment", from?: Address, to?: Address, reserveOwners?: readonly Address[]) {
+    const refresh = mode !== "cached" && mode !== "pass";
     const wallets = from ? (to ? [from, to] : [from]).map(address => ({ id: address, address })) : this.#walletIds();
     let revision = this.#balanceRevision;
     try {
@@ -1612,20 +1616,32 @@ export class AgencWallet {
       return this.#keepBalances(wallets, amounts, rows, bump);
     } catch (error) {
       if (from && error instanceof WalletError && error.code !== "NETWORK") throw error;
+      const busy = rpcBusy(error, true);
+      // A fresh panel can open before Desktop reports visibility. Only that
+      // request or a visible timer may retry. Rebuild the batch after waiting.
+      const visible = mode === "panel" || (mode === "cached" && this.#polls.marketVisible);
+      if (visible && busy?.retryAt !== undefined && !this.#polls.held()) {
+        const wait = busy.retryAt - this.#now();
+        if (wait > 0 && wait <= DEFAULT_PAUSE_MS) {
+          await new Promise(resolve => setTimeout(resolve, wait));
+          if (!this.#closed && !this.#polls.held() && (mode === "panel" || this.#polls.marketVisible))
+            return this.#readBalancesNow("refresh");
+        }
+      }
       this.#log(`balances unavailable: ${describeError(error)}`);
       if (from) {
-        if (revision === this.#balanceRevision) this.#offlineBalances();
+        if (revision === this.#balanceRevision) this.#offlineBalances(!!busy);
         throw new WalletError("NETWORK", "The wallet balances could not be verified. Try again.", { cause: error });
       }
       // Don't let a late failure overwrite a newer successful read.
       if (revision !== this.#balanceRevision && this.#balances?.at) {
-        return { ...this.#balances, usdc: null, offline: true };
+        return { at: this.#balances.at, values: this.#balances.values, usdc: null, offline: true, ...(busy && { rpcBusy: true }) };
       }
-      return this.#offlineBalances();
+      return this.#offlineBalances(!!busy);
     }
   }
 
-  #offlineBalances(): BalanceSnapshot {
+  #offlineBalances(busy = false): BalanceSnapshot {
     // The last figures seen: from this run, else from the journal.
     const values = new Map(this.#balances?.values ?? []);
     for (const [id, lamports] of Object.entries(this.#store.state.lastSeenLamports ?? {})) {
@@ -1633,7 +1649,7 @@ export class AgencWallet {
     }
     const last = this.#store.state.lastMainLamports;
     if (!values.has(MAIN_KEY) && last !== null) values.set(MAIN_KEY, BigInt(last));
-    this.#balances = { at: this.#now(), values, usdc: null, offline: true };
+    this.#balances = { at: this.#now(), values, usdc: null, offline: true, ...(busy && { rpcBusy: true }) };
     return this.#balances;
   }
 
@@ -2197,12 +2213,12 @@ export class AgencWallet {
   /**
    * `fresh` reads the balances and each agent's marketplace record again now:
    * for a view just opened, a focused window, Refresh, and after the person's
-   * own action. Without it a recent read is shown (balances 60 s).
+   * own action. Without it a recent read is shown (balances 120 s).
    */
   async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
-    const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "refresh" : "cached"), this.#panelRate()]);
+    const [balances, rate] = await Promise.all([readFor("display", () => this.#readBalances(fresh ? "panel" : "cached")), this.#panelRate()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
@@ -2241,6 +2257,7 @@ export class AgencWallet {
         (approval) => approval.status === "pending",
       ).length,
       offline: balances.offline,
+      ...(balances.rpcBusy && { rpcBusy: true }),
       ...(this.#chain.sendPause && { sendPause: this.#chain.sendPause }),
       earning: !this.#earn.available ? "off" : this.#earn.ownJobsOnly ? "own-jobs" : "open",
       backup: this.#backupStatus(),
@@ -2669,7 +2686,7 @@ export class AgencWallet {
     if (request.asset === "USDC") {
       const units = BigInt(request.amount.units);
       const feePayer = this.mainAddress;
-      const snapshot = await this.#readBalancesNow(true, from, to);
+      const snapshot = await this.#readBalancesNow("payment", from, to);
       if (snapshot.usdc < units) {
         if (payer !== "main") throw reclaimTooMuch(payer, "USDC");
         throw new WalletError("NOT_ENOUGH_MONEY", "There is not enough USDC in your main balance.");
@@ -2705,7 +2722,7 @@ export class AgencWallet {
     const requested = request.amount;
     const all = requested === "all";
     // Only the two SOL rows are needed. Main sponsors a return from any agent.
-    const snapshot = all ? await this.#readBalancesNow(true, from, to,
+    const snapshot = all ? await this.#readBalancesNow("payment", from, to,
       payer === "main" ? this.#walletIds().map(wallet => wallet.address) : [from]) : null;
     const [floor, balance, recipientBalance, rate] = await Promise.all([
       this.#floor(), snapshot?.sol ?? this.#chain.getBalance(from),
@@ -3318,7 +3335,7 @@ export class AgencWallet {
       const costs = await (isRequest(job) ? requestDeposits : purchaseDeposits)(this.#chain, payer, job.mint ? undefined : rent, task);
       if (job.mint) {
         if (job.mint !== USDC) throw new WalletError("NOT_ALLOWED", "Unsupported job currency.");
-        const accounts = await this.#readBalancesNow(true, payer);
+        const accounts = await this.#readBalancesNow("payment", payer);
         const label = payer === this.mainAddress ? "your main balance" : `${this.#agentRecord(job.agentId).name}'s balance`;
         costs.total += await tokenRent(this.#chain, accounts, BigInt(job.priceLamports), task!, label);
         return { ...costs, payerSol: accounts.sol };
@@ -8858,7 +8875,7 @@ export class AgencWallet {
     if (!workerMint(row) || (action === "release" && "cleanup" in row && row.cleanup && row.deposit === "0")) return;
     const terms = await tokenLedger(this.#chain, row.task, row.buyer);
     if (action === "claim") {
-      const balance = usdc ?? (await this.#readBalancesNow(true, row.worker)).usdc;
+      const balance = usdc ?? (await this.#readBalancesNow("payment", row.worker)).usdc;
       requireUsdc(balance, terms.deposit, "deposit", "this agent's balance");
       if (terms.deposit !== BigInt(row.deposit)) throw new WalletError("PRICE_CHANGED","Review the new deposit.");
     }
@@ -9541,7 +9558,7 @@ export class AgencWallet {
       };
       const balance = async (): Promise<{ sol: bigint; usdc?: bigint }> => {
         const address = this.#agentRecord(agentId).address as Address;
-        if (job.reward.mint && action === "claim") return this.#readBalancesNow(true, address);
+        if (job.reward.mint && action === "claim") return this.#readBalancesNow("payment", address);
         return { sol: await this.#chain.getBalance(address) };
       };
       const checkBalance = (available: bigint) => {
