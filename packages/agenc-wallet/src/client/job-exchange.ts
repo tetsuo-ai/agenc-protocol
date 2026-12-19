@@ -12,6 +12,11 @@ export interface OutputAgreement {
   allowTextOnly: boolean;
 }
 
+/** Undefined needs no file check. An empty list still requires one file, of any name. */
+export function requiredDeliveryFiles(agreement: OutputAgreement | undefined): readonly string[] | undefined {
+  return agreement && (agreement.requiredFiles.length || !agreement.allowTextOnly) ? agreement.requiredFiles : undefined;
+}
+
 export interface DeliveryBinding {
   task: string;
   claim: string;

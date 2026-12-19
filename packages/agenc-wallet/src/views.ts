@@ -410,6 +410,8 @@ export function jobView(
       { publicationVerified: job.publicationVerified === true && !job.postingSend }),
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
+    ...(status === "delivered" && requiredFileNotice && job.requiredFileVerdict?.askAt !== undefined &&
+      { fileChangeAt: job.requiredFileVerdict.askAt * 1000 }),
     // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).
     ...(job.role === "working" && (status === "working" || status === "problem") && job.workSending !== undefined &&
       { sending: job.workSending === "cleanup" ? "release" as const : job.workSending }),

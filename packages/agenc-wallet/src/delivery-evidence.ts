@@ -3,6 +3,7 @@ import type { Address } from "@solana/kit";
 import { getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, SubmissionStatus, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
+import { requiredDeliveryFiles } from "./client/job-exchange.js";
 import type { DeliveryBinding, DeliveryChunkAck, EvidenceChunk, OutputAgreement } from "./client/job-exchange.js";
 import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
@@ -45,11 +46,19 @@ export interface RequiredFileCheck {
 /** The heading of a delivery's file list. A list that cannot be read is a mistake in the delivery, not a plain text. */
 const FILE_LIST = "\n---\nFiles with this delivery:\n";
 
-/** One text, for a job that names one file, and that file is a text. Every other kind of file comes in a list. */
+/** A description for a missing minimum, never a file name or a fetch target. */
+export const ANY_FILE = "at least one file";
+
+export function missingFiles(files: readonly DeliveryFile[], required: readonly string[]): string[] {
+  if (!required.length && !files.length) return [ANY_FILE];
+  return required.filter(name => !files.some(file => file.name === name));
+}
+
+/** A single public text can stand for one text file or the unnamed file, at the owner's discretion. */
 function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
-  const [name] = required;
-  return files.length === 0 && required.length === 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name!) ?? "") &&
-    raw.trim() !== "" && !raw.includes(FILE_LIST) && deliveryFileProblem(name!, Buffer.from(raw)) === null;
+  const [name = "delivery.txt"] = required;
+  return files.length === 0 && required.length <= 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name) ?? "") &&
+    raw.trim() !== "" && !raw.includes(FILE_LIST) && !raw.trimStart().startsWith("agenc.private-output.") && deliveryFileProblem(name, Buffer.from(raw)) === null;
 }
 
 /**
@@ -58,7 +67,7 @@ function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: re
  */
 export function knownMissingFiles(result: JobResult | null, proofHashHex: string, required: readonly string[]): RequiredFileCheck | null {
   if (!result?.verified || result.hash !== proofHashHex || result.text === null) return null;
-  const missing = required.filter(name => !result.files.some(file => file.name === name));
+  const missing = missingFiles(result.files, required);
   return missing.length ? { missing, textAsFile: !result.textTruncated && textMayBeFile(result.text, result.files, required) } : null;
 }
 
@@ -76,7 +85,7 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
   try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
   const { files } = splitDelivery(raw);
   const textAsFile = textMayBeFile(raw, files, required);
-  const listed = files.filter(file => required.includes(file.name));
+  const listed = required.length ? files.filter(file => required.includes(file.name)) : files;
   const missing = await Promise.all(listed.map(async file => {
     // Only background retries supply this map. A throw leaves this attachment inconclusive.
     const key = JSON.stringify([file.name, file.sha256, file.bytes]);
@@ -84,6 +93,10 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
     checked?.set(key, verified);
     return verified ? null : file.name;
   }));
+  if (!required.length) {
+    // At least one listed file must actually be available and match its description.
+    return { missing: missing.includes(null) ? [] : listed.length ? listed.map(file => file.name) : [ANY_FILE], textAsFile };
+  }
   return { missing: required.filter(name => !listed.some(file => file.name === name) || missing.includes(name)), textAsFile };
 }
 
@@ -106,7 +119,7 @@ export async function currentSubmission(chain: Chain, task: Address, worker: Add
 }
 
 export async function verifiedEvidence(current: Awaited<ReturnType<typeof currentSubmission>>, services: MarketServices,
-  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, allowIncomplete = false): Promise<Evidence> {
+  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, mode: "strict" | "owner" | "check" = "strict"): Promise<Evidence> {
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
@@ -124,14 +137,17 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
     files = bundle.files.map(f => ({ name: f.name, sha256: f.sha256, bytes: f.bytes, type: deliveryFileType(f.name) ?? "" }));
     for (const file of bundle.files) parts.set(file.name, Buffer.from(file.base64, "base64"));
   }
-  if ((!text.trim() && !files.length) || (!allowIncomplete && ((!agreement.allowTextOnly && !files.length) ||
-      agreement.requiredFiles.some(name => !files.some(file => file.name === name)))) ||
+  const required = requiredDeliveryFiles(agreement);
+  const replacement = mode === "owner" && !requiresPrivate && !match && required && textMayBeFile(raw, files, required);
+  if ((!text.trim() && !files.length) || (mode !== "check" && !replacement && required && missingFiles(files, required).length) ||
       new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   for (const file of files) {
     const bytes = await verifiedFile(services, file, parts.get(file.name));
     if (!bytes) return unavailable();
     parts.set(file.name, Buffer.from(bytes));
   }
+  // Keep the exact public bytes, including any leading UTF-8 byte order mark.
+  if (replacement) text = Buffer.from(result.bytes).toString("utf8");
   parts.set("text", Buffer.from(text));
   const manifest = digest(JSON.stringify([binding, digest(text), files.map(f => [f.name, f.bytes, f.sha256]), agreement]));
   return { binding, manifest, text, parts, files };

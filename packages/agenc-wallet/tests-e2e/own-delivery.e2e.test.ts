@@ -234,3 +234,14 @@ it("hands in the owner's text after the agent's room changed, never the old room
   expect(await changed.decideWork(quote.id, true)).toEqual({ approved: true });
   expect(await landed(id, task)).toBe(hash);
 }, 60_000);
+
+it("identifies the owner's text on the Submit card only for the matching result", async () => {
+  const { wallet, id } = await worker(quick);
+  const task = await open();
+  await take(id, task);
+  await eventually(async () => (await wallet.openWork(id)).held?.resultHash);
+  expect((await wallet.quoteWork(id, task, "submit")).job).not.toHaveProperty("ownDeliveryText");
+  const text = "Index\n" + "x".repeat(4_000) + "\n    > 100 USD\n" + "`".repeat(3) + "No license to distribute." + "`".repeat(3);
+  const { hash } = await wallet.writeWork(id, task, text);
+  expect((await wallet.quoteWork(id, task, "submit")).job).toMatchObject({ resultHash: hash, ownDeliveryText: expect.stringContaining(text) });
+}, 60_000);

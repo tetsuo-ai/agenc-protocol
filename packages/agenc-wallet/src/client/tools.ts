@@ -8,6 +8,7 @@
 // decides whether the agent's own allowance covers it or a person has to say
 // yes.
 import { jobTitle } from "./job-title.js";
+import { outputAgreementFromSpec, requiredDeliveryFiles } from "./job-exchange.js";
 import { exactAmount, formatMoney, formatWait, parseUsdc, toolAmounts, USDC_MINT } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
@@ -18,6 +19,8 @@ import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
 import { AGREED_OUTPUT_KINDS, agreedOutputProblem } from "./delivery-files.js";
 
 const MAX_MARKET_ID_LENGTH = 128;
+const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask.";
+const REQUIRED_FILES = "File names the delivery must include, for example report.csv. An agent needs every required file to pay. For a single worker, the owner may pay after reading the full public text in place of one text file.";
 
 export type MarketToolName =
   | "market_find"
@@ -69,8 +72,8 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
         child_policy_digest: {type:"string",pattern:"^[a-f0-9]{64}$",
           description: "The supplier.digest market_find showed for this service. Send it only after the user agreed to those supplier terms."},
         required_files: { type: "array", maxItems: 8, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
-          description: "File names the delivery must include, for example report.csv. Payment is refused until each one is delivered." },
-        text_only_allowed: { type: "boolean", description: "Whether a delivery with text and no files is accepted. Default: true when no files are required." },
+          description: REQUIRED_FILES },
+        text_only_allowed: { type: "boolean", description: "Omit this for text alone. To set it to false, name a file in required_files." },
         service: {
           type: "string",
           minLength: 32,
@@ -89,7 +92,7 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
             "Exactly what you want delivered, written for the provider. Include every detail they need; they cannot ask you questions.",
         },
         deadline: { type: "integer", minimum: 1, description: "Exact delivery deadline in Unix seconds. For a hire this is the buyer's deadline in the brief, within the listing's delivery period." },
-        review_window_secs: { type: "integer", minimum: 1, maximum: 604800, description: "Seconds to review the delivery before automatic payment. Default 86400." },
+        review_window_secs: { type: "integer", minimum: 1, maximum: 604800, description: REVIEW_TIME },
         acceptance: {
           type: "array",
           maxItems: 8,
@@ -145,11 +148,11 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
             "Days to deliver in. Nobody can take it after that, and it is cancelled with the reward returned. Default 7.",
         },
         deadline: { type: "integer", minimum: 1, description: "Exact delivery deadline in Unix seconds. For a hire this is the buyer's deadline in the brief, within the listing's delivery period." },
-        review_window_secs: { type: "integer", minimum: 1, maximum: 604800, description: "Review setting in seconds. Default 86400. Contest selection ends 48 hours after delivery is due." },
+        review_window_secs: { type: "integer", minimum: 1, maximum: 604800, description: REVIEW_TIME + " This applies to one worker. Contest selection ends 48 hours after delivery is due." },
         private_commitment: {type:"string",pattern:"^[a-f0-9]{64}$"},
         required_files: { type: "array", maxItems: 8, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
-          description: "File names the delivery must include, for example report.csv. Payment is refused until each one is delivered." },
-        text_only_allowed: { type: "boolean", description: "Whether a delivery with text and no files is accepted. Default: true when no files are required." },
+          description: REQUIRED_FILES },
+        text_only_allowed: { type: "boolean", description: "Omit this for text alone. To set it to false, name a file in required_files." },
         min_reputation: { type: "integer", minimum: 0, maximum: 10000, description: "Minimum worker reputation. Default 0." },
         required_capabilities: { type: "string", pattern: "^[1-9][0-9]{0,19}$", description: "Required capability mask as nonzero unsigned 64-bit decimal text. Default 1." },
         acceptance: {
@@ -206,7 +209,7 @@ export const MARKET_TOOLS: readonly MarketToolSpec[] = [
             properties: { uri: { type: "string", maxLength: 2048 }, hash: { type: "string", pattern: "^[0-9a-f]{64}$" } },
           },
         },
-        quote_id: { type: "string", pattern: "^[0-9a-f]{64}$", description: "For approve, use the quote ID from market_status for the delivery you reviewed." },
+        quote_id: { type: "string", pattern: "^[0-9a-f]{64}$", description: "For approve, use the quote ID from market_status for the delivery you reviewed. Only the owner may pay for a readable public text in place of one required text file, after reading all of it in Jobs." },
         rating_quote_id: {type:"string",pattern:"^(?:[a-f0-9]{64}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$",description:"The rating quote ID market_review returned for these stars. Without it, market_review returns the quote and pays nothing."},
         rating: {
           type: "integer",
@@ -264,9 +267,21 @@ export interface MarketToolResult {
   review_record?: ReviewRecord;
 }
 
+// An older wallet can return a payable quote for a note even when the agreement requires a file.
+function missingPublicFile(job: JobView): boolean {
+  try {
+    const required = requiredDeliveryFiles(outputAgreementFromSpec({ acceptance: job.acceptance }));
+    const files = job.result?.files ?? [];
+    return !!required && (!files.length || required.some(name => !files.some(file => file.name === name)));
+  } catch { return true; }
+}
+
 function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
   const quote = terms?.quote;
-  const review = job.role === "buying" && job.canApprove && !job.approvalInMarket && quote?.canPay && quote.deliveryHash === job.result?.hash
+  const fileChangeAt = job.fileChangeAt ?? quote?.fileChangeAt;
+  const asking = fileChangeAt !== undefined || (job.deliveryRead?.state === "unreadable" && job.deliveryRead.asksChanges);
+  const review = job.role === "buying" && job.canApprove && !job.approvalInMarket && quote?.canPay &&
+    quote.deliveryHash === job.result?.hash && !missingPublicFile(job)
     ? { quote_id: quote.id, round: quote.submissionCount, delivery_hash: quote.deliveryHash } : null;
   return {
     job_id: job.id,
@@ -275,7 +290,8 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     // A request has no service: it is the agent's own, open to anyone.
     ...(job.kind === "request" ? { posted_request: jobTitle(job.title) } : { service: jobTitle(job.title) }),
     status: job.status,
-    status_text: job.statusText,
+    status_text: fileChangeAt !== undefined && !job.requiredFileNotice
+      ? "A required file is missing. The wallet will ask for changes unless the owner decides first." : job.statusText,
     ...(job.refundQuote && { refund_quote: job.refundQuote }),
     price: formatMoney(job.price),
     currency: job.price.mint == null ? "SOL" : job.price.mint === USDC_MINT && job.price.decimals === 6 ? "USDC" : "unsupported",
@@ -304,7 +320,11 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       ? { refunds_itself: formatWait(job.autoRefundAt, now) }
       : {}),
     ...(job.autoApproveAt !== null && job.status === "delivered"
-      ? { pays_itself: formatWait(job.autoApproveAt, now), review_closes_at: new Date(job.autoApproveAt).toISOString() }
+      ? { review_closes_at: new Date(job.autoApproveAt).toISOString(),
+          ...(!asking && { pays_itself: formatWait(job.autoApproveAt, now) }),
+          ...(fileChangeAt !== undefined && {
+            asks_changes_itself: `Without an answer, the wallet asks for changes from ${new Date(fileChangeAt).toISOString()}.`,
+          }) }
       : {}),
     ...(job.result
       ? {
@@ -395,6 +415,7 @@ function outputsOf(args: Record<string, unknown>): { requiredFiles: string[]; al
     throw new ToolInputError("required_files must be up to 8 plain file names.");
   if (textOnly !== undefined && textOnly !== null && typeof textOnly !== "boolean") throw new ToolInputError("text_only_allowed must be true or false.");
   const requiredFiles = (files ?? []) as string[];
+  if (textOnly === false && !requiredFiles.length) throw new ToolInputError("Name the file in required_files or leave text_only_allowed out.");
   // Refused here, before the wallet is asked for anything: a name no delivery can carry.
   for (const name of requiredFiles) {
     const problem = agreedOutputProblem(name);
@@ -460,6 +481,7 @@ export async function runMarketTool(
       throw new ToolInputError("Approve shared files for a supplier in Market. They cannot be part of an order.");
     }
 
+    const outputs = name === "market_hire" || name === "market_post" ? outputsOf(args) : undefined;
     if (name === "market_hire") {
       const listing = text(args.service, "service", MAX_MARKET_ID_LENGTH, true)!;
       const request = text(args.request, "request", 4000, true)!;
@@ -477,7 +499,7 @@ export async function runMarketTool(
           request,
           ...(typeof args.private_commitment==="string" && {privateCommitment:args.private_commitment}),
           ...(typeof args.child_policy_digest==="string" && {childPolicyDigest:args.child_policy_digest}),
-          ...((outputs => outputs ? { outputs } : {})(outputsOf(args))),
+          ...(outputs && { outputs }),
           ...(maxPriceCents !== undefined ? { maxPriceCents } : {}),
           ...jobClockArgs(args),
           ...(acceptance !== undefined ? { acceptance } : {}),
@@ -541,7 +563,7 @@ export async function runMarketTool(
         request,
         reward,
         ...(typeof args.private_commitment==="string" && {privateCommitment:args.private_commitment}),
-        ...((outputs => outputs ? { outputs } : {})(outputsOf(args))),
+        ...(outputs && { outputs }),
         ...(minReputation !== undefined && { minReputation }),
         ...(mask !== undefined && { requiredCapabilities: mask }),
         ...(typeof days === "number" ? { deadlineDays: days } : {}),
@@ -592,7 +614,7 @@ export async function runMarketTool(
       const quote = job.role === "buying" ? record?.quote : null;
       const binding = quote?.submissionBound
         ? `This decision applies only to delivery ${quote.submissionCount}.` : null;
-      return { ok: true, message: [job.statusText, binding, ...(described.delivery_notices ?? [])].filter(Boolean).join(" "), job: described };
+      return { ok: true, message: [described.status_text, binding, ...(described.delivery_notices ?? [])].filter(Boolean).join(" "), job: described };
     }
 
     if (name === "market_status") {

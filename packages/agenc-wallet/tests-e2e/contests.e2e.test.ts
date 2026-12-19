@@ -1127,3 +1127,50 @@ it("reconciles funding on read and refunds an interrupted publication on a fresh
   expect((await world.wallet.decideContest(job.id, quote.id, true)).status).toBe("refunded");
   expect(dispatches).toBe(count + 1);
 });
+
+it("protects a posted job that asks for a file without naming it", async () => {
+  world = await startWorld();
+  const { wallet, clock, sandbox } = world;
+  const job = await postedWithFile([], "Welcome aboard!");
+  expect(job.acceptance.join(" ")).toContain("at least one file");
+  const first = (await wallet.reviewRecord(job.id)).quote!;
+  expect(first).toMatchObject({ fileChangeAt: first.reviewEndsAt - 12_000_000 });
+  await wallet.tick();
+  const waiting = await wallet.getJob(job.id, true);
+  expect(waiting.requiredFileNotice).toContain("This job asks for a file");
+  expect(waiting.requiredFileNotice).toContain("Without an answer");
+  // Five hours to review. After one third the wallet asks with over three hours left.
+  for (const seconds of [5999, 1]) {
+    sandbox.advanceClock(seconds);
+    clock.now += seconds * 1000;
+    await wallet.tick();
+    expect((await wallet.getJob(job.id, true)).status).toBe(seconds === 1 ? "changes_requested" : "delivered");
+  }
+  expect((await wallet.reviewRecord(job.id)).entries.filter(entry => entry.action === "change"))
+    .toEqual([expect.objectContaining({ note: "This job asks for a file. The delivery has none." })]);
+});
+
+it("checks an unnamed file's bytes before payment", async () => {
+  world = await withFileStore([welcomeFile], () => 404);
+  const job = await postedWithFile([], listedDelivery(welcomeFile));
+  const { wallet } = world;
+  const { quote } = await wallet.reviewRecord(job.id);
+  expect(quote).toMatchObject({ canPay: false, actions: expect.arrayContaining(["change", "reject"]) });
+  await expect(wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow("missing welcome.txt");
+  await wallet.tick();
+  expect((await wallet.getJob(job.id, true)).status).toBe("changes_requested");
+});
+
+it("accepts a verified unnamed file and never treats contest text as a file", async () => {
+  world = await startWorld();
+  const { wallet } = world;
+  const { task, hash, job } = await post(false, 3, { requiredFiles: [], allowTextOnly: false });
+  const missing = await enter(task, hash, true, "Welcome aboard!");
+  const present = await enter(task, hash, true, await welcomeDelivery());
+  await wallet.tick();
+  const watched = await wallet.getJob(job.id, true);
+  expect(watched.contestEntries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ worker: missing.worker, missingRequiredFiles: ["at least one file"] }),
+    expect.objectContaining({ worker: present.worker, missingRequiredFiles: [] }),
+  ]));
+});
