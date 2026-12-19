@@ -1616,8 +1616,11 @@ export class AgencWallet {
       }
       if (revision !== this.#balanceRevision) {
         // A payout and a short pause share the same two extra reads. A timer waits for its next turn.
+        // A hidden SOL-only read can have a newer timestamp without covering this panel's tokens.
+        const newer = this.#balances;
         if (read !== "payment" && mode !== "pass" && remaining > 0 && !this.#closed &&
-            !this.#polls.backingOff() && !this.#chain.rpcPaused && !this.#balances?.at)
+            !this.#polls.backingOff() && !this.#chain.rpcPaused &&
+            (!newer?.at || (bump !== undefined && !newer.offline && !newer.usdc)))
           return this.#readBalancesNow({ mode: read.mode, remaining: remaining - 1 });
         return this.#balances ?? this.#offlineBalances();
       }

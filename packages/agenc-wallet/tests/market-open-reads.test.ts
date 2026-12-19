@@ -338,6 +338,25 @@ it("keeps a hidden fresh read when payout arrives before the batch leaves", asyn
   expect(getBalances).not.toHaveBeenCalled();
 });
 
+it("keeps a fresh USDC read when a hidden SOL read follows a payout", async () => {
+  const { wallet, batch, agent, setUsdc, notify, getBalances } = await panelWithNotices();
+  await setUsdc(agent, 1_000_000n);
+  const worker = (await wallet.overview()).agents[0]!;
+  wallet.setPolls({ visible: false, looking: false });
+  const read = batch.getMockImplementation()!;
+  batch.mockImplementationOnce(async keys => {
+    const stale = await read(keys);
+    await setUsdc(agent, 1_950_001n);
+    notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 950_001n, signature: null });
+    await wallet.overview();
+    return stale;
+  });
+  const paid = (await wallet.overview({ fresh: true })).agents[0]!;
+  expect(getBalances).toHaveBeenCalledTimes(1);
+  expect(paid.usdcBalance?.units).toBe("1950001");
+  expect(batch).toHaveBeenCalledTimes(3);
+});
+
 it("reads again when a payout overtakes the batch, so the panel never lacks USDC", async () => {
   const { wallet, batch, agent, setUsdc, notify } = await panelWithNotices();
   await setUsdc(agent, 1_000_000n);
