@@ -1,6 +1,6 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
-import { MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownCanOpenFirst } from "./delivery-readability.js";
+import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
@@ -398,6 +398,8 @@ export function jobView(
   const waitingForOwner = buying && status === "delivered" && (!job.result?.verified || finalMissingFile) &&
     job.deliveryRead?.decision?.outcome === "needs_owner" && !job.deliveryRead.everReadable &&
     job.deliveryPointer && job.deliveryRead.key.startsWith(`${job.deliveryPointer.hash}:`);
+  const round = Number((job.deliveryPointer?.reviewKey ?? job.deliveryRead?.key)?.split(":")[1]);
+  const lastRound = round >= MAX_REVISION_ROUNDS;
   const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
   return {
     id: job.id,
@@ -442,15 +444,18 @@ export function jobView(
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
     ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash &&
-      { deliveryUnread: job.deliveryMiss.workerIssue === "mismatch" ? "mismatch" : job.deliveryMiss.why }),
+      { deliveryUnread: job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
+        : status === "delivered" && job.deliveryMiss.why === "mismatch" ? "unreachable" : job.deliveryMiss.why }),
     ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
       deliveryRead: {
         state: job.deliveryRead.checks.at(-1)!.state,
         checkedAt: job.deliveryRead.checks.at(-1)!.at,
-        // Only when the turn-down can open before the change request (a short review time asks for changes first).
-        autoTurnDown: automatic && (finalMissingFile || turnDownOpensFirst(job)),
+        // A final delivery has no change requests left. A short review can also rule out a turn-down.
+        autoTurnDown: automatic && (lastRound || finalMissingFile
+          ? turnDownFits(job.deliveryRead, (job.reviewDeadlineAt ?? 0) * 1000) : turnDownOpensFirst(job)),
         ...(waitingForOwner && { waitingForOwner: true as const }),
-        ...(automatic && !finalMissingFile && !turnDownOpensFirst(job) && { asksChanges: true as const }),
+        ...(!waitingForOwner && !lastRound && !finalMissingFile && (!automatic || !turnDownOpensFirst(job)) &&
+          { asksChanges: true as const }),
         ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
       },
     }),
@@ -474,7 +479,7 @@ export function jobView(
     canApprove: !job.terms?.contest && buying && status === "delivered" && (!job.tokenReward || job.mint === USDC_MINT),
     // Without a way to deliver the words, asking for changes would send a
     // delivery back with a request the provider can never read.
-    canAskChanges: !finalMissingFile && !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
+    canAskChanges: !lastRound && !finalMissingFile && !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
     canRefund:
       !job.postingSend && buying && (!job.terms?.contest || status === "needs_approval") &&
       (status === "needs_approval" ||

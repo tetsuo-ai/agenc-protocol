@@ -11,7 +11,7 @@ import { PollPolicy } from "../src/poll-policy.js";
 import { readProtocolConfig } from "../src/market.js";
 import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pythPrice } from "../src/pricing.js";
 import { sha256Hex } from "../src/services.js";
-import { approvedPost, confirmDecision, confirmPayout, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
+import { ownerShown, approvedPost, confirmDecision, confirmPayout, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
 const delay = setTimeout;
@@ -404,11 +404,12 @@ it("an owner's payment passes a stalled background batch and its late answer can
   const w = world;
   const job = await post(w, "delivered", "review", new Map());
   const { quote } = await w.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  const shown = await ownerShown(w.wallet, job.id, quote!);
   stall = true;
   w.wallet.start();
   try {
     await waiting;
-    const paid = w.wallet.approveJob(job.id, undefined, true, undefined, quote!.id);
+    const paid = w.wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown);
     expect((await Promise.race([paid, settle(10_000).then(() => null)]))?.status).toBe("paid");
   } finally { resume(); }
   await w.wallet.tick();

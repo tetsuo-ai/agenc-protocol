@@ -37,6 +37,26 @@ function services(answer: (uri: string) => Promise<Uint8Array>, store: string | 
 }
 
 describe("probeDelivery reads a delivery from the store and from an https pointer", () => {
+  it("returns a verified store copy while the worker address is still pending", async () => {
+    const worker = "https://worker.test/result";
+    let finish!: () => void;
+    const pending = new Promise<Uint8Array>((_, reject) => { finish = () => reject(statusError(503)); });
+    const { hosted } = services(async uri => uri === worker ? pending : bytes);
+    try {
+      const read = hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(worker) });
+      expect(await Promise.race([read, new Promise(resolve => setTimeout(resolve, 100))])).toMatchObject({ state: "readable" });
+    } finally { finish(); }
+  });
+
+  it("normalizes only the scheme of a worker address", async () => {
+    const { hosted } = services(async uri => {
+      if (uri === "https://worker.test/Report") return bytes;
+      throw statusError(404);
+    });
+    const data = pointer("HTTPS://worker.test/Report");
+    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: data })).toMatchObject({ state: "readable" });
+  });
+
   it("is readable from the store's address for its fingerprint", async () => {
     const { hosted, asked } = services(async () => bytes);
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "readable" });
@@ -45,7 +65,7 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
   it("is readable from an https pointer, and from the store when the pointer has nothing", async () => {
     const first = services(async uri => { if (uri === storeUri) throw statusError(404); return bytes; });
     expect(await first.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "readable" });
-    expect(first.asked).toEqual(["https://files.example/out.txt"]);
+    expect(first.asked).toEqual(["https://files.example/out.txt", storeUri]);
     const second = services(async uri => { if (uri !== storeUri) throw statusError(404); return bytes; });
     expect(await second.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "readable" });
     expect(second.asked).toEqual(["https://files.example/out.txt", `${STORE}/artifacts/${proof}`]);

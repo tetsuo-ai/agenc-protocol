@@ -10,7 +10,7 @@ import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import type { WalletState } from "../src/store.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
-import { confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { ownerShown, confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
 let w: World | null = null;
 afterEach(async () => { await w?.wallet.close(); w = null; });
@@ -149,7 +149,10 @@ for (const action of ["reject", "approve"] as const) {
     const before = await w!.balance(agent.address);
     const decide = action === "reject"
       ? async () => { const draft = await wallet.draftReview(jobId, action, "The haiku has four lines."); return () => wallet.confirmReview(jobId, draft, true); }
-      : async () => () => wallet.approveJob(jobId, undefined, true, undefined, quote!.id);
+      : async () => {
+          const shown = await ownerShown(wallet, jobId, quote!);
+          return () => wallet.approveJob(jobId, undefined, true, undefined, quote!.id, undefined, undefined, shown);
+        };
     const yes = await decide();
     prices(false);
     await expect(yes()).rejects.toMatchObject({ code: "NETWORK", message: "Dollar prices are unavailable. Try again in a minute." });

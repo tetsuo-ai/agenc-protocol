@@ -10,6 +10,10 @@
  */
 import { createHash } from "node:crypto";
 
+/** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
+ * two. From the third delivery on, a job can only be accepted or turned down. */
+export const MAX_REVISION_ROUNDS = 3;
+
 export type ReadState = "readable" | "unreadable" | "unknown";
 
 /** One look at a delivery. */
@@ -80,7 +84,7 @@ export async function probeCandidates(
 ): Promise<Probe> {
   let store: Probe | undefined;
   let worker: Probe | undefined;
-  for (const [index, uri] of candidates.entries()) {
+  const read = async (uri: string) => {
     let outcome: ReadOutcome;
     try {
       outcome = { kind: "bytes", bytes: await fetchBytes(uri) };
@@ -89,7 +93,22 @@ export async function probeCandidates(
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
     }
     const answer = judgeOutcome(outcome, proofHashHex);
-    if (answer.state === "readable" && outcome.kind === "bytes") return { ...answer, result: { bytes: outcome.bytes, uri } };
+    const result = answer.state === "readable" && outcome.kind === "bytes" ? { bytes: outcome.bytes, uri } : undefined;
+    return { answer, outcome, result };
+  };
+  // Race the worker against both stores. For ordinary store-only reads keep the registry as a fallback.
+  const parallel = candidates.every(isOwnStore) ? null : candidates.map(read);
+  if (parallel) {
+    const found = await Promise.any(parallel.map(async pending => {
+      const { answer, result } = await pending;
+      if (!result) throw answer;
+      return { ...answer, result };
+    })).catch(() => null);
+    if (found) return found;
+  }
+  for (const [index, uri] of candidates.entries()) {
+    const { answer, outcome, result } = await (parallel?.[index] ?? read(uri));
+    if (result) return { ...answer, result };
     if (!isOwnStore(uri, index)) {
       if (outcome.kind === "bytes") worker = { ...answer, workerIssue: "mismatch" };
       else if (answer.state === "unknown") worker = { ...answer, workerIssue: "unreachable" };
@@ -169,6 +188,17 @@ export function turnDownCanOpenFirst(firstLookAt: number, windowEndsAt: number):
   return windowEndsAt - firstLookAt > CHANGE_REQUEST_WITHIN_MS + AUTO_TURN_DOWN_EARLIEST_MS;
 }
 
+/**
+ * Time an automatic "Ask for changes" needs before the review deadline. A buyer decision carries the newest
+ * confirmed blockhash with its whole life (`reviewBlockhash`: 150 blocks, about 30 s measured on mainnet in December
+ * 2026, up to about 60 s when blocks come slower), after the signer reads the task and the submission again through a
+ * connection that allows 2 calls a second. Its clock guard (`sendChangesRequest`) refuses a landing after the
+ * deadline, and that still spends the fee and leaves the job saying the wallet is checking its change request. So
+ * the margin holds the hash's whole life and its confirmation, as the worker's release margin does
+ * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
+ */
+export const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
+
 /** The two looks that count must be at least this far apart. */
 export const AUTO_TURN_DOWN_MIN_GAP_MS = 30 * 60_000;
 /** A different missing file, an uncertain answer or a missing chain time starts a new interval. */
@@ -184,6 +214,14 @@ function firstMiss(checks: readonly ReadCheck[]): ReadCheck | undefined {
     index--;
   }
   return checks[index];
+}
+
+/** Even a prompt second look must leave the entire landing margin. */
+export function turnDownFits(watch: ReadWatch, deadline: number): boolean {
+  const first = firstMiss(watch.checks)?.chainAt;
+  const last = watch.checks.at(-1)?.chainAt;
+  return !watch.everReadable && first !== undefined && last !== undefined &&
+    Math.max(first + AUTO_TURN_DOWN_MIN_GAP_MS, last) + REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 < deadline;
 }
 
 /** Leave room for two fresh answers after uncertainty, including at the send. Keep the ordinary hourly pace

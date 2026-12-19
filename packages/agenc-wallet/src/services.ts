@@ -390,7 +390,7 @@ export function decodeResultPointer(resultData: Uint8Array): string {
   let end = resultData.length;
   while (end > 0 && resultData[end - 1] === 0) end -= 1;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(resultData.subarray(0, end)).trim();
+    return new TextDecoder("utf-8", { fatal: true }).decode(resultData.subarray(0, end)).trim().replace(/^https:\/\//i, "https://");
   } catch {
     return "";
   }

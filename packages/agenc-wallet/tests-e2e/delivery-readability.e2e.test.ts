@@ -1,6 +1,9 @@
 // 0.1.29: a delivery on a job the person posted that cannot be read is warned about at once, looked at again, and,
 // with the setting on, turned down by itself near the end of its review time, through the same send as the Market
 // card's turn-down. The note of every turn-down is published so a reviewer can read it.
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { WalletState } from "../src/store.js";
 import { createHash } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import type { Address } from "@solana/kit";
@@ -113,6 +116,8 @@ it.each(["timeout", "503", "other page"].flatMap(failure => [false, true].map(la
   pass(w, 10);
   await w.wallet.tick();
   expect((await check()).status).toBe("delivered");
+  expect((await check()).deliveryRead).toMatchObject({ autoTurnDown: true });
+  expect((await check()).deliveryRead?.asksChanges).toBeUndefined();
   publishAtSend = late;
   pass(w, 20);
   await w.wallet.tick();
@@ -270,6 +275,25 @@ it("warns at once when a delivery cannot be read, in the job, the activity and t
   expect((await wallet.listActivity()).filter(item => WORDS.test(item.text))).toHaveLength(1);
 }, 90_000);
 
+it("still asks for changes with automatic turn-down disabled", async () => {
+  w = await startWorld();
+  w.wallet.turnDownUnreadableSetting(false);
+  const { delivered } = await fingerprintOnly(w, 3600);
+  await w.wallet.tick();
+  expect((await w.wallet.getJob(delivered.id, true)).deliveryRead).toMatchObject({ asksChanges: true, autoTurnDown: false });
+  pass(w, 11);
+  await w.wallet.tick();
+  expect((await w.wallet.getJob(delivered.id, true)).status).toBe("changes_requested");
+});
+
+it("keeps a temporary store page retryable", async () => {
+  const hosted = createHostedServices({ artifactBaseUrl: "https://store.test", publicFetcher: async () => Buffer.from("Busy") });
+  w = await startWorld({ services: base => ({ ...base, fetchResult: hosted.fetchResult, probeDelivery: hosted.probeDelivery! }) });
+  const { delivered } = await fingerprintOnly(w, 3600);
+  await w.wallet.tick();
+  expect(await w.wallet.getJob(delivered.id, true)).toMatchObject({ deliveryRead: { state: "unknown" }, deliveryUnread: "unreachable" });
+});
+
 it("says autoTurnDown only when the turn-down can open before the change request; a short review time asks for changes", async () => {
   w = await startWorld();
   const { wallet } = w;
@@ -423,3 +447,21 @@ it("does not send when the setting is turned off while the last look runs", asyn
   expect(await made.balances()).toEqual(before);
   expect(w.wallet.turnDownUnreadableSetting()).toEqual({ on: false });
 }, 120_000);
+
+it("keeps a successful probe from the earlier wallet across the upgrade", async () => {
+  w = await startWorld({ services: base => ({ ...base, probeDelivery: async () => ({ state: "readable", reason: "verified" }) }) });
+  const { delivered } = await fingerprintOnly(w, 4 * 3600);
+  expect(delivered.result).toBeNull();
+  expect(delivered.deliveryRead?.state).toBe("readable");
+  await w.wallet.close();
+  const file = join(w.dataDir, "state.json");
+  const state: WalletState = JSON.parse(readFileSync(file, "utf8"));
+  const job = state.jobs[delivered.id]!;
+  job.deliveryRead!.key = job.deliveryPointer!.hash + ":1";
+  delete job.deliveryPointer!.reviewKey;
+  delete job.verifiedReads;
+  writeFileSync(file, JSON.stringify(state));
+  w.wallet = await w.reopen({ services: w.sandbox.services });
+  for (const gap of [1, 10, 60]) { pass(w, gap); await w.wallet.tick(); }
+  expect((await w.wallet.getJob(delivered.id, true)).status).toBe("delivered");
+});

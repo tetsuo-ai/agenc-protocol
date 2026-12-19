@@ -653,7 +653,9 @@ export interface ContestEntry {
   hash: string;
   dataHex: string;
   files?: DeliveryFile[];
-  /** Required file names that are absent from this entry or could not be verified. */
+  /** For display only. Paying still requires a fresh check. */
+  verifiedFiles?: string[];
+  /** Required names omitted from the list or with an invalid file description. */
   missingRequiredFiles?: string[];
   fileCheckUnavailable?: true;
   textTruncated?: boolean;

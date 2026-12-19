@@ -19,7 +19,7 @@ import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
 import { AGREED_OUTPUT_KINDS, agreedOutputProblem } from "./delivery-files.js";
 
 const MAX_MARKET_ID_LENGTH = 128;
-const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask. For one worker you can ask for changes twice, including automatic requests. Keep the app open so Market can ask for missing files automatically. With automatic turn-down on, Market can turn down the delivery in the last 3 hours of review if a required file is still missing after two requests. Without a decision the provider can be paid.";
+const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask. For one worker you can ask for changes twice, including automatic requests. Keep the app open so Market can ask for missing files automatically. With automatic turn-down on, Market can turn down the delivery in the last 3 hours of review if a required file is still missing after two requests. Automatic turn-down needs more than 32 minutes from the first confirmed miss. Without a decision the provider can be paid.";
 const REQUIRED_FILES = "File names the delivery must include, for example report.csv. An agent needs every required file to pay. For a single worker, the owner may pay after reading the full public text in place of one text file.";
 
 export type MarketToolName =
@@ -358,7 +358,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       delivery_warning: job.finalMissingFile ? job.requiredFileNotice : unreadableDeliveryWords(job.autoApproveAt),
       ...(job.deliveryRead.autoTurnDown && { turns_down_itself: job.finalMissingFile
         ? `Missing required file: ${job.missingFiles?.join(", ") || "at least one file"}. Keep the app open. The wallet can turn this delivery down if the file stays missing.`
-        : "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read. Keep the app open." }),
+        : "The wallet can turn this delivery down shortly before it would be paid if it still cannot be read. Keep the app open." }),
       // A short review time: the turn-down cannot open first, so the change request comes (the delivery is not paid).
       ...(job.deliveryRead.asksChanges && { asks_changes_itself: "Desktop asks for changes before the time is up if this delivery still cannot be read." }),
     }),

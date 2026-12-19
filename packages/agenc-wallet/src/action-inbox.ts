@@ -51,8 +51,9 @@ export function pendingJobAction(
   const status = jobStatus(job);
   if (status === "delivered" && job.role === "buying") {
     const due = job.terms?.contest?.releaseAt ?? job.reviewDeadlineAt;
-    const row = action(job, "review", due == null ? null : due * 1000, now);
-    if (finalFileMissing(job)) {
+    const final = finalFileMissing(job);
+    const row = action(job, "review", due == null ? null : due * 1000, now, final ? job.deliveryPointer?.reviewKey : undefined);
+    if (final) {
       row.finalMissingFile = true;
       if (job.requiredFileVerdict?.missing) row.missingFiles = [...job.requiredFileVerdict.missing];
     }

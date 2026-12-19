@@ -157,7 +157,9 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
     expect(quote).toMatchObject({ ...reviewed, canPay: true, payer, claimGeneration: "1", fee: { lamports: "55000" } });
     const account = getTaskDecoder().decode((await chain.readAccount(task))!);
-    const approve = () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id);
+    const { ownerShown } = await import("./harness.js");
+    const shown = await ownerShown(wallet, job.id, quote!);
+    const approve = () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown);
     const count = rpc.attempts;
     signed.mockClear();
     const refused = async (reason: string) => {
