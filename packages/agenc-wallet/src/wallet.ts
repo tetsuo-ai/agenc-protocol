@@ -117,7 +117,7 @@ function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
 }
 import { deliveryFileType, deliveryFileProblem, type DeliveryFile } from "./client/delivery-files.js";
 import { exactAmount, formatMoney } from "./client/format.js";
-import { USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
+import { MAIN_REWARD_SHORT, USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -3342,7 +3342,7 @@ export class AgencWallet {
       const deposits = await this.#jobDeposits(record, address, rent?.minimumBalance).catch(error => {
         // The exact USDC shortfall discloses the owner's balance to the requesting agent.
         if (payer !== preferred && error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")
-          throw new WalletError(error.code, "The main balance needs more USDC for this reward. Fees and rent use SOL.");
+          throw new WalletError(error.code, MAIN_REWARD_SHORT);
         throw error;
       });
       if (record.mint && isRequest(record)) {
@@ -3790,6 +3790,7 @@ export class AgencWallet {
   }
 
   async approvalOutcome(id: string) {
+    if (this.#locks.has(`decision:${id}`)) throw new WalletError("BUSY", "A decision is still in progress. Check again in a moment.");
     const panel = this.#panelQuotes.get(id);
     const entry = panel?.approval ?? this.#store.state.approvals[id];
     if (!entry) {
@@ -3917,15 +3918,7 @@ export class AgencWallet {
         throw new WalletError("PRICE_CHANGED", "The entry costs changed. Request a new quote.");
       }
     }
-    if (panel) {
-      // A yes binds the draft to a durable job, including when its payer needs more money.
-      this.#store.update(draft => {
-        draft.jobs[jobId] = job;
-        draft.approvals[approvalId] = approval;
-      });
-      this.#panelQuotes.delete(approvalId);
-    }
-    if (this.#store.state.approvals[approvalId]?.status !== "pending") {
+    if (!panel && this.#store.state.approvals[approvalId]?.status !== "pending") {
       return this.#jobView(this.#jobRecord(jobId), true);
     }
     if (available < need) {
@@ -3938,6 +3931,12 @@ export class AgencWallet {
         : "The agent's balance is too low. Fund it and approve this quote again.");
     }
     this.#store.update((draft) => {
+      // A refused form stays a draft. Make a successful panel decision durable
+      // together with the job, without publishing an intermediate pending card.
+      if (panel) {
+        draft.jobs[jobId] = { ...job };
+        draft.approvals[approvalId] = { ...approval };
+      }
       draft.approvals[approvalId]!.status = "approved";
       const entry = draft.jobs[jobId];
       if (entry !== undefined && entry.phase === "needs_approval") {
@@ -3947,6 +3946,7 @@ export class AgencWallet {
         entry.updatedAt = this.#now();
       }
     });
+    if (panel) this.#panelQuotes.delete(approvalId);
     this.#emit({ type: "approval", approvalId });
     this.#emit({ type: "overview" });
     await this.#advance(jobId, true);
@@ -4765,7 +4765,7 @@ export class AgencWallet {
     job: JobRecord,
     what: "order" | "request",
     landed: () => Promise<boolean>,
-    send: (options: Pick<SendOptions, "onSigned">) => Promise<string>,
+    send: (options: Pick<SendOptions, "onSigned" | "assertAuthorized">) => Promise<string>,
   ): Promise<void> {
     // Written before the send: after a crash the chain decides the outcome.
     // A child writes its signed receipt and this timestamp together in the pre-broadcast hook.
@@ -4775,7 +4775,17 @@ export class AgencWallet {
       entry.hireAttemptAt = this.#now();
     });
     let signed: string | undefined;
-    const create = () => send({ onSigned: tx => {
+    // Fee, blockhash and simulation reads can outlast the quote. Stop both
+    // signing and dispatch at expiry, including on a resumed purchase.
+    let expired = false;
+    const assertAuthorized = () => {
+      if (job.approvedCosts && this.#now() >= job.approvedCosts.expiresAt) {
+        expired = true;
+        throw new WalletError("NOT_AVAILABLE", "This quote has expired.");
+      }
+    };
+    const create = () => send({ assertAuthorized, onSigned: tx => {
+      assertAuthorized();
       if (signed) throw new WalletError("NOT_AVAILABLE", "The funding transaction is awaiting confirmation.");
       const signature = getSignatureFromTransaction(tx);
       signed = signature;
@@ -4787,6 +4797,10 @@ export class AgencWallet {
     try {
       this.#markHired(job.id, await this.#purchaseSend(job, "hire", create));
     } catch (error) {
+      if (expired && !signed) {
+        this.#failJob(job.id, "The quote expired before funding. Get a new quote.", "unsent");
+        return;
+      }
       // Token rent and fee reads can fail before the SDK has a transaction to dispatch.
       // Once signed, even a 429 can be a lost reply or a failed confirmation read.
       const failure = creationFailure(error, signed);
@@ -5051,8 +5065,9 @@ export class AgencWallet {
         delete entry.refundBlockedLamports;
         this.#note(draft, {
           kind: "hired",
-          text: request
-            ? `${agent?.name ?? "You"} posted a request: ${entry.title}.`
+          text: entry.mint === USDC && entry.payer
+            ? `${agent?.name ?? "You"} ${request ? "posted" : "hired"} ${entry.title} from ${entry.payer === "main" ? "your main balance" : "the agent's balance"}.`
+            : request ? `${agent?.name ?? "You"} posted a request: ${entry.title}.`
             : `${agent?.name ?? "An agent"} hired ${entry.title}.`,
           ...(entry.mint ? {mint:entry.mint,lamports:BigInt(entry.priceLamports)} : moved !== null && { lamports: moved }),
           agentId: agent === undefined ? null : entry.agentId,
@@ -5310,7 +5325,7 @@ export class AgencWallet {
       const refund = signature ? usdcRefundActivity(this.#store, draft, entry, this.mainAddress) : undefined;
       this.#note(draft, {
         kind: refund?.kind ?? (entry.mint ? "note" : "refunded"),
-        text: refund?.text ?? (entry.mint ? `Refund recorded for ${entry.title}. Check USDC credits on Home.` : isRequest(entry)
+        text: refund?.text ?? (entry.mint ? `Refund recorded for ${entry.title} to ${entry.payer === "agent" ? "the agent's balance" : "your main balance"}. Check USDC credits on Home.` : isRequest(entry)
           ? `${entry.title} was cancelled and the reward came back.`
           : `${entry.title} was cancelled and the price came back.`),
         ...(entry.mint && {mint:entry.mint}),

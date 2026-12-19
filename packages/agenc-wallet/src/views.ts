@@ -13,7 +13,7 @@ import type {
   Money,
 } from "./client/types.js";
 import { FEE_HEADROOM_LAMPORTS, SOL_AMOUNT_WORDS, solText, type AmountWords } from "./market.js";
-import { usdcText } from "./token.js";
+import { MAIN_REWARD_SHORT, REWARD_SHORT, usdcText } from "./token.js";
 import { lamportsToCents } from "./pricing.js";
 import type { ActivityRecord, ApprovalRecord, JobRecord } from "./store.js";
 
@@ -347,7 +347,8 @@ function unclaimedRefund(job: JobRecord, record: bigint, fee: bigint): string {
     ? BigInt(quote.total) - BigInt(quote.kept) - BigInt(quote.networkFees) - FEE_HEADROOM_LAMPORTS : 0n;
   const deposits = rent > 0n ? ` The original quote included ${solText(rent)} in refundable rent.` : "";
   const cost = record > 0n ? ` The one-time marketplace record costs ${solText(record)}.` : "";
-  return `Cancelling refunds the full ${job.kind === "request" ? "reward" : "price"} of ${amount} to the payer.${deposits} ` +
+  const payer = job.mint !== USDC_MINT ? "the payer" : job.payer === "agent" ? "the paying agent" : "your main balance";
+  return `Cancelling refunds the full ${job.kind === "request" ? "reward" : "price"} of ${amount} to ${payer}.${deposits} ` +
     `Cleanup returns the refundable SOL rent actually paid. Cancellation and cleanup each cost up to ${solText(fee)} in network fees.${cost} ` +
     "Fees and permanent rent stay paid.";
 }
@@ -378,6 +379,10 @@ export function jobView(
     turnDownUnreadable?: boolean;
   },
 ): JobView {
+  // A failed purchase can outlive a restart. Only the owner sees the exact gap
+  // in the main balance, in either the status line or the error field.
+  if (!context.isOwner && job.payer === "main" && job.mint === USDC_MINT && job.error?.startsWith(REWARD_SHORT))
+    job = { ...job, error: MAIN_REWARD_SHORT };
   const status = jobStatus(job);
   const price = money(job.priceLamports, context.usdPerSol, job.mint ?? (job.tokenReward ? "unknown" : null));
   const buying = job.role === "buying";

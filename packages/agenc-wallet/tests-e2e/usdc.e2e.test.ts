@@ -2077,15 +2077,20 @@ it.skipIf(!programPath)("binds an approved chat post and its refund to main even
   expect(posted).toMatchObject({ status: "waiting", approvalInMarket: true });
   expect((await readTask(sandbox.chain, posted.task as Address))!.creator).toBe(main);
   expect(await balance(main)).toBe(5_000_000n);
+  expect.soft(posted.refundQuote).toContain("5.00 USDC to your main balance");
   await expect(wallet.refundJob(job.id, false, buyer.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
   expect((await wallet.refundJob(job.id, true)).status).toBe("refunded");
   expect(await balance(main)).toBe(10_000_000n);
   expect(await balance(agent)).toBe(8_000_000n);
   expect(await world.balance(agent)).toBe(before);
+  const receipts = (await wallet.listActivity()).filter(a => a.jobId === job.id && a.amount?.units === "5000000");
+  expect.soft(receipts.length).toBeGreaterThanOrEqual(2);
+  for (const receipt of receipts) expect.soft(receipt.text).toContain("your main balance");
 
   // A new request after the top-up uses the agent for both the payment and the refund.
   const own = await wallet.post({ ...post, idempotencyKey: "next-report" });
   expect(own.approval).toBeNull();
+  expect.soft(own.job.refundQuote).toContain("5.00 USDC to the paying agent");
   expect((await readTask(sandbox.chain, own.job.task as Address))!.creator).toBe(agent);
   expect(await balance(agent)).toBe(3_000_000n);
   expect((await wallet.refundJob(own.job.id, false, buyer.id)).status).toBe("refunded");
@@ -3951,3 +3956,128 @@ it.skipIf(!programPath)("rechecks admission after SDK simulation and journals a 
   expect(await balance(who)).toBe(300_000n);
   expect(await displayedUsdc()).toBe("300000");
 }, 30_000);
+
+it("does not leave a second approval on a refused panel post after a SOL withdrawal", async () => {
+  let short = false;
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
+    const rows = await base.readRawAccounts(keys, slot);
+    if (short && keys[0] === world.wallet.mainAddress && keys.includes(USDC)) rows[0] = null;
+    return rows;
+  } }) });
+  const owner = await seed();
+  const { wallet } = world;
+  const { approval } = await wallet.quotePost(input);
+  short = true;
+  await expect(wallet.decideApproval(approval!.id, true)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect((await wallet.listApprovals()).map(q => q.id)).toEqual([]);
+  expect(await balance(owner)).toBe(10_000_000n);
+  await wallet.close();
+  world.wallet = await world.reopen();
+  expect(await world.wallet.listApprovals()).toEqual([]);
+});
+
+it("keeps a short main balance private after approval loses the USDC before funding", async () => {
+  let main: Address | undefined;
+  let reads = 0;
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
+    if (main && keys[0] === main && keys.includes(USDC) && ++reads === 2) await fund(main, 400_013n);
+    return base.readRawAccounts(keys, slot);
+  } }) });
+  const owner = await seed();
+  const { wallet } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  const post = { ...input, agentId: buyer.id, idempotencyKey: "chat-short" };
+  const { approval } = await wallet.post(post);
+  main = owner;
+  const result = await wallet.decideApproval(approval!.id, true);
+  expect(result.status).toBe("failed");
+  expect(result.error).toContain("0.599988 USDC");
+  await wallet.close();
+  world.wallet = await world.reopen();
+  for (const byAgent of [
+    await world.wallet.getJob(result.id, false, buyer.id),
+    (await world.wallet.listJobs({ agentId: buyer.id }, false))[0]!,
+    (await world.wallet.post(post)).job,
+  ]) {
+    expect(byAgent.error).toContain("USDC");
+    expect(byAgent.error).not.toContain("0.599988 USDC");
+    expect(byAgent.statusText).not.toContain("0.599988 USDC");
+  }
+});
+
+it.each(["SOL", "USDC"])("stops a %s request when approval expires during the last funding read", async currency => {
+  let expire: (() => void) | undefined;
+  world = await startWorld({ transport: base => ({ ...base, async getLatestBlockhash() {
+    const result = await base.getLatestBlockhash();
+    expire?.();
+    return result;
+  } }) });
+  const owner = await seed();
+  const { wallet, clock } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  const { approval } = await wallet.post({ ...input, agentId: buyer.id,
+    reward: currency === "USDC" ? input.reward : { usdCents: 100 } });
+  expect(approval!.fromMain).toEqual(approval!.total);
+  const before = await world.balance(owner);
+  expire = () => { clock.now = approval!.expiresAt; };
+  const result = await wallet.decideApproval(approval!.id, true);
+  expect(clock.now).toBe(approval!.expiresAt);
+  expect(result.status).toBe("failed");
+  expect(result.error).toMatch(/expired/i);
+  await wallet.tick();
+  expect(await world.balance(owner)).toBe(before);
+  expect(await balance(owner)).toBe(10_000_000n);
+});
+
+it("does not report an idle pending quote while the decision still runs", async () => {
+  let block = false;
+  let entered!: () => void, release!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const done = new Promise<void>(resolve => { release = resolve; });
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
+    if (block && keys.includes(USDC)) { entered(); await done; }
+    return base.readRawAccounts(keys, slot);
+  } }) });
+  const main = await seed();
+  const { wallet } = world;
+  const { approval } = await wallet.quotePost(input);
+  const id = approval!.id;
+  expect((await wallet.approvalOutcome(id)).status).toBe("pending");
+  block = true;
+  const decision = wallet.decideApproval(id, true);
+  await reading;
+  try {
+    await expect.soft(wallet.approvalOutcome(id)).rejects.toMatchObject({ code: "BUSY" });
+  } finally { release(); }
+  await decision;
+  expect((await wallet.approvalOutcome(id)).status).toBe("approved");
+  await wallet.decideApproval(id, true);
+  expect(await balance(main)).toBe(10_000_000n - 1_000_001n);
+});
+
+it("commits a panel decision and its job together even if the app stops at the first write", async () => {
+  const { StateStore } = await import("../src/store.js");
+  world = await startWorld();
+  const main = await seed();
+  const { wallet } = world;
+  const { approval } = await wallet.quotePost(input);
+  const original = StateStore.prototype.update;
+  let stopped = false;
+  const crash = vi.spyOn(StateStore.prototype, "update").mockImplementation(function (this: import("../src/store.js").StateStore, edit) {
+    const value = original.call(this, edit);
+    if (!stopped && this.state.approvals[approval!.id]) {
+      stopped = true;
+      throw new Error("Stopped after the first commit");
+    }
+    return value;
+  });
+  try {
+    await expect(wallet.decideApproval(approval!.id, true)).rejects.toThrow("Stopped after the first commit");
+  } finally { crash.mockRestore(); }
+  await wallet.close();
+  world.wallet = await world.reopen();
+  expect((await world.wallet.approvalOutcome(approval!.id)).status).toBe("approved");
+  await world.wallet.tick();
+  await world.wallet.decideApproval(approval!.id, true);
+  expect(await balance(main)).toBe(8_999_999n);
+});
