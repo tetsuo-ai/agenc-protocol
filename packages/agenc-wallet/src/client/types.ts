@@ -230,7 +230,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display"] as const);
 
 export interface WalletOverview {
   /**
@@ -245,6 +245,7 @@ export interface WalletOverview {
    * - "own-delivery": `work.write` takes a delivery the owner wrote for a chosen job, in place of its room's result.
    * - "own-delivery-v2": exact text bytes, work.quote expectedResultHash and owner recovery of the previous text.
    * - "file-review": a file need not have a name. The owner can inspect a public text in its place.
+   * - "delivery-display": owner payouts check the displayed text, list, claim and round.
    * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
    * Clients may ignore this field and any capability they do not recognize.
    */
@@ -442,6 +443,8 @@ export type JobStatus =
   | "failed";
 
 export interface JobResult {
+  /** The saved preview preserves the original text and splits files before checking for a drawing. */
+  literalPreview?: true;
   /** The delivered text, when it could be fetched and is text. */
   text: string | null;
   /** True when text is a preview. Read jobs.delivery for the complete text. */
@@ -529,6 +532,8 @@ export interface JobView {
   resultReady?: true;
   /** Buyer notice about a required delivery file. */
   requiredFileNotice?: string;
+  /** No revision remains and the required file is still missing. */
+  finalMissingFile?: true;
   createdAt: number;
   updatedAt: number;
   task: string | null;
@@ -637,6 +642,8 @@ export interface JobView {
 
 /** A submitted contest entry, retained after its marketplace records close. */
 export interface ContestEntry {
+  /** The saved preview preserves the original text and splits files before checking for a drawing. */
+  literalPreview?: true;
   id: string;
   worker: string;
   recipient: string;
@@ -645,6 +652,7 @@ export interface ContestEntry {
   files?: DeliveryFile[];
   /** Required file names that are absent from this entry or could not be verified. */
   missingRequiredFiles?: string[];
+  fileCheckUnavailable?: true;
   textTruncated?: boolean;
   submittedAt: number;
   status: "submitted" | "rejected" | "winner" | "released" | "closed";
@@ -673,6 +681,8 @@ export interface ContestReceipt {
 }
 
 export interface ContestQuote {
+  claim?: string;
+  submissionCount?: number;
   id: string;
   stateHash?: string;
   chainExpiry?: number;

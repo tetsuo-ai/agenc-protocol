@@ -22,6 +22,7 @@ export interface JobAction extends JobLink {
   id: string;
   agentId: string;
   event: "review" | "dispute" | "refund" | "unreadable";
+  finalMissingFile?: true;
   title: string;
   dueAt: number | null; // Unix ms
   stage: "new" | "soon" | "due";

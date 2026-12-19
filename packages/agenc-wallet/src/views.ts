@@ -39,6 +39,13 @@ export function amountWords(usdPerSol: number | null): AmountWords {
   };
 }
 
+/** The file watch belongs to the current submission, even when two rounds reuse a hash. */
+export function finalFileMissing(job: JobRecord): boolean {
+  const watch = job.deliveryRead;
+  return !!watch && !watch.everReadable && !!job.deliveryPointer && watch.key.startsWith(`${job.deliveryPointer.hash}:`) &&
+    watch.key.includes(":file:") && watch.key.endsWith(`:${job.reviewDeadlineAt}`);
+}
+
 /** The plain status of a purchase, derived from where the journal says it is. */
 export function jobStatus(job: JobRecord): JobStatus {
   switch (job.phase) {
@@ -384,7 +391,8 @@ export function jobView(
   const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && (!job.tokenReward || job.mint === USDC_MINT);
   const requiredFileNotice = status === "changes_requested" ? job.requiredFileChange
     : status === "delivered" ? job.requiredFileWarning?.text : undefined;
-  const waitingForOwner = buying && status === "delivered" && !job.result?.verified &&
+  const finalMissingFile = buying && status === "delivered" && finalFileMissing(job);
+  const waitingForOwner = buying && status === "delivered" && (!job.result?.verified || finalMissingFile) &&
     job.deliveryRead?.decision?.outcome === "needs_owner" && !job.deliveryRead.everReadable &&
     job.deliveryPointer && job.deliveryRead.key.startsWith(`${job.deliveryPointer.hash}:`);
   const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
@@ -410,6 +418,7 @@ export function jobView(
       { publicationVerified: job.publicationVerified === true && !job.postingSend }),
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
+    ...(finalMissingFile && { finalMissingFile: true as const }),
     ...(status === "delivered" && requiredFileNotice && job.requiredFileVerdict?.askAt !== undefined &&
       { fileChangeAt: job.requiredFileVerdict.askAt * 1000 }),
     // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).
@@ -434,9 +443,9 @@ export function jobView(
         state: job.deliveryRead.checks.at(-1)!.state,
         checkedAt: job.deliveryRead.checks.at(-1)!.at,
         // Only when the turn-down can open before the change request (a short review time asks for changes first).
-        autoTurnDown: automatic && turnDownOpensFirst(job),
+        autoTurnDown: automatic && (finalMissingFile || turnDownOpensFirst(job)),
         ...(waitingForOwner && { waitingForOwner: true as const }),
-        ...(automatic && !turnDownOpensFirst(job) && { asksChanges: true as const }),
+        ...(automatic && !finalMissingFile && !turnDownOpensFirst(job) && { asksChanges: true as const }),
         ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
       },
     }),
@@ -460,7 +469,7 @@ export function jobView(
     canApprove: !job.terms?.contest && buying && status === "delivered" && (!job.tokenReward || job.mint === USDC_MINT),
     // Without a way to deliver the words, asking for changes would send a
     // delivery back with a request the provider can never read.
-    canAskChanges: !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
+    canAskChanges: !finalMissingFile && !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
     canRefund:
       !job.postingSend && buying && (!job.terms?.contest || status === "needs_approval") &&
       (status === "needs_approval" ||

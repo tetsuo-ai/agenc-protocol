@@ -27,6 +27,7 @@ export interface ReviewQuote {
   dailyLimitCents?: number | null;
   /** Only true permits payment. Null means the required files still need checking. */
   canPay: boolean | null;
+  paymentBlockedReason?: string;
   /** Required file names that are absent from this delivery or could not be verified. */
   missingRequiredFiles?: string[];
   /**
@@ -42,6 +43,7 @@ export interface ReviewQuote {
   deliveryHash: string;
   /** The task's claim generation for the reviewed claim. The decision checks it during execution. */
   claimGeneration?: string;
+  claim?: string;
   reviewEndsAt: number;
   reviewWindowSeconds: number;
   estimatedResubmitBy: number | null;

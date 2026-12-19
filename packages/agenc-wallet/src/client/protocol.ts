@@ -263,7 +263,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     result: { job: JobView };
   };
   "jobs.decideContest": {
-    params: { jobId: string; quoteId: string; approve: boolean };
+    params: { jobId: string; quoteId: string; approve: boolean; shown?: import("./job-exchange.js").ShownDelivery };
     result: { job: JobView };
   };
   "jobs.get": { params: { jobId: string }; result: { job: JobView } };
@@ -285,7 +285,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   };
   /** Accept the delivery and pay the provider. */
   "jobs.approve": {
-    params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string };
+    params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string; shown?: import("./job-exchange.js").ShownDelivery };
     result: { job: JobView };
   };
   "jobs.reviewRecord": { params: { jobId: string; termsOnly?: boolean; before?: string }; result: import("./reviews.js").ReviewRecord };

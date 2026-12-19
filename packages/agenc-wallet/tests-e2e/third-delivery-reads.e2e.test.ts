@@ -6,6 +6,7 @@ import type { Address } from "@solana/kit";
 import { findAgentPda, findClaimPda, findTaskJobSpecPda, findTaskValidationConfigPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
+import { withFiles } from "../src/client/delivery-files.js";
 import type { Chain } from "../src/chain.js";
 import { MAX_REVISION_ROUNDS } from "../src/review.js";
 import { confirmDecision, startWorld, type World } from "./harness.js";
@@ -46,7 +47,8 @@ function accountReads() {
   };
 }
 
-it("warns about a third delivery that still lacks a required file without a review quote at every pass", async () => {
+it.each([[true, false], [false, false], [true, true]] as const)(
+  "watches a final missing file without a quote every pass (automatic turn-down %s, late file %s)", async (enabled, late) => {
   expect(MAX_REVISION_ROUNDS).toBe(3);
   const reads = accountReads();
   world = await startWorld({ chain: chain => reads.chain(chain) });
@@ -66,9 +68,11 @@ it("warns about a third delivery that still lacks a required file without a revi
   await client.claimTaskWithJobSpec({ task, worker, authority, jobSpecHash: specHash });
   const [claim] = await findClaimPda({ task, bidder: worker });
   const uploader = sandbox.services.resultUploader(sandbox.market.moderator.signer)!;
-  // Each delivery is a published note without the required file.
+  const content = Buffer.from("The welcome text.");
+  const attachment = { name: "welcome.txt", type: "text/plain", bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") };
+  // Only the last note in the recovery case lists an attachment. Its bytes arrive later.
   const deliver = async (round: number) => {
-    const note = `Welcome aboard! Round ${round}.`;
+    const note = withFiles(`Welcome aboard! Round ${round}.`, late && round === 3 ? [attachment] : [], "agenc://file/");
     await uploadResult({ uploaderUrl: uploader.url, body: Buffer.from(note), fetchImpl: uploader.fetch! });
     await client.submitTaskResult({ task, worker, claim, authority, proofHash: createHash("sha256").update(note).digest(), resultData: new Uint8Array(64).fill(1) });
     return wallet.getJob(job.id, true);
@@ -84,9 +88,11 @@ it("warns about a third delivery that still lacks a required file without a revi
   expect(quote?.submissionCount).toBe(3);
   expect(quote?.actions).not.toContain("change");
   // Its text may be the one file the job names, so the person can still pay after reading it (0.1.37).
-  expect(quote).toMatchObject({ missingRequiredFiles: ["welcome.txt"], textAsFile: true, canPay: true });
+  expect(quote).toMatchObject({ missingRequiredFiles: ["welcome.txt"], canPay: !late });
+  if (!late) expect(quote?.textAsFile).toBe(true);
 
   const [validation] = await findTaskValidationConfigPda({ task });
+  wallet.turnDownUnreadableSetting(enabled);
   const buyerBefore = await world.balance(wallet.mainAddress);
   const workerBefore = await world.balance(authority.address);
   reads.watch(validation);
@@ -98,10 +104,24 @@ it("warns about a third delivery that still lacks a required file without a revi
   expect(watched.status).toBe("delivered");
   expect(watched.canApprove).toBe(true);
   expect(watched.requiredFileNotice).toMatch(/Missing required file: welcome\.txt\. The wallet cannot ask for changes on this delivery\./);
-  expect(watched.requiredFileNotice).toContain("Its text may be that file. Read it in Market. Payment may be collected from");
+  if (!late) expect(watched.requiredFileNotice).toContain("Its text may be that file. Read it in Market. Payment may be collected from");
   // Nothing was sent: no third change request, no payment.
   expect(await world.balance(wallet.mainAddress)).toBe(buyerBefore);
   expect(await world.balance(authority.address)).toBe(workerBefore);
   const record = await wallet.reviewRecord(job.id);
   expect(record.entries.filter(entry => entry.action === "change")).toHaveLength(2);
+  expect.soft(watched).toMatchObject({ finalMissingFile: true, deliveryRead: { autoTurnDown: enabled } });
+  expect.soft(wallet.jobInbox().actions.filter(a => a.jobId === job.id)).toMatchObject([{ finalMissingFile: true }]);
+  await wallet.close();
+  world.wallet = await world.reopen();
+  if (late) await uploadResult({ uploaderUrl: uploader.url, body: content, fetchImpl: uploader.fetch! });
+  for (let i = 1; i <= 8; i++) {
+    sandbox.advanceClock(300);
+    world.clock.now += 300000;
+    await world.wallet.tick();
+    const seen = await world.wallet.getJob(job.id, true);
+    if (late && i >= 3) { expect(seen.finalMissingFile).toBeUndefined(); expect(seen.requiredFileNotice).toBeUndefined(); }
+    expect(seen.status).toBe(enabled && !late && i >= 6 ? "in_review" : "delivered");
+  }
+  expect(await world.balance(authority.address)).toBe(workerBefore);
 }, 120_000);

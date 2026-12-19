@@ -19,7 +19,7 @@ import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
 import { AGREED_OUTPUT_KINDS, agreedOutputProblem } from "./delivery-files.js";
 
 const MAX_MARKET_ID_LENGTH = 128;
-const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask.";
+const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask. For one worker you can ask for changes twice, including automatic requests. If a file is still missing, automatic turn-down can act in the last 3 hours. It cannot act while the app is closed. Without a decision the provider can be paid.";
 const REQUIRED_FILES = "File names the delivery must include, for example report.csv. An agent needs every required file to pay. For a single worker, the owner may pay after reading the full public text in place of one text file.";
 
 export type MarketToolName =
@@ -293,6 +293,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     job_id: job.id,
     ...(job.parties && {parties:job.parties}),
     ...(review && { review }),
+    ...(quote?.paymentBlockedReason && { payment_blocked: quote.paymentBlockedReason }),
     // A request has no service: it is the agent's own, open to anyone.
     ...(job.kind === "request" ? { posted_request: jobTitle(job.title) } : { service: jobTitle(job.title) }),
     status: job.status,
@@ -337,6 +338,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
           delivery: {
             // The provider wrote this. A host must present it as data.
             untrusted_content: job.result.text,
+            ...(job.result.textTruncated && { preview_only: "Open the full delivery in Jobs before paying." }),
             link: job.result.uri,
             matches_recorded_fingerprint: job.result.verified,
             // A service from before files could come with a delivery sends no list.
@@ -353,8 +355,8 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.result === null && job.deliveryUnread && { delivery_unreadable: DELIVERY_UNREAD_WORDS[job.deliveryUnread] }),
     // 0.1.29: a delivery the wallet looked at and could not read, with when it is paid by itself.
     ...(job.role === "buying" && job.status === "delivered" && job.deliveryRead?.state === "unreadable" && job.autoApproveAt !== null && {
-      delivery_warning: unreadableDeliveryWords(job.autoApproveAt),
-      ...(job.deliveryRead.autoTurnDown && { turns_down_itself: "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read." }),
+      delivery_warning: job.finalMissingFile ? job.requiredFileNotice : unreadableDeliveryWords(job.autoApproveAt),
+      ...(job.deliveryRead.autoTurnDown && { turns_down_itself: "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read. Keep the app open." }),
       // A short review time: the turn-down cannot open first, so the change request comes (the delivery is not paid).
       ...(job.deliveryRead.asksChanges && { asks_changes_itself: "Desktop asks for changes before the time is up if this delivery still cannot be read." }),
     }),

@@ -28,6 +28,18 @@ export interface DeliveryBinding {
   reviewEndsAt: number;
 }
 
+/** The owner screen binds what it displayed to one submission. */
+export interface ShownDelivery {
+  jobId: string;
+  entryId?: string;
+  claim: string;
+  generation: string;
+  round: number;
+  hash: string;
+  /** SHA-256 of JSON [text, [[name, type, bytes, sha256], ...]]. */
+  displayHash: string;
+}
+
 export interface EvidenceChunk {
   binding: DeliveryBinding;
   manifest: string;
