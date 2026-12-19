@@ -2664,12 +2664,33 @@ it.skipIf(!programPath).each([
       });
       expect(await outstandingCredit(chain, task, provider)).toBe(950_001n);
       expect(pending.status).toBe("problem");
+      const readAsSeller = () => wallet.getJob(sellerJob, false, seller.id);
+      await expect(wallet.getJob(sellerJob, false, buyer.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+      wallet.setPolls({ visible: false, looking: false });
+      const sellerView = await readAsSeller();
+      for (const view of [pending, sellerView]) {
+        expect(view.statusText).toMatch(/buyer paid.*0\.950001 USDC is still owed/i);
+        expect(view.statusText).toMatch(/owner.*Market.*Home.*Check USDC credits/i);
+        expect(view.error).not.toMatch(/Open this job again/);
+      }
+      expect(sellerView.status).toBe("problem");
+      const listed = (await wallet.listJobs({ agentId: seller.id, role: "working" }, false)).find(row => row.id === sellerJob)!;
+      expect(listed.statusText).toMatch(/buyer paid.*0\.950001 USDC at settlement.*Check USDC credits/i);
+      expect(listed.statusText).not.toContain("still owed");
+      const { book, vault } = await tokenFunds(task);
+      const saved = world.sandbox.market.svm.getAccount(book);
+      if (!saved.exists) throw new Error("Missing token ledger");
+      put(book, Buffer.alloc(saved.data.length), program);
+      const unchecked = await readAsSeller();
+      world.sandbox.market.svm.setAccount(saved);
+      expect(unchecked.statusText).toContain("Check USDC credits");
+      expect(unchecked.statusText).not.toMatch(/still owed/);
+      wallet.setPolls({ visible: true, looking: true });
       expect((await wallet.overview()).agents.find(a => a.id === seller.id)?.usdcEarned?.units).toBe("0");
       const request = { task, recipient: provider, units: "950001" };
       await expect(wallet.quoteCredit(request)).rejects.toThrow(/frozen/);
       await fund(provider, 1_000_000n);
       const before = await chain.getBalance(wallet.mainAddress);
-      const { book, vault } = await tokenFunds(task);
       const returned = await chain.getBalance(book) + await chain.getBalance(vault);
       const quote = await wallet.quoteCredit(request);
       expect(quote.createRecipientAccount).toBe(false);
@@ -2681,6 +2702,7 @@ it.skipIf(!programPath).each([
       expect((await wallet.listActivity()).filter(a => a.signature === collected.signature)).toHaveLength(1);
       expect((await open()).status).toBe("paid");
       expect((await open()).price.units).toBe("950001");
+      expect((await readAsSeller()).statusText).not.toMatch(/still owed|Check USDC credits/);
     }
     expect(await balance(provider)).toBe(1_950_001n);
     expect(await displayedUsdc()).toBe("1950001");

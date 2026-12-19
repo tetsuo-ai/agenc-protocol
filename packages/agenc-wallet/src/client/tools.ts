@@ -277,6 +277,12 @@ function missingPublicFile(job: JobView): boolean {
 }
 
 function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
+  // An older wallet skips the credit check on agent reads, including repeated opens.
+  const unchecked = job.role === "working" && job.price.mint === USDC_MINT && job.status === "problem" &&
+    job.statusText === "The wallet could not verify the USDC payout. Open this job again to check.";
+  const status = unchecked
+    ? "The wallet could not verify the USDC payout. Ask the owner to open Market, go to Home and choose Check USDC credits."
+    : job.statusText;
   const quote = terms?.quote;
   const fileChangeAt = job.fileChangeAt ?? quote?.fileChangeAt;
   const asking = fileChangeAt !== undefined || (job.deliveryRead?.state === "unreadable" && job.deliveryRead.asksChanges);
@@ -291,7 +297,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.kind === "request" ? { posted_request: jobTitle(job.title) } : { service: jobTitle(job.title) }),
     status: job.status,
     status_text: fileChangeAt !== undefined && !job.requiredFileNotice
-      ? "A required file is missing. The wallet will ask for changes unless the owner decides first." : job.statusText,
+      ? "A required file is missing. The wallet will ask for changes unless the owner decides first." : status,
     ...(job.refundQuote && { refund_quote: job.refundQuote }),
     price: formatMoney(job.price),
     currency: job.price.mint == null ? "SOL" : job.price.mint === USDC_MINT && job.price.decimals === 6 ? "USDC" : "unsupported",
@@ -361,7 +367,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       ...(job.role === "buying" && job.canRefund && job.status !== "delivered" ? ["refund"] : []),
       ...(job.task && (job.result || ["in_review", "changes_requested", "paid"].includes(job.status)) ? ["record"] : []),
     ],
-    ...(job.error ? { problem: job.error } : {}),
+    ...(job.error ? { problem: unchecked ? status : job.error } : {}),
   };
 }
 

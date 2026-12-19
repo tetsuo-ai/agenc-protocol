@@ -66,6 +66,22 @@ function wallet(answers: Record<string, unknown>) {
 }
 
 describe("market tool IDs", () => {
+  it("directs an unchecked seller payout on an older wallet to the owner without guessing the credit", async () => {
+    const error = "The wallet could not verify the USDC payout. Open this job again to check.";
+    const seller = job({ role: "working", status: "problem", error, statusText: error,
+      price: { mint: USDC_MINT, decimals: 6, units: "25000000", lamports: "25000000", usdCents: null } });
+    const { client, calls } = wallet({ "jobs.get": { job: seller }, "jobs.list": { jobs: [seller] }, "jobs.wait": { job: seller } });
+    const status = (args: object) => runMarketTool(client, "agent_1", "market_status", args as Record<string, unknown>);
+    const single = await status({ job_id: seller.id });
+    const list = await status({});
+    const wait = await status({ job_id: seller.id, wait: true });
+    for (const line of [single.message, single.job?.status_text, single.job?.problem, list.jobs?.[0]?.status_text, wait.message]) {
+      expect(line).toMatch(/owner.*Market.*Home.*Check USDC credits/i);
+      expect(line).not.toMatch(/Open this job|25\.00|buyer paid|still owed/i);
+    }
+    expect(calls.map(([method]) => method)).toEqual(["jobs.get", "jobs.list", "jobs.inbox", "jobs.wait"]);
+  });
+
   it("reports deferred awards and exact SOL costs without exposing payment addresses", async () => {
     const price = { mint: USDC_MINT, decimals: 6, units: "1000000", lamports: "1000000", usdCents: null };
     const { client } = wallet({ "jobs.get": { job: job({ status: "refunded", price, usdcReceipts: [{

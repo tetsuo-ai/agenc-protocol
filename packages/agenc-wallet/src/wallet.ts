@@ -298,6 +298,7 @@ const WORK_JOB_EXPIRED = "This job expired. Open Jobs to see the actions availab
 const WORK_JOB_RELEASED = "This job was given back.";
 const WORK_JOB_UNAVAILABLE = "This job is no longer available for that action.";
 const WORK_JOB_REASSIGNED = "This job is no longer assigned to this worker.";
+const CHECK_SELLER_CREDIT = "The owner can check and collect credits in Market. On Home, choose Check USDC credits.";
 
 /**
  * The claim clock in a timer or in a pass nobody awaits, where a throw would end the whole wallet. One that cannot be
@@ -1080,6 +1081,8 @@ export class AgencWallet {
   /** Jobs whose review decision is being sent now: until it ends, one without a receipt is not known to be unsent. */
   readonly #reviewSending = new Set<string>();
   readonly #workQuotes = new Map<string, WorkQuoteEntry>();
+  // Verified settlement, not a balance. Only a fresh ledger read can say how much is still owed.
+  readonly #deferredSellerPayments = new Map<string, bigint>();
   readonly #workDisplays = new WorkDisplays();
   readonly #closedWorkQuotes = new Map<string, string>();
   readonly #watchedResults = new Map<string, { task: string; claimedAt: string; hashes: Set<string> }>();
@@ -6960,6 +6963,13 @@ export class AgencWallet {
     throw this.#reviewRequired(isOwner);
   }
 
+  #sellerCreditMessage(jobId: string) {
+    const deferred = this.#deferredSellerPayments.get(jobId);
+    return (deferred
+      ? `The buyer paid. This agent's USDC account could not receive ${exactAmount(money(deferred, null, USDC))} at settlement. `
+      : "The wallet could not verify the USDC payout. ") + CHECK_SELLER_CREDIT;
+  }
+
   #earnJobs(agentId: string): JobRecord[] {
     const agent = this.#store.state.agents[agentId];
     // A job keeps its listing only when it came through one of this agent's
@@ -7047,7 +7057,7 @@ export class AgencWallet {
       tidied: true,
       signatures: entry.settlementSignature === null ? {} : { accept: entry.settlementSignature },
       changes: [],
-      error: entry.receiptPending ? "The wallet could not verify the USDC payout. Open this job again to check."
+      error: entry.receiptPending ? this.#sellerCreditMessage(`earn_${agentId}_${entry.task}`)
         : entry.stopped ? stoppedJobSentence(entry.stopped, entry.terms?.contest !== undefined)
         : entry.failure === null ? null : earnFailureSentence(entry.failure),
       ...(entry.sending !== undefined && { workSending: entry.sending }),
@@ -7189,11 +7199,13 @@ export class AgencWallet {
   }
 
   /** The job, refreshed from the chain first when it is still running. */
-  // An owner opening a settled job also gets a single-ledger credit check.
-  // No history scan or timer, and never an automatic paid recovery transaction.
+  // A seller may read its own pending credit on one settled job even while Market is hidden.
+  // Only an owner open retries earnings accounting. Neither read collects a credit.
   async #openedJob(job: JobRecord, isOwner: boolean) {
-    const visible = () => isOwner && this.#polls.marketVisible && !this.#polls.held() && !this.#polls.backingOff();
-    if (!visible() || job.mint !== USDC || !job.task || job.phase !== "done")
+    const seller = job.role === "working" && job.outcome === "problem";
+    const canCheck = () => (isOwner ? this.#polls.marketVisible : seller && !this.#chain.rpcPaused && !this.#chain.savingReserve)
+      && !this.#polls.held() && !this.#polls.backingOff();
+    if (!canCheck() || job.mint !== USDC || !job.task || job.phase !== "done")
       return this.#jobView(job, isOwner);
     const task = job.task;
     const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
@@ -7202,20 +7214,27 @@ export class AgencWallet {
       creditRead ??= pendingCredit(this.#chain, task as Address, recipient, creator);
     // A hold or inconclusive settlement read at the time of the worker event
     // must not lose the net amount permanently. Retry only on an explicit open.
-    if (job.role === "working" && job.outcome === "problem" && !this.#store.state.workRecords?.[job.id]?.usdcEarned) {
+    if (isOwner && seller && !this.#store.state.workRecords?.[job.id]?.usdcEarned) {
       await this.#creditUsdc(job.agentId, task, job.signatures.accept ?? null, async creator =>
-        visible() && (await readCredit(creator)) === null).catch(() => {});
+        canCheck() && (await readCredit(creator)) === null).catch(() => {});
       if (this.#store.state.workRecords?.[job.id]?.usdcEarned)
         job = this.#earnJobs(job.agentId).find(row => row.id === job.id) ?? job;
     }
     const view = await this.#jobView(job, isOwner);
-    if (!visible()) return view;
+    if (!canCheck()) return view;
     try {
       const creator = job.role === "working" ? this.#store.state.workRecords?.[job.id]?.parties?.creatorWallet : recipient;
       const credit = await readCredit(creator ? address(creator) : undefined);
       if (credit) {
         const rent = credit.rentLamports ? ` Withdrawal also returns ${exactAmount(money(credit.rentLamports,null))} in ledger rent.` : "";
-        view.statusText = `${creditText(credit.amount)} is still owed to this wallet.${rent} Its USDC account could not receive the funds. Collect the credit on Home.`;
+        if (seller) {
+          const paid = this.#deferredSellerPayments.has(job.id) ? "The buyer paid. " : "";
+          const amount = exactAmount(money(credit.amount, null, USDC));
+          view.statusText = `${paid}${amount} is still owed to this wallet.${rent} Its USDC account could not receive the funds. ${CHECK_SELLER_CREDIT}`;
+          view.error = view.statusText;
+        } else {
+          view.statusText = `${creditText(credit.amount)} is still owed to this wallet.${rent} Its USDC account could not receive the funds. Collect the credit on Home.`;
+        }
       }
     } catch {
       view.statusText += " The wallet could not check for a pending USDC credit.";
@@ -10067,11 +10086,13 @@ export class AgencWallet {
     if (!parties?.workerRegistration || parties.workerWallet !== agent.address) return;
     const facts = await this.#chain.findSettlement(task as Address,parties.creatorWallet as Address,{includeFrozen:true});
     if (this.#closed || facts?.mint !== USDC || facts.worker !== parties.workerRegistration || !facts.sellerUnits) return;
+    if (facts.sellerCredited) this.#deferredSellerPayments.set(`earn_${agentId}_${task}`, facts.sellerCredited);
     // Opening the job or confirming a collection checks the ledger.
     // A worker event alone cannot establish that it paid this seller.
     if (facts.deferredWallets?.includes(agent.address as Address) &&
         !(await collected?.(parties.creatorWallet as Address))) return;
     if (this.#closed || this.#polls.held()) return;
+    this.#deferredSellerPayments.delete(`earn_${agentId}_${task}`);
     this.#onEarnNotice(agentId,{type:"paid",mint:USDC,task,signature,earnedLamports:facts.sellerUnits});
   }
 
