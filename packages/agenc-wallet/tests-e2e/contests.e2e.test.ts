@@ -1346,6 +1346,49 @@ it("one verified download covers both names of the same file", async () => {
   expect((await world.wallet.getJob(id, true)).status).toBe("delivered");
 });
 
+it.each(["matching", "different round", "different deadline", "current"])(
+  "keeps uncertain file downloads from an earlier wallet scoped to the saved submission (%s)", async fixture => {
+    world = await startWorld();
+    const { id, hash } = await revisedFileJob(3, [welcomeFile]);
+    await world.wallet.tick();
+    expect((await world.wallet.getJob(id, true)).finalMissingFile).toBe(true);
+    if (fixture === "matching") {
+      await storeDelivery(welcome.toString());
+      const saved = await world.wallet.jobFile(id, welcomeFile.sha256);
+      expect(Buffer.from(saved.base64, "base64")).toEqual(welcome);
+      (world.sandbox.deliveries as Map<string, Uint8Array>).delete(welcomeFile.sha256);
+    }
+    await world.wallet.close();
+    if (fixture !== "current") {
+      // 0.1.36 recorded the body check and the file miss, but never the intervening download.
+      const file = join(world.dataDir, "state.json");
+      const state: WalletState = JSON.parse(readFileSync(file, "utf8"));
+      const job = state.jobs[id]!;
+      delete job.deliveryPointer!.reviewKey;
+      delete job.verifiedReads;
+      job.deliveryRead = { key: hash + (fixture === "different round" ? ":2" : ":3"),
+        checks: [{ at: world.clock.now, state: "readable", reason: "the delivery was read" }],
+        everReadable: true, nextAt: world.clock.now };
+      if (fixture === "different deadline") job.reviewDeadlineAt = job.reviewDeadlineAt! - 1;
+      writeFileSync(file, JSON.stringify(state));
+    }
+    for (const gap of [1, 1801]) {
+      world.wallet = await world.reopen();
+      world.sandbox.advanceClock(gap);
+      world.clock.now += gap * 1000;
+      await world.wallet.tick();
+      if (gap === 1) await world.wallet.close();
+    }
+    const row = await world.wallet.getJob(id, true);
+    expect(row.status).toBe(fixture === "matching" ? "delivered" : "in_review");
+    if (fixture === "matching") {
+      expect(row.finalMissingFile).toBeUndefined();
+      expect(row.requiredFileNotice).toContain("Review the delivery in Market");
+      expect(row.requiredFileNotice).not.toContain("Missing required file");
+      expect((await world.wallet.reviewRecord(id)).quote?.canPay).toBe(false);
+    }
+  });
+
 it.each([1, 2, 3])("checks the verified list when its host removes it in round %i", async round => {
   world = await startWorld();
   const { id, hash } = await revisedFileJob(round, [welcomeFile]);

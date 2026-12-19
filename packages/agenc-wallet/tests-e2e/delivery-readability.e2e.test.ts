@@ -294,6 +294,16 @@ it("keeps a temporary store page retryable", async () => {
   expect(await w.wallet.getJob(delivered.id, true)).toMatchObject({ deliveryRead: { state: "unknown" }, deliveryUnread: "unreachable" });
 });
 
+it.each([true, false])("does not promise changes at the 120 second landing margin (turn-down %s)", async enabled => {
+  w = await startWorld();
+  w.wallet.turnDownUnreadableSetting(enabled);
+  const { delivered } = await fingerprintOnly(w, 120, 79, undefined, { url: workerUrl, requiresFile: true });
+  expect(delivered.deliveryRead).toMatchObject({ state: "unreadable", autoTurnDown: false });
+  expect(delivered.deliveryRead?.asksChanges).toBeUndefined();
+  expect(delivered.fileChangeAt).toBeUndefined();
+  expect(delivered.autoApproveAt).toBeGreaterThan(0);
+});
+
 it("says autoTurnDown only when the turn-down can open before the change request; a short review time asks for changes", async () => {
   w = await startWorld();
   const { wallet } = w;

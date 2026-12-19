@@ -1062,6 +1062,29 @@ describe("deliveries", () => {
   const body = new TextEncoder().encode("the finished work");
   const digest = sha256Hex(body);
 
+  it.each(["worker", "store", "registry"])("ends the two other reads once the %s verifies", async winner => {
+    const active = new Set<string>();
+    const services = createHostedServices({
+      artifactBaseUrl: "https://store.example",
+      artifactRegistryUrl: "https://registry.example",
+      publicFetcher: async (uri, options) => {
+        const source = new URL(uri).hostname.split(".")[0]!;
+        if (source === winner) return body;
+        active.add(source);
+        return new Promise<Uint8Array>((_, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            active.delete(source);
+            reject(new Error("cancelled"));
+          }, { once: true });
+        });
+      },
+    });
+    const result = services.fetchResult({ proofHashHex: digest, resultData: Buffer.from("https://worker.example/d") });
+    expect(active.size).toBe(2);
+    expect((await result)?.bytes).toEqual(body);
+    expect(active.size).toBe(0);
+  });
+
   it("reads the pointer forms a provider may record", () => {
     const slot = new Uint8Array(64);
     slot.set(new TextEncoder().encode(digest));

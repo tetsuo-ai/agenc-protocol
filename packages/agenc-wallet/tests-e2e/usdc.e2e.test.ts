@@ -1998,7 +1998,7 @@ it("charges one dollar per USDC and prices only the SOL costs at the SOL rate", 
     .toEqual({ price: 250_000_010n, charge: 250_050_010n });
 });
 
-it("checks both balances of the posting agent and refuses USDC contests", async () => {
+it("quotes both costs from main on either agent shortfall and refuses USDC contests", async () => {
   const batches: (readonly Address[])[] = [];
   const singles: Address[] = [];
   world = await startWorld({ chain: base => ({
@@ -2017,15 +2017,104 @@ it("checks both balances of the posting agent and refuses USDC contests", async 
   const agent = await wallet.createAgent("Buyer");
   const post = { ...input, agentId: agent.id };
   await expect(wallet.post({ ...post, contestEntries: 2 })).rejects.toThrow(/one worker.*SOL/);
-  await fund(agent.address as Address, 1_000_000n);
-  await expect(wallet.post(post)).rejects.toThrow(/Not enough USDC.*0\.000001 USDC.*Buyer/);
-  await fund(agent.address as Address, 1_000_001n);
-  batches.length = singles.length = 0;
-  await expect(wallet.post(post)).rejects.toThrow(/Buyer needs more SOL/);
-  expect(batches).toEqual([[agent.address, await ata(agent.address as Address), (await allowlist())[0], USDC]]);
-  expect(singles).not.toContain(agent.address);
-  expect(await balance(owner)).toBe(10_000_000n);
+  const payer = agent.address as Address;
+  const before = await world.balance(owner);
+  await wallet.setPolicy(agent.id, { askAboveCents: 5000, refill: { enabled: true, topUpToCents: 0, perDayCents: 5000 } });
+  for (const short of ["SOL", "USDC"]) {
+    if (short === "USDC") world.sandbox.fund(payer, 1_000_000_000n);
+    await fund(payer, short === "SOL" ? 1_000_001n : 1_000_000n);
+    batches.length = singles.length = 0;
+    const { job, approval } = await wallet.post(post);
+    expect(job).toMatchObject({ status: "needs_approval", approvalInMarket: true });
+    expect(approval?.price).toMatchObject(input.reward);
+    expect(approval?.fromMain).toEqual(approval?.total);
+    expect(BigInt(approval!.fromMain.lamports)).toBeGreaterThan(0n);
+    expect(approval?.spendLimitExceeded).toBeUndefined();
+    expect(batches).toEqual([[payer, await ata(payer), (await allowlist())[0], USDC],
+      [owner, await ata(owner), (await allowlist())[0], USDC]]);
+    expect(singles).not.toContain(agent.address);
+    await wallet.tick();
+    expect((await wallet.decideApproval(approval!.id, false)).status).toBe("declined");
+    expect(await balance(owner)).toBe(10_000_000n);
+    expect(await world.balance(owner)).toBe(before);
+  }
+  await fund(payer, 1_000_001n, 2);
+  await expect(wallet.post(post)).rejects.toThrow(/frozen/);
   expect(await wallet.listApprovals()).toHaveLength(0);
+});
+
+it("keeps the exact main balance shortfall out of chat when neither balance covers the reward", async () => {
+  world = await startWorld();
+  await seed(500_000n);
+  const { wallet } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  await expect(wallet.post({ ...input, agentId: buyer.id })).rejects.toMatchObject({
+    code: "NOT_ENOUGH_MONEY", message: "The main balance needs more USDC for this reward. Fees and rent use SOL.",
+  });
+  await expect(wallet.quotePost(input)).rejects.toThrow(/Add 0\.500001 USDC to your main balance/);
+  expect(await wallet.listApprovals()).toHaveLength(0);
+});
+
+it.skipIf(!programPath)("binds an approved chat post and its refund to main even if the agent is topped up", async () => {
+  world = await startWorld({ programPath: programPath! });
+  const main = await seed();
+  const { wallet, sandbox } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  const agent = buyer.address as Address;
+  const post = { ...input, agentId: buyer.id, reward: parseUsdc("5")!, idempotencyKey: "chat-report" };
+  await wallet.setPolicy(buyer.id, { askAboveCents: 5000, refill: { enabled: true, topUpToCents: 0, perDayCents: 5000 } });
+  const { job, approval } = await wallet.post(post);
+  expect(job.status).toBe("needs_approval");
+  expect(approval!.price.units).toBe("5000000");
+  sandbox.fund(agent, 1_000_000_000n);
+  await fund(agent, 8_000_000n);
+  const before = await world.balance(agent);
+  const again = await wallet.post(post);
+  expect(again.approval?.id).toBe(approval!.id);
+  const { approval: fresh } = await wallet.refreshApproval(approval!.id);
+  expect(fresh.fromMain).toEqual(fresh.total);
+  const posted = await wallet.decideApproval(fresh.id, true);
+  expect(posted).toMatchObject({ status: "waiting", approvalInMarket: true });
+  expect((await readTask(sandbox.chain, posted.task as Address))!.creator).toBe(main);
+  expect(await balance(main)).toBe(5_000_000n);
+  await expect(wallet.refundJob(job.id, false, buyer.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  expect((await wallet.refundJob(job.id, true)).status).toBe("refunded");
+  expect(await balance(main)).toBe(10_000_000n);
+  expect(await balance(agent)).toBe(8_000_000n);
+  expect(await world.balance(agent)).toBe(before);
+
+  // A new request after the top-up uses the agent for both the payment and the refund.
+  const own = await wallet.post({ ...post, idempotencyKey: "next-report" });
+  expect(own.approval).toBeNull();
+  expect((await readTask(sandbox.chain, own.job.task as Address))!.creator).toBe(agent);
+  expect(await balance(agent)).toBe(3_000_000n);
+  expect((await wallet.refundJob(own.job.id, false, buyer.id)).status).toBe("refunded");
+  expect(await balance(agent)).toBe(8_000_000n);
+  expect(await balance(main)).toBe(10_000_000n);
+});
+
+it.each(["SOL", "USDC"])("rechecks main %s under the payer lock after approving a chat post", async asset => {
+  let main: Address | undefined;
+  let reads = 0;
+  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
+    const rows = await base.readRawAccounts(keys, slot);
+    if (main && keys[0] === main && keys.includes(USDC) && ++reads === 2) {
+      rows[asset === "SOL" ? 0 : 1] = null;
+    }
+    return rows;
+  } }) });
+  const owner = await seed();
+  const { wallet } = world;
+  const buyer = await wallet.createAgent("Buyer");
+  const { approval } = await wallet.post({ ...input, agentId: buyer.id });
+  const before = await world.balance(owner);
+  main = owner;
+  const refused = await wallet.decideApproval(approval!.id, true);
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(refused.status).toBe("failed");
+  expect(refused.error).toContain(asset);
+  expect(await balance(owner)).toBe(10_000_000n);
+  expect(await world.balance(owner)).toBe(before);
 });
 
 it.each([

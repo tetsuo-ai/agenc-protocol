@@ -3335,14 +3335,35 @@ export class AgencWallet {
     return costs;
   }
 
-  async #queueJob(record: JobRecord, payer: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
-    const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
+  async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
     const rent = service ? await readHireRent(this.#chain) : undefined;
-    const [deposits, { protocolFeeBps }, chainNow] = await Promise.all([
-      this.#jobDeposits(record, address, rent?.minimumBalance),
+    const funding = async (payer: "main" | "agent") => {
+      const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
+      const deposits = await this.#jobDeposits(record, address, rent?.minimumBalance).catch(error => {
+        // The exact USDC shortfall discloses the owner's balance to the requesting agent.
+        if (payer !== preferred && error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")
+          throw new WalletError(error.code, "The main balance needs more USDC for this reward. Fees and rent use SOL.");
+        throw error;
+      });
+      if (record.mint && isRequest(record)) {
+        // Use the SOL row from the same read that verified the USDC reward.
+        const need = deposits.total + await this.#floor() + await this.#serviceHold(address);
+        if (deposits.payerSol === undefined || deposits.payerSol < need)
+          throw new WalletError("NOT_ENOUGH_MONEY", this.#jobSolShortfall({ ...record, payer }));
+      }
+      return { payer, deposits };
+    };
+    const [{ payer, deposits }, { protocolFeeBps }, chainNow] = await Promise.all([
+      funding(preferred).catch(error => {
+        // Only a new agent post can change payer. Reprice the whole job for main, including its own rent.
+        if (preferred !== "agent" || record.mint !== USDC || !isRequest(record) || replaces ||
+            !(error instanceof WalletError) || error.code !== "NOT_ENOUGH_MONEY") throw error;
+        return funding("main");
+      }),
       readProtocolConfig(this.#chain),
       this.#chain.clusterTime(),
     ]);
+    if (payer !== preferred) record.phase = "needs_approval";
     if (!record.terms || record.terms.deadline <= chainNow) {
       throw new WalletError("NOT_AVAILABLE", "The delivery deadline has passed. Choose a new deadline.");
     }
@@ -3365,12 +3386,6 @@ export class AgencWallet {
         job.contestOverBudget = allIn > remaining;
         approval.contestOverBudget = job.contestOverBudget;
       }
-    }
-    if (job.mint && isRequest(job)) {
-      // Compare costs with the SOL row from the same read that verified the reward.
-      const need = deposits.total + await this.#floor() + await this.#serviceHold(address);
-      if (deposits.payerSol === undefined || deposits.payerSol < need)
-        throw new WalletError("NOT_ENOUGH_MONEY", this.#jobSolShortfall(job));
     }
     const spend = payer === "agent" && rate !== null ? jobSpend(job, jobCosts(deposits).extra, rate) : null;
     if (job.phase === "cleared" && spend) {
@@ -3614,7 +3629,7 @@ export class AgencWallet {
     if (Object.keys(admission).length) terms.terms.admission = admission;
     const rate = terms.rate;
     if (terms.mint) {
-      // Only the agent's account may fund this request. Reserve the exact reward and SOL quote together.
+      // Try the agent first. A shortfall in either currency requires a separate main-balance approval.
       const record = await this.#requestRecord(agent.id, key, terms, rate === null ? "needs_approval" : "cleared", "agent");
       record.inputFingerprint = fingerprint;
       return this.#queueJob(record, "agent", null, rate, false);
@@ -5488,19 +5503,26 @@ export class AgencWallet {
       const reviewKey = deliveryReviewKey(pointer.hash, seen.submission.submissionCount,
         seen.claimGeneration ?? this.#jobRecord(job.id).parties?.claimGeneration, seen.submission.reviewDeadlineAt);
       const changed = job.deliveryPointer?.hash !== pointer.hash || job.deliveryPointer.dataBase64 !== pointer.dataBase64;
-      // 0.1.36 keyed a successful probe by hash and round. Use the job's saved claim and deadline
-      // when available. Carry only the positive body read, never old misses or proof of attachments.
-      if (!job.deliveryPointer?.reviewKey && job.deliveryRead?.everReadable &&
-          job.deliveryRead.key === `${pointer.hash}:${seen.submission.submissionCount}` &&
-          (!job.parties?.workerRegistration || job.parties.workerRegistration === provider) &&
-          (!job.parties?.claimGeneration || !seen.claimGeneration || job.parties.claimGeneration === seen.claimGeneration) &&
-          (job.reviewDeadlineAt == null || job.reviewDeadlineAt === seen.submission.reviewDeadlineAt)) {
-        this.#publicRead(job, reviewKey)();
-      }
+      // 0.1.36 keyed probes by hash and round. Never carry a read across conflicting claim facts.
+      const legacy = !job.deliveryPointer?.reviewKey &&
+        (!job.deliveryRead || job.deliveryRead.key === `${pointer.hash}:${seen.submission.submissionCount}`) &&
+        (!job.parties?.workerRegistration || job.parties.workerRegistration === provider) &&
+        (!job.parties?.claimGeneration || !seen.claimGeneration || job.parties.claimGeneration === seen.claimGeneration) &&
+        (job.reviewDeadlineAt == null || job.reviewDeadlineAt === seen.submission.reviewDeadlineAt);
+      if (legacy && job.deliveryRead?.everReadable) this.#publicRead(job, reviewKey)();
       if (changed || job.deliveryPointer?.reviewKey !== reviewKey) {
         this.#patchJob(job.id, entry => {
           entry.deliveryPointer = { ...pointer, reviewKey };
           if (changed) entry.result = null;
+          // 0.1.36 verified a file on open or save but never journaled the download. A saved
+          // list protects its names from automatic decisions only. It cannot authorize payment.
+          else if (legacy && job.result?.verified && job.result.hash === pointer.hash && job.result.files?.length) {
+            entry.deliveryPointer.legacyFileList = true;
+            if (entry.requiredFileVerdict?.missing?.length) {
+              delete entry.requiredFileVerdict;
+              delete entry.requiredFileWarning;
+            }
+          }
         });
       }
       if (seen.status === "completed" && seen.submission.status === SubmissionStatus.Accepted) {
@@ -5758,8 +5780,9 @@ export class AgencWallet {
   /** A later miss cannot erase a verified read. This evidence never authorizes payment. */
   #stillMissing(job: JobRecord, required: readonly string[], missing: string[]): string[] {
     const verified = this.#verifiedFiles(job);
-    if (!verified?.length) return missing;
-    return required.length ? missing.filter(name => !verified.includes(name)) : [];
+    const legacy = job.deliveryPointer?.legacyFileList ? job.result?.files : undefined;
+    if (!verified?.length && !legacy?.length) return missing;
+    return required.length ? missing.filter(name => !verified?.includes(name) && !legacy?.some(file => file.name === name)) : [];
   }
 
   async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: NonNullable<Awaited<ReturnType<typeof inspectJob>>>,
@@ -5872,14 +5895,18 @@ export class AgencWallet {
     const { textAsFile } = found;
     const missing = privateInputs ? found.missing : this.#stillMissing(job, required, found.missing);
     const finish = async (reason?: string, askAt?: number) => {
-      if (reason) await warn(reason, missing);
+      if (reason) await warn(reason, missing.length ? missing : null);
       else this.#requiredFileWarning(job, null, null);
       this.#patchJob(job.id, entry => {
         entry.requiredFileVerdict = { key: askAt === undefined ? key : waitKey, missing, ...(reason && { reason }), ...(askAt !== undefined && { askAt }) };
       }, false);
       this.#finishFileCheck(job.id);
     };
-    if (!missing.length) return finish();
+    if (!missing.length) {
+      if (job.deliveryPointer?.legacyFileList && found.missing.some(name => !this.#verifiedFiles(job)?.includes(name)))
+        return finish("The earlier app did not record file downloads. Review the delivery in Market.");
+      return finish();
+    }
     if (this.#fileChecksPaused(deadline)) return "unavailable";
     const remaining = () => this.#chain.clusterTime({ fresh: true }).then(now => deadline - now);
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.

@@ -1,6 +1,6 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
-import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
+import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, REQUIRED_FILE_LANDING_MARGIN_SECS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
@@ -401,6 +401,9 @@ export function jobView(
   const round = Number((job.deliveryPointer?.reviewKey ?? job.deliveryRead?.key)?.split(":")[1]);
   const lastRound = round >= MAX_REVISION_ROUNDS;
   const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
+  const checkedAt = job.deliveryRead?.checks.at(-1)?.chainAt;
+  const changeFits = context.changesCanBeSent && checkedAt !== undefined && job.reviewDeadlineAt !== null &&
+    job.reviewDeadlineAt * 1000 - checkedAt > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000;
   return {
     id: job.id,
     role: job.role,
@@ -454,7 +457,7 @@ export function jobView(
         autoTurnDown: automatic && (lastRound || finalMissingFile
           ? turnDownFits(job.deliveryRead, (job.reviewDeadlineAt ?? 0) * 1000) : turnDownOpensFirst(job)),
         ...(waitingForOwner && { waitingForOwner: true as const }),
-        ...(!waitingForOwner && !lastRound && !finalMissingFile && (!automatic || !turnDownOpensFirst(job)) &&
+        ...(changeFits && !waitingForOwner && !lastRound && !finalMissingFile && (!automatic || !turnDownOpensFirst(job)) &&
           { asksChanges: true as const }),
         ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
       },
