@@ -338,7 +338,7 @@ it("keeps a hidden fresh read when payout arrives before the batch leaves", asyn
   expect(getBalances).not.toHaveBeenCalled();
 });
 
-it("discards a batch already in flight at payout and leaves the next refresh due", async () => {
+it("reads again when a payout overtakes the batch, so the panel never lacks USDC", async () => {
   const { wallet, batch, agent, setUsdc, notify } = await panelWithNotices();
   await setUsdc(agent, 1_000_000n);
   const worker = (await wallet.overview()).agents[0]!;
@@ -349,9 +349,68 @@ it("discards a batch already in flight at payout and leaves the next refresh due
     notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 950_001n, signature: null });
     return stale;
   });
-  expect((await wallet.overview({ fresh: true })).agents[0]!.usdcBalance).toBeNull();
+  // The overtaken batch is never shown and never kept. The second one is the read the next look would have made.
+  expect((await wallet.overview({ fresh: true })).agents[0]!.usdcBalance?.units).toBe("1950001");
   expect((await wallet.overview()).agents[0]!.usdcBalance?.units).toBe("1950001");
   expect(batch).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ["a visible look", {}, 3, "1950001"],
+  ["a fresh look", { fresh: true }, 3, "1950001"],
+  ["a look behind a pause", { fresh: true }, 1, null],
+] as const)("ends after two more reads when changes keep coming (%s)", async (name, options, most, units) => {
+  const { wallet, polls, batch, agent, advance, setUsdc, notify } = await panelWithNotices();
+  await setUsdc(agent, 1_950_001n);
+  const worker = (await wallet.overview()).agents[0]!;
+  advance(180_000);
+  batch.mockClear();
+  const read = batch.getMockImplementation()!;
+  let paid = 0;
+  const change = () => notify(worker.id, { type: "paid", task: `job ${paid++}`, mint: USDC, earnedLamports: 1n, signature: null });
+  let changes = most - 1;
+  batch.mockImplementation(async keys => {
+    const rows = await read(keys);
+    if (name === "a look behind a pause") polls.noteRefusal(3_600_000);
+    if (name === "a look behind a pause" || changes-- > 0) change();
+    return rows;
+  });
+  expect((await wallet.overview(options)).agents[0]!.usdcBalance?.units ?? null).toBe(units);
+  expect(batch).toHaveBeenCalledTimes(most);
+  if (units === null) return;
+  // Without an end to the changes it still answers.
+  advance(180_000);
+  changes = Infinity;
+  expect((await wallet.overview(options)).agents[0]!.usdcBalance).toBeNull();
+  expect(batch).toHaveBeenCalledTimes(most + 3);
+});
+
+it("shares the panel retry bound between a short pause and payouts during the next two reads", async () => {
+  const { wallet, batch, notify } = await panelWithNotices();
+  const worker = (await wallet.overview()).agents[0]!;
+  const read = batch.getMockImplementation()!;
+  batch.mockClear().mockRejectedValueOnce(new RpcBusyError(1_800_000_000_005));
+  batch.mockImplementation(async keys => {
+    const rows = await read(keys);
+    notify(worker.id, { type: "paid", task: "job " + batch.mock.calls.length, mint: USDC, earnedLamports: 1n, signature: null });
+    return rows;
+  });
+  expect((await wallet.overview({ fresh: true })).main.usdcBalance).toBeNull();
+  expect(batch).toHaveBeenCalledTimes(3);
+});
+
+it("does not start a payout reread during another call's short refusal pause", async () => {
+  const { wallet, batch, polls, notify } = await panelWithNotices();
+  const worker = (await wallet.overview()).agents[0]!;
+  const read = batch.getMockImplementation()!;
+  batch.mockClear().mockImplementationOnce(async keys => {
+    const rows = await read(keys);
+    polls.noteRefusal(15_000);
+    notify(worker.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 1n, signature: null });
+    return rows;
+  });
+  await wallet.overview({ fresh: true });
+  expect(batch).toHaveBeenCalledTimes(1);
 });
 
 it("logs once and shows offline balances when a read fails after a payout invalidates it", async () => {

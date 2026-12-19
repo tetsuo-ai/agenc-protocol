@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { connectWallet, type WalletClient } from "../src/client/socket-client.js";
 import type { AgentView } from "../src/client/types.js";
 import type { EarnOptions } from "../src/earn.js";
@@ -119,6 +120,50 @@ it("answers a local overview without starting or joining a chain or price read",
   const started = [...reads];
   expect((await local()).capabilities).toContain("local-overview");
   expect(reads).toEqual(started);
+});
+
+it("reports an unanswered switch to a new local reader before funding finishes", async () => {
+  const funding = gate();
+  let hold = false;
+  world = await startWorld({ earn: execution().earn, chain: base => ({ ...base,
+    async clusterTime() {
+      if (hold) await funding.wait();
+      return base.clusterTime();
+    },
+  }) });
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Worker");
+  await setEarnWithApproval(wallet, agent.id, true);
+  await wallet.setEarn(agent.id, false);
+  hold = true;
+  const enabling = wallet.setEarn(agent.id, true);
+  try {
+    await promptly(funding.entered);
+    expect(await promptly(wallet.overview({ localOnly: true }))).toMatchObject({
+      agents: [{ earn: { enabled: false, switchPending: true } }],
+    });
+  } finally {
+    funding.release();
+    await enabling;
+  }
+  expect((await wallet.overview({ localOnly: true })).agents[0]!.earn).not.toHaveProperty("switchPending");
+});
+
+it("counts a saved claim before an enabled worker reports it is working", async () => {
+  world = await startWorld({ earn: execution().earn });
+  const { wallet, dataDir } = world;
+  const agent = await wallet.createAgent("Worker");
+  await setEarnWithApproval(wallet, agent.id, true);
+  const dir = path.join(dataDir, "earn", agent.id);
+  const saved = loadState(dir);
+  saveState(dir, { ...saved, openClaim: { task: world.listing, phase: "claiming", claimedAt: new Date().toISOString() } });
+  try {
+    expect(await wallet.overview({ localOnly: true })).toMatchObject({
+      agents: [{ earn: { enabled: true, state: "working" } }],
+    });
+  } finally {
+    saveState(dir, saved);
+  }
 });
 
 it.each(["overview", "Off"])("answers a local %s through the socket with the panel stalled", async method => {

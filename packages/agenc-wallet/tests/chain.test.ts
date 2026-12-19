@@ -121,6 +121,20 @@ describe("a paced endpoint", () => {
       expect(starts.filter(s => s.at >= at - 1_000 && s.at <= at).length).toBeLessThanOrEqual(8);
   });
 
+  it("gives a payment the next turn ahead of queued personal RPC display reads", async () => {
+    const { starts, base, options, run } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example")));
+    const display = (id: number) => readFor("display", () => transport({ payload: { method: "getBalance", id } }));
+    const reads = Array.from({ length: 8 }, (_, id) => display(id));
+    const payment = approvedSend(() => transport({ payload: { method: "sendTransaction", id: "payment" } }),
+      () => 400 - options.now());
+    const results = await run(Promise.allSettled([...reads, payment]));
+    expect(starts[2]?.id).toBe("payment");
+    expect(starts[2]?.at).toBeCloseTo(1000 / 6);
+    expect(results.every(result => result.status === "fulfilled")).toBe(true);
+    expect(starts).toHaveLength(9);
+  });
+
   it("halves a personal connection down to two and adds one per quiet minute", async () => {
     let now = 0;
     const limit = new RpcLimit({ ...rpcLimitFor("rpc.example"), now: () => now, sleep: async ms => { now += ms; } });

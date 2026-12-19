@@ -291,12 +291,14 @@ export class RpcLimit {
    * and still respect refusals and start a pause.
    */
   async run<T>(call: () => Promise<T>, options: {
-    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "approved"; remaining?: () => number;
+    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "display" | "approved"; remaining?: () => number;
   } = {}): Promise<T> {
     if (this.#adaptiveMax) this.#recover(this.#now());
     if (options.wait === "idle") this.#idleTurn();
     else if (options.wait === "poll") await this.#pollTurn(options.signal);
-    else await this.#turn(options.signal, options.wait, options.remaining);
+    // On a personal connection, queued display reads must not reserve a payment's next turn.
+    else if (options.wait === "display" && this.#adaptiveMax) await this.#pollTurn(options.signal, true);
+    else await this.#turn(options.signal, options.wait === "display" ? "bounded" : options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
     try {
@@ -383,16 +385,16 @@ export class RpcLimit {
   /**
    * A background check's turn. Every wallet start has a few calls of its own under way, and a check that gave up
    * because of them left every job unread until the next wake. So it looks again whenever a turn should come free.
-   * It reserves nothing while it waits: a send that comes later still goes first. It does not wait out a pause.
+   * It reserves nothing while it waits. A display can wait out a short pause. A poll stops at once.
    */
-  async #pollTurn(signal: AbortSignal | undefined): Promise<void> {
-    const until = this.#now() + POLL_PATIENCE_MS;
+  async #pollTurn(signal: AbortSignal | undefined, display = false): Promise<void> {
+    const until = this.#now() + (display ? this.#maxWaitMs : POLL_PATIENCE_MS);
     for (;;) {
       signal?.throwIfAborted();
       const now = this.#now();
       const refused = now < this.#pausedUntil;
       const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
-      if (refused || start > until) {
+      if ((!display && refused) || start > until) {
         this.counts.heldBack += 1;
         throw new RpcBusyError(start, refused);
       }

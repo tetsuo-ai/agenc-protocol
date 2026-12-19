@@ -275,8 +275,7 @@ export function isNetworkTrouble(error: unknown): boolean {
  */
 const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
-// Only polls take idle turns. Displays can also batch widely, but keep their
-// usual wait. Scope observations to the read, never to a pass that may settle.
+// Scope display and poll priority to the read, never to a pass that may settle.
 const readPurpose = new AsyncLocalStorage<"poll" | "display" | "action">();
 export function pollRead<T>(read: () => Promise<T>): Promise<T> {
   return readPurpose.run("poll", read);
@@ -346,7 +345,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       }
     }, {
       ...(waiting && { signal: waiting }),
-      wait: copy ? "idle" : approval ? "approved" : SEND_PATH_METHODS.has(method) ? "always" : context.purpose === "poll" ? "poll" : "bounded",
+      wait: copy ? "idle" : approval ? "approved" : SEND_PATH_METHODS.has(method) ? "always"
+        : context.purpose === "poll" ? "poll" : context.purpose === "display" ? "display" : "bounded",
       // Quote expiry ends dispatch, never the first read of a later receipt.
       ...(approval && (retry || sending) && { remaining }),
     });

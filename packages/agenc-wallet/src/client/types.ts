@@ -114,6 +114,8 @@ export interface OfferView {
 }
 
 export interface EarnView {
+  /** A local shutdown check must settle this switch before assuming the worker is idle. */
+  switchPending?: boolean;
   /** Present only when the host offers an isolated room for chosen jobs. */
   chooseOpenJobs?: boolean;
   heldChosenJob?: boolean;

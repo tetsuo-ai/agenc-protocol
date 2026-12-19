@@ -1546,7 +1546,7 @@ export class AgencWallet {
     }
     // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
     if (!force && this.#balancesReading !== null) return this.#balancesReading;
-    const reading = this.#readBalancesNow(mode).finally(() => {
+    const reading = this.#readBalancesNow({ mode, remaining: 2 }).finally(() => {
       if (this.#balancesReading === reading) this.#balancesReading = null;
     });
     this.#balancesReading = reading;
@@ -1579,9 +1579,11 @@ export class AgencWallet {
 
   // A payment needs a fresh, complete batch. Never publish a partial panel or
   // let a cached figure authorize a transfer.
-  async #readBalancesNow(mode: BalanceRead): Promise<BalanceSnapshot>;
+  async #readBalancesNow(read: { mode: BalanceRead; remaining: number }): Promise<BalanceSnapshot>;
   async #readBalancesNow(mode: "payment", from: Address, to?: Address, reserveOwners?: readonly Address[]): Promise<ReturnType<typeof paymentAccounts>>;
-  async #readBalancesNow(mode: BalanceRead | "payment", from?: Address, to?: Address, reserveOwners?: readonly Address[]) {
+  async #readBalancesNow(read: { mode: BalanceRead; remaining: number } | "payment", from?: Address, to?: Address, reserveOwners?: readonly Address[]) {
+    const mode = read === "payment" ? read : read.mode;
+    const remaining = read === "payment" ? 0 : read.remaining;
     const refresh = mode !== "cached" && mode !== "pass";
     const wallets = from ? (to ? [from, to] : [from]).map(address => ({ id: address, address })) : this.#walletIds();
     let revision = this.#balanceRevision;
@@ -1612,7 +1614,13 @@ export class AgencWallet {
         // A bad token row must not discard a valid SOL read or cause a retry.
         amounts = checkedBatch(rows.slice(0, wallets.length), wallets.length).map(row => row?.lamports ?? 0n);
       }
-      if (revision !== this.#balanceRevision) return this.#balances ?? this.#offlineBalances();
+      if (revision !== this.#balanceRevision) {
+        // A payout and a short pause share the same two extra reads. A timer waits for its next turn.
+        if (read !== "payment" && mode !== "pass" && remaining > 0 && !this.#closed &&
+            !this.#polls.backingOff() && !this.#chain.rpcPaused && !this.#balances?.at)
+          return this.#readBalancesNow({ mode: read.mode, remaining: remaining - 1 });
+        return this.#balances ?? this.#offlineBalances();
+      }
       return this.#keepBalances(wallets, amounts, rows, bump);
     } catch (error) {
       if (from && error instanceof WalletError && error.code !== "NETWORK") throw error;
@@ -1620,12 +1628,12 @@ export class AgencWallet {
       // A fresh panel can open before Desktop reports visibility. Only that
       // request or a visible timer may retry. Rebuild the batch after waiting.
       const visible = mode === "panel" || (mode === "cached" && this.#polls.marketVisible);
-      if (visible && busy?.retryAt !== undefined && !this.#polls.held()) {
+      if (remaining > 0 && visible && busy?.retryAt !== undefined && !this.#polls.held()) {
         const wait = busy.retryAt - this.#now();
         if (wait > 0 && wait <= DEFAULT_PAUSE_MS) {
           await new Promise(resolve => setTimeout(resolve, wait));
           if (!this.#closed && !this.#polls.held() && (mode === "panel" || this.#polls.marketVisible))
-            return this.#readBalancesNow("refresh");
+            return this.#readBalancesNow({ mode: "refresh", remaining: remaining - 1 });
         }
       }
       this.#log(`balances unavailable: ${describeError(error)}`);
@@ -1924,11 +1932,12 @@ export class AgencWallet {
       policy: agent.policy,
       earn: {
         enabled: agent.earn.enabled && !retired,
+        ...(!panel && agent.earn.pendingEnable && { switchPending: true }),
         ...(this.#earn.chosenRoomFor(agent.id) && { chooseOpenJobs: agent.earn.chooseOpenJobs ?? (agentOffers(agent).length > 0) }),
         ...(agent.earn.enabled && rate !== null && { workDailyEmpty: this.#workRoom(agent, rate) === 0n }),
         ...(this.#earn.hasChosenClaim(agent.id) && { heldChosenJob: true }),
         state: agent.earn.enabled && !retired
-          ? earn.state
+          ? !panel && this.#earn.hasUnfinishedJob(agent.id) ? "working" : earn.state
           : this.#earn.hasUnfinishedJob(agent.id) ? "finishing" : "off",
         lastError: earn.lastError ?? agent.earn.lastError,
         jobsDone: agent.earn.jobsDone,
