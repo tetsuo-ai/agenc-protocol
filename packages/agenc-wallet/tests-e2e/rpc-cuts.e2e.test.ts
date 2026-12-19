@@ -341,7 +341,15 @@ it("cut 4: one clock sample in ten minutes covers the job batches without separa
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
   const policy = new PollPolicy(() => Date.now());
   policy.set({ looking: false, visible: false, backgroundPolling: true });
-  w.wallet = await w.reopen({ polls: policy });
+  const services = w.sandbox.services;
+  w.wallet = await w.reopen({ polls: policy, services: {
+    ...services,
+    probeDelivery: async input => {
+      const answer = await services.probeDelivery!(input);
+      calls.push({ method: "deliveryAnswer" });
+      return answer;
+    },
+  } });
   w.wallet.start();
   await advanceBoth(w, 60_000);
   for (let before = -1; before !== calls.length;) { before = calls.length; await new Promise<void>(resolve => realTimeout(resolve, 150)); }
@@ -350,7 +358,11 @@ it("cut 4: one clock sample in ten minutes covers the job batches without separa
   const batches = calls.filter(call => call.method === "readRawAccounts" && call.keys?.includes(job.task!));
   expect(batches.length).toBeGreaterThanOrEqual(2);
   expect(batches.filter(batch => batch.keys?.includes("SysvarC1ock11111111111111111111111111111111"))).toHaveLength(1);
-  expect(count("clusterTime")).toBe(0);
+  // Only the look may read the clock separately, once immediately after the answer if the batch sample is stale.
+  expect(count("deliveryAnswer")).toBe(1);
+  for (const [i, call] of calls.entries()) {
+    if (call.method === "clusterTime") expect(calls[i - 1]?.method).toBe("deliveryAnswer");
+  }
 }, 120_000);
 
 it("rpcfix 4: a deposit history read that fails is tried again at the next idle pass, not 30 minutes later", async () => {

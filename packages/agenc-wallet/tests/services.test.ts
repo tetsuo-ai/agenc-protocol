@@ -1127,7 +1127,7 @@ describe("deliveries", () => {
     const https = new Uint8Array(64);
     https.set(new TextEncoder().encode("https://provider.example/d"));
     expect(await read(async (uri) => {
-      if (uri.startsWith("https://provider.example")) throw Object.assign(new JobSpecError("job-spec download refused: 404 Not Found"), { status: 404 });
+      if (uri === "https://provider.example/d") throw Object.assign(new JobSpecError("job-spec download refused: 404 Not Found"), { status: 404 });
       throw new JobSpecUnreachableError("job-spec download failed: 503 Service Unavailable");
     }, https)).toEqual({ found: null, why: ["unreachable"] });
     // A delivery that is there is returned and says nothing about a miss.

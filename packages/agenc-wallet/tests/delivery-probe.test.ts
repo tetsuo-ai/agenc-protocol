@@ -6,6 +6,7 @@ import { createHostedServices } from "../src/services.js";
 const STORE = "https://store.test";
 const bytes = new TextEncoder().encode("the delivery");
 const proof = createHash("sha256").update(bytes).digest("hex");
+const storeUri = `${STORE}/artifacts/${proof}`;
 const pointer = (text: string) => { const data = new Uint8Array(64); data.set(new TextEncoder().encode(text)); return data; };
 const statusError = (status: number) => Object.assign(status >= 500 ? new JobSpecUnreachableError("busy") : new JobSpecError("refused"), { status });
 
@@ -42,10 +43,10 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     expect(asked).toEqual([`${STORE}/artifacts/${proof}`]);
   });
   it("is readable from an https pointer, and from the store when the pointer has nothing", async () => {
-    const first = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bytes; });
+    const first = services(async uri => { if (uri === storeUri) throw statusError(404); return bytes; });
     expect(await first.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "readable" });
     expect(first.asked).toEqual(["https://files.example/out.txt"]);
-    const second = services(async uri => { if (!uri.startsWith(STORE)) throw statusError(404); return bytes; });
+    const second = services(async uri => { if (uri !== storeUri) throw statusError(404); return bytes; });
     expect(await second.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "readable" });
     expect(second.asked).toEqual(["https://files.example/out.txt", `${STORE}/artifacts/${proof}`]);
   });
@@ -55,7 +56,7 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
   });
   it("is unreadable on an empty body and on a body that is not the fingerprint, from the worker's own pointer", async () => {
     for (const bad of [new Uint8Array(), new TextEncoder().encode("other")]) {
-      const { hosted } = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bad; });
+      const { hosted } = services(async uri => { if (uri === storeUri) throw statusError(404); return bad; });
       expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unreadable");
     }
   });
@@ -67,11 +68,11 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     expect(await gone.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
   });
   it("counts a worker's own address that answers 503 as unreadable when the store says 404 and still holds a file", async () => {
-    const { hosted } = services(async uri => { throw statusError(uri.startsWith(STORE) ? 404 : 503); });
+    const { hosted } = services(async uri => { throw statusError(uri === storeUri ? 404 : 503); });
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
   });
   it("keeps a worker's own address that answers 503 unknown when the store itself is not known to answer", async () => {
-    const { hosted } = services(async uri => { throw statusError(uri.startsWith(STORE) ? 503 : 503); });
+    const { hosted } = services(async () => { throw statusError(503); });
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unknown" });
   });
   it.each([500, 502, 503, 429, 408, 403])("is unknown on a %s", async status => {
@@ -113,7 +114,7 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
       const own = services(async () => bad);
       expect(await own.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
       // The worker's pointer gave bad content and the store has nothing: the worker's fault.
-      const theirs = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bad; });
+      const theirs = services(async uri => { if (uri === storeUri) throw statusError(404); return bad; });
       expect(await theirs.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
       // The worker's pointer is bad and the store's copy is bad too: the store's fault is not ruled out.
       const both = services(async () => bad);
@@ -203,7 +204,7 @@ describe("a fresh wallet has fixed store objects as its control", () => {
     expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
   });
   it("leaves an https pointer that answers readable as it is, without asking the fixed names", async () => {
-    const { hosted, asked } = fresh((_, i) => fixedBytes[i]!, async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bytes; });
+    const { hosted, asked } = fresh((_, i) => fixedBytes[i]!, async uri => { if (uri === storeUri) throw statusError(404); return bytes; });
     expect(await probe(hosted, "https://files.example/out.txt")).toMatchObject({ state: "readable" });
     expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
   });
