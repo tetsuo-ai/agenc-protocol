@@ -230,7 +230,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work"] as const);
 
 export interface WalletOverview {
   /**
@@ -244,6 +244,7 @@ export interface WalletOverview {
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
    * - "own-delivery": `work.write` takes a delivery the owner wrote for a chosen job, in place of its room's result.
    * - "own-delivery-v2": exact text bytes, work.quote expectedResultHash and owner recovery of the previous text.
+   * - "scoped-work": separate proposals, Jobs-only drafts, room provenance and claim-bound cards.
    * - "file-review": a file need not have a name. The owner can inspect a public text in its place.
    * - "delivery-display": owner payouts check the displayed text, list, claim and round.
    * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
@@ -865,6 +866,10 @@ export interface WorkerJobView {
   resultHash: string | null;
   /** Owner-only work.inspect part "previous" can read this text back into the editor. */
   previousTextHash?: string;
+  claimId?: string;
+  roomResult?: boolean;
+  jobsOnly?: boolean;
+  proposal?: boolean;
   resultBytes: number | null;
   preview: string | null;
   /** This Submit quote shows the owner's own delivery, including its original formatting. */
@@ -874,6 +879,7 @@ export interface WorkerJobView {
 }
 
 export interface WorkerQuote {
+  reused?: boolean;
   flows: { label: string; from: string; to: string; amount: Money }[];
   balances: { account: string; net: Money }[];
   /** For an early release, flows and balances above apply through releaseBy.

@@ -15,7 +15,7 @@ import {
   type DeliveryFile,
 } from "../src/client/delivery-files.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
-import { prepareOutbox, publishingOutbox } from "../src/outbox.js";
+import { prepareOutbox, pruneOutbox, publishingOutbox } from "../src/outbox.js";
 
 const sha = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
@@ -186,6 +186,14 @@ describe("the outbox", () => {
   const publish = (upload: typeof fetch, dir: string, body: string) =>
     publishingOutbox(upload, dir)("https://store.example/upload", { method: "POST", body: text(body) as unknown as NonNullable<RequestInit["body"]> });
 
+  it("keeps unfinished files when a readable list names the wrong fingerprint", () => {
+    const { dir } = setUp();
+    put(dir, PNG);
+    const body = withFiles("Picture", [file("a.png", PNG.slice(0, -1))], PREFIX);
+    pruneOutbox(dir, Buffer.from(body).toString("base64"));
+    expect(readdirSync(dir)).toEqual([sha(PNG)]);
+  });
+
   it("publishes the files a delivery lists before the delivery, then empties itself", async () => {
     const { dir, sent, upload } = setUp();
     put(dir, PNG);
@@ -253,12 +261,13 @@ describe("the outbox", () => {
     expect(sent.map(sha)).toEqual([sha(PNG), sha(text(body))]);
   });
 
-  it("sends only the text when checksums occur outside a complete list", async () => {
+  it("sends nothing for an unreadable file list", async () => {
     const { dir, sent, upload } = setUp();
     const names = Array.from({ length: MAX_DELIVERY_FILES + 1 }, (_, index) => put(dir, text(`file ${index}`)));
     const body = withFiles(names.join("\n"), [file("note.txt", text("file 0"))], PREFIX) + "More text.";
-    expect((await publish(upload, dir, body)).ok).toBe(true);
-    expect(sent.map(sha)).toEqual([sha(text(body))]);
+    expect((await publish(upload, dir, body)).ok).toBe(false);
+    expect(sent).toEqual([]);
+    expect(readdirSync(dir).sort()).toEqual(names.sort());
   });
 
   it("checks all files before uploading any, even with no outbox or a wrong size or kind", async () => {

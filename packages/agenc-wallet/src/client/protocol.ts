@@ -44,7 +44,7 @@ export interface SellerOfferInput {
 export type ServiceOfferInput = SellerOfferInput;
 
 /** Automatic room-result reads wait out the wallet's RPC pause, including Retry-After. */
-interface WorkWatch { workWatch?: true }
+interface WorkWatch { workWatch?: true; scopedWork?: true }
 
 export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods {
   "work.list": {

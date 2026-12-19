@@ -29,8 +29,8 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { buildPrompt, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
-import { prepareOutbox } from "./outbox.js";
+import { buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
+import { draftOutbox, prepareOutbox, pruneOutbox } from "./outbox.js";
 import { deliveryText, ownDelivery } from "./own-delivery.js";
 import { checkWorkFiles, correctionInputs, hasDeliveryFiles, inspectWorkChunk, workFileSource } from "./work-inspection.js";
 import { readJobParties } from "./job-parties.js";
@@ -1091,7 +1091,7 @@ export class AgencWallet {
   readonly #deferredSellerPayments = new Map<string, bigint>();
   readonly #workDisplays = new WorkDisplays();
   readonly #closedWorkQuotes = new Map<string, string>();
-  readonly #watchedResults = new Map<string, { task: string; claimedAt: string; hashes: Set<string> }>();
+  readonly #watchedResults = new Map<string, { task: string; claimId: string; hashes: Set<string> }>();
   #workQuoteCheck: Promise<void> | null = null;
   /**
    * A chosen step whose signed attempt did not go through, by agent and job (0.1.23): the next quote for the same
@@ -8752,17 +8752,28 @@ export class AgencWallet {
     return failure instanceof KeyDoorUnavailable ? failure.message : "The service failed its job room check.";
   }
 
-  /** A chat agent can ask for a card. Only the owner sees a personal draft on it or in Jobs. */
-  #agentWorkView(agentId: string, job: WorkerQuote["job"]) {
-    if (!job.resultHash) return job;
-    try {
-      const dir = this.#earn.stateDir(agentId);
-      const claim = loadWorkerState(dir).openClaim;
-      if (claim?.task === job.task && claim.execution?.resultHashHex === job.resultHash &&
-          !isOwnResult(dir, job.task, job.resultHash, claim)) return job;
-    } catch { /* An unreadable or changed result has no agent preview. */ }
-    const { ownDeliveryText: _ownText, ...shown } = job;
-    return { ...shown, preview: null };
+  #workClaimId(agentId: string, claim: OpenClaim) {
+    return takeCard(this.#earn.stateDir(agentId), claim) ??
+      digest(JSON.stringify([agentId, claim.task, claim.claimedAt, claim.claimTransactionSignature, claim.revisionSubmissionCount]));
+  }
+
+  #workView(agentId: string, job: WorkerQuote["job"], proposal = false) {
+    const dir = this.#earn.stateDir(agentId);
+    const claim = loadWorkerState(dir).openClaim;
+    if (!claim?.chosen || claim.task !== job.task) return job;
+    job.claimId = this.#workClaimId(agentId, claim);
+    if (proposal) job.proposal = true;
+    else if (job.resultHash) {
+      if (provedRoomResult(dir, claim, job.resultHash)) job.roomResult = true;
+      else job.jobsOnly = true;
+    }
+    return job;
+  }
+
+  /** No proof, no preview. In particular a missing personal marker is never proof of room authorship. */
+  #agentWorkView(job: WorkerQuote["job"]): WorkerQuote["job"] {
+    const { ownDeliveryText: _ownText, previousTextHash: _previous, ...shown } = job;
+    return { ...shown, preview: job.roomResult === true ? job.preview : null };
   }
 
   async openWork(agentId: string, offset = 0, task?: string, resultWatch = false, forAgent = false): Promise<MethodResult<"work.list">> {
@@ -8774,13 +8785,15 @@ export class AgencWallet {
     // neither a release fee nor a page of other jobs if this claim ended.
     if (resultWatch) {
       const claim = existing && !this.#polls.backingOff() ? loadWorkerState(this.#earn.stateDir(agentId)).openClaim : null;
-      if (!claim?.execution) return { jobs: [], next: null, held: null };
+      if (!claim?.execution || !provedRoomResult(this.#earn.stateDir(agentId), claim, claim.execution.resultHashHex))
+        return { jobs: [], next: null, held: null };
       if (this.#chain.savingReserve) {
         // Allow one look per result on this claim, including a correction.
         // Record it before awaiting so overlapping polls cannot both simulate.
         let watched = this.#watchedResults.get(agentId);
-        if (watched?.task !== claim.task || watched.claimedAt !== claim.claimedAt) {
-          watched = { task: claim.task, claimedAt: claim.claimedAt, hashes: new Set() };
+        const claimId = this.#workClaimId(agentId, claim);
+        if (watched?.task !== claim.task || watched.claimId !== claimId) {
+          watched = { task: claim.task, claimId, hashes: new Set() };
           this.#watchedResults.set(agentId, watched);
         }
         if (watched.hashes.has(claim.execution.resultHashHex)) return { jobs: [], next: null, held: null };
@@ -8817,9 +8830,10 @@ export class AgencWallet {
           return { held, page };
         }));
       const marker = held && !resultWatch && !forAgent ? loadWorkerState(ctx.stateDir).openClaim : null;
-      const previous = marker && marker.task === held?.task && marker.execution?.resultHashHex === held?.resultHash
+      const previous = marker && marker.task === held?.task && chosenResult(ctx.stateDir, marker)?.resultHashHex === held?.resultHash
         ? previousOwnText(ctx.stateDir, marker) : undefined;
       const view = (job: OpenWork | HeldWork) => workerJob(job, rate, this.#chain.transferFeeLamports);
+      const current = held && this.#workView(agentId, view(held));
       // Jobs left out only because this agent's own money cannot pay to take them (rt15-a): how many, and the least it needs.
       const short = "shortOfMoney" in page ? page.shortOfMoney : undefined;
       return { ...("eligibility" in page && page.eligibility && { eligibility: page.eligibility }),
@@ -8828,8 +8842,8 @@ export class AgencWallet {
         ...("shortOfUsdc" in page && page.shortOfUsdc && { shortOfUsdc: page.shortOfUsdc }),
         // The page's listing was gone, so this is page 1 of a new one (review 0.1.17 money 8, MAJOR 1).
         ...("relisted" in page && page.relisted && { relisted: true as const }),
-        ...(short && { shortOfMoney: { jobs: short.jobs, needs: money(short.neededLamports, rate), add: amountWords(rate).add(BigInt(short.neededLamports)) } }), jobs: page.jobs.map(view), next: page.next, held: held ? {
-          ...(forAgent ? this.#agentWorkView(agentId, view(held)) : view(held)),
+        ...(short && { shortOfMoney: { jobs: short.jobs, needs: money(short.neededLamports, rate), add: amountWords(rate).add(BigInt(short.neededLamports)) } }), jobs: page.jobs.map(view), next: page.next, held: held && current ? {
+          ...(forAgent ? this.#agentWorkView(current) : current),
           ...(previous && { previousTextHash: createHash("sha256").update(previous).digest("hex") }),
           canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId) && this.#agentRecord(agentId).earn.enabled } : null };
     });
@@ -8861,16 +8875,24 @@ export class AgencWallet {
       if (!previous) throw new WalletError("NOT_FOUND", "Refresh Jobs to check the saved text.");
       return { ...await inspectWorkChunk(previous, hash, "text", offset, 0, async () => null, false, previous), part };
     }
-    if (!marker?.chosen || marker.task !== task || marker.execution?.resultHashHex !== hash)
-      throw new WalletError("NOT_FOUND", "Review the current room result.");
-    const body = Buffer.from(marker.execution.resultBytesBase64, "base64");
-    return inspectWorkChunk(body, hash, part, offset, marker.modelBudget?.correctionCents ?? 0,
-      workFileSource(stateDir, sha => this.#services.fetchFile(sha)), fileCorrectionAllowed(stateDir, task, this.#earn.connectedAgent(agentId)),
-      isOwnResult(stateDir, task, hash, marker) ? deliveryText(body) : undefined);
+    const saved = marker && chosenResult(stateDir, marker);
+    const proposal = saved?.resultHashHex !== hash;
+    const result = proposal && marker ? chosenResult(stateDir, marker, true) : saved;
+    if (!marker?.chosen || marker.task !== task || result?.resultHashHex !== hash)
+      throw new WalletError("NOT_FOUND", "Review the current result in Jobs.");
+    const body = Buffer.from(result.resultBytesBase64, "base64");
+    const room = !proposal && provedRoomResult(stateDir, marker, hash);
+    const folder = proposal ? "proposal-outbox" : marker.execution ? "outbox" : "own-outbox";
+    return inspectWorkChunk(body, hash, part, offset, room ? marker.modelBudget?.correctionCents ?? 0 : 0,
+      workFileSource(stateDir, sha => this.#services.fetchFile(sha), folder), fileCorrectionAllowed(stateDir, task, this.#earn.connectedAgent(agentId)),
+      proposal || isOwnResult(stateDir, task, hash, marker) ? deliveryText(body) : undefined);
   }
 
   async correctWork(agentId: string, task: string, hash: string, note: string) {
     return this.#workLane(agentId, "correct")(async (ctx, agent, signal) => {
+      const claim = loadWorkerState(ctx.stateDir).openClaim;
+      if (claim?.task !== task || !provedRoomResult(ctx.stateDir, claim, hash))
+        throw new WalletError("NOT_ALLOWED", "Only a verified room result can go back to the room. Edit this delivery in Jobs.");
       const finish = this.#claimActivity?.(agentId, "correcting");
       try {
         for (const [id, {quote}] of this.#workQuotes) {
@@ -8897,6 +8919,8 @@ export class AgencWallet {
             });
             for (const sha of move) renameSync(path.join(staging, sha), path.join(outbox, sha));
           });
+        const corrected = loadWorkerState(ctx.stateDir).openClaim;
+        if (corrected?.execution?.resultHashHex === result.hash) recordRoomResult(ctx.stateDir, corrected);
         this.#emit({type: "overview"});
         return result;
       } finally { this.#earn.cleanOutbox(agentId); finish?.(); }
@@ -8908,26 +8932,28 @@ export class AgencWallet {
    * so a job that needs a pull request is done outside it. A room still at work is stopped. Nothing is sent or paid
    * here: `quoteWork` submit shows the text with its costs and waits for the owner's yes.
    */
-  async writeWork(agentId: string, task: string, text: string): Promise<{ hash: string }> {
+  async writeWork(agentId: string, task: string, text: string, proposal = false, claimId?: string): Promise<{ hash: string }> {
     this.#agentRecord(agentId);
     const target = workAddress(task);
     if (typeof text !== "string") throw new WalletError("BAD_REQUEST", "Write the delivery first.");
     const held = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
     if (!held?.chosen || held.task !== target) throw new WalletError("NOT_FOUND", "This agent does not hold this job.");
+    if (claimId !== undefined && claimId !== this.#workClaimId(agentId, held))
+      throw new WalletError("PRICE_CHANGED", "This claim changed. Refresh Jobs and review the current request.");
     const refused = (error: unknown): never => {
       if (error instanceof OwnResultRefused) throw new WalletError("NOT_ALLOWED", error.message);
       if (error instanceof JobSpecError) throw new WalletError("NOT_AVAILABLE", "The job's text could not be read. Try again in a minute.", { retryable: true });
       throw error;
     };
     // Right after a start the room goes on before the worker takes steps. Then the room has to stop first.
-    let release = this.#earn.isStarting(agentId) ? this.#earn.holdRoom(agentId) : undefined;
+    let release = !proposal && this.#earn.isStarting(agentId) ? this.#earn.holdRoom(agentId) : undefined;
     try {
       if (release) await this.#earn.started(agentId);
       // Every other fault comes before the room stops: the network, the text itself, a full disk.
       const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target)).catch(refused);
       const { body, file } = ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);
       const dir = this.#earn.stateDir(agentId);
-      const outbox = path.join(dir, "outbox");
+      const outbox = path.join(dir, proposal ? "proposal-outbox" : "own-outbox");
       // Check space before stopping the room. Keep the draft outside its outbox until we have the worker lane.
       const staged = file && path.join(dir, ".own-delivery-" + randomBytes(16).toString("hex"));
       try {
@@ -8935,19 +8961,22 @@ export class AgencWallet {
           prepareOutbox(outbox);
           writeFileSync(staged, file.content, { flag: "wx", mode: 0o600, flush: true });
         }
-        release ??= this.#earn.holdRoom(agentId);
+        if (!proposal) release ??= this.#earn.holdRoom(agentId);
         return await this.#workLane(agentId, "correct")(async ctx => {
           try {
             const current = loadWorkerState(ctx.stateDir).openClaim;
-            if (current?.claimedAt !== held.claimedAt || current.revisionSubmissionCount !== held.revisionSubmissionCount)
+            if (current?.task !== target || current.claimedAt !== held.claimedAt || current.claimTransactionSignature !== held.claimTransactionSignature ||
+                current.revisionSubmissionCount !== held.revisionSubmissionCount)
               throw new OwnResultRefused("The job changed. Refresh Jobs and review the current request.");
+            if (proposal) this.pendingWork(); // Retire expired proposals before staging a new copy of the same text.
             if (file && staged) {
               prepareOutbox(outbox);
               renameSync(staged, path.join(outbox, file.sha256));
             }
-            const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount, deliveryText);
+            const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount, deliveryText, proposal);
             for (const [id, { quote }] of this.#workQuotes) {
-              if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
+              if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit" &&
+                  (!proposal || (quote.job.proposal && quote.job.resultHash !== kept.hash))) this.#workQuotes.delete(id);
             }
             this.#emit({ type: "overview" });
             return kept;
@@ -9089,13 +9118,29 @@ export class AgencWallet {
    * idle pass while nobody does; in between it answers from the last read. A person's own action (`quoteWork`,
    * `decideWork`) reads first, and an expired card is dropped at once.
    */
-  async readPendingWork() {
+  async readPendingWork(scopedWork = true, watching = false) {
     await this.#refreshWorkQuotes(false);
-    return this.pendingWork();
+    // Older apps route any pending Submit to a chat by task alone.
+    return this.pendingWork().filter(q => scopedWork || q.action !== "submit" || (!watching && !q.job.jobsOnly && !q.job.proposal));
+  }
+
+  #discardProposal(quote: WorkerQuote) {
+    if (!quote.job.proposal) return;
+    try {
+      const dir = this.#earn.stateDir(quote.agentId);
+      const claim = loadWorkerState(dir).openClaim;
+      if (claim?.task === quote.job.task && this.#workClaimId(quote.agentId, claim) === quote.job.claimId &&
+          chosenResult(dir, claim, true)?.resultHashHex === quote.job.resultHash) {
+        rmSync(path.join(dir, "proposed-result.json"), { force: true });
+        pruneOutbox(path.join(dir, "proposal-outbox"));
+      }
+    } catch { /* Cleanup cannot prevent a decline or a release. */ }
   }
 
   #withdrawWorkQuote(id: string, reason: string) {
-    if (!this.#workQuotes.delete(id)) return;
+    const entry = this.#workQuotes.get(id);
+    if (!entry || !this.#workQuotes.delete(id)) return;
+    this.#discardProposal(entry.quote);
     this.#closedWorkQuotes.set(id, reason);
     if (this.#closedWorkQuotes.size > 128) this.#closedWorkQuotes.delete(this.#closedWorkQuotes.keys().next().value!);
     this.#emit({ type: "approval", approvalId: id });
@@ -9191,21 +9236,23 @@ export class AgencWallet {
     }));
   }
 
-  async #checkSubmitResult(ctx: WorkerContext, task: string, hash: string | null, expected?: string) {
+  async #checkSubmitResult(ctx: WorkerContext, task: string, hash: string | null, proposal: boolean, expected?: string) {
     const claim = loadWorkerState(ctx.stateDir).openClaim;
-    if (claim?.task !== task || !claim.execution || claim.execution.resultHashHex !== hash ||
+    const execution = claim && chosenResult(ctx.stateDir, claim, proposal);
+    if (claim?.task !== task || !execution || execution.resultHashHex !== hash ||
         (expected !== undefined && expected !== hash))
-      throw new WalletError("PRICE_CHANGED", "The saved delivery changed. Review the current result in Jobs.");
-    const body = Buffer.from(claim.execution.resultBytesBase64, "base64");
+      throw new WalletError("PRICE_CHANGED", "The saved delivery changed or is not readable. Review the current result in Jobs.");
+    const body = Buffer.from(execution.resultBytesBase64, "base64");
     const store = ctx.config?.resultUploader;
-    if ((!store && isOwnResult(ctx.stateDir, task, hash, claim)) ||
+    if ((!store && (proposal || isOwnResult(ctx.stateDir, task, hash, claim))) ||
         ((!store || !this.#services.fileLinkPrefix) && hasDeliveryFiles(body)))
       throw new WalletError("NOT_AVAILABLE", "The delivery store is unavailable. Reconnect and review the result in Jobs.");
-    await checkWorkFiles(body, workFileSource(ctx.stateDir, async () => null));
+    const folder = proposal ? "proposal-outbox" : claim.execution ? "outbox" : "own-outbox";
+    await checkWorkFiles(body, workFileSource(ctx.stateDir, async () => null, folder));
     return body;
   }
 
-  async quoteWork(agentId: string, task: string, action: WorkAction, expectedResultHash?: string, forAgent = false) {
+  async quoteWork(agentId: string, task: string, action: WorkAction, expectedResultHash?: string, forAgent = false, scopedWork = true) {
     const target = workAddress(task);
     if (action !== "claim" && action !== "submit" && action !== "release")
       throw new WalletError("BAD_REQUEST", "Choose a worker action.");
@@ -9225,8 +9272,11 @@ export class AgencWallet {
       const page = action !== "claim" ? null : existing
         ? { jobs: [] as OpenWork[], eligibility: heldWorkEligibility(target, existing) }
         : await browseOpenWork(ctx, agent, 0, target);
+      const marker = action === "submit" ? loadWorkerState(ctx.stateDir).openClaim : null;
+      const proposal = !!(forAgent && marker && expectedResultHash &&
+        chosenResult(ctx.stateDir, marker, true)?.resultHashHex === expectedResultHash);
       const job = action === "claim" ? page!.jobs[0] :
-        await heldWork(forWorkAction(ctx, action, this.#chain.previewWork, prices), agent);
+        await heldWork(forWorkAction(ctx, action, this.#chain.previewWork, prices), agent, proposal);
       if (job?.task !== task) {
         // Why this agent cannot take it, in the page's own words (0.1.22 F2: a job it gave back, or its room's
         // refusal, read "This job is no longer available for that action."). Those words only when it names none.
@@ -9236,12 +9286,22 @@ export class AgencWallet {
           ? new WalletError("NOT_ALLOWED", why.message, { retryable: why.retryable })
           : new WalletError("NOT_ALLOWED", WORK_JOB_UNAVAILABLE);
       }
+      const view = workerJob(job, rate, this.#chain.transferFeeLamports, action);
+      if (action !== "claim") this.#workView(agentId, view, proposal);
+      if (action === "submit" && forAgent && !proposal && !view.roomResult && view.resultHash &&
+          (expectedResultHash === undefined || expectedResultHash === view.resultHash)) {
+        throw new WalletError("NOT_ALLOWED", marker && isOwnResult(ctx.stateDir, task, view.resultHash, marker)
+          ? "The owner's own text is waiting in Jobs. Ask the owner to review it there."
+          : "The owner can review this saved result in Jobs. Its room could not be verified.");
+      }
+      if (!forAgent && !scopedWork && action === "submit" && view.jobsOnly)
+        throw new WalletError("NOT_ALLOWED", "Open Jobs in the updated app to review this saved delivery.");
+      if (action === "release") view.preview = null;
       const submitBody = action === "submit"
-        ? await this.#checkSubmitResult(ctx, task, "resultHash" in job ? job.resultHash : null, expectedResultHash)
+        ? await this.#checkSubmitResult(ctx, task, "resultHash" in job ? job.resultHash : null, proposal, expectedResultHash)
         : undefined;
       await this.#checkWorkToken(job,action);
-      const view = workerJob(job, rate, this.#chain.transferFeeLamports, action);
-      if (submitBody && view.resultHash && isOwnResult(ctx.stateDir, task, view.resultHash)) {
+      if (submitBody && view.resultHash && (proposal || view.jobsOnly)) {
         if (digest(submitBody) !== view.resultHash) throw new WalletError("NOT_AVAILABLE", "The result changed. Review it again.");
         view.ownDeliveryText = submitBody.toString("utf8");
       }
@@ -9263,9 +9323,11 @@ export class AgencWallet {
       };
       const terms = workAuthorizationTerms(job, action);
       for (const pending of this.pendingWork()) {
-        if (pending.agentId === agentId && pending.action === action && pending.job.task === task) {
-          if (this.#workQuotes.get(pending.id)?.generation === generation && this.#workQuotes.get(pending.id)?.terms === terms && pending.expiresAt <= quote.expiresAt && pending.charge.usdCents === quote.charge.usdCents &&
-            pending.dailyRemaining.lamports === quote.dailyRemaining.lamports) return pending;
+        if (pending.agentId === agentId && pending.action === action && pending.job.task === task &&
+            pending.job.proposal === view.proposal) {
+          if (pending.job.claimId === view.claimId && pending.job.jobsOnly === view.jobsOnly &&
+              this.#workQuotes.get(pending.id)?.generation === generation && this.#workQuotes.get(pending.id)?.terms === terms && pending.expiresAt <= quote.expiresAt && pending.charge.usdCents === quote.charge.usdCents &&
+            pending.dailyRemaining.lamports === quote.dailyRemaining.lamports) return forAgent || action === "submit" ? { ...pending, reused: true } : pending;
           this.#workQuotes.delete(pending.id);
         }
       }
@@ -9279,7 +9341,7 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
       return structuredClone(quote);
     }));
-    return forAgent ? { ...result, job: this.#agentWorkView(agentId, result.job) } : result;
+    return forAgent ? { ...result, job: this.#agentWorkView(result.job) } : result;
   }
 
   async decideWork(id: string, approve: boolean) {
@@ -9288,7 +9350,7 @@ export class AgencWallet {
     if (!entry) throw unavailable();
     if (!approve) {
       this.#workQuotes.delete(id);
-      if (entry.quote.action === "submit") this.#earn.cleanOutbox(entry.quote.agentId);
+      this.#discardProposal(entry.quote);
       this.#emit({ type: "overview" });
       if (this.#workQuoteExpired(entry)) throw unavailable();
       return { approved: false };
@@ -9348,7 +9410,12 @@ export class AgencWallet {
           throw new WalletError("NOT_ALLOWED", "The job or its quote changed. Review a new quote.");
       };
       const authorize = async (current: OpenWork | HeldWork, reread: NonNullable<typeof readCurrent>) => {
-        if (action === "submit") await this.#checkSubmitResult(ctx, job.task, job.resultHash);
+        if (action === "submit") {
+          const claim = loadWorkerState(ctx.stateDir).openClaim;
+          if (!claim || this.#workClaimId(agentId, claim) !== job.claimId)
+            throw new WalletError("PRICE_CHANGED", "This claim changed. Review the current result in Jobs.");
+          await this.#checkSubmitResult(ctx, job.task, job.resultHash, !!job.proposal);
+        }
         rate = await this.#workRate();
         try { checkTerms(current); }
         catch (error) {
@@ -9413,6 +9480,7 @@ export class AgencWallet {
               ...(delivery && entry.taskGeneration !== null && { claimGeneration: entry.taskGeneration }) };
           }
           saveWorkerState(ctx.stateDir, state);
+          if (action === "claim") recordTakeCard(ctx.stateDir, state.openClaim, id);
           attempt = receipt;
           // A new try of this job's step: what became of an earlier one is no longer its news.
           this.#chosenTries.delete(`${agentId}\n${task}`);
@@ -9437,8 +9505,13 @@ export class AgencWallet {
               });
               await this.#sellerParties(agentId, task, true).catch(() => null);
             }
-            else await finishChosenWork(forWorkAction(ctx, action, this.#chain.previewWork, entry.prices),
-              agent, signal, task, action, authorize, intent => { delivery = intent; });
+            else {
+              const submit = () => finishChosenWork(forWorkAction(ctx, action, this.#chain.previewWork, entry.prices),
+                agent, signal, task, action, authorize, intent => { delivery = intent; }, job.proposal);
+              const folder = job.proposal ? "proposal-outbox" : !loadWorkerState(ctx.stateDir).openClaim?.execution ? "own-outbox" : null;
+              if (action === "submit" && folder) await draftOutbox.run(path.join(ctx.stateDir, folder), submit);
+              else await submit();
+            }
         }));
       } catch (error) {
         if (refusal) throw refusal;
@@ -10241,8 +10314,8 @@ export class AgencWallet {
       // check after its send, the wallet's own look or the worker's reconciliation) says so here.
       if (notice.action === "claim" && notice.outcome === "expired") this.#offerTakeAgain(agentId, notice.task);
     }
-    if (notice.type === "claim-ended") {
-      const reason = notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;
+    if (notice.type === "claim-ended" || (notice.type === "job-changed" && notice.submitted)) {
+      const reason = notice.type === "job-changed" ? "This job was submitted." : notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;
       for (const [id, { quote }] of this.#workQuotes) {
         if (quote.agentId === agentId && quote.job.task === notice.task) this.#withdrawWorkQuote(id, reason);
       }

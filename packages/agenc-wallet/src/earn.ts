@@ -38,7 +38,7 @@ import {
   clearWorkerPause,
   DEFAULT_ENDPOINT,
   hexToBytes,
-  reconcileOwnResult,
+  reconcileOwnResult, chosenResult,
   loadState,
   saveState,
   pendingChosenSend,
@@ -67,7 +67,7 @@ import type { EarnState } from "./client/types.js";
 import { outputAgreementFromSpec } from "./client/job-exchange.js";
 import { WalletError, describeError } from "./errors.js";
 import { readAgent } from "./market.js";
-import { prepareOutbox, pruneOutbox, publishingOutbox } from "./outbox.js";
+import { pairedResult, prepareOutbox, pruneOutbox, publishingOutbox } from "./outbox.js";
 import type { MarketServices } from "./services.js";
 
 /** The program the worker hands each job to. */
@@ -289,7 +289,7 @@ export interface EarnedJob {
 
 export type EarnNotice =
   | { type: "state" }
-  | { type: "job-changed"; task: string }
+  | { type: "job-changed"; task: string; submitted?: boolean }
   | { type: "claim-ended"; task: string; reason: "released" | "expired" | "closed" }
   | { type: "paid"; task: string; mint?: string | undefined; earnedLamports: bigint; signature: string | null }
   | { type: "failed"; task: string; failure: EarnFailure }
@@ -785,7 +785,8 @@ export class EarnHost {
       const sending = send !== null ? (send.cleanup ? "cleanup" as const : send.action)
         : claim.chosen === true && claim.releaseRequestedAt !== undefined ? "release" as const
         : claim.chosen === true && claim.phase === "claiming" ? "claim" as const : undefined;
-      const resultReady = claim.chosen === true && sending === undefined && claim.phase === "executed" && claim.execution !== undefined;
+      const resultReady = claim.chosen === true && sending === undefined && (claim.phase === "executed" || claim.phase === "claimed") &&
+        chosenResult(this.stateDir(agentId), claim) !== undefined;
       jobs.push({
         task: claim.task,
         mint: workerMint(claim) ?? workerMint(claim.execution) ?? workerMint(claim.submission),
@@ -901,10 +902,24 @@ export class EarnHost {
         if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
         unlock = acquireStateLock(dir);
       }
-      const claim = loadState(dir).openClaim;
-      pruneOutbox(path.join(dir, "outbox"), claim?.execution?.resultBytesBase64);
-      pruneOutbox(path.join(dir, "correction-outbox"));
+      const state = loadState(dir);
+      const claim = state.openClaim;
       reconcileOwnResult(dir, claim);
+      const room = path.join(dir, "outbox");
+      if (restarting && claim?.chosen && claim.phase === "executed" && claim.execution && !claim.chosenAttempt && !claim.releaseRequestedAt) {
+        const fixed = pairedResult(room, claim.execution.resultBytesBase64, this.#services.fileLinkPrefix);
+        if (fixed) {
+          claim.execution = { ...claim.execution, resultBytesBase64: fixed.toString("base64"),
+            resultHashHex: createHash("sha256").update(fixed).digest("hex") };
+          saveState(dir, state);
+        }
+      }
+      const personal = claim?.chosen && !claim.execution && claim.ownerDecision;
+      const saved = personal && chosenResult(dir, claim);
+      if (!claim || claim.execution || saved) pruneOutbox(room, claim?.execution?.resultBytesBase64);
+      if (!personal || saved) pruneOutbox(path.join(dir, "own-outbox"), saved ? saved.resultBytesBase64 : undefined);
+      pruneOutbox(path.join(dir, "proposal-outbox"), claim ? chosenResult(dir, claim, true)?.resultBytesBase64 : undefined);
+      pruneOutbox(path.join(dir, "correction-outbox"));
       if (restarting) for (const name of readdirSync(dir)) {
         if (/^\.own-delivery-[0-9a-f]{32}$/.test(name))
           rmSync(path.join(dir, name), { force: true });
@@ -1901,7 +1916,7 @@ export class EarnHost {
       case "task.claimed":
       case "task.submitted":
       case "task.submission-recovered":
-        if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });
+        if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task, submitted: event.event !== "task.claimed" });
         break;
       case "settlement.auto-accepted":
         if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });

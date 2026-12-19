@@ -16,7 +16,7 @@ const hashOf = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 /** Pre-submission files have not been published. Read only content-addressed
  * regular files from the worker outbox, then verify against the held manifest. */
-export function workFileSource(stateDir: string, hosted: FetchFile, folder: "outbox" | "correction-outbox" = "outbox"): FetchFile {
+export function workFileSource(stateDir: string, hosted: FetchFile, folder: "outbox" | "correction-outbox" | "own-outbox" | "proposal-outbox" = "outbox"): FetchFile {
   return async (hash) => {
     if (!/^[a-f0-9]{64}$/.test(hash))
       throw new WalletError("BAD_REQUEST", "Invalid file fingerprint.");
@@ -66,7 +66,7 @@ function decode(body: Buffer) {
     const parsed = splitDelivery(raw);
     if (
       !parsed.files.length &&
-      raw.includes("\n---\nFiles with this delivery:\n")
+      raw.includes("\n---\nFiles with this delivery:")
     )
       throw new Error("Invalid file manifest.");
     if (
@@ -78,7 +78,7 @@ function decode(body: Buffer) {
   } catch {
     throw new WalletError(
       "NOT_AVAILABLE",
-      "The room result is not readable text.",
+      "The room result is not readable text. Check the files in Jobs before submitting.",
     );
   }
 }

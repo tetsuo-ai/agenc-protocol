@@ -107,7 +107,7 @@ export interface BusinessMethods {
    * `work.quote` submit shows it with its costs and waits for the owner's yes. An agent may write for itself only.
    */
   "work.write": {
-    params: { agentId: string; task: string; text: string };
+    params: { agentId: string; task: string; text: string; claimId?: string };
     result: { hash: string };
   };
   "work.quoteManual": {
