@@ -200,7 +200,7 @@ export function usdcRefundActivity(store: StateStore, s: WalletState, job: JobRe
   if (!payer) return;
   const row = receipt ?? s.moneyRows?.[signature + "/" + payer] ?? store.archive.change(payer, signature);
   if (!row || row.failed !== false || row.account !== payer || row.signature !== signature) return;
-  const destination = job.payer === "main" ? "your main balance" : `${s.agents[job.agentId]?.name ?? "The agent"}'s balance`;
+  const destination = job.payer === "main" ? "your main balance" : `${s.agents[job.agentId]?.name ?? "the agent"}'s balance`;
   // The same cancellation can award other amounts. A deferred refund takes precedence.
   if (row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports))
     return { kind: "note" as const, text: `Refund credited to ${destination} for ${job.title}.` };
