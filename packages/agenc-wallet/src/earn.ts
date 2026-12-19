@@ -906,10 +906,13 @@ export class EarnHost {
       const claim = state.openClaim;
       reconcileOwnResult(dir, claim);
       const room = path.join(dir, "outbox");
-      if (restarting && claim?.chosen && claim.phase === "executed" && claim.execution && !claim.chosenAttempt && !claim.releaseRequestedAt) {
-        const fixed = pairedResult(room, claim.execution.resultBytesBase64, this.#services.fileLinkPrefix);
+      // Automatic workers retry the saved bytes after an interrupted upload. Repair only before submission.
+      const execution = claim?.execution;
+      if (restarting && claim && execution && (claim.phase === "executed" || (!claim.chosen && claim.phase === "uploading")) &&
+          !claim.chosenAttempt && !claim.releaseRequestedAt && !state.submissions.some(row => row.resultHashHex === execution.resultHashHex)) {
+        const fixed = pairedResult(room, execution.resultBytesBase64, this.#services.fileLinkPrefix);
         if (fixed) {
-          claim.execution = { ...claim.execution, resultBytesBase64: fixed.toString("base64"),
+          claim.execution = { ...execution, resultBytesBase64: fixed.toString("base64"),
             resultHashHex: createHash("sha256").update(fixed).digest("hex") };
           saveState(dir, state);
         }
