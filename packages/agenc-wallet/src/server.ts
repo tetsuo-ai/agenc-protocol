@@ -260,9 +260,10 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the shared reads.");
       return wallet.setShared(object(p ?? {})) ?? { enabled: false, baseUrl: "" };
     },
-    "work.list": (p, session) => wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task, p.resultWatch === true),
-    "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action),
-    "work.pending": () => wallet.readPendingWork(),
+    "work.list": (p, session) => p.resultWatch === true && p.workWatch === true && !p.scopedWork && owner(session)
+      ? Promise.resolve({ jobs: [], next: null, held: null }) : wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task, p.resultWatch === true, !owner(session)),
+    "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action, p.expectedResultHash, !owner(session), p.scopedWork === true),
+    "work.pending": (p) => wallet.readPendingWork(p?.scopedWork === true, p?.workWatch === true),
     "work.decide": (p) => wallet.decideWork(text(p.id, "quote"), p.approve === true),
     "work.choose": async (p) => wallet.chooseWork(text(p.agentId, "agent"), p.manual),
     "agents.create": (params) =>
@@ -331,7 +332,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     "jobs.contestReceipts": async (params, session) => wallet.contestReceipts(text(params.jobId, "job"), params.after, scope(session)),
     "jobs.contestQuote": async (params, session) => wallet.savedContestQuote(text(params.jobId, "job"), text(params.quoteId, "quote"), scope(session)),
     "jobs.quoteContest": async (params, session) => ({ job: await wallet.quoteContest(text(params.jobId, "job"), params, scope(session)) }),
-    "jobs.decideContest": async params => ({ job: await wallet.decideContest(text(params.jobId, "job"), text(params.quoteId, "quote"), params.approve === true) }),
+    "jobs.decideContest": async params => ({ job: await wallet.decideContest(text(params.jobId, "job"), text(params.quoteId, "quote"), params.approve === true, params.shown) }),
     "jobs.get": async (params, session) => ({
       job: await wallet.getJob(text(params.jobId, "job"), owner(session), scope(session)),
     }),
@@ -359,7 +360,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
         scope(session),
         params.quoteId, params.ratingQuoteId,
         // The reviewer that inspected the bytes must be the one approving.
-        session.connection?.id,
+        session.connection?.id, owner(session) ? params.shown : undefined,
       ),
     }),
     "jobs.reviewRecord": (params, session) => wallet.reviewRecord(text(params.jobId, "job"), scope(session), params),

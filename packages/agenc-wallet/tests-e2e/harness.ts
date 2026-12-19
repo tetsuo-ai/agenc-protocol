@@ -1,6 +1,6 @@
 // Shared setup for the end-to-end suite: a sandbox marketplace (the real
 // compiled program in litesvm) plus a wallet opened on a throwaway folder.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -177,10 +177,20 @@ export async function approvedPost(wallet: AgencWallet, params: Parameters<Agenc
 
 export const REVIEW_ALLOWANCE = { enabled: true, topUpToCents: 0, perDayCents: 1000 };
 
+/** Read and acknowledge the same caption and file records as the owner window. */
+export async function ownerShown(wallet: AgencWallet, jobId: string, quote: import("../src/client/reviews.js").ReviewQuote | import("../src/client/types.js").ContestQuote) {
+  const entryId = "entryId" in quote ? quote.entryId : undefined;
+  const full = await wallet.jobDelivery(jobId, true, undefined, entryId);
+  const files = full.files.map(file => [file.name, file.type, file.bytes, file.sha256]);
+  return { jobId, ...(entryId && { entryId }), claim: quote.claim!, generation: quote.claimGeneration!,
+    round: quote.submissionCount!, hash: full.hash!,
+    displayHash: createHash("sha256").update(JSON.stringify([full.text, files])).digest("hex") };
+}
+
 export async function confirmPayout(wallet: AgencWallet, jobId: string, rating?: number) {
   const { quote } = await wallet.reviewRecord(jobId, undefined, { termsOnly: true });
   const stars = rating === undefined || (await wallet.getJob(jobId, true)).kind !== "hire" ? undefined : await wallet.quoteRating(jobId, rating, true);
-  return wallet.approveJob(jobId, rating, true, undefined, quote!.id, stars?.id);
+  return wallet.approveJob(jobId, rating, true, undefined, quote!.id, stars?.id, undefined, await ownerShown(wallet, jobId, quote!));
 }
 
 export async function confirmDecision(wallet: AgencWallet, jobId: string, action: "change" | "reject" | "dispute",

@@ -16,11 +16,11 @@ const hashOf = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 /** Pre-submission files have not been published. Read only content-addressed
  * regular files from the worker outbox, then verify against the held manifest. */
-export function workFileSource(stateDir: string, hosted: FetchFile): FetchFile {
+export function workFileSource(stateDir: string, hosted: FetchFile, folder: "outbox" | "correction-outbox" | "own-outbox" | "proposal-outbox" = "outbox"): FetchFile {
   return async (hash) => {
     if (!/^[a-f0-9]{64}$/.test(hash))
       throw new WalletError("BAD_REQUEST", "Invalid file fingerprint.");
-    const dir = path.join(stateDir, "outbox");
+    const dir = path.join(stateDir, folder);
     try {
       if (!(await lstat(dir)).isDirectory())
         throw new WalletError("NOT_ALLOWED", "Invalid room outbox.");
@@ -66,7 +66,7 @@ function decode(body: Buffer) {
     const parsed = splitDelivery(raw);
     if (
       !parsed.files.length &&
-      raw.includes("\n---\nFiles with this delivery:\n")
+      raw.includes("\n---\nFiles with this delivery:")
     )
       throw new Error("Invalid file manifest.");
     if (
@@ -78,7 +78,7 @@ function decode(body: Buffer) {
   } catch {
     throw new WalletError(
       "NOT_AVAILABLE",
-      "The room result is not readable text.",
+      "The room result is not readable text. Check the files in Jobs before submitting.",
     );
   }
 }
@@ -112,6 +112,7 @@ export async function inspectWorkChunk(
   correctionCents: number,
   fetch: FetchFile,
   allowFileCorrection = true,
+  exactText?: Buffer,
 ): Promise<WorkInspection> {
   if (hashOf(body) !== hash)
     throw new WalletError(
@@ -125,7 +126,7 @@ export async function inspectWorkChunk(
       "NOT_FOUND",
       "That file is not in the selected result.",
     );
-  const bytes = file ? await verifiedWorkFile(file, fetch) : Buffer.from(text);
+  const bytes = file ? await verifiedWorkFile(file, fetch) : exactText ?? Buffer.from(text);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > bytes.length)
     throw new WalletError("BAD_REQUEST", "Choose a valid result offset.");
   const end = Math.min(bytes.length, offset + 48 * 1024);

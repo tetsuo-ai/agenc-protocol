@@ -66,6 +66,22 @@ function wallet(answers: Record<string, unknown>) {
 }
 
 describe("market tool IDs", () => {
+  it("directs an unchecked seller payout on an older wallet to the owner without guessing the credit", async () => {
+    const error = "The wallet could not verify the USDC payout. Open this job again to check.";
+    const seller = job({ role: "working", status: "problem", error, statusText: error,
+      price: { mint: USDC_MINT, decimals: 6, units: "25000000", lamports: "25000000", usdCents: null } });
+    const { client, calls } = wallet({ "jobs.get": { job: seller }, "jobs.list": { jobs: [seller] }, "jobs.wait": { job: seller } });
+    const status = (args: object) => runMarketTool(client, "agent_1", "market_status", args as Record<string, unknown>);
+    const single = await status({ job_id: seller.id });
+    const list = await status({});
+    const wait = await status({ job_id: seller.id, wait: true });
+    for (const line of [single.message, single.job?.status_text, single.job?.problem, list.jobs?.[0]?.status_text, wait.message]) {
+      expect(line).toMatch(/owner.*Market.*Home.*Check USDC credits/i);
+      expect(line).not.toMatch(/Open this job|25\.00|buyer paid|still owed/i);
+    }
+    expect(calls.map(([method]) => method)).toEqual(["jobs.get", "jobs.list", "jobs.inbox", "jobs.wait"]);
+  });
+
   it("reports deferred awards and exact SOL costs without exposing payment addresses", async () => {
     const price = { mint: USDC_MINT, decimals: 6, units: "1000000", lamports: "1000000", usdCents: null };
     const { client } = wallet({ "jobs.get": { job: job({ status: "refunded", price, usdcReceipts: [{
@@ -664,4 +680,40 @@ describe("rating quotes in chat (track A wiring)", () => {
     expect((await runMarketTool(client, "agent_1", "market_review", { job_id: "job_1", action: "approve", quote_id: deliveryQuote, rating_quote_id: quote.id })).ok).toBe(false);
     expect(calls).toEqual([]);
   });
+});
+
+it.each(["market_hire", "market_post"] as const)("refuses an unnamed file requirement before %s contacts the wallet", async name => {
+  const { client, calls } = wallet({ "market.hire": { approval: null, job: job() }, "market.post": { approval: null, job: job() } });
+  for (const files of [{}, { required_files: [] }]) {
+    const result = await runMarketTool(client, "agent_1", name, {
+      request: "Send a file", ...(name === "market_hire" ? { service: SERVICE.listing } : { reward_usd: 1 }),
+      text_only_allowed: false, ...files,
+    });
+    expect(result).toMatchObject({ ok: false, message: expect.stringMatching(/required_files.*leave.*text_only_allowed out/i) });
+  }
+  expect(calls).toEqual([]);
+});
+
+it.each([true, false])("reports the planned change request and keeps the separate review deadline (checked %s)", async checked => {
+  const due = 86_400_000;
+  const statusText = checked ? "Without an answer, the wallet asks for changes in 8 hours." : "Delivered. It is paid in 24 hours.";
+  const { client } = wallet({ "jobs.get": { job: { ...job({ status: "delivered", task: "task", autoApproveAt: due, statusText }),
+    ...(checked && { fileChangeAt: due / 3, requiredFileNotice: statusText }) } }, "jobs.reviewRecord": { quote: { fileChangeAt: due / 3, actions: ["change"] } } });
+  const result = await runMarketTool(client, "agent_1", "market_status", { job_id: "job_1" }, { now: () => 0 });
+  expect(result.message).toMatch(/ask.*for changes/);
+  expect(result.job).not.toHaveProperty("pays_itself");
+  expect(result.job).toMatchObject({ review_closes_at: new Date(due).toISOString(),
+    asks_changes_itself: expect.stringContaining(new Date(due / 3).toISOString()) });
+});
+
+it("does not offer an agent an older wallet's payable quote when the job requires a file and has none", async () => {
+  const hash = "b".repeat(64);
+  const delivery = job({ status: "delivered", canApprove: true, task: "task",
+    acceptance: ["Agreed outputs v1: at least one file; no required files"],
+    result: { hash, verified: true, text: "Report", files: [], uri: null } });
+  const quote = { id: "c".repeat(64), actions: ["change"], canPay: true, submissionCount: 1, deliveryHash: hash };
+  const { client } = wallet({ "jobs.get": { job: delivery }, "jobs.reviewRecord": { entries: [], quote } });
+  const result = await runMarketTool(client, "agent_1", "market_status", { job_id: delivery.id });
+  expect(result.job?.can).not.toContain("approve");
+  expect(result.job?.review).toBeUndefined();
 });

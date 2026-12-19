@@ -94,7 +94,8 @@ describe("buying from an allowance", () => {
     expect(kinds).toEqual(expect.arrayContaining(["allowance", "hired", "paid", "tidied"]));
   });
 
-  it("hands a drawing on as a file to open, not as a page of code", async () => {
+  // Each sample starts a fresh wallet and gets its own timeout and cleanup.
+  describe("hands a drawing on as a file to open, not as a page of code", () => {
     const drawings = [
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>',
       '<?xml version="1.0" encoding="UTF-8"?>\n<!-- made for you -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<SVG width="10" height="10"></SVG>',
@@ -106,7 +107,7 @@ describe("buying from an allowance", () => {
       "<?xml version=\"1.0\"?><note>not a drawing</note>",
       "<!-- only a comment",
     ];
-    for (const delivery of [...drawings, ...words]) {
+    it.each([...drawings, ...words])("checks the text and link for sample %$", async (delivery) => {
       world = await startWorld({
         services: (services) => ({
           ...services,
@@ -130,16 +131,14 @@ describe("buying from an allowance", () => {
       const result = (await wallet.getJob(job.id, true)).result;
       expect(result?.uri).toBe("https://deliveries.example/logo");
       expect(result?.text ?? null).toBe(drawings.includes(delivery) ? null : delivery);
-      await wallet.close();
-      world = null;
-    }
+    });
   });
 
-  it("hands a host nothing but a web address to open for a delivery", async () => {
+  describe("hands a host nothing but a web address to open for a delivery", () => {
     // A host opens a delivery's address for a person, and some openers treat
     // anything that is not a web address as a file on the computer. Whatever
     // a source of deliveries says the address is, only https leaves the wallet.
-    for (const [claimed, kept] of [
+    it.each([
       ["https://deliveries.example/a.txt", "https://deliveries.example/a.txt"],
       ["file:///etc/passwd", null],
       ["/usr/bin/true", null],
@@ -147,7 +146,7 @@ describe("buying from an allowance", () => {
       ["http://deliveries.example/a.txt", null],
       ["https://deliveries.example/a b", null],
       ["javascript:alert(1)", null],
-    ] as const) {
+    ] as const)("checks %s", async (claimed, kept) => {
       world = await startWorld({
         services: (services) => ({
           ...services,
@@ -171,8 +170,6 @@ describe("buying from an allowance", () => {
       // The words still arrive; only the address is held to a web address.
       expect(delivered.result?.text).toContain("old pond");
       expect(delivered.result?.uri ?? null).toBe(kept);
-      await wallet.close();
-      world = null;
-    }
+    });
   });
 });

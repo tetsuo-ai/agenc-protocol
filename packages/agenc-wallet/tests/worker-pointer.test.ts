@@ -1,6 +1,4 @@
-// A worker that records an https pointer to its own host, which only ever answers 503, with nothing
-// in the store. No look is ever "unreadable", so there is no warning and no automatic turn-down, and the delivery is
-// paid when its review time ends.
+// A worker can prove delivery at its own address, but cannot delay a decision by keeping that host down.
 import { expect, it } from "vitest";
 import { autoTurnDownGate, newWatch, probeCandidates, recordCheck } from "../src/delivery-readability.js";
 
@@ -18,7 +16,6 @@ it("a worker's own host that answers 503 does not hide that the store has nothin
       { state: "unreadable", reason: "none" }, uri => uri.startsWith(STORE));
     watch = recordCheck(watch, { at, chainAt: at, ...answer });
   }
-  // Not every look is "unknown" and the gate stays shut with 2 hours left.
   expect(watch.checks.at(-1)!.state).toBe("unreadable");
   expect(autoTurnDownGate({ watch, enabled: true, windowEndsAt: end, now: 22 * HOUR, marginMs: 120_000 }).ok).toBe(true);
 });

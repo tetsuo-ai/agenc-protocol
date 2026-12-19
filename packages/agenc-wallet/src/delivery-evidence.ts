@@ -3,7 +3,8 @@ import type { Address } from "@solana/kit";
 import { getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, SubmissionStatus, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
-import type { DeliveryBinding, DeliveryChunkAck, EvidenceChunk, OutputAgreement } from "./client/job-exchange.js";
+import { requiredDeliveryFiles } from "./client/job-exchange.js";
+import type { DeliveryBinding, DeliveryChunkAck, EvidenceChunk, OutputAgreement, ShownDelivery } from "./client/job-exchange.js";
 import { WalletError } from "./errors.js";
 import { readAgent, readProgramAccount, readSubmission, readTask } from "./market.js";
 import { digest, type ExchangeJournal, type PrivateBundle } from "./private-inputs.js";
@@ -23,12 +24,18 @@ export interface Evidence {
 async function verifiedFile(services: MarketServices, file: DeliveryFile, local?: Uint8Array) {
   let missing = false;
   const bytes = local ?? await services.fetchFile(file.sha256, why => {
-    missing = why === "unpublished" || why === "mismatch";
+    missing = why === "unpublished";
   }).catch(unavailable);
   if (!bytes) return missing ? null : unavailable();
   // Only bytes bound to the committed hash can prove the listed size or file kind wrong.
   if (bytes.length > MAX_DELIVERY_FILE_BYTES || digest(bytes) !== file.sha256) return unavailable();
-  return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : null;
+  return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : undefined;
+}
+
+/** A download is addressed by hash. Each name still has to describe the verified bytes correctly. */
+export function verifiedNames(files: readonly DeliveryFile[], hash: string, bytes: Uint8Array): string[] {
+  return files.filter(file => file.sha256 === hash && file.bytes === bytes.length && file.type === deliveryFileType(file.name) &&
+    !deliveryFileProblem(file.name, bytes)).map(file => file.name);
 }
 
 /** What a delivery lacks of the files its job names. */
@@ -40,16 +47,43 @@ export interface RequiredFileCheck {
    * counts it as delivered: a person reads it and decides.
    */
   textAsFile: boolean;
+  display?: Pick<JobResult, "text" | "files">;
 }
 
 /** The heading of a delivery's file list. A list that cannot be read is a mistake in the delivery, not a plain text. */
 const FILE_LIST = "\n---\nFiles with this delivery:\n";
 
-/** One text, for a job that names one file, and that file is a text. Every other kind of file comes in a list. */
-function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
-  const [name] = required;
-  return files.length === 0 && required.length === 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name!) ?? "") &&
-    raw.trim() !== "" && !raw.includes(FILE_LIST) && deliveryFileProblem(name!, Buffer.from(raw)) === null;
+/** Keep the caption byte for byte. Only a successfully parsed trailer owns its separator. */
+export function deliveryParts(raw: string) {
+  const { files } = splitDelivery(raw);
+  if (!files.length) return { text: raw, files };
+  const at = raw.lastIndexOf(FILE_LIST);
+  return { text: raw.slice(0, raw[at - 1] === "\n" ? at - 1 : at), files };
+}
+
+export function requireShownDelivery(display: Pick<JobResult, "text" | "files">,
+  expected: Omit<ShownDelivery, "displayHash">, shown?: ShownDelivery) {
+  const { text, files } = display;
+  if (!shown || shown.jobId !== expected.jobId || shown.entryId !== expected.entryId || shown.claim !== expected.claim ||
+      shown.generation !== expected.generation || shown.round !== expected.round || shown.hash !== expected.hash ||
+      shown.displayHash !== digest(JSON.stringify([text, files.map(f => [f.name, f.type, f.bytes, f.sha256])]))) {
+    throw new WalletError("NOT_ALLOWED", "Open the updated app and read the full delivery and file list in Jobs before paying.");
+  }
+}
+
+/** A description for a missing minimum, never a file name or a fetch target. */
+export const ANY_FILE = "at least one file";
+
+export function missingFiles(files: readonly DeliveryFile[], required: readonly string[]): string[] {
+  if (!required.length && !files.length) return [ANY_FILE];
+  return required.filter(name => !files.some(file => file.name === name));
+}
+
+/** A single public text can stand for one text file or the unnamed file, at the owner's discretion. */
+export function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
+  const [name = "delivery.txt"] = required;
+  return files.length === 0 && required.length <= 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name) ?? "") &&
+    raw.trim() !== "" && !raw.includes(FILE_LIST) && !raw.trimStart().startsWith("agenc.private-output.") && deliveryFileProblem(name, Buffer.from(raw)) === null;
 }
 
 /**
@@ -57,9 +91,11 @@ function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: re
  * bound by its fingerprint: a file it did not list stays missing. So nobody switches a check off by taking a text down.
  */
 export function knownMissingFiles(result: JobResult | null, proofHashHex: string, required: readonly string[]): RequiredFileCheck | null {
-  if (!result?.verified || result.hash !== proofHashHex || result.text === null) return null;
-  const missing = required.filter(name => !result.files.some(file => file.name === name));
-  return missing.length ? { missing, textAsFile: !result.textTruncated && textMayBeFile(result.text, result.files, required) } : null;
+  // Older previews could discard a drawing's file list. Only a literal preview establishes a binary omission.
+  if (!result?.verified || result.hash !== proofHashHex || (result.text === null && !result.literalPreview)) return null;
+  const missing = missingFiles(result.files, required);
+  const textAsFile = result.text !== null && !result.textTruncated && textMayBeFile(result.text, result.files, required);
+  return missing.length ? { missing, textAsFile } : null;
 }
 
 /** The files missing from a delivery, for decisions nobody reads first: one text never stands for a file here. */
@@ -68,23 +104,68 @@ export async function missingPublicFiles(...args: Parameters<typeof checkPublicF
 }
 
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
-export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[],
-  onMiss?: (why: DeliveryMiss) => void, checked?: Map<string, boolean>): Promise<RequiredFileCheck> {
-  const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
-  if (!result || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
+export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[] | undefined,
+  options: { onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean;
+    automatic?: "change" | "reject"; cached?: JobResult | null; contest?: boolean; verified?: (name?: string) => void } = {}): Promise<RequiredFileCheck> {
+  const { onMiss, payment } = options;
+  let absent = false;
+  const result = await services.fetchResult({ proofHashHex, resultData, onMiss: why => {
+    absent = why === "unpublished";
+    onMiss?.(why);
+  } }).catch(unavailable);
+  // Only definite withdrawal permits reusing a verified manifest. Recheck the listed bytes on every decision.
+  const cached = options.cached;
+  if (!result && absent && options.automatic && !payment && required && cached?.verified && cached.hash === proofHashHex) {
+    if (!cached.files.length) return knownMissingFiles(cached, proofHashHex, required) ?? unavailable();
+    return checkListedFiles(services, cached.files, required, false, options);
+  }
+  if (!result?.bytes.length || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
+  options.verified?.();
   let raw: string;
-  try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
-  const { files } = splitDelivery(raw);
-  const textAsFile = textMayBeFile(raw, files, required);
-  const listed = files.filter(file => required.includes(file.name));
+  try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch {
+    // Verified binary bytes cannot carry the public text manifest. Never authorize a payment on that basis.
+    if (options.automatic && required) return { missing: missingFiles([], required), textAsFile: false };
+    if (payment && !required) return { missing: [], textAsFile: false, display: { text: null, files: [] } };
+    return unavailable();
+  }
+  const { text, files } = deliveryParts(raw);
+  const textAsFile = !!required && textMayBeFile(raw, files, required);
+  return checkListedFiles(services, files, required, textAsFile, options, text);
+}
+
+async function checkListedFiles(services: MarketServices, files: DeliveryFile[], required: readonly string[] | undefined,
+  textAsFile: boolean, options: NonNullable<Parameters<typeof checkPublicFiles>[4]>, text?: string): Promise<RequiredFileCheck> {
+  const { checked, payment } = options;
+  // An absent name already blocks payment. No other attachment can supply that name.
+  if ((options.contest || payment && !textAsFile) && required?.length && missingFiles(files, required).length)
+    return { missing: missingFiles(files, required), textAsFile };
+  const listed = !payment && required?.length ? files.filter(file => required.includes(file.name)) : files;
+  if (payment && new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   const missing = await Promise.all(listed.map(async file => {
     // Only background retries supply this map. A throw leaves this attachment inconclusive.
     const key = JSON.stringify([file.name, file.sha256, file.bytes]);
-    const verified = checked?.get(key) ?? !!await verifiedFile(services, file);
-    checked?.set(key, verified);
+    let verified = checked?.get(key);
+    if (verified === undefined) {
+      const bytes = await verifiedFile(services, file);
+      if (options.contest && bytes === null) return unavailable();
+      // A file with an incorrect description can be sent back for repair. It did not receive a definite 404.
+      if (bytes === undefined && options.automatic === "reject") return unavailable();
+      if (bytes && options.verified) for (const name of verifiedNames(files, file.sha256, bytes)) options.verified(name);
+      verified = !!bytes;
+      checked?.set(key, verified);
+    } else if (verified) options.verified?.(file.name);
     return verified ? null : file.name;
   }));
-  return { missing: required.filter(name => !listed.some(file => file.name === name) || missing.includes(name)), textAsFile };
+  // Extra attachments cannot authorize a payout until they also check out. They do not trigger automatic changes.
+  if (payment && missing.some(name => name !== null && (!required || (required.length && !required.includes(name)) ||
+      (!required.length && missing.includes(null))))) return unavailable();
+  const resultFiles = payment ? { display: { text: text ?? null, files } } : {};
+  if (!required) return { missing: [], textAsFile, ...resultFiles };
+  if (!required.length) {
+    // At least one listed file must actually be available and match its description.
+    return { missing: missing.includes(null) ? [] : listed.length ? listed.map(file => file.name) : [ANY_FILE], textAsFile, ...resultFiles };
+  }
+  return { missing: required.filter(name => !listed.some(file => file.name === name) || missing.includes(name)), textAsFile, ...resultFiles };
 }
 
 export function requireOutputFiles(missing: readonly string[], next = "Ask for changes or turn it down.") {
@@ -106,16 +187,18 @@ export async function currentSubmission(chain: Chain, task: Address, worker: Add
 }
 
 export async function verifiedEvidence(current: Awaited<ReturnType<typeof currentSubmission>>, services: MarketServices,
-  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, allowIncomplete = false): Promise<Evidence> {
+  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, mode: "strict" | "owner" | "check" = "strict",
+  verified?: (name?: string) => void): Promise<Evidence> {
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
   if (!result || digest(result.bytes) !== deliveryHash || result.bytes.length > 262144) return unavailable();
   let raw: string;
-  try { raw = new TextDecoder("utf-8", { fatal: true }).decode(result.bytes); } catch { return unavailable(); }
+  try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch { return unavailable(); }
+  verified?.();
   const match = /^agenc\.private-output\.v2:([a-f0-9]{64})$/.exec(raw);
   if (requiresPrivate && !match) return unavailable();
-  let { text, files } = splitDelivery(raw);
+  let { text, files } = deliveryParts(raw);
   if (!match && !files.length && raw.includes(FILE_LIST)) return unavailable();
   const parts = new Map<string, Buffer>();
   if (match) {
@@ -124,14 +207,18 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
     files = bundle.files.map(f => ({ name: f.name, sha256: f.sha256, bytes: f.bytes, type: deliveryFileType(f.name) ?? "" }));
     for (const file of bundle.files) parts.set(file.name, Buffer.from(file.base64, "base64"));
   }
-  if ((!text.trim() && !files.length) || (!allowIncomplete && ((!agreement.allowTextOnly && !files.length) ||
-      agreement.requiredFiles.some(name => !files.some(file => file.name === name)))) ||
+  const required = requiredDeliveryFiles(agreement);
+  const replacement = mode === "owner" && !requiresPrivate && !match && required && textMayBeFile(raw, files, required);
+  if ((!text.trim() && !files.length) || (mode !== "check" && !replacement && required && missingFiles(files, required).length) ||
       new Set(files.map(f => f.name.toLowerCase())).size !== files.length) return unavailable();
   for (const file of files) {
     const bytes = await verifiedFile(services, file, parts.get(file.name));
     if (!bytes) return unavailable();
+    if (verified) for (const name of verifiedNames(files, file.sha256, bytes)) verified(name);
     parts.set(file.name, Buffer.from(bytes));
   }
+  // Keep the exact public bytes, including any leading UTF-8 byte order mark.
+  if (replacement) text = Buffer.from(result.bytes).toString("utf8");
   parts.set("text", Buffer.from(text));
   const manifest = digest(JSON.stringify([binding, digest(text), files.map(f => [f.name, f.bytes, f.sha256]), agreement]));
   return { binding, manifest, text, parts, files };

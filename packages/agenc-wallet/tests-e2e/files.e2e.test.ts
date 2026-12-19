@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { splitDelivery } from "../src/client/delivery-files.js";
 import { PRACTICE_SERVICES } from "../src/sandbox.js";
 import type { MarketServices } from "../src/services.js";
-import { CENT, eventually, startWorld, type World } from "./harness.js";
+import { CENT, eventually, HAIKU, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
 afterEach(async () => {
@@ -207,3 +207,33 @@ describe("an agent that delivers files", () => {
     }, 10_000);
   }, 120_000);
 });
+
+it.each([[], ["report.txt"]].map(requiredFiles => ({ requiredFiles })))(
+  "lets the owner inspect a replacement text for $requiredFiles without granting an agent payment", async ({ requiredFiles }) => {
+    world = await startWorld();
+    const { wallet, sandbox } = world;
+    const agent = await wallet.createAgent("Buyer");
+    await wallet.setPolicy(agent.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+    await wallet.fundAgent(agent.id, { usdCents: 400 });
+    const prefix = "\uFEFF  > 100 USD\n    Last condition.";
+    const listing = await sandbox.addService({ ...HAIKU, name: "Test writer", replyPrefix: prefix });
+    const { job, approval } = await wallet.hire({ agentId: agent.id, listing, request: "A report.",
+      outputs: { requiredFiles, allowTextOnly: false } });
+    if (approval) await wallet.decideApproval(approval.id, true);
+    expect(await sandbox.workOnce()).toBe(1);
+    await wallet.tick();
+    const view = await wallet.getJob(job.id, true);
+    expect(view.result?.text?.startsWith(prefix)).toBe(true);
+    expect((await wallet.jobDelivery(job.id, true)).text).toBe(view.result?.text);
+    expect(view).toMatchObject({ fileChangeAt: view.autoApproveAt! - 16 * 3_600_000 });
+    const quote = (await wallet.reviewRecord(job.id)).quote!;
+    expect(quote).toMatchObject({ textAsFile: true, canPay: true });
+    const chunk = await wallet.readOwnerDeliveryChunk(job.id, "text", 0);
+    expect(chunk).toMatchObject({ binding: { deliveryHash: quote.deliveryHash }, inspected: false, challenge: null });
+    expect(Buffer.from(chunk.base64, "base64").toString()).toBe(view.result?.text);
+    await expect(wallet.readDeliveryChunk(job.id, agent.id, "text", 0)).rejects.toThrow(/verified/);
+    expect((await wallet.reviewRecord(job.id, agent.id)).quote?.canPay).toBe(false);
+    await expect(wallet.approveJob(job.id, undefined, false, agent.id, quote.id)).rejects.toThrow(/owner/);
+    expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+    expect((await confirmPayout(wallet, job.id)).status).toBe("paid");
+  });

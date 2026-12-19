@@ -44,7 +44,7 @@ export interface SellerOfferInput {
 export type ServiceOfferInput = SellerOfferInput;
 
 /** Automatic room-result reads wait out the wallet's RPC pause, including Retry-After. */
-interface WorkWatch { workWatch?: true }
+interface WorkWatch { workWatch?: true; scopedWork?: true }
 
 export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods {
   "work.list": {
@@ -58,7 +58,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
   };
   "work.quote": {
-    params: WorkWatch & { agentId: string; task: string; action: import("./types.js").WorkAction };
+    params: WorkWatch & { agentId: string; task: string; action: import("./types.js").WorkAction; expectedResultHash?: string };
     result: import("./types.js").WorkerQuote;
   };
   "work.pending": { params: WorkWatch; result: import("./types.js").WorkerQuote[] };
@@ -263,7 +263,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     result: { job: JobView };
   };
   "jobs.decideContest": {
-    params: { jobId: string; quoteId: string; approve: boolean };
+    params: { jobId: string; quoteId: string; approve: boolean; shown?: import("./job-exchange.js").ShownDelivery };
     result: { job: JobView };
   };
   "jobs.get": { params: { jobId: string }; result: { job: JobView } };
@@ -285,7 +285,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   };
   /** Accept the delivery and pay the provider. */
   "jobs.approve": {
-    params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string };
+    params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string; shown?: import("./job-exchange.js").ShownDelivery };
     result: { job: JobView };
   };
   "jobs.reviewRecord": { params: { jobId: string; termsOnly?: boolean; before?: string }; result: import("./reviews.js").ReviewRecord };

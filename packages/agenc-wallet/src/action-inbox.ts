@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { JobAction } from "./client/business.js";
 import type { JobRecord } from "./store.js";
-import { jobStatus } from "./views.js";
+import { finalFileMissing, jobStatus } from "./views.js";
 
 export interface SavedAction extends JobAction {
   dismissed?: true;
@@ -51,7 +51,13 @@ export function pendingJobAction(
   const status = jobStatus(job);
   if (status === "delivered" && job.role === "buying") {
     const due = job.terms?.contest?.releaseAt ?? job.reviewDeadlineAt;
-    return action(job, "review", due == null ? null : due * 1000, now);
+    const final = finalFileMissing(job);
+    const row = action(job, "review", due == null ? null : due * 1000, now, final ? job.deliveryPointer?.reviewKey : undefined);
+    if (final) {
+      row.finalMissingFile = true;
+      if (job.requiredFileVerdict?.missing) row.missingFiles = [...job.requiredFileVerdict.missing];
+    }
+    return row;
   }
   if (status === "in_review" && job.turnDown?.disputable) {
     if (
@@ -82,7 +88,7 @@ export function pendingJobAction(
  */
 export function unreadableAction(job: JobRecord, now: number): JobAction | null {
   const last = job.deliveryRead?.checks.at(-1);
-  if (job.role !== "buying" || jobStatus(job) !== "delivered" || job.terms?.contest || last?.state !== "unreadable" ||
+  if (job.role !== "buying" || jobStatus(job) !== "delivered" || job.terms?.contest || last?.state !== "unreadable" || finalFileMissing(job) ||
       !job.deliveryPointer || !job.deliveryRead?.key.startsWith(`${job.deliveryPointer.hash}:`)) return null;
   return action(job, "unreadable", job.reviewDeadlineAt == null ? null : job.reviewDeadlineAt * 1000, now);
 }

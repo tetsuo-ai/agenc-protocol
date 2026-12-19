@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
+import { loadState, recordRoomResult, saveState } from "@tetsuo-ai/agenc-worker";
 import { findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 import { SANDBOX_USD_PER_SOL } from "../src/sandbox.js";
@@ -85,6 +85,7 @@ describe("a work quote's yes after something that moves no lamports", () => {
     execution.resultBytesBase64 = revised.toString("base64");
     execution.resultHashHex = createHash("sha256").update(revised).digest("hex");
     saveState(journal(id), state);
+    recordRoomResult(journal(id), state.openClaim!);
     const [first, repeat] = await Promise.all([watch(), watch()]);
     expect(first.held).toMatchObject({ task, preview: "Revised output", canSubmit: true, canRelease: true });
     expect(repeat.held).toBeNull();

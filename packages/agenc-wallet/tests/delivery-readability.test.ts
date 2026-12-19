@@ -11,7 +11,7 @@ const hash = createHash("sha256").update(bytes).digest("hex");
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
-describe("what one answer says", () => {
+describe("what the worker’s own address says", () => {
   const cases: [string, ReadOutcome, string | null, "readable" | "unreadable" | "unknown"][] = [
     ["content that matches its fingerprint", { kind: "bytes", bytes }, hash, "readable"],
     ["content with no fingerprint to check", { kind: "bytes", bytes }, null, "readable"],
@@ -92,7 +92,7 @@ describe("when to look again", () => {
 
 describe("the gate for turning it down by itself", () => {
   const now = 10 * HOUR;
-  const look = (at: number, state: ReadCheck["state"]): ReadCheck => ({ at, state, reason: "r" });
+  const look = (at: number, state: ReadCheck["state"]): ReadCheck => ({ at, chainAt: at, state, reason: "r" });
   const watchOf = (...checks: ReadCheck[]): ReadWatch => checks.reduce(recordCheck, newWatch("k"));
   const base = (over: Partial<Parameters<typeof autoTurnDownGate>[0]> = {}) => ({
     watch: watchOf(look(now - 70 * MIN, "unreadable"), look(now - 10 * MIN, "unreadable")), enabled: true, windowEndsAt: now + 2 * HOUR, now, marginMs: 2 * MIN, ...over,
@@ -145,13 +145,20 @@ describe("the gate for turning it down by itself", () => {
     expect(broken.checks[0]!.at).toBe(often[0]!.at);
     expect(autoTurnDownGate(base({ watch: broken }))).toMatchObject({ ok: false, why: "the looks are less than 30 minutes apart" });
   });
-  it("measures the gap on the chain's clock too, when the looks have it", () => {
+  it("requires two timed misses of every file still named at the send", () => {
+    const earlier = { ...look(now - 40 * MIN, "unreadable"), missing: ["A.txt", "B.txt"] };
+    const again = (name: string) => ({ ...look(now, "unreadable"), missing: [name] });
+    expect(autoTurnDownGate(base({ watch: watchOf(earlier, again("B.txt")) })).ok).toBe(true);
+    expect(autoTurnDownGate(base({ watch: watchOf(earlier, again("C.txt")) })).ok).toBe(false);
+  });
+  it("measures the gap only on the chain clock", () => {
     const at = (wall: number, chain: number | undefined): ReadCheck => ({ at: now - wall, ...(chain !== undefined && { chainAt: now - chain }), state: "unreadable", reason: "r" });
     // The wallet's clock jumped, the chain's did not.
     expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, 12 * MIN), at(10 * MIN, 10 * MIN)) })).ok).toBe(false);
     expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, 70 * MIN), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
-    // A look without the chain's clock falls back to the wallet's.
-    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, undefined), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
+    expect(autoTurnDownGate(base({ watch: watchOf(at(10 * MIN, 70 * MIN), at(70 * MIN, 10 * MIN)) })).ok).toBe(true);
+    // Missing chain time cannot establish the gap.
+    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, undefined), at(10 * MIN, 10 * MIN)) })).ok).toBe(false);
   });
 });
 

@@ -1,6 +1,6 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
-import { MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownCanOpenFirst } from "./delivery-readability.js";
+import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
@@ -37,6 +37,13 @@ export function amountWords(usdPerSol: number | null): AmountWords {
     add: (lamports) =>
       formatUsd(Math.max(1, Math.ceil((Number(lamports) / 1e9) * usdPerSol * 100 - 1e-6))),
   };
+}
+
+/** The file watch belongs to the current submission, even when two rounds reuse a hash. */
+export function finalFileMissing(job: JobRecord): boolean {
+  const watch = job.deliveryRead;
+  return !!watch && !watch.everReadable && !!job.deliveryPointer && watch.key.startsWith(`${job.deliveryPointer.hash}:`) &&
+    watch.key.includes(":file:") && watch.key.endsWith(`:${job.reviewDeadlineAt}`);
 }
 
 /** The plain status of a purchase, derived from where the journal says it is. */
@@ -120,9 +127,12 @@ function workingTurnDownText(job: JobRecord, now: number, usdPerSol: number | nu
 /** The buyer's side of a turn-down; `what` is "price" or "reward". */
 function buyingTurnDownText(job: JobRecord, now: number, what: "price" | "reward"): string {
   const turnDown = revision9TurnDown(job);
+  const decision = job.deliveryRead?.decision;
+  const turnedDown = decision?.outcome === "turned_down" && job.deliveryRead?.checks.at(-1)?.missing
+    ? `${decision.why} Market turned this down for you.` : "You turned this down.";
   if (turnDown === null) {
     if (justTurnedDown(job)) {
-      return `You turned this down. If ${what === "price" ? "the provider" : "whoever did it"} does not dispute it in time, the ${what} comes back.`;
+      return `${turnedDown} If ${what === "price" ? "the provider" : "whoever did it"} does not dispute it in time, the ${what} comes back.`;
     }
     // A turn-down made before revision 9 keeps its old rule.
     return job.reviewDeadlineAt !== null
@@ -131,7 +141,7 @@ function buyingTurnDownText(job: JobRecord, now: number, what: "price" | "reward
   }
   if (turnDown.rulingUntil === null) {
     return turnDown.disputeOpen
-      ? `You turned this down. The time to dispute it ends ${formatWait(turnDown.disputeUntil * 1000, now)}. If nobody disputes it, the ${what} comes back then.`
+      ? `${turnedDown} The time to dispute it ends ${formatWait(turnDown.disputeUntil * 1000, now)}. If nobody disputes it, the ${what} comes back then.`
       : `You turned this down and nobody disputed it in time. The ${what} is coming back.`;
   }
   return `Your turn-down was disputed. The reviewers' time to rule ends ${formatWait(turnDown.rulingUntil * 1000, now)}. If they rule for you, the ${what} comes back with the bond. If nobody rules, the ${what} comes back.`;
@@ -384,9 +394,12 @@ export function jobView(
   const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && (!job.tokenReward || job.mint === USDC_MINT);
   const requiredFileNotice = status === "changes_requested" ? job.requiredFileChange
     : status === "delivered" ? job.requiredFileWarning?.text : undefined;
-  const waitingForOwner = buying && status === "delivered" && !job.result?.verified &&
+  const finalMissingFile = buying && status === "delivered" && finalFileMissing(job);
+  const waitingForOwner = buying && status === "delivered" && (!job.result?.verified || finalMissingFile) &&
     job.deliveryRead?.decision?.outcome === "needs_owner" && !job.deliveryRead.everReadable &&
     job.deliveryPointer && job.deliveryRead.key.startsWith(`${job.deliveryPointer.hash}:`);
+  const round = Number((job.deliveryPointer?.reviewKey ?? job.deliveryRead?.key)?.split(":")[1]);
+  const lastRound = round >= MAX_REVISION_ROUNDS;
   const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
   return {
     id: job.id,
@@ -410,6 +423,10 @@ export function jobView(
       { publicationVerified: job.publicationVerified === true && !job.postingSend }),
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
+    ...(finalMissingFile && { finalMissingFile: true as const }),
+    ...(finalMissingFile && job.requiredFileVerdict?.missing && { missingFiles: [...job.requiredFileVerdict.missing] }),
+    ...(status === "delivered" && requiredFileNotice && job.requiredFileVerdict?.askAt !== undefined &&
+      { fileChangeAt: job.requiredFileVerdict.askAt * 1000 }),
     // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).
     ...(job.role === "working" && (status === "working" || status === "problem") && job.workSending !== undefined &&
       { sending: job.workSending === "cleanup" ? "release" as const : job.workSending }),
@@ -426,15 +443,19 @@ export function jobView(
     result: job.result === null || (job.role === "buying" && job.outcome === "paid" && !job.finalDeliveryChecked)
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
-    ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash && { deliveryUnread: job.deliveryMiss.why }),
+    ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash &&
+      { deliveryUnread: job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
+        : status === "delivered" && job.deliveryMiss.why === "mismatch" ? "unreachable" : job.deliveryMiss.why }),
     ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
       deliveryRead: {
         state: job.deliveryRead.checks.at(-1)!.state,
         checkedAt: job.deliveryRead.checks.at(-1)!.at,
-        // Only when the turn-down can open before the change request (a short review time asks for changes first).
-        autoTurnDown: automatic && turnDownOpensFirst(job),
+        // A final delivery has no change requests left. A short review can also rule out a turn-down.
+        autoTurnDown: automatic && (lastRound || finalMissingFile
+          ? turnDownFits(job.deliveryRead, (job.reviewDeadlineAt ?? 0) * 1000) : turnDownOpensFirst(job)),
         ...(waitingForOwner && { waitingForOwner: true as const }),
-        ...(automatic && !turnDownOpensFirst(job) && { asksChanges: true as const }),
+        ...(!waitingForOwner && !lastRound && !finalMissingFile && (!automatic || !turnDownOpensFirst(job)) &&
+          { asksChanges: true as const }),
         ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
       },
     }),
@@ -458,7 +479,7 @@ export function jobView(
     canApprove: !job.terms?.contest && buying && status === "delivered" && (!job.tokenReward || job.mint === USDC_MINT),
     // Without a way to deliver the words, asking for changes would send a
     // delivery back with a request the provider can never read.
-    canAskChanges: !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
+    canAskChanges: !lastRound && !finalMissingFile && !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
     canRefund:
       !job.postingSend && buying && (!job.terms?.contest || status === "needs_approval") &&
       (status === "needs_approval" ||

@@ -14,7 +14,8 @@ import { contestStake } from "./contest-retirement.js";
 import { classifyChange, historyUnfinished, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type HistoryReads } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, operationMemo, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
-import { currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, checkPublicFiles, knownMissingFiles, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
+import type { ShownDelivery } from "./client/job-exchange.js";
+import { verifiedNames, deliveryParts, textMayBeFile, requireShownDelivery, currentSubmission, verifiedEvidence, readEvidenceChunk, acknowledgeEvidenceChunk, requireInspection, ANY_FILE, checkPublicFiles, missingFiles, missingPublicFiles, requireOutputFiles } from "./delivery-evidence.js";
 import { reviewerScope, roomImportEvidence, type RequiredFileCheck, type RoomImportScope } from "./delivery-evidence.js";
 import { localExchangeHistory, rememberExchange } from "./exchange-history.js";
 import { JobExchangeSession } from "./job-exchange-session.js";
@@ -23,15 +24,15 @@ import { approvedRecipient } from "./private-inputs.js";
 import { walletRoomWork } from "./room-work.js";
 import { ExchangeJournal, JobExchange, approvedOutputs, approvedRequirement, confirmedParties, stagePrivateInputs, privateRequirementFromSpec, privateOutputPointer, openBuyerOutput, openLegacyBuyerOutput, digest, type Parties, type PrivateBundle } from "./private-inputs.js";
 import type { DeliveryBinding, DeliveryChunkAck, OutputAgreement, PrivateInputPart } from "./client/job-exchange.js";
-import { DEFAULT_OUTPUT_AGREEMENT, OutputAgreementError, checkOutputAgreement, outputAgreementCriterion, outputAgreementFromSpec } from "./client/job-exchange.js";
+import { DEFAULT_OUTPUT_AGREEMENT, OutputAgreementError, checkOutputAgreement, outputAgreementCriterion, outputAgreementFromSpec, requiredDeliveryFiles } from "./client/job-exchange.js";
 import { startProviderHeartbeat, type ServingListing } from "./client/provider-heartbeat.js";
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { buildPrompt, correctChosenWork, decodeTaskDescription, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused } from "@tetsuo-ai/agenc-worker";
-import { prepareOutbox } from "./outbox.js";
-import { ownDelivery } from "./own-delivery.js";
-import { checkWorkFiles, correctionInputs, inspectWorkChunk, workFileSource } from "./work-inspection.js";
+import { buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
+import { draftOutbox, prepareOutbox, pruneOutbox } from "./outbox.js";
+import { deliveryText, ownDelivery } from "./own-delivery.js";
+import { checkWorkFiles, correctionInputs, hasDeliveryFiles, inspectWorkChunk, workFileSource } from "./work-inspection.js";
 import { readJobParties } from "./job-parties.js";
 import { projectInbox } from "./action-inbox.js";
 import type { PortableBusiness, RecoveryView } from "./client/business.js";
@@ -69,7 +70,7 @@ import { findAgentStatsPda, getAgentStatsSize } from "@tetsuo-ai/marketplace-sdk
 import type { SellerOfferInput } from "./client/protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner } from "@solana/kit";
@@ -95,7 +96,7 @@ import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-
 import { deliveryNotice } from "./review-history.js";
 import { MAX_REVISION_ROUNDS, disputeReceiptMatches, type DisputeEvidence, prepareReviewFiles, publishCheckedFiles, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
-import { CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, recordCheck, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
+import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
@@ -114,7 +115,7 @@ function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
   }
   return undefined;
 }
-import { deliveryFileType, deliveryFileProblem, splitDelivery, type DeliveryFile } from "./client/delivery-files.js";
+import { deliveryFileType, deliveryFileProblem, type DeliveryFile } from "./client/delivery-files.js";
 import { exactAmount, formatMoney } from "./client/format.js";
 import { USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
@@ -238,6 +239,7 @@ import {
   normalizeJobSpecText,
   tidyText,
   type CatalogRow,
+  decodeResultPointer,
   deliveryMissError,
   type DeliveryMiss,
   type MarketServices,
@@ -298,6 +300,7 @@ const WORK_JOB_EXPIRED = "This job expired. Open Jobs to see the actions availab
 const WORK_JOB_RELEASED = "This job was given back.";
 const WORK_JOB_UNAVAILABLE = "This job is no longer available for that action.";
 const WORK_JOB_REASSIGNED = "This job is no longer assigned to this worker.";
+const CHECK_SELLER_CREDIT = "The owner can check and collect credits in Market. On Home, choose Check USDC credits.";
 
 /**
  * The claim clock in a timer or in a pass nobody awaits, where a throw would end the whole wallet. One that cannot be
@@ -397,7 +400,7 @@ const MAX_RESULT_TEXT = 20_000;
  * mark, XML declaration, comments and doctype, the document opens with <svg>.
  */
 function isDrawing(text: string): boolean {
-  let rest = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).slice(0, 4096).trimStart();
+  let rest = text.trimStart();
   for (let step = 0; step < 6; step += 1) {
     const close = rest.startsWith("<?") ? "?>" : rest.startsWith("<!--") ? "-->" : /^<!doctype/i.test(rest) ? ">" : null;
     if (close === null) break;
@@ -405,7 +408,12 @@ function isDrawing(text: string): boolean {
     if (end === -1) return false;
     rest = rest.slice(end + close.length).trimStart();
   }
-  return /^<svg[\s>]/i.test(rest);
+  if (!/^<svg[\s/>]/i.test(rest)) return false;
+  // A Markdown report can start with an inline drawing. Require the drawing to fill the caption.
+  const svg = rest.trimEnd();
+  const open = svg.indexOf(">");
+  return open > 0 && (svg[open - 1] === "/" ? open === svg.length - 1 :
+    svg.toLowerCase().indexOf("</svg>") === svg.length - 6 && svg.length > 6);
 }
 
 /** Balances shown by an overview are kept this long; a wallet event or a fresh read drops them sooner. */
@@ -496,16 +504,6 @@ const OFFER_CHECK_FAST_WINDOW_MS = 2 * 60_000;
 const OFFER_CHECK_FAST_MS = 5_000;
 /** A failing step is not tried again once the review end and this much time have passed (by the chain's clock). */
 const FAILED_STEP_GRACE_MS = 10 * 60_000;
-/**
- * Time an automatic "Ask for changes" needs before the review deadline. A buyer decision carries the newest
- * confirmed blockhash with its whole life (`reviewBlockhash`: 150 blocks, about 30 s measured on mainnet in December
- * 2026, up to about 60 s when blocks come slower), after the signer reads the task and the submission again through a
- * connection that allows 2 calls a second. Its clock guard (`sendChangesRequest`) refuses a landing after the
- * deadline, and that still spends the fee and leaves the job saying the wallet is checking its change request. So
- * the margin holds the hash's whole life and its confirmation, as the worker's release margin does
- * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
- */
-const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
 
 /** A balance or allowance check that can recover before the review deadline. */
 class ReviewFundingShortfall extends WalletError {}
@@ -546,6 +544,9 @@ const UNREAD_CHANGE_BEFORE_SECS = CHANGE_REQUEST_WITHIN_MS / 1000;
  * third, so a computer that is off up to 16 hours a day still gets its chance to ask within a one-day review.
  */
 const TEXT_AS_FILE_ASK_SECS = 3 * 60 * 60;
+function textAsFileAskAt(deadline: number, windowSecs: number) {
+  return deadline - Math.max(TEXT_AS_FILE_ASK_SECS, Math.ceil(windowSecs * 2 / 3));
+}
 const TOO_LATE_TO_ASK = "There is too little time left to safely ask for changes. Review it in Market now.";
 /**
  * How often a send for an unreadable delivery that did not go (the money, the costs or the note host not there just
@@ -558,6 +559,11 @@ const UNREAD_CHANGE_RETRY_MS = 10 * 60_000;
  * time than that is left. In the last minutes a send that did not go is tried on every pass.
  */
 const UNREAD_SETTLE_SECS = 10 * 60;
+
+// Let a worker's HTTPS download finish (up to 30 s) before the ordinary three-second file check expires.
+function fileCheckTimeout(data: Uint8Array) {
+  return decodeResultPointer(data).startsWith("https://") ? 33_000 : undefined;
+}
 const UNREAD_LAST_TRIES_SECS = 15 * 60;
 /**
  * 0.1.31: how long before the change-request window opens (and after the review time ends) the looks for a delivery
@@ -589,17 +595,31 @@ interface AutomaticTurnDown {
   abandon: AbortSignal;
   onLimit: () => void;
 }
-/** The public note an automatic "Ask for changes" sends the provider for a delivery that cannot be read, and what the person is told. */
-const UNREAD_CHANGE_WORDS = Object.freeze({
+/** Only a change request can ask the worker to upload again. */
+const UNREAD_WORDS = Object.freeze({
   unpublished: {
+    turnDown: AUTO_TURN_DOWN_NOTE,
     note: "Nothing was uploaded for this delivery, only its fingerprint. Upload it to be paid.",
     notice: "Asked for changes by itself: nothing was uploaded for this delivery, only its fingerprint, and it was about to be paid.",
   },
   mismatch: {
+    turnDown: "What was uploaded for this delivery is not what its fingerprint records.",
     note: "What was uploaded for this delivery is not what its fingerprint records. Upload it again to be paid.",
     notice: "Asked for changes by itself: what was uploaded for this delivery is not what was recorded, and it was about to be paid.",
   },
+  unreachable: {
+    turnDown: "The delivery could not be opened at your address, and Market has no copy of it.",
+    note: "The delivery could not be opened at your address. Upload it to be paid.",
+    notice: "Asked for changes. The worker's address could not be opened and the delivery was missing from Market.",
+  },
 });
+/** Reads of the same bytes in another claim or round cannot decide this review. */
+function deliveryReviewKey(hash: string, round: number, generation: string | undefined, deadlineSecs: number, file = false) {
+  return `${hash}:${round}:${file ? "file:" : ""}${generation}:${deadlineSecs}`;
+}
+function missingFileNote(names: string): string {
+  return names === ANY_FILE ? "This job asks for a file. The delivery has none." : `Missing required file: ${names}.`;
+}
 const requiredFileDeadline = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
 });
@@ -1077,9 +1097,11 @@ export class AgencWallet {
   /** Jobs whose review decision is being sent now: until it ends, one without a receipt is not known to be unsent. */
   readonly #reviewSending = new Set<string>();
   readonly #workQuotes = new Map<string, WorkQuoteEntry>();
+  // Verified settlement, not a balance. Only a fresh ledger read can say how much is still owed.
+  readonly #deferredSellerPayments = new Map<string, bigint>();
   readonly #workDisplays = new WorkDisplays();
   readonly #closedWorkQuotes = new Map<string, string>();
-  readonly #watchedResults = new Map<string, { task: string; claimedAt: string; hashes: Set<string> }>();
+  readonly #watchedResults = new Map<string, { task: string; claimId: string; hashes: Set<string> }>();
   #workQuoteCheck: Promise<void> | null = null;
   /**
    * A chosen step whose signed attempt did not go through, by agent and job (0.1.23): the next quote for the same
@@ -1214,6 +1236,7 @@ export class AgencWallet {
         ? watchPaidClaims(config.dataDir, Object.keys(store.state.agents), config.parentExecutions, store.state.businessRecovery?.requiresConsent) : undefined;
       const wallet = new AgencWallet(config, vault, store, () => { unwatch?.(); releaseLock(); }, unwatch);
       for (const agent of Object.values(store.state.agents)) {
+        wallet.#earn.cleanOutbox(agent.id, true);
         wallet.#backgroundWork(wallet.#resumeEarning(agent.id));
       }
       return wallet;
@@ -5462,8 +5485,23 @@ export class AgencWallet {
         hash: seen.submission.proofHashHex,
         dataBase64: Buffer.from(seen.submission.resultData).toString("base64"),
       };
-      if (job.deliveryPointer?.hash !== pointer.hash || job.deliveryPointer?.dataBase64 !== pointer.dataBase64) {
-        this.#patchJob(job.id, (entry) => { entry.deliveryPointer = pointer; entry.result = null; });
+      const reviewKey = deliveryReviewKey(pointer.hash, seen.submission.submissionCount,
+        seen.claimGeneration ?? this.#jobRecord(job.id).parties?.claimGeneration, seen.submission.reviewDeadlineAt);
+      const changed = job.deliveryPointer?.hash !== pointer.hash || job.deliveryPointer.dataBase64 !== pointer.dataBase64;
+      // 0.1.36 keyed a successful probe by hash and round. Use the job's saved claim and deadline
+      // when available. Carry only the positive body read, never old misses or proof of attachments.
+      if (!job.deliveryPointer?.reviewKey && job.deliveryRead?.everReadable &&
+          job.deliveryRead.key === `${pointer.hash}:${seen.submission.submissionCount}` &&
+          (!job.parties?.workerRegistration || job.parties.workerRegistration === provider) &&
+          (!job.parties?.claimGeneration || !seen.claimGeneration || job.parties.claimGeneration === seen.claimGeneration) &&
+          (job.reviewDeadlineAt == null || job.reviewDeadlineAt === seen.submission.reviewDeadlineAt)) {
+        this.#publicRead(job, reviewKey)();
+      }
+      if (changed || job.deliveryPointer?.reviewKey !== reviewKey) {
+        this.#patchJob(job.id, entry => {
+          entry.deliveryPointer = { ...pointer, reviewKey };
+          if (changed) entry.result = null;
+        });
       }
       if (seen.status === "completed" && seen.submission.status === SubmissionStatus.Accepted) {
         this.#patchJob(job.id, (entry) => { entry.finalDeliveryChecked = true; });
@@ -5483,10 +5521,10 @@ export class AgencWallet {
     // A failed evidence check must not fall through to either automatic decision about an unread delivery.
     const protectUnread = protectFiles && !observed && fileStep !== "unavailable";
     const turnDownStep = protectUnread
-      ? await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock) : "kept";
+      ? await this.#watchDeliveryReadable(this.#jobRecord(job.id), provider, seen, tracking?.clock, fileStep === "final") : "kept";
     if (turnDownStep === "sent") return;
     // 0.1.31: a turn-down that could not be weighed at this pass comes first at the next one, not a change request now.
-    if (protectUnread && turnDownStep !== "needs_owner" &&
+    if (protectUnread && fileStep !== "final" && turnDownStep !== "needs_owner" &&
         await this.#protectUnreadDelivery(this.#jobRecord(job.id), provider, seen, tracking?.clock, turnDownStep === "deferred")) return;
 
     if (seen.status === "completed") {
@@ -5699,8 +5737,33 @@ export class AgencWallet {
     return true;
   }
 
+  /** A direct read can precede the tracking pass or finish after a new submission. Keep it under its own key. */
+  #publicRead(job: JobRecord, key = job.deliveryPointer?.reviewKey) {
+    return (name?: string) => {
+      if (!key || this.#closed || job.role !== "buying" || job.terms?.contest) return;
+      const verified = this.#store.state.jobs[job.id]?.verifiedReads?.[key];
+      if (verified && (!name || verified.includes(name))) return;
+      this.#patchJob(job.id, entry => {
+        const files = (entry.verifiedReads ??= {})[key] ??= [];
+        if (name) files.push(name);
+      }, false);
+    };
+  }
+
+  #verifiedFiles(job: JobRecord) {
+    const key = job.deliveryPointer?.reviewKey;
+    return key ? this.#store.state.jobs[job.id]?.verifiedReads?.[key] : undefined;
+  }
+
+  /** A later miss cannot erase a verified read. This evidence never authorizes payment. */
+  #stillMissing(job: JobRecord, required: readonly string[], missing: string[]): string[] {
+    const verified = this.#verifiedFiles(job);
+    if (!verified?.length) return missing;
+    return required.length ? missing.filter(name => !verified.includes(name)) : [];
+  }
+
   async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: NonNullable<Awaited<ReturnType<typeof inspectJob>>>,
-    background: boolean, clock?: () => Promise<TrackingClock>): Promise<"sent" | "unavailable" | void> {
+    background: boolean, clock?: () => Promise<TrackingClock>): Promise<"sent" | "unavailable" | "final" | void> {
     if (background && this.#recordAutomaticChanges(job)) {
       this.#finishFileCheck(job.id);
       return "sent";
@@ -5712,8 +5775,8 @@ export class AgencWallet {
       return;
     }
     const privateInputs = privateRequirementFromSpec(job.jobSpec);
-    const publicFiles = !privateInputs ? publishedOutputs(job.jobSpec)?.requiredFiles : undefined;
-    if (!privateInputs && !publicFiles?.length) return;
+    const publicFiles = !privateInputs ? requiredDeliveryFiles(publishedOutputs(job.jobSpec)) : undefined;
+    if (!privateInputs && !publicFiles) return;
     const task = job.task as Address;
     const deadline = submission.reviewDeadlineAt;
     const key = [task, provider, submission.address, seen.claimGeneration ?? job.parties?.claimGeneration,
@@ -5752,18 +5815,22 @@ export class AgencWallet {
       const deadlinePassed = (clock ? (await clock()).seconds : await this.#chain.clusterTime()) >= deadline;
       const when = deadlinePassed ? "The recorded review deadline has passed. Payment may be collected."
         : `Payment may be collected from ${requiredFileDeadline.format(deadline * 1000)}.`;
-      const problem = absent ? `Missing required file: ${absent.join(", ")}.` : "The required files could not be verified.";
+      const problem = absent ? missingFileNote(absent.join(", ")) : "The required files could not be verified.";
       this.#requiredFileWarning(job, [provider, submission.proofHashHex, submission.submissionCount, deadline, deadlinePassed, absent, reason],
         `${problem} ${reason} ${when}`);
     };
     if (saved) {
-      // The deadline notice can change without another file or review quote read.
-      if (saved.reason) await warn(saved.reason, saved.missing);
+      // A person may have read one of several files since the last background check.
+      const absent = publicFiles && saved.missing ? this.#stillMissing(job, publicFiles, saved.missing) : saved.missing;
+      if (absent?.length && absent.length !== saved.missing?.length)
+        this.#patchJob(job.id, entry => { entry.requiredFileVerdict = { ...saved, missing: absent }; }, false);
+      if (saved.reason && absent?.length !== 0) await warn(saved.reason, absent);
       this.#finishFileCheck(job.id);
+      if (publicFiles && saved.missing?.length && submission.submissionCount >= MAX_REVISION_ROUNDS) return "final";
       return;
     }
-    const required = publicFiles ?? (await this.#reviewOutputAgreement(job, privateInputs))?.requiredFiles;
-    if (!required?.length) {
+    const required = publicFiles ?? requiredDeliveryFiles(await this.#reviewOutputAgreement(job, privateInputs));
+    if (!required) {
       this.#patchJob(job.id, entry => { entry.requiredFileVerdict = { key, missing: [] }; }, false);
       this.#finishFileCheck(job.id);
       return;
@@ -5784,23 +5851,26 @@ export class AgencWallet {
     if (privateInputs && !privateQuote) return retry(quoteError ?? new Error("The review quote is unavailable."));
     const read = asking ? null : privateQuote
       ? await reviewRead(this.#missingReviewFiles(job, provider, privateQuote))
-      : await reviewRead(checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required,
-          why => { deliveryMissing = why === "unpublished" || why === "mismatch"; }, check?.files));
+      : await reviewRead(checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required, {
+          automatic: submission.submissionCount >= MAX_REVISION_ROUNDS ? "reject" : "change",
+          cached: job.result, checked: check?.files, verified: this.#publicRead(job),
+          onMiss: why => { deliveryMissing = why === "unpublished"; },
+        }), fileCheckTimeout(submission.resultData));
     // What this delivery lacked when its text was read. The text is bound by its fingerprint, so that stays true, and a
     // provider who takes the text down later switches nothing off.
-    const known = asking ? { missing: waiting!.missing, textAsFile: true }
-      : !read && deliveryMissing ? knownMissingFiles(job.result, submission.proofHashHex, required) : null;
+    const known = asking ? { missing: waiting!.missing, textAsFile: true } : null;
     const found = read ?? known;
     // A definite miss for the whole delivery still gets the ordinary readability checks.
     if (!found) {
-      if (!deliveryMissing) return retry();
+      if (!deliveryMissing || job.result?.verified && job.result.hash === submission.proofHashHex) return retry();
       const reason = "Review the delivery in Market.";
       await warn(reason, null);
       this.#patchJob(job.id, entry => { entry.requiredFileVerdict = { key, missing: null, reason }; }, false);
       this.#finishFileCheck(job.id);
       return;
     }
-    const { missing, textAsFile } = found;
+    const { textAsFile } = found;
+    const missing = privateInputs ? found.missing : this.#stillMissing(job, required, found.missing);
     const finish = async (reason?: string, askAt?: number) => {
       if (reason) await warn(reason, missing);
       else this.#requiredFileWarning(job, null, null);
@@ -5817,13 +5887,16 @@ export class AgencWallet {
     // A third delivery takes no change request (MAX_REVISION_ROUNDS), and with no note host none can be sent: say so
     // without a quote. A quote gives the same answer at every pass and check until the review ends, at several reads each
     // (0.1.30 read one such job's task, claim and validation terms every 10 s).
-    if (submission.submissionCount >= MAX_REVISION_ROUNDS || !this.#services.postChangeRequest)
-      return finish(`The wallet cannot ask for changes on this delivery. ${textAsFile ? "Its text may be that file. Read" : "Review"} it in Market.`);
+    if (submission.submissionCount >= MAX_REVISION_ROUNDS || !this.#services.postChangeRequest) {
+      await finish(`The wallet cannot ask for changes on this delivery. ${textAsFile ? "Its text may be that file. Read" : "Review"} it in Market.`);
+      if (submission.submissionCount >= MAX_REVISION_ROUNDS) return "final";
+      return;
+    }
     // The person may take one text for the one text file the job names. They decide first, and the wallet asks later.
     if (textAsFile) {
       const left = await remaining();
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return finish(TOO_LATE_TO_ASK);
-      const askAt = waiting?.askAt ?? deadline - Math.max(TEXT_AS_FILE_ASK_SECS, Math.ceil(this.#reviewWindowSecs(job) * 2 / 3));
+      const askAt = waiting?.askAt ?? textAsFileAskAt(deadline, this.#reviewWindowSecs(job));
       if (deadline - left < askAt)
         return finish("The text of the delivery may be that file. Read it in Market, then pay or ask for changes. " +
           `Without an answer, the wallet asks for changes from ${requiredFileDeadline.format(askAt * 1000)}.`, askAt);
@@ -5841,8 +5914,9 @@ export class AgencWallet {
         prior.intendedDelivery?.submissionCount === quote.submissionCount && prior.intendedDelivery.deliveryHash === quote.deliveryHash)
       return finish("The wallet is checking its change request. Review it in Market.");
     const names = missing.join(", ");
-    const note = `Missing required file: ${names}.`;
-    const notice = `Asked for changes: ${names} ${missing.length === 1 ? "is" : "are"} missing.`;
+    const note = missingFileNote(names);
+    const notice = names === ANY_FILE ? "Asked for changes. This job asks for a file. The delivery has none."
+      : `Asked for changes: ${names} ${missing.length === 1 ? "is" : "are"} missing.`;
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const landing = landingWindow();
     let readFailed = false;
@@ -5854,12 +5928,12 @@ export class AgencWallet {
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
       const current = await reviewRead(known ? this.#quotedSubmission(job, provider, quote).then(() => known)
-        : this.#missingReviewFiles(job, provider, quote));
+        : this.#missingReviewFiles(job, provider, quote, undefined, "change"), fileCheckTimeout(submission.resultData));
       if (!current) {
         readFailed = true;
         throw new WalletError("NOT_AVAILABLE", "The required files could not be verified.", { retryable: true });
       }
-      if (this.#fileChecksPaused(deadline) || JSON.stringify(current.missing) !== JSON.stringify(missing)) {
+      if (this.#fileChecksPaused(deadline) || JSON.stringify(this.#stillMissing(job, required, current.missing)) !== JSON.stringify(missing)) {
         readFailed = true;
         throw new WalletError("NOT_ALLOWED", "The required files changed. Check the delivery again.");
       }
@@ -5925,47 +5999,86 @@ export class AgencWallet {
    * minutes, an hour, then every hour) until it can or the job is settled, and, with the setting on, turn it down
    * by itself near the end of its review time (`autoTurnDownGate`). The turn-down is the Market card's own: the same
    * send, with a note of its own. It runs here, in the wallet's tracking pass, so it works with the window closed.
-   * Returns `sent` when it turned the delivery down, and `deferred` when its quote read gave up: it is weighed again at
+   * Returns `sent` when it turned the delivery down, and `deferred` when its clock or quote read gave up: it is weighed again at
    * the next pass, and no change is asked meanwhile (0.1.31).
    */
-  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>, passClock?: () => Promise<TrackingClock>): Promise<TurnDownStep> {
+  async #watchDeliveryReadable(job: JobRecord, provider: Address | null, seen: Awaited<ReturnType<typeof inspectJob>>, passClock?: () => Promise<TrackingClock>, finalFile = false): Promise<TurnDownStep> {
     this.#turnDownDeferred.delete(job.id);
     const submission = seen?.submission;
     const probe = this.#services.probeDelivery;
     if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
-        submission?.status !== SubmissionStatus.Submitted || !probe || privateRequirementFromSpec(job.jobSpec) ||
+        submission?.status !== SubmissionStatus.Submitted || (!probe && !finalFile) || privateRequirementFromSpec(job.jobSpec) ||
         job.deliveryPointer?.hash !== submission.proofHashHex) return "kept";
-    const key = `${submission.proofHashHex}:${submission.submissionCount}`;
+    // A readable note is not a readable file. Never reuse an earlier text-only watch or a prior claim's checks.
+    const key = deliveryReviewKey(submission.proofHashHex, submission.submissionCount,
+      seen.claimGeneration ?? job.parties?.claimGeneration, submission.reviewDeadlineAt, finalFile);
+    const deadlineMs = submission.reviewDeadlineAt * 1000;
+    const required = finalFile ? requiredDeliveryFiles(publishedOutputs(job.jobSpec)) : undefined;
     let watch = job.deliveryRead?.key === key ? job.deliveryRead : newWatch(key);
+    const lastRound = submission.submissionCount >= MAX_REVISION_ROUNDS;
     const save = (next: ReadWatch) => {
+      next.nextAt = nextReviewLook(next, deadlineMs, lastRound, REQUIRED_FILE_LANDING_MARGIN_SECS * 1000);
       watch = next;
       // The watch is bookkeeping: a look that finds nothing new tells nobody (the caller announces a change).
-      this.#patchJob(job.id, entry => { entry.deliveryRead = next; }, false);
+      this.#patchJob(job.id, entry => {
+        entry.deliveryRead = next;
+        if (finalFile && next.everReadable && entry.requiredFileVerdict) {
+          entry.requiredFileVerdict = { key: entry.requiredFileVerdict.key, missing: [] };
+          delete entry.requiredFileWarning;
+        }
+      }, false);
     };
-    // Only the first look and gate can use the estimated chain time.
-    // The look right before a send and the gate after it read the chain again.
+    // A pass may estimate when to wake. Only the chain can time a miss that counts against the worker.
     const sampled = async (): Promise<number> => passClock ? (await passClock()).seconds : this.#chain.clusterTime();
-    const look = async (shared = false): Promise<ReadCheck> => {
-      const at = this.#now();
-      const chainAt = await (shared ? sampled() : this.#chain.clusterTime({ fresh: true })).then(seconds => seconds * 1000, () => undefined);
-      const stamp = { at, ...(chainAt !== undefined && { chainAt }) };
-      // A delivery this wallet already read and checked needs no second look.
-      if (job.result?.verified && job.result.hash === submission.proofHashHex) return { ...stamp, state: "readable", reason: "the delivery was read" };
-      const answer = await probe.call(this.#services, { proofHashHex: submission.proofHashHex, resultData: submission.resultData })
-        .catch(() => ({ state: "unknown" as const, reason: "the look failed" }));
-      // Readable now: the next pass reads it, whatever wait its looks were in (0.1.31).
-      if (answer.state === "readable") this.#deliveryLooks.note(this.#lookKey(job.id, job.deliveryPointer!), "found", this.#now());
-      return { ...stamp, ...answer };
+    const alreadyRead = () => {
+      const current = this.#jobRecord(job.id);
+      if (required) return !this.#stillMissing(job, required, required.length ? [...required] : [ANY_FILE]).length;
+      return current.result?.verified && current.result.hash === submission.proofHashHex ||
+        this.#verifiedFiles(job) !== undefined;
     };
-    const deadlineMs = submission.reviewDeadlineAt * 1000;
-    // A pass can start a few ms before the look time (the look time is a little after the last pass start): 5 s of slack.
-    if (this.#now() >= watch.nextAt - 5_000) {
-      const check = await look(true);
-      const before = watch.checks.at(-1)?.state;
+    const inspect = async (): Promise<Pick<ReadCheck, "state" | "reason" | "missing" | "workerIssue">> => {
+      if (finalFile) {
+        if (!required) return { state: "unknown", reason: "the file requirements are unavailable" };
+        const result = await reviewRead(checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData,
+          required, { automatic: "reject", cached: job.result, verified: this.#publicRead(job) }), fileCheckTimeout(submission.resultData));
+        if (!result) return { state: "unknown", reason: "the file check failed" };
+        const missing = this.#stillMissing(job, required, result.missing);
+        return missing.length ? { state: "unreadable", missing, reason: missingFileNote(missing.join(", ")) }
+          : { state: "readable", reason: "the required files were verified" };
+      }
+      const answer = await probe!.call(this.#services, { proofHashHex: submission.proofHashHex, resultData: submission.resultData })
+        .catch(() => ({ state: "unknown" as const, reason: "the look failed" }));
+      if (answer.state === "readable") this.#deliveryLooks.note(this.#lookKey(job.id, job.deliveryPointer!), "found", this.#now());
+      return answer;
+    };
+    const now = await sampled().then(seconds => seconds * 1000, () => undefined);
+    // A clock failure says nothing about the delivery. Keep timed misses and retry on the next pass.
+    const retryClock = (): TurnDownStep => {
+      save({ ...watch, nextAt: 0 });
+      this.#turnDownDeferred.set(job.id, this.#now() + DEFERRED_WAKE_MS);
+      return "deferred";
+    };
+    const look = async (beforeSendAt?: number): Promise<ReadCheck | undefined> => {
+      const answer = alreadyRead() ? null : await inspect();
+      const at = this.#now();
+      if (!answer || alreadyRead() || answer.state === "readable")
+        return { at, ...(now !== undefined && { chainAt: now }), state: "readable", reason: "the delivery was verified" };
+      if (now === undefined) return;
+      // Time the first answer after it arrives. At the send, the file read itself must be the last step.
+      // Reuse a clock read in this pass at this instant, never a clock advanced by local elapsed time.
+      const sample = passClock && this.#lastChainClock?.readAt === at ? this.#lastChainClock : undefined;
+      const chainAt = beforeSendAt ?? (sample ? sample.seconds * 1000 :
+        await this.#readTrackingClock(true).then(clock => clock.seconds * 1000, () => undefined));
+      if (alreadyRead()) return { at, chainAt: chainAt ?? now, state: "readable", reason: "the delivery was verified" };
+      if (chainAt === undefined) return;
+      return { at, chainAt, ...answer };
+    };
+    if (now === undefined || now >= watch.nextAt || (!watch.everReadable && alreadyRead())) {
+      const check = await look();
+      if (!check) return retryClock();
       let next = recordCheck(watch, check);
-      // A delivery that can be read again is warned about afresh if it stops being readable.
       if (check.state === "readable") { const { warnedAt: _warned, ...rest } = next; next = rest; }
-      const warn = check.state === "unreadable" && next.warnedAt === undefined;
+      const warn = !finalFile && check.state === "unreadable" && next.warnedAt === undefined;
       if (warn) next = { ...next, warnedAt: check.at };
       save(next);
       this.#log(`job ${job.id} delivery read check ${next.checks.length}: ${check.state} (${check.reason})`);
@@ -5987,6 +6100,9 @@ export class AgencWallet {
     if (watch.decision?.outcome === "needs_owner" && !watch.everReadable) return "needs_owner";
     const last = watch.checks.at(-1);
     if (last?.state !== "unreadable" || watch.everReadable) return "kept";
+    // Keep the promised change request first on a short review, even if a pass missed the ten-minute look.
+    const arrival = watch.checks[0]?.chainAt;
+    if (!lastRound && arrival !== undefined && !turnDownCanOpenFirst(arrival, deadlineMs)) return "kept";
     const gateEnabled = () => this.#autoTurnDownOn();
     let chainNow = 0;
     const gateAt = async (shared = false) => {
@@ -6000,9 +6116,10 @@ export class AgencWallet {
     }
     // Do not send twice in a row when a send did not go: try again after a while, and on every pass at the very end.
     const tried = watch.triedAt;
-    if (tried !== undefined && this.#now() - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return "kept";
+    if (tried !== undefined && chainNow - tried < UNREAD_CHANGE_RETRY_MS && deadlineMs - chainNow > UNREAD_LAST_TRIES_SECS * 1000) return "kept";
     // One more look right before the send: only a definite no turns it down, and a readable one never is.
     const final = await look();
+    if (!final) return retryClock();
     // The gate below reads the setting again, after the look: turned off while it ran, nothing goes.
     save(recordCheck(watch, final));
     this.#log(`job ${job.id} delivery read check ${watch.checks.length} before turning down: ${final.state} (${final.reason})`);
@@ -6033,32 +6150,37 @@ export class AgencWallet {
       return "kept";
     }
     const quote = read.quote;
-    save({ ...watch, triedAt: this.#now() });
+    save({ ...watch, triedAt: chainNow });
     if (!quote || quote.deliveryHash !== submission.proofHashHex || quote.submissionCount !== submission.submissionCount ||
-        quote.reviewEndsAt !== deadlineMs || !quote.actions.includes("reject")) {
+        quote.reviewEndsAt !== deadlineMs || !quote.actions.includes("reject") ||
+        quote.claimGeneration !== (seen.claimGeneration ?? job.parties?.claimGeneration) || (finalFile && quote.actions.includes("change"))) {
       this.#logReadDecision(job.id, "kept", "the delivery or its review time changed, or it cannot be turned down now");
       return "kept";
     }
+    const note = final.missing ? final.reason : UNREAD_WORDS[final.workerIssue ?? "unpublished"].turnDown;
     this.#log(`job ${job.id} delivery readability: turning it down: ${gate.why}`);
     const landing = landingWindow();
     // Right before the transaction is handed over, after the quote, the payer's queue and the note's upload (a
     // delivery published meanwhile is still seen): the clock first, then the setting, then the delivery. A look that
     // is not a definite no, or a gate that no longer holds, sends nothing.
     const checkBeforeSend = async () => {
-      const left = deadlineMs / 1000 - await this.#chain.clusterTime({ fresh: true });
+      const seconds = await this.#chain.clusterTime({ fresh: true });
+      const left = deadlineMs / 1000 - seconds;
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) throw new WalletError("NOT_ALLOWED", "Too little time remains to turn this down.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
       if (!this.#autoTurnDownOn()) throw new WalletError("NOT_ALLOWED", "Turning down deliveries that cannot be read was turned off.");
-      const again = await look();
+      const again = await look(seconds * 1000);
+      if (!again) throw new WalletError("NOT_ALLOWED", "The chain clock was unavailable.");
       save(recordCheck(watch, again));
       this.#log(`job ${job.id} delivery read check ${watch.checks.length} at the send: ${again.state} (${again.reason})`);
       const stillOk = autoTurnDownGate({ watch, enabled: this.#autoTurnDownOn(), windowEndsAt: deadlineMs,
         now: again.chainAt ?? chainNow, marginMs: REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 });
-      if (!stillOk.ok) throw new WalletError("NOT_ALLOWED", `The delivery may be readable now (${stillOk.why}).`);
+      if (!stillOk.ok || alreadyRead() || JSON.stringify(again.missing) !== JSON.stringify(final.missing))
+        throw new WalletError("NOT_ALLOWED", `The delivery may be readable now (${stillOk.why}).`);
     };
     let overLimit = false;
     try {
-      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note: AUTO_TURN_DOWN_NOTE, attachments: [] },
+      await this.#sendReview(job.id, { quoteId: quote.id, action: "reject", note, attachments: [] },
         { beforeSend: checkBeforeSend, abandon: landing.signal, onLimit: () => { overLimit = true; } });
     } catch (error) {
       this.#log(`job ${job.id} delivery readability: the turn-down was not sent: ${describeError(error)}`);
@@ -6075,8 +6197,8 @@ export class AgencWallet {
       landing.close();
     }
     this.#patchJob(job.id, (entry, state) => {
-      if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "turned_down", why: gate.why };
-      this.#note(state, { kind: "note", text: "This delivery could not be read, so it was turned down by itself before it was paid.", agentId: entry.agentId || null, jobId: job.id });
+      if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "turned_down", why: final.missing ? note : gate.why };
+      this.#note(state, { kind: "note", text: final.missing ? `${note} The wallet turned down the delivery.` : "This delivery could not be read, so it was turned down by itself before it was paid.", agentId: entry.agentId || null, jobId: job.id });
     });
     this.#logReadDecision(job.id, "turned down", gate.why);
     await this.#afterReview(job.id, job.task, "reject");
@@ -6097,12 +6219,14 @@ export class AgencWallet {
         submission?.status !== SubmissionStatus.Submitted || job.result !== null || privateRequirementFromSpec(job.jobSpec)) return false;
     const miss = job.deliveryMiss;
     if (miss?.hash !== submission.proofHashHex || job.deliveryPointer?.hash !== miss.hash ||
-        (miss.why !== "unpublished" && miss.why !== "mismatch")) return false;
+        miss.why !== "unpublished" || this.#verifiedFiles(job) || job.deliveryRead?.everReadable ||
+        job.deliveryRead?.checks.at(-1)?.state === "unknown") return false;
     const deadline = submission.reviewDeadlineAt;
     const remaining = () => this.#chain.clusterTime({ fresh: true }).then(now => deadline - now);
     // The pass's shared clock when there is one: a job outside its last two hours costs no read of its own.
     const sample = clock ? await clock().catch(() => null) : null;
-    const now = sample !== null ? sample.seconds : await this.#chain.clusterTime();
+    const now = sample !== null ? sample.seconds : await this.#chain.clusterTime().catch(() => undefined);
+    if (now === undefined) return false;
     const attempt = `${job.id}:${submission.proofHashHex}:${submission.submissionCount}`;
     const since = this.#unreadSince.get(attempt) ?? now;
     if (!this.#unreadSince.has(attempt)) this.#unreadSince.set(attempt, now);
@@ -6123,14 +6247,12 @@ export class AgencWallet {
     // 0.1.31: the looks the wallet takes by itself can wait (`#deliveryLooks`). Near this window every pass looks
     // (`#decisionNear`); a look older than a minute anyway is taken again here, before anything is published or sent,
     // so a delivery published since is read and not sent back, and a store error is not taken for a missing delivery.
-    let missWhy = miss.why;
     const lookedAt = this.#deliveryLooks.lookedAt(this.#lookKey(job.id, job.deliveryPointer));
     if (lookedAt === undefined || this.#now() < lookedAt || this.#now() - lookedAt > FRESH_LOOK_MS) {
       await this.#refreshDelivery(this.#jobRecord(job.id), { force: true });
       const fresh = this.#jobRecord(job.id);
       if (fresh.result !== null || fresh.deliveryMiss?.hash !== submission.proofHashHex ||
-          (fresh.deliveryMiss.why !== "unpublished" && fresh.deliveryMiss.why !== "mismatch")) return false;
-      missWhy = fresh.deliveryMiss.why;
+          fresh.deliveryMiss.why !== "unpublished") return false;
     }
     this.#unreadChangeTried.set(attempt, this.#now());
     this.#unreadMoments.set(job.id, { ...this.#unreadMomentsOf(job.id, submission.proofHashHex), tried: this.#now() });
@@ -6141,7 +6263,7 @@ export class AgencWallet {
     if (prior?.automaticChange?.attempted && prior.automaticChange.claimGeneration === quote.claimGeneration &&
         prior.intendedDelivery?.submissionCount === quote.submissionCount && prior.intendedDelivery.deliveryHash === quote.deliveryHash)
       return false;
-    const { note, notice } = UNREAD_CHANGE_WORDS[missWhy];
+    const { note, notice } = UNREAD_WORDS[this.#jobRecord(job.id).deliveryMiss?.workerIssue ?? "unpublished"];
     const review = { quoteId: quote.id, action: "change" as const, note, attachments: [] };
     const task = job.task as Address;
     const landing = landingWindow();
@@ -6152,9 +6274,13 @@ export class AgencWallet {
         throw new WalletError("NOT_ALLOWED", "Too little time remains to ask for changes.");
       landing.until(left - REQUIRED_FILE_LANDING_MARGIN_SECS);
       let again: DeliveryMiss | undefined;
-      const found = await this.#loadResult(submission.proofHashHex, submission.resultData, false, why => { again = why; });
-      if (found !== null) this.#noteLook(this.#lookKey(job.id, job.deliveryPointer!), found, undefined);
-      if (found !== null || (again !== "unpublished" && again !== "mismatch"))
+      const found = await this.#services.fetchResult({ proofHashHex: submission.proofHashHex, resultData: submission.resultData,
+        confirmMissing: true, onMiss: why => { again = why; } });
+      if (found !== null) {
+        this.#publicRead(job)();
+        this.#deliveryLooks.note(this.#lookKey(job.id, job.deliveryPointer!), "found", this.#now());
+      }
+      if (found !== null || again !== "unpublished" || this.#verifiedFiles(job))
         throw new WalletError("NOT_ALLOWED", "The delivery may be readable now. Check it again.");
     };
     try {
@@ -6220,7 +6346,7 @@ export class AgencWallet {
     if (this.#fileChecks.has(job.id)) return true;
     if (job.chainStatus !== "pending_validation" || (job.requiredFileVerdict && !this.#asksForFileNow(job))) return false;
     // Inspection failed before the submission could be read. Never queue a file check for an open post.
-    try { return !!(privateRequirementFromSpec(job.jobSpec) || publishedOutputs(job.jobSpec)?.requiredFiles.length); }
+    try { return !!(privateRequirementFromSpec(job.jobSpec) || requiredDeliveryFiles(publishedOutputs(job.jobSpec))); }
     catch { return false; }
   }
 
@@ -6290,7 +6416,10 @@ export class AgencWallet {
       // A late outage can outlast the last scheduled retry. Keep another
       // chance to decide before the landing margin, for this delivery alone.
       const left = end * 1000 - this.#chainNowMs();
-      if (!job.result?.verified && !job.deliveryRead?.everReadable &&
+      // Frequent retries cannot help a final file before two checks can be 30 minutes apart.
+      const first = job.deliveryRead?.checks[0];
+      const retryFile = job.deliveryRead?.key.includes(":file:") && first?.chainAt !== undefined && this.#chainNowMs() - first.chainAt >= AUTO_TURN_DOWN_MIN_GAP_MS;
+      if ((!job.result?.verified || retryFile) && !job.deliveryRead?.everReadable &&
           left <= UNREAD_LAST_TRIES_SECS * 1000 && left > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000) {
         return age >= Math.min(MARKET_JOB_MS, this.#polls.busyTickMs());
       }
@@ -6370,19 +6499,24 @@ export class AgencWallet {
     const [live, clock, claims] = await Promise.all([liveContestEntries(this.#chain, task, historyPage?.checkpoint?.slot), this.#chain.clusterTime(), contestClaims(this.#chain, task)]);
     const previous = job.contestEntries ?? [];
     const archived = await archiveContestEntries(this.#chain, previous, historyPage?.events ?? []);
-    const required = publishedOutputs(job.jobSpec)?.requiredFiles ?? [];
+    const required = requiredDeliveryFiles(publishedOutputs(job.jobSpec));
     const entries = await Promise.all(live.map(async ({ entry: snapshot, data }) => {
-      const { missingRequiredFiles: previousMissing, ...entry } = identifyEntry(snapshot, archived);
+      const { missingRequiredFiles: previousMissing, fileCheckUnavailable: _unavailable, ...entry } = identifyEntry(snapshot, archived);
       const key = `contest:${job.id}:${entry.id}:${entry.hash}`;
-      const checkFiles = required.length > 0 && (!background ||
+      const checkFiles = required !== undefined && (!background ||
         (previousMissing === undefined && !this.#fileChecksPaused() && this.#deliveryLooks.due(key, this.#now())));
+      const verified = new Set(entry.verifiedFiles);
       const [result, missing] = await Promise.all([
-        entry.text !== null || entry.uri !== null || entry.files?.length ? null : this.#loadResult(entry.hash, data),
-        checkFiles ? reviewRead(missingPublicFiles(this.#services, entry.hash, data, required)) : previousMissing ?? null,
+        entry.literalPreview && (entry.text !== null || entry.uri !== null || entry.files?.length) ? null : this.#loadResult(entry.hash, data),
+        checkFiles ? reviewRead(missingPublicFiles(this.#services, entry.hash, data, required, {
+          contest: true, verified: name => { if (name) verified.add(name); },
+        }), fileCheckTimeout(data)) : previousMissing ?? null,
       ]);
       if (checkFiles && (background || missing !== null)) this.#deliveryLooks.note(key, missing === null ? "unreachable" : "found", this.#now());
-      return { ...entry, ...(result && { text: result.text, uri: result.uri, textTruncated: result.textTruncated, files: result.files }),
-        ...(missing !== null && { missingRequiredFiles: missing }) };
+      return { ...entry, ...(result && { literalPreview: true as const, text: result.text, uri: result.uri, textTruncated: result.textTruncated, files: result.files }),
+        ...(verified.size > 0 && { verifiedFiles: [...verified].sort() }),
+        ...(missing !== null && { missingRequiredFiles: missing }),
+        ...(missing === null && required && { fileCheckUnavailable: true as const }) };
     }));
     const history = archived.filter(e => !entries.some(l => l.id === e.id)).map(entry =>
       entry.status === "submitted" ? { ...entry, status: "closed" as const } : entry);
@@ -6416,8 +6550,10 @@ export class AgencWallet {
     if (missingEntries.length) {
       const names = [...new Set(missingEntries.flatMap(entry => entry.missingRequiredFiles!))].sort().join(", ");
       const releaseAt = job.terms!.contest!.releaseAt;
-      const when = releaseOpen ? "Contest shares can now be collected."
-        : `Contest shares can be collected from ${requiredFileDeadline.format(releaseAt * 1000)}.`;
+      const cutoff = requiredFileDeadline.format(releaseAt * 1000);
+      const when = releaseOpen ? "Selection ended. Checking again cannot add a file. Only shares can now be collected. " +
+        "This wallet cannot release an incomplete entry’s share. Contact support with the job and entry IDs."
+        : `Reject incomplete entries before ${cutoff}. Contest shares can be collected from ${cutoff}.`;
       this.#requiredFileWarning(job, [missingEntries.map(entry => [entry.id, entry.missingRequiredFiles]), releaseAt, releaseOpen],
         `Missing required file in ${missingEntries.length === 1 ? "a contest entry" : `${missingEntries.length} contest entries`}: ${names}. The wallet cannot ask for changes on contest entries. ${when} Review the entries in Market.`);
     } else {
@@ -6508,14 +6644,27 @@ export class AgencWallet {
     });
   }
 
-  async #requireContestFiles(job: JobRecord, quote: ContestQuote) {
+  async #requireContestFiles(job: JobRecord, quote: ContestQuote, confirmation?: { shown: ShownDelivery | undefined }) {
     if (quote.action !== "winner" && quote.action !== "release") return;
-    const required = publishedOutputs(job.jobSpec)?.requiredFiles;
-    if (!required?.length) return;
+    const required = requiredDeliveryFiles(publishedOutputs(job.jobSpec));
     const entry = job.contestEntries?.find(entry => entry.id === quote.entryId && entry.hash === quote.proof);
     if (!entry) return contestUnavailable("The entry changed. Refresh the contest.");
-    requireOutputFiles(await missingPublicFiles(this.#services, entry.hash, values.hexToBytes(entry.dataHex), required),
-      quote.action === "winner" ? "Check the files again or reject this entry." : "Check the files again before releasing its share.");
+    const checked = await checkPublicFiles(this.#services, entry.hash, values.hexToBytes(entry.dataHex), required,
+      { payment: true, contest: true }).catch(() => {
+        throw new WalletError("NOT_AVAILABLE", "The entry or its files could not be verified. Retry when the store responds.", { retryable: true });
+      });
+    if (checked.missing.length && quote.action === "release") {
+      throw new WalletError("NOT_ALLOWED", "Selection ended. This entry lacks " + checked.missing.join(", ") +
+        ". Checking again cannot add it. Only shares remain. This wallet cannot release this share. Contact support with the job and entry IDs.");
+    }
+    requireOutputFiles(checked.missing, "Reject this entry before selection ends.");
+    if (confirmation) {
+      const display = checked.display!;
+      if (display.text && isDrawing(display.text)) display.text = null;
+      if (!quote.claim || !quote.submissionCount) return contestUnavailable("Refresh the contest quote.");
+      requireShownDelivery(display, { jobId: job.id, entryId: entry.id, claim: quote.claim,
+        generation: quote.claimGeneration, round: quote.submissionCount, hash: entry.hash }, confirmation.shown);
+    }
   }
 
   #contestExpense(job: JobRecord, quote: ContestQuote, feeOnly = false) {
@@ -6532,7 +6681,7 @@ export class AgencWallet {
     return extra > 0n ? extra : 0n;
   }
 
-  async decideContest(jobId: string, quoteId: string, approve: boolean) {
+  async decideContest(jobId: string, quoteId: string, approve: boolean, shown?: ShownDelivery) {
     const decide = () => this.#lock(`job:${jobId}`, async () => {
       await this.#reconcileContest(this.#ownedJob(jobId, undefined));
       const job = this.#jobRecord(jobId);
@@ -6578,7 +6727,7 @@ export class AgencWallet {
               (this.#contestOverage(job, q) > BigInt(q.overageMicrocents ?? "0"))) {
             throw new WalletError("PRICE_CHANGED", "The payout, allowance or fees changed. Review a new quote.");
           }
-          await abortableTransport(signal, () => this.#requireContestFiles(job, q));
+          await abortableTransport(signal, () => this.#requireContestFiles(job, plan.quote, { shown }));
           const need = BigInt(q.networkFee.lamports) + BigInt(q.recordCost.lamports) + await this.#floor();
           if (await this.#chain.getBalance(payer.address) < need) throw new WalletError("NOT_ENOUGH_MONEY", "The paying balance cannot cover these fees.");
           beforeContestExpiry(q.expiresAt, this.#now);
@@ -6662,13 +6811,18 @@ export class AgencWallet {
   async #refreshDelivery(job: JobRecord, options: { reviewEndsAt?: number | undefined; force?: boolean } = {}): Promise<void> {
     const pointer = job.deliveryPointer;
     if (pointer === undefined) return;
-    if (job.result?.verified && job.result.hash === pointer.hash) return;
+    // A previous wallet could have saved an inline SVG and its file list as a picture with no text.
+    const cached = job.result?.verified && job.result.hash === pointer.hash;
+    if (cached && (job.result?.literalPreview || options.reviewEndsAt === undefined)) return;
     // 0.1.31: a delivery not found at its last look waits for its next one (`#deliveryLooks`), and the job keeps what
     // that look found. Opening the job looks again at once, and so does every pass near a money decision.
     const key = this.#lookKey(job.id, pointer);
     if (!options.force && !this.#deliveryLooks.due(key, this.#now()) && !this.#decisionNear(job, options.reviewEndsAt)) return;
     let miss: DeliveryMiss | undefined;
-    const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"), false, why => { miss = why; });
+    let workerIssue: ReadCheck["workerIssue"];
+    const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"), false,
+      (why, issue) => { miss = why; workerIssue = issue; },
+      requiredDeliveryFiles(publishedOutputs(job.jobSpec)));
     if (privateRequirementFromSpec(job.jobSpec) && result && (!/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(result.text ?? "") || createHash("sha256").update(result.text ?? "").digest("hex") !== pointer.hash)) {
       this.#noteLook(key, null, "mismatch");
       this.#patchJob(job.id, entry => {
@@ -6677,10 +6831,12 @@ export class AgencWallet {
       return;
     }
     this.#noteLook(key, result, miss);
+    if (cached && !result) return; // Keep the earlier copy available offline.
     // Why this delivery could not be read, kept with it so the buyer is told (0.1.23: an outside worker's delivery
     // showed nothing but its fingerprint). A private delivery is read through its exchange, never from here.
-    const unread = result === null && miss !== undefined && !privateRequirementFromSpec(job.jobSpec) ? { hash: pointer.hash, why: miss } : undefined;
-    if (result !== null || job.result !== null || job.deliveryMiss?.hash !== unread?.hash || job.deliveryMiss?.why !== unread?.why) {
+    const unread = result === null && miss !== undefined && !privateRequirementFromSpec(job.jobSpec) ? { hash: pointer.hash, why: miss, ...(workerIssue && { workerIssue }) } : undefined;
+    if (result !== null || job.result !== null || job.deliveryMiss?.hash !== unread?.hash || job.deliveryMiss?.why !== unread?.why ||
+        job.deliveryMiss?.workerIssue !== unread?.workerIssue) {
       this.#patchJob(job.id, (entry) => {
         if (entry.deliveryPointer?.hash !== pointer.hash || entry.deliveryPointer.dataBase64 !== pointer.dataBase64) return;
         entry.result = result;
@@ -6719,7 +6875,8 @@ export class AgencWallet {
     proofHashHex: string,
     resultData: Uint8Array,
     fullText = false,
-    onMiss?: (why: DeliveryMiss) => void,
+    onMiss?: (why: DeliveryMiss, workerIssue?: ReadCheck["workerIssue"]) => void,
+    required?: readonly string[],
   ): Promise<JobRecord["result"]> {
     try {
       const fetched = await this.#services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) });
@@ -6727,15 +6884,12 @@ export class AgencWallet {
         let text: string | null = null;
         let files: DeliveryFile[] = [];
         try {
-          const whole = new TextDecoder("utf-8", { fatal: true }).decode(fetched.bytes);
-          // A drawing is a picture that happens to be written as text. Shown
-          // as words it is a page of code; it is handed on as a file instead.
-          if (!isDrawing(whole)) {
-            // Files that came with it are listed at the end of the text.
-            const parts = splitDelivery(whole);
-            files = parts.files;
-            text = parts.text;
-          }
+          // A leading UTF-8 byte order mark is part of the text the owner checks against its hash.
+          const whole = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fetched.bytes);
+          // A drawing normally opens as a picture. A possible replacement must show its exact source.
+          const parts = deliveryParts(whole);
+          files = parts.files;
+          if (!isDrawing(parts.text) || (required && textMayBeFile(whole, files, required))) text = parts.text;
         } catch {
           text = null;
         }
@@ -6744,7 +6898,7 @@ export class AgencWallet {
         const uri = fetched.uri !== null && /^https:\/\/[^\s]+$/.test(fetched.uri) ? fetched.uri : null;
         const textTruncated = !fullText && text !== null && text.length > MAX_RESULT_TEXT;
         return {
-          text: textTruncated ? text!.slice(0, MAX_RESULT_TEXT) : text,
+          literalPreview: true, text: textTruncated ? text!.slice(0, MAX_RESULT_TEXT) : text,
           textTruncated, uri, hash: proofHashHex, verified: true, files,
         };
       }
@@ -6954,6 +7108,13 @@ export class AgencWallet {
     throw this.#reviewRequired(isOwner);
   }
 
+  #sellerCreditMessage(jobId: string) {
+    const deferred = this.#deferredSellerPayments.get(jobId);
+    return (deferred
+      ? `The buyer paid. This agent's USDC account could not receive ${exactAmount(money(deferred, null, USDC))} at settlement. `
+      : "The wallet could not verify the USDC payout. ") + CHECK_SELLER_CREDIT;
+  }
+
   #earnJobs(agentId: string): JobRecord[] {
     const agent = this.#store.state.agents[agentId];
     // A job keeps its listing only when it came through one of this agent's
@@ -7041,7 +7202,7 @@ export class AgencWallet {
       tidied: true,
       signatures: entry.settlementSignature === null ? {} : { accept: entry.settlementSignature },
       changes: [],
-      error: entry.receiptPending ? "The wallet could not verify the USDC payout. Open this job again to check."
+      error: entry.receiptPending ? this.#sellerCreditMessage(`earn_${agentId}_${entry.task}`)
         : entry.stopped ? stoppedJobSentence(entry.stopped, entry.terms?.contest !== undefined)
         : entry.failure === null ? null : earnFailureSentence(entry.failure),
       ...(entry.sending !== undefined && { workSending: entry.sending }),
@@ -7183,11 +7344,13 @@ export class AgencWallet {
   }
 
   /** The job, refreshed from the chain first when it is still running. */
-  // An owner opening a settled job also gets a single-ledger credit check.
-  // No history scan or timer, and never an automatic paid recovery transaction.
+  // A seller may read its own pending credit on one settled job even while Market is hidden.
+  // Only an owner open retries earnings accounting. Neither read collects a credit.
   async #openedJob(job: JobRecord, isOwner: boolean) {
-    const visible = () => isOwner && this.#polls.marketVisible && !this.#polls.held() && !this.#polls.backingOff();
-    if (!visible() || job.mint !== USDC || !job.task || job.phase !== "done")
+    const seller = job.role === "working" && job.outcome === "problem";
+    const canCheck = () => (isOwner ? this.#polls.marketVisible : seller && !this.#chain.rpcPaused && !this.#chain.savingReserve)
+      && !this.#polls.held() && !this.#polls.backingOff();
+    if (!canCheck() || job.mint !== USDC || !job.task || job.phase !== "done")
       return this.#jobView(job, isOwner);
     const task = job.task;
     const recipient = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
@@ -7196,20 +7359,27 @@ export class AgencWallet {
       creditRead ??= pendingCredit(this.#chain, task as Address, recipient, creator);
     // A hold or inconclusive settlement read at the time of the worker event
     // must not lose the net amount permanently. Retry only on an explicit open.
-    if (job.role === "working" && job.outcome === "problem" && !this.#store.state.workRecords?.[job.id]?.usdcEarned) {
+    if (isOwner && seller && !this.#store.state.workRecords?.[job.id]?.usdcEarned) {
       await this.#creditUsdc(job.agentId, task, job.signatures.accept ?? null, async creator =>
-        visible() && (await readCredit(creator)) === null).catch(() => {});
+        canCheck() && (await readCredit(creator)) === null).catch(() => {});
       if (this.#store.state.workRecords?.[job.id]?.usdcEarned)
         job = this.#earnJobs(job.agentId).find(row => row.id === job.id) ?? job;
     }
     const view = await this.#jobView(job, isOwner);
-    if (!visible()) return view;
+    if (!canCheck()) return view;
     try {
       const creator = job.role === "working" ? this.#store.state.workRecords?.[job.id]?.parties?.creatorWallet : recipient;
       const credit = await readCredit(creator ? address(creator) : undefined);
       if (credit) {
         const rent = credit.rentLamports ? ` Withdrawal also returns ${exactAmount(money(credit.rentLamports,null))} in ledger rent.` : "";
-        view.statusText = `${creditText(credit.amount)} is still owed to this wallet.${rent} Its USDC account could not receive the funds. Collect the credit on Home.`;
+        if (seller) {
+          const paid = this.#deferredSellerPayments.has(job.id) ? "The buyer paid. " : "";
+          const amount = exactAmount(money(credit.amount, null, USDC));
+          view.statusText = `${paid}${amount} is still owed to this wallet.${rent} Its USDC account could not receive the funds. ${CHECK_SELLER_CREDIT}`;
+          view.error = view.statusText;
+        } else {
+          view.statusText = `${creditText(credit.amount)} is still owed to this wallet.${rent} Its USDC account could not receive the funds. Collect the credit on Home.`;
+        }
       }
     } catch {
       view.statusText += " The wallet could not check for a pending USDC credit.";
@@ -7331,7 +7501,7 @@ export class AgencWallet {
       () => this.collectJobOutput(jobId, relay, agentId));
   }
 
-  async #deliveryEvidence(jobId: string, agentId?: string, relay = this.#services.exchangeRelay, allowIncomplete = false) {
+  async #deliveryEvidence(jobId: string, agentId?: string, relay = this.#services.exchangeRelay, mode: "strict" | "owner" | "check" = "strict") {
     const job = this.#ownedJob(jobId, agentId);
     if (!job.task || (agentId !== undefined && job.payer !== "agent")) throw new WalletError("NOT_ALLOWED", "This agent does not pay for the job.");
     const signer = await this.#vault.signer(job.payer === "main" ? MAIN_KEY : this.#agentRecord(job.agentId).keyId);
@@ -7341,7 +7511,9 @@ export class AgencWallet {
     const terms = privateInputs ? approvedOutputs(await this.#stagingJournal(), privateInputs) : publishedOutputs(job.jobSpec);
     const bundle = privateInputs ? await this.#buyerOutput(job, current.binding.deliveryHash, journal, signer, relay, current.binding) : undefined;
     // A legacy job without an agreement stays readable; only payment needs one.
-    const evidence = await verifiedEvidence(current, this.#services, bundle, terms ?? DEFAULT_OUTPUT_AGREEMENT, !!privateInputs, allowIncomplete);
+    const { deliveryHash, round, generation, reviewEndsAt } = current.binding;
+    const evidence = await verifiedEvidence(current, this.#services, bundle, terms ?? DEFAULT_OUTPUT_AGREEMENT, !!privateInputs, mode,
+      privateInputs ? undefined : this.#publicRead(job, deliveryReviewKey(deliveryHash, round, generation, reviewEndsAt / 1000)));
     return { journal, evidence, payer: signer.address, job, privateInputs, terms };
   }
 
@@ -7353,7 +7525,7 @@ export class AgencWallet {
   }
 
   async readOwnerDeliveryChunk(jobId: string, part: string, offset: number) {
-    const { journal, evidence } = await this.#deliveryEvidence(jobId);
+    const { journal, evidence } = await this.#deliveryEvidence(jobId, undefined, this.#services.exchangeRelay, "owner");
     return readEvidenceChunk(journal, null, evidence, part, offset);
   }
 
@@ -7483,9 +7655,11 @@ export class AgencWallet {
       ? Buffer.from(job.deliveryPointer.dataBase64, "base64")
       : new TextEncoder().encode(view.result?.uri ?? "");
     let miss: DeliveryMiss | undefined;
-    const result = await this.#loadResult(hash, pointer, true, why => { miss = why; });
+    const result = await this.#loadResult(hash, pointer, true, why => { miss = why; },
+      job.role === "buying" ? requiredDeliveryFiles(publishedOutputs(job.jobSpec)) : undefined);
     if (job.role === "buying" && job.deliveryPointer?.hash === hash) this.#noteLook(this.#lookKey(job.id, job.deliveryPointer), result, miss);
     if (result === null) throw deliveryMissError(miss);
+    this.#publicRead(job)();
     return result;
   }
 
@@ -7548,6 +7722,17 @@ export class AgencWallet {
     ) {
       throw new WalletError("NOT_ALLOWED", "The file is not what the delivery says it is, so it was not opened.");
     }
+    if (record?.result?.verified && record.result.hash === record.deliveryPointer?.hash) {
+      const remember = this.#publicRead(record);
+      for (const name of verifiedNames(record.result.files, sha256, bytes)) remember(name);
+    }
+    if (record?.contestEntries) this.#patchJob(jobId, current => {
+      for (const entry of current.contestEntries ?? []) {
+        if (entry.status !== "submitted" || !entry.files) continue;
+        const names = verifiedNames(entry.files, sha256, bytes);
+        if (names.length) entry.verifiedFiles = [...new Set([...(entry.verifiedFiles ?? []), ...names])].sort();
+      }
+    }, false);
     return { ...listed, base64: Buffer.from(bytes).toString("base64") };
   }
 
@@ -7589,6 +7774,7 @@ export class AgencWallet {
     ratingQuoteId?: string,
     /** The outside connection approving for the agent, when not the agent's own chat. */
     reviewerConnection?: string,
+    shown?: ShownDelivery,
   ): Promise<JobView> {
     if (this.#ownedJob(jobId, agentId).terms?.contest) return contestUnavailable("Review the contest payout quote in Jobs.");
     const initial = this.#ownedJob(jobId, agentId);
@@ -7611,10 +7797,18 @@ export class AgencWallet {
       if (!quote?.canPay || quote.id !== quoteId) {
         throw new WalletError("NOT_ALLOWED", "The delivery or payment terms changed. Open the job and review it again.");
       }
-      const files = await this.#missingReviewFiles(job, provider, quote);
+      const files = await this.#missingReviewFiles(job, provider, quote, undefined, isOwner ? "payment" : "review");
       // Only a person who read it can take one text for the file the job names. An agent's payment stays strict.
       if (files && !(files.textAsFile && isOwner)) requireOutputFiles(files.missing,
         files.textAsFile ? "Its text may be that file. Only the owner can decide that and pay, in Market." : undefined);
+      if (isOwner) {
+        const display = files?.display;
+        if (!display || !quote.claimGeneration) throw new WalletError("NOT_AVAILABLE", "Reopen the job to verify the delivery before paying.");
+        const [claim] = await findClaimPda({ task: job.task as Address, bidder: provider });
+        if (display.text && !files.textAsFile && !privateRequirementFromSpec(job.jobSpec) && isDrawing(display.text)) display.text = null;
+        requireShownDelivery(display, { jobId, claim, generation: quote.claimGeneration,
+          round: quote.submissionCount, hash: quote.deliveryHash }, shown);
+      }
       await this.#withReviewPayment(job, quote, "approve", async payer => {
         if (!isOwner) {
           const guard = (this as AgencWallet & { requireDeliveryInspection?: (jobId: string, agentId: string, hash: string, count: number, connection?: string) => Promise<void> }).requireDeliveryInspection;
@@ -7708,21 +7902,26 @@ export class AgencWallet {
     return privateInputs ? approvedOutputs(await this.#stagingJournal(), privateInputs) : publishedOutputs(job.jobSpec);
   }
 
-  async #missingReviewFiles(job: JobRecord, provider: Address, quote: ReviewQuote, agentId?: string): Promise<RequiredFileCheck | undefined> {
+  async #missingReviewFiles(job: JobRecord, provider: Address, quote: ReviewQuote, agentId?: string,
+    mode: "review" | "payment" | "change" = "review"): Promise<RequiredFileCheck | undefined> {
+    const payment = mode === "payment";
     const privateInputs = privateRequirementFromSpec(job.jobSpec);
     if (privateInputs && agentId !== undefined && job.payer !== "agent") return;
     const agreement = await this.#reviewOutputAgreement(job, privateInputs);
-    const required = agreement?.requiredFiles;
-    if (!required?.length) return;
+    const required = requiredDeliveryFiles(agreement);
+    if (!required && !payment) return;
     if (privateInputs) {
-      const { evidence } = await this.#deliveryEvidence(job.id, agentId, this.#services.exchangeRelay, true);
+      const { evidence } = await this.#deliveryEvidence(job.id, agentId, this.#services.exchangeRelay, "check");
       const binding = evidence.binding;
       if (binding.deliveryHash !== quote.deliveryHash || binding.round !== quote.submissionCount || binding.generation !== quote.claimGeneration)
         throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
-      return { missing: required.filter(name => !evidence.files.some(file => file.name === name)), textAsFile: false };
+      return { missing: required ? missingFiles(evidence.files, required) : [], textAsFile: false, display: evidence };
     }
     const submission = await this.#quotedSubmission(job, provider, quote);
-    return checkPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required);
+    return checkPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required, {
+      payment, ...(mode === "change" && { automatic: "change", cached: job.result }),
+      verified: this.#publicRead(job, deliveryReviewKey(quote.deliveryHash, quote.submissionCount, quote.claimGeneration, quote.reviewEndsAt / 1000)),
+    });
   }
 
   /** The delivery a review quote is about, as the network holds it now. Refused when it changed since. */
@@ -7750,13 +7949,23 @@ export class AgencWallet {
       options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), REVIEW_HISTORY_MS),
     ]);
     const quote = terms?.quote ?? null;
-    const files = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId), termsWait()) : undefined;
+    if (quote?.canPay) quote.claim = claim;
+    const files = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId,
+      job.result?.files?.length ? "payment" : "review"), termsWait()) : undefined;
     if (quote && files !== undefined) {
       // A timeout or an inconclusive read leaves the terms intact, but cannot authorize payment.
       // A plain text in place of the one file can be paid by the person who read it, never by an agent.
       quote.canPay = files === null ? null : files.missing.length === 0 || (files.textAsFile && agentId === undefined);
       if (files !== null) quote.missingRequiredFiles = files.missing;
       if (files?.textAsFile) quote.textAsFile = true;
+      // The first status read can precede the background check that records the warning.
+      if (files?.missing.length && !job.requiredFileWarning && quote.actions.includes("change") &&
+          !privateRequirementFromSpec(job.jobSpec) && this.#services.postChangeRequest) {
+        const now = this.#chainNowMs();
+        if (quote.reviewEndsAt - now > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000)
+          quote.fileChangeAt = files.textAsFile
+            ? Math.max(now, textAsFileAskAt(quote.reviewEndsAt / 1000, this.#reviewWindowSecs(job)) * 1000) : now;
+      }
     }
     const saved = job.role === "working" ? this.#store.state.workRecords?.[jobId] : job;
     const latest = history?.entries.find(entry => entry.action === "change" && entry.round === terms?.lastRevision?.round);
@@ -8648,7 +8857,31 @@ export class AgencWallet {
     return failure instanceof KeyDoorUnavailable ? failure.message : "The service failed its job room check.";
   }
 
-  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false): Promise<MethodResult<"work.list">> {
+  #workClaimId(agentId: string, claim: OpenClaim) {
+    return takeCard(this.#earn.stateDir(agentId), claim) ??
+      digest(JSON.stringify([agentId, claim.task, claim.claimedAt, claim.claimTransactionSignature, claim.revisionSubmissionCount]));
+  }
+
+  #workView(agentId: string, job: WorkerQuote["job"], proposal = false) {
+    const dir = this.#earn.stateDir(agentId);
+    const claim = loadWorkerState(dir).openClaim;
+    if (!claim?.chosen || claim.task !== job.task) return job;
+    job.claimId = this.#workClaimId(agentId, claim);
+    if (proposal) job.proposal = true;
+    else if (job.resultHash) {
+      if (provedRoomResult(dir, claim, job.resultHash)) job.roomResult = true;
+      else job.jobsOnly = true;
+    }
+    return job;
+  }
+
+  /** No proof, no preview. In particular a missing personal marker is never proof of room authorship. */
+  #agentWorkView(job: WorkerQuote["job"]): WorkerQuote["job"] {
+    const { ownDeliveryText: _ownText, previousTextHash: _previous, ...shown } = job;
+    return { ...shown, preview: job.roomResult === true ? job.preview : null };
+  }
+
+  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false, forAgent = false): Promise<MethodResult<"work.list">> {
     if (!Number.isSafeInteger(offset) || offset < 0) throw new WalletError("BAD_REQUEST", "That page is not available.");
     this.#agentRecord(agentId);
     const target = task === undefined ? undefined : workAddress(task);
@@ -8657,13 +8890,15 @@ export class AgencWallet {
     // neither a release fee nor a page of other jobs if this claim ended.
     if (resultWatch) {
       const claim = existing && !this.#polls.backingOff() ? loadWorkerState(this.#earn.stateDir(agentId)).openClaim : null;
-      if (!claim?.execution) return { jobs: [], next: null, held: null };
+      if (!claim?.execution || !provedRoomResult(this.#earn.stateDir(agentId), claim, claim.execution.resultHashHex))
+        return { jobs: [], next: null, held: null };
       if (this.#chain.savingReserve) {
         // Allow one look per result on this claim, including a correction.
         // Record it before awaiting so overlapping polls cannot both simulate.
         let watched = this.#watchedResults.get(agentId);
-        if (watched?.task !== claim.task || watched.claimedAt !== claim.claimedAt) {
-          watched = { task: claim.task, claimedAt: claim.claimedAt, hashes: new Set() };
+        const claimId = this.#workClaimId(agentId, claim);
+        if (watched?.task !== claim.task || watched.claimId !== claimId) {
+          watched = { task: claim.task, claimId, hashes: new Set() };
           this.#watchedResults.set(agentId, watched);
         }
         if (watched.hashes.has(claim.execution.resultHashHex)) return { jobs: [], next: null, held: null };
@@ -8699,7 +8934,11 @@ export class AgencWallet {
             : await browseOpenWork(inspect, agent, offset, target);
           return { held, page };
         }));
+      const marker = held && !resultWatch && !forAgent ? loadWorkerState(ctx.stateDir).openClaim : null;
+      const previous = marker && marker.task === held?.task && chosenResult(ctx.stateDir, marker)?.resultHashHex === held?.resultHash
+        ? previousOwnText(ctx.stateDir, marker) : undefined;
       const view = (job: OpenWork | HeldWork) => workerJob(job, rate, this.#chain.transferFeeLamports);
+      const current = held && this.#workView(agentId, view(held));
       // Jobs left out only because this agent's own money cannot pay to take them (rt15-a): how many, and the least it needs.
       const short = "shortOfMoney" in page ? page.shortOfMoney : undefined;
       return { ...("eligibility" in page && page.eligibility && { eligibility: page.eligibility }),
@@ -8708,7 +8947,10 @@ export class AgencWallet {
         ...("shortOfUsdc" in page && page.shortOfUsdc && { shortOfUsdc: page.shortOfUsdc }),
         // The page's listing was gone, so this is page 1 of a new one (review 0.1.17 money 8, MAJOR 1).
         ...("relisted" in page && page.relisted && { relisted: true as const }),
-        ...(short && { shortOfMoney: { jobs: short.jobs, needs: money(short.neededLamports, rate), add: amountWords(rate).add(BigInt(short.neededLamports)) } }), jobs: page.jobs.map(view), next: page.next, held: held ? { ...view(held), canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId) && this.#agentRecord(agentId).earn.enabled } : null };
+        ...(short && { shortOfMoney: { jobs: short.jobs, needs: money(short.neededLamports, rate), add: amountWords(rate).add(BigInt(short.neededLamports)) } }), jobs: page.jobs.map(view), next: page.next, held: held && current ? {
+          ...(forAgent ? this.#agentWorkView(current) : current),
+          ...(previous && { previousTextHash: createHash("sha256").update(previous).digest("hex") }),
+          canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId) && this.#agentRecord(agentId).earn.enabled } : null };
     });
   }
 
@@ -8733,26 +8975,60 @@ export class AgencWallet {
     this.#agentRecord(agentId);
     const stateDir = this.#earn.stateDir(agentId);
     const marker = loadWorkerState(stateDir).openClaim;
-    if (!marker?.chosen || marker.task !== task || marker.execution?.resultHashHex !== hash)
-      throw new WalletError("NOT_FOUND", "Review the current room result.");
-    return inspectWorkChunk(Buffer.from(marker.execution.resultBytesBase64, "base64"), hash, part, offset,
-      marker.modelBudget?.correctionCents ?? 0, workFileSource(stateDir, sha => this.#services.fetchFile(sha)), fileCorrectionAllowed(stateDir, task, this.#earn.connectedAgent(agentId)));
+    if (part === "previous" && marker?.task === task) {
+      const previous = previousOwnText(stateDir, marker);
+      if (!previous) throw new WalletError("NOT_FOUND", "Refresh Jobs to check the saved text.");
+      return { ...await inspectWorkChunk(previous, hash, "text", offset, 0, async () => null, false, previous), part };
+    }
+    const saved = marker && chosenResult(stateDir, marker);
+    const proposal = saved?.resultHashHex !== hash;
+    const result = proposal && marker ? chosenResult(stateDir, marker, true) : saved;
+    if (!marker?.chosen || marker.task !== task || result?.resultHashHex !== hash)
+      throw new WalletError("NOT_FOUND", "Review the current result in Jobs.");
+    const body = Buffer.from(result.resultBytesBase64, "base64");
+    const room = !proposal && provedRoomResult(stateDir, marker, hash);
+    const folder = proposal ? "proposal-outbox" : marker.execution ? "outbox" : "own-outbox";
+    return inspectWorkChunk(body, hash, part, offset, room ? marker.modelBudget?.correctionCents ?? 0 : 0,
+      workFileSource(stateDir, sha => this.#services.fetchFile(sha), folder), fileCorrectionAllowed(stateDir, task, this.#earn.connectedAgent(agentId)),
+      proposal || isOwnResult(stateDir, task, hash, marker) ? deliveryText(body) : undefined);
   }
 
   async correctWork(agentId: string, task: string, hash: string, note: string) {
     return this.#workLane(agentId, "correct")(async (ctx, agent, signal) => {
+      const claim = loadWorkerState(ctx.stateDir).openClaim;
+      if (claim?.task !== task || !provedRoomResult(ctx.stateDir, claim, hash))
+        throw new WalletError("NOT_ALLOWED", "Only a verified room result can go back to the room. Edit this delivery in Jobs.");
       const finish = this.#claimActivity?.(agentId, "correcting");
       try {
         for (const [id, {quote}] of this.#workQuotes) {
           if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
         }
         this.#emit({type: "overview"});
-        const fetch = workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha));
-        const result = await correctChosenWork(ctx, agent, signal, workAddress(task), hash, note,
-          body => correctionInputs(body, fetch, fileCorrectionAllowed(ctx.stateDir, task, this.#earn.connectedAgent(agentId))), body => checkWorkFiles(body, fetch));
+        // A room empties its outbox on entry. Keep the held files intact until the replacement is checked and saved.
+        const outbox = path.join(ctx.stateDir, "outbox");
+        const staging = path.join(ctx.stateDir, "correction-outbox");
+        const room = ctx.reviewRoom;
+        const correction: WorkerContext = !room ? ctx : { ...ctx, reviewRoom: { ...room, execute: options => {
+          prepareOutbox(staging);
+          return room.execute({ ...options, argv: options.argv.map(arg => arg === outbox ? staging : arg) });
+        } } };
+        const local = workFileSource(ctx.stateDir, async () => null);
+        const staged = workFileSource(ctx.stateDir, async () => null, "correction-outbox");
+        const result = await correctChosenWork(correction, agent, signal, workAddress(task), hash, note,
+          body => correctionInputs(body, local, fileCorrectionAllowed(ctx.stateDir, task, this.#earn.connectedAgent(agentId))), async body => {
+            const move = new Set<string>();
+            await checkWorkFiles(body, async sha => {
+              const file = await staged(sha);
+              if (file) move.add(sha);
+              return file ?? local(sha);
+            });
+            for (const sha of move) renameSync(path.join(staging, sha), path.join(outbox, sha));
+          });
+        const corrected = loadWorkerState(ctx.stateDir).openClaim;
+        if (corrected?.execution?.resultHashHex === result.hash) recordRoomResult(ctx.stateDir, corrected);
         this.#emit({type: "overview"});
         return result;
-      } finally { finish?.(); }
+      } finally { this.#earn.cleanOutbox(agentId); finish?.(); }
     });
   }
 
@@ -8761,41 +9037,57 @@ export class AgencWallet {
    * so a job that needs a pull request is done outside it. A room still at work is stopped. Nothing is sent or paid
    * here: `quoteWork` submit shows the text with its costs and waits for the owner's yes.
    */
-  async writeWork(agentId: string, task: string, text: string): Promise<{ hash: string }> {
+  async writeWork(agentId: string, task: string, text: string, proposal = false, claimId?: string): Promise<{ hash: string }> {
     this.#agentRecord(agentId);
     const target = workAddress(task);
     if (typeof text !== "string") throw new WalletError("BAD_REQUEST", "Write the delivery first.");
     const held = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
     if (!held?.chosen || held.task !== target) throw new WalletError("NOT_FOUND", "This agent does not hold this job.");
+    if (claimId !== undefined && claimId !== this.#workClaimId(agentId, held))
+      throw new WalletError("PRICE_CHANGED", "This claim changed. Refresh Jobs and review the current request.");
     const refused = (error: unknown): never => {
       if (error instanceof OwnResultRefused) throw new WalletError("NOT_ALLOWED", error.message);
       if (error instanceof JobSpecError) throw new WalletError("NOT_AVAILABLE", "The job's text could not be read. Try again in a minute.", { retryable: true });
       throw error;
     };
     // Right after a start the room goes on before the worker takes steps. Then the room has to stop first.
-    let release = this.#earn.isStarting(agentId) ? this.#earn.holdRoom(agentId) : undefined;
+    let release = !proposal && this.#earn.isStarting(agentId) ? this.#earn.holdRoom(agentId) : undefined;
     try {
       if (release) await this.#earn.started(agentId);
       // Every other fault comes before the room stops: the network, the text itself, a full disk.
       const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target)).catch(refused);
       const { body, file } = ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);
-      const keepFile = () => {
-        if (!file) return;
-        const outbox = path.join(this.#earn.stateDir(agentId), "outbox");
-        prepareOutbox(outbox);
-        writeFileSync(path.join(outbox, file.sha256), file.content, { mode: 0o600 });
-      };
-      keepFile();
-      release ??= this.#earn.holdRoom(agentId);
-      return await this.#workLane(agentId, "correct")(async ctx => {
-        keepFile(); // A room empties the outbox when it starts, and one may have started again just now.
-        const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount);
-        for (const [id, { quote }] of this.#workQuotes) {
-          if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
+      const dir = this.#earn.stateDir(agentId);
+      const outbox = path.join(dir, proposal ? "proposal-outbox" : "own-outbox");
+      // Check space before stopping the room. Keep the draft outside its outbox until we have the worker lane.
+      const staged = file && path.join(dir, ".own-delivery-" + randomBytes(16).toString("hex"));
+      try {
+        if (file && staged) {
+          prepareOutbox(outbox);
+          writeFileSync(staged, file.content, { flag: "wx", mode: 0o600, flush: true });
         }
-        this.#emit({ type: "overview" });
-        return kept;
-      }).catch(refused);
+        if (!proposal) release ??= this.#earn.holdRoom(agentId);
+        return await this.#workLane(agentId, "correct")(async ctx => {
+          try {
+            const current = loadWorkerState(ctx.stateDir).openClaim;
+            if (current?.task !== target || current.claimedAt !== held.claimedAt || current.claimTransactionSignature !== held.claimTransactionSignature ||
+                current.revisionSubmissionCount !== held.revisionSubmissionCount)
+              throw new OwnResultRefused("The job changed. Refresh Jobs and review the current request.");
+            if (proposal) this.pendingWork(); // Retire expired proposals before staging a new copy of the same text.
+            if (file && staged) {
+              prepareOutbox(outbox);
+              renameSync(staged, path.join(outbox, file.sha256));
+            }
+            const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount, deliveryText, proposal);
+            for (const [id, { quote }] of this.#workQuotes) {
+              if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit" &&
+                  (!proposal || (quote.job.proposal && quote.job.resultHash !== kept.hash))) this.#workQuotes.delete(id);
+            }
+            this.#emit({ type: "overview" });
+            return kept;
+          } finally { this.#earn.cleanOutbox(agentId); }
+        }).catch(refused);
+      } finally { if (staged) rmSync(staged, { force: true }); }
     } finally { release?.(); }
   }
 
@@ -8931,13 +9223,29 @@ export class AgencWallet {
    * idle pass while nobody does; in between it answers from the last read. A person's own action (`quoteWork`,
    * `decideWork`) reads first, and an expired card is dropped at once.
    */
-  async readPendingWork() {
+  async readPendingWork(scopedWork = true, watching = false) {
     await this.#refreshWorkQuotes(false);
-    return this.pendingWork();
+    // Older apps route any pending Submit to a chat by task alone.
+    return this.pendingWork().filter(q => scopedWork || q.action !== "submit" || (!watching && !q.job.jobsOnly && !q.job.proposal));
+  }
+
+  #discardProposal(quote: WorkerQuote) {
+    if (!quote.job.proposal) return;
+    try {
+      const dir = this.#earn.stateDir(quote.agentId);
+      const claim = loadWorkerState(dir).openClaim;
+      if (claim?.task === quote.job.task && this.#workClaimId(quote.agentId, claim) === quote.job.claimId &&
+          chosenResult(dir, claim, true)?.resultHashHex === quote.job.resultHash) {
+        rmSync(path.join(dir, "proposed-result.json"), { force: true });
+        pruneOutbox(path.join(dir, "proposal-outbox"));
+      }
+    } catch { /* Cleanup cannot prevent a decline or a release. */ }
   }
 
   #withdrawWorkQuote(id: string, reason: string) {
-    if (!this.#workQuotes.delete(id)) return;
+    const entry = this.#workQuotes.get(id);
+    if (!entry || !this.#workQuotes.delete(id)) return;
+    this.#discardProposal(entry.quote);
     this.#closedWorkQuotes.set(id, reason);
     if (this.#closedWorkQuotes.size > 128) this.#closedWorkQuotes.delete(this.#closedWorkQuotes.keys().next().value!);
     this.#emit({ type: "approval", approvalId: id });
@@ -9033,11 +9341,28 @@ export class AgencWallet {
     }));
   }
 
-  async quoteWork(agentId: string, task: string, action: WorkAction) {
+  async #checkSubmitResult(ctx: WorkerContext, task: string, hash: string | null, proposal: boolean, expected?: string) {
+    const claim = loadWorkerState(ctx.stateDir).openClaim;
+    const execution = claim && chosenResult(ctx.stateDir, claim, proposal);
+    if (claim?.task !== task || !execution || execution.resultHashHex !== hash ||
+        (expected !== undefined && expected !== hash))
+      throw new WalletError("PRICE_CHANGED", "The saved delivery changed or is not readable. Review the current result in Jobs.");
+    const body = Buffer.from(execution.resultBytesBase64, "base64");
+    const store = ctx.config?.resultUploader;
+    if ((!store && (proposal || isOwnResult(ctx.stateDir, task, hash, claim))) ||
+        ((!store || !this.#services.fileLinkPrefix) && hasDeliveryFiles(body)))
+      throw new WalletError("NOT_AVAILABLE", "The delivery store is unavailable. Reconnect and review the result in Jobs.");
+    const folder = proposal ? "proposal-outbox" : claim.execution ? "outbox" : "own-outbox";
+    await checkWorkFiles(body, workFileSource(ctx.stateDir, async () => null, folder));
+    return body;
+  }
+
+  async quoteWork(agentId: string, task: string, action: WorkAction, expectedResultHash?: string, forAgent = false, scopedWork = true) {
     const target = workAddress(task);
     if (action !== "claim" && action !== "submit" && action !== "release")
       throw new WalletError("BAD_REQUEST", "Choose a worker action.");
-    const dispatch = this.#workLane(agentId, action, true);
+    // A submit quote reads, checks and publishes one card on the same lane as writes and corrections.
+    const dispatch = this.#workLane(agentId, action, action !== "submit");
     await readFor("action", () => this.#refreshWorkQuotes());
     await this.#reconcileWorkAllowance(agentId);
     const failure = action === "claim" && !this.#earn.chosenClaimTask(agentId) && this.#roomFailure(agentId);
@@ -9045,15 +9370,18 @@ export class AgencWallet {
     const rate = await this.#workRate();
     const prices = new Map<string, bigint>();
     const workSizes = new Map<string, number>();
-    return dispatch((ctx, agent) => feeQuote.run({ prices, workSizes }, async () => {
+    const result = await dispatch((ctx, agent) => feeQuote.run({ prices, workSizes }, async () => {
       const generation = this.#earn.generationFor(agentId);
       // A claim reads the same page the list does (`openWork`), and its eligibility too.
       const existing = action === "claim" ? this.#earn.chosenClaimTask(agentId) : null;
       const page = action !== "claim" ? null : existing
         ? { jobs: [] as OpenWork[], eligibility: heldWorkEligibility(target, existing) }
         : await browseOpenWork(ctx, agent, 0, target);
+      const marker = action === "submit" ? loadWorkerState(ctx.stateDir).openClaim : null;
+      const proposal = !!(forAgent && marker && expectedResultHash &&
+        chosenResult(ctx.stateDir, marker, true)?.resultHashHex === expectedResultHash);
       const job = action === "claim" ? page!.jobs[0] :
-        await heldWork(forWorkAction(ctx, action, this.#chain.previewWork, prices), agent);
+        await heldWork(forWorkAction(ctx, action, this.#chain.previewWork, prices), agent, proposal);
       if (job?.task !== task) {
         // Why this agent cannot take it, in the page's own words (0.1.22 F2: a job it gave back, or its room's
         // refusal, read "This job is no longer available for that action."). Those words only when it names none.
@@ -9063,13 +9391,25 @@ export class AgencWallet {
           ? new WalletError("NOT_ALLOWED", why.message, { retryable: why.retryable })
           : new WalletError("NOT_ALLOWED", WORK_JOB_UNAVAILABLE);
       }
-      if (action === "submit") {
-        const bytes = loadWorkerState(ctx.stateDir).openClaim?.execution?.resultBytesBase64;
-        if (!bytes) throw new WalletError("NOT_AVAILABLE", "The room result is unavailable.");
-        await checkWorkFiles(Buffer.from(bytes, "base64"), workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha)));
-      }
-      await this.#checkWorkToken(job,action);
       const view = workerJob(job, rate, this.#chain.transferFeeLamports, action);
+      if (action !== "claim") this.#workView(agentId, view, proposal);
+      if (action === "submit" && forAgent && !proposal && !view.roomResult && view.resultHash &&
+          (expectedResultHash === undefined || expectedResultHash === view.resultHash)) {
+        throw new WalletError("NOT_ALLOWED", marker && isOwnResult(ctx.stateDir, task, view.resultHash, marker)
+          ? "The owner's own text is waiting in Jobs. Ask the owner to review it there."
+          : "The owner can review this saved result in Jobs. Its room could not be verified.");
+      }
+      if (!forAgent && !scopedWork && action === "submit" && view.jobsOnly)
+        throw new WalletError("NOT_ALLOWED", "Open Jobs in the updated app to review this saved delivery.");
+      if (action === "release") view.preview = null;
+      const submitBody = action === "submit"
+        ? await this.#checkSubmitResult(ctx, task, "resultHash" in job ? job.resultHash : null, proposal, expectedResultHash)
+        : undefined;
+      await this.#checkWorkToken(job,action);
+      if (submitBody && view.resultHash && (proposal || view.jobsOnly)) {
+        if (digest(submitBody) !== view.resultHash) throw new WalletError("NOT_AVAILABLE", "The result changed. Review it again.");
+        view.ownDeliveryText = submitBody.toString("utf8");
+      }
       const quotedAt = this.#now();
       const start = monotonicMs();
       const chainNow = await this.#chain.clusterTime({ fresh: true });
@@ -9088,9 +9428,11 @@ export class AgencWallet {
       };
       const terms = workAuthorizationTerms(job, action);
       for (const pending of this.pendingWork()) {
-        if (pending.agentId === agentId && pending.action === action && pending.job.task === task) {
-          if (this.#workQuotes.get(pending.id)?.generation === generation && this.#workQuotes.get(pending.id)?.terms === terms && pending.expiresAt <= quote.expiresAt && pending.charge.usdCents === quote.charge.usdCents &&
-            pending.dailyRemaining.lamports === quote.dailyRemaining.lamports) return pending;
+        if (pending.agentId === agentId && pending.action === action && pending.job.task === task &&
+            pending.job.proposal === view.proposal) {
+          if (pending.job.claimId === view.claimId && pending.job.jobsOnly === view.jobsOnly &&
+              this.#workQuotes.get(pending.id)?.generation === generation && this.#workQuotes.get(pending.id)?.terms === terms && pending.expiresAt <= quote.expiresAt && pending.charge.usdCents === quote.charge.usdCents &&
+            pending.dailyRemaining.lamports === quote.dailyRemaining.lamports) return forAgent || action === "submit" ? { ...pending, reused: true } : pending;
           this.#workQuotes.delete(pending.id);
         }
       }
@@ -9104,6 +9446,7 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
       return structuredClone(quote);
     }));
+    return forAgent ? { ...result, job: this.#agentWorkView(result.job) } : result;
   }
 
   async decideWork(id: string, approve: boolean) {
@@ -9112,6 +9455,7 @@ export class AgencWallet {
     if (!entry) throw unavailable();
     if (!approve) {
       this.#workQuotes.delete(id);
+      this.#discardProposal(entry.quote);
       this.#emit({ type: "overview" });
       if (this.#workQuoteExpired(entry)) throw unavailable();
       return { approved: false };
@@ -9172,9 +9516,10 @@ export class AgencWallet {
       };
       const authorize = async (current: OpenWork | HeldWork, reread: NonNullable<typeof readCurrent>) => {
         if (action === "submit") {
-          const execution = loadWorkerState(ctx.stateDir).openClaim?.execution;
-          if (!execution || execution.resultHashHex !== job.resultHash) throw new WalletError("PRICE_CHANGED", "Review the revised result.");
-          await checkWorkFiles(Buffer.from(execution.resultBytesBase64, "base64"), workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha)));
+          const claim = loadWorkerState(ctx.stateDir).openClaim;
+          if (!claim || this.#workClaimId(agentId, claim) !== job.claimId)
+            throw new WalletError("PRICE_CHANGED", "This claim changed. Review the current result in Jobs.");
+          await this.#checkSubmitResult(ctx, job.task, job.resultHash, !!job.proposal);
         }
         rate = await this.#workRate();
         try { checkTerms(current); }
@@ -9240,6 +9585,7 @@ export class AgencWallet {
               ...(delivery && entry.taskGeneration !== null && { claimGeneration: entry.taskGeneration }) };
           }
           saveWorkerState(ctx.stateDir, state);
+          if (action === "claim") recordTakeCard(ctx.stateDir, state.openClaim, id);
           attempt = receipt;
           // A new try of this job's step: what became of an earlier one is no longer its news.
           this.#chosenTries.delete(`${agentId}\n${task}`);
@@ -9264,8 +9610,13 @@ export class AgencWallet {
               });
               await this.#sellerParties(agentId, task, true).catch(() => null);
             }
-            else await finishChosenWork(forWorkAction(ctx, action, this.#chain.previewWork, entry.prices),
-              agent, signal, task, action, authorize, intent => { delivery = intent; });
+            else {
+              const submit = () => finishChosenWork(forWorkAction(ctx, action, this.#chain.previewWork, entry.prices),
+                agent, signal, task, action, authorize, intent => { delivery = intent; }, job.proposal);
+              const folder = job.proposal ? "proposal-outbox" : !loadWorkerState(ctx.stateDir).openClaim?.execution ? "own-outbox" : null;
+              if (action === "submit" && folder) await draftOutbox.run(path.join(ctx.stateDir, folder), submit);
+              else await submit();
+            }
         }));
       } catch (error) {
         if (refusal) throw refusal;
@@ -10047,11 +10398,13 @@ export class AgencWallet {
     if (!parties?.workerRegistration || parties.workerWallet !== agent.address) return;
     const facts = await this.#chain.findSettlement(task as Address,parties.creatorWallet as Address,{includeFrozen:true});
     if (this.#closed || facts?.mint !== USDC || facts.worker !== parties.workerRegistration || !facts.sellerUnits) return;
+    if (facts.sellerCredited) this.#deferredSellerPayments.set(`earn_${agentId}_${task}`, facts.sellerCredited);
     // Opening the job or confirming a collection checks the ledger.
     // A worker event alone cannot establish that it paid this seller.
     if (facts.deferredWallets?.includes(agent.address as Address) &&
         !(await collected?.(parties.creatorWallet as Address))) return;
     if (this.#closed || this.#polls.held()) return;
+    this.#deferredSellerPayments.delete(`earn_${agentId}_${task}`);
     this.#onEarnNotice(agentId,{type:"paid",mint:USDC,task,signature,earnedLamports:facts.sellerUnits});
   }
 
@@ -10066,8 +10419,8 @@ export class AgencWallet {
       // check after its send, the wallet's own look or the worker's reconciliation) says so here.
       if (notice.action === "claim" && notice.outcome === "expired") this.#offerTakeAgain(agentId, notice.task);
     }
-    if (notice.type === "claim-ended") {
-      const reason = notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;
+    if (notice.type === "claim-ended" || (notice.type === "job-changed" && notice.submitted)) {
+      const reason = notice.type === "job-changed" ? "This job was submitted." : notice.reason === "released" ? WORK_JOB_RELEASED : notice.reason === "expired" ? WORK_JOB_EXPIRED : WORK_JOB_REASSIGNED;
       for (const [id, { quote }] of this.#workQuotes) {
         if (quote.agentId === agentId && quote.job.task === notice.task) this.#withdrawWorkQuote(id, reason);
       }
@@ -11409,8 +11762,8 @@ export class AgencWallet {
     return this.#tick(false);
   }
 
-  async #readTrackingClock(): Promise<TrackingClock> {
-    const seconds = await this.#chain.clusterTime();
+  async #readTrackingClock(fresh = false): Promise<TrackingClock> {
+    const seconds = await this.#chain.clusterTime({ fresh });
     const clock = { seconds, readAt: this.#now() };
     this.#lastChainClock = clock;
     return clock;
@@ -12102,8 +12455,8 @@ export class AgencWallet {
     const moments = edges.flatMap(edge => [edge, edge + 30_000, edge + 120_000]);
     if (read?.everReadable) return moments;
     if (read) {
-      moments.push(read.nextAt);
-      if (read.triedAt !== undefined) moments.push(read.triedAt + UNREAD_CHANGE_RETRY_MS);
+      moments.push(read.nextAt + ahead);
+      if (read.triedAt !== undefined) moments.push(read.triedAt + ahead + UNREAD_CHANGE_RETRY_MS);
     }
     // Kept by job and delivery, not by the readability record: a job with no record (no probe, or a first look that
     // never ran) still gets its settle end and its change-request retry.

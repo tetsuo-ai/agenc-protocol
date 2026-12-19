@@ -1,3 +1,4 @@
+import { recordRoomResult } from "./chosen-own.js";
 import { checkTokenDebit, rewardLimits, tokenInput, workerTerms, tokenClaimCosts } from "./token-reward.js";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
@@ -2357,7 +2358,7 @@ async function runAndSaveResult(
     execution,
   };
   saveState(ctx.stateDir, executedState);
-  if (marker.chosen) return { status: "held", task };
+  if (marker.chosen) { recordRoomResult(ctx.stateDir, executedState.openClaim); return { status: "held", task }; }
   return continueExecutedResult(ctx, agent, task, execution);
 }
 

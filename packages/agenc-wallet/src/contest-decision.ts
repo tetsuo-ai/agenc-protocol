@@ -98,6 +98,7 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     if (n < 0n) return contestUnavailable("The contest balances changed.");
     if (n) transfers.push({ label, recipient, amount: amounts(n) });
   }
+  let submissionCount: number | undefined;
   let gross = 0n, fee = 0n, refund = 0n, recordCost = 0n;
   const recipient = selected?.workerAuthority ?? creator.address;
   const live = account?.reserved[1] ?? 0;
@@ -148,11 +149,12 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
   } else {
     if (!selected || !entry || !account || !live || terminal) return contestUnavailable("Refresh the entries before settling.");
     const release = clock >= Number(account.deadline + facade.CONTEST_SELECTION_WINDOW_SECS);
-    if (release !== (input.action === "release")) return contestUnavailable(release ? "Only shares can be released now." : "The selection window is still open.");
+    if (release !== (input.action === "release")) return contestUnavailable(release ? "Selection ended. Only shares can be released now. Entries can no longer be rejected." : "The selection window is still open.");
     if (input.action === "winner" && live !== 1) return contestUnavailable("Reject the other submissions before choosing a winner.");
     const [submission] = await findTaskSubmissionPda({ claim: selected.claim });
     const s = getTaskSubmissionDecoder().decode(bytes(submission));
     const agent = getAgentRegistrationDecoder().decode(bytes(selected.workerAgent));
+    submissionCount = s.submissionCount;
     const commitment = submissionId(selected.claim, values.bytesToHex(Uint8Array.from(s.proofHash)), s.submittedAt, s.submissionCount, values.bytesToHex(Uint8Array.from(s.resultData)));
     if (s.claim !== selected.claim || s.worker !== selected.workerAgent || s.task !== task || s.status !== SubmissionStatus.Submitted ||
         commitment !== (entry.commitment ?? entry.id) || agent.authority !== recipient) return contestUnavailable("The entry changed. Refresh the contest.");
@@ -210,6 +212,7 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
   instructions.push(ix);
   const networkFee = await chain.quoteFee?.(creator.address, instructions) ?? chain.transferFeeLamports;
   const quote: ContestQuote = { id, entryId: input.entryId, action: input.action, reason, recipient, payer: creator.address, treasury,
+    ...(selected && submissionCount !== undefined && { claim: selected.claim, submissionCount }),
     stateHash: Buffer.from(digest).toString("hex"), chainExpiry, rate, transfers, ...(entry && { proof: entry.hash }),
     claimGeneration: account ? Buffer.from(account.reserved).readBigUInt64LE(3).toString() : "0",
     gross: amounts(gross), grossLimit: amounts(gross), feeLimit: amounts(fee), prize: amounts(gross - fee), marketFee: amounts(fee),

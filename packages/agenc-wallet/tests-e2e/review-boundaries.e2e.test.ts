@@ -7,7 +7,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import type { WalletState } from "../src/store.js";
 import { PollPolicy } from "../src/poll-policy.js";
-import { HAIKU, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
+import { ownerShown, HAIKU, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 
 import { reviewRpc } from "./review-rpc.js";
 
@@ -87,7 +87,7 @@ it("retries a confirmed payment with a missing acceptance event", async () => {
   await world.wallet.getJob(job.id, true);
   const quote = (await world.wallet.reviewRecord(job.id)).quote!;
   history.hideAcceptance(true);
-  expect((await world.wallet.approveJob(job.id, undefined, true, undefined, quote.id)).status).toBe("paid");
+  expect((await world.wallet.approveJob(job.id, undefined, true, undefined, quote.id, undefined, undefined, await ownerShown(world.wallet, job.id, quote))).status).toBe("paid");
   expect(await world.wallet.reviewRecord(job.id)).toMatchObject({ entries: [], historyAvailable: false });
   history.hideAcceptance(false);
   expect(await world.wallet.reviewRecord(job.id)).toMatchObject({ entries: [{ action: "approve" }], historyAvailable: true });
@@ -235,6 +235,7 @@ it.each((["before its read", "while its blockhash is read", "after signing"] as 
   await world.sandbox.workOnce();
   await world.wallet.getJob(job.id, true);
   const quote = (await world.wallet.reviewRecord(job.id)).quote!;
+  const shown = await ownerShown(world.wallet, job.id, quote);
   const draft = action === "approve" ? null : await world.wallet.draftReview(job.id, action, "Review this line.");
   const [claim] = await findClaimPda({ task: address(job.task!), bidder: address(state().jobs[job.id]!.providerAgent) });
   const [submission] = await findTaskSubmissionPda({ claim });
@@ -249,7 +250,7 @@ it.each((["before its read", "while its blockhash is read", "after signing"] as 
   };
   const before = sends;
   if (stage === "before its read") replace();
-  await expect(draft ? world.wallet.confirmReview(job.id, draft, true) : world.wallet.approveJob(job.id, undefined, true, undefined, quote.id))
+  await expect(draft ? world.wallet.confirmReview(job.id, draft, true) : world.wallet.approveJob(job.id, undefined, true, undefined, quote.id, undefined, undefined, shown))
     // A change before the decision is sent is caught by its quote check or its own read, in their words.
     .rejects.toThrow(/delivery.{0,40}changed/i);
   expect(sends - before).toBe(stage === "before its read" ? 0 : 1);
@@ -347,7 +348,7 @@ it("backs off a missing approval debit across restarts and waits out the daily h
   await world.sandbox.workOnce();
   const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
   loseReply = true;
-  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/job record/);
+  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, await ownerShown(world.wallet, job.id, quote!))).rejects.toThrow(/job record/);
   const pass = async (seconds: number) => {
     world.clock.now += seconds * 1000;
     world.sandbox.advanceClock(seconds);
@@ -395,7 +396,7 @@ it("reconciles a lost approval reply on a paid job without opening the review re
   await world.wallet.getJob(job.id, true);
   const { quote } = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
   loseReply = true;
-  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id)).rejects.toThrow(/job record/);
+  await expect(world.wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, await ownerShown(world.wallet, job.id, quote!))).rejects.toThrow(/job record/);
   const afterPayment = await world.balance(agent.address);
   await world.wallet.tick();
   expect(state().jobs[job.id]?.outcome).toBe("paid");

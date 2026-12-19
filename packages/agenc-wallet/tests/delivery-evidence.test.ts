@@ -34,8 +34,6 @@ it.each([
   ["404 and 410", notFound, gone],
   ["410 without a registry", gone, undefined],
   ["404 with a status from a custom downloader", Object.assign(new Error("not found"), { status: 404 }), notFound],
-  ["wrong store bytes and 404", other, notFound],
-  ["404 and wrong registry bytes", notFound, other],
 ] as const)("counts a listed file as missing after %s", async (_, store, registry) => {
   expect(await checkHostedFile(store, registry)).toEqual(["absent.txt", file.name]);
 });
@@ -45,6 +43,8 @@ it.each([["404", notFound], ["wrong bytes", other]] as const)("accepts a verifie
 });
 
 it.each([
+  ["wrong store bytes and 404", other, notFound],
+  ["404 and wrong registry bytes", notFound, other],
   ["no store", null, notFound],
   ["an oversized response", Buffer.alloc(MAX_DELIVERY_FILE_BYTES + 1), notFound],
   ["a refused download over the cap", new JobSpecError("exceeds byte cap"), notFound],
@@ -123,7 +123,8 @@ it.each([
   ["every file listed", held({ files: [file] }), [file.name], null],
   ["another delivery's text", held({ hash: "0".repeat(64) }), ["result.md"], null],
   ["a text that never matched its fingerprint", held({ verified: false }), ["result.md"], null],
-  ["a delivery that is no text", held({ text: null }), ["result.md"], null],
+  ["a legacy picture without a verified file list", held({ text: null }), ["result.md"], null],
+  ["a verified binary with no file list", held({ text: null, literalPreview: true }), ["result.md"], { missing: ["result.md"], textAsFile: false }],
   ["nothing read yet", null, ["result.md"], null],
 ] as const)("knows what a delivery lacks from the copy it read before: %s", (_, result, required, known) => {
   expect(knownMissingFiles(result as JobResult | null, proof, required)).toEqual(known);

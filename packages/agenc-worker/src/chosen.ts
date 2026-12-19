@@ -19,7 +19,8 @@ import {
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
 import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } from "./state.js";
 import { decodeHostedBrief } from "./hosted-brief.js";
-import { isOwnResult } from "./chosen-own.js";
+export { chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard } from "./chosen-own.js";
+import { chosenResult, isOwnResult } from "./chosen-own.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
 import { resultDataFromHashHex, resultPlaceholderUri, uploadResult } from "./result.js";
 import { redactSensitiveText } from "./redact.js";
@@ -446,7 +447,7 @@ function releaseGuards(window: ReturnType<typeof chosenReleaseWindow> | null, st
   ];
 }
 
-export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
+export async function heldWork(ctx: WorkerContext, agent: WorkerAgent, proposal = false) {
   const marker = loadState(ctx.stateDir).openClaim;
   if (!marker?.chosen || !ctx.simulateWork) return null;
   const task = marker.task as Address;
@@ -499,9 +500,10 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const depositReturns = now <= releaseBy || lateRecipient === terms.worker;
   const noPendingSend = !marker.chosenAttempt && !marker.releaseRequestedAt;
   const idle = noPendingSend && (marker.phase === "claimed" || marker.phase === "executed");
-  const canDeliver = !cleanup && idle && marker.execution && (terms.deadline === 0 || now <= terms.deadline);
+  const execution = chosenResult(ctx.stateDir, marker, proposal);
+  const canDeliver = !cleanup && idle && execution && (terms.deadline === 0 || now <= terms.deadline);
   // The room that took the job must be the one that hands in its result. The owner's own result needs no room.
-  const own = isOwnResult(ctx.stateDir, task, marker.execution?.resultHashHex);
+  const own = proposal || isOwnResult(ctx.stateDir, task, execution?.resultHashHex, marker);
   let room = own || ctx.checkChosenRoom !== undefined;
   if (!own) try { checkResultExecutor(ctx, claimPda); } catch { room = false; }
   const enoughTime = now + RELEASE_LANDING_MARGIN_SECS < expiresAt;
@@ -510,7 +512,7 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const [release, submit] = await Promise.all([
     noPendingSend && cleanup && (live || terminal) ? ctx.simulateWork(await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal), guards) :
       idle && !terms.contest && enoughTime ? ctx.simulateWork(await releaseInstruction(ctx, agent, terms), guards) : null,
-    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, marker.execution!.resultHashHex), claimGuards) : null,
+    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, execution!.resultHashHex), claimGuards) : null,
   ]);
   // Expiry can return the deposit to the worker (for example after a dispute),
   // or pay the buyer or contest treasury. Use the simulated movement.
@@ -531,15 +533,15 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const recipient = cleanupRecipient ?? (depositReturns ? terms.worker : terms.buyer);
   const releaseDeferred = !!(mint && release && terms.deposit !== "0" && await tokenDeferred(ctx, mint, recipient));
   const submitDeferred = !!(mint && submit && await tokenDeferred(ctx, mint, terms.worker));
-  return { ...terms, ...(mint && { releaseDeferred, submitDeferred }), cleanup, terminal, cleanupRecipient, ownerDecision: marker.ownerDecision === true,
+  return { ...terms, ...(mint && { releaseDeferred, submitDeferred }), cleanup, terminal, cleanupRecipient, ownerDecision: !execution && marker.ownerDecision === true,
     title: marker.title ?? "Chosen job",
     claimedAt: Number(claim.claimedAt), expiresAt, releaseBy: terms.contest || cleanup ? null : releaseBy, depositReturns,
     releaseWindow: terms.contest || cleanup ? null : { ...window, lateRecipient }, releaseState,
     correctionEndsAt: marker.modelBudget?.correctionCents && !cleanup
       ? correctionCutoff({ expiresAt, deadline: terms.deadline, releaseWindow: terms.contest ? null : window }) : null,
-    release, submit, canRelease: !!release, canSubmit: !!submit, resultHash: marker.execution?.resultHashHex ?? null,
-    resultBytes: marker.execution ? Buffer.byteLength(marker.execution.resultBytesBase64, "base64") : null,
-    preview: marker.execution ? Buffer.from(marker.execution.resultBytesBase64, "base64").toString("utf8").slice(0, 4000) : null };
+    release, submit, canRelease: !!release, canSubmit: !!submit, resultHash: execution?.resultHashHex ?? null,
+    resultBytes: execution ? Buffer.byteLength(execution.resultBytesBase64, "base64") : null,
+    preview: execution ? Buffer.from(execution.resultBytesBase64, "base64").toString("utf8").slice(0, 4000) : null };
 }
 
 export type HeldWork = NonNullable<Awaited<ReturnType<typeof heldWork>>>;
@@ -547,28 +549,31 @@ export type { WorkSimulation };
 
 export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal,
   task: Address, action: "submit" | "release", authorize: (job: HeldWork, readCurrent: () => Promise<HeldWork | null>) => Promise<void | (() => void)>,
-  prepare: (intent?: SubmissionIntent) => void) {
-  const held = await heldWork(ctx, agent);
+  prepare: (intent?: SubmissionIntent) => void, proposal = false) {
+  const held = await heldWork(ctx, agent, proposal);
   if (held?.task !== task || !(action === "submit" ? held.canSubmit : held.canRelease))
     throw new Error("This action is no longer available for this claim.");
   const read = await readTaskAccount(ctx, task);
   if (read.kind !== "task" || taskClaimGeneration(read.task) !== held.taskGeneration)
     throw new Error("The selected claim changed. Review a new quote.");
-  const quote = await authorize(held, () => heldWork(ctx, agent));
+  const quote = await authorize(held, () => heldWork(ctx, agent, proposal));
   const generation = ctx.admissionGeneration?.();
+  const marker = loadState(ctx.stateDir).openClaim;
+  if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   const assertAuthorized = () => {
     signal.throwIfAborted();
     if (quote) quote();
-    if (action === "submit" && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined)) checkResultExecutor(ctx, held.claimAccount);
+    if (action === "submit" && !proposal && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined, marker)) checkResultExecutor(ctx, held.claimAccount);
     if (action === "submit" && (ctx.admissionGeneration?.() !== generation || ctx.chosenRoomCurrent?.() === false))
       throw new Error("This claim's room changed.");
   };
-  const marker = loadState(ctx.stateDir).openClaim;
-  if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   let ix;
   if (action === "submit") {
-    if (!marker.execution || marker.execution.resultHashHex !== held.resultHash) throw new Error("The room result changed. Review it again.");
-    const { resultHashHex, rewardAmount, resultBytesBase64 } = marker.execution;
+    const execution = chosenResult(ctx.stateDir, marker, proposal);
+    if (!execution || execution.resultHashHex !== held.resultHash) throw new Error("The room result changed. Review it again.");
+    // Check the authorization before the first byte leaves, as well as before signing.
+    assertAuthorized();
+    const { resultHashHex, rewardAmount, resultBytesBase64 } = execution;
     const resultUri = ctx.config.resultUploader ? await uploadResult({ uploaderUrl: ctx.config.resultUploader,
       body: new Uint8Array(Buffer.from(resultBytesBase64, "base64")), ...(ctx.uploadFetch && { fetchImpl: ctx.uploadFetch }) }) : resultPlaceholderUri(resultHashHex);
     prepare({ resultHashHex, rewardAmount, resultUri, preparedAt: new Date().toISOString() });

@@ -6,12 +6,13 @@
  * answered, whether it is readable, definitely not, or not known yet, and when to look again and when the wallet
  * may turn it down by itself. It holds no state and does no network work, so every rule is tested by itself.
  *
- * Only a definite answer is "unreadable": the store says there is nothing (404, 410), it answers with nothing at
- * all (an empty body), or what it returns is not what was recorded (the fingerprint differs). A lost connection,
- * a timeout, a busy host (5xx, 429, 408) or any other answer is "unknown": it is looked at again and never
- * counted against the delivery.
+ * A verified copy at any address wins. Otherwise only the configured stores decide when there are any.
  */
 import { createHash } from "node:crypto";
+
+/** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
+ * two. From the third delivery on, a job can only be accepted or turned down. */
+export const MAX_REVISION_ROUNDS = 3;
 
 export type ReadState = "readable" | "unreadable" | "unknown";
 
@@ -22,6 +23,10 @@ export interface ReadCheck {
   /** The chain's clock at the look, unix ms, when it could be read. */
   chainAt?: number;
   state: ReadState;
+  /** The specific public omission this look established. */
+  missing?: string[];
+  /** What went wrong at the worker's own address, for the note only. */
+  workerIssue?: "mismatch" | "unreachable";
   /** Why, in a few plain words, for the local log. */
   reason: string;
 }
@@ -54,32 +59,21 @@ export function judgeOutcome(outcome: ReadOutcome, proofHashHex: string | null):
   return { state: "readable", reason: "the delivery was read" };
 }
 
-/**
- * What every place together says: readable when any place gives it, unknown when one could not be asked and none
- * gave it, unreadable only when every place gave a definite no. Nothing to ask is unreadable only when `nothingToAsk`
- * says it is a definite no (the delivery names no place and the store has none), otherwise unknown.
- */
-export function judgeAll(answers: readonly Pick<ReadCheck, "state" | "reason">[], nothingToAsk: Pick<ReadCheck, "state" | "reason">):
-  Pick<ReadCheck, "state" | "reason"> {
-  if (answers.length === 0) return nothingToAsk;
-  const readable = answers.find(answer => answer.state === "readable");
-  if (readable) return readable;
-  const unknown = answers.find(answer => answer.state === "unknown");
-  return unknown ?? answers[0]!;
-}
+type Probe = Pick<ReadCheck, "state" | "reason" | "workerIssue"> & {
+  result?: { bytes: Uint8Array; uri: string };
+  badContent?: boolean;
+};
 
-/** Ask each place in turn, as the wallet reads a delivery, and judge the answers. */
+/**
+ * The worker can prove delivery but cannot keep a decision pending with a host that never answers.
+ * Without a configured store the worker's address is the only evidence.
+ */
 export async function probeCandidates(
   candidates: readonly string[],
   proofHashHex: string | null,
   fetchBytes: (uri: string) => Promise<Uint8Array>,
   nothingToAsk: Pick<ReadCheck, "state" | "reason">,
-  /**
-   * Whether an address is the network's own delivery store. A 200 with empty or wrong bytes from there is the
-   * store's fault (a placeholder page, a broken copy), not the worker's: unknown. The same from the worker's own
-   * https pointer is the worker's: unreadable.
-   */
-  isOwnStore: (uri: string) => boolean = () => false,
+  isOwnStore: (uri: string, index: number) => boolean = () => false,
   /**
    * Asked before the result "unreadable" is given on the store's "not found": does the store still hold an
    * object it must hold (one this wallet published or read from it before)? Anything but a definite yes (no
@@ -87,18 +81,10 @@ export async function probeCandidates(
    * a wrong address, must not count against a delivery.
    */
   storeControl?: () => Promise<boolean>,
-  /**
-   * Places that can only find a delivery (0.1.30, the marketplace registry the AgenC kit publishes to). Asked after
-   * the candidates and before the store control. Bytes that match the fingerprint make the delivery readable; any
-   * other answer (not found, an error, a timeout, wrong or empty bytes) is ignored and changes nothing. They are
-   * never the store, and never counted as the worker's own address.
-   */
-  finders: readonly string[] = [],
-): Promise<Pick<ReadCheck, "state" | "reason">> {
-  const answers: Pick<ReadCheck, "state" | "reason">[] = [];
-  const fromStore = new Set<number>();
-  let storeSaysNo = false;
-  for (const uri of candidates) {
+): Promise<Probe> {
+  let store: Probe | undefined;
+  let worker: Probe | undefined;
+  const read = async (uri: string) => {
     let outcome: ReadOutcome;
     try {
       outcome = { kind: "bytes", bytes: await fetchBytes(uri) };
@@ -106,42 +92,39 @@ export async function probeCandidates(
       const status = (error as { status?: unknown } | null)?.status;
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
     }
-    let answer = judgeOutcome(outcome, proofHashHex);
-    if (answer.state === "unreadable" && outcome.kind === "bytes" && isOwnStore(uri)) {
-      answer = { state: "unknown", reason: `the store's own address gave bad content (${answer.reason})` };
-    }
-    if (answer.state === "readable") return answer;
-    if (isOwnStore(uri)) {
-      fromStore.add(answers.length);
-      if (outcome.kind === "http" && MISSING_STATUSES.includes(outcome.status)) storeSaysNo = true;
-    }
-    answers.push(answer);
+    const answer = judgeOutcome(outcome, proofHashHex);
+    const result = answer.state === "readable" && outcome.kind === "bytes" ? { bytes: outcome.bytes, uri } : undefined;
+    return { answer, outcome, result };
+  };
+  // Race the worker against both stores. For ordinary store-only reads keep the registry as a fallback.
+  const parallel = candidates.every(isOwnStore) ? null : candidates.map(read);
+  if (parallel) {
+    const found = await Promise.any(parallel.map(async pending => {
+      const { answer, result } = await pending;
+      if (!result) throw answer;
+      return { ...answer, result };
+    })).catch(() => null);
+    if (found) return found;
   }
-  if (proofHashHex !== null) {
-    for (const uri of finders) {
-      try {
-        const bytes = await fetchBytes(uri);
-        if (bytes.length > 0 && sha256Hex(bytes) === proofHashHex) return { state: "readable", reason: "the delivery was read from the marketplace registry" };
-      } catch {
-        // A finder that has nothing, or cannot be reached, says nothing.
-      }
+  for (const [index, uri] of candidates.entries()) {
+    const { answer, outcome, result } = await (parallel?.[index] ?? read(uri));
+    if (result) return { ...answer, result };
+    if (!isOwnStore(uri, index)) {
+      if (outcome.kind === "bytes") worker = { ...answer, workerIssue: "mismatch" };
+      else if (answer.state === "unknown") worker = { ...answer, workerIssue: "unreachable" };
+      else worker = answer;
+      continue;
     }
+    // A placeholder or broken copy at either of our stores is inconclusive, even beside a 404.
+    if (outcome.kind === "bytes") {
+      if (store?.state !== "unknown") store = { ...answer, state: "unknown", badContent: true };
+    } else if (!store || answer.state === "unknown") store = answer;
   }
-  if (storeSaysNo) {
-    // The store itself gave a definite no. A place of the worker's own that cannot be asked cannot save the delivery:
-    // otherwise a worker could keep every look at "unknown" with a pointer to a host that never answers.
-    for (let i = 0; i < answers.length; i += 1) {
-      if (!fromStore.has(i) && answers[i]!.state === "unknown") {
-        answers[i] = { state: "unreadable", reason: `the store has nothing and the worker's own address could not be read (${answers[i]!.reason})` };
-      }
-    }
-  }
-  const result = judgeAll(answers, nothingToAsk);
-  if (storeSaysNo && result.state === "unreadable" && storeControl !== undefined) {
-    const holds = await storeControl().catch(() => false);
-    if (!holds) return { state: "unknown", reason: "the store has nothing, but it could not be confirmed that it still holds other files" };
-  }
-  return result;
+  if (!store) return worker ?? nothingToAsk;
+  if (store.state === "unknown") return store;
+  if (storeControl && !await storeControl().catch(() => false))
+    return { state: "unknown", reason: "the store could not confirm it still holds other files" };
+  return worker?.workerIssue ? { ...store, workerIssue: worker.workerIssue } : store;
 }
 
 /** Looks kept per delivery: enough to show how it went, never dropping the fact that one was readable. */
@@ -160,7 +143,7 @@ export interface ReadWatch {
   checks: ReadCheck[];
   /** Some look found the delivery readable. Kept even when old looks are dropped. */
   everReadable: boolean;
-  /** Unix ms of the next look. */
+  /** Unix ms on the chain clock of the next look. */
   nextAt: number;
   /** When the person was told (unix ms), once for a delivery found unreadable. */
   warnedAt?: number;
@@ -180,12 +163,12 @@ export function newWatch(key: string): ReadWatch {
  */
 export function recordCheck(watch: ReadWatch, check: ReadCheck): ReadWatch {
   const checks = [...watch.checks, check];
-  while (checks.length > MAX_KEPT_CHECKS) checks.splice(checks.every(kept => kept.state === check.state) ? 1 : 0, 1);
+  while (checks.length > MAX_KEPT_CHECKS) checks.splice(firstMiss(checks) === checks[0] ? 1 : 0, 1);
   return {
     ...watch,
     checks,
     everReadable: watch.everReadable || check.state === "readable",
-    nextAt: check.at + nextCheckDelayMs(watch.checks.length + 1),
+    nextAt: (check.chainAt ?? check.at) + nextCheckDelayMs(watch.checks.length + 1),
   };
 }
 
@@ -205,8 +188,58 @@ export function turnDownCanOpenFirst(firstLookAt: number, windowEndsAt: number):
   return windowEndsAt - firstLookAt > CHANGE_REQUEST_WITHIN_MS + AUTO_TURN_DOWN_EARLIEST_MS;
 }
 
+/**
+ * Time an automatic "Ask for changes" needs before the review deadline. A buyer decision carries the newest
+ * confirmed blockhash with its whole life (`reviewBlockhash`: 150 blocks, about 30 s measured on mainnet in December
+ * 2026, up to about 60 s when blocks come slower), after the signer reads the task and the submission again through a
+ * connection that allows 2 calls a second. Its clock guard (`sendChangesRequest`) refuses a landing after the
+ * deadline, and that still spends the fee and leaves the job saying the wallet is checking its change request. So
+ * the margin holds the hash's whole life and its confirmation, as the worker's release margin does
+ * (agenc-worker `RELEASE_LANDING_MARGIN_SECS`). It was 10 s for a hash that lived about 3 s.
+ */
+export const REQUIRED_FILE_LANDING_MARGIN_SECS = 120;
+
 /** The two looks that count must be at least this far apart. */
 export const AUTO_TURN_DOWN_MIN_GAP_MS = 30 * 60_000;
+/** A different missing file, an uncertain answer or a missing chain time starts a new interval. */
+function firstMiss(checks: readonly ReadCheck[]): ReadCheck | undefined {
+  const last = checks.at(-1);
+  if (last?.state !== "unreadable" || last.chainAt === undefined) return;
+  let index = checks.length - 1;
+  while (index > 0) {
+    const earlier = checks[index - 1]!;
+    if (earlier.state !== "unreadable" || earlier.chainAt === undefined) break;
+    // A recovered file drops out. Every remaining name must have been absent throughout the interval.
+    if (last.missing ? !last.missing.every(name => earlier.missing?.includes(name)) : earlier.missing) break;
+    index--;
+  }
+  return checks[index];
+}
+
+/** Even a prompt second look must leave the entire landing margin. */
+export function turnDownFits(watch: ReadWatch, deadline: number): boolean {
+  const first = firstMiss(watch.checks)?.chainAt;
+  const last = watch.checks.at(-1)?.chainAt;
+  return !watch.everReadable && first !== undefined && last !== undefined &&
+    Math.max(first + AUTO_TURN_DOWN_MIN_GAP_MS, last) + REQUIRED_FILE_LANDING_MARGIN_SECS * 1000 < deadline;
+}
+
+/** Leave room for two fresh answers after uncertainty, including at the send. Keep the ordinary hourly pace
+ * for earlier rounds, where a short window gets a change request first. */
+export function nextReviewLook(watch: ReadWatch, deadline: number, lastRound: boolean, margin: number): number {
+  const last = watch.checks.at(-1);
+  if (!last || watch.everReadable || last.chainAt === undefined) return watch.nextAt;
+  const left = deadline - last.chainAt;
+  if (last.state === "unknown" && left <= CHANGE_REQUEST_WITHIN_MS && left > margin + (lastRound ? AUTO_TURN_DOWN_MIN_GAP_MS : 0))
+    return Math.min(watch.nextAt, last.chainAt + 30_000);
+  // Keep the ordinary hourly look unless the last round would run out of time.
+  if (!lastRound || (!last.missing && watch.nextAt + margin < deadline)) return watch.nextAt;
+  const first = firstMiss(watch.checks)?.chainAt;
+  if (first !== undefined && first + AUTO_TURN_DOWN_MIN_GAP_MS > last.chainAt)
+    return Math.min(watch.nextAt, first + AUTO_TURN_DOWN_MIN_GAP_MS);
+  return watch.nextAt;
+}
+
 /** The words of an automatic turn-down. */
 export const AUTO_TURN_DOWN_NOTE = "The delivery could not be read.";
 export const TURN_DOWN_NEEDS_OWNER = "The turn-down needs the owner's approval in Market. It would exceed the agent's daily limit.";
@@ -234,15 +267,9 @@ export function autoTurnDownGate(input: AutoGateInput): { ok: boolean; why: stri
   if (watch.everReadable) return { ok: false, why: "the delivery was readable once" };
   const last = watch.checks.at(-1);
   if (last === undefined || last.state !== "unreadable") return { ok: false, why: "the latest look did not find it unreadable" };
-  // The run of unreadable looks that ends now: an unknown look in between breaks it.
-  const run: ReadCheck[] = [];
-  for (let i = watch.checks.length - 1; i >= 0 && watch.checks[i]!.state === "unreadable"; i -= 1) run.unshift(watch.checks[i]!);
-  if (run.length < 2) return { ok: false, why: "fewer than two unreadable looks in a row" };
-  const first = run[0]!;
-  // The gap on the wallet's clock and, where both looks have it, on the chain's: both must be 30 minutes or more.
-  const gaps = [last.at - first.at];
-  if (first.chainAt !== undefined && last.chainAt !== undefined) gaps.push(last.chainAt - first.chainAt);
-  if (Math.min(...gaps) < AUTO_TURN_DOWN_MIN_GAP_MS) return { ok: false, why: "the looks are less than 30 minutes apart" };
+  const first = firstMiss(watch.checks);
+  if (!first || first === last) return { ok: false, why: "fewer than two timed misses in a row" };
+  if (last.chainAt! - first.chainAt! < AUTO_TURN_DOWN_MIN_GAP_MS) return { ok: false, why: "the looks are less than 30 minutes apart" };
   const left = input.windowEndsAt - now;
   if (left <= input.marginMs) return { ok: false, why: "too little time is left to send it" };
   if (left > AUTO_TURN_DOWN_WITHIN_MS) return { ok: false, why: "the review time ends in more than 3 hours" };

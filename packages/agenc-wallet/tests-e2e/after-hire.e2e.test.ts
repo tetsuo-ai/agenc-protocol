@@ -8,7 +8,7 @@ import { runMarketTool } from "../src/client/tools.js";
 import type { WalletClient } from "../src/client/socket-client.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
 import { createHostedServices, sha256Hex } from "../src/services.js";
-import { eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { ownerShown, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
 import { reviewRpc } from "./review-rpc.js";
 
@@ -97,7 +97,7 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   const noteForFirst = "First delivery has no heading.";
   const staleDraft = action === "approve" ? null : await peer.draftReview(job.id, action, noteForFirst);
   intercept = true;
-  const delayed = (staleDraft ? peer.confirmReview(job.id, staleDraft, true) : peer.approveJob(job.id, undefined, true, undefined, firstQuote.id)).then(() => null, err => err);
+  const delayed = (staleDraft ? peer.confirmReview(job.id, staleDraft, true) : peer.approveJob(job.id, undefined, true, undefined, firstQuote.id, undefined, undefined, await ownerShown(peer, job.id, firstQuote))).then(() => null, err => err);
   await capturedSend;
   const note = "Use the attached brief.";
   const draft = await wallet.draftReview(job.id, "change", note, [], buyer.id);
@@ -157,7 +157,7 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   expect(priorEntries.map(entry => entry.action)).toEqual(["change"]);
   const freshNote = "Second delivery has no heading.";
   if (action === "approve") {
-    await wallet.approveJob(job.id, undefined, true, undefined, freshQuote.id);
+    await wallet.approveJob(job.id, undefined, true, undefined, freshQuote.id, undefined, undefined, await ownerShown(wallet, job.id, freshQuote));
   } else {
     const draft = await wallet.draftReview(job.id, action, freshNote);
     await wallet.confirmReview(job.id, draft, true);

@@ -42,9 +42,11 @@ it.each(["submit", "release"] as const)("drains an approved %s after the quote i
     vi.spyOn(EarnHost.prototype, "workerLane").mockReturnValue(dispatch);
     vi.spyOn(EarnHost.prototype, "activeHeldLane").mockReturnValue(dispatch);
     const state = worker.emptyState();
+    state.agentIdHex = "a".repeat(64);
     state.openClaim = { task: address, chosen: true, phase: "executed", claimedAt: new Date().toISOString(),
       execution: { executedAt: new Date().toISOString(), rewardAmount: "1", resultBytesBase64: "YQ==", resultHashHex: createHash("sha256").update("a").digest("hex") } };
     worker.saveState(ctx.stateDir, state);
+    worker.recordRoomResult(ctx.stateDir, state.openClaim);
     const sim = { fee: "0", changes: [] };
     vi.spyOn(worker, "heldWork").mockResolvedValue({ task: address, claimAccount: address, claimedAt: now, taskGeneration: null,
       title: "Test", worker: address, reward: "1", deposit: "0", payout: "1", deadline: now + 600, expiresAt: now + 600,

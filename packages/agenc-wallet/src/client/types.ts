@@ -230,7 +230,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work"] as const);
 
 export interface WalletOverview {
   /**
@@ -243,6 +243,10 @@ export interface WalletOverview {
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
    * - "own-delivery": `work.write` takes a delivery the owner wrote for a chosen job, in place of its room's result.
+   * - "own-delivery-v2": exact text bytes, work.quote expectedResultHash and owner recovery of the previous text.
+   * - "scoped-work": separate proposals, Jobs-only drafts, room provenance and claim-bound cards.
+   * - "file-review": a file need not have a name. The owner can inspect a public text in its place.
+   * - "delivery-display": owner payouts check the displayed text, list, claim and round.
    * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
    * Clients may ignore this field and any capability they do not recognize.
    */
@@ -440,6 +444,8 @@ export type JobStatus =
   | "failed";
 
 export interface JobResult {
+  /** The saved preview preserves the original text and splits files before checking for a drawing. */
+  literalPreview?: true;
   /** The delivered text, when it could be fetched and is text. */
   text: string | null;
   /** True when text is a preview. Read jobs.delivery for the complete text. */
@@ -527,6 +533,10 @@ export interface JobView {
   resultReady?: true;
   /** Buyer notice about a required delivery file. */
   requiredFileNotice?: string;
+  /** No revision remains and the required file is still missing. */
+  finalMissingFile?: true;
+  /** Public files missing at the final review or automatic turn-down. */
+  missingFiles?: string[];
   createdAt: number;
   updatedAt: number;
   task: string | null;
@@ -560,6 +570,8 @@ export interface JobView {
   };
   /** When a delivered job pays out by itself if nobody reviews it. */
   autoApproveAt: number | null;
+  /** When the wallet will first try to ask for a missing file unless the buyer decides (ms). */
+  fileChangeAt?: number;
   /** When a job nobody has started is refunded by itself. */
   autoRefundAt: number | null;
   /**
@@ -633,14 +645,19 @@ export interface JobView {
 
 /** A submitted contest entry, retained after its marketplace records close. */
 export interface ContestEntry {
+  /** The saved preview preserves the original text and splits files before checking for a drawing. */
+  literalPreview?: true;
   id: string;
   worker: string;
   recipient: string;
   hash: string;
   dataHex: string;
   files?: DeliveryFile[];
-  /** Required file names that are absent from this entry or could not be verified. */
+  /** For display only. Paying still requires a fresh check. */
+  verifiedFiles?: string[];
+  /** Required names omitted from the list or with an invalid file description. */
   missingRequiredFiles?: string[];
+  fileCheckUnavailable?: true;
   textTruncated?: boolean;
   submittedAt: number;
   status: "submitted" | "rejected" | "winner" | "released" | "closed";
@@ -669,6 +686,8 @@ export interface ContestReceipt {
 }
 
 export interface ContestQuote {
+  claim?: string;
+  submissionCount?: number;
   id: string;
   stateHash?: string;
   chainExpiry?: number;
@@ -849,13 +868,22 @@ export interface WorkerJobView {
   } | null;
   expiresAt: number | null;
   resultHash: string | null;
+  /** Owner-only work.inspect part "previous" can read this text back into the editor. */
+  previousTextHash?: string;
+  claimId?: string;
+  roomResult?: boolean;
+  jobsOnly?: boolean;
+  proposal?: boolean;
   resultBytes: number | null;
   preview: string | null;
+  /** This Submit quote shows the owner's own delivery, including its original formatting. */
+  ownDeliveryText?: string;
   canSubmit: boolean;
   canRelease: boolean;
 }
 
 export interface WorkerQuote {
+  reused?: boolean;
   flows: { label: string; from: string; to: string; amount: Money }[];
   balances: { account: string; net: Money }[];
   /** For an early release, flows and balances above apply through releaseBy.

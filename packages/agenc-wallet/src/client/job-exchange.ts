@@ -12,6 +12,11 @@ export interface OutputAgreement {
   allowTextOnly: boolean;
 }
 
+/** Undefined needs no file check. An empty list still requires one file, of any name. */
+export function requiredDeliveryFiles(agreement: OutputAgreement | undefined): readonly string[] | undefined {
+  return agreement && (agreement.requiredFiles.length || !agreement.allowTextOnly) ? agreement.requiredFiles : undefined;
+}
+
 export interface DeliveryBinding {
   task: string;
   claim: string;
@@ -21,6 +26,18 @@ export interface DeliveryBinding {
   round: number;
   deliveryHash: string;
   reviewEndsAt: number;
+}
+
+/** The owner screen binds what it displayed to one submission. */
+export interface ShownDelivery {
+  jobId: string;
+  entryId?: string;
+  claim: string;
+  generation: string;
+  round: number;
+  hash: string;
+  /** SHA-256 of JSON [text, [[name, type, bytes, sha256], ...]]. */
+  displayHash: string;
 }
 
 export interface EvidenceChunk {

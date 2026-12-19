@@ -15,9 +15,8 @@ import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { USDC, tokenLedger, rentReader } from "./token.js";
 import { money } from "./views.js";
 
-/** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
- * two. From the third delivery on, a job can only be accepted or turned down. */
-export const MAX_REVISION_ROUNDS = 3;
+import { MAX_REVISION_ROUNDS } from "./delivery-readability.js";
+export { MAX_REVISION_ROUNDS };
 
 export function reviewNote(input: unknown): string {
   if (typeof input !== "string" || !input.trim() || input.trim().length > 2000) {

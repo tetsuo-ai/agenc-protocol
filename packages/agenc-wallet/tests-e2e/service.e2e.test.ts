@@ -15,7 +15,7 @@ import { agentToken, serveWallet, type WalletServer } from "../src/server.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { DEFAULT_PAUSE_MS, RpcBusyError } from "../src/rpc-limit.js";
 import { WalletError } from "../src/errors.js";
-import { REVIEW_ALLOWANCE, eventually, startWorld, type World } from "./harness.js";
+import { ownerShown, REVIEW_ALLOWANCE, eventually, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
 let server: WalletServer | null = null;
@@ -325,7 +325,9 @@ describe("the wallet service", () => {
       await expect(client.call("jobs.dispute", { jobId })).rejects.toThrow();
     }
     await expect(agent.call("jobs.approve", { jobId, quoteId: quote!.id })).rejects.toThrow(/Market/);
-    const { job: paid } = await owner.call("jobs.approve", { jobId, quoteId: quote!.id });
+    await expect(owner.call("jobs.approve", { jobId, quoteId: quote!.id })).rejects.toThrow(/updated app/);
+    const shown = await ownerShown(world!.wallet, jobId, quote!);
+    const { job: paid } = await owner.call("jobs.approve", { jobId, quoteId: quote!.id, shown });
     expect(paid.status).toBe("paid");
 
     const list = await runMarketTool(agent, agentView.id, "market_status", {});
@@ -372,7 +374,9 @@ describe("the wallet service", () => {
     });
     expect(starred.ok).toBe(false);
     expect((await agent.call("jobs.get", { jobId: posted.job!.job_id })).job.status).toBe("delivered");
-    const { job: paid } = await owner.call("jobs.approve", { jobId: posted.job!.job_id, quoteId: delivered.job!.review!.quote_id });
+    const jobId = posted.job!.job_id;
+    const shown = await ownerShown(world!.wallet, jobId, (await owner.call("jobs.reviewRecord", { jobId })).quote!);
+    const { job: paid } = await owner.call("jobs.approve", { jobId, quoteId: delivered.job!.review!.quote_id, shown });
     expect(paid.status).toBe("paid");
     const { jobs } = await agent.call("jobs.list", {});
     expect(jobs).toHaveLength(1);

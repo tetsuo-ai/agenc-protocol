@@ -11,8 +11,8 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 // they return is re-checked here against what the chain recorded.
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
-import { MISSING_STATUSES, probeCandidates, type ReadState } from "./delivery-readability.js";
-import { createPublicUriFetcher, JobSpecError, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { MISSING_STATUSES, probeCandidates, type ReadCheck } from "./delivery-readability.js";
+import { createPublicUriFetcher, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
@@ -216,7 +216,8 @@ export interface MarketServices {
   fetchResult(input: {
     proofHashHex: string;
     resultData: Uint8Array;
-    onMiss?: (why: DeliveryMiss) => void;
+    onMiss?: (why: DeliveryMiss, workerIssue?: ReadCheck["workerIssue"]) => void;
+    confirmMissing?: boolean;
   }): Promise<{ bytes: Uint8Array; uri: string | null } | null>;
   /** Delivery publishing for an agent that earns, or null when unavailable. */
   resultUploader(signer: KeyPairSigner): ResultUploader | null;
@@ -242,11 +243,9 @@ export interface MarketServices {
   probeFile?(sha256Hex: string, timeoutMs: number): Promise<FileProbe>;
   fetchReviewEvidence?(uri: string, hash: string): Promise<Uint8Array | null>;
   /**
-   * Whether a delivery can be read, decided on what each place answered (0.1.29): only a definite answer (404, 410,
-   * an empty body, a fingerprint that does not match) is "unreadable"; a lost connection, a timeout or a 5xx is
-   * "unknown". Absent where there is no delivery store to ask (a practice network).
+   * A verified copy anywhere wins. Otherwise the configured stores decide.
    */
-  probeDelivery?(input: { proofHashHex: string; resultData: Uint8Array }): Promise<{ state: ReadState; reason: string }>;
+  probeDelivery?(input: { proofHashHex: string; resultData: Uint8Array }): Promise<Pick<ReadCheck, "state" | "reason" | "workerIssue">>;
   /** Resolver for `agenc://` job-spec addresses the earn side may meet. */
   resolveAgencUri?: UriFetcher;
   /**
@@ -391,7 +390,7 @@ export function decodeResultPointer(resultData: Uint8Array): string {
   let end = resultData.length;
   while (end > 0 && resultData[end - 1] === 0) end -= 1;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(resultData.subarray(0, end)).trim();
+    return new TextDecoder("utf-8", { fatal: true }).decode(resultData.subarray(0, end)).trim().replace(/^https:\/\//i, "https://");
   } catch {
     return "";
   }
@@ -592,6 +591,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   let knownInStore: string | null = null;
   const ownStoreFetcher: UriFetcher = async (uri) => {
     const bytes = await publicFetcher(uri);
+    if (bytes.length > MAX_RESULT_BYTES) throw new Error("Delivery exceeds the size limit.");
     const hash = artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/artifacts/`) ? uri.slice(`${artifactBaseUrl}/artifacts/`.length) : "";
     if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;
     return bytes;
@@ -623,6 +623,24 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   };
   const readRegistry = (hash: string) => artifactRegistryUrl === null ? null
     : readFileAt(publicFetcher, `${artifactRegistryUrl}/${hash}`, hash);
+  // Role comes from the source of the address, even when the worker names a path on a store's host.
+  async function readDelivery(hash: string, data: Uint8Array, confirmMissing: boolean) {
+    const pointer = decodeResultPointer(data);
+    const digest = digestFromPointer(pointer);
+    const stores = artifactBaseUrl !== null || artifactRegistryUrl !== null;
+    const valid = HEX64.test(hash);
+    const sources: string[] = [];
+    const worker = /^https:\/\//.test(pointer);
+    if (valid && (digest === null || digest === hash)) {
+      if (worker) sources.push(pointer);
+      if (artifactBaseUrl !== null) sources.push(`${artifactBaseUrl}/artifacts/${hash}`);
+      if (artifactRegistryUrl !== null) sources.push(`${artifactRegistryUrl}/${hash}`);
+    }
+    return probeCandidates(sources, hash, ownStoreFetcher, valid && stores
+      ? { state: "unreadable", reason: "the pointer names another delivery" }
+      : { state: "unknown", reason: "there is no delivery address to check" },
+      (_, i) => !worker || i > 0, confirmMissing && artifactBaseUrl !== null ? storeControl : undefined);
+  }
   const storeControl = async (): Promise<boolean> => {
     if (artifactBaseUrl === null) return false;
     // An object this process knows is the only control: if it is gone, the answer is no.
@@ -943,55 +961,14 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     },
 
     async probeDelivery({ proofHashHex, resultData }) {
-      const pointer = decodeResultPointer(resultData);
-      const candidates: string[] = [];
-      if (/^https:\/\//.test(pointer)) candidates.push(pointer);
-      const digest = digestFromPointer(pointer);
-      if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
-        candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
-      }
-      const registryAsk = artifactRegistryUrl !== null && (digest === null || digest === proofHashHex);
-      // No place to ask: a delivery that names none, in a network with a store, was published nowhere. Without a store
-      // there is nothing to say either way.
-      const nothingToAsk = artifactBaseUrl === null
-        ? { state: "unknown" as const, reason: "this network has no delivery store to ask" }
-        : { state: "unreadable" as const, reason: "the delivery names no place that has it" };
-      return probeCandidates(candidates, HEX64.test(proofHashHex) ? proofHashHex : null, ownStoreFetcher, nothingToAsk,
-        uri => artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/`), storeControl,
-        registryAsk && HEX64.test(proofHashHex) ? [`${artifactRegistryUrl}/${proofHashHex}`] : []);
+      const { result: _bytes, ...answer } = await readDelivery(proofHashHex, resultData, true);
+      return answer;
     },
 
-    async fetchResult({ proofHashHex, resultData, onMiss }) {
-      if (!HEX64.test(proofHashHex)) return null;
-      const pointer = decodeResultPointer(resultData);
-      const candidates: string[] = [];
-      if (/^https:\/\//.test(pointer)) candidates.push(pointer);
-      const digest = digestFromPointer(pointer);
-      if (artifactBaseUrl !== null && (digest === null || digest === proofHashHex)) {
-        candidates.push(`${artifactBaseUrl}/artifacts/${proofHashHex}`);
-      }
-      // Why nothing came back: every place said it has no such delivery (or there was none to ask), some place
-      // could not be reached, or what came back is not what the provider recorded.
-      let why: DeliveryMiss = "unpublished";
-      for (const uri of candidates) {
-        try {
-          const bytes = await ownStoreFetcher(uri);
-          if (bytes.length <= MAX_RESULT_BYTES && sha256Hex(bytes) === proofHashHex) {
-            return { bytes, uri };
-          }
-          if (why !== "unreachable") why = "mismatch";
-        } catch (error) {
-          // Try the next place; a miss is not an error. Only a place that answered it has no such delivery (a 404)
-          // says it is not there: anything else may be there once the place answers.
-          if (!(error instanceof JobSpecError) || error instanceof JobSpecUnreachableError) why = "unreachable";
-        }
-      }
-      // The registry can only find the delivery; a miss there never changes why.
-      if (artifactRegistryUrl !== null && (digest === null || digest === proofHashHex)) {
-        const found = await readRegistry(proofHashHex);
-        if (found?.state === "found" && found.bytes.length > 0) return { bytes: found.bytes, uri: `${artifactRegistryUrl}/${proofHashHex}` };
-      }
-      onMiss?.(why);
+    async fetchResult({ proofHashHex, resultData, onMiss, confirmMissing = false }) {
+      const answer = await readDelivery(proofHashHex, resultData, confirmMissing);
+      if (answer.result) return answer.result;
+      onMiss?.(answer.state === "unreadable" ? "unpublished" : answer.badContent ? "mismatch" : "unreachable", answer.workerIssue);
       return null;
     },
 
