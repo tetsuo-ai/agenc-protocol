@@ -1642,6 +1642,12 @@ export class AgencWallet {
   }
 
   #offlineBalances(busy = false): BalanceSnapshot {
+    this.#balances = this.#localBalances(busy);
+    return this.#balances;
+  }
+
+  /** A control read must never replace a good cache entry or extend its lifetime. */
+  #localBalances(busy = false): BalanceSnapshot {
     // The last figures seen: from this run, else from the journal.
     const values = new Map(this.#balances?.values ?? []);
     for (const [id, lamports] of Object.entries(this.#store.state.lastSeenLamports ?? {})) {
@@ -1649,8 +1655,7 @@ export class AgencWallet {
     }
     const last = this.#store.state.lastMainLamports;
     if (!values.has(MAIN_KEY) && last !== null) values.set(MAIN_KEY, BigInt(last));
-    this.#balances = { at: this.#now(), values, usdc: null, offline: true, ...(busy && { rpcBusy: true }) };
-    return this.#balances;
+    return { at: this.#now(), values, usdc: null, offline: true, ...(busy && { rpcBusy: true }) };
   }
 
   /** The balances have changed: read them again next time, but keep the last ones to fall back on. */
@@ -1851,11 +1856,11 @@ export class AgencWallet {
     return held;
   }
 
-  #offerView(agent: AgentRecord, offer: OfferRecord, rate: number | null): OfferView {
+  #offerView(agent: AgentRecord, offer: OfferRecord, rate: number | null, localOnly = false): OfferView {
     const status = offer.status === "awaiting_approval" ? "problem" : offer.status;
     const reason = offer.wanted ? this.#offOfferReason(agent, offer) : null;
     // Nothing is wrong with the service: the send that lists it waits for tomorrow's limit. Say until when.
-    const held = offer.wanted && reason === null ? this.#chain.savingNotice?.message : undefined;
+    const held = !localOnly && offer.wanted && reason === null ? this.#chain.savingNotice?.message : undefined;
     const statusText: Record<OfferView["status"], string> = {
       getting_ready: agent.earn.enabled
         ? held ?? "Getting ready to go on offer."
@@ -1887,16 +1892,18 @@ export class AgencWallet {
   #agentView(
     agent: AgentRecord,
     balances: BalanceSnapshot,
-    rate: number | null,
-    facts: RegistrationFacts | null,
-    costs: ServiceCosts,
+    panel?: { rate: number | null; facts: RegistrationFacts | null; costs: ServiceCosts },
   ): AgentView {
+    // Without a panel read, only a durable retirement may mask an enabled agent.
+    const rate = panel?.rate ?? null;
+    const facts = panel?.facts ?? null;
+    const costs = panel?.costs ?? this.#serviceCostLamports ?? { offer: null, words: null };
     const balance = balances.values.get(agent.id) ?? null;
     const earn = this.#earn.state(agent.id);
     const retired = agent.earn.retiredAt != null || facts?.retired === true;
     // A service the person took off offer is still listed, so it can be
     // offered again.
-    const offers = agentOffers(agent).map((offer) => this.#offerView(agent, offer, rate));
+    const offers = agentOffers(agent).map((offer) => this.#offerView(agent, offer, rate, !panel));
     return {
       id: agent.id,
       name: agent.name,
@@ -1946,13 +1953,9 @@ export class AgencWallet {
     const [balances, rate] = await Promise.all([this.#readBalances("refresh"), this.#panelRate()]);
     const agent = this.#agentRecord(agentId);
     if (agentOffers(agent).length) await this.#marketFeeBps();
-    return this.#agentView(
-      agent,
-      balances,
-      rate,
-      await this.#registrationFacts(agent),
-      await this.#serviceCosts(),
-    );
+    return this.#agentView(agent, balances, {
+      rate, facts: await this.#registrationFacts(agent), costs: await this.#serviceCosts(),
+    });
   }
 
   #serviceCostLamports: ServiceCosts | null = null;
@@ -2210,21 +2213,44 @@ export class AgencWallet {
     return read;
   }
 
+  #orderedAgents(state: Readonly<WalletState>): AgentRecord[] {
+    return Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
   /**
-   * `fresh` reads the balances and each agent's marketplace record again now:
-   * for a view just opened, a focused window, Refresh, and after the person's
-   * own action. Without it a recent read is shown (balances 120 s).
+   * `fresh` reads balances and registrations for a panel refresh.
+   * `localOnly` is for admission and shutdown checks. Answer before touching
+   * the panel caches, the history schedule or any pending network read.
    */
-  async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
+  async overview(options: MethodParams<"overview"> = {}): Promise<WalletOverview> {
+    if (options.localOnly === true) {
+      const state = this.#store.state;
+      const balances = this.#localBalances();
+      return this.#overviewView(state, balances, this.#orderedAgents(state).map(agent => this.#agentView(agent, balances)));
+    }
+
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     const [balances, rate] = await Promise.all([readFor("display", () => this.#readBalances(fresh ? "panel" : "cached")), this.#panelRate()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
-    const ordered = Object.values(state.agents).sort((a, b) => a.createdAt - b.createdAt);
+    const ordered = this.#orderedAgents(state);
     const facts = await readFor("display", () => Promise.all(ordered.map((agent) => this.#registrationFacts(agent))));
     const [costs] = await Promise.all([this.#serviceCosts(), !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
+    const agents = ordered.map((agent, index) => this.#agentView(agent, balances, { rate, facts: facts[index] ?? null, costs }));
+    return this.#overviewView(state, balances, agents, {
+      rate, postCost: this.#postCost(rate), sendPause: this.#chain.sendPause,
+    });
+  }
+
+  #overviewView(
+    state: Readonly<WalletState>,
+    balances: BalanceSnapshot,
+    agents: AgentView[],
+    panel?: { rate: number | null; postCost: WalletOverview["postCost"]; sendPause: WalletOverview["sendPause"] },
+  ): WalletOverview {
+    const rate = panel?.rate ?? null;
     return {
       businessVersion: 1,
       usdcEnabled: this.#usdcEnabled && !balances.offline,
@@ -2249,19 +2275,17 @@ export class AgencWallet {
         spent: money(state.mainSpentLamports ?? "0", rate),
       },
       held: money(this.#heldBy(null), rate),
-      agents: ordered.map((agent, index) =>
-        this.#agentView(agent, balances, rate, facts[index] ?? null, costs),
-      ),
+      agents,
       solUsd: rate,
       pendingApprovals: Object.values(state.approvals).filter(
         (approval) => approval.status === "pending",
       ).length,
       offline: balances.offline,
       ...(balances.rpcBusy && { rpcBusy: true }),
-      ...(this.#chain.sendPause && { sendPause: this.#chain.sendPause }),
+      ...(panel?.sendPause && { sendPause: panel.sendPause }),
       earning: !this.#earn.available ? "off" : this.#earn.ownJobsOnly ? "own-jobs" : "open",
       backup: this.#backupStatus(),
-      postCost: this.#postCost(rate),
+      postCost: panel?.postCost ?? null,
     };
   }
 
@@ -10578,16 +10602,17 @@ export class AgencWallet {
     return { ...saved, listing: offer?.listing ?? null, stage: offer?.status ?? "problem", error: offer?.error ?? null };
   }
 
-  async setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string): Promise<AgentView> {
+  async setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string, localOnly = false): Promise<AgentView> {
     if (enabled) this.#checkBusinessConsent();
     if (!enabled && fundingQuoteId !== undefined) throw new WalletError("BAD_REQUEST", "Turning off Earns does not use a funding quote.");
     if (minPayCents !== undefined && (!Number.isFinite(minPayCents) || minPayCents < 0))
       throw new WalletError("BAD_REQUEST", "The smallest pay must be zero or more.");
     return this.#requestPreference(agentId, { ...(!enabled && { disabled: true }),
-      ...(minPayCents !== undefined && { minPayCents }), ...(fundingQuoteId !== undefined && { fundingQuoteId }) });
+      ...(minPayCents !== undefined && { minPayCents }), ...(fundingQuoteId !== undefined && { fundingQuoteId }) },
+      undefined, !enabled && localOnly);
   }
 
-  async #requestPreference(agentId: string, request: NonNullable<AgentRecord["earn"]["pendingEnable"]>, offerAction?: string): Promise<AgentView> {
+  async #requestPreference(agentId: string, request: NonNullable<AgentRecord["earn"]["pendingEnable"]>, offerAction?: string, localOnly = false): Promise<AgentView> {
     if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
     const earn = this.#agentRecord(agentId).earn;
     const id = request.fundingQuoteId;
@@ -10627,11 +10652,11 @@ export class AgencWallet {
       current.pendingEnable = intent;
     });
     return this.#lock(`seller-confirm:${agentId}`, () => approvedSend(
-      () => this.#applyEnableIntent(agentId, intent, preferenceId),
+      () => this.#applyEnableIntent(agentId, intent, preferenceId, localOnly),
       () => approval ? approval.quote.expiresAt - this.#now() : Infinity));
   }
 
-  async #applyEnableIntent(agentId: string, intent: NonNullable<AgentRecord["earn"]["pendingEnable"]>, preferenceId?: string): Promise<AgentView> {
+  async #applyEnableIntent(agentId: string, intent: NonNullable<AgentRecord["earn"]["pendingEnable"]>, preferenceId?: string, localOnly = false): Promise<AgentView> {
     const { approval, fundingQuoteId: id } = intent;
     const current = () => {
       if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
@@ -10646,7 +10671,7 @@ export class AgencWallet {
       let result: AgentView;
       if (intent.manual && id) result = await this.#startManual(agentId, id, current);
       else if (intent.offer && id) result = await this.#setOffer(agentId, intent.offer.input, intent.offer.offerId, id, current);
-      else result = await this.#setEarn(agentId, !intent.disabled, intent.minPayCents, id, false, current);
+      else result = await this.#setEarn(agentId, !intent.disabled, intent.minPayCents, id, false, current, localOnly);
       if (this.#agentRecord(agentId).earn.preferenceId === preferenceId) this.#clearEnableIntent(agentId);
       return result;
     } catch (error) {
@@ -10660,7 +10685,7 @@ export class AgencWallet {
     }
   }
 
-  async #setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string, manual = false, admitted?:()=>void): Promise<AgentView> {
+  async #setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string, manual = false, admitted?:()=>void, localOnly = false): Promise<AgentView> {
     if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
     const agent = this.#agentRecord(agentId);
     if (enabled) this.#checkPendingFunding(agentId);
@@ -10716,6 +10741,8 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
     }));
     this.#emit({ type: "overview" });
+    // The switch has completed in the seller queue. Only the reply can skip the refresh.
+    if (!enabled && localOnly) return this.#agentView(this.#agentRecord(agentId), this.#localBalances());
     return this.#oneAgentView(agentId);
   }
 
@@ -12046,6 +12073,8 @@ export class AgencWallet {
     await this.#watchFrozenWork().catch((error) => {
       this.#log(`turned-down work check: ${describeError(error)}`);
     });
+    // A closing wallet joins the current pass. Do not start a new deposit read or refill.
+    if (this.#closed) return;
     // A targeted read can run a few seconds before housekeeping. Keep
     // deposit checks running even if the jobs were already served.
     const active = Object.values(this.#store.state.jobs).some(job => job.phase === "active" && (this.#absent.get(job.id) ?? 0) < 2);
@@ -12053,6 +12082,7 @@ export class AgencWallet {
     await this.#noticeDepositsIfChanged(quiet, periodic ? this.#jobBalances : undefined).catch((error) => {
       this.#log(`deposit check: ${describeError(error)}`);
     });
+    if (this.#closed) return;
     await this.#refill().catch((error) => {
       this.#log(`refill: ${describeError(error)}`);
     });
@@ -12133,6 +12163,7 @@ export class AgencWallet {
     this.#balanceReadDue = false;
     const balances = shared && this.#balances === shared && now >= shared.at && now - shared.at < MARKET_JOB_MS
       ? shared : await this.#readBalances("pass");
+    if (this.#closed) return;
     this.#balancePass = balances.offline ? null : { at: now, wallets };
     const key = this.#balanceKey(balances);
     const seen = this.#historySeen;
@@ -12186,6 +12217,7 @@ export class AgencWallet {
   async #noticeDeposits(mode: "all" | "unfinished" | "requested" = "all"): Promise<void> {
     // One reader of the history checkpoints at a time: the housekeeping pass, or a send that just landed.
     await this.#lock("money-history", async () => {
+      if (this.#closed) return;
       const wallets = this.#walletIds();
       const own = new Set<string>(wallets.map(a => a.address));
       const tokenOwners = new Set(Object.values(this.#store.state.moneyCursors ?? {}).map(cursor => cursor.owner));
@@ -12194,6 +12226,7 @@ export class AgencWallet {
       const reads: HistoryReads = new Map();
       let received = false;
       for (const { id, address: account } of wallets) {
+        if (this.#closed) break;
         await indexAccountChanges(this.#chain, this.#store, account, this.mainAddress, own, (draft, row) => {
           received = true;
           this.#note(draft, { kind: "added", text: "Money arrived in your balance.", lamports: BigInt(row.delta) + BigInt(row.payerFee), signature: row.signature });

@@ -230,7 +230,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview"] as const);
 
 export interface WalletOverview {
   /**
@@ -238,6 +238,7 @@ export interface WalletOverview {
    * - "earn-finishing": `earn.set({ enabled: false })` replies as soon as
    *   the agent takes no new job. While its job is still in progress,
    *   `earn.state` is "finishing", never "off".
+   * - "local-overview" supports localOnly on overview and on the reply to earn.set(false).
    * - "contests": contest posting, entry review and quoted prize release.
    * - "job-spend-quotes": durable call outcomes, paged approvals and all-in daily limits.
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.

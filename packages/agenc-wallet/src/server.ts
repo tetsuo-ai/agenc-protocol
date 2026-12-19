@@ -251,7 +251,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       book().proposed(g.connectionId,g.jobId,g.payer);
       return {draft};
     },
-    overview: (p) => wallet.overview({ fresh: p?.fresh === true }),
+    overview: (p) => wallet.overview({ fresh: p?.fresh === true, localOnly: p?.localOnly === true }),
     "polls.set": async (p, session) => {
       if (!owner(session)) throw new WalletError("NOT_ALLOWED", "Only the person's own app sets the polling pace.");
       return { ...wallet.setPolls(object(p ?? {})) };
@@ -394,7 +394,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     }),
     "activity.list": async (params) => ({ activity: await wallet.listActivity(params.limit) }),
     "earn.set": (params) =>
-      wallet.setEarn(text(params.agentId, "agent"), params.enabled === true, params.minPayCents, params.fundingQuoteId),
+      wallet.setEarn(text(params.agentId, "agent"), params.enabled === true, params.minPayCents, params.fundingQuoteId, params.localOnly === true),
     "earn.quote": (params) => wallet.quoteEarn(text(params.agentId, "agent"), params.offer, params.offerId, params.minPayCents),
     "earn.approveFunding": (params) => wallet.approveEarnFunding(text(params.quoteId, "quote")),
     "earn.offer": (params) =>
@@ -642,6 +642,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             }
             const params = object(request.params ?? {});
             watching = activeSession.role === "owner" && params.workWatch === true &&
+              !(method === "overview" && params.localOnly === true) &&
               (method === "overview" || method === "work.pending" || method === "work.list" || method === "work.quote");
             const retryAt = watching ? options.wallet.workWatchRetryAt() : undefined;
             if (retryAt !== undefined) {
