@@ -28,10 +28,10 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { buildPrompt, correctChosenWork, decodeTaskDescription, JobSpecError, isOwnResult, keepOwnResult, ownResultTerms, OwnResultRefused } from "@tetsuo-ai/agenc-worker";
+import { buildPrompt, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
 import { prepareOutbox } from "./outbox.js";
-import { ownDelivery } from "./own-delivery.js";
-import { checkWorkFiles, correctionInputs, inspectWorkChunk, workFileSource } from "./work-inspection.js";
+import { deliveryText, ownDelivery } from "./own-delivery.js";
+import { checkWorkFiles, correctionInputs, hasDeliveryFiles, inspectWorkChunk, workFileSource } from "./work-inspection.js";
 import { readJobParties } from "./job-parties.js";
 import { projectInbox } from "./action-inbox.js";
 import type { PortableBusiness, RecoveryView } from "./client/business.js";
@@ -69,7 +69,7 @@ import { findAgentStatsPda, getAgentStatsSize } from "@tetsuo-ai/marketplace-sdk
 import type { SellerOfferInput } from "./client/protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner } from "@solana/kit";
@@ -1220,6 +1220,7 @@ export class AgencWallet {
         ? watchPaidClaims(config.dataDir, Object.keys(store.state.agents), config.parentExecutions, store.state.businessRecovery?.requiresConsent) : undefined;
       const wallet = new AgencWallet(config, vault, store, () => { unwatch?.(); releaseLock(); }, unwatch);
       for (const agent of Object.values(store.state.agents)) {
+        wallet.#earn.cleanOutbox(agent.id, true);
         wallet.#backgroundWork(wallet.#resumeEarning(agent.id));
       }
       return wallet;
@@ -8681,7 +8682,20 @@ export class AgencWallet {
     return failure instanceof KeyDoorUnavailable ? failure.message : "The service failed its job room check.";
   }
 
-  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false): Promise<MethodResult<"work.list">> {
+  /** A chat agent can ask for a card. Only the owner sees a personal draft on it or in Jobs. */
+  #agentWorkView(agentId: string, job: WorkerQuote["job"]) {
+    if (!job.resultHash) return job;
+    try {
+      const dir = this.#earn.stateDir(agentId);
+      const claim = loadWorkerState(dir).openClaim;
+      if (claim?.task === job.task && claim.execution?.resultHashHex === job.resultHash &&
+          !isOwnResult(dir, job.task, job.resultHash, claim)) return job;
+    } catch { /* An unreadable or changed result has no agent preview. */ }
+    const { ownDeliveryText: _ownText, ...shown } = job;
+    return { ...shown, preview: null };
+  }
+
+  async openWork(agentId: string, offset = 0, task?: string, resultWatch = false, forAgent = false): Promise<MethodResult<"work.list">> {
     if (!Number.isSafeInteger(offset) || offset < 0) throw new WalletError("BAD_REQUEST", "That page is not available.");
     this.#agentRecord(agentId);
     const target = task === undefined ? undefined : workAddress(task);
@@ -8732,6 +8746,9 @@ export class AgencWallet {
             : await browseOpenWork(inspect, agent, offset, target);
           return { held, page };
         }));
+      const marker = held && !resultWatch && !forAgent ? loadWorkerState(ctx.stateDir).openClaim : null;
+      const previous = marker && marker.task === held?.task && marker.execution?.resultHashHex === held?.resultHash
+        ? previousOwnText(ctx.stateDir, marker) : undefined;
       const view = (job: OpenWork | HeldWork) => workerJob(job, rate, this.#chain.transferFeeLamports);
       // Jobs left out only because this agent's own money cannot pay to take them (rt15-a): how many, and the least it needs.
       const short = "shortOfMoney" in page ? page.shortOfMoney : undefined;
@@ -8741,7 +8758,10 @@ export class AgencWallet {
         ...("shortOfUsdc" in page && page.shortOfUsdc && { shortOfUsdc: page.shortOfUsdc }),
         // The page's listing was gone, so this is page 1 of a new one (review 0.1.17 money 8, MAJOR 1).
         ...("relisted" in page && page.relisted && { relisted: true as const }),
-        ...(short && { shortOfMoney: { jobs: short.jobs, needs: money(short.neededLamports, rate), add: amountWords(rate).add(BigInt(short.neededLamports)) } }), jobs: page.jobs.map(view), next: page.next, held: held ? { ...view(held), canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId) && this.#agentRecord(agentId).earn.enabled } : null };
+        ...(short && { shortOfMoney: { jobs: short.jobs, needs: money(short.neededLamports, rate), add: amountWords(rate).add(BigInt(short.neededLamports)) } }), jobs: page.jobs.map(view), next: page.next, held: held ? {
+          ...(forAgent ? this.#agentWorkView(agentId, view(held)) : view(held)),
+          ...(previous && { previousTextHash: createHash("sha256").update(previous).digest("hex") }),
+          canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId) && this.#agentRecord(agentId).earn.enabled } : null };
     });
   }
 
@@ -8766,10 +8786,17 @@ export class AgencWallet {
     this.#agentRecord(agentId);
     const stateDir = this.#earn.stateDir(agentId);
     const marker = loadWorkerState(stateDir).openClaim;
+    if (part === "previous" && marker?.task === task) {
+      const previous = previousOwnText(stateDir, marker);
+      if (!previous) throw new WalletError("NOT_FOUND", "Refresh Jobs to check the saved text.");
+      return { ...await inspectWorkChunk(previous, hash, "text", offset, 0, async () => null, false, previous), part };
+    }
     if (!marker?.chosen || marker.task !== task || marker.execution?.resultHashHex !== hash)
       throw new WalletError("NOT_FOUND", "Review the current room result.");
-    return inspectWorkChunk(Buffer.from(marker.execution.resultBytesBase64, "base64"), hash, part, offset,
-      marker.modelBudget?.correctionCents ?? 0, workFileSource(stateDir, sha => this.#services.fetchFile(sha)), fileCorrectionAllowed(stateDir, task, this.#earn.connectedAgent(agentId)));
+    const body = Buffer.from(marker.execution.resultBytesBase64, "base64");
+    return inspectWorkChunk(body, hash, part, offset, marker.modelBudget?.correctionCents ?? 0,
+      workFileSource(stateDir, sha => this.#services.fetchFile(sha)), fileCorrectionAllowed(stateDir, task, this.#earn.connectedAgent(agentId)),
+      isOwnResult(stateDir, task, hash, marker) ? deliveryText(body) : undefined);
   }
 
   async correctWork(agentId: string, task: string, hash: string, note: string) {
@@ -8780,12 +8807,29 @@ export class AgencWallet {
           if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
         }
         this.#emit({type: "overview"});
-        const fetch = workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha));
-        const result = await correctChosenWork(ctx, agent, signal, workAddress(task), hash, note,
-          body => correctionInputs(body, fetch, fileCorrectionAllowed(ctx.stateDir, task, this.#earn.connectedAgent(agentId))), body => checkWorkFiles(body, fetch));
+        // A room empties its outbox on entry. Keep the held files intact until the replacement is checked and saved.
+        const outbox = path.join(ctx.stateDir, "outbox");
+        const staging = path.join(ctx.stateDir, "correction-outbox");
+        const room = ctx.reviewRoom;
+        const correction: WorkerContext = !room ? ctx : { ...ctx, reviewRoom: { ...room, execute: options => {
+          prepareOutbox(staging);
+          return room.execute({ ...options, argv: options.argv.map(arg => arg === outbox ? staging : arg) });
+        } } };
+        const local = workFileSource(ctx.stateDir, async () => null);
+        const staged = workFileSource(ctx.stateDir, async () => null, "correction-outbox");
+        const result = await correctChosenWork(correction, agent, signal, workAddress(task), hash, note,
+          body => correctionInputs(body, local, fileCorrectionAllowed(ctx.stateDir, task, this.#earn.connectedAgent(agentId))), async body => {
+            const move = new Set<string>();
+            await checkWorkFiles(body, async sha => {
+              const file = await staged(sha);
+              if (file) move.add(sha);
+              return file ?? local(sha);
+            });
+            for (const sha of move) renameSync(path.join(staging, sha), path.join(outbox, sha));
+          });
         this.#emit({type: "overview"});
         return result;
-      } finally { finish?.(); }
+      } finally { this.#earn.cleanOutbox(agentId); finish?.(); }
     });
   }
 
@@ -8812,23 +8856,34 @@ export class AgencWallet {
       // Every other fault comes before the room stops: the network, the text itself, a full disk.
       const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target)).catch(refused);
       const { body, file } = ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);
-      const keepFile = () => {
-        if (!file) return;
-        const outbox = path.join(this.#earn.stateDir(agentId), "outbox");
-        prepareOutbox(outbox);
-        writeFileSync(path.join(outbox, file.sha256), file.content, { mode: 0o600 });
-      };
-      keepFile();
-      release ??= this.#earn.holdRoom(agentId);
-      return await this.#workLane(agentId, "correct")(async ctx => {
-        keepFile(); // A room empties the outbox when it starts, and one may have started again just now.
-        const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount);
-        for (const [id, { quote }] of this.#workQuotes) {
-          if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
+      const dir = this.#earn.stateDir(agentId);
+      const outbox = path.join(dir, "outbox");
+      // Check space before stopping the room. Keep the draft outside its outbox until we have the worker lane.
+      const staged = file && path.join(dir, ".own-delivery-" + randomBytes(16).toString("hex"));
+      try {
+        if (file && staged) {
+          prepareOutbox(outbox);
+          writeFileSync(staged, file.content, { flag: "wx", mode: 0o600, flush: true });
         }
-        this.#emit({ type: "overview" });
-        return kept;
-      }).catch(refused);
+        release ??= this.#earn.holdRoom(agentId);
+        return await this.#workLane(agentId, "correct")(async ctx => {
+          try {
+            const current = loadWorkerState(ctx.stateDir).openClaim;
+            if (current?.claimedAt !== held.claimedAt || current.revisionSubmissionCount !== held.revisionSubmissionCount)
+              throw new OwnResultRefused("The job changed. Refresh Jobs and review the current request.");
+            if (file && staged) {
+              prepareOutbox(outbox);
+              renameSync(staged, path.join(outbox, file.sha256));
+            }
+            const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount, deliveryText);
+            for (const [id, { quote }] of this.#workQuotes) {
+              if (quote.agentId === agentId && quote.job.task === task && quote.action === "submit") this.#workQuotes.delete(id);
+            }
+            this.#emit({ type: "overview" });
+            return kept;
+          } finally { this.#earn.cleanOutbox(agentId); }
+        }).catch(refused);
+      } finally { if (staged) rmSync(staged, { force: true }); }
     } finally { release?.(); }
   }
 
@@ -9066,11 +9121,26 @@ export class AgencWallet {
     }));
   }
 
-  async quoteWork(agentId: string, task: string, action: WorkAction) {
+  async #checkSubmitResult(ctx: WorkerContext, task: string, hash: string | null, expected?: string) {
+    const claim = loadWorkerState(ctx.stateDir).openClaim;
+    if (claim?.task !== task || !claim.execution || claim.execution.resultHashHex !== hash ||
+        (expected !== undefined && expected !== hash))
+      throw new WalletError("PRICE_CHANGED", "The saved delivery changed. Review the current result in Jobs.");
+    const body = Buffer.from(claim.execution.resultBytesBase64, "base64");
+    const store = ctx.config?.resultUploader;
+    if ((!store && isOwnResult(ctx.stateDir, task, hash, claim)) ||
+        ((!store || !this.#services.fileLinkPrefix) && hasDeliveryFiles(body)))
+      throw new WalletError("NOT_AVAILABLE", "The delivery store is unavailable. Reconnect and review the result in Jobs.");
+    await checkWorkFiles(body, workFileSource(ctx.stateDir, async () => null));
+    return body;
+  }
+
+  async quoteWork(agentId: string, task: string, action: WorkAction, expectedResultHash?: string, forAgent = false) {
     const target = workAddress(task);
     if (action !== "claim" && action !== "submit" && action !== "release")
       throw new WalletError("BAD_REQUEST", "Choose a worker action.");
-    const dispatch = this.#workLane(agentId, action, true);
+    // A submit quote reads, checks and publishes one card on the same lane as writes and corrections.
+    const dispatch = this.#workLane(agentId, action, action !== "submit");
     await readFor("action", () => this.#refreshWorkQuotes());
     await this.#reconcileWorkAllowance(agentId);
     const failure = action === "claim" && !this.#earn.chosenClaimTask(agentId) && this.#roomFailure(agentId);
@@ -9078,7 +9148,7 @@ export class AgencWallet {
     const rate = await this.#workRate();
     const prices = new Map<string, bigint>();
     const workSizes = new Map<string, number>();
-    return dispatch((ctx, agent) => feeQuote.run({ prices, workSizes }, async () => {
+    const result = await dispatch((ctx, agent) => feeQuote.run({ prices, workSizes }, async () => {
       const generation = this.#earn.generationFor(agentId);
       // A claim reads the same page the list does (`openWork`), and its eligibility too.
       const existing = action === "claim" ? this.#earn.chosenClaimTask(agentId) : null;
@@ -9096,13 +9166,9 @@ export class AgencWallet {
           ? new WalletError("NOT_ALLOWED", why.message, { retryable: why.retryable })
           : new WalletError("NOT_ALLOWED", WORK_JOB_UNAVAILABLE);
       }
-      let submitBody: Buffer | undefined;
-      if (action === "submit") {
-        const bytes = loadWorkerState(ctx.stateDir).openClaim?.execution?.resultBytesBase64;
-        if (!bytes) throw new WalletError("NOT_AVAILABLE", "The room result is unavailable.");
-        submitBody = Buffer.from(bytes, "base64");
-        await checkWorkFiles(submitBody, workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha)));
-      }
+      const submitBody = action === "submit"
+        ? await this.#checkSubmitResult(ctx, task, "resultHash" in job ? job.resultHash : null, expectedResultHash)
+        : undefined;
       await this.#checkWorkToken(job,action);
       const view = workerJob(job, rate, this.#chain.transferFeeLamports, action);
       if (submitBody && view.resultHash && isOwnResult(ctx.stateDir, task, view.resultHash)) {
@@ -9143,6 +9209,7 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
       return structuredClone(quote);
     }));
+    return forAgent ? { ...result, job: this.#agentWorkView(agentId, result.job) } : result;
   }
 
   async decideWork(id: string, approve: boolean) {
@@ -9151,6 +9218,7 @@ export class AgencWallet {
     if (!entry) throw unavailable();
     if (!approve) {
       this.#workQuotes.delete(id);
+      if (entry.quote.action === "submit") this.#earn.cleanOutbox(entry.quote.agentId);
       this.#emit({ type: "overview" });
       if (this.#workQuoteExpired(entry)) throw unavailable();
       return { approved: false };
@@ -9210,11 +9278,7 @@ export class AgencWallet {
           throw new WalletError("NOT_ALLOWED", "The job or its quote changed. Review a new quote.");
       };
       const authorize = async (current: OpenWork | HeldWork, reread: NonNullable<typeof readCurrent>) => {
-        if (action === "submit") {
-          const execution = loadWorkerState(ctx.stateDir).openClaim?.execution;
-          if (!execution || execution.resultHashHex !== job.resultHash) throw new WalletError("PRICE_CHANGED", "Review the revised result.");
-          await checkWorkFiles(Buffer.from(execution.resultBytesBase64, "base64"), workFileSource(ctx.stateDir, sha => this.#services.fetchFile(sha)));
-        }
+        if (action === "submit") await this.#checkSubmitResult(ctx, job.task, job.resultHash);
         rate = await this.#workRate();
         try { checkTerms(current); }
         catch (error) {

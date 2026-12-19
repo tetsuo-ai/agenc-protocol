@@ -230,7 +230,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "file-review"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review"] as const);
 
 export interface WalletOverview {
   /**
@@ -243,6 +243,7 @@ export interface WalletOverview {
    * - "job-terms": panel quotes and approvals bind the payer, costs and brief.
    * - "chosen-work": a verified picker and per-action owner quotes with itemized transfers.
    * - "own-delivery": `work.write` takes a delivery the owner wrote for a chosen job, in place of its room's result.
+   * - "own-delivery-v2": exact text bytes, work.quote expectedResultHash and owner recovery of the previous text.
    * - "file-review": a file need not have a name. The owner can inspect a public text in its place.
    * - "room-ready": Desktop can signal readiness or recheck a seller's blocked offers.
    * Clients may ignore this field and any capability they do not recognize.
@@ -852,6 +853,8 @@ export interface WorkerJobView {
   } | null;
   expiresAt: number | null;
   resultHash: string | null;
+  /** Owner-only work.inspect part "previous" can read this text back into the editor. */
+  previousTextHash?: string;
   resultBytes: number | null;
   preview: string | null;
   /** This Submit quote shows the owner's own delivery, including its original formatting. */

@@ -24,7 +24,7 @@ import { recordServiceBudget } from "./service-budget.js";
 import { readServiceRehearsal } from "./service-rehearsal.js";
 import { validServicePin, type SellerTerms } from "./client/seller-terms.js";
 import { serviceEconomics } from "./service-economics.js";
-import { mkdirSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
@@ -38,6 +38,7 @@ import {
   clearWorkerPause,
   DEFAULT_ENDPOINT,
   hexToBytes,
+  reconcileOwnResult,
   loadState,
   saveState,
   pendingChosenSend,
@@ -66,7 +67,7 @@ import type { EarnState } from "./client/types.js";
 import { outputAgreementFromSpec } from "./client/job-exchange.js";
 import { WalletError, describeError } from "./errors.js";
 import { readAgent } from "./market.js";
-import { prepareOutbox, publishingOutbox } from "./outbox.js";
+import { prepareOutbox, pruneOutbox, publishingOutbox } from "./outbox.js";
 import type { MarketServices } from "./services.js";
 
 /** The program the worker hands each job to. */
@@ -891,6 +892,29 @@ export class EarnHost {
     }
   }
 
+  /** Called with the worker serialized, after its journal has changed or been reopened. */
+  cleanOutbox(agentId: string, restarting = false): void {
+    const dir = this.stateDir(agentId);
+    let unlock: (() => void) | undefined;
+    try {
+      if (restarting) {
+        if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+        unlock = acquireStateLock(dir);
+      }
+      const claim = loadState(dir).openClaim;
+      pruneOutbox(path.join(dir, "outbox"), claim?.execution?.resultBytesBase64);
+      pruneOutbox(path.join(dir, "correction-outbox"));
+      reconcileOwnResult(dir, claim);
+      if (restarting) for (const name of readdirSync(dir)) {
+        if (/^\.own-delivery-[0-9a-f]{32}$/.test(name))
+          rmSync(path.join(dir, name), { force: true });
+      }
+    } catch {
+      // If the journal is unreadable, leave the files alone.
+      this.#log(`earn ${agentId}: could not clean up delivery files`);
+    } finally { unlock?.(); }
+  }
+
   /** Stop this agent's room for a chosen job, and start none, until the returned call. */
   holdRoom(agentId: string): () => void {
     this.#heldRooms.set(agentId, (this.#heldRooms.get(agentId) ?? 0) + 1);
@@ -1018,7 +1042,10 @@ export class EarnHost {
         const registered = { agentId: agentIdBytes, agentPda, registered: true, justRegistered: false };
         if (reconcile) await resumeOpenClaim(ctx, registered);
         return await work(ctx, registered, this.#shutdown.signal);
-      } finally { unlock(); }
+      } finally {
+        if (!readonly || reconcile) this.cleanOutbox(agentId);
+        unlock();
+      }
     };
   }
 
@@ -1586,7 +1613,7 @@ export class EarnHost {
         } : undefined,preview);
       },
       ...(uploader !== null
-        ? { uploadFetch: fileLinkPrefix === null ? uploader.fetch : publishingOutbox(uploader.fetch, outboxDir) }
+        ? { uploadFetch: publishingOutbox(uploader.fetch, fileLinkPrefix === null ? null : outboxDir, true) }
         : {}),
       ...(this.#services.resolveAgencUri !== undefined
         ? { resolveAgencUri: this.#services.resolveAgencUri }
@@ -1868,6 +1895,8 @@ export class EarnHost {
 
   /** What every run reports alike: pay that arrived, and its own upkeep. */
   #workerEvent(agentId: string, event: WorkerLogEvent): void {
+    if (["task.submitted", "task.submission-recovered", "task.given-up", "claim.released"].includes(event.event))
+      this.cleanOutbox(agentId);
     switch (event.event) {
       case "task.claimed":
       case "task.submitted":

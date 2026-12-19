@@ -58,7 +58,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
   };
   "work.quote": {
-    params: WorkWatch & { agentId: string; task: string; action: import("./types.js").WorkAction };
+    params: WorkWatch & { agentId: string; task: string; action: import("./types.js").WorkAction; expectedResultHash?: string };
     result: import("./types.js").WorkerQuote;
   };
   "work.pending": { params: WorkWatch; result: import("./types.js").WorkerQuote[] };

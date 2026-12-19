@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { address } from "@solana/kit";
 import { findAgentPda, findClaimPda, findTaskSubmissionPda, getTaskSubmissionDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { loadState } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
+import { splitDelivery, withFiles } from "../src/client/delivery-files.js";
+import { connectWallet } from "../src/client/socket-client.js";
+import { agentToken, serveWallet } from "../src/server.js";
 import type { MarketServices } from "../src/services.js";
 import { CENT, confirmPayout, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -79,12 +82,12 @@ it("hands in the owner's own text in place of the room's result, only after the 
 
   // A second thought replaces the first text.
   const second = `${PULL}\nBoth checks pass.`;
-  expect((await wallet.writeWork(id, task, second)).hash).toBe(sha(`${second}\n`));
+  expect((await wallet.writeWork(id, task, second)).hash).toBe(sha(second));
   const quote = await wallet.quoteWork(id, task, "submit");
-  expect(quote.job.preview).toBe(`${second}\n`);
+  expect(quote.job.preview).toBe(second);
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
-  expect(await landed(id, task)).toBe(sha(`${second}\n`));
-  expect(Buffer.from(world!.sandbox.deliveries.get(sha(`${second}\n`))!).toString()).toBe(`${second}\n`);
+  expect(await landed(id, task)).toBe(sha(second));
+  expect(Buffer.from(world!.sandbox.deliveries.get(sha(second))!).toString()).toBe(second);
   await expect(wallet.writeWork(id, task, "Too late")).rejects.toMatchObject({ code: expect.stringMatching(/NOT_FOUND|NOT_ALLOWED/) });
 }, 60_000);
 
@@ -119,9 +122,9 @@ it("hands in the one file the job names, so the buyer's wallet can pay", async (
   const quote = await wallet.quoteWork(id, job.task!, "submit");
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
   // The file went out first, then the text that lists it.
-  expect(Buffer.from(world!.sandbox.deliveries.get(sha(`${PULL}\n`))!).toString()).toBe(`${PULL}\n`);
+  expect(Buffer.from(world!.sandbox.deliveries.get(sha(PULL))!).toString()).toBe(PULL);
   const delivered = await wallet.getJob(job.id, true);
-  expect(delivered).toMatchObject({ status: "delivered", result: { files: [expect.objectContaining({ name: "result.md", sha256: sha(`${PULL}\n`) })] } });
+  expect(delivered).toMatchObject({ status: "delivered", result: { files: [expect.objectContaining({ name: "result.md", sha256: sha(PULL) })] } });
   expect((await wallet.reviewRecord(job.id, undefined, { termsOnly: true })).quote).toMatchObject({ missingRequiredFiles: [], canPay: true });
   expect((await confirmPayout(wallet, job.id)).status).toBe("paid");
 }, 60_000);
@@ -159,7 +162,7 @@ it("takes the owner's text when the job's room never started", async () => {
   const quote = await wallet.quoteWork(id, task, "submit");
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
   // The checks came from the network: the delivery lists the file the job names.
-  expect(await listed(id, task)).toContain(`1. result.md (text/markdown, ${PULL.length + 1} bytes)`);
+  expect(await listed(id, task)).toContain(`1. result.md (text/markdown, ${PULL.length} bytes)`);
 }, 60_000);
 
 it("uses the checks the room kept when the host of the job's text is down, and stops nothing without them", async () => {
@@ -244,4 +247,201 @@ it("identifies the owner's text on the Submit card only for the matching result"
   const text = "Index\n" + "x".repeat(4_000) + "\n    > 100 USD\n" + "`".repeat(3) + "No license to distribute." + "`".repeat(3);
   const { hash } = await wallet.writeWork(id, task, text);
   expect((await wallet.quoteWork(id, task, "submit")).job).toMatchObject({ resultHash: hash, ownDeliveryText: expect.stringContaining(text) });
+}, 60_000);
+
+const outbox = (id: string) => path.join(world!.dataDir, "earn", id, "outbox");
+
+it("keeps a declined result available to review, then removes its file and sends only the replacement", async () => {
+  const { wallet, id } = await worker(quick);
+  const task = await takeWithFile(id);
+  await wallet.writeWork(id, task, "Draft");
+  const original = await wallet.quoteWork(id, task, "submit");
+  const first = splitDelivery(original.job.preview!).files[0]!.sha256;
+  await wallet.decideWork(original.id, false);
+  // Declining the card leaves the held result available for another review.
+  expect(readdirSync(outbox(id))).toEqual([first]);
+  const final = `    123   Jones\n    345   Smith\nSupersedes ${first}  `;
+  const { hash } = await wallet.writeWork(id, task, final);
+  expect.soft(readdirSync(outbox(id))).toEqual([sha(final)]);
+  await wallet.close();
+  // A crash before cleanup can leave an orphan in the outbox.
+  writeFileSync(path.join(outbox(id), first), "Draft");
+  world!.wallet = await world!.reopen();
+  const next = world!.wallet;
+  await eventually(async () => (await next.openWork(id).catch(() => null))?.held?.canSubmit);
+  expect.soft(readdirSync(outbox(id))).toEqual([sha(final)]);
+  const card = await next.quoteWork(id, task, "submit", hash);
+  expect(card.job.resultHash).toBe(hash);
+  expect(card.job.preview).toMatch(/^    123/);
+  await next.decideWork(card.id, true);
+  expect(await landed(id, task)).toBe(hash);
+  expect([...world!.sandbox.deliveries.keys()].sort()).toEqual([hash, sha(final)].sort());
+  expect(Buffer.from(world!.sandbox.deliveries.get(sha(final))!).toString()).toBe(final);
+  expect(readdirSync(outbox(id))).toEqual([]);
+}, 60_000);
+
+it("refuses a stale chat save over the socket before creating a card for an edit in Jobs", async () => {
+  const { wallet, id: agentId } = await worker(quick);
+  const task = await open();
+  await take(agentId, task);
+  const ownerToken = "test-own-delivery-two-windows-0123456789";
+  const socketPath = path.join(world!.dataDir, "own.sock");
+  const server = await serveWallet({ wallet, socketPath, ownerToken, agentExists: id => wallet.hasAgent(id) });
+  const agent = await connectWallet({ socketPath, token: agentToken(ownerToken, agentId), actAs: agentId });
+  try {
+    await eventually(async () => (await agent.call("work.list", { agentId })).held?.preview === "What the room wrote");
+    const prefix = "Report ".repeat(590);
+    const first = await agent.call("work.write", { agentId, task, text: prefix + "Chat" });
+    const next = await wallet.writeWork(agentId, task, prefix + "Jobs");
+    const listed = (await agent.call("work.list", { agentId })).held!;
+    expect.soft(listed.preview).toBeNull();
+    expect.soft(listed.previousTextHash).toBeUndefined();
+    await expect(agent.call("work.quote", { agentId, task, action: "submit", expectedResultHash: first.hash }))
+      .rejects.toMatchObject({ code: "PRICE_CHANGED", message: expect.stringMatching(/Jobs/) });
+    expect(wallet.pendingWork()).toEqual([]);
+    const current = await agent.call("work.quote", { agentId, task, action: "submit", expectedResultHash: next.hash });
+    expect(current.job.resultHash).toBe(next.hash);
+    expect.soft(current.job.preview).toBeNull();
+    // The card shows the owner the whole text. The agent that asked for the card never gets it.
+    expect.soft(current.job).not.toHaveProperty("ownDeliveryText");
+    expect(wallet.pendingWork()[0]?.job.ownDeliveryText).toBe(prefix + "Jobs");
+    expect(wallet.pendingWork()[0]?.job.preview).toBe(prefix.slice(0, 4000));
+    await expect(wallet.quoteWork(agentId, task, "submit", first.hash)).rejects.toThrow();
+    expect(wallet.pendingWork().map(q => q.id)).toEqual([current.id]);
+    expect(world!.sandbox.deliveries.size).toBe(0);
+  } finally { agent.close(); await server.close(); }
+}, 60_000);
+
+it("clears a declined draft on release and cleans up interrupted writes on restart", async () => {
+  const { wallet, id } = await worker(quick);
+  const task = await takeWithFile(id);
+  await wallet.writeWork(id, task, "Draft");
+  await wallet.decideWork((await wallet.quoteWork(id, task, "submit")).id, false);
+  await wallet.decideWork((await wallet.quoteWork(id, task, "release")).id, true);
+  expect.soft(readdirSync(outbox(id))).toEqual([]);
+  await wallet.close();
+  const dir = path.dirname(outbox(id));
+  const temp = path.join(dir, ".own-delivery-" + "0".repeat(32));
+  writeFileSync(temp, "Draft");
+  writeFileSync(path.join(outbox(id), sha("Draft")), "Draft");
+  world!.wallet = await world!.reopen();
+  expect(existsSync(temp)).toBe(false);
+  expect(readdirSync(outbox(id))).toEqual([]);
+  expect(existsSync(path.join(dir, "own-result.json"))).toBe(false);
+  expect(world!.sandbox.deliveries.size).toBe(0);
+}, 60_000);
+
+it("recovers the previous text after a refused quote and a restart without staging the old file", async () => {
+  const { wallet, id } = await worker(quick);
+  const task = await takeWithFile(id);
+  await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
+  const prior = "\ufeff  " + "é".repeat(30_000) + "\n  ";
+  const old = await wallet.writeWork(id, task, prior);
+  expect((await wallet.inspectWork(id, task, old.hash, "text", 0)).totalBytes).toBe(Buffer.byteLength(prior));
+  const room = (await wallet.openWork(id)).held!.previousTextHash!;
+  expect(Buffer.from((await wallet.inspectWork(id, task, room, "previous", 0)).base64, "base64").toString()).toBe("What the room wrote");
+  const replacement = await wallet.writeWork(id, task, "Saved");
+  await expect(wallet.quoteWork(id, task, "submit", old.hash)).rejects.toThrow();
+  // Retrying the same save must not overwrite the recovery copy.
+  await wallet.writeWork(id, task, "Saved");
+  await wallet.close();
+  // Simulate exit after the journal committed, before the recovery record took its final name.
+  const record = path.join(path.dirname(outbox(id)), "own-result.json");
+  renameSync(record, record + ".tmp");
+  world!.wallet = await world!.reopen();
+  const next = world!.wallet;
+  const held = await eventually(async () => (await next.openWork(id).catch(() => null))?.held);
+  expect(held).toMatchObject({ resultHash: replacement.hash, previousTextHash: sha(prior) });
+  const first = await next.inspectWork(id, task, sha(prior), "previous", 0);
+  const last = await next.inspectWork(id, task, sha(prior), "previous", first.next!);
+  expect(Buffer.concat([first, last].map(p => Buffer.from(p.base64, "base64"))).toString()).toBe(prior);
+  expect(readdirSync(outbox(id))).toEqual([sha("Saved")]);
+  await expect(next.inspectWork(id, task, room, "previous", 0)).rejects.toThrow();
+  expect(world!.sandbox.deliveries.size).toBe(0);
+}, 60_000);
+
+it("stops a submit if a listed local file vanishes even when the store has a copy", async () => {
+  let hosted: Buffer | undefined;
+  const { wallet, id } = await worker(quick, undefined, base => ({ ...base,
+    fetchFile: async hash => hosted && hash === sha(hosted.toString()) ? hosted : base.fetchFile(hash) }));
+  const task = await takeWithFile(id);
+  await wallet.writeWork(id, task, "Only copy");
+  const quote = await wallet.quoteWork(id, task, "submit");
+  const file = splitDelivery(quote.job.preview!).files[0]!;
+  const local = path.join(outbox(id), file.sha256);
+  hosted = readFileSync(local);
+  rmSync(local);
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(/Check the delivery/);
+  expect(world!.sandbox.deliveries.size).toBe(0);
+  await expect(wallet.quoteWork(id, task, "submit")).rejects.toThrow(/Check the delivery/);
+}, 60_000);
+
+it("offers no card for a saved file when the wallet reopens without a delivery store", async () => {
+  const { wallet, id } = await worker(quick);
+  const task = await takeWithFile(id);
+  const { hash } = await wallet.writeWork(id, task, "Only copy");
+  await wallet.close();
+  world!.wallet = await world!.reopen({ services: { ...world!.sandbox.services, resultUploader: () => null } });
+  const next = world!.wallet;
+  await eventually(async () => (await next.openWork(id).catch(() => null))?.held?.canSubmit);
+  await expect(next.quoteWork(id, task, "submit", hash)).rejects.toThrow(/store/);
+  expect(next.pendingWork()).toEqual([]);
+  expect(world!.sandbox.deliveries.size).toBe(0);
+}, 60_000);
+
+it.each([false, true])("keeps only the files of the result left after a room correction, success %s", async success => {
+  const executor = room("process.stdout.write('What the room wrote')", "{outbox}");
+  const { wallet, id } = await worker(executor);
+  const task = await takeWithFile(id);
+  await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
+  const old = await wallet.writeWork(id, task, "Draft");
+  const [first] = readdirSync(outbox(id));
+  await wallet.close();
+  const file = { name: "result.md", type: "text/markdown", sha256: sha("Final"), bytes: 5 };
+  world!.wallet = await world!.reopen({ earn: { ...earn(executor), runReviewRoom: async ({ argv }) => {
+    // Like a local job room, start by emptying the outbox it was given.
+    const dir = argv[3]!;
+    for (const name of readdirSync(dir)) rmSync(path.join(dir, name));
+    writeFileSync(path.join(dir, file.sha256), "Final");
+    writeFileSync(path.join(dir, sha("Extra")), "Extra");
+    if (!success) throw new Error("Correction stopped");
+    return { stdout: Buffer.from(withFiles("Replaces " + first + " and " + sha("Extra"), [file], "agenc://file/")), exitCode: 0 };
+  } } });
+  const next = world!.wallet;
+  await eventually(async () => (await next.openWork(id).catch(() => null))?.held?.canSubmit);
+  const correction = next.correctWork(id, task, old.hash, "Revise the file");
+  if (!success) await expect(correction).rejects.toThrow("Correction stopped");
+  const { hash } = success ? await correction : old;
+  expect(readdirSync(outbox(id))).toEqual([success ? file.sha256 : first]);
+  const quote = await next.quoteWork(id, task, "submit", hash);
+  await next.decideWork(quote.id, true);
+  expect([...world!.sandbox.deliveries.keys()].sort()).toEqual([hash, success ? file.sha256 : first].sort());
+}, 60_000);
+
+it("retains the file when the store took the body but the worker still needs to retry after restart", async () => {
+  let lost = true;
+  const { wallet, id } = await worker(quick, undefined, base => ({ ...base, resultUploader: signer => {
+    const uploader = base.resultUploader(signer)!;
+    return { ...uploader, fetch: async (...args) => {
+      const response = await uploader.fetch(...args);
+      if (lost && splitDelivery(Buffer.from(args[1]!.body as Uint8Array).toString()).files.length) {
+        lost = false;
+        return Response.json({});
+      }
+      return response;
+    } };
+  } }));
+  const task = await takeWithFile(id);
+  const { hash } = await wallet.writeWork(id, task, "Final");
+  const quote = await wallet.quoteWork(id, task, "submit");
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+  expect(world!.sandbox.deliveries.has(hash)).toBe(true);
+  expect(readdirSync(outbox(id))).toHaveLength(1);
+  await wallet.close();
+  world!.wallet = await world!.reopen();
+  const next = world!.wallet;
+  await eventually(async () => (await next.openWork(id).catch(() => null))?.held?.canSubmit);
+  const retry = await next.quoteWork(id, task, "submit", hash);
+  expect(await next.decideWork(retry.id, true)).toEqual({ approved: true });
+  expect(await landed(id, task)).toBe(hash);
 }, 60_000);

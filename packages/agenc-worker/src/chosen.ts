@@ -501,7 +501,7 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent) {
   const idle = noPendingSend && (marker.phase === "claimed" || marker.phase === "executed");
   const canDeliver = !cleanup && idle && marker.execution && (terms.deadline === 0 || now <= terms.deadline);
   // The room that took the job must be the one that hands in its result. The owner's own result needs no room.
-  const own = isOwnResult(ctx.stateDir, task, marker.execution?.resultHashHex);
+  const own = isOwnResult(ctx.stateDir, task, marker.execution?.resultHashHex, marker);
   let room = own || ctx.checkChosenRoom !== undefined;
   if (!own) try { checkResultExecutor(ctx, claimPda); } catch { room = false; }
   const enoughTime = now + RELEASE_LANDING_MARGIN_SECS < expiresAt;
@@ -556,18 +556,20 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
     throw new Error("The selected claim changed. Review a new quote.");
   const quote = await authorize(held, () => heldWork(ctx, agent));
   const generation = ctx.admissionGeneration?.();
+  const marker = loadState(ctx.stateDir).openClaim;
+  if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   const assertAuthorized = () => {
     signal.throwIfAborted();
     if (quote) quote();
-    if (action === "submit" && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined)) checkResultExecutor(ctx, held.claimAccount);
+    if (action === "submit" && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined, marker)) checkResultExecutor(ctx, held.claimAccount);
     if (action === "submit" && (ctx.admissionGeneration?.() !== generation || ctx.chosenRoomCurrent?.() === false))
       throw new Error("This claim's room changed.");
   };
-  const marker = loadState(ctx.stateDir).openClaim;
-  if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   let ix;
   if (action === "submit") {
     if (!marker.execution || marker.execution.resultHashHex !== held.resultHash) throw new Error("The room result changed. Review it again.");
+    // Check the authorization before the first byte leaves, as well as before signing.
+    assertAuthorized();
     const { resultHashHex, rewardAmount, resultBytesBase64 } = marker.execution;
     const resultUri = ctx.config.resultUploader ? await uploadResult({ uploaderUrl: ctx.config.resultUploader,
       body: new Uint8Array(Buffer.from(resultBytesBase64, "base64")), ...(ctx.uploadFetch && { fetchImpl: ctx.uploadFetch }) }) : resultPlaceholderUri(resultHashHex);
