@@ -489,7 +489,7 @@ it("updates a refund only from the payer's own credit or transfer receipt", asyn
   await index(worker, true);
   expect(note.text).toBe("Refund recorded");
   await index(buyer, false);
-  expect(note).toMatchObject({ kind: "refunded", text: "Refund transferred for Work." });
+  expect(note).toMatchObject({ kind: "refunded", text: "Refund transferred to your main balance for Work." });
 });
 
 it("checks an already indexed cancellation against the paying agent, signature and exact USDC price", () => {
@@ -509,8 +509,8 @@ it("checks an already indexed cancellation against the paying agent, signature a
   expect(check({ failed: true })).toBeUndefined();
   expect(check({ tokenDelta: money(300_001n, null, USDC) })).toBeUndefined();
   expect(check({ tokenDelta: money(300_000n, null) })).toBeUndefined();
-  expect(check({ usdcCredits: [{ kind: "credited", task, amount }] })).toEqual({ kind: "note", text: "Refund credited for Work." });
-  expect(check({})).toEqual({ kind: "refunded", text: "Refund transferred for Work." });
+  expect(check({ usdcCredits: [{ kind: "credited", task, amount }] })).toEqual({ kind: "note", text: "Refund credited to the agent's balance for Work." });
+  expect(check({})).toEqual({ kind: "refunded", text: "Refund transferred to the agent's balance for Work." });
 });
 
 import { scanMintLimits, serviceMintLimits } from "../src/earn.js";

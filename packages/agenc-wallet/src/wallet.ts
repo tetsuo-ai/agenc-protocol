@@ -100,24 +100,24 @@ import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_RE
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
-import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, RpcBusyError } from "./rpc-limit.js";
+import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
 import { approvedSend, currentApproval, sendDeadlines } from "./approved-send.js";
 
 /**
- * Find the limiter's own error and its retry time. On the wallet's chain it arrives wrapped
+ * Find the limiter's own error and its retry time, or for balances a direct refusal. On the wallet's chain it arrives wrapped
  * in WalletError("NETWORK") (chain.ts network()), so the top error alone is not enough.
  */
-function rpcBusy(error: unknown): (Error & { retryAt?: number }) | undefined {
+function rpcBusy(error: unknown, includeRefusals = false): (Error & { retryAt?: number }) | undefined {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 6; depth += 1) {
-    if (current instanceof RpcBusyError || current.name === "RpcBusyError") return current;
+    if (current instanceof RpcBusyError || current.name === "RpcBusyError" || (includeRefusals && isRefusal(current))) return current;
     current = current.cause;
   }
   return undefined;
 }
 import { deliveryFileType, deliveryFileProblem, type DeliveryFile } from "./client/delivery-files.js";
 import { exactAmount, formatMoney } from "./client/format.js";
-import { USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
+import { MAIN_REWARD_SHORT, USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -749,12 +749,15 @@ export interface WalletConfig {
   shared?: SharedReads;
 }
 
+type BalanceRead = "cached" | "panel" | "refresh" | "pass";
+
 interface BalanceSnapshot {
   at: number;
   values: Map<string, bigint>;
   /** Only verified ATAs from the same batch as these SOL balances. */
   usdc: ReadonlyMap<string, { units: bigint; frozen: boolean }> | null;
   offline: boolean;
+  rpcBusy?: boolean;
 }
 
 function newId(prefix: string): string {
@@ -1529,7 +1532,7 @@ export class AgencWallet {
   #balancesReading: Promise<BalanceSnapshot> | null = null;
 
   /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
-  #readBalances(mode: "cached" | "refresh" | "pass"): Promise<BalanceSnapshot> {
+  #readBalances(mode: BalanceRead): Promise<BalanceSnapshot> {
     const force = mode !== "cached";
     if (!force && this.#balances !== null &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
@@ -1543,7 +1546,7 @@ export class AgencWallet {
     }
     // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
     if (!force && this.#balancesReading !== null) return this.#balancesReading;
-    const reading = this.#readBalancesNow(mode === "refresh").finally(() => {
+    const reading = this.#readBalancesNow(mode).finally(() => {
       if (this.#balancesReading === reading) this.#balancesReading = null;
     });
     this.#balancesReading = reading;
@@ -1576,9 +1579,10 @@ export class AgencWallet {
 
   // A payment needs a fresh, complete batch. Never publish a partial panel or
   // let a cached figure authorize a transfer.
-  async #readBalancesNow(refresh: boolean): Promise<BalanceSnapshot>;
-  async #readBalancesNow(refresh: true, from: Address, to?: Address, reserveOwners?: readonly Address[]): Promise<ReturnType<typeof paymentAccounts>>;
-  async #readBalancesNow(refresh: boolean, from?: Address, to?: Address, reserveOwners?: readonly Address[]) {
+  async #readBalancesNow(mode: BalanceRead): Promise<BalanceSnapshot>;
+  async #readBalancesNow(mode: "payment", from: Address, to?: Address, reserveOwners?: readonly Address[]): Promise<ReturnType<typeof paymentAccounts>>;
+  async #readBalancesNow(mode: BalanceRead | "payment", from?: Address, to?: Address, reserveOwners?: readonly Address[]) {
+    const refresh = mode !== "cached" && mode !== "pass";
     const wallets = from ? (to ? [from, to] : [from]).map(address => ({ id: address, address })) : this.#walletIds();
     let revision = this.#balanceRevision;
     try {
@@ -1612,20 +1616,32 @@ export class AgencWallet {
       return this.#keepBalances(wallets, amounts, rows, bump);
     } catch (error) {
       if (from && error instanceof WalletError && error.code !== "NETWORK") throw error;
+      const busy = rpcBusy(error, true);
+      // A fresh panel can open before Desktop reports visibility. Only that
+      // request or a visible timer may retry. Rebuild the batch after waiting.
+      const visible = mode === "panel" || (mode === "cached" && this.#polls.marketVisible);
+      if (visible && busy?.retryAt !== undefined && !this.#polls.held()) {
+        const wait = busy.retryAt - this.#now();
+        if (wait > 0 && wait <= DEFAULT_PAUSE_MS) {
+          await new Promise(resolve => setTimeout(resolve, wait));
+          if (!this.#closed && !this.#polls.held() && (mode === "panel" || this.#polls.marketVisible))
+            return this.#readBalancesNow("refresh");
+        }
+      }
       this.#log(`balances unavailable: ${describeError(error)}`);
       if (from) {
-        if (revision === this.#balanceRevision) this.#offlineBalances();
+        if (revision === this.#balanceRevision) this.#offlineBalances(!!busy);
         throw new WalletError("NETWORK", "The wallet balances could not be verified. Try again.", { cause: error });
       }
       // Don't let a late failure overwrite a newer successful read.
       if (revision !== this.#balanceRevision && this.#balances?.at) {
-        return { ...this.#balances, usdc: null, offline: true };
+        return { at: this.#balances.at, values: this.#balances.values, usdc: null, offline: true, ...(busy && { rpcBusy: true }) };
       }
-      return this.#offlineBalances();
+      return this.#offlineBalances(!!busy);
     }
   }
 
-  #offlineBalances(): BalanceSnapshot {
+  #offlineBalances(busy = false): BalanceSnapshot {
     // The last figures seen: from this run, else from the journal.
     const values = new Map(this.#balances?.values ?? []);
     for (const [id, lamports] of Object.entries(this.#store.state.lastSeenLamports ?? {})) {
@@ -1633,7 +1649,7 @@ export class AgencWallet {
     }
     const last = this.#store.state.lastMainLamports;
     if (!values.has(MAIN_KEY) && last !== null) values.set(MAIN_KEY, BigInt(last));
-    this.#balances = { at: this.#now(), values, usdc: null, offline: true };
+    this.#balances = { at: this.#now(), values, usdc: null, offline: true, ...(busy && { rpcBusy: true }) };
     return this.#balances;
   }
 
@@ -2197,12 +2213,12 @@ export class AgencWallet {
   /**
    * `fresh` reads the balances and each agent's marketplace record again now:
    * for a view just opened, a focused window, Refresh, and after the person's
-   * own action. Without it a recent read is shown (balances 60 s).
+   * own action. Without it a recent read is shown (balances 120 s).
    */
   async overview(options: { fresh?: boolean } = {}): Promise<WalletOverview> {
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
-    const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "refresh" : "cached"), this.#panelRate()]);
+    const [balances, rate] = await Promise.all([readFor("display", () => this.#readBalances(fresh ? "panel" : "cached")), this.#panelRate()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
@@ -2241,6 +2257,7 @@ export class AgencWallet {
         (approval) => approval.status === "pending",
       ).length,
       offline: balances.offline,
+      ...(balances.rpcBusy && { rpcBusy: true }),
       ...(this.#chain.sendPause && { sendPause: this.#chain.sendPause }),
       earning: !this.#earn.available ? "off" : this.#earn.ownJobsOnly ? "own-jobs" : "open",
       backup: this.#backupStatus(),
@@ -2669,7 +2686,7 @@ export class AgencWallet {
     if (request.asset === "USDC") {
       const units = BigInt(request.amount.units);
       const feePayer = this.mainAddress;
-      const snapshot = await this.#readBalancesNow(true, from, to);
+      const snapshot = await this.#readBalancesNow("payment", from, to);
       if (snapshot.usdc < units) {
         if (payer !== "main") throw reclaimTooMuch(payer, "USDC");
         throw new WalletError("NOT_ENOUGH_MONEY", "There is not enough USDC in your main balance.");
@@ -2705,7 +2722,7 @@ export class AgencWallet {
     const requested = request.amount;
     const all = requested === "all";
     // Only the two SOL rows are needed. Main sponsors a return from any agent.
-    const snapshot = all ? await this.#readBalancesNow(true, from, to,
+    const snapshot = all ? await this.#readBalancesNow("payment", from, to,
       payer === "main" ? this.#walletIds().map(wallet => wallet.address) : [from]) : null;
     const [floor, balance, recipientBalance, rate] = await Promise.all([
       this.#floor(), snapshot?.sol ?? this.#chain.getBalance(from),
@@ -3318,7 +3335,7 @@ export class AgencWallet {
       const costs = await (isRequest(job) ? requestDeposits : purchaseDeposits)(this.#chain, payer, job.mint ? undefined : rent, task);
       if (job.mint) {
         if (job.mint !== USDC) throw new WalletError("NOT_ALLOWED", "Unsupported job currency.");
-        const accounts = await this.#readBalancesNow(true, payer);
+        const accounts = await this.#readBalancesNow("payment", payer);
         const label = payer === this.mainAddress ? "your main balance" : `${this.#agentRecord(job.agentId).name}'s balance`;
         costs.total += await tokenRent(this.#chain, accounts, BigInt(job.priceLamports), task!, label);
         return { ...costs, payerSol: accounts.sol };
@@ -3335,14 +3352,35 @@ export class AgencWallet {
     return costs;
   }
 
-  async #queueJob(record: JobRecord, payer: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
-    const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
+  async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
     const rent = service ? await readHireRent(this.#chain) : undefined;
-    const [deposits, { protocolFeeBps }, chainNow] = await Promise.all([
-      this.#jobDeposits(record, address, rent?.minimumBalance),
+    const funding = async (payer: "main" | "agent") => {
+      const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
+      const deposits = await this.#jobDeposits(record, address, rent?.minimumBalance).catch(error => {
+        // The exact USDC shortfall discloses the owner's balance to the requesting agent.
+        if (payer !== preferred && error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")
+          throw new WalletError(error.code, MAIN_REWARD_SHORT);
+        throw error;
+      });
+      if (record.mint && isRequest(record)) {
+        // Use the SOL row from the same read that verified the USDC reward.
+        const need = deposits.total + await this.#floor() + await this.#serviceHold(address);
+        if (deposits.payerSol === undefined || deposits.payerSol < need)
+          throw new WalletError("NOT_ENOUGH_MONEY", this.#jobSolShortfall({ ...record, payer }));
+      }
+      return { payer, deposits };
+    };
+    const [{ payer, deposits }, { protocolFeeBps }, chainNow] = await Promise.all([
+      funding(preferred).catch(error => {
+        // Only a new agent post can change payer. Reprice the whole job for main, including its own rent.
+        if (preferred !== "agent" || record.mint !== USDC || !isRequest(record) || replaces ||
+            !(error instanceof WalletError) || error.code !== "NOT_ENOUGH_MONEY") throw error;
+        return funding("main");
+      }),
       readProtocolConfig(this.#chain),
       this.#chain.clusterTime(),
     ]);
+    if (payer !== preferred) record.phase = "needs_approval";
     if (!record.terms || record.terms.deadline <= chainNow) {
       throw new WalletError("NOT_AVAILABLE", "The delivery deadline has passed. Choose a new deadline.");
     }
@@ -3365,12 +3403,6 @@ export class AgencWallet {
         job.contestOverBudget = allIn > remaining;
         approval.contestOverBudget = job.contestOverBudget;
       }
-    }
-    if (job.mint && isRequest(job)) {
-      // Compare costs with the SOL row from the same read that verified the reward.
-      const need = deposits.total + await this.#floor() + await this.#serviceHold(address);
-      if (deposits.payerSol === undefined || deposits.payerSol < need)
-        throw new WalletError("NOT_ENOUGH_MONEY", this.#jobSolShortfall(job));
     }
     const spend = payer === "agent" && rate !== null ? jobSpend(job, jobCosts(deposits).extra, rate) : null;
     if (job.phase === "cleared" && spend) {
@@ -3614,7 +3646,7 @@ export class AgencWallet {
     if (Object.keys(admission).length) terms.terms.admission = admission;
     const rate = terms.rate;
     if (terms.mint) {
-      // Only the agent's account may fund this request. Reserve the exact reward and SOL quote together.
+      // Try the agent first. A shortfall in either currency requires a separate main-balance approval.
       const record = await this.#requestRecord(agent.id, key, terms, rate === null ? "needs_approval" : "cleared", "agent");
       record.inputFingerprint = fingerprint;
       return this.#queueJob(record, "agent", null, rate, false);
@@ -3775,6 +3807,7 @@ export class AgencWallet {
   }
 
   async approvalOutcome(id: string) {
+    if (this.#locks.has(`decision:${id}`)) throw new WalletError("BUSY", "A decision is still in progress. Check again in a moment.");
     const panel = this.#panelQuotes.get(id);
     const entry = panel?.approval ?? this.#store.state.approvals[id];
     if (!entry) {
@@ -3902,15 +3935,7 @@ export class AgencWallet {
         throw new WalletError("PRICE_CHANGED", "The entry costs changed. Request a new quote.");
       }
     }
-    if (panel) {
-      // A yes binds the draft to a durable job, including when its payer needs more money.
-      this.#store.update(draft => {
-        draft.jobs[jobId] = job;
-        draft.approvals[approvalId] = approval;
-      });
-      this.#panelQuotes.delete(approvalId);
-    }
-    if (this.#store.state.approvals[approvalId]?.status !== "pending") {
+    if (!panel && this.#store.state.approvals[approvalId]?.status !== "pending") {
       return this.#jobView(this.#jobRecord(jobId), true);
     }
     if (available < need) {
@@ -3923,6 +3948,12 @@ export class AgencWallet {
         : "The agent's balance is too low. Fund it and approve this quote again.");
     }
     this.#store.update((draft) => {
+      // A refused form stays a draft. Make a successful panel decision durable
+      // together with the job, without publishing an intermediate pending card.
+      if (panel) {
+        draft.jobs[jobId] = { ...job };
+        draft.approvals[approvalId] = { ...approval };
+      }
       draft.approvals[approvalId]!.status = "approved";
       const entry = draft.jobs[jobId];
       if (entry !== undefined && entry.phase === "needs_approval") {
@@ -3932,6 +3963,7 @@ export class AgencWallet {
         entry.updatedAt = this.#now();
       }
     });
+    if (panel) this.#panelQuotes.delete(approvalId);
     this.#emit({ type: "approval", approvalId });
     this.#emit({ type: "overview" });
     await this.#advance(jobId, true);
@@ -4750,7 +4782,7 @@ export class AgencWallet {
     job: JobRecord,
     what: "order" | "request",
     landed: () => Promise<boolean>,
-    send: (options: Pick<SendOptions, "onSigned">) => Promise<string>,
+    send: (options: Pick<SendOptions, "onSigned" | "assertAuthorized">) => Promise<string>,
   ): Promise<void> {
     // Written before the send: after a crash the chain decides the outcome.
     // A child writes its signed receipt and this timestamp together in the pre-broadcast hook.
@@ -4760,7 +4792,17 @@ export class AgencWallet {
       entry.hireAttemptAt = this.#now();
     });
     let signed: string | undefined;
-    const create = () => send({ onSigned: tx => {
+    // Fee, blockhash and simulation reads can outlast the quote. Stop both
+    // signing and dispatch at expiry, including on a resumed purchase.
+    let expired = false;
+    const assertAuthorized = () => {
+      if (job.approvedCosts && this.#now() >= job.approvedCosts.expiresAt) {
+        expired = true;
+        throw new WalletError("NOT_AVAILABLE", "This quote has expired.");
+      }
+    };
+    const create = () => send({ assertAuthorized, onSigned: tx => {
+      assertAuthorized();
       if (signed) throw new WalletError("NOT_AVAILABLE", "The funding transaction is awaiting confirmation.");
       const signature = getSignatureFromTransaction(tx);
       signed = signature;
@@ -4772,6 +4814,10 @@ export class AgencWallet {
     try {
       this.#markHired(job.id, await this.#purchaseSend(job, "hire", create));
     } catch (error) {
+      if (expired && !signed) {
+        this.#failJob(job.id, "The quote expired before funding. Get a new quote.", "unsent");
+        return;
+      }
       // Token rent and fee reads can fail before the SDK has a transaction to dispatch.
       // Once signed, even a 429 can be a lost reply or a failed confirmation read.
       const failure = creationFailure(error, signed);
@@ -5036,8 +5082,9 @@ export class AgencWallet {
         delete entry.refundBlockedLamports;
         this.#note(draft, {
           kind: "hired",
-          text: request
-            ? `${agent?.name ?? "You"} posted a request: ${entry.title}.`
+          text: entry.mint === USDC && entry.payer
+            ? `${agent?.name ?? "You"} ${request ? "posted" : "hired"} ${entry.title} from ${entry.payer === "main" ? "your main balance" : "the agent's balance"}.`
+            : request ? `${agent?.name ?? "You"} posted a request: ${entry.title}.`
             : `${agent?.name ?? "An agent"} hired ${entry.title}.`,
           ...(entry.mint ? {mint:entry.mint,lamports:BigInt(entry.priceLamports)} : moved !== null && { lamports: moved }),
           agentId: agent === undefined ? null : entry.agentId,
@@ -5295,7 +5342,7 @@ export class AgencWallet {
       const refund = signature ? usdcRefundActivity(this.#store, draft, entry, this.mainAddress) : undefined;
       this.#note(draft, {
         kind: refund?.kind ?? (entry.mint ? "note" : "refunded"),
-        text: refund?.text ?? (entry.mint ? `Refund recorded for ${entry.title}. Check USDC credits on Home.` : isRequest(entry)
+        text: refund?.text ?? (entry.mint ? `Refund recorded for ${entry.title} to ${entry.payer === "agent" ? "the agent's balance" : "your main balance"}. Check USDC credits on Home.` : isRequest(entry)
           ? `${entry.title} was cancelled and the reward came back.`
           : `${entry.title} was cancelled and the price came back.`),
         ...(entry.mint && {mint:entry.mint}),
@@ -5488,19 +5535,26 @@ export class AgencWallet {
       const reviewKey = deliveryReviewKey(pointer.hash, seen.submission.submissionCount,
         seen.claimGeneration ?? this.#jobRecord(job.id).parties?.claimGeneration, seen.submission.reviewDeadlineAt);
       const changed = job.deliveryPointer?.hash !== pointer.hash || job.deliveryPointer.dataBase64 !== pointer.dataBase64;
-      // 0.1.36 keyed a successful probe by hash and round. Use the job's saved claim and deadline
-      // when available. Carry only the positive body read, never old misses or proof of attachments.
-      if (!job.deliveryPointer?.reviewKey && job.deliveryRead?.everReadable &&
-          job.deliveryRead.key === `${pointer.hash}:${seen.submission.submissionCount}` &&
-          (!job.parties?.workerRegistration || job.parties.workerRegistration === provider) &&
-          (!job.parties?.claimGeneration || !seen.claimGeneration || job.parties.claimGeneration === seen.claimGeneration) &&
-          (job.reviewDeadlineAt == null || job.reviewDeadlineAt === seen.submission.reviewDeadlineAt)) {
-        this.#publicRead(job, reviewKey)();
-      }
+      // 0.1.36 keyed probes by hash and round. Never carry a read across conflicting claim facts.
+      const legacy = !job.deliveryPointer?.reviewKey &&
+        (!job.deliveryRead || job.deliveryRead.key === `${pointer.hash}:${seen.submission.submissionCount}`) &&
+        (!job.parties?.workerRegistration || job.parties.workerRegistration === provider) &&
+        (!job.parties?.claimGeneration || !seen.claimGeneration || job.parties.claimGeneration === seen.claimGeneration) &&
+        (job.reviewDeadlineAt == null || job.reviewDeadlineAt === seen.submission.reviewDeadlineAt);
+      if (legacy && job.deliveryRead?.everReadable) this.#publicRead(job, reviewKey)();
       if (changed || job.deliveryPointer?.reviewKey !== reviewKey) {
         this.#patchJob(job.id, entry => {
           entry.deliveryPointer = { ...pointer, reviewKey };
           if (changed) entry.result = null;
+          // 0.1.36 verified a file on open or save but never journaled the download. A saved
+          // list protects its names from automatic decisions only. It cannot authorize payment.
+          else if (legacy && job.result?.verified && job.result.hash === pointer.hash && job.result.files?.length) {
+            entry.deliveryPointer.legacyFileList = true;
+            if (entry.requiredFileVerdict?.missing?.length) {
+              delete entry.requiredFileVerdict;
+              delete entry.requiredFileWarning;
+            }
+          }
         });
       }
       if (seen.status === "completed" && seen.submission.status === SubmissionStatus.Accepted) {
@@ -5758,8 +5812,9 @@ export class AgencWallet {
   /** A later miss cannot erase a verified read. This evidence never authorizes payment. */
   #stillMissing(job: JobRecord, required: readonly string[], missing: string[]): string[] {
     const verified = this.#verifiedFiles(job);
-    if (!verified?.length) return missing;
-    return required.length ? missing.filter(name => !verified.includes(name)) : [];
+    const legacy = job.deliveryPointer?.legacyFileList ? job.result?.files : undefined;
+    if (!verified?.length && !legacy?.length) return missing;
+    return required.length ? missing.filter(name => !verified?.includes(name) && !legacy?.some(file => file.name === name)) : [];
   }
 
   async #protectRequiredDelivery(job: JobRecord, provider: Address | null, seen: NonNullable<Awaited<ReturnType<typeof inspectJob>>>,
@@ -5872,14 +5927,18 @@ export class AgencWallet {
     const { textAsFile } = found;
     const missing = privateInputs ? found.missing : this.#stillMissing(job, required, found.missing);
     const finish = async (reason?: string, askAt?: number) => {
-      if (reason) await warn(reason, missing);
+      if (reason) await warn(reason, missing.length ? missing : null);
       else this.#requiredFileWarning(job, null, null);
       this.#patchJob(job.id, entry => {
         entry.requiredFileVerdict = { key: askAt === undefined ? key : waitKey, missing, ...(reason && { reason }), ...(askAt !== undefined && { askAt }) };
       }, false);
       this.#finishFileCheck(job.id);
     };
-    if (!missing.length) return finish();
+    if (!missing.length) {
+      if (job.deliveryPointer?.legacyFileList && found.missing.some(name => !this.#verifiedFiles(job)?.includes(name)))
+        return finish("The earlier app did not record file downloads. Review the delivery in Market.");
+      return finish();
+    }
     if (this.#fileChecksPaused(deadline)) return "unavailable";
     const remaining = () => this.#chain.clusterTime({ fresh: true }).then(now => deadline - now);
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.
@@ -8816,7 +8875,7 @@ export class AgencWallet {
     if (!workerMint(row) || (action === "release" && "cleanup" in row && row.cleanup && row.deposit === "0")) return;
     const terms = await tokenLedger(this.#chain, row.task, row.buyer);
     if (action === "claim") {
-      const balance = usdc ?? (await this.#readBalancesNow(true, row.worker)).usdc;
+      const balance = usdc ?? (await this.#readBalancesNow("payment", row.worker)).usdc;
       requireUsdc(balance, terms.deposit, "deposit", "this agent's balance");
       if (terms.deposit !== BigInt(row.deposit)) throw new WalletError("PRICE_CHANGED","Review the new deposit.");
     }
@@ -9499,7 +9558,7 @@ export class AgencWallet {
       };
       const balance = async (): Promise<{ sol: bigint; usdc?: bigint }> => {
         const address = this.#agentRecord(agentId).address as Address;
-        if (job.reward.mint && action === "claim") return this.#readBalancesNow(true, address);
+        if (job.reward.mint && action === "claim") return this.#readBalancesNow("payment", address);
         return { sol: await this.#chain.getBalance(address) };
       };
       const checkBalance = (available: bigint) => {

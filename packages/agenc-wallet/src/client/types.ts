@@ -276,8 +276,10 @@ export interface WalletOverview {
   /** Dollars per SOL used for every estimate in this snapshot, or null. */
   solUsd: number | null;
   pendingApprovals: number;
-  /** True when the chain could not be reached and figures may be stale. */
+  /** True when balances could not be checked and figures may be stale. */
   offline: boolean;
+  /** The balance read was refused or held back. The offline safeguards still apply. */
+  rpcBusy?: boolean;
   /** The included connection has fewer units left than a send costs. */
   sendPause?: { resetAt: number; message: string };
   /**

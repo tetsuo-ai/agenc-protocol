@@ -1,6 +1,6 @@
 import type {} from "./service-usage.js";
 // Turn the journal's records into what a person reads.
-import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
+import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, REQUIRED_FILE_LANDING_MARGIN_SECS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
 import { fractionalQuoteUsd, JOB_BASE_FEES } from "./job-money.js";
 import { givenBackHireText, hireRefundAt, workingHireText } from "./hire-wait-words.js";
@@ -13,7 +13,7 @@ import type {
   Money,
 } from "./client/types.js";
 import { FEE_HEADROOM_LAMPORTS, SOL_AMOUNT_WORDS, solText, type AmountWords } from "./market.js";
-import { usdcText } from "./token.js";
+import { MAIN_REWARD_SHORT, REWARD_SHORT, usdcText } from "./token.js";
 import { lamportsToCents } from "./pricing.js";
 import type { ActivityRecord, ApprovalRecord, JobRecord } from "./store.js";
 
@@ -347,7 +347,8 @@ function unclaimedRefund(job: JobRecord, record: bigint, fee: bigint): string {
     ? BigInt(quote.total) - BigInt(quote.kept) - BigInt(quote.networkFees) - FEE_HEADROOM_LAMPORTS : 0n;
   const deposits = rent > 0n ? ` The original quote included ${solText(rent)} in refundable rent.` : "";
   const cost = record > 0n ? ` The one-time marketplace record costs ${solText(record)}.` : "";
-  return `Cancelling refunds the full ${job.kind === "request" ? "reward" : "price"} of ${amount} to the payer.${deposits} ` +
+  const payer = job.mint !== USDC_MINT ? "the payer" : job.payer === "agent" ? "the paying agent" : "your main balance";
+  return `Cancelling refunds the full ${job.kind === "request" ? "reward" : "price"} of ${amount} to ${payer}.${deposits} ` +
     `Cleanup returns the refundable SOL rent actually paid. Cancellation and cleanup each cost up to ${solText(fee)} in network fees.${cost} ` +
     "Fees and permanent rent stay paid.";
 }
@@ -378,6 +379,10 @@ export function jobView(
     turnDownUnreadable?: boolean;
   },
 ): JobView {
+  // A failed purchase can outlive a restart. Only the owner sees the exact gap
+  // in the main balance, in either the status line or the error field.
+  if (!context.isOwner && job.payer === "main" && job.mint === USDC_MINT && job.error?.startsWith(REWARD_SHORT))
+    job = { ...job, error: MAIN_REWARD_SHORT };
   const status = jobStatus(job);
   const price = money(job.priceLamports, context.usdPerSol, job.mint ?? (job.tokenReward ? "unknown" : null));
   const buying = job.role === "buying";
@@ -401,6 +406,9 @@ export function jobView(
   const round = Number((job.deliveryPointer?.reviewKey ?? job.deliveryRead?.key)?.split(":")[1]);
   const lastRound = round >= MAX_REVISION_ROUNDS;
   const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
+  const checkedAt = job.deliveryRead?.checks.at(-1)?.chainAt;
+  const changeFits = context.changesCanBeSent && checkedAt !== undefined && job.reviewDeadlineAt !== null &&
+    job.reviewDeadlineAt * 1000 - checkedAt > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000;
   return {
     id: job.id,
     role: job.role,
@@ -454,7 +462,7 @@ export function jobView(
         autoTurnDown: automatic && (lastRound || finalMissingFile
           ? turnDownFits(job.deliveryRead, (job.reviewDeadlineAt ?? 0) * 1000) : turnDownOpensFirst(job)),
         ...(waitingForOwner && { waitingForOwner: true as const }),
-        ...(!waitingForOwner && !lastRound && !finalMissingFile && (!automatic || !turnDownOpensFirst(job)) &&
+        ...(changeFits && !waitingForOwner && !lastRound && !finalMissingFile && (!automatic || !turnDownOpensFirst(job)) &&
           { asksChanges: true as const }),
         ...(job.deliveryRead.decision?.outcome === "turned_down" && { turnedDown: true }),
       },

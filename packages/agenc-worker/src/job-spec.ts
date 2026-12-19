@@ -23,7 +23,7 @@ import {
 export type AccountReader = (address: Address) => Promise<Uint8Array | null>;
 
 /** Download a URI's raw bytes (injectable for tests). */
-export type UriFetcher = (uri: string) => Promise<Uint8Array>;
+export type UriFetcher = (uri: string, options?: { signal: AbortSignal }) => Promise<Uint8Array>;
 
 /** Cap on downloaded job-spec size (bytes). */
 export const DEFAULT_MAX_JOB_SPEC_BYTES = 64 * 1024;
@@ -387,7 +387,7 @@ export function createPublicUriFetcher(options: {
   if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0) {
     throw new JobSpecError("job-spec redirect cap must be a non-negative safe integer");
   }
-  return async (uri) => {
+  return async (uri, request) => {
     let current: URL;
     try {
       current = new URL(uri);
@@ -395,14 +395,17 @@ export function createPublicUriFetcher(options: {
       throw new JobSpecError(`job-spec URI is not a valid URL: ${JSON.stringify(uri)}`);
     }
     // One wall-clock budget covers DNS, every redirect, and body streaming.
-    const signal = AbortSignal.timeout(30_000);
+    const timeout = AbortSignal.timeout(30_000);
+    const signal = request ? AbortSignal.any([timeout, request.signal]) : timeout;
     for (let redirects = 0; ; redirects += 1) {
+      if (request?.signal.aborted) throw new JobSpecUnreachableError("job-spec download cancelled");
       validateFetchUrl(current);
       let address: ResolvedAddress;
       try {
         address = await withAbort(resolvePublicAddress(current, resolver), signal);
       } catch (error) {
         if (error instanceof JobSpecError) throw error;
+        if (request?.signal.aborted) throw new JobSpecUnreachableError("job-spec download cancelled");
         if (signal.aborted) {
           throw new JobSpecUnreachableError("job-spec download timed out after 30000ms");
         }
@@ -420,6 +423,7 @@ export function createPublicUriFetcher(options: {
         });
       } catch (error) {
         if (error instanceof JobSpecError) throw error;
+        if (request?.signal.aborted) throw new JobSpecUnreachableError("job-spec download cancelled");
         if (signal.aborted) {
           throw new JobSpecUnreachableError("job-spec download timed out after 30000ms");
         }

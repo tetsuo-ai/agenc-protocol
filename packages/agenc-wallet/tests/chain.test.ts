@@ -108,7 +108,7 @@ describe("a paced endpoint", () => {
     ]);
   });
 
-  it("stays under ten requests in every rolling second on a personal RPC", async () => {
+  it("leaves two spare calls in every rolling second on a personal 10/s RPC", async () => {
     const { starts, base, options, call, run } = setup();
     const endpoint: RpcTransport = async config => {
       if (starts.filter(s => s.at > options.now() - 1_000).length >= 10) throw refused(429);
@@ -116,7 +116,66 @@ describe("a paced endpoint", () => {
     };
     const transport = limitedTransport(endpoint, limited(options, rpcLimitFor("rpc.example")));
     await run(Promise.all(Array.from({ length: 60 }, (_, id) => call(transport, id))));
-    expect(starts.map(s => s.at)).toEqual(Array.from({ length: 60 }, (_, i) => Math.max(0, i - 1) * 125));
+    starts.forEach(({ at }, i) => expect(at).toBeCloseTo(Math.max(0, i - 1) * 1000 / 6));
+    for (const { at } of starts)
+      expect(starts.filter(s => s.at >= at - 1_000 && s.at <= at).length).toBeLessThanOrEqual(8);
+  });
+
+  it("halves a personal connection down to two and adds one per quiet minute", async () => {
+    let now = 0;
+    const limit = new RpcLimit({ ...rpcLimitFor("rpc.example"), now: () => now, sleep: async ms => { now += ms; } });
+    const pass = () => limit.run(async () => now);
+    const refuse = (status: number) => limit.run(async () => { throw refused(status); });
+    const gap = async () => {
+      await pass();
+      const last = await pass();
+      return await pass() - last;
+    };
+    await expect(refuse(429)).rejects.toThrow();
+    expect(limit.pausedUntil).toBe(15_000);
+    now = limit.pausedUntil;
+    expect(await gap()).toBeCloseTo(1000 / 3);
+    now = 55_000;
+    await expect(refuse(503)).rejects.toThrow();
+    now = 100_000;
+    expect(await gap()).toBeCloseTo(500);
+    for (const [minute, rate] of [3, 4, 5, 6, 6].entries()) {
+      now = 55_000 + (minute + 1) * 60_000;
+      expect(await gap()).toBeCloseTo(1000 / rate);
+    }
+  });
+
+  it("keeps the normal pace after a daily refusal and slows only personal connections", async () => {
+    for (const host of ["rpc.example", "marketplace.agenc.tech", "api.mainnet-beta.solana.com"]) {
+      let now = 86_400_000 - 20_000;
+      const limit = new RpcLimit({ ...rpcLimitFor(host), now: () => now, sleep: async ms => { now += ms; } });
+      const error = refused(429, "20");
+      if (host === "rpc.example") {
+        (error.context as { headers: Headers }).headers.set("x-agenc-rpc-daily-remaining", "0");
+        (error.context as { headers: Headers }).headers.set("x-agenc-rpc-daily-reset", "86400");
+      }
+      await expect(limit.run(async () => { throw error; })).rejects.toThrow();
+      now = limit.pausedUntil;
+      const start = await limit.run(async () => now);
+      const next = await limit.run(async () => now);
+      expect(next - start).toBeCloseTo(host === "rpc.example" ? 1000 / 6 : host === "marketplace.agenc.tech" ? 1000 : 280);
+    }
+  });
+
+  it("counts a refused burst once and paces approved turns even during the pause", async () => {
+    const { options, run, stall } = setup();
+    const limit = limited(options, rpcLimitFor("rpc.example"));
+    const refuse = () => limit.run(async () => { throw refused(429); });
+    await run(Promise.allSettled([refuse(), refuse()]));
+    expect(limit.counts).toMatchObject({ refused: 2, pauses: 1 });
+    const pass = () => limit.run(async () => options.now(), { wait: "approved" });
+    const first = await run(pass());
+    expect(await run(pass()) - first).toBeCloseTo(1000 / 3);
+    await expect(limit.run(async () => 1, { wait: "poll" })).rejects.toThrow(RpcBusyError);
+    stall(5 * 60_000);
+    const after = await run(pass());
+    expect(await run(pass())).toBe(after);
+    expect(await run(pass()) - after).toBeCloseTo(1000 / 6);
   });
 
   it("does not flush overdue timers as a burst after sleep", async () => {
@@ -128,7 +187,7 @@ describe("a paced endpoint", () => {
     await run(work);
     expect(starts).toHaveLength(30);
     for (const { at } of starts)
-      expect(starts.filter(s => s.at > at - 1_000 && s.at <= at).length).toBeLessThanOrEqual(10);
+      expect(starts.filter(s => s.at > at - 1_000 && s.at <= at).length).toBeLessThanOrEqual(8);
   });
 
   it("still honors an explicit zero gap", async () => {
@@ -162,7 +221,7 @@ describe("a paced endpoint", () => {
   it("is the pace a connection gets from its host", () => {
     expect(rpcLimitFor("marketplace.agenc.tech")).toMatchObject({ ratePerSecond: 1.5, burst: 8 });
     expect(rpcLimitFor("api.mainnet-beta.solana.com").ratePerSecond).toBeCloseTo(1000 / 280);
-    expect(rpcLimitFor("rpc.example")).toEqual({ ratePerSecond: 8, burst: 2 });
+    expect(rpcLimitFor("rpc.example")).toMatchObject({ ratePerSecond: 6, burst: 2 });
     expect(rpcLimitFor("marketplace.agenc.tech", 0).ratePerSecond).toBe(Infinity);
   });
 

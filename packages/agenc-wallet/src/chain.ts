@@ -417,7 +417,7 @@ export interface RpcChainOptions {
   /**
    * Least time between two requests, in milliseconds. Unset: AgenC's
    * connection at most 1.5 calls a second (a burst of 8), the free public
-   * endpoints one call every 280 ms, any other 8/s with a burst of 2.
+   * endpoints one call every 280 ms, any other up to 6/s with a burst of 2.
    */
   minRequestGapMs?: number;
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */

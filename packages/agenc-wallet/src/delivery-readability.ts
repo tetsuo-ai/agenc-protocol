@@ -9,6 +9,7 @@
  * A verified copy at any address wins. Otherwise only the configured stores decide when there are any.
  */
 import { createHash } from "node:crypto";
+import type { UriFetcher } from "@tetsuo-ai/agenc-worker";
 
 /** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
  * two. From the third delivery on, a job can only be accepted or turned down. */
@@ -71,7 +72,7 @@ type Probe = Pick<ReadCheck, "state" | "reason" | "workerIssue"> & {
 export async function probeCandidates(
   candidates: readonly string[],
   proofHashHex: string | null,
-  fetchBytes: (uri: string) => Promise<Uint8Array>,
+  fetchBytes: UriFetcher,
   nothingToAsk: Pick<ReadCheck, "state" | "reason">,
   isOwnStore: (uri: string, index: number) => boolean = () => false,
   /**
@@ -84,27 +85,34 @@ export async function probeCandidates(
 ): Promise<Probe> {
   let store: Probe | undefined;
   let worker: Probe | undefined;
-  const read = async (uri: string) => {
+  const pending = new Set<AbortController>();
+  const read = async (uri: string, controller?: AbortController) => {
     let outcome: ReadOutcome;
+    if (controller) pending.add(controller);
     try {
-      outcome = { kind: "bytes", bytes: await fetchBytes(uri) };
+      outcome = { kind: "bytes", bytes: await fetchBytes(uri, controller && { signal: controller.signal }) };
     } catch (error) {
       const status = (error as { status?: unknown } | null)?.status;
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
+    } finally {
+      if (controller) pending.delete(controller);
     }
     const answer = judgeOutcome(outcome, proofHashHex);
     const result = answer.state === "readable" && outcome.kind === "bytes" ? { bytes: outcome.bytes, uri } : undefined;
     return { answer, outcome, result };
   };
   // Race the worker against both stores. For ordinary store-only reads keep the registry as a fallback.
-  const parallel = candidates.every(isOwnStore) ? null : candidates.map(read);
+  const parallel = candidates.every(isOwnStore) ? null : candidates.map(uri => read(uri, new AbortController()));
   if (parallel) {
-    const found = await Promise.any(parallel.map(async pending => {
-      const { answer, result } = await pending;
+    const found = await Promise.any(parallel.map(async response => {
+      const { answer, result } = await response;
       if (!result) throw answer;
       return { ...answer, result };
     })).catch(() => null);
-    if (found) return found;
+    if (found) {
+      for (const controller of pending) controller.abort();
+      return found;
+    }
   }
   for (const [index, uri] of candidates.entries()) {
     const { answer, outcome, result } = await (parallel?.[index] ?? read(uri));
