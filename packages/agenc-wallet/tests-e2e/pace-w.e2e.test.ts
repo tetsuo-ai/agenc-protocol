@@ -649,6 +649,8 @@ async function untilDecision(reviewSecs: number, limitMs: number, kind: "unreada
     seen = job.id;
   }, async (w, count) => {
     const jobId = seen as string;
+    // counted() already advanced the computer by a minute after the first look.
+    w.sandbox.advanceClock(60);
     w.wallet.setPolls({ looking: false });
     const first = count();
     let own = 0;

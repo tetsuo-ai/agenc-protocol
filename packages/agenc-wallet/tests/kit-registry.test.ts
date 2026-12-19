@@ -64,23 +64,23 @@ describe("the marketplace registry finds a kit delivery", () => {
     ["a timeout", async () => { throw new Error("read timed out"); }],
     ["a 500", async () => { throw statusError(500); }],
     ["a connection reset", async () => { throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }); }],
-  ] as [string, Place][])("is unreadable when the store says 404 and the registry gives %s", async (_name, registry) => {
+  ] as [string, Place][])("is unknown when the store says 404 and the registry gives %s", async (_name, registry) => {
     const { hosted } = setup(missing, registry);
-    expect(await probe(hosted)).toMatchObject({ state: "unreadable" });
+    expect(await probe(hosted)).toMatchObject({ state: "unknown" });
   });
   it("is unknown when the store cannot be reached and the registry says 404", async () => {
     const { hosted } = setup(async () => { throw statusError(503); }, missing);
     expect(await probe(hosted)).toMatchObject({ state: "unknown" });
   });
-  it("ignores wrong or empty bytes from the registry", async () => {
+  it("holds a decision on wrong or empty bytes from the registry", async () => {
     for (const bad of [new TextEncoder().encode("other"), new Uint8Array()]) {
       const down = setup(async () => { throw statusError(503); }, async () => bad);
       expect(await probe(down.hosted)).toMatchObject({ state: "unknown" });
       const gone = setup(missing, async () => bad);
-      expect(await probe(gone.hosted)).toMatchObject({ state: "unreadable" });
+      expect(await probe(gone.hosted)).toMatchObject({ state: "unknown" });
       const miss: unknown[] = [];
       expect(await gone.hosted.fetchResult({ proofHashHex: proof, resultData: pointer(kitPointer), onMiss: why => miss.push(why) })).toBeNull();
-      expect(miss).toEqual(["unpublished"]);
+      expect(miss).toEqual(["mismatch"]);
     }
   });
   it("never asks the registry when the store has the file", async () => {
@@ -97,7 +97,7 @@ describe("the marketplace registry finds a kit delivery", () => {
   it("does not ask the registry for a pointer that names another file", async () => {
     const other = `artifact:sha256:${Buffer.alloc(32, 7).toString("base64url")}`;
     const { hosted, asked } = setup(missing, async () => bytes);
-    expect(await probe(hosted, pointer(other))).toMatchObject({ state: "unreadable" });
+    expect(await probe(hosted, pointer(other))).toMatchObject({ state: "unknown" });
     expect(await hosted.fetchResult({ proofHashHex: proof, resultData: pointer(other) })).toBeNull();
     expect(asked.filter(uri => uri.startsWith(REGISTRY))).toEqual([]);
   });

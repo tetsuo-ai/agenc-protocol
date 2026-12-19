@@ -15,9 +15,9 @@ describe("what one answer says", () => {
   const cases: [string, ReadOutcome, string | null, "readable" | "unreadable" | "unknown"][] = [
     ["content that matches its fingerprint", { kind: "bytes", bytes }, hash, "readable"],
     ["content with no fingerprint to check", { kind: "bytes", bytes }, null, "readable"],
-    ["content that is not its fingerprint", { kind: "bytes", bytes }, "0".repeat(64), "unreadable"],
-    ["an empty body", { kind: "bytes", bytes: new Uint8Array() }, hash, "unreadable"],
-    ["an empty body with no fingerprint", { kind: "bytes", bytes: new Uint8Array() }, null, "unreadable"],
+    ["content that is not its fingerprint", { kind: "bytes", bytes }, "0".repeat(64), "unknown"],
+    ["an empty body", { kind: "bytes", bytes: new Uint8Array() }, hash, "unknown"],
+    ["an empty body with no fingerprint", { kind: "bytes", bytes: new Uint8Array() }, null, "unknown"],
     ["404", { kind: "http", status: 404 }, hash, "unreadable"],
     ["410", { kind: "http", status: 410 }, hash, "unreadable"],
     ["403", { kind: "http", status: 403 }, hash, "unknown"],
@@ -52,8 +52,8 @@ describe("a read through the places a delivery may be", () => {
   });
   it("is unreadable only when every place gave a definite no", async () => {
     expect((await probeCandidates(["https://a/x", "https://b/x"], hash, reply({ "https://a/x": http(404), "https://b/x": http(410) }), none)).state).toBe("unreadable");
-    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new Uint8Array() }), none)).state).toBe("unreadable");
-    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new TextEncoder().encode("another") }), none)).state).toBe("unreadable");
+    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new Uint8Array() }), none)).state).toBe("unknown");
+    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new TextEncoder().encode("another") }), none)).state).toBe("unknown");
   });
   it("is unknown when a place could not be asked and none gave it", async () => {
     expect((await probeCandidates(["https://a/x", "https://b/x"], hash, reply({ "https://a/x": http(404), "https://b/x": http(503) }), none)).state).toBe("unknown");
@@ -92,7 +92,7 @@ describe("when to look again", () => {
 
 describe("the gate for turning it down by itself", () => {
   const now = 10 * HOUR;
-  const look = (at: number, state: ReadCheck["state"]): ReadCheck => ({ at, state, reason: "r" });
+  const look = (at: number, state: ReadCheck["state"]): ReadCheck => ({ at, chainAt: at, state, reason: "r" });
   const watchOf = (...checks: ReadCheck[]): ReadWatch => checks.reduce(recordCheck, newWatch("k"));
   const base = (over: Partial<Parameters<typeof autoTurnDownGate>[0]> = {}) => ({
     watch: watchOf(look(now - 70 * MIN, "unreadable"), look(now - 10 * MIN, "unreadable")), enabled: true, windowEndsAt: now + 2 * HOUR, now, marginMs: 2 * MIN, ...over,
@@ -145,13 +145,20 @@ describe("the gate for turning it down by itself", () => {
     expect(broken.checks[0]!.at).toBe(often[0]!.at);
     expect(autoTurnDownGate(base({ watch: broken }))).toMatchObject({ ok: false, why: "the looks are less than 30 minutes apart" });
   });
-  it("measures the gap on the chain's clock too, when the looks have it", () => {
+  it("requires two timed misses of every file still named at the send", () => {
+    const earlier = { ...look(now - 40 * MIN, "unreadable"), missing: ["A.txt", "B.txt"] };
+    const again = (name: string) => ({ ...look(now, "unreadable"), missing: [name] });
+    expect(autoTurnDownGate(base({ watch: watchOf(earlier, again("B.txt")) })).ok).toBe(true);
+    expect(autoTurnDownGate(base({ watch: watchOf(earlier, again("C.txt")) })).ok).toBe(false);
+  });
+  it("measures the gap only on the chain clock", () => {
     const at = (wall: number, chain: number | undefined): ReadCheck => ({ at: now - wall, ...(chain !== undefined && { chainAt: now - chain }), state: "unreadable", reason: "r" });
     // The wallet's clock jumped, the chain's did not.
     expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, 12 * MIN), at(10 * MIN, 10 * MIN)) })).ok).toBe(false);
     expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, 70 * MIN), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
-    // A look without the chain's clock falls back to the wallet's.
-    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, undefined), at(10 * MIN, 10 * MIN)) })).ok).toBe(true);
+    expect(autoTurnDownGate(base({ watch: watchOf(at(10 * MIN, 70 * MIN), at(70 * MIN, 10 * MIN)) })).ok).toBe(true);
+    // Missing chain time cannot establish the gap.
+    expect(autoTurnDownGate(base({ watch: watchOf(at(70 * MIN, undefined), at(10 * MIN, 10 * MIN)) })).ok).toBe(false);
   });
 });
 

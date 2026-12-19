@@ -1,6 +1,6 @@
 // Shared setup for the end-to-end suite: a sandbox marketplace (the real
 // compiled program in litesvm) plus a wallet opened on a throwaway folder.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -180,6 +180,16 @@ export const REVIEW_ALLOWANCE = { enabled: true, topUpToCents: 0, perDayCents: 1
 export async function confirmPayout(wallet: AgencWallet, jobId: string, rating?: number) {
   const { quote } = await wallet.reviewRecord(jobId, undefined, { termsOnly: true });
   const stars = rating === undefined || (await wallet.getJob(jobId, true)).kind !== "hire" ? undefined : await wallet.quoteRating(jobId, rating, true);
+  // The owner reads the whole replacement in Jobs, including any text beyond the preview.
+  if (quote?.textAsFile) {
+    const full = await wallet.jobDelivery(jobId, true);
+    expect(full.files).toEqual([]);
+    expect(full.text).toBeTruthy();
+    return wallet.approveJob(jobId, rating, true, undefined, quote.id, stars?.id, undefined, {
+      jobId, claim: quote.claim!, generation: quote.claimGeneration!, round: quote.submissionCount, hash: quote.deliveryHash,
+      displayHash: createHash("sha256").update(JSON.stringify([full.text, []])).digest("hex"),
+    });
+  }
   return wallet.approveJob(jobId, rating, true, undefined, quote!.id, stars?.id);
 }
 

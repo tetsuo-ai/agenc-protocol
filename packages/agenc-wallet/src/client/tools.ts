@@ -356,7 +356,9 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     // 0.1.29: a delivery the wallet looked at and could not read, with when it is paid by itself.
     ...(job.role === "buying" && job.status === "delivered" && job.deliveryRead?.state === "unreadable" && job.autoApproveAt !== null && {
       delivery_warning: job.finalMissingFile ? job.requiredFileNotice : unreadableDeliveryWords(job.autoApproveAt),
-      ...(job.deliveryRead.autoTurnDown && { turns_down_itself: "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read. Keep the app open." }),
+      ...(job.deliveryRead.autoTurnDown && { turns_down_itself: job.finalMissingFile
+        ? `Missing required file: ${job.missingFiles?.join(", ") || "at least one file"}. Keep the app open. The wallet can turn this delivery down if the file stays missing.`
+        : "The wallet turns this delivery down by itself shortly before it would be paid, if it still cannot be read. Keep the app open." }),
       // A short review time: the turn-down cannot open first, so the change request comes (the delivery is not paid).
       ...(job.deliveryRead.asksChanges && { asks_changes_itself: "Desktop asks for changes before the time is up if this delivery still cannot be read." }),
     }),

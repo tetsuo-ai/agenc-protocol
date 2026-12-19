@@ -535,6 +535,8 @@ export interface JobView {
   requiredFileNotice?: string;
   /** No revision remains and the required file is still missing. */
   finalMissingFile?: true;
+  /** Public files missing at the final review or automatic turn-down. */
+  missingFiles?: string[];
   createdAt: number;
   updatedAt: number;
   task: string | null;

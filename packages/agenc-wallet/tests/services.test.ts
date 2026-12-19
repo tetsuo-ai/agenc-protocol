@@ -1112,12 +1112,12 @@ describe("deliveries", () => {
       return { found, why };
     };
     // The store answered that it has no such delivery (404).
-    expect(await read(async () => { throw new JobSpecError("job-spec download refused: 404 Not Found"); })).toEqual({ found: null, why: ["unpublished"] });
+    expect(await read(async () => { throw Object.assign(new JobSpecError("job-spec download refused: 404 Not Found"), { status: 404 }); })).toEqual({ found: null, why: ["unpublished"] });
     // The pointer names other bytes than the recorded fingerprint, or nowhere Market reads from.
     const other = new Uint8Array(64);
     other.set(new TextEncoder().encode("f".repeat(64)));
-    expect(await read(async () => body, other)).toEqual({ found: null, why: ["unpublished"] });
-    expect(await read(async () => body, pointer, null)).toEqual({ found: null, why: ["unpublished"] });
+    expect(await read(async () => body, other)).toEqual({ found: null, why: ["unreachable"] });
+    expect(await read(async () => body, pointer, null)).toEqual({ found: null, why: ["unreachable"] });
     // The store could not be reached, or did not answer in time: maybe later.
     expect(await read(async () => { throw new JobSpecUnreachableError("job-spec download timed out after 30000ms"); })).toEqual({ found: null, why: ["unreachable"] });
     expect(await read(async () => { throw new Error("socket hang up"); })).toEqual({ found: null, why: ["unreachable"] });
@@ -1127,7 +1127,7 @@ describe("deliveries", () => {
     const https = new Uint8Array(64);
     https.set(new TextEncoder().encode("https://provider.example/d"));
     expect(await read(async (uri) => {
-      if (uri.startsWith("https://provider.example")) throw new JobSpecError("job-spec download refused: 404 Not Found");
+      if (uri.startsWith("https://provider.example")) throw Object.assign(new JobSpecError("job-spec download refused: 404 Not Found"), { status: 404 });
       throw new JobSpecUnreachableError("job-spec download failed: 503 Service Unavailable");
     }, https)).toEqual({ found: null, why: ["unreachable"] });
     // A delivery that is there is returned and says nothing about a miss.

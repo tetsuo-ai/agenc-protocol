@@ -52,7 +52,10 @@ export function pendingJobAction(
   if (status === "delivered" && job.role === "buying") {
     const due = job.terms?.contest?.releaseAt ?? job.reviewDeadlineAt;
     const row = action(job, "review", due == null ? null : due * 1000, now);
-    if (finalFileMissing(job)) row.finalMissingFile = true;
+    if (finalFileMissing(job)) {
+      row.finalMissingFile = true;
+      if (job.requiredFileVerdict?.missing) row.missingFiles = [...job.requiredFileVerdict.missing];
+    }
     return row;
   }
   if (status === "in_review" && job.turnDown?.disputable) {

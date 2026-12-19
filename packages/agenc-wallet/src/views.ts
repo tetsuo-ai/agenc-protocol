@@ -127,9 +127,12 @@ function workingTurnDownText(job: JobRecord, now: number, usdPerSol: number | nu
 /** The buyer's side of a turn-down; `what` is "price" or "reward". */
 function buyingTurnDownText(job: JobRecord, now: number, what: "price" | "reward"): string {
   const turnDown = revision9TurnDown(job);
+  const decision = job.deliveryRead?.decision;
+  const turnedDown = decision?.outcome === "turned_down" && job.deliveryRead?.checks.at(-1)?.missing
+    ? `${decision.why} Market turned this down for you.` : "You turned this down.";
   if (turnDown === null) {
     if (justTurnedDown(job)) {
-      return `You turned this down. If ${what === "price" ? "the provider" : "whoever did it"} does not dispute it in time, the ${what} comes back.`;
+      return `${turnedDown} If ${what === "price" ? "the provider" : "whoever did it"} does not dispute it in time, the ${what} comes back.`;
     }
     // A turn-down made before revision 9 keeps its old rule.
     return job.reviewDeadlineAt !== null
@@ -138,7 +141,7 @@ function buyingTurnDownText(job: JobRecord, now: number, what: "price" | "reward
   }
   if (turnDown.rulingUntil === null) {
     return turnDown.disputeOpen
-      ? `You turned this down. The time to dispute it ends ${formatWait(turnDown.disputeUntil * 1000, now)}. If nobody disputes it, the ${what} comes back then.`
+      ? `${turnedDown} The time to dispute it ends ${formatWait(turnDown.disputeUntil * 1000, now)}. If nobody disputes it, the ${what} comes back then.`
       : `You turned this down and nobody disputed it in time. The ${what} is coming back.`;
   }
   return `Your turn-down was disputed. The reviewers' time to rule ends ${formatWait(turnDown.rulingUntil * 1000, now)}. If they rule for you, the ${what} comes back with the bond. If nobody rules, the ${what} comes back.`;
@@ -419,6 +422,7 @@ export function jobView(
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
     ...(finalMissingFile && { finalMissingFile: true as const }),
+    ...(finalMissingFile && job.requiredFileVerdict?.missing && { missingFiles: [...job.requiredFileVerdict.missing] }),
     ...(status === "delivered" && requiredFileNotice && job.requiredFileVerdict?.askAt !== undefined &&
       { fileChangeAt: job.requiredFileVerdict.askAt * 1000 }),
     // A worker's chosen job: its step waiting for the network, or its room result waiting for the owner (0.1.23).

@@ -322,10 +322,11 @@ async function fetchCounted() {
 }
 
 /** Passes every 20 s of the wallet's clock, as the busy pace would run them. */
-async function passes(w: World, minutes: number) {
+async function passes(w: World, minutes: number, advanceChain = false) {
   for (let i = 0; i < minutes * 3; i++) {
     await w.wallet.tick();
     w.clock.now += 20_000;
+    if (advanceChain) w.sandbox.advanceClock(20);
   }
 }
 
@@ -383,10 +384,10 @@ it("a delivery published later is read at its next look; one waiting for review,
   expect(fetchesOf(early.hash)).toBe(settled);
   // The other is published only after its looks went daily. The readability watch (0.1.29: every hour while it waits
   // for review) still looks; once it finds it readable, the next pass reads it.
-  await passes(w, 6 * 60);
+  await passes(w, 6 * 60, true);
   expect(fetchesOf(late.hash)).toBe(10);
   await late.publish();
-  await passes(w, 61);
+  await passes(w, 61, true);
   expect(fetchesOf(late.hash)).toBe(11);
   const shown = (await w.wallet.listJobs({ role: "buying" }, true)).find(row => row.id === late.jobId)!;
   expect(shown.result).toMatchObject({ text: late.text, verified: true });

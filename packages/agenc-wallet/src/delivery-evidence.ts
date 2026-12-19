@@ -24,12 +24,12 @@ export interface Evidence {
 async function verifiedFile(services: MarketServices, file: DeliveryFile, local?: Uint8Array) {
   let missing = false;
   const bytes = local ?? await services.fetchFile(file.sha256, why => {
-    missing = why === "unpublished" || why === "mismatch";
+    missing = why === "unpublished";
   }).catch(unavailable);
   if (!bytes) return missing ? null : unavailable();
   // Only bytes bound to the committed hash can prove the listed size or file kind wrong.
   if (bytes.length > MAX_DELIVERY_FILE_BYTES || digest(bytes) !== file.sha256) return unavailable();
-  return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : null;
+  return bytes.length === file.bytes && !deliveryFileProblem(file.name, bytes) ? bytes : undefined;
 }
 
 /** What a delivery lacks of the files its job names. */
@@ -56,10 +56,10 @@ export function deliveryParts(raw: string) {
 }
 
 export function requireShownDelivery(display: Pick<JobResult, "text" | "files">, limit: number,
-  expected: Omit<ShownDelivery, "displayHash">, shown?: ShownDelivery) {
+  expected: Omit<ShownDelivery, "displayHash">, shown?: ShownDelivery, textAsFile = false) {
   const { text, files } = display;
-  // Old clients can approve what fits in the job or entry preview. A roster also omits its files.
-  if (shown === undefined && (text?.length ?? 0) <= limit && (!expected.entryId || !files.length)) return;
+  // Older previews can omit lines even in a short text that substitutes for a required file.
+  if (!textAsFile && shown === undefined && (text?.length ?? 0) <= limit && (!expected.entryId || !files.length)) return;
   if (!shown || shown.jobId !== expected.jobId || shown.entryId !== expected.entryId || shown.claim !== expected.claim ||
       shown.generation !== expected.generation || shown.round !== expected.round || shown.hash !== expected.hash ||
       shown.displayHash !== digest(JSON.stringify([text, files.map(f => [f.name, f.type, f.bytes, f.sha256])]))) {
@@ -76,7 +76,7 @@ export function missingFiles(files: readonly DeliveryFile[], required: readonly 
 }
 
 /** A single public text can stand for one text file or the unnamed file, at the owner's discretion. */
-function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
+export function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: readonly string[]): boolean {
   const [name = "delivery.txt"] = required;
   return files.length === 0 && required.length <= 1 && /^(?:text\/|application\/json$)/.test(deliveryFileType(name) ?? "") &&
     raw.trim() !== "" && !raw.includes(FILE_LIST) && !raw.trimStart().startsWith("agenc.private-output.") && deliveryFileProblem(name, Buffer.from(raw)) === null;
@@ -87,9 +87,11 @@ function textMayBeFile(raw: string, files: readonly DeliveryFile[], required: re
  * bound by its fingerprint: a file it did not list stays missing. So nobody switches a check off by taking a text down.
  */
 export function knownMissingFiles(result: JobResult | null, proofHashHex: string, required: readonly string[]): RequiredFileCheck | null {
-  if (!result?.verified || result.hash !== proofHashHex || result.text === null) return null;
+  // Older previews could discard a drawing's file list. Only a literal preview establishes a binary omission.
+  if (!result?.verified || result.hash !== proofHashHex || (result.text === null && !result.literalPreview)) return null;
   const missing = missingFiles(result.files, required);
-  return missing.length ? { missing, textAsFile: !result.textTruncated && textMayBeFile(result.text, result.files, required) } : null;
+  const textAsFile = result.text !== null && !result.textTruncated && textMayBeFile(result.text, result.files, required);
+  return missing.length ? { missing, textAsFile } : null;
 }
 
 /** The files missing from a delivery, for decisions nobody reads first: one text never stands for a file here. */
@@ -99,11 +101,16 @@ export async function missingPublicFiles(...args: Parameters<typeof checkPublicF
 
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
 export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[] | undefined,
-  onMiss?: (why: DeliveryMiss) => void, checked?: Map<string, boolean>, payment = false): Promise<RequiredFileCheck> {
+  options: { onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean;
+    automatic?: "change" | "reject"; verified?: (name?: string) => void } = {}): Promise<RequiredFileCheck> {
+  const { onMiss, checked, payment } = options;
   const result = await services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) }).catch(unavailable);
   if (!result?.bytes.length || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
+  options.verified?.();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch {
+    // Verified binary bytes cannot carry the public text manifest. Never authorize a payment on that basis.
+    if (options.automatic && required) return { missing: missingFiles([], required), textAsFile: false };
     if (payment && !required) return { missing: [], textAsFile: false, display: { text: null, files: [] } };
     return unavailable();
   }
@@ -117,8 +124,15 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
   const missing = await Promise.all(listed.map(async file => {
     // Only background retries supply this map. A throw leaves this attachment inconclusive.
     const key = JSON.stringify([file.name, file.sha256, file.bytes]);
-    const verified = checked?.get(key) ?? !!await verifiedFile(services, file);
-    checked?.set(key, verified);
+    let verified = checked?.get(key);
+    if (verified === undefined) {
+      const bytes = await verifiedFile(services, file);
+      // A file with an incorrect description can be sent back for repair. It did not receive a definite 404.
+      if (bytes === undefined && options.automatic === "reject") return unavailable();
+      verified = !!bytes;
+      checked?.set(key, verified);
+    }
+    if (verified) options.verified?.(file.name);
     return verified ? null : file.name;
   }));
   // Extra attachments cannot authorize a payout until they also check out. They do not trigger automatic changes.
@@ -152,13 +166,15 @@ export async function currentSubmission(chain: Chain, task: Address, worker: Add
 }
 
 export async function verifiedEvidence(current: Awaited<ReturnType<typeof currentSubmission>>, services: MarketServices,
-  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, mode: "strict" | "owner" | "check" = "strict"): Promise<Evidence> {
+  bundle: PrivateBundle | undefined, agreement: OutputAgreement, requiresPrivate: boolean, mode: "strict" | "owner" | "check" = "strict",
+  verified?: (name?: string) => void): Promise<Evidence> {
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
   if (!result || digest(result.bytes) !== deliveryHash || result.bytes.length > 262144) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch { return unavailable(); }
+  verified?.();
   const match = /^agenc\.private-output\.v2:([a-f0-9]{64})$/.exec(raw);
   if (requiresPrivate && !match) return unavailable();
   let { text, files } = deliveryParts(raw);
@@ -177,6 +193,7 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
   for (const file of files) {
     const bytes = await verifiedFile(services, file, parts.get(file.name));
     if (!bytes) return unavailable();
+    verified?.(file.name);
     parts.set(file.name, Buffer.from(bytes));
   }
   // Keep the exact public bytes, including any leading UTF-8 byte order mark.

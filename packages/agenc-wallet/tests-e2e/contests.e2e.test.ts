@@ -14,7 +14,7 @@ import type { ContestQuote } from "../src/client/types.js";
 import { withFiles, type DeliveryFile } from "../src/client/delivery-files.js";
 import { readProtocolConfig } from "../src/market.js";
 import { createHostedServices, sha256Hex } from "../src/services.js";
-import { startWorld, type World, SOL } from "./harness.js";
+import { confirmPayout, startWorld, type World, SOL } from "./harness.js";
 
 let world: World;
 afterEach(async () => { await world?.wallet.close(); });
@@ -131,7 +131,6 @@ function withFileStore(files: DeliveryFile[], read: (hash: string, registry: boo
 const invalidText = Buffer.from("not\0text");
 it.each([
   ["404 from both stores", welcomeFile, 404],
-  ["a hash mismatch and no registry copy", welcomeFile, Buffer.from("Wrong contents!")],
   ["no upload to the practice store", welcomeFile, undefined],
   ["the wrong listed size", { ...welcomeFile, bytes: welcome.length + 1 }, welcome],
   ["invalid text with the listed hash", listedText("welcome.txt", invalidText), invalidText],
@@ -195,13 +194,14 @@ it("accepts a listed file found only in the registry after a store 404", async (
   expect(await world.balance(wallet.mainAddress)).toBe(before);
 });
 
-it.each([503, 429, "timeout", "offline"])("holds a listed 404 while another required file returns %s", async failure => {
+it.each([503, 429, "timeout", "offline", "other bytes"])("holds a listed 404 while another required file returns %s", async failure => {
   const other = Buffer.from("Notes");
   const notes = listedText("notes.txt", other);
   let restored = false;
   world = await withFileStore([welcomeFile, notes], (hash, registry) => {
     if (registry || hash === welcomeFile.sha256) return 404;
     if (restored) return other;
+    if (failure === "other bytes") return Buffer.from("Wrong contents!");
     return typeof failure === "number" ? failure : new JobSpecUnreachableError(failure);
   });
   const { wallet, clock, sandbox } = world;
@@ -417,7 +417,8 @@ it.each(["the file", "another file", "a plain text"] as const)("checks a posted 
   const before = await world.balance(worker.authority);
   const approve = () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id);
   if (attached || plain) {
-    expect((await approve()).status).toBe("paid");
+    if (plain) await expect(approve()).rejects.toThrow(/full delivery/);
+    expect((await (plain ? confirmPayout(wallet, job.id) : approve())).status).toBe("paid");
     expect(await world.balance(worker.authority)).toBeGreaterThan(before);
   } else {
     await expect(approve()).rejects.toThrow("This delivery is missing welcome.txt. Ask for changes or turn it down.");
@@ -1257,7 +1258,7 @@ it("explains the contest cutoff and separates missing files from a store outage"
   await expect(wallet.quoteContest(job.id, { entryId: after.contestEntries![0]!.id, action: "release" })).rejects.toThrow(/support/i);
 });
 
-it("requires a full replacement shown over the owner socket past the preview limit only", async () => {
+it("requires the replacement shown over the owner socket even if the whole text fits", async () => {
   world = await startWorld();
   const { wallet } = world;
   const socketPath = join(world.dataDir, "review.sock");
@@ -1270,10 +1271,6 @@ it("requires a full replacement shown over the owner socket past the preview lim
       const jobId = job.id;
       const { quote } = await owner.call("jobs.reviewRecord", { jobId, termsOnly: true });
       const args = { jobId, quoteId: quote!.id };
-      if (length === 20000) {
-        expect((await owner.call("jobs.approve", args)).job.status).toBe("paid");
-        continue;
-      }
       expect(quote?.actions).toEqual(expect.arrayContaining(["change", "reject"]));
       const { result } = await owner.call("jobs.delivery", { jobId });
       await expect(owner.call("jobs.approve", args)).rejects.toThrow(/full delivery/);

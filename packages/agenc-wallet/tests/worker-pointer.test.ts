@@ -7,7 +7,7 @@ import { autoTurnDownGate, newWatch, probeCandidates, recordCheck } from "../src
 const HOUR = 3_600_000;
 const STORE = "https://store.test/artifacts/";
 
-it("a worker's own host that answers 503 does not hide that the store has nothing", async () => {
+it("a 503 from the worker leaves the automatic gate closed even after repeated store misses", async () => {
   const fetchBytes = async (uri: string): Promise<Uint8Array> => {
     throw Object.assign(new Error("no"), { status: uri.startsWith(STORE) ? 404 : 503 });
   };
@@ -18,7 +18,6 @@ it("a worker's own host that answers 503 does not hide that the store has nothin
       { state: "unreadable", reason: "none" }, uri => uri.startsWith(STORE));
     watch = recordCheck(watch, { at, chainAt: at, ...answer });
   }
-  // Not every look is "unknown" and the gate stays shut with 2 hours left.
-  expect(watch.checks.at(-1)!.state).toBe("unreadable");
-  expect(autoTurnDownGate({ watch, enabled: true, windowEndsAt: end, now: 22 * HOUR, marginMs: 120_000 }).ok).toBe(true);
+  expect(watch.checks.at(-1)!.state).toBe("unknown");
+  expect(autoTurnDownGate({ watch, enabled: true, windowEndsAt: end, now: 22 * HOUR, marginMs: 120_000 }).ok).toBe(false);
 });

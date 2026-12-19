@@ -361,7 +361,9 @@ export interface JobRecord {
   requiredFileChange?: string;
   result: JobResult | null;
   /** Durable download pointer, retained even when a fetch fails or the job is paid. */
-  deliveryPointer?: { hash: string; dataBase64: string };
+  deliveryPointer?: { hash: string; dataBase64: string; reviewKey?: string };
+  /** Verified public reads per submission. An empty list means the body alone has been verified. */
+  verifiedReads?: Record<string, string[]>;
   /** Why the delivery at `deliveryPointer` (this hash) could not be read the last time it was looked for. */
   deliveryMiss?: { hash: string; why: import("./client/types.js").DeliveryUnread };
   /** The reads of the delivery at `deliveryPointer` made to tell the person when it cannot be read (0.1.29). */
