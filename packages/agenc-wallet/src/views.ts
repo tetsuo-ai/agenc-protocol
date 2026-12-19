@@ -441,7 +441,8 @@ export function jobView(
     result: job.result === null || (job.role === "buying" && job.outcome === "paid" && !job.finalDeliveryChecked)
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
-    ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash && { deliveryUnread: job.deliveryMiss.why }),
+    ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash &&
+      { deliveryUnread: job.deliveryMiss.workerIssue === "mismatch" ? "mismatch" : job.deliveryMiss.why }),
     ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
       deliveryRead: {
         state: job.deliveryRead.checks.at(-1)!.state,

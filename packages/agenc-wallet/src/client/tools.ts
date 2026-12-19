@@ -19,7 +19,7 @@ import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
 import { AGREED_OUTPUT_KINDS, agreedOutputProblem } from "./delivery-files.js";
 
 const MAX_MARKET_ID_LENGTH = 128;
-const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask. For one worker you can ask for changes twice, including automatic requests. If a file is still missing, automatic turn-down can act in the last 3 hours. It cannot act while the app is closed. Without a decision the provider can be paid.";
+const REVIEW_TIME = "Review time in seconds. Default 86400. For a public text in place of one file, the wallet asks for changes after one third of the time or with 3 hours left, whichever comes first. At 3 hours or less it can ask immediately. At 120 seconds or less it cannot safely ask. For one worker you can ask for changes twice, including automatic requests. Keep the app open so Market can ask for missing files automatically. With automatic turn-down on, Market can turn down the delivery in the last 3 hours of review if a required file is still missing after two requests. Without a decision the provider can be paid.";
 const REQUIRED_FILES = "File names the delivery must include, for example report.csv. An agent needs every required file to pay. For a single worker, the owner may pay after reading the full public text in place of one text file.";
 
 export type MarketToolName =

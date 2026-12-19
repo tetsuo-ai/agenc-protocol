@@ -97,7 +97,7 @@ describe("the marketplace registry finds a kit delivery", () => {
   it("does not ask the registry for a pointer that names another file", async () => {
     const other = `artifact:sha256:${Buffer.alloc(32, 7).toString("base64url")}`;
     const { hosted, asked } = setup(missing, async () => bytes);
-    expect(await probe(hosted, pointer(other))).toMatchObject({ state: "unknown" });
+    expect(await probe(hosted, pointer(other))).toMatchObject({ state: "unreadable" });
     expect(await hosted.fetchResult({ proofHashHex: proof, resultData: pointer(other) })).toBeNull();
     expect(asked.filter(uri => uri.startsWith(REGISTRY))).toEqual([]);
   });

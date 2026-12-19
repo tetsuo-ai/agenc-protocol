@@ -6,8 +6,7 @@
  * answered, whether it is readable, definitely not, or not known yet, and when to look again and when the wallet
  * may turn it down by itself. It holds no state and does no network work, so every rule is tested by itself.
  *
- * Only an explicit miss at every source proves absence. Bad content, an incomplete read, or an error
- * leaves the answer unknown. A verified copy at any source wins.
+ * A verified copy at any address wins. Otherwise only the configured stores decide when there are any.
  */
 import { createHash } from "node:crypto";
 
@@ -22,6 +21,8 @@ export interface ReadCheck {
   state: ReadState;
   /** The specific public omission this look established. */
   missing?: string[];
+  /** What went wrong at the worker's own address, for the note only. */
+  workerIssue?: "mismatch" | "unreachable";
   /** Why, in a few plain words, for the local log. */
   reason: string;
 }
@@ -47,35 +48,28 @@ export function judgeOutcome(outcome: ReadOutcome, proofHashHex: string | null):
       ? { state: "unreadable", reason: `the store answered ${outcome.status}` }
       : { state: "unknown", reason: `the store answered ${outcome.status}` };
   }
-  if (outcome.bytes.length === 0) return { state: "unknown", reason: "the delivery is empty" };
+  if (outcome.bytes.length === 0) return { state: "unreadable", reason: "the delivery is empty" };
   if (proofHashHex !== null && sha256Hex(outcome.bytes) !== proofHashHex) {
-    return { state: "unknown", reason: "the delivery does not match its fingerprint" };
+    return { state: "unreadable", reason: "the delivery does not match its fingerprint" };
   }
   return { state: "readable", reason: "the delivery was read" };
 }
 
-/**
- * What every place together says: readable when any place gives it, unknown when one could not be asked and none
- * gave it, unreadable only when every place gave a definite no. Nothing to ask is unreadable only when `nothingToAsk`
- * says it is a definite no (the delivery names no place and the store has none), otherwise unknown.
- */
-export function judgeAll(answers: readonly Pick<ReadCheck, "state" | "reason">[], nothingToAsk: Pick<ReadCheck, "state" | "reason">):
-  Pick<ReadCheck, "state" | "reason"> {
-  if (answers.length === 0) return nothingToAsk;
-  const readable = answers.find(answer => answer.state === "readable");
-  if (readable) return readable;
-  const unknown = answers.find(answer => answer.state === "unknown");
-  return unknown ?? answers[0]!;
-}
+type Probe = Pick<ReadCheck, "state" | "reason" | "workerIssue"> & {
+  result?: { bytes: Uint8Array; uri: string };
+  badContent?: boolean;
+};
 
-/** Ask each place in turn, as the wallet reads a delivery, and judge the answers. */
+/**
+ * The worker can prove delivery but cannot keep a decision pending with a host that never answers.
+ * Without a configured store the worker's address is the only evidence.
+ */
 export async function probeCandidates(
   candidates: readonly string[],
   proofHashHex: string | null,
   fetchBytes: (uri: string) => Promise<Uint8Array>,
   nothingToAsk: Pick<ReadCheck, "state" | "reason">,
-  /** Only the store itself needs the control read below. */
-  isOwnStore: (uri: string) => boolean = () => false,
+  isOwnStore: (uri: string, index: number) => boolean = () => false,
   /**
    * Asked before the result "unreadable" is given on the store's "not found": does the store still hold an
    * object it must hold (one this wallet published or read from it before)? Anything but a definite yes (no
@@ -83,10 +77,10 @@ export async function probeCandidates(
    * a wrong address, must not count against a delivery.
    */
   storeControl?: () => Promise<boolean>,
-): Promise<Pick<ReadCheck, "state" | "reason">> {
-  const answers: Pick<ReadCheck, "state" | "reason">[] = [];
-  let storeSaysNo = false;
-  for (const uri of candidates) {
+): Promise<Probe> {
+  let store: Probe | undefined;
+  let worker: Probe | undefined;
+  for (const [index, uri] of candidates.entries()) {
     let outcome: ReadOutcome;
     try {
       outcome = { kind: "bytes", bytes: await fetchBytes(uri) };
@@ -95,16 +89,23 @@ export async function probeCandidates(
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
     }
     const answer = judgeOutcome(outcome, proofHashHex);
-    if (answer.state === "readable") return answer;
-    if (isOwnStore(uri) && answer.state === "unreadable") storeSaysNo = true;
-    answers.push(answer);
+    if (answer.state === "readable" && outcome.kind === "bytes") return { ...answer, result: { bytes: outcome.bytes, uri } };
+    if (!isOwnStore(uri, index)) {
+      if (outcome.kind === "bytes") worker = { ...answer, workerIssue: "mismatch" };
+      else if (answer.state === "unknown") worker = { ...answer, workerIssue: "unreachable" };
+      else worker = answer;
+      continue;
+    }
+    // A placeholder or broken copy at either of our stores is inconclusive, even beside a 404.
+    if (outcome.kind === "bytes") {
+      if (store?.state !== "unknown") store = { ...answer, state: "unknown", badContent: true };
+    } else if (!store || answer.state === "unknown") store = answer;
   }
-  const result = judgeAll(answers, nothingToAsk);
-  if (storeSaysNo && result.state === "unreadable" && storeControl !== undefined) {
-    const holds = await storeControl().catch(() => false);
-    if (!holds) return { state: "unknown", reason: "the store has nothing, but it could not be confirmed that it still holds other files" };
-  }
-  return result;
+  if (!store) return worker ?? nothingToAsk;
+  if (store.state === "unknown") return store;
+  if (storeControl && !await storeControl().catch(() => false))
+    return { state: "unknown", reason: "the store could not confirm it still holds other files" };
+  return worker?.workerIssue ? { ...store, workerIssue: worker.workerIssue } : store;
 }
 
 /** Looks kept per delivery: enough to show how it went, never dropping the fact that one was readable. */

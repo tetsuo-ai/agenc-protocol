@@ -1116,7 +1116,7 @@ describe("deliveries", () => {
     // The pointer names other bytes than the recorded fingerprint, or nowhere Market reads from.
     const other = new Uint8Array(64);
     other.set(new TextEncoder().encode("f".repeat(64)));
-    expect(await read(async () => body, other)).toEqual({ found: null, why: ["unreachable"] });
+    expect(await read(async () => body, other)).toEqual({ found: null, why: ["unpublished"] });
     expect(await read(async () => body, pointer, null)).toEqual({ found: null, why: ["unreachable"] });
     // The store could not be reached, or did not answer in time: maybe later.
     expect(await read(async () => { throw new JobSpecUnreachableError("job-spec download timed out after 30000ms"); })).toEqual({ found: null, why: ["unreachable"] });

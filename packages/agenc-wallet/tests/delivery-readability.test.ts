@@ -11,13 +11,13 @@ const hash = createHash("sha256").update(bytes).digest("hex");
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
-describe("what one answer says", () => {
+describe("what the worker’s own address says", () => {
   const cases: [string, ReadOutcome, string | null, "readable" | "unreadable" | "unknown"][] = [
     ["content that matches its fingerprint", { kind: "bytes", bytes }, hash, "readable"],
     ["content with no fingerprint to check", { kind: "bytes", bytes }, null, "readable"],
-    ["content that is not its fingerprint", { kind: "bytes", bytes }, "0".repeat(64), "unknown"],
-    ["an empty body", { kind: "bytes", bytes: new Uint8Array() }, hash, "unknown"],
-    ["an empty body with no fingerprint", { kind: "bytes", bytes: new Uint8Array() }, null, "unknown"],
+    ["content that is not its fingerprint", { kind: "bytes", bytes }, "0".repeat(64), "unreadable"],
+    ["an empty body", { kind: "bytes", bytes: new Uint8Array() }, hash, "unreadable"],
+    ["an empty body with no fingerprint", { kind: "bytes", bytes: new Uint8Array() }, null, "unreadable"],
     ["404", { kind: "http", status: 404 }, hash, "unreadable"],
     ["410", { kind: "http", status: 410 }, hash, "unreadable"],
     ["403", { kind: "http", status: 403 }, hash, "unknown"],
@@ -52,8 +52,8 @@ describe("a read through the places a delivery may be", () => {
   });
   it("is unreadable only when every place gave a definite no", async () => {
     expect((await probeCandidates(["https://a/x", "https://b/x"], hash, reply({ "https://a/x": http(404), "https://b/x": http(410) }), none)).state).toBe("unreadable");
-    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new Uint8Array() }), none)).state).toBe("unknown");
-    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new TextEncoder().encode("another") }), none)).state).toBe("unknown");
+    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new Uint8Array() }), none)).state).toBe("unreadable");
+    expect((await probeCandidates(["https://a/x"], hash, reply({ "https://a/x": new TextEncoder().encode("another") }), none)).state).toBe("unreadable");
   });
   it("is unknown when a place could not be asked and none gave it", async () => {
     expect((await probeCandidates(["https://a/x", "https://b/x"], hash, reply({ "https://a/x": http(404), "https://b/x": http(503) }), none)).state).toBe("unknown");

@@ -53,10 +53,10 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     const { hosted } = services(async () => { throw statusError(status); });
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unreadable" });
   });
-  it("keeps an empty or mismatched response from the worker inconclusive", async () => {
+  it("is unreadable on an empty body and on a body that is not the fingerprint, from the worker's own pointer", async () => {
     for (const bad of [new Uint8Array(), new TextEncoder().encode("other")]) {
       const { hosted } = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bad; });
-      expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unknown");
+      expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unreadable");
     }
   });
   it("is unknown on a 404 when the store cannot show that it still holds any file", async () => {
@@ -66,9 +66,9 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     await new Promise(resolve => setTimeout(resolve, 5));
     expect(await gone.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
   });
-  it("keeps a 503 from the worker inconclusive even with a healthy store", async () => {
+  it("counts a worker's own address that answers 503 as unreadable when the store says 404 and still holds a file", async () => {
     const { hosted } = services(async uri => { throw statusError(uri.startsWith(STORE) ? 404 : 503); });
-    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unknown" });
+    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
   });
   it("keeps a worker's own address that answers 503 unknown when the store itself is not known to answer", async () => {
     const { hosted } = services(async uri => { throw statusError(uri.startsWith(STORE) ? 503 : 503); });
@@ -83,17 +83,38 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
     expect((await services(async () => { throw new Error("ECONNRESET"); }).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
   });
-  it("is unknown without a store to ask or when the pointer names another delivery", async () => {
-    expect((await services(async () => bytes, null).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
-    expect((await services(async () => bytes).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("f".repeat(64)) })).state).toBe("unknown");
+  it("judges the worker alone only without stores and accepts a registry copy after a worker error", async () => {
+    const input = { proofHashHex: proof, resultData: pointer("https://registry.test/worker") };
+    const worker = services(async () => new Uint8Array(), null);
+    expect((await worker.hosted.probeDelivery!(input)).state).toBe("unreadable");
+    const unavailable = services(async () => { throw statusError(503); }, null);
+    expect((await unavailable.hosted.probeDelivery!(input)).state).toBe("unknown");
+    for (const answer of [404, 503, bytes]) {
+      const hosted = createHostedServices({
+        artifactRegistryUrl: "https://registry.test",
+        publicFetcher: async uri => {
+          if (uri.endsWith("/worker")) throw statusError(503);
+          if (typeof answer === "number") throw statusError(answer);
+          return answer;
+        },
+      });
+      expect((await hosted.probeDelivery!(input)).state).toBe(answer === 404 ? "unreadable" : answer === 503 ? "unknown" : "readable");
+      const miss: string[] = [];
+      const read = await hosted.fetchResult({ ...input, onMiss: why => miss.push(why) });
+      expect(read?.bytes ?? miss[0]).toEqual(answer === 404 ? "unpublished" : answer === 503 ? "unreachable" : bytes);
+    }
   });
-  it("counts bad content from either address as unknown", async () => {
+  it("is unknown without a store to ask, and unreadable when the pointer names another delivery in a store", async () => {
+    expect((await services(async () => bytes, null).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
+    expect((await services(async () => bytes).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("f".repeat(64)) })).state).toBe("unreadable");
+  });
+  it("counts bad content from the store's own address as unknown, but from the worker's pointer as unreadable", async () => {
     for (const bad of [new Uint8Array(), new TextEncoder().encode("a placeholder page")]) {
       const own = services(async () => bad);
       expect(await own.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
-      // A store miss cannot resolve an inconclusive answer from the worker.
+      // The worker's pointer gave bad content and the store has nothing: the worker's fault.
       const theirs = services(async uri => { if (uri.startsWith(STORE)) throw statusError(404); return bad; });
-      expect(await theirs.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unknown" });
+      expect(await theirs.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
       // The worker's pointer is bad and the store's copy is bad too: the store's fault is not ruled out.
       const both = services(async () => bad);
       expect((await both.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unknown");

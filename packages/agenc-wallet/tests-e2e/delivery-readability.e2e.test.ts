@@ -8,6 +8,7 @@ import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from 
 import { AUTO_TURN_DOWN_NOTE } from "../src/delivery-readability.js";
 import { readProtocolConfig } from "../src/market.js";
 import { unreadableDeliveryWords } from "../src/client/types.js";
+import { createHostedServices } from "../src/services.js";
 import { CENT, eventually, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
 
 let w: World | undefined;
@@ -19,9 +20,10 @@ afterEach(async () => {
 const MIN = 60_000;
 
 /** A request taken by an outside worker that records only its delivery's fingerprint (published later, or never). */
-async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79, buyerId?: string) {
+async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79, buyerId?: string, pointerInfo?: { url: string; requiresFile: boolean }) {
   const { wallet, sandbox } = world;
-  const request = { request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs };
+  const request = { request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs,
+    ...(pointerInfo?.requiresFile && { outputs: { requiredFiles: ["poem.txt"], allowTextOnly: false } }) };
   const { job, approval } = buyerId ? await wallet.post({ ...request, agentId: buyerId }) : await wallet.quotePost(request);
   const posted = approval ? await wallet.decideApproval(approval.id, true) : job;
   const task = posted.task as Address;
@@ -37,9 +39,10 @@ async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79
   const couplet = new TextEncoder().encode("The moon leans close to hear the sea\nAnd hums along in silver key");
   const proof = createHash("sha256").update(couplet).digest();
   const resultData = new Uint8Array(64);
-  resultData.set(new TextEncoder().encode(proof.toString("hex")));
+  resultData.set(new TextEncoder().encode(pointerInfo?.url ?? proof.toString("hex")));
   sandbox.advanceClock(60);
-  await client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: proof, resultData })]);
+  const submit = async () => client.send([await facade.submitTaskResult({ task, worker: workerAgent, authority: worker, proofHash: proof, resultData })]);
+  await submit();
   const delivered = await eventually(async () => {
     await wallet.tick();
     const job = await wallet.getJob(posted.id, true);
@@ -49,7 +52,7 @@ async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79
     const uploader = sandbox.services.resultUploader(worker)!;
     await uploader.fetch(uploader.url, { method: "POST", body: couplet });
   };
-  return { delivered, publish, balances: () => Promise.all([wallet.mainAddress, worker.address].map(world.balance)) };
+  return { delivered, publish, submit, couplet, balances: () => Promise.all([wallet.mainAddress, worker.address].map(world.balance)) };
 }
 
 /** Both clocks move: the wallet's own and the chain's. */
@@ -57,6 +60,135 @@ function pass(world: World, minutes: number) {
   world.clock.now += minutes * MIN;
   world.sandbox.advanceClock(minutes * 60);
 }
+
+const workerUrl = "https://worker.test/delivery";
+
+it.each(["timeout", "503", "other page"].flatMap(failure => [false, true].map(late => ({ failure, late }))))(
+  "the worker's address cannot block decisions, but one verified copy at signing protects it ($failure, late $late)", async ({ failure, late }) => {
+  const control = Buffer.from("store control");
+  const hash = createHash("sha256").update(control).digest("hex");
+  let lastCopy: Uint8Array | undefined;
+  let publishAtSend = false;
+  let slow = failure === "timeout" && !late;
+  const hosted = createHostedServices({
+    artifactBaseUrl: "https://store.test", artifactRegistryUrl: "https://registry.test",
+    fixedStoreObjects: { "https://store.test": [hash] },
+    publicFetcher: async uri => {
+      if (uri.endsWith(hash)) return control;
+      if (uri !== workerUrl) throw Object.assign(Error("absent"), { status: 404 });
+      if (lastCopy) { const bytes = lastCopy; lastCopy = undefined; return bytes; }
+      if (failure === "other page") return Buffer.from("Please try again.");
+      if (failure === "503") throw Object.assign(Error("busy"), { status: 503 });
+      // An HTTPS timeout can take longer than the ordinary three-second attachment check.
+      if (slow) { slow = false; await new Promise(resolve => setTimeout(resolve, 3100)); }
+      throw Error("request timed out");
+    },
+  });
+  w = await startWorld({ services: base => ({ ...base, fetchResult: hosted.fetchResult, probeDelivery: hosted.probeDelivery!,
+    postChangeRequest: async (...args) => {
+      if (publishAtSend) lastCopy = made.couplet;
+      return base.postChangeRequest!(...args);
+    },
+  }) });
+  const made = await fingerprintOnly(w, 3600, 79, undefined, { url: workerUrl, requiresFile: slow });
+  const id = made.delivered.id;
+  // Desktop lets the buyer act on an absent delivery. Only a store failure should make the buyer wait.
+  expect(made.delivered.deliveryUnread).toBe(failure === "other page" ? "mismatch" : "unpublished");
+  const note = failure === "other page" ? /not what its fingerprint records/ : /could not be opened.*upload/i;
+  const check = () => w!.wallet.getJob(id, true);
+  pass(w, 11);
+  await w.wallet.tick();
+  expect((await check()).status).toBe("changes_requested");
+  expect((await w.wallet.reviewRecord(id)).entries.find(e => e.action === "change")?.note).toMatch(note);
+  for (const round of [2, 3]) {
+    pass(w, 1);
+    await made.submit();
+    await w.wallet.tick();
+    if (round === 2) {
+      pass(w, 11);
+      await w.wallet.tick();
+      expect((await check()).status).toBe("changes_requested");
+    }
+  }
+  pass(w, 10);
+  await w.wallet.tick();
+  expect((await check()).status).toBe("delivered");
+  publishAtSend = late;
+  pass(w, 20);
+  await w.wallet.tick();
+  if (late) {
+    publishAtSend = false;
+    expect(lastCopy).toBeUndefined();
+    expect((await check()).deliveryRead?.state).toBe("readable");
+    await w.wallet.close();
+    w.wallet = await w.reopen();
+    pass(w, 24);
+    await w.wallet.tick();
+    expect((await check()).status).toBe("delivered");
+    return;
+  }
+  expect((await check()).status).toBe("in_review");
+  const rejection = (await w.wallet.reviewRecord(id)).entries.find(e => e.action === "reject");
+  expect(rejection?.note).toBe(failure === "other page"
+    ? "What was uploaded for this delivery is not what its fingerprint records."
+    : "The delivery could not be opened at your address, and Market has no copy of it.");
+}, 30_000);
+
+it("a failed first clock sample still checks the delivery and tracks both jobs", async () => {
+  let armed = false, fail = false, missed = 0, looks = 0;
+  w = await startWorld({
+    chain: base => ({ ...base, clusterTime: async options => {
+      if (fail) { fail = false; missed++; throw Error("clock unavailable"); }
+      return base.clusterTime(options);
+    } }),
+    services: base => ({ ...base, fetchResult: async input => {
+      const result = await base.fetchResult(input);
+      if (armed && !missed) fail = true;
+      return result;
+    }, probeDelivery: async input => {
+      looks++;
+      if (missed && looks === 1) return { state: "readable", reason: "verified even without a clock" };
+      return base.probeDelivery!(input);
+    } }),
+  });
+  const first = await fingerprintOnly(w, 4 * 3600);
+  pass(w, 11); // Its next look is due in the same pass as the new delivery's first look.
+  looks = 0;
+  armed = true;
+  const second = await fingerprintOnly(w, 3600, 80);
+  expect(missed).toBe(1);
+  expect(looks).toBe(2);
+  const jobs = await w.wallet.listJobs({ role: "buying" }, true);
+  for (const { delivered } of [first, second])
+    expect(jobs.find(job => job.id === delivered.id)?.status).toBe("delivered");
+  expect(jobs.filter(job => job.deliveryRead?.state === "readable")).toHaveLength(1);
+});
+
+it.each(["before", "after"] as const)("keeps the first timed miss when the clock fails %s the next look", async when => {
+  let fail = false, armAfter = false;
+  w = await startWorld({
+    chain: base => ({ ...base, clusterTime: async options => {
+      if (fail) { fail = false; throw Error("clock unavailable"); }
+      return base.clusterTime(options);
+    } }),
+    services: base => ({ ...base, probeDelivery: async input => {
+      const answer = await base.probeDelivery!(input);
+      if (armAfter) { armAfter = false; fail = true; }
+      return answer;
+    } }),
+  });
+  const { delivered } = await fingerprintOnly(w, 3.5 * 3600);
+  expect(delivered.deliveryRead?.state).toBe("unreadable");
+  pass(w, 30);
+  fail = when === "before";
+  armAfter = when === "after";
+  await w.wallet.tick();
+  expect(fail || armAfter).toBe(false);
+  expect(await w.wallet.getJob(delivered.id, true)).toMatchObject({ status: "delivered", deliveryRead: delivered.deliveryRead! });
+  pass(w, 1);
+  await w.wallet.tick();
+  expect((await w.wallet.getJob(delivered.id, true)).status).toBe("in_review");
+});
 
 async function agentDelivery(world: World, seed: number) {
   const { wallet, sandbox } = world;
