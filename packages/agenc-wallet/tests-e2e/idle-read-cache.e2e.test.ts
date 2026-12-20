@@ -23,6 +23,52 @@ async function counted(options: Parameters<typeof startWorld>[0] = {}) {
   return { w: world, connection, count };
 }
 
+it("leaves the panel cache, idle pace and a due history read alone on a local overview", async () => {
+  const { w: { wallet, clock, sandbox }, count } = await counted();
+  await wallet.tick(); // The initial deposit makes the next balance pass due.
+  await wallet.tick();
+  const batches = () => count("readRawAccounts") + count("getBalances");
+  const before = batches();
+  clock.now += 30_000;
+  sandbox.fund(wallet.mainAddress, 123_456n);
+  await wallet.overview({ localOnly: true, fresh: true });
+  await wallet.tick();
+  expect(batches()).toBe(before);
+  const panel = await wallet.overview();
+  expect(batches()).toBe(before);
+  const fresh = await wallet.overview({ fresh: true });
+  expect(BigInt(fresh.main.balance.lamports) - BigInt(panel.main.balance.lamports)).toBe(123_456n);
+  const history = count("accountChanges");
+  await wallet.overview({ localOnly: true });
+  await wallet.tick();
+  expect(count("accountChanges")).toBeGreaterThan(history);
+});
+
+it("skips a new balance pass when close has already started", async () => {
+  const { w: { wallet }, connection } = await counted();
+  const tick = wallet.tick();
+  await Promise.all([tick, wallet.close()]);
+  expect(connection.calls.map(call => call.method)).toEqual([]);
+});
+
+it("starts no history read when close comes during the balance pass", async () => {
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let histories = 0;
+  world = await startWorld({ chain: base => ({ ...base,
+    async getBalances(keys) { enter(); await blocked; return base.getBalances(keys); },
+    async readRawAccounts(keys) { enter(); await blocked; return base.readRawAccounts(keys); },
+    async accountChanges(...args) { histories++; return base.accountChanges!(...args); },
+  }) });
+  const tick = world.wallet.tick();
+  await entered;
+  const close = world.wallet.close();
+  release();
+  await Promise.all([tick, close]);
+  expect(histories).toBe(0);
+});
+
 it("shows a balance up to 120 s old, and the truth at once when asked fresh or after the wallet's own action", async () => {
   const { w, count } = await counted();
   const { wallet, sandbox, clock } = w;

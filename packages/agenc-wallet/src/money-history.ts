@@ -200,11 +200,12 @@ export function usdcRefundActivity(store: StateStore, s: WalletState, job: JobRe
   if (!payer) return;
   const row = receipt ?? s.moneyRows?.[signature + "/" + payer] ?? store.archive.change(payer, signature);
   if (!row || row.failed !== false || row.account !== payer || row.signature !== signature) return;
+  const destination = job.payer === "main" ? "your main balance" : `${s.agents[job.agentId]?.name ?? "the agent"}'s balance`;
   // The same cancellation can award other amounts. A deferred refund takes precedence.
   if (row.usdcCredits?.some(e => e.task === job.task && e.kind === "credited" && e.amount.units === job.priceLamports))
-    return { kind: "note" as const, text: `Refund credited for ${job.title}.` };
+    return { kind: "note" as const, text: `Refund credited to ${destination} for ${job.title}.` };
   if (row.tokenDelta?.mint === USDC && row.tokenDelta.units === job.priceLamports)
-    return { kind: "refunded" as const, text: `Refund transferred for ${job.title}.` };
+    return { kind: "refunded" as const, text: `Refund transferred to ${destination} for ${job.title}.` };
 }
 
 /** A direct receipt read and either address stream can reach the same

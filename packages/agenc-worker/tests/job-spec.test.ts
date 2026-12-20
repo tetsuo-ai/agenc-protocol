@@ -387,6 +387,23 @@ describe("public-only job-spec downloader", () => {
     expect(seen).toEqual(["93.184.216.34/4"]);
   });
 
+  it("passes cancellation to the active download without cancelling the next read", async () => {
+    const stop = new AbortController();
+    const fetcher = createPublicUriFetcher({
+      maxBytes: 1024,
+      resolver: async () => [{ address: "93.184.216.34", family: 4 }],
+      requester: async ({ signal }) => {
+        if (!stop.signal.aborted) {
+          stop.abort();
+          signal.throwIfAborted();
+        }
+        return { kind: "success", bytes: NETWORK_BODY };
+      },
+    });
+    await expect(fetcher("https://spec.example/first", { signal: stop.signal })).rejects.toThrow(/cancelled/);
+    await expect(fetcher("https://spec.example/second")).resolves.toEqual(NETWORK_BODY);
+  });
+
   it("re-resolves and rejects every redirect target before the next request", async () => {
     const requestedHosts: string[] = [];
     const fetcher = createPublicUriFetcher({

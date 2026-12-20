@@ -3,10 +3,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { connectWallet, type WalletClient } from "../src/client/socket-client.js";
 import type { AgentView } from "../src/client/types.js";
 import type { EarnOptions } from "../src/earn.js";
 import { serveWallet, type WalletServer } from "../src/server.js";
+import { chainThrough } from "./rpc-standin.js";
 import { CENT, eventually, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
@@ -93,6 +95,111 @@ async function off(id: string): Promise<void> {
   await eventually(async () => (await view(id)).earn.state === "off");
 }
 
+it("answers a local overview without starting or joining a chain or price read", async () => {
+  const reads: string[] = [];
+  const stalled = (method: string) => {
+    reads.push(method);
+    return new Promise<never>(() => {});
+  };
+  world = await startWorld({
+    chain: base => chainThrough(base, () => request => stalled((request.payload as { method: string }).method)),
+    config: { prices: { solUsd: () => stalled("price") } },
+  });
+  const { wallet } = world;
+  // The stalled reads never answer, so any time limit proves the point. A short one only fails on a busy computer.
+  const local = () => Promise.race([
+    wallet.overview({ localOnly: true, fresh: true }),
+    delay(2_000).then(() => { throw new Error("Still waiting for " + reads.join(", ")); }),
+  ]);
+  expect(await local()).toMatchObject({ earning: "off", agents: [], offline: true, main: { balanceKnown: false } });
+  await delay(0);
+  expect(reads).toEqual([]);
+  // A normal panel still has a cold cache. Its pending read must not hold up a second local look.
+  void wallet.overview();
+  await eventually(async () => reads.includes("price") && reads.length > 1);
+  const started = [...reads];
+  expect((await local()).capabilities).toContain("local-overview");
+  expect(reads).toEqual(started);
+});
+
+it("reports an unanswered switch to a new local reader before funding finishes", async () => {
+  const funding = gate();
+  let hold = false;
+  world = await startWorld({ earn: execution().earn, chain: base => ({ ...base,
+    async clusterTime() {
+      if (hold) await funding.wait();
+      return base.clusterTime();
+    },
+  }) });
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Worker");
+  await setEarnWithApproval(wallet, agent.id, true);
+  await wallet.setEarn(agent.id, false);
+  hold = true;
+  const enabling = wallet.setEarn(agent.id, true);
+  try {
+    await promptly(funding.entered);
+    expect(await promptly(wallet.overview({ localOnly: true }))).toMatchObject({
+      agents: [{ earn: { enabled: false, switchPending: true } }],
+    });
+  } finally {
+    funding.release();
+    await enabling;
+  }
+  expect((await wallet.overview({ localOnly: true })).agents[0]!.earn).not.toHaveProperty("switchPending");
+});
+
+it("counts a saved claim before an enabled worker reports it is working", async () => {
+  world = await startWorld({ earn: execution().earn });
+  const { wallet, dataDir } = world;
+  const agent = await wallet.createAgent("Worker");
+  await setEarnWithApproval(wallet, agent.id, true);
+  const dir = path.join(dataDir, "earn", agent.id);
+  const saved = loadState(dir);
+  saveState(dir, { ...saved, openClaim: { task: world.listing, phase: "claiming", claimedAt: new Date().toISOString() } });
+  try {
+    expect(await wallet.overview({ localOnly: true })).toMatchObject({
+      agents: [{ earn: { enabled: true, state: "working" } }],
+    });
+  } finally {
+    saveState(dir, saved);
+  }
+});
+
+it.each(["overview", "Off"])("answers a local %s through the socket with the panel stalled", async method => {
+  const blocked = gate();
+  let block = false;
+  let batches = 0;
+  world = await startWorld({ chain: base => ({ ...base,
+    async readRawAccounts(...args) {
+      if (block) { batches++; await blocked.wait(); }
+      return base.readRawAccounts(...args);
+    },
+  }) });
+  const { wallet, dataDir } = world;
+  const agent = await wallet.createAgent("Idle");
+  const socketPath = path.join(dataDir, "wallet.sock");
+  const ownerToken = "finishing-test-owner-credential-32-chars";
+  server = await serveWallet({ wallet, socketPath, ownerToken, agentExists: id => wallet.hasAgent(id) });
+  client = await connectWallet({ socketPath, token: ownerToken });
+  block = true;
+  const panel = client.call("overview", { fresh: true });
+  await blocked.entered;
+  try {
+    if (method === "overview") {
+      expect(await promptly(client.call("overview", { localOnly: true, fresh: true })))
+        .toMatchObject({ offline: true, agents: [{ id: agent.id, earn: { enabled: false, state: "off" } }] });
+    } else {
+      expect(await promptly(client.call("earn.set", { agentId: agent.id, enabled: false, localOnly: true })))
+        .toMatchObject({ id: agent.id, earn: { enabled: false, state: "off" } });
+    }
+    expect(batches).toBe(1);
+  } finally {
+    blocked.release();
+    await panel;
+  }
+});
+
 describe("switching earning off while finishing work", () => {
   it("replies during execution, emits the end of finishing, and still delivers and gets paid", async () => {
     const work = execution();
@@ -100,10 +207,19 @@ describe("switching earning off while finishing work", () => {
     const { wallet, sandbox, clock } = world;
     const agent = await wallet.createAgent("Worker");
     await setEarnWithApproval(wallet, agent.id, true, 10);
+    const localEarn = async () => {
+      const overview = await wallet.overview({ localOnly: true });
+      expect(overview.offline).toBe(true);
+      expect(overview.earning).toBe("open");
+      return overview.agents[0]!.earn;
+    };
+    expect((await localEarn()).enabled).toBe(true);
     const job = await post();
     await work.started(agent.id);
+    expect(await localEarn()).toMatchObject({ enabled: true, state: "working" });
     expect((await promptly(wallet.setEarn(agent.id, false))).earn).toMatchObject({ enabled: false, state: "finishing" });
     expect((await view(agent.id)).earn).toMatchObject({ enabled: false, state: "finishing" });
+    expect(await localEarn()).toMatchObject({ enabled: false, state: "finishing" });
     // A repeated off call must neither wait nor hide the running job.
     expect((await promptly(wallet.setEarn(agent.id, false))).earn.state).toBe("finishing");
     const observed: Promise<string>[] = [];
@@ -115,12 +231,14 @@ describe("switching earning off while finishing work", () => {
     await off(agent.id);
     await eventually(async () => (await Promise.all(observed)).includes("off"));
     unsubscribe();
+    expect(await localEarn()).toMatchObject({ enabled: false, state: "off" });
     // No buyer action is required: background upkeep collects an overdue review.
     sandbox.advanceClock(3_700);
     clock.now += 3_700_000;
     await wallet.tick();
     const paid = await view(agent.id);
     expect(paid.earn).toMatchObject({ enabled: false, state: "off", jobsDone: 1 });
+    expect(await localEarn()).toMatchObject({ enabled: false, state: "off", jobsDone: 1 });
     expect(paid.earned.lamports).toBe(((50n * CENT * 95n) / 100n).toString());
     expect((await wallet.getJob(`earn_${agent.id}_${job.task}`, true)).status).toBe("paid");
     const next = await post("Must stay unclaimed");
@@ -165,6 +283,9 @@ describe("switching earning off while finishing work", () => {
     await pending.entered;
     expect((await promptly(world.wallet.setEarn(agent.id, false))).earn).toMatchObject({ enabled: false, state: "finishing" });
     expect((await view(agent.id)).earn.state).toBe("finishing");
+    expect(await world.wallet.overview({ localOnly: true })).toMatchObject({
+      offline: true, agents: [{ id: agent.id, earn: { enabled: false, state: "finishing" } }],
+    });
     pending.release();
     await delivered(job.task);
     await off(agent.id);
@@ -231,7 +352,7 @@ describe("switching earning off while finishing work", () => {
     expect((await promptly(client.call("earn.set", { agentId: agent.id, enabled: false }))).earn)
       .toMatchObject({ enabled: false, state: "finishing" });
     const finishing = await promptly(client.call("overview", {}));
-    expect(finishing.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
+    expect(finishing.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
     expect(finishing.agents[0]!.earn)
       .toMatchObject({ enabled: false, state: "finishing" });
     await eventually(async () => (await Promise.all(observed)).includes("finishing"));
@@ -240,7 +361,7 @@ describe("switching earning off while finishing work", () => {
     await delivered(job.task);
     await eventually(async () => (await Promise.all(observed)).includes("off"));
     const finished = await client.call("overview", {});
-    expect(finished.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
+    expect(finished.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
     expect(finished.agents[0]!.earn).toMatchObject({ enabled: false, state: "off" });
   }, 60_000);
 

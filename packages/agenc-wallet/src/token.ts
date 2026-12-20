@@ -207,11 +207,14 @@ export function usdcText(units: bigint): string {
   return exactAmount({ mint: USDC, decimals: 6, lamports: String(units), usdCents: null });
 }
 
+export const REWARD_SHORT = "Not enough USDC for the reward.";
+export const MAIN_REWARD_SHORT = "The main balance needs more USDC for this reward. Fees and rent use SOL.";
+
 export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "deposit" | "bond", payer?: string) {
   if (purpose === "bond" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
     `The bond needs ${usdcText(due)}. Add ${usdcText(due - balance)} to the worker. Fees and rent use SOL.`);
   if (purpose === "reward" && balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
-    `Not enough USDC for the reward. Add ${usdcText(due - balance)}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
+    `${REWARD_SHORT} Add ${usdcText(due - balance)}${payer ? " to " + payer : ""}. Fees and rent use SOL.`);
   if (balance < due) throw new WalletError("NOT_ENOUGH_MONEY",
     `The ${purpose} needs ${usdcText(due)} in ${payer ?? "the paying balance"}. Fees and rent use SOL.`);
 }

@@ -275,8 +275,7 @@ export function isNetworkTrouble(error: unknown): boolean {
  */
 const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
-// Only polls take idle turns. Displays can also batch widely, but keep their
-// usual wait. Scope observations to the read, never to a pass that may settle.
+// Scope display and poll priority to the read, never to a pass that may settle.
 const readPurpose = new AsyncLocalStorage<"poll" | "display" | "action">();
 export function pollRead<T>(read: () => Promise<T>): Promise<T> {
   return readPurpose.run("poll", read);
@@ -329,6 +328,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       const signal = !timeout ? config.signal : config.signal ? AbortSignal.any([timeout, config.signal]) : timeout;
       const request = () => {
         assertRpcAdmission(config);
+        // The signed request can yield after the limiter grants its turn.
+        if (sending && approval && remaining() <= 0) throw new RpcBusyError(limit.pausedUntil);
         const stopped = probe ? limit.sendPause : undefined;
         if (stopped) throw new WalletError("NETWORK", stopped.message);
         handed = true;
@@ -346,7 +347,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       }
     }, {
       ...(waiting && { signal: waiting }),
-      wait: copy ? "idle" : approval ? "approved" : SEND_PATH_METHODS.has(method) ? "always" : context.purpose === "poll" ? "poll" : "bounded",
+      wait: copy ? "idle" : approval ? "approved" : SEND_PATH_METHODS.has(method) ? "always"
+        : context.purpose === "poll" ? "poll" : context.purpose === "display" ? "display" : "bounded",
       // Quote expiry ends dispatch, never the first read of a later receipt.
       ...(approval && (retry || sending) && { remaining }),
     });
@@ -417,7 +419,7 @@ export interface RpcChainOptions {
   /**
    * Least time between two requests, in milliseconds. Unset: AgenC's
    * connection at most 1.5 calls a second (a burst of 8), the free public
-   * endpoints one call every 280 ms, any other 8/s with a burst of 2.
+   * endpoints one call every 280 ms, any other up to 6/s with a burst of 2.
    */
   minRequestGapMs?: number;
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */

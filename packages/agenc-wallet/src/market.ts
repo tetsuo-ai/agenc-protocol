@@ -703,7 +703,7 @@ export async function sendHire(
   gate: GateAccounts,
   protocolFeeBps: number,
   rentTerms: string,
-  options?: Pick<SendOptions, "onSigned">,
+  options?: Pick<SendOptions, "onSigned" | "assertAuthorized">,
 ): Promise<string> {
   const guards = await hireCostAssertions(protocolFeeBps, rentTerms);
   const ix = await facade.hireFromListingHumanless({
@@ -791,7 +791,7 @@ export async function sendRequest(
   chain: Chain,
   creator: KeyPairSigner,
   intent: RequestIntent,
-  options?: Pick<SendOptions, "onSigned">,
+  options?: Pick<SendOptions, "onSigned" | "assertAuthorized">,
 ): Promise<string> {
   const client = chain.clientFor(creator);
   const ix = await facade.createTaskHumanless({

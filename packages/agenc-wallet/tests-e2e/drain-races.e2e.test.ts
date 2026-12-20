@@ -146,8 +146,12 @@ it("keeps an in-flight claim visible and restarts one loop after repeated Off/On
   await setEarnWithApproval(world.wallet, agent.id, true, 10);
   const first = await post();
   await claim.entered;
+  expect((await world.wallet.overview({ localOnly: true })).agents[0]!.earn.enabled).toBe(true);
   for (let i = 0; i < 3; i++) {
     expect((await world.wallet.setEarn(agent.id, false)).earn.state).toBe("finishing");
+    expect(await world.wallet.overview({ localOnly: true })).toMatchObject({
+      offline: true, agents: [{ id: agent.id, earn: { enabled: false, state: "finishing" } }],
+    });
     await world.wallet.setEarn(agent.id, true);
   }
   claim.release();
@@ -377,6 +381,9 @@ it("keeps the 60-second cleanup retry guard across disabled recovery's 100 ms po
   await eventually(async () => attempts.length === 1);
   const stateDir = path.join(world.dataDir, "earn", agent.id);
   expect(loadState(stateDir).failedJobs.find((entry) => entry.task === job.task)).toMatchObject({ cause: "expired", claimReleased: false });
+  expect(await world.wallet.overview({ localOnly: true })).toMatchObject({
+    offline: true, agents: [{ id: agent.id, earn: { enabled: false, state: "finishing" } }],
+  });
   await delay(650);
   expect(attempts).toHaveLength(1);
   world.sandbox.advanceClock(59);

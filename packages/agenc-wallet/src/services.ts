@@ -589,8 +589,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   // and checked against its fingerprint. A store that answers for that object has not lost its files. (A job
   // description is not used: it lives at the job-spec address, not in the delivery store.) Kept for this process.
   let knownInStore: string | null = null;
-  const ownStoreFetcher: UriFetcher = async (uri) => {
-    const bytes = await publicFetcher(uri);
+  const ownStoreFetcher: UriFetcher = async (uri, options) => {
+    const bytes = await publicFetcher(uri, options);
     if (bytes.length > MAX_RESULT_BYTES) throw new Error("Delivery exceeds the size limit.");
     const hash = artifactBaseUrl !== null && uri.startsWith(`${artifactBaseUrl}/artifacts/`) ? uri.slice(`${artifactBaseUrl}/artifacts/`.length) : "";
     if (HEX64.test(hash) && bytes.length > 0 && sha256Hex(bytes) === hash) knownInStore = hash;

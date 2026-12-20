@@ -11,6 +11,8 @@ export interface RpcLimitOptions {
   ratePerSecond: number;
   /** Calls that may start at once after a quiet time. */
   burst: number;
+  /** Personal connections slow down on refusals and regain one call/s per quiet minute. */
+  adaptive?: boolean;
   /** Share the IP with another starting wallet. Refill at most once a second during this time. */
   startupMs?: number;
   /** The first pause after a refusal. Default 15 s. */
@@ -173,10 +175,15 @@ const localMoment = (at: number): string => new Date(at).toLocaleString(undefine
 });
 
 export class RpcLimit {
-  readonly #interval: number;
+  #interval: number;
+  readonly #adaptiveMax: number;
+  #rate: number;
+  #recoverAt = Infinity;
+  #sentBeforeSlowdown = 0;
   readonly #startupMs: number;
   #startupUntil?: number;
-  readonly #tolerance: number;
+  #tolerance: number;
+  readonly #extraTurns: number;
   readonly #pauseMs: number;
   readonly #maxPauseMs: number;
   readonly #maxWaitMs: number;
@@ -200,7 +207,10 @@ export class RpcLimit {
 
   constructor(options: RpcLimitOptions) {
     this.#interval = Number.isFinite(options.ratePerSecond) && options.ratePerSecond > 0 ? 1000 / options.ratePerSecond : 0;
-    this.#tolerance = this.#interval * Math.max(0, Math.floor(options.burst) - 1);
+    this.#rate = options.ratePerSecond;
+    this.#adaptiveMax = options.adaptive && this.#interval && this.#rate > 2 ? this.#rate : 0;
+    this.#extraTurns = Math.max(0, Math.floor(options.burst) - 1);
+    this.#tolerance = this.#interval * this.#extraTurns;
     this.#pauseMs = options.pauseMs ?? DEFAULT_PAUSE_MS;
     this.#maxPauseMs = Math.max(this.#pauseMs, options.maxPauseMs ?? DEFAULT_MAX_PAUSE_MS);
     this.#maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
@@ -281,11 +291,14 @@ export class RpcLimit {
    * and still respect refusals and start a pause.
    */
   async run<T>(call: () => Promise<T>, options: {
-    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "approved"; remaining?: () => number;
+    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "display" | "approved"; remaining?: () => number;
   } = {}): Promise<T> {
+    if (this.#adaptiveMax) this.#recover(this.#now());
     if (options.wait === "idle") this.#idleTurn();
     else if (options.wait === "poll") await this.#pollTurn(options.signal);
-    else await this.#turn(options.signal, options.wait, options.remaining);
+    // On a personal connection, queued display reads must not reserve a payment's next turn.
+    else if (options.wait === "display" && this.#adaptiveMax) await this.#pollTurn(options.signal, true);
+    else await this.#turn(options.signal, options.wait === "display" ? "bounded" : options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
     try {
@@ -297,9 +310,19 @@ export class RpcLimit {
       const refused = refusedStatus(error, this.#now());
       if (refused !== null && (refused.status === 429 || refused.status === 503)) {
         this.counts.refused += 1;
+        const now = this.#now();
+        const reset = refused.status === 429 ? dailyReset(error, refused.retryAfterMs, sentAt, now) : undefined;
+        if (this.#adaptiveMax && reset === undefined) {
+          this.#recover(now);
+          // Several calls already in flight can meet the same full bucket.
+          if (sequence > this.#sentBeforeSlowdown) {
+            this.#setRate(Math.max(2, this.#rate / 2));
+            this.#sentBeforeSlowdown = this.counts.sent;
+          }
+          this.#recoverAt = now + 60_000;
+        }
         if (options.wait !== "idle" && !(options.wait === "approved" && this.paused)) this.#refused(sequence, refused.retryAfterMs);
-        this.#onRefusal?.(refused.retryAfterMs, refused.status === 429
-          ? dailyReset(error, refused.retryAfterMs, sentAt, this.#now()) : undefined);
+        this.#onRefusal?.(refused.retryAfterMs, reset);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
         if (sequence > this.#sentBeforePause) this.#nextPauseMs = this.#pauseMs;
@@ -307,6 +330,23 @@ export class RpcLimit {
       }
       throw error;
     }
+  }
+
+  #setRate(rate: number): void {
+    this.#rate = rate;
+    this.#interval = 1000 / rate;
+    // Keep the next reserved turn in place as the burst allowance changes.
+    const tolerance = this.#interval * this.#extraTurns;
+    this.#tat += tolerance - this.#tolerance;
+    this.#departures += tolerance - this.#tolerance;
+    this.#tolerance = tolerance;
+  }
+
+  #recover(now: number): void {
+    if (now < this.#recoverAt) return;
+    const steps = 1 + Math.floor((now - this.#recoverAt) / 60_000);
+    this.#setRate(Math.min(this.#adaptiveMax, this.#rate + steps));
+    this.#recoverAt = this.#rate === this.#adaptiveMax ? Infinity : this.#recoverAt + steps * 60_000;
   }
 
   #refused(sequence: number, retryAfterMs: number | null): void {
@@ -345,16 +385,16 @@ export class RpcLimit {
   /**
    * A background check's turn. Every wallet start has a few calls of its own under way, and a check that gave up
    * because of them left every job unread until the next wake. So it looks again whenever a turn should come free.
-   * It reserves nothing while it waits: a send that comes later still goes first. It does not wait out a pause.
+   * It reserves nothing while it waits. A display can wait out a short pause. A poll stops at once.
    */
-  async #pollTurn(signal: AbortSignal | undefined): Promise<void> {
-    const until = this.#now() + POLL_PATIENCE_MS;
+  async #pollTurn(signal: AbortSignal | undefined, display = false): Promise<void> {
+    const until = this.#now() + (display ? this.#maxWaitMs : POLL_PATIENCE_MS);
     for (;;) {
       signal?.throwIfAborted();
       const now = this.#now();
       const refused = now < this.#pausedUntil;
       const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
-      if (refused || start > until) {
+      if ((!display && refused) || start > until) {
         this.counts.heldBack += 1;
         throw new RpcBusyError(start, refused);
       }
@@ -426,8 +466,8 @@ export function rpcLimitFor(host: string, minRequestGapMs?: number): RpcLimitOpt
   if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 8, startupMs: 60_000 };
   // 40 calls of one kind per 10 s per address: one call every 280 ms keeps under it.
   if (PUBLIC_RPC_HOSTS.has(host)) return { ratePerSecond: 1000 / 280, burst: 1 };
-  // Two immediately, then another every 125 ms. Leave room on a 10/s plan.
-  return { ratePerSecond: 8, burst: 2 };
+  // Leave room for jitter and other callers on a 10/s plan.
+  return { ratePerSecond: 6, burst: 2, adaptive: true };
 }
 
 /** The marketplace's connection: 2 calls a second, a burst of 30, then 429. */

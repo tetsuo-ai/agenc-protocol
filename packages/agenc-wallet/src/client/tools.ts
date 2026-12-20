@@ -38,7 +38,7 @@ export interface MarketToolSpec {
   readOnly: boolean;
 }
 
-const POST_CURRENCIES = 'Post in SOL by default, with reward_usd in dollars. Use USDC only when the person asks for USDC: set currency "USDC" and give reward_usdc as a decimal string such as "5" or "2.50", for one worker only. You pay a USDC reward from your own USDC, and you need SOL for fees and rent. Contests use SOL only.';
+const POST_CURRENCIES = `Post in SOL by default, with reward_usd in dollars. Use USDC only when the person asks for USDC: set currency "USDC" and give reward_usdc as a decimal string such as "5" or "2.50", for one worker only. The agent pays the USDC reward and SOL costs from its own balance when it can cover both. Otherwise both come from the main balance only with the person's approval. Contests use SOL only.`;
 
 /** Guidance a host adds to the agent's instructions next to the tools. */
 export const MARKET_TOOL_INSTRUCTIONS = [
@@ -587,9 +587,11 @@ export async function runMarketTool(
         : await client.call("market.postContest", { ...post, contestEntries }, callOptions);
       const { job, decided } = await answered(client, started, options, callOptions);
       if (!decided) {
+        const source = job.price.mint === USDC_MINT && job.approvalInMarket !== undefined
+          ? ` and SOL costs from ${job.approvalInMarket ? "the main balance" : "the agent's balance"}` : "";
         return {
           ok: true,
-          message: `Waiting for the user to approve ${formatMoney(job.price)} for this request${started.approval?.spendLimitExceeded ? " above the agent's spend limit" : ""} in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer.`,
+          message: `Waiting for the user to approve ${formatMoney(job.price)}${source} for this request${started.approval?.spendLimitExceeded ? " above the agent's spend limit" : ""} in the Market panel. Nothing has been spent. Call market_status with this job_id after they answer.`,
           job: describeJob(job, now()),
           ...("receipt" in started && {receipt:toolAmounts(started.receipt)}),
         };

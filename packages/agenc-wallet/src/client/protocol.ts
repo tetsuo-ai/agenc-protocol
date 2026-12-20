@@ -68,10 +68,11 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * Balances, agents, counts and service `capabilities` on every response.
    * "earn-finishing" means disabling earning replies once the agent takes
    * no new job; an in-progress job stays "finishing", never "off".
-   * Clients may ignore capabilities they do not recognize.
+   * `fresh` reads balances again now. With "local-overview", `localOnly`
+   * takes precedence over fresh. It reports current job and admission state
+   * without network reads. Treat financial figures as offline.
    */
-  /** `fresh` reads balances again now; without it a read up to 60 s old may be shown. */
-  overview: { params: WorkWatch & { fresh?: boolean }; result: WalletOverview };
+  overview: { params: WorkWatch & { fresh?: boolean; localOnly?: boolean }; result: WalletOverview };
 
   /**
    * Owner only. How fast housekeeping may poll, as AgenC's server asks (Desktop reads that policy with
@@ -315,9 +316,10 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     result: { activity: ActivityView[] };
   };
 
-  /** Switch taking jobs on or off. Off replies while an existing job is still finishing. */
+  /** Off replies while an existing job is still finishing. With "local-overview",
+   * localOnly skips the financial refresh in the Off reply. On ignores it. */
   "earn.set": {
-    params: { agentId: string; enabled: boolean; minPayCents?: number; fundingQuoteId?: string };
+    params: { agentId: string; enabled: boolean; minPayCents?: number; fundingQuoteId?: string; localOnly?: boolean };
     result: AgentView;
   };
   /** Quote before enabling earning, offering, changing words/price, or funding upkeep. */

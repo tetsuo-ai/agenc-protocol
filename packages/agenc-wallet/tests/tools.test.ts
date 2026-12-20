@@ -150,7 +150,8 @@ describe("market_post", () => {
     });
     for (const words of [post.description, MARKET_TOOL_INSTRUCTIONS]) {
       expect(words).toContain("Post in SOL by default, with reward_usd in dollars. Use USDC only when the person asks for USDC");
-      expect(words).toContain("You pay a USDC reward from your own USDC, and you need SOL for fees and rent.");
+      expect(words).toContain("The agent pays the USDC reward and SOL costs from its own balance");
+      expect(words).toContain("the main balance only with the person's approval");
     }
     expect(Object.keys(post.inputSchema.properties as object).sort()).toEqual([
       "acceptance",
@@ -180,7 +181,7 @@ describe("market_post", () => {
 
   it("keeps all six places on the agent post and names the USDC amount for approval", async () => {
     const reward = { mint: USDC_MINT, decimals: 6, units: "25000001" };
-    const pending = job({ status: "needs_approval", price: { ...reward, lamports: reward.units, usdCents: null } });
+    const pending = job({ status: "needs_approval", price: { ...reward, lamports: reward.units, usdCents: null }, approvalInMarket: false });
     const { client, calls } = wallet({
       "market.post": { job: pending, approval: { id: "ok", spendLimitExceeded: true } },
       "approvals.wait": { job: pending, decided: false },
@@ -191,8 +192,19 @@ describe("market_post", () => {
       ["market.post", { agentId: "agent_1", request: "A report", reward }],
       ["approvals.wait", { approvalId: "ok", timeoutMs: 1 }],
     ]);
-    expect(result.message).toMatch(/approve 25\.000001 USDC.*spend limit/);
+    expect(result.message).toMatch(/approve 25\.000001 USDC.*SOL costs from the agent's balance.*spend limit/);
     expect(result.job?.price).toBe("25.000001 USDC");
+  });
+
+  it("names the main balance for both currencies while a USDC post waits for approval", async () => {
+    const price = { mint: USDC_MINT, decimals: 6, units: "5000000", lamports: "5000000", usdCents: null };
+    const pending = job({ status: "needs_approval", price, approvalInMarket: true });
+    const { client } = wallet({ "market.post": { job: pending, approval: { id: "ok" } },
+      "approvals.wait": { job: pending, decided: false } });
+    const result = await runMarketTool(client, "agent_1", "market_post",
+      { request: "A report", currency: "USDC", reward_usdc: "5" }, { approvalWaitMs: 1 });
+    expect(result.message).toMatch(/approve 5\.00 USDC.*SOL costs from the main balance/);
+    expect(result.message).toContain("Nothing has been spent");
   });
 
   it("keeps the dollar quote for explicit SOL and for an omitted currency", async () => {
