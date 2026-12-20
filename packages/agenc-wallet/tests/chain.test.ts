@@ -21,7 +21,7 @@ import {
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, isNetworkTrouble, limitedTransport, pollRead, readFor, UnsentSends } from "../src/chain.js";
 import { inTransportScope } from "../src/transport-scope.js";
-import { approvedSend } from "../src/approved-send.js";
+import { approvedSend, signedRpc } from "../src/approved-send.js";
 import { POLL_PATIENCE_MS, RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
@@ -133,6 +133,20 @@ describe("a paced endpoint", () => {
     expect(starts[2]?.at).toBeCloseTo(1000 / 6);
     expect(results.every(result => result.status === "fulfilled")).toBe(true);
     expect(starts).toHaveLength(9);
+  });
+
+  it("checks expiry after winning a personal RPC turn and before handing over a signed payment", async () => {
+    const { starts, base, options, stall } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example")));
+    const display = readFor("display", () => transport({ payload: { method: "getBalance", id: "screen" } }));
+    const payment = approvedSend(() => signedRpc.run({}, () =>
+      transport({ payload: { method: "sendTransaction", id: "payment" } })), () => 5 - options.now());
+    // Both turns are free. The signed request still has an asynchronous handoff.
+    await Promise.resolve();
+    stall(5);
+    const results = await Promise.allSettled([display, payment]);
+    expect(starts.map(call => call.id)).toEqual(["screen"]);
+    expect(results[1]?.status).toBe("rejected");
   });
 
   it("halves a personal connection down to two and adds one per quiet minute", async () => {

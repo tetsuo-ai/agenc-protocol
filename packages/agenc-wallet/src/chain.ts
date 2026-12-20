@@ -328,6 +328,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       const signal = !timeout ? config.signal : config.signal ? AbortSignal.any([timeout, config.signal]) : timeout;
       const request = () => {
         assertRpcAdmission(config);
+        // The signed request can yield after the limiter grants its turn.
+        if (sending && approval && remaining() <= 0) throw new RpcBusyError(limit.pausedUntil);
         const stopped = probe ? limit.sendPause : undefined;
         if (stopped) throw new WalletError("NETWORK", stopped.message);
         handed = true;
