@@ -32,11 +32,12 @@ listed **106 instructions / 49 accounts / 117 events / 435 errors**.
 
 **Source candidate (revision 9, undeployed).** The [USDC changes](./USDC_SPEC.md)
 add `set_reward_mint` and `withdraw_token_credit` to both full builds.
-The default build has **108 instructions** and `private-zk` has **111**.
+`accept_turn_down` lets a worker accept a turn-down before its dispute time ends.
+The default build has **109 instructions** and `private-zk` has **112**.
 The canary stays at **25**. The committed IDL
 (`artifacts/anchor/idl/agenc_coordination.json`, SHA-256
-`73f37bd6c1b1c82ca61d388872b4541e09e5a28294a4cb72cd987d31968db532`)
-lists **108 instructions / 51 accounts / 120 events / 438 errors**.
+`48ac1d66528e71492a317d057783acc62a31e311a1dd3aeaa02472c3c65f9503`)
+lists **109 instructions / 51 accounts / 120 events / 438 errors**.
 The generated reference describes this IDL. Artifact sync adds `TaskMarker`
 via `scripts/anchor-idl-task-marker.mjs`. `validation-timings` only shortens
 constants. `mainnet-canary` cannot combine with rewards or ZK.
