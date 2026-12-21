@@ -24,7 +24,7 @@ import { recordServiceBudget } from "./service-budget.js";
 import { readServiceRehearsal } from "./service-rehearsal.js";
 import { validServicePin, type SellerTerms } from "./client/seller-terms.js";
 import { serviceEconomics } from "./service-economics.js";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
@@ -455,6 +455,8 @@ export class EarnHost {
     if (deps.options.oneJob) {
       mkdirSync(marker, { recursive: true, mode: 0o700 });
       if (!lstatSync(marker).isDirectory()) throw new Error("Invalid job restriction.");
+      // A backup carries files, not empty folders. Without one the restored profile would take any job.
+      writeFileSync(path.join(marker, "keep"), "", { mode: 0o600 });
       const parent = openSync(deps.dataDir, "r");
       try { fsyncSync(parent); } finally { closeSync(parent); }
       this.#options = { ...deps.options, oneJob: Object.freeze({ ...deps.options.oneJob }) };

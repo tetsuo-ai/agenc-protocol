@@ -22,6 +22,7 @@ import {
   readBackupHeader,
   restoreBackup,
 } from "../src/backup.js";
+import { EarnHost } from "../src/earn.js";
 import { KeyVault } from "../src/vault.js";
 
 const PASSWORD = "correct horse battery";
@@ -69,6 +70,16 @@ describe("a wallet backup", () => {
       expect(() => spendClaimRound(path.join(dataDir, "model-spend"), wallet, claim, 1)).toThrow(/exhausted or unknown/);
     }
     expect(() => spendClaimRound(root, wallet, claim, 2)).not.toThrow();
+  });
+
+  it("restores a one-job profile with its restriction", async () => {
+    const folder = await walletFolder();
+    new EarnHost({ dataDir: path.join(folder.dataDir, "earn"), chain: {}, services: {}, log() {}, notify() {}, options: { executor: null,
+      oneJob: { worker: "w", task: "t", buyer: "b", specHash: "0".repeat(64), generation: "0", rewardLamports: "1", expiresAt: 1 } } } as never);
+    const { text } = await backupOf(folder);
+    const dataDir = mkdtempSync(path.join(tmpdir(), "agenc-restored-one-job-"));
+    await restoreBackup({ dataDir, unlockSecret: folder.secret, text, password: PASSWORD, network: "mainnet", now: 2 });
+    expect(existsSync(path.join(dataDir, "earn", ".selected-work-only"))).toBe(true);
   });
 
   it("restores both parties' original job keys and a maximum private input set in a fresh profile", async () => {
