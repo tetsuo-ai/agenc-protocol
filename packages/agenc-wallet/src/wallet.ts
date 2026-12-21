@@ -5394,7 +5394,7 @@ export class AgencWallet {
     this.#emit({ type: "overview" });
   }
 
-  /** One of this wallet's own agents delivered the job just paid: its row reads the payment now. */
+  /** One of this wallet's own agents delivered the job just paid or given up: its row reads the settlement now. */
   #sellerSeesPaid(task: string | null): void {
     if (task === null || this.#closed) return;
     for (const agentId of Object.keys(this.#store.state.agents)) {
@@ -7244,12 +7244,18 @@ export class AgencWallet {
           plan.terms.deadline!==quote.deadline || plan.terms.feeLamports!==quote.feeLamports) throw changed();
       const assertAuthorized=()=>{ if (this.#now()>=quote.expiresAt) throw changed(); };
       assertAuthorized();
-      const {signature}=await this.#chain.clientFor(signer,{expectedFee:BigInt(quote.feeLamports)})
-        .send([plan.ix],{maxRetries:0,assertAuthorized});
-      this.#dropBalances();
-      this.#emit({ type:"job",jobId });
-      this.#emit({ type:"overview" });
-      return {signature};
+      try {
+        const {signature}=await this.#chain.clientFor(signer,{expectedFee:BigInt(quote.feeLamports)})
+          .send([plan.ix],{maxRetries:0,assertAuthorized});
+        return {signature};
+      } finally {
+        // Read the job now, also after a lost reply. Until the next pass it would still offer a dispute.
+        await this.#scanFrozenWork(quote.task as Address).catch(error=>this.#log(`turned-down work check: ${describeError(error)}`));
+        this.#sellerSeesPaid(quote.task);
+        this.#dropBalances();
+        this.#emit({ type:"job",jobId });
+        this.#emit({ type:"overview" });
+      }
     });
   }
 

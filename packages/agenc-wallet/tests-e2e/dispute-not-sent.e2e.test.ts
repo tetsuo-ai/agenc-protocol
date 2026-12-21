@@ -495,3 +495,26 @@ it("only the owner can confirm a simulated worker waiver, once, with a current q
   expect(attempts.filter(r=>r.status==="fulfilled")).toHaveLength(1);
   expect(await wallet.turnDownQuote(id,true).catch(()=>null)).toBeNull();
 },90_000);
+
+it.each([false,true])("shows an accepted turn-down as over at once, with its reply lost: %s",async lost=>{
+  let losing=false;
+  w=await startWorld({earn:EARN,transport:base=>({...base,async sendAndConfirm(tx,guard) {
+    const result=await base.sendAndConfirm(tx,guard);
+    if (losing) throw unreachable();
+    return result;
+  }})});
+  const {seller,sellerJob:{id}}=await turnedDown();
+  // From here only the acceptance itself can refresh the job: no housekeeping, and the worker looks every ten minutes.
+  await w.wallet.close();
+  const wallet=w.wallet=await w.reopen({earn:{...EARN,pollIntervalMs:600_000}});
+  await eventually(async()=>(await wallet.overview()).agents.find(a=>a.id===seller.id)?.earn.state==="watching");
+  w.clock.now=Number(await w.sandbox.chain.clusterTime())*1000;
+  expect(await wallet.getJob(id,true)).toMatchObject({canDispute:true});
+  const quote=await wallet.turnDownQuote(id,true);
+  losing=lost;
+  const accepted=wallet.acceptTurnDown(id,quote!.id,true,true);
+  if (lost) await expect(accepted).rejects.toThrow();
+  else expect((await accepted).signature).toBeTruthy();
+  expect(await wallet.getJob(id,true)).toMatchObject({canDispute:false,turnDown:null});
+  await eventually(async()=>(await wallet.getJob(id,true)).status==="refunded",5_000);
+},90_000);
