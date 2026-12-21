@@ -86,6 +86,38 @@ it("recovers a new owner after a crash without removing a legacy PID file", asyn
   acquireServiceLock(dir)();
 });
 
+it("gives the wallet to one of two first starts at the same moment", async () => {
+  const dirs = Array.from({ length: 12 }, directory);
+  const starts = [0, 1].map(() => spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { acquireDirectoryLock } from "./src/store.ts";
+    process.stdin.once("data", async from => {
+      const won = [];
+      for (const [round, dir] of process.argv.slice(1).entries()) {
+        const at = Number(from) + round * 150;
+        await new Promise(done => setTimeout(done, at - Date.now() - 20));
+        while (Date.now() < at) { /* both begin in the same millisecond */ }
+        let release;
+        try { release = acquireDirectoryLock(dir, "service-lock.sqlite"); } catch { /* the other one won */ }
+        won.push(release ? 1 : 0);
+        if (release) setTimeout(release, 100);
+      }
+      process.stdout.write(JSON.stringify(won));
+      process.stdin.destroy();
+    });
+    process.stdout.write("ready");
+  `, ...dirs], { stdio: ["pipe", "pipe", "inherit"] }));
+  const said = starts.map(start => once(start.stdout, "data"));
+  await Promise.all(said);
+  const results = starts.map(start => once(start.stdout, "data"));
+  const from = String(Date.now() + 100);
+  for (const start of starts) start.stdin.write(from);
+  const [first, second] = (await Promise.all(results)).map(([won]) => JSON.parse(String(won)) as number[]);
+  const winners = first!.map((won, round) => won + second![round]!);
+  expect(Math.max(...winners)).toBe(1);
+  // Without the wait both give up in most rounds. One slow round of a busy computer may still end that way.
+  expect(winners.filter(won => won === 1).length).toBeGreaterThanOrEqual(11);
+}, 20_000);
+
 it("fences a delayed legacy stale-file cleanup and preserves a replacement directory PID", () => {
   const dir = directory();
   const file = path.join(dir, "service.lock");
