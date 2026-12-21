@@ -278,6 +278,7 @@ export function tokenLayout(
     case "dispute_rejection":
       return slots([...funding, "filerTokenAccount"]);
     case "resolve_reject_frozen":
+    case "accept_turn_down":
     case "expire_reject_frozen":
       return slots([...funding, buyer, worker, treasury, ...fees]);
     case "resolve_dispute":

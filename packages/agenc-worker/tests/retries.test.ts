@@ -128,7 +128,7 @@ function claimData(claimedAt = 1_700_000_000n): Uint8Array {
 let heldJobSpec: () => Promise<Uint8Array> = async () => new Uint8Array();
 
 /** A worker holding a claim on TASK, whose work exits with an error every time. */
-async function heldJob(options: { task?: Uint8Array; inARow?: number } = {}) {
+async function heldJob(options: { instructions?:string; task?: Uint8Array; inARow?: number } = {}) {
   const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-retries-"));
   const state = emptyState();
   state.openClaim = {
@@ -140,7 +140,7 @@ async function heldJob(options: { task?: Uint8Array; inARow?: number } = {}) {
   state.consecutiveFailures = options.inARow ?? 0;
   saveState(stateDir, state);
 
-  const payload = { title: "Write a line", instructions: "Write one line." };
+  const payload = { title: "Write a line", instructions: options.instructions ?? "Write one line." };
   const digest = await values.canonicalJobSpecHash(payload);
   const body = new TextEncoder().encode(
     JSON.stringify({
@@ -980,5 +980,52 @@ describe("a Core room try that failed with its spend written down", () => {
     expect(calls).toEqual([]);
     expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
     expect(existsSync(path.join(ledger, "1"))).toBe(false);
+  });
+});
+
+describe("required pull requests in the real executor loop", () => {
+  const instructions = "Open a public pull request against https://github.com/example/project and include the PR URL.";
+  async function setup(age:number, answer:string) {
+    const held = await heldJob({instructions});
+    const [claimPda] = await findClaimPda({task:TASK,bidder:WORKER});
+    held.accounts.set(claimPda,claimData(BigInt(1_800_000_000-age)));
+    const send = vi.fn(async (_instructions: readonly Instruction[])=>({signature:"release-sig"}));
+    const submitTaskResult=vi.fn(async()=>({signature:"submitted-sig"}));
+    held.ctx.client = {send,submitTaskResult} as unknown as MarketplaceClient;
+    held.ctx.config.executor=[process.execPath,"-e","process.stdout.write("+JSON.stringify(answer)+")","{prompt}"];
+    return {...held,send,submitTaskResult};
+  }
+  it("skips an offline PR before a deposit even in dry-run discovery", async () => {
+    const {ctx,accounts,send,stateDir,events} = await setup(60,"unavailable");
+    saveState(stateDir,emptyState());
+    accounts.set(TASK,taskData(TaskStatus.Open,{currentWorkers:0,constraintHash:new TextEncoder().encode("agenc-manual-validation-v2-seed!")}));
+    accounts.delete((await findClaimPda({task:TASK,bidder:WORKER}))[0]);
+    const {processCandidate} = await import("../src/runtime.js");
+    const outcome=await processCandidate({...ctx,dryRun:true},agent,{task:TASK,creator:CREATOR,rewardAmount:1_000_000n,rewardMint:null,requiredCapabilities:1n});
+    expect(outcome).toMatchObject({status:"skipped",reason:expect.stringMatching(/offline/)});
+    expect(events.some(e=>e.event==="task.room-incompatible")).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("returns a fresh automatic claim for a missing PR without submitting anything", async () => {
+    const {ctx,send,stateDir} = await setup(60,"Could not publish. GitHub was unavailable.");
+    expect(await resumeOpenClaim(ctx,agent)).toMatchObject({status:"execution-failed",reason:expect.stringMatching(/missing/)});
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0].some(ix=>[...(ix.data??[]).slice(0,8)].join()===[...RELEASE_CLAIM_DISCRIMINATOR].join())).toBe(true);
+    expect(loadState(stateDir).failedJobs[0]).toMatchObject({claimReleased:true});
+  });
+  it("holds a late claim for review on the next sweep too",async()=>{
+    const {ctx,send,stateDir}=await setup(3601,"No PR was opened.");
+    await resumeOpenClaim(ctx,agent);
+    expect(loadState(stateDir).openClaim).toMatchObject({ownerDecision:true,lastFailure:expect.stringMatching(/missing/)});
+    await resumeOpenClaim(ctx,agent);
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("keeps a matching delivery on the normal submission path",async()=>{
+    const {ctx,send,stateDir,submitTaskResult}=await setup(100,"https://github.com/example/project/pull/28");
+    const result=await resumeOpenClaim(ctx,agent);
+    expect(result,JSON.stringify(result)).toMatchObject({status:"submitted"});
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(loadState(stateDir).failedJobs).toEqual([]);
+    expect(send.mock.calls.flatMap(c=>c[0]).some(ix=>[...(ix.data??[]).slice(0,8)].join()===[...RELEASE_CLAIM_DISCRIMINATOR].join())).toBe(false);
   });
 });

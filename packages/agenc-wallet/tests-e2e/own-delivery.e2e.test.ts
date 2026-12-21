@@ -25,7 +25,7 @@ const runsFile = () => path.join(mkdtempSync(path.join(tmpdir(), "own-delivery-"
 let workerId = "";
 /** A room that cannot start: its agent is signed out from the moment a job is taken. */
 const signedOutOnceTaken = async () => { if (workerId && journal(workerId).openClaim?.phase === "claimed") throw new Error("Signed out."); };
-const PULL = "The pull request: https://example.com/pull/27";
+const PULL = "The pull request: https://github.com/example/project/pull/27";
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const journal = (id: string) => loadState(path.join(world!.dataDir, "earn", id));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -50,7 +50,8 @@ async function take(id: string, task: string) {
   await wallet.decideWork(take.id, true);
   return take.id;
 }
-const open = async () => (await world!.sandbox.postOpenJob({ title: "Open a pull request", instructions: "Open a PR.",
+// General owner edits may contain arbitrary prose. The PR contract is exercised separately below.
+const open = async () => (await world!.sandbox.postOpenJob({ title: "Write an update", instructions: "Write a project update.",
   rewardLamports: 50n * CENT, deadlineSeconds: 7200 })).task;
 /** The fingerprint the network holds for this agent's delivery. */
 async function landed(id: string, task: string) {
@@ -115,12 +116,18 @@ it("stops a room still at work, starts no other and counts no failed try", async
 }, 60_000);
 
 it("hands in the one file the job names, so the buyer's wallet can pay", async () => {
-  const { wallet, id } = await worker(quick);
-  const { approval } = await wallet.quotePost({ request: "Open a pull request.", reward: { usdCents: 50 },
+  const { wallet, id } = await worker(room("process.stdout.write('https://github.com/example/project/pull/26')"));
+  const { approval } = await wallet.quotePost({ request: "Open a pull request against https://github.com/example/project.", reward: { usdCents: 50 },
     outputs: { requiredFiles: ["result.md"], allowTextOnly: false } });
   const job = await wallet.decideApproval(approval!.id, true);
   await take(id, job.task!);
   await eventually(async () => (await wallet.openWork(id)).held?.resultHash);
+  for (const invalid of ["GitHub was unavailable.", "https://example.com/pull/27", "https://github.com/another/project/pull/27"]) {
+    await expect(wallet.writeWork(id, job.task!, invalid)).rejects.toMatchObject({
+      code: "NOT_ALLOWED", message: expect.stringContaining("GitHub pull request URL"),
+    });
+  }
+  expect(world!.sandbox.deliveries.size).toBe(0);
   await wallet.writeWork(id, job.task!, PULL);
   const quote = await wallet.quoteWork(id, job.task!, "submit");
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
@@ -147,7 +154,7 @@ it("refuses a job that needs more than one text file", async () => {
 /** A job of this wallet that names result.md, taken by its own worker. */
 async function takeWithFile(id: string) {
   const { wallet } = world!;
-  const { approval } = await wallet.quotePost({ request: "Open a pull request.", reward: { usdCents: 50 },
+  const { approval } = await wallet.quotePost({ request: "Write a project update.", reward: { usdCents: 50 },
     outputs: { requiredFiles: ["result.md"], allowTextOnly: false } });
   const job = await wallet.decideApproval(approval!.id, true);
   await take(id, job.task!);

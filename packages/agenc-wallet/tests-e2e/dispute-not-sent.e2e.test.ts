@@ -472,3 +472,26 @@ it("waits for the original signature after a lost reply and publishes only the c
   expect(before - await w.balance(seller.address)).toBe(BigInt(terms.disputeTotal.lamports));
   expect(charges(seller.id)).toHaveLength(1);
 }, 120_000);
+
+it("only the owner can confirm a simulated worker waiver, once, with a current quote",async()=>{
+  let supported=false;
+  w=await startWorld({earn:EARN,chain:base=>({...base,simulateWork:(...args)=>supported?base.simulateWork!(...args):Promise.resolve(null)})});
+  // Use normal supported execution for the initial claim and delivery.
+  supported=true;
+  const {seller,sellerJob}=await turnedDown();
+  const {wallet}=w;
+  const id=sellerJob.id;
+  w.clock.now=Number(await w.sandbox.chain.clusterTime())*1000;
+  await expect(wallet.turnDownQuote(id,false)).rejects.toThrow(/owner/);
+  supported=false;
+  expect(await wallet.turnDownQuote(id,true)).toBeNull();
+  supported=true;
+  const quote=await wallet.turnDownQuote(id,true);
+  expect(quote).toMatchObject({worker:seller.address,task:sellerJob.task,jobId:id});
+  await expect(wallet.acceptTurnDown(id,quote!.id,true,false)).rejects.toThrow(/explicitly/);
+  await expect(wallet.acceptTurnDown(id,quote!.id,false,true)).rejects.toThrow(/owner/);
+  await expect(wallet.acceptTurnDown(id,"stale",true,true)).rejects.toThrow(/changed/);
+  const attempts=await Promise.allSettled([wallet.acceptTurnDown(id,quote!.id,true,true),wallet.acceptTurnDown(id,quote!.id,true,true)]);
+  expect(attempts.filter(r=>r.status==="fulfilled")).toHaveLength(1);
+  expect(await wallet.turnDownQuote(id,true).catch(()=>null)).toBeNull();
+},90_000);

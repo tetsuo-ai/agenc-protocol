@@ -93,7 +93,7 @@ export async function usdcReceipts(
     // approval gate, and require the matching frozen exit and its outcome.
     const refundExit = (parsed.instructionType === Ix.ResolveRejectFrozen && !parsed.data.approveCompletion &&
       events.some(e => e.eventName === "RejectFrozenResolved" && e.data.task === task && e.data.outcome === 0)) ||
-      (parsed.instructionType === Ix.ExpireRejectFrozen &&
+      ((parsed.instructionType === Ix.ExpireRejectFrozen || parsed.instructionType === Ix.AcceptTurnDown) &&
       events.some(e => e.eventName === "RejectFrozenExpired" && e.data.task === task && e.data.workerPayout === 0n));
     if (refundExit) {
       const creator = parsed.accounts.creator.address;

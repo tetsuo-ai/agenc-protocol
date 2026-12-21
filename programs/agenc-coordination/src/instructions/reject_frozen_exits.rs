@@ -606,8 +606,9 @@ pub struct ExpireRejectFrozen<'info> {
 /// - Revision 9 freeze, disputed but not ruled by `ruling_deadline`: the outcome of
 ///   `unruled_rejection_dispute_outcome` (the buyer is refunded), and the dispute
 ///   bond goes back to the worker, principal and rent.
-pub fn expire_handler<'info>(
+pub fn settle_handler<'info>(
     ctx: Context<'_, '_, '_, 'info, ExpireRejectFrozen<'info>>,
+    waiver_deadline: Option<i64>,
 ) -> Result<()> {
     require!(
         ctx.accounts.authority.is_signer,
@@ -659,13 +660,24 @@ pub fn expire_handler<'info>(
         0
     };
     let (prefix, _) = payment_prefix(&ctx.accounts.task, ctx.remaining_accounts, 8)?;
-    let outcome = frozen_expiry_outcome(
-        rules,
-        disputed,
-        clock.unix_timestamp,
-        ctx.accounts.task_submission.review_deadline_at,
-        ruling_deadline,
-    )?;
+    let outcome = match waiver_deadline {
+        Some(expected) => waiver_outcome(
+            ctx.accounts.authority.key(),
+            ctx.accounts.worker.authority,
+            rules,
+            disputed,
+            clock.unix_timestamp,
+            ctx.accounts.task_submission.review_deadline_at,
+            expected,
+        )?,
+        None => frozen_expiry_outcome(
+            rules,
+            disputed,
+            clock.unix_timestamp,
+            ctx.accounts.task_submission.review_deadline_at,
+            ruling_deadline,
+        )?,
+    };
 
     let token_bond = settle_frozen_token_bond(
         &ctx.accounts.task,
@@ -961,6 +973,33 @@ pub(crate) fn unruled_rejection_dispute_outcome() -> FrozenExpiryOutcome {
     FrozenExpiryOutcome::RefundBuyer
 }
 
+/// Uses the same writable task, submission and dispute PDA as dispute and
+/// expiry. The deadline binds consent to the freeze shown to the worker.
+fn waiver_outcome(
+    signer: Pubkey,
+    worker_authority: Pubkey,
+    rules: FreezeRules,
+    disputed: bool,
+    now: i64,
+    deadline: i64,
+    expected: i64,
+) -> Result<FrozenExpiryOutcome> {
+    require_keys_eq!(
+        signer,
+        worker_authority,
+        CoordinationError::UnauthorizedAgent
+    );
+    require!(
+        rules == FreezeRules::Revision9 && !disputed,
+        CoordinationError::InvalidDisputeBond
+    );
+    require!(
+        deadline == expected && rejection_dispute_window_open(now, deadline),
+        CoordinationError::RejectionDisputeWindowClosed
+    );
+    Ok(FrozenExpiryOutcome::RefundBuyer)
+}
+
 /// When `expire_reject_frozen` may run and what it does.
 pub(crate) fn frozen_expiry_outcome(
     rules: FreezeRules,
@@ -1004,6 +1043,25 @@ mod tests {
             Err(anchor_lang::error::Error::AnchorError(e)) => e.error_code_number,
             other => panic!("expected an AnchorError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_the_worker_can_accept_an_open_undisputed_turn_down() {
+        let worker = Pubkey::new_unique();
+        let accept = |signer, rules, disputed, now, expected| {
+            waiver_outcome(signer, worker, rules, disputed, now, 500, expected)
+        };
+        let rules = FreezeRules::Revision9;
+        assert!(accept(Pubkey::new_unique(), rules, false, 499, 500).is_err());
+        assert!(accept(worker, FreezeRules::Revision8, false, 499, 500).is_err());
+        assert!(accept(worker, rules, true, 499, 500).is_err());
+        assert!(accept(worker, rules, false, 499, 501).is_err());
+        assert!(accept(worker, rules, false, 501, 500).is_err());
+        assert!(frozen_expiry_outcome(rules, false, 500, 500, 0).is_err());
+        assert_eq!(
+            accept(worker, rules, false, 500, 500).unwrap(),
+            frozen_expiry_outcome(rules, false, 501, 500, 0).unwrap()
+        );
     }
 
     // Design 11.1 / lead check 4: window predicates at deadline - 1, deadline and

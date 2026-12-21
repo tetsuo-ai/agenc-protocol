@@ -45,6 +45,8 @@ export const slots = {
     "task claim escrow taskSubmission worker protocolConfig treasury creator workerAuthority hireRecord operator referrer authority creatorCompletionBond workerCompletionBond systemProgram disputeBond workerStats creatorStats",
   expire_reject_frozen:
     "task claim escrow taskSubmission worker protocolConfig treasury creator workerAuthority hireRecord operator referrer authority creatorCompletionBond workerCompletionBond systemProgram disputeBond workerStats creatorStats",
+  accept_turn_down:
+    "task claim escrow taskSubmission worker protocolConfig treasury creator workerAuthority hireRecord operator referrer authority creatorCompletionBond workerCompletionBond systemProgram disputeBond workerStats creatorStats",
   resolve_dispute:
     "dispute task escrow protocolConfig authority resolverAssignment creator workerClaim worker agentStats workerWallet hireRecord disputeOperator disputeReferrer systemProgram tokenEscrowAta creatorTokenAccount workerTokenAccountAta treasuryTokenAccount rewardMint tokenProgram creatorCompletionBond workerCompletionBond bondTreasury taskSubmission taskValidationConfig disputeBond creatorStats",
   expire_dispute:

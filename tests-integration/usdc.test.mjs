@@ -348,6 +348,26 @@ for (const token of [true, false]) {
     });
   }
 
+  test(rail + " worker accepts turn-down before the dispute window ends", async () => {
+    const w = await world({token});
+    await open(w);
+    await claim(w);
+    await submit(w);
+    await reject(w);
+    const deadline = decode(w.svm, "TaskSubmission", w.submission).review_deadline_at;
+    await tx(w, "accept_turn_down", w.providerProg.methods.acceptTurnDown(deadline).accounts({
+      ...settlement(w), disputeBond: disputeBondPda(w.task), authority: w.workerAuthority,
+    }), w.provider, [...w.F, rw(w.B), rw(w.W), rw(w.T), ...w.fees]);
+    assert.ok([w.escrow, w.submission, w.claim].every(key => isClosed(w.svm, key)));
+    assert.equal(Number(decode(w.svm,"AgentRegistration",w.providerAgent).active_tasks), 0);
+    if (token) {
+      assert.equal(bal(w,w.B),BigInt(units));
+      assert.equal(bal(w,w.W),starting);
+      assert.equal(bal(w,w.T),0n);
+      assert.ok(isClosed(w.svm,w.V) && isClosed(w.svm,w.L));
+    }
+  });
+
   for (const [filed, ruling] of [[false, null], [true, null], [true, true], [true, false]]) {
     test(rail + " frozen review, filed=" + filed + ", approval=" + ruling, async () => {
       const w = await world({ token });

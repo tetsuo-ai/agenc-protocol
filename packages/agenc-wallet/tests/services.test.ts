@@ -362,6 +362,53 @@ describe("the catalog", () => {
     expect(second[0]!.inputs).toEqual(["Repository address", "The failing check"]);
   });
 
+  it("rechecks a selected service after connectivity returns, without reloading the catalog's other descriptions", async () => {
+    const { specHash, bytes } = await describedAt(REPAIR_PAYLOAD);
+    const item = { ...LIVE_ITEM, specHash };
+    const pages: Record<string, Uint8Array | Error> = { [item.specUri]: new JobSpecUnreachableError("timeout") };
+    const hosts = fakeHosts(pages);
+    let clock = 1_800_000_000_000;
+    const services = createHostedServices({
+      fetchImpl: fakeFetch(listingsRoute([item])).fetch,
+      publicFetcher: hosts.fetcher,
+      now: () => clock,
+    });
+    expect((await services.listServices())[0]!.details).toBe("unavailable");
+    pages[item.specUri] = bytes;
+    clock += 30_000;
+    expect((await services.listServices())[0]!.details).toBe("unavailable");
+    expect(hosts.asked).toHaveLength(1);
+    const selected = () => services.listServices({ listing: LISTING });
+    const [first, second] = await Promise.all([selected(), selected()]);
+    expect(first[0]!.details).toBe("ready");
+    expect(second[0]!.details).toBe("ready");
+    expect(hosts.asked).toHaveLength(2);
+  });
+
+  it("keeps the delay for a mismatched hash and rejects an immediate retry on a network failure", async () => {
+    const { specHash, bytes } = await describedAt(REPAIR_PAYLOAD);
+    const item = { ...LIVE_ITEM, specHash };
+    const pages: Record<string, Uint8Array | Error> = { [item.specUri]: new JobSpecUnreachableError("timeout") };
+    const hosts = fakeHosts(pages);
+    let clock = 1_800_000_000_000;
+    const services = createHostedServices({
+      fetchImpl: fakeFetch(listingsRoute([item])).fetch, publicFetcher: hosts.fetcher, now: () => clock,
+    });
+    const selected = () => services.listServices({ listing: LISTING });
+    await services.listServices();
+    expect((await selected())[0]!.details).toBe("unavailable");
+    expect(hosts.asked).toHaveLength(1);
+    pages[item.specUri] = (await describedAt({ ...REPAIR_PAYLOAD, category: "other", changed: true })).bytes;
+    clock += 30_000;
+    await services.listServices();
+    expect((await selected())[0]!.details).toBe("unavailable");
+    pages[item.specUri] = bytes;
+    clock += 30_000;
+    await services.listServices();
+    expect((await selected())[0]!.details).toBe("unavailable");
+    expect(hosts.asked).toHaveLength(2);
+  });
+
   it("leaves a host that does not answer alone for ten minutes, then asks again", async () => {
     const { specHash, bytes } = await describedAt(REPAIR_PAYLOAD);
     const item = { ...LIVE_ITEM, specHash };

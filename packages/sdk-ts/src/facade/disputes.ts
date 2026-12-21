@@ -24,6 +24,7 @@ import {
   getApplyInitiatorSlashInstructionAsync,
   getResolveRejectFrozenInstructionAsync,
   getExpireRejectFrozenInstructionAsync,
+  getAcceptTurnDownInstructionAsync,
   getDisputeRejectionInstructionAsync,
   getAssignDisputeResolverInstructionAsync,
   getRevokeDisputeResolverInstructionAsync,
@@ -39,6 +40,7 @@ import {
   type ApplyInitiatorSlashAsyncInput,
   type ResolveRejectFrozenAsyncInput,
   type ExpireRejectFrozenAsyncInput,
+  type AcceptTurnDownAsyncInput,
   type DisputeRejectionAsyncInput,
   // PDA helpers
   findDisputePda,
@@ -760,6 +762,15 @@ export type ExpireRejectFrozenInput = ExpireRejectFrozenAsyncInput;
 
 export async function expireRejectFrozen(input: ExpireRejectFrozenInput & RewardTokenInput) {
   return withRewardAccounts("expire_reject_frozen", input, buildExpireRejectFrozen(input));
+}
+
+/** Irreversibly waive only the signing worker's current undisputed rejection. */
+export type AcceptTurnDownInput = AcceptTurnDownAsyncInput;
+
+export async function acceptTurnDown(input: AcceptTurnDownInput & RewardTokenInput) {
+  return withRewardAccounts("accept_turn_down", input, getAcceptTurnDownInstructionAsync(
+    canonicalizeFacadeInputSignerFields(input, ["authority"]),
+  ));
 }
 
 async function buildExpireRejectFrozen(input: ExpireRejectFrozenInput) {

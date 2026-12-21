@@ -14,7 +14,7 @@ import { readTaskAccount } from "./upkeep.js";
 export class OwnResultRefused extends Error {}
 
 /** What a delivery the owner writes must fit: the reward, and the job's checks as its buyer fixed them on the network. */
-export interface OwnResultTerms { rewardAmount: string; acceptance: string[] }
+export interface OwnResultTerms { request: string; rewardAmount: string; acceptance: string[] }
 
 /**
  * Read before the job's room is stopped, so a network fault stops nothing. The job text comes from the network, as the
@@ -34,10 +34,11 @@ export async function ownResultTerms(ctx: WorkerContext, task: Address): Promise
     const held = loadState(ctx.stateDir).openClaim;
     const kept = held?.task === task ? readJobEvidence(ctx.stateDir, held) : undefined;
     if (!kept) throw error;
-    return { rewardAmount, acceptance: kept.acceptance };
+    return { rewardAmount, request: kept.request, acceptance: kept.acceptance };
   }
   if (needsPrivateRoom(spec)) throw new OwnResultRefused("This job has private files. Only its job room can deliver it.");
-  return { rewardAmount, acceptance: parseJobBrief(spec).acceptance };
+  const {request, acceptance} = parseJobBrief(spec);
+  return { rewardAmount, request, acceptance };
 }
 
 /** Only the room may put bytes in the journal. Earlier readers see a stopped, claimed job for a personal save. */

@@ -381,6 +381,9 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     "jobs.refund": async (params, session) => ({
       job: await wallet.refundJob(text(params.jobId, "job"), owner(session), scope(session)),
     }),
+    "jobs.turnDownQuote": (params,session) => wallet.turnDownQuote(text(params.jobId,"job"), owner(session)),
+    "jobs.acceptTurnDown": (params,session) => wallet.acceptTurnDown(text(params.jobId,"job"), text(params.id,"quote"),
+      owner(session), params.waiveDispute === true),
     "jobs.dispute": async (params, session) => ({
       job: await wallet.disputeTurnDown(text(params.jobId, "job"), owner(session), scope(session)),
     }),

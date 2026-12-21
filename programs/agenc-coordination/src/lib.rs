@@ -1529,7 +1529,17 @@ pub mod agenc_coordination {
     pub fn expire_reject_frozen<'info>(
         ctx: Context<'_, '_, '_, 'info, ExpireRejectFrozen<'info>>,
     ) -> Result<()> {
-        instructions::reject_frozen_exits::expire_handler(ctx)
+        instructions::reject_frozen_exits::settle_handler(ctx, None)
+    }
+
+    /// The signing worker accepts an undisputed revision 9 rejection, waiving
+    /// the rest of the dispute window. Same refund and rent path as expiry.
+    #[cfg(not(feature = "mainnet-canary"))]
+    pub fn accept_turn_down<'info>(
+        ctx: Context<'_, '_, '_, 'info, ExpireRejectFrozen<'info>>,
+        expected_deadline: i64,
+    ) -> Result<()> {
+        instructions::reject_frozen_exits::settle_handler(ctx, Some(expected_deadline))
     }
 
     /// Permissionless contest ghost-split crank (Batch 3 WS-CONTEST §3): from

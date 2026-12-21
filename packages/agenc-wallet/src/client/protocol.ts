@@ -308,6 +308,10 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * Owner only. Dispute a buyer's turn-down of a delivery one of this wallet's
    * agents made, posting the bond (`JobView.turnDown.bond`). Never an agent's call.
    */
+  "jobs.turnDownQuote": { params: { jobId: string }; result: {
+    id: string; jobId: string; worker: string; buyer: string; task: string; feeLamports: string; deadline: number; expiresAt: number;
+  } | null };
+  "jobs.acceptTurnDown": { params: { jobId: string; id: string; waiveDispute: true }; result: { signature: string } };
   "jobs.dispute": { params: { jobId: string }; result: { job: JobView } };
   "jobs.rate": { params: { jobId: string; score: number; ratingQuoteId?: string }; result: { job: JobView } };
 

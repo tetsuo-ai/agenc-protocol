@@ -4076,3 +4076,42 @@ describe("a chosen Submit with no status left once the job is completed", () => 
     expect(after.openClaim?.chosenAttempt).toBeUndefined();
   });
 });
+
+describe("local one-job admission", () => {
+  const noHire = { owner: PARENT, executable: false, data: new Uint8Array() };
+  const limit = async () => ({
+    worker: WALLET, task: TASK, buyer: CREATOR, rewardLamports: String(REWARD), generation: "0",
+    specHash: (await values.canonicalJobSpecHash({ title: "direct task", summary: "classify hire account" })).hex,
+    expiresAt: Date.now() + 60_000,
+  });
+
+  it("reserves one matching job before dispatch and never reuses a lost response", async () => {
+    const oneJob = await limit();
+    const first = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx => Object.assign(ctx, { oneJob }));
+    expect(first.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+    expect(existsSync(path.join(first.stateDir, "one-job-" + TASK))).toBe(true);
+    const second = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx =>
+      Object.assign(ctx, { stateDir: first.stateDir, oneJob: { ...oneJob, expiresAt: Date.now() + 120_000 } }));
+    expect(second.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(second.outcome.status).toBe("skipped");
+  });
+
+  it.each([
+    { worker: CREATOR }, { task: PARENT }, { buyer: WORKER }, { generation: "1" },
+    { rewardLamports: "1" }, { specHash: "0".repeat(64) }, { expiresAt: 1 },
+  ])("refuses changed or expired limits before the claim journal %j", async patch => {
+    const oneJob = { ...await limit(), ...patch };
+    const run = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx => Object.assign(ctx, { oneJob }));
+    expect(run.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(run.outcome).toMatchObject({status:"skipped", reason:"Outside the local single-job limit."});
+    expect(loadState(run.stateDir).openClaim).toBeNull();
+  });
+
+  it("preserves an unused selection if the room cannot execute the job", async () => {
+    const oneJob = await limit();
+    const run = await attemptFreshClaimWithHireSnapshot(noHire, async () => {throw new Error("offline");},
+      ctx => Object.assign(ctx, {oneJob}));
+    expect(run.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(existsSync(path.join(run.stateDir, "one-job-" + TASK))).toBe(false);
+  });
+});

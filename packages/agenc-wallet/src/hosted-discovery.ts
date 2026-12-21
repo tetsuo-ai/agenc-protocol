@@ -1,6 +1,6 @@
 import { USDC_MINT } from "./client/format.js";
 import type { Address } from "@solana/kit";
-import type { UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { getServiceListingDecoder, getServiceListingDiscriminatorBytes, ListingState } from "@tetsuo-ai/marketplace-sdk";
 import { WalletError } from "./errors.js";
 import { record, safeAddress, safeBigInt, finite, tidyText } from "./hosted-http.js";
@@ -32,6 +32,9 @@ const DEFAULT_FINISHED_GAP_MS = 1_200;
 
 /** A description that could not be read is tried again after this long. */
 const DETAILS_RETRY_MS = 10 * 60_000;
+// A buyer returning to one listing after a network outage should be able
+// to get a fresh quote. Neither browsing nor invalid content gets this retry.
+const SELECTED_RETRY_MS = 30_000;
 /** Descriptions are read from their providers' hosts this many at a time. */
 const DETAILS_AT_ONCE = 6;
 const DEFAULT_DETAILS_WAIT_MS = 2_500;
@@ -128,7 +131,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   let finishedAskedAt = Number.NEGATIVE_INFINITY;
 
   /** When a description last failed to load, by hash and address. */
-  const detailsFailedAt = new Map<string, number>();
+  const detailsFailedAt = new Map<string, { at: number; unreachable: boolean }>();
   /** Descriptions being read right now, by hash and address. */
   const detailsInFlight = new Map<string, Promise<void>>();
   let detailsRunning = 0;
@@ -149,13 +152,13 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     try {
       const payload = await verifiedListingPayload(await publicFetcher(uri), specHashHex);
       if (payload === null) {
-        detailsFailedAt.set(key, now());
+        detailsFailedAt.set(key, { at: now(), unreachable: false });
       } else {
         detailsCache.set(specHashHex, listingDetails(payload));
         detailsFailedAt.delete(key);
       }
-    } catch {
-      detailsFailedAt.set(key, now());
+    } catch (error) {
+      detailsFailedAt.set(key, { at: now(), unreachable: error instanceof JobSpecUnreachableError });
     } finally {
       detailsRunning -= 1;
       detailsWaiting.shift()?.();
@@ -163,14 +166,15 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   }
 
   /** A listed service with whatever is known of its description, starting to read it when nothing is. */
-  function describe(entry: ListedService): CatalogRow {
+  function describe(entry: ListedService, selected: boolean): CatalogRow {
     const { specHashHex, specUri } = entry;
     const known = specHashHex === null ? undefined : detailsCache.get(specHashHex);
     if (known !== undefined) return describedRow(entry, known, "ready");
     if (specHashHex === null || specUri === null) return describedRow(entry, NO_DETAILS, "unavailable");
     const key = `${specHashHex} ${specUri}`;
     const failed = detailsFailedAt.get(key);
-    if (failed !== undefined && now() - failed < DETAILS_RETRY_MS) {
+    const retryMs = selected && failed?.unreachable ? SELECTED_RETRY_MS : DETAILS_RETRY_MS;
+    if (failed !== undefined && now() - failed.at < retryMs) {
       return describedRow(entry, NO_DETAILS, "unavailable");
     }
     if (!detailsInFlight.has(key)) {
@@ -327,7 +331,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
           || (filters?.maxLamports !== undefined && !entry.base.mint && entry.base.priceLamports > filters.maxLamports)) {
           return describedRow(entry, NO_DETAILS, "unavailable");
         }
-        return describe(entry);
+        return describe(entry, filters?.listing === entry.base.listing);
       };
       let rows = listed.map(describeMatch);
       if (detailsWaitMs > 0 && rows.some((row) => row.details === "loading")) {
