@@ -289,6 +289,17 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string; shown?: import("./job-exchange.js").ShownDelivery };
     result: { job: JobView };
   };
+  /** Separate owner route. An older wallet must reject a pin it cannot enforce. */
+  "jobs.approveBoundPost": {
+    params: {
+      jobId: string; quoteId: string; shown: import("./job-exchange.js").ShownDelivery;
+      binding: {
+        main: string; task: string; provider: string; jobSpecHash: string;
+        workerAuthority: string; treasury: string; expiresAt: number;
+      };
+    };
+    result: { job: JobView };
+  };
   "jobs.reviewRecord": { params: { jobId: string; termsOnly?: boolean; before?: string }; result: import("./reviews.js").ReviewRecord };
   "jobs.draftReview": {
     params: { jobId: string; action: import("./reviews.js").ReviewAction; note: string; attachments?: import("./reviews.js").ReviewAttachment[] };

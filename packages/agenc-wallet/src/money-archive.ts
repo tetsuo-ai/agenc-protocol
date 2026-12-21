@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { SellerOperation } from "./seller-operation.js";
 import type { WalletState, JobRecord, ContestRegistration } from "./store.js";
-import type { MoneyOperation, TransferReservation } from "./operation-receipts.js";
+import type { MoneyOperation, OperationState, TransferReservation } from "./operation-receipts.js";
 import type { ContestStakeQuote } from "./contest-retirement.js";
 import type { HistoryQuery, HistoryRow, RatingQuote } from "./client/money-operations.js";
 import { WalletError } from "./errors.js";
@@ -68,7 +68,7 @@ export class MoneyArchive {
   }
 
   binding(kind: "legacy", key: string): string | undefined;
-  binding(kind: "purchase", key: string): NonNullable<WalletState["purchaseBindings"]>[string] | undefined;
+  binding(kind: "purchase", key: string): NonNullable<OperationState["purchaseBindings"]>[string] | undefined;
   binding(kind: string, key: string) {
     const row = this.#db.prepare("SELECT value FROM bindings WHERE kind=? AND key=?").get(kind, key);
     return row && JSON.parse(String(row.value));

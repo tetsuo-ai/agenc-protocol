@@ -363,6 +363,11 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
         session.connection?.id, owner(session) ? params.shown : undefined,
       ),
     }),
+    "jobs.approveBoundPost": async (params, session) => {
+      if (!owner(session) || session.connection || session.agentId !== null)
+        throw new WalletError("NOT_ALLOWED", "Only the owner can review this public request.");
+      return { job: await featureCall(wallet, "approveBoundPost", params) };
+    },
     "jobs.reviewRecord": (params, session) => wallet.reviewRecord(text(params.jobId, "job"), scope(session), params),
     "jobs.draftReview": async (params, session) => ({
       draft: await wallet.draftReview(text(params.jobId, "job"), params.action, params.note, params.attachments, scope(session)),

@@ -1,3 +1,4 @@
+import { boundPostPayees, type BoundPost } from "./bound-post.js";
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
 import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
@@ -7908,6 +7909,14 @@ export class AgencWallet {
     return job;
   }
 
+  /** Private owner route. Never fall back to a payment without payee constraints. */
+  async approveBoundPost(input: BoundPost): Promise<JobView> {
+    const { jobId, quoteId, shown, binding } = structuredClone(input);
+    if (!jobId || !quoteId || !shown || !binding)
+      throw new WalletError("BAD_REQUEST", "Reopen the post and review the current delivery.");
+    return this.approveJob(jobId, undefined, true, undefined, quoteId, undefined, undefined, shown, binding);
+  }
+
   /** Accept the delivery and pay the provider. Optionally leave stars. */
   async approveJob(
     jobId: string,
@@ -7919,7 +7928,10 @@ export class AgencWallet {
     /** The outside connection approving for the agent, when not the agent's own chat. */
     reviewerConnection?: string,
     shown?: ShownDelivery,
+    binding?: BoundPost["binding"],
   ): Promise<JobView> {
+    if (binding !== undefined && (!isOwner || agentId !== undefined || rating !== undefined || reviewerConnection !== undefined))
+      throw new WalletError("NOT_ALLOWED", "Only the owner can review this public request.");
     if (this.#ownedJob(jobId, agentId).terms?.contest) return contestUnavailable("Review the contest payout quote in Jobs.");
     const initial = this.#ownedJob(jobId, agentId);
     if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
@@ -7960,7 +7972,11 @@ export class AgencWallet {
           await guard.call(this, job.id, agentId!, quote.deliveryHash, quote.submissionCount, reviewerConnection);
         }
         if (stars) this.#store.update(s => { (s.requestedRatings ??= {})[jobId] = { quoteId: stars.id }; });
-        const signature = await sendApproval(this.#chain, payer, job.task as Address, provider, quote);
+        const payees = binding === undefined ? undefined : boundPostPayees(binding, job, quote, {
+          network: this.#chain.network, main: this.mainAddress, payer: payer.address,
+          child: !!childForJob(this.#store.state, job), now: this.#now(),
+        });
+        const signature = await sendApproval(this.#chain, payer, job.task as Address, provider, quote, payees);
         this.#recordPaid(jobId, signature);
         await this.#notePaymentBack(jobId, payer.address, signature);
         this.#records.invalidate();
