@@ -162,6 +162,11 @@ export function selectedJobReader(selection: WorkerContext["oneJob"], input: Uin
   };
 }
 
+/** The limit of a dedicated profile started without a selection: no job fits it. */
+const NO_JOB: NonNullable<WorkerContext["oneJob"]> = Object.freeze({
+  worker: "", task: "", buyer: "", specHash: "", generation: "", rewardLamports: "", expiresAt: 0,
+});
+
 export interface EarnOptions {
   /** Local launchers only. Never accepted through account or agent settings. */
   selectedJobEnvelope?: Uint8Array;
@@ -466,9 +471,7 @@ export class EarnHost {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         limited = false;
       }
-      this.#options = limited ? { ...deps.options, assertNewClaimsOpen() {
-        throw new Error("Select a job before taking new work on this profile.");
-      } } : deps.options;
+      this.#options = limited ? { ...deps.options, oneJob: NO_JOB } : deps.options;
     }
     this.#dataDir = deps.dataDir;
     this.#log = deps.log;

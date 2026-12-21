@@ -1,4 +1,6 @@
+import path from "node:path";
 import { expect, it } from "vitest";
+import { loadState, saveState } from "@tetsuo-ai/agenc-worker";
 import { getTaskDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { CENT, eventually, setEarnWithApproval, startWorld } from "./harness.js";
 import { earnOptions } from "../src/earn-bootstrap.js";
@@ -47,5 +49,42 @@ it("pays only for the selected public task, even with identical competing briefs
     expect((await wallet.overview()).agents[0]?.earn.enabled).toBe(true);
     expect(await other.delivered()).toBeFalsy();
     expect((await wallet.listJobs({role:"working"}, true)).map(j => j.task)).toEqual([selected.task]);
+  } finally { await wallet.close(); }
+}, 50000);
+
+it("goes on with the delivered job after a restart without its selection when the buyer asks for changes", async () => {
+  const world = await startWorld();
+  let wallet = world.wallet;
+  const { sandbox } = world;
+  try {
+    const agent = await wallet.createAgent("Local pilot");
+    await wallet.fundAgent(agent.id, { usdCents: 2000 });
+    const brief = {title: "Write a greeting", instructions: "Write one friendly line."};
+    const selected = await sandbox.postOpenJob({ ...brief, rewardLamports: 50n * CENT });
+    const task = getTaskDecoder().decode((await sandbox.chain.readAccount(selected.task))!);
+    const earn = {
+      executor: { mode: "sandboxed" as const, argv: [process.execPath, "-e", "process.stdout.write('Welcome to our street!')", "{prompt}"],
+        envAllowlist: [], timeoutMs: 10000 },
+      checkExecutionReady: async () => {}, pollIntervalMs: 150,
+    };
+    await wallet.close();
+    wallet = await world.reopen({ earn: { ...earn, oneJob: {
+      task: selected.task, worker: agent.address, buyer: task.creator, rewardLamports: String(50n * CENT),
+      specHash: (await values.canonicalJobSpecHash(brief)).hex, generation: "0", expiresAt: Date.now() + 60_000,
+    } } });
+    await setEarnWithApproval(wallet, agent.id, true, 1);
+    await eventually(() => selected.delivered(), 20000);
+    await selected.requestChanges();
+    await wallet.close();
+    // The worker reads a returned delivery as a new round two minutes after it delivered.
+    const dir = path.join(world.dataDir, "earn", agent.id);
+    const journal = loadState(dir);
+    journal.submissions[0]!.submittedAt = new Date(Date.now() - 300_000).toISOString();
+    saveState(dir, journal);
+    const other = await sandbox.postOpenJob({ ...brief, rewardLamports: 50n * CENT });
+    wallet = await world.reopen({ earn });
+    await eventually(async () => loadState(dir).openClaim?.revisionSubmissionCount === 1, 10000);
+    expect(loadState(dir).openClaim).toMatchObject({ task: selected.task });
+    expect(await other.delivered()).toBeFalsy();
   } finally { await wallet.close(); }
 }, 50000);
