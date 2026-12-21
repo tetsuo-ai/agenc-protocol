@@ -6,7 +6,7 @@ import path from "node:path";
 import { getSignatureFromTransaction, type Address } from "@solana/kit";
 import { getTaskSubmissionDiscriminatorBytes, lighthouse, taskThread } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
-import { WalletError } from "../src/errors.js";
+import { toWalletErrorShape, WalletError } from "../src/errors.js";
 import type { WalletState } from "../src/store.js";
 import { confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -472,6 +472,27 @@ it("waits for the original signature after a lost reply and publishes only the c
   expect(before - await w.balance(seller.address)).toBe(BigInt(terms.disputeTotal.lamports));
   expect(charges(seller.id)).toHaveLength(1);
 }, 120_000);
+
+it.each([true,false])("says that an acceptance without an answer is not confirmed, landed: %s",async landed=>{
+  let losing=false;
+  w=await startWorld({earn:EARN,transport:base=>({...base,async sendAndConfirm(tx,guard) {
+    if (!losing) return base.sendAndConfirm(tx,guard);
+    losing=false;
+    if (landed) await base.sendAndConfirm(tx,guard);
+    throw new Error("fetch failed");
+  }})});
+  const {wallet}=w;
+  const {sellerJob:{id}}=await turnedDown();
+  w.clock.now=Number(await w.sandbox.chain.clusterTime())*1000;
+  const quote=await wallet.turnDownQuote(id,true);
+  losing=true;
+  // What the wallet's service answers. It said "Nothing was changed by this request", also when the buyer had the refund.
+  expect(await wallet.acceptTurnDown(id,quote!.id,true,true).catch(toWalletErrorShape))
+    .toEqual({code:"NETWORK",message:"The network has not confirmed the acceptance. Check the job before you try again."});
+  const again=await wallet.turnDownQuote(id,true);
+  if (landed) expect(again).toBeNull();
+  else expect((await wallet.acceptTurnDown(id,again!.id,true,true)).signature).toBeTruthy();
+},90_000);
 
 it("only the owner can confirm a simulated worker waiver, once, with a current quote",async()=>{
   let supported=false;

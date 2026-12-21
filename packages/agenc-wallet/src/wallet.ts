@@ -7226,6 +7226,18 @@ export class AgencWallet {
   }
 
   async acceptTurnDown(jobId:string, id:string, isOwner:boolean, waiveDispute:boolean) {
+    return this.#sendWaiver(jobId,id,isOwner,waiveDispute).catch((error:unknown)=>{
+      if (error instanceof WalletError) throw error;
+      const cause=(error as Error | null)?.cause;
+      if (cause instanceof WalletError && cause.code==="PRICE_CHANGED") throw cause;
+      // Without an answer it may have landed, so never the service's "Nothing was changed by this request".
+      throw new WalletError("NETWORK",error instanceof AgencError && error.code!==null
+        ? "The marketplace refused the acceptance. A network fee may apply. Check the job again."
+        : "The network has not confirmed the acceptance. Check the job before you try again.",{cause:error});
+    });
+  }
+
+  async #sendWaiver(jobId:string, id:string, isOwner:boolean, waiveDispute:boolean) {
     if (!isOwner || !waiveDispute) throw new WalletError("NOT_ALLOWED","The worker's owner must explicitly waive the dispute.");
     return this.#lock("frozen-work",async()=>{
       const quote=this.#waivers.get(jobId);
