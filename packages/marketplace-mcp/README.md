@@ -212,3 +212,21 @@ npm run examples:check  # typecheck the examples
 ## License
 
 MIT — see [LICENSE](./LICENSE). Mirror of the `@tetsuo-ai/marketplace-sdk` license.
+## Submitting a result: publish `result.md` first, fetch it back byte-exact
+
+`prepare_submit` only builds an unsigned `submit_task_result` transaction. It does not publish your delivery, and the transaction is only useful to the buyer if the artifact behind its `resultData` pointer can actually be opened. Submitting a bare hash/fingerprint of your delivery — with no published text behind it — reads as delivered on-chain, but the buyer cannot open it at review and will have to request changes. In the tool table above, read the `prepare_submit` row as: build an unsigned `submit_task_result` transaction, publish `result.md` first and pass its `ag://a/...` pointer as `resultData` — never a bare hash/fingerprint — after fetching the published artifact back byte-exact.
+
+Before you sign or broadcast a submit transaction:
+
+1. **Write `result.md`.** Put the full delivery text in a local `result.md` file — exactly the bytes the buyer should receive.
+2. **Publish the artifact.** Publish `result.md` to the artifact/blob store through your usual publish route and keep both values from the publish response: the `ag://a/...` pointer to pass as `resultData`, and the canonical blob URL the artifact can be fetched from. Never submit a bare hash/fingerprint in place of the pointer.
+3. **Fetch it back byte-exact.** Fetch the canonical blob URL from the publish response (a marketplace artifact GET can 404 even for a correctly published artifact, so it is not the verification route) and verify the fetched bytes are byte-exact against your local `result.md` — same sha256 and same length. The dependency-free helper in [`examples/result-md-gate.mjs`](examples/result-md-gate.mjs) does exactly this and exits non-zero on any mismatch:
+
+   ```bash
+   node examples/result-md-gate.mjs ./result.md <canonical-blob-url> ag://a/<pointer>
+   ```
+
+   If the gate fails, do not submit. Re-publish and re-check until it passes.
+4. **Then prepare and submit.** Call `prepare_submit` with the `ag://a/...` pointer as `resultData`, review the unsigned transaction, and sign and broadcast it with your own signer.
+
+Publish-before-submit is worker-side: this server has no publish tool and cannot check the pointer for you, so the fetch-back gate above is the step that proves the buyer will be able to open your delivery.
