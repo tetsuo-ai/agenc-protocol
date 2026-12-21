@@ -30,7 +30,7 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { missingPullRequest, buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
+import { jobTried, ONE_TRY_OVER, missingPullRequest, buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
 import { draftOutbox, prepareOutbox, pruneOutbox } from "./outbox.js";
 import { deliveryText, ownDelivery } from "./own-delivery.js";
 import { checkWorkFiles, correctionInputs, hasDeliveryFiles, inspectWorkChunk, workFileSource } from "./work-inspection.js";
@@ -9841,6 +9841,8 @@ export class AgencWallet {
       if (action !== "claim") finish = this.#claimActivity?.(agentId, action === "submit" ? "submitting" : "releasing");
       await approvedSend(runApprovedWork, () => Math.min(entry.deadline - monotonicMs(), entry.quote.expiresAt - this.#now()));
     } catch (error) {
+      if (action === "claim" && this.#onlyTryOver(agentId, task))
+        throw new WalletError("NOT_ALLOWED", `The take did not go through. At most its network fee was spent. ${ONE_TRY_OVER}`, { cause: error });
       if (takeAgain) this.#offerTakeAgain(agentId, task);
       throw error;
     } finally { try { finish?.(); } finally { checkpoint?.(); } }
@@ -9906,6 +9908,14 @@ export class AgencWallet {
     this.#backgroundWork(this.quoteWork(agentId, task, "claim").then(() => undefined, (error: unknown) => {
       this.#log(`earn ${agentId}: offering a take again: ${describeError(error)}`);
     }));
+  }
+
+  /** A one-job profile used its only try for this job, and no claim is open or waits for the network. */
+  #onlyTryOver(agentId: string, task: string): boolean {
+    const limit = this.#config.earn?.oneJob;
+    if (limit?.task !== task) return false;
+    const dir = this.#earn.stateDir(agentId);
+    try { return jobTried(dir, limit) && loadWorkerState(dir).openClaim === null; } catch { return false; }
   }
 
   /** Keep what became of a chosen step's try for that job's next quote of the same step (`WorkerQuote.lastTry`). */

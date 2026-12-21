@@ -134,6 +134,7 @@ export {
   type WorkerRuntimeConfig,
   type WorkerStatus,
 } from "./runtime.js";
+export { jobTried, ONE_TRY_OVER } from "./one-job.js";
 export {
   acquireStateLock,
   readProcessIdentity,

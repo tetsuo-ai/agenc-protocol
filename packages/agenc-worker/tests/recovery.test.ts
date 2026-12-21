@@ -55,6 +55,7 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
+import { ONE_TRY_OVER } from "../src/one-job.js";
 import { resultDataFromHashHex, sha256Hex } from "../src/result.js";
 import { bytesToHex, emptyState, loadState, observeWorkerSaves, readJobEvidence, saveState } from "../src/state.js";
 
@@ -4175,7 +4176,7 @@ describe("local one-job admission", () => {
     const second = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx =>
       Object.assign(ctx, { stateDir: first.stateDir, oneJob: { ...oneJob, expiresAt: Date.now() + 120_000 } }));
     expect(second.claimTaskWithJobSpec).not.toHaveBeenCalled();
-    expect(second.outcome.status).toBe("skipped");
+    expect(second.outcome).toEqual({ status: "skipped", task: TASK, reason: ONE_TRY_OVER });
   });
 
   it.each([

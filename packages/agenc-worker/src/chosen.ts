@@ -22,6 +22,7 @@ import { decodeHostedBrief } from "./hosted-brief.js";
 export { chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard } from "./chosen-own.js";
 import { chosenResult, isOwnResult } from "./chosen-own.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
+import { ONE_TRY_OVER } from "./one-job.js";
 import { resultDataFromHashHex, resultPlaceholderUri, uploadResult } from "./result.js";
 import { redactSensitiveText } from "./redact.js";
 
@@ -236,6 +237,7 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, ex
     if (!verified || outcome.status !== "dry-run") {
       const refusal = roomRefusal();
       if (refusal) return refusal;
+      if (outcome.status === "skipped" && outcome.reason === ONE_TRY_OVER) return refused("policy", ONE_TRY_OVER);
       // The room's check refused it (a failed self-test, a room that cannot start): the room's words, never a failed
       // read's (0.1.23: T10 read "could not verify this task" while the room's check said why). Its own sentence for
       // people is the host's to say: what it found is kept outside the wallet.

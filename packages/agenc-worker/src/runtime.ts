@@ -9,6 +9,7 @@ import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generati
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
 import { roomBlocker, missingPullRequest, type RoomAccess } from "./room-requirements.js";
+import { jobTried, ONE_TRY_OVER } from "./one-job.js";
 import { parseJobBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
 // worker never holds more than one open claim) → verify the job spec against
@@ -2468,6 +2469,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   if (limit && (limit.task !== task || limit.worker !== ctx.signer.address ||
       (limit.rewardMint ?? null) !== (candidate.rewardMint ?? null) ||
       !Number.isSafeInteger(limit.expiresAt) || Date.now() >= limit.expiresAt)) return outside();
+  if (limit && jobTried(ctx.stateDir, limit)) return {status:"skipped", task, reason:ONE_TRY_OVER};
   const generation = ctx.admissionGeneration?.() ?? "configured";
   if (ctx.localExecutorReady?.() === false)
     return {status:"skipped", task, reason:LOCAL_ROOM_NOT_READY, retryable:true, room:true};

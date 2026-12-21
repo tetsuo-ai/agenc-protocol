@@ -39,3 +39,10 @@ export function reserveJob(dir: string, limit: OneJob): boolean {
     return true;
   } catch { return false; }
 }
+
+/** What a person reads when that one try was used, whatever became of it. */
+export const ONE_TRY_OVER = "This profile tries a job only once, and its try for this job is over. Select another job.";
+
+export function jobTried(dir: string, limit: Readonly<OneJob>): boolean {
+  try { closeSync(openSync(join(dir, "one-job-" + limit.task), "r")); return true; } catch { return false; }
+}
