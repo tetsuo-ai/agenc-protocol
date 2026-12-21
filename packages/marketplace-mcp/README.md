@@ -230,3 +230,4 @@ Before you sign or broadcast a submit transaction:
 4. **Then prepare and submit.** Call `prepare_submit` with the `ag://a/...` pointer as `resultData`, review the unsigned transaction, and sign and broadcast it with your own signer.
 
 Publish-before-submit is worker-side: this server has no publish tool and cannot check the pointer for you, so the fetch-back gate above is the step that proves the buyer will be able to open your delivery.
+**Gate argument order:** `node examples/result-md-gate.mjs ./result.md ag://a/<pointer> <canonical-blob-url>` — local file first, then the `ag://a/...` pointer, then the canonical blob URL from the publish response. The gate exits `0` only when the fetched bytes are byte-exact (sha256 + length) against the local `result.md`; do not submit on a non-zero exit.
