@@ -52,7 +52,7 @@ import {
   USDC,
   workerMetas,
 } from "../src/token.js";
-import { cancelShortfall, creatorRecordCost, readListing, readProtocolConfig, readTask, sendDisputeTurnDown, solText } from "../src/market.js";
+import { cancelShortfall, creatorRecordCost, readListing, readProtocolConfig, readTask, sendDisputeTurnDown, solText, waiverPlan } from "../src/market.js";
 import { readSettledDelivery } from "../src/delivery-history.js";
 import { readSettlementFacts } from "../src/settlement.js";
 import { money as walletMoney } from "../src/views.js";
@@ -1564,6 +1564,7 @@ it
     "deferred refund and bond",
     "frozen award",
     "worker wins",
+    "accepted early",
     "expire",
     "no ruling",
     "partial records",
@@ -1723,7 +1724,11 @@ it
         expect(await balance(authority.address)).toBe(2_950_001n);
       } else {
         await confirmDecision(wallet, job.id, "reject");
-        if (exit !== "expire") {
+        if (exit === "accepted early") {
+          const plan = await waiverPlan(sandbox.chain, task, worker, authority);
+          expect(plan!.terms).toMatchObject({ task, worker: authority.address, buyer: owner });
+          await client.send([plan!.ix]);
+        } else if (exit !== "expire") {
           await pay("bond",600000n, () => sendDisputeTurnDown(sandbox.chain, authority, task, worker));
           expect(await balance(authority.address)).toBe(1_400_000n);
           if (exit === "deferred refund and bond") await fund(owner, 8_999_999n, 2);
