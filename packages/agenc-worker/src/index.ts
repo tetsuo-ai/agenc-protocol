@@ -103,6 +103,7 @@ export {
   readMinAgentStake,
   registrationFundingRequirement,
   RELEASE_LANDING_MARGIN_SECS,
+  MISSING_PULL_REQUEST,
   SELLER_SETUP_FAILURE,
   SELLER_SETUP_KEPT,
   resumeOpenClaim,

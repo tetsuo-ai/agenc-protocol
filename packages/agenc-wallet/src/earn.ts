@@ -52,6 +52,7 @@ import {
   runExecutor,
   ExecutorError,
   runUpkeep,
+  MISSING_PULL_REQUEST,
   SELLER_SETUP_FAILURE,
   type ExecutorMode,
   type UpkeepMemory,
@@ -2034,6 +2035,7 @@ export const SELLER_SETUP_WORDS = "the AI model for paid jobs could not run it";
  */
 export function failureWords(reason: string): string {
   if (reason.startsWith(SELLER_SETUP_FAILURE)) return SELLER_SETUP_WORDS;
+  if (reason.startsWith(MISSING_PULL_REQUEST)) return "its result has no link to the GitHub pull request the job asks for";
   if (/timed out|timeout/i.test(reason)) return "it took longer than a job may take";
   if (/job spec/i.test(reason)) return "the job's description could not be read";
   if (/too large/i.test(reason)) return "the job is too large to run";

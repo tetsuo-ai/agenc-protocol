@@ -1545,6 +1545,8 @@ async function releaseWithinGraceIfUnfetchable(
  * cannot run it (`SELLER_SETUP_EXIT`). The wallet words such a job from it.
  */
 export const SELLER_SETUP_FAILURE = "the seller's AI model could not run this job, so it was not tried again";
+/** The start of the reason of a job whose result lacks the pull request it asks for. Its program did run. */
+export const MISSING_PULL_REQUEST = "The required GitHub pull request is missing. No delivery was submitted";
 
 /**
  * Why a chosen claim whose job the seller's setup could not run was kept for
@@ -1582,7 +1584,7 @@ async function giveUpForSellerSetup(
 ): Promise<void> {
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker === null || marker.task !== task) return;
-  const failure = missingPR ? "The required GitHub pull request is missing. No delivery was submitted" : SELLER_SETUP_FAILURE;
+  const failure = missingPR ? MISSING_PULL_REQUEST : SELLER_SETUP_FAILURE;
   // An automatic job that cannot be safely returned now waits for its owner.
   const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ranWork: true, failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
@@ -2353,7 +2355,7 @@ async function runAndSaveResult(
 
   if (missingPullRequest(brief, stdout.toString("utf8"))) {
     await giveUpForSellerSetup(ctx, agent, task, decodedTask, true);
-    return { status:"execution-failed", task, reason:"The required GitHub pull request is missing. No delivery was submitted." };
+    return { status:"execution-failed", task, reason: MISSING_PULL_REQUEST + "." };
   }
   const resultBytes = new Uint8Array(stdout);
   const execution: ExecutionIntent = {
