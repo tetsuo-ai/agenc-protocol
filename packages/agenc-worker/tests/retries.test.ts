@@ -985,8 +985,8 @@ describe("a Core room try that failed with its spend written down", () => {
 
 describe("required pull requests in the real executor loop", () => {
   const instructions = "Open a public pull request against https://github.com/example/project and include the PR URL.";
-  async function setup(age:number, answer:string) {
-    const held = await heldJob({instructions});
+  async function setup(age:number, answer:string, text = instructions) {
+    const held = await heldJob({instructions:text});
     const [claimPda] = await findClaimPda({task:TASK,bidder:WORKER});
     held.accounts.set(claimPda,claimData(BigInt(1_800_000_000-age)));
     const send = vi.fn(async (_instructions: readonly Instruction[])=>({signature:"release-sig"}));
@@ -1019,6 +1019,14 @@ describe("required pull requests in the real executor loop", () => {
     expect(loadState(stateDir).openClaim).toMatchObject({ownerDecision:true,lastFailure:expect.stringMatching(/missing/)});
     await resumeOpenClaim(ctx,agent);
     expect(send).not.toHaveBeenCalled();
+  });
+  it.each(["Create a PR plan for our bakery launch.", "Write the patch as text. You don't need to open a pull request."])(
+    "submits the finished work of a job that needs no pull request: %s", async text => {
+    const {ctx,send,stateDir,submitTaskResult}=await setup(60,"The finished text.",text);
+    expect(await resumeOpenClaim(ctx,agent)).toMatchObject({status:"submitted"});
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir).failedJobs).toEqual([]);
   });
   it("keeps a matching delivery on the normal submission path",async()=>{
     const {ctx,send,stateDir,submitTaskResult}=await setup(100,"https://github.com/example/project/pull/28");

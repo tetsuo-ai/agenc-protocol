@@ -5,10 +5,21 @@ export type RoomAccess = {
   publishPullRequests: readonly string[];
 };
 type Brief = { request: string; acceptance: readonly string[] };
+// "PR" is public relations too, and a text can be about a pull request that is there already. Only these known cases are
+// taken out. Any other word next to it still means a request: a job left alone costs less than one that cannot be delivered.
+const otherThing = new RegExp("\\b(?:pr|pull[ -]request)[ -](?:plan|strateg(?:y|ie)|pitch(?:e)?|campaign|agenc(?:y|ie)|firm|kit|text|headline|idea|contact|" +
+  "title|description|template|comment|review|checklist|summar(?:y|ie)|guideline)s?\\b(?!-)" +
+  "|\\b(?:reviews?|summar(?:y|ies)|lists?) of (?:(?:a|the|this|that|our) )?(?:pr|pull[ -]request)\\b(?! (?:you|at|in|on|from|#|\\d))|\\bsan juan, pr\\b", "gi");
+// A refusal is clear where its clause ends: "Do not send a PR, send the diff", not "Do not send a PR without tests".
+const refusal = new RegExp("(?:\\b(?:(?:do not|don't|never|no need to)(?: (?:need|have) to)?|(?<!\\b(?:no|not|don't|never|nothing)\\b[^\\n.]{0,80})without) " +
+  "(?:open|publish|submitt?|creat|mak|send|brows|search|access)(?:e|ing)?(?: or \\w+)?|\\bno need for|\\bnot) (?:a |the )?(?:pr|pull[ -]request|web|internet)" +
+  "(?=\\s*(?:[.,;:!?)]|$))", "gim");
 export function roomRequirements(brief: Brief) {
   const text = [brief.request, ...brief.acceptance].join("\n").replace(/’/g, "'");
   // Remove just the negated requirement. A second clause may still need the network.
-  const required = text
+  // A text that also names a link or a repository stays as it is: an offline room could not read that either.
+  const plain = /https?:\/\/|\b(?:github|gitlab|repos?|repositor(?:y|ies))\b/i.test(text) ? text : text.replace(otherThing, " ").replace(refusal, " ");
+  const required = plain
     .replace(/\bno (?:github )?(?:pr|pull[ -]request|internet|network|repository)(?: access)? (?:is )?(?:needed|required)\b/gi, " ")
     .replace(/\b(?:do not|don't|never) (?:open|publish|submit|create) (?:a )?(?:github )?(?:pr|pull[ -]request)\b/gi, " ");
   const publish = /\b(?:open|raise|file|publish|submit|create|make|send|provide|deliver|return|link to|include)\b[^\n.]{0,75}\b(?:pr|pull[ -]request)\b/i.test(required)
