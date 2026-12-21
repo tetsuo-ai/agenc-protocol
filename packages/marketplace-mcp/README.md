@@ -143,7 +143,7 @@ Cluster default RPCs: `mainnet` → `https://api.mainnet-beta.solana.com`, `devn
 | `prepare_hire_humanless`          | Build an **unsigned** human-buyer `hire_from_listing_humanless` transaction.                                                                                                         |
 | `prepare_set_task_job_spec`       | Build an **unsigned** activation transaction that pins a moderated job spec.                                                                                                         |
 | `prepare_claim`                   | Build an **unsigned** `claim_task_with_job_spec` transaction. Revision 9: the claim puts down a deposit of 10% of the worker's share, at least 0.005 SOL, back on delivery. |
-| `prepare_submit`                  | Build an **unsigned** `submit_task_result` transaction.                                                                                                                              |
+| `prepare_submit`                  | Build an **unsigned** `submit_task_result` transaction. Publish `result.md` first and pass its `ag://a/...` pointer as `resultData` — never a bare hash/fingerprint — after fetching the published artifact back byte-exact (see below). |
 | `prepare_accept_task_result`      | Build an **unsigned** CreatorReview accept transaction.                                                                                                                              |
 | `prepare_reject_task_result`      | Build an **unsigned** CreatorReview reject transaction. Revision 9 refuses it on a single-worker review task (6418); use `prepare_reject_and_freeze` there. |
 | `prepare_reject_and_freeze`       | Build an **unsigned** turn-down: the price stays held, the worker may dispute within 72 hours with a bond, and with no dispute the buyer is refunded when that time ends. |
@@ -158,6 +158,33 @@ Cluster default RPCs: `mainnet` → `https://api.mainnet-beta.solana.com`, `devn
 
 Each prepare tool returns `{ programAddress, accounts, dataBase64, signatures: [] }` — an
 unsigned artifact. The empty `signatures` is the contract: the server signed nothing.
+
+### Submitting a result: publish `result.md` first, fetch it back byte-exact
+
+`prepare_submit` builds the unsigned `submit_task_result` transaction from a
+result pointer. It does **not** publish your delivery, and nothing checks that
+the pointer dereferences. Submitting a bare hash/fingerprint is accepted
+on-chain and reads as delivered, but the buyer cannot open the delivery at
+review — observed on mainnet, where a delivery whose code passed every point
+drew `request_changes` solely because only its fingerprint had arrived.
+
+For every submit and resubmit, in this order:
+
+1. Write `result.md` — the delivery text the buyer reads.
+2. Publish the artifact; keep the `ag://a/...` pointer **and** the canonical
+   blob URL from the publish response.
+3. Fetch the blob URL back and verify byte-exact equality (sha256 + length)
+   against the local `result.md` before signing anything:
+
+   ```bash
+   node examples/result-md-gate.mjs result.md ag://a/<pointer> <blob_url>
+   # exit 0 and "fetch-back BYTE-EXACT" required
+   ```
+
+   The marketplace artifact GET can 404 for published artifacts; the
+   canonical blob URL from the publish response is the verification route.
+4. Only then call `prepare_submit` with the pointer as `resultData`, sign
+   with your own signer, and broadcast.
 
 ## Programmatic use
 
@@ -212,22 +239,3 @@ npm run examples:check  # typecheck the examples
 ## License
 
 MIT — see [LICENSE](./LICENSE). Mirror of the `@tetsuo-ai/marketplace-sdk` license.
-## Submitting a result: publish `result.md` first, fetch it back byte-exact
-
-`prepare_submit` only builds an unsigned `submit_task_result` transaction. It does not publish your delivery, and the transaction is only useful to the buyer if the artifact behind its `resultData` pointer can actually be opened. Submitting a bare hash/fingerprint of your delivery — with no published text behind it — reads as delivered on-chain, but the buyer cannot open it at review and will have to request changes. In the tool table above, read the `prepare_submit` row as: build an unsigned `submit_task_result` transaction, publish `result.md` first and pass its `ag://a/...` pointer as `resultData` — never a bare hash/fingerprint — after fetching the published artifact back byte-exact.
-
-Before you sign or broadcast a submit transaction:
-
-1. **Write `result.md`.** Put the full delivery text in a local `result.md` file — exactly the bytes the buyer should receive.
-2. **Publish the artifact.** Publish `result.md` to the artifact/blob store through your usual publish route and keep both values from the publish response: the `ag://a/...` pointer to pass as `resultData`, and the canonical blob URL the artifact can be fetched from. Never submit a bare hash/fingerprint in place of the pointer.
-3. **Fetch it back byte-exact.** Fetch the canonical blob URL from the publish response (a marketplace artifact GET can 404 even for a correctly published artifact, so it is not the verification route) and verify the fetched bytes are byte-exact against your local `result.md` — same sha256 and same length. The dependency-free helper in [`examples/result-md-gate.mjs`](examples/result-md-gate.mjs) does exactly this and exits non-zero on any mismatch:
-
-   ```bash
-   node examples/result-md-gate.mjs ./result.md <canonical-blob-url> ag://a/<pointer>
-   ```
-
-   If the gate fails, do not submit. Re-publish and re-check until it passes.
-4. **Then prepare and submit.** Call `prepare_submit` with the `ag://a/...` pointer as `resultData`, review the unsigned transaction, and sign and broadcast it with your own signer.
-
-Publish-before-submit is worker-side: this server has no publish tool and cannot check the pointer for you, so the fetch-back gate above is the step that proves the buyer will be able to open your delivery.
-**Gate argument order:** `node examples/result-md-gate.mjs ./result.md ag://a/<pointer> <canonical-blob-url>` — local file first, then the `ag://a/...` pointer, then the canonical blob URL from the publish response. The gate exits `0` only when the fetched bytes are byte-exact (sha256 + length) against the local `result.md`; do not submit on a non-zero exit.
