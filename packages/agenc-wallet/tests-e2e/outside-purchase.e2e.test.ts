@@ -105,12 +105,19 @@ it.skipIf(!process.env.AGENC_TEST_BRIDGE_DIR).each(["market_hire", "market_offer
       name: method, arguments: method === "market_hire" ? { listing: w.listing, request: "One lighthouse poem." } :
         { action: "create", name: "Editing", description: "Line edits", price_usd: 0.30 } } }) + "\n");
     expect((await done)[0]).toBe(0);
-    const reply = JSON.parse(out.trim()).result;
+    return JSON.parse(out.trim()).result;
+  }
+  async function answered() {
+    const reply = await call();
     expect(reply.isError, reply.content?.[0]?.text).not.toBe(true);
     return reply;
   }
   try {
-    const first = await call();
+    // The bridge never repeats a write whose reply was lost. It says so, and the agent's next call finds the outcome.
+    const lost = await call();
+    expect(lost).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("may have gone through") }] });
+    expect(dispatches).toBe(1);
+    const first = await answered();
     if (method === "market_hire") expect(first.outcome).toMatchObject({ payer: a.address, listing: w.listing, signatures: { hire: expect.any(String) } });
     else expect(first.outcome).toMatchObject({ seller: a.address, network: "sandbox", state: "confirmed", fundingSignature: expect.any(String),
       priceLamports: "3000000", listingId: expect.stringMatching(/^[a-f0-9]{64}$/), terms: expect.stringContaining("Line edits") });
@@ -118,7 +125,7 @@ it.skipIf(!process.env.AGENC_TEST_BRIDGE_DIR).each(["market_hire", "market_offer
     const after = await w.balance(payer);
     await w.wallet.close();
     w.wallet = await w.reopen();
-    const second = await call();
+    const second = await answered();
     expect(second.operationId).toBe(first.operationId);
     if (method === "market_hire") expect(second.outcome).toEqual(first.outcome);
     else expect(second.outcome).toMatchObject({ fundingSignature: first.outcome.fundingSignature, quoteId: first.outcome.quoteId,
