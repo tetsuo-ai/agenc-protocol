@@ -44,7 +44,7 @@ import {
 import path from "node:path";
 import { WalletError } from "./errors.js";
 import { acquireServiceLock } from "./store.js";
-import { KeyVault } from "./vault.js";
+import { KeyVault, syncFolder } from "./vault.js";
 
 export const BACKUP_FORMAT = "agenc-wallet-backup";
 export const BACKUP_VERSION = 1;
@@ -290,6 +290,11 @@ export function writeBackupFile(file: string, text: string): void {
       // The temporary file is already gone.
     }
     throw new WalletError("BAD_REQUEST", NOT_SAVED);
+  }
+  try {
+    syncFolder(path.dirname(file));
+  } catch {
+    // Some drives cannot flush a folder. The whole backup is in the file.
   }
 }
 
@@ -543,11 +548,17 @@ export async function restoreBackup(input: {
       if (vault.address(MAIN_KEY) !== header.main) {
         throw new WalletError("BAD_REQUEST", "That backup is damaged and cannot be restored.");
       }
+      const journals = new Set<string>();
       for (const { file, bytes } of writes) {
         mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        writeFileSync(file, bytes, { mode: 0o600 });
+        // An empty journal after a power cut would keep the wallet closed.
+        // Thousands of small records could take minutes to flush on a slow disk.
+        const flush = ["state.json", ARCHIVE_FILE].includes(path.basename(file));
+        writeFileSync(file, bytes, { mode: 0o600, flush });
         chmodSync(file, 0o600);
+        if (flush) journals.add(path.dirname(file));
       }
+      for (const folder of journals) syncFolder(folder);
     } catch (error) {
       // Half a restore is worse than none: take out what was just written
       // and put the wallet that was here back exactly as it was.

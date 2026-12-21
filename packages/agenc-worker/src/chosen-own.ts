@@ -3,6 +3,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
 import { TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { syncDir } from "./claim-admission.js";
 import { parseJobBrief } from "./job-brief.js";
 import { fetchAndVerifyJobSpec } from "./job-spec.js";
 import { needsPrivateRoom } from "./room-work.js";
@@ -68,7 +69,7 @@ function stage(file: string, value: unknown) {
 /** Older journals have strict keys. Keep the link to the signed Take beside the journal. */
 export function recordTakeCard(dir: string, claim: OpenClaim, id: string): void {
   const file = join(dir, TAKE);
-  try { renameSync(stage(file, { ...binding(claim), id }), file); }
+  try { renameSync(stage(file, { ...binding(claim), id }), file); syncDir(dir); }
   catch { /* Without a link the room cannot inherit a chat. */ }
 }
 
@@ -87,6 +88,7 @@ export function recordRoomResult(dir: string, claim: OpenClaim): void {
   try {
     renameSync(stage(file, { ...binding(claim), worker: loadState(dir).agentIdHex,
       hash: claim.execution.resultHashHex, executedAt: claim.execution.executedAt }), file);
+    syncDir(dir);
   } catch { /* The owner can still inspect the result. Nobody else may read it. */ }
 }
 
@@ -180,6 +182,7 @@ export function keepOwnResult(dir: string, task: Address, body: Buffer, rewardAm
   const record = { ...binding(marker), execution, proposal };
   if (proposal) {
     renameSync(stage(path, record), path);
+    syncDir(dir);
     return { hash };
   }
   const current = chosenResult(dir, marker);
@@ -195,5 +198,6 @@ export function keepOwnResult(dir: string, task: Address, body: Buffer, rewardAm
   renameSync(draft, path);
   renameSync(temp, recovery);
   rmSync(join(dir, PROPOSAL), { force: true });
+  syncDir(dir);
   return { hash };
 }

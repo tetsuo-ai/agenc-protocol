@@ -5,7 +5,7 @@
 import { clearStoppedSocket } from "./socket-path.js";
 import { listenLocal } from "./client/windows-pipe.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import path from "node:path";
 import { MAX_UNLOCK_LINE_BYTES, unlockOpenProof, unlockProof, unlockServerProof } from "./client/unlock.js";
@@ -71,6 +71,8 @@ export function loadUnlockServerKey(file: string): Buffer {
     const fd = openSync(file, "wx", 0o600);
     try {
       writeSync(fd, randomBytes(32));
+      // After a power cut an empty key file would stop every later start.
+      fsyncSync(fd);
     } finally {
       closeSync(fd);
     }

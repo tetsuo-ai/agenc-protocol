@@ -1,11 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Address, type KeyPairSigner } from "@solana/kit";
 import { findClaimPda, getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, taskThread, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import { readAgent, readProgramAccount, readTask } from "./market.js";
 import type { Chain } from "./chain.js";
 import { checkOutputAgreement, type OutputAgreement, type ExchangeReceipt, type PrivateFileView, type PrivateInputPart, type PrivateRequirement } from "./client/job-exchange.js";
+import { writePrivateFileAtomic } from "./vault.js";
 
 export type Parties = taskThread.ExchangeParties;
 export type Packet = taskThread.SignedPacket;
@@ -49,10 +50,7 @@ export class ExchangeJournal {
     const cipher = createCipheriv("aes-256-gcm", this.key, nonce);
     cipher.setAAD(Buffer.from(id));
     const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
-    const file = join(this.dir, digest(id));
-    const temp = file + "." + randomBytes(8).toString("hex");
-    writeFileSync(temp, Buffer.concat([nonce, cipher.getAuthTag(), data]), { mode: 0o600, flag: "wx", flush: true });
-    renameSync(temp, file);
+    writePrivateFileAtomic(join(this.dir, digest(id)), Buffer.concat([nonce, cipher.getAuthTag(), data]));
   }
 }
 

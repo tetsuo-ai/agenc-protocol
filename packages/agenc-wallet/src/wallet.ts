@@ -268,7 +268,7 @@ import { priceCeiling } from "./price-ceiling.js";
 import { providerCannotFundText, serviceNeedsMoney } from "./service-needs-money.js";
 import { SERVICE_HOLD_APPROVAL, SERVICE_HOLD_RATING, SERVICE_HOLD_REFUSAL, serviceHoldLamports } from "./service-hold.js";
 import { DISCOVERY_CAPABILITY } from "./client/discovery.js";
-import { KeyVault } from "./vault.js";
+import { KeyVault, syncFolder } from "./vault.js";
 import { activityView, amountWords, approvalView, jobStatus, jobView, money } from "./views.js";
 
 const MAIN_KEY = "main";
@@ -9189,6 +9189,7 @@ export class AgencWallet {
               return file ?? local(sha);
             });
             for (const sha of move) renameSync(path.join(staging, sha), path.join(outbox, sha));
+            if (move.size) syncFolder(outbox);
           });
         const corrected = loadWorkerState(ctx.stateDir).openClaim;
         if (corrected?.execution?.resultHashHex === result.hash) recordRoomResult(ctx.stateDir, corrected);
@@ -9244,6 +9245,7 @@ export class AgencWallet {
             if (file && staged) {
               prepareOutbox(outbox);
               renameSync(staged, path.join(outbox, file.sha256));
+              syncFolder(outbox);
             }
             const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount, deliveryText, proposal);
             for (const [id, { quote }] of this.#workQuotes) {

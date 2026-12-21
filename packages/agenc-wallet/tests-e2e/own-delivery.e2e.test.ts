@@ -5,12 +5,23 @@ import path from "node:path";
 import { address } from "@solana/kit";
 import { findAgentPda, findClaimPda, findTaskSubmissionPda, getTaskSubmissionDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { loadState } from "@tetsuo-ai/agenc-worker";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { splitDelivery, withFiles } from "../src/client/delivery-files.js";
 import { connectWallet } from "../src/client/socket-client.js";
 import { agentToken, serveWallet } from "../src/server.js";
 import type { MarketServices } from "../src/services.js";
 import { CENT, confirmPayout, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
+
+/** The folders that were flushed to disk since a file was last renamed into them. */
+const flushed = vi.hoisted(() => new Set<string>());
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const names = new Map<number, string>();
+  return { ...fs,
+    openSync: (...args: Parameters<typeof fs.openSync>) => { const fd = fs.openSync(...args); names.set(fd, String(args[0])); return fd; },
+    renameSync: (from: string, to: string) => { fs.renameSync(from, to); flushed.delete(path.dirname(to)); },
+    fsyncSync: (fd: number) => { fs.fsyncSync(fd); flushed.add(names.get(fd)!); } };
+});
 
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; workerId = ""; });
@@ -129,6 +140,7 @@ it("hands in the one file the job names, so the buyer's wallet can pay", async (
   }
   expect(world!.sandbox.deliveries.size).toBe(0);
   await wallet.writeWork(id, job.task!, PULL);
+  expect(flushed).toContain(path.join(world!.dataDir, "earn", id, "own-outbox"));
   const quote = await wallet.quoteWork(id, job.task!, "submit");
   expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
   // The file went out first, then the text that lists it.
@@ -425,6 +437,7 @@ it.each([false, true])("keeps only the files of the result left after a room cor
   const correction = next.correctWork(id, task, old.hash, "Revise the file");
   if (!success) await expect(correction).rejects.toThrow("Correction stopped");
   const { hash } = success ? await correction : old;
+  expect(flushed.has(outbox(id))).toBe(success);
   expect(readdirSync(outbox(id))).toEqual([success ? file.sha256 : first]);
   const quote = await next.quoteWork(id, task, "submit", hash);
   await next.decideWork(quote.id, true);
