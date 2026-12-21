@@ -3848,7 +3848,7 @@ export async function checkSettlements(
     record: SubmissionRecord;
     outcome: NonNullable<SubmissionRecord["outcome"]>;
     solDenominated: boolean;
-    /** What the task's own terms pay this worker (paid SOL outcomes only). */
+    /** What the task's own terms pay this worker (paid SOL outcomes only). A compacted task has none. */
     payout?: bigint;
   }> = [];
   let revisionRestored = false;
@@ -4146,6 +4146,18 @@ export async function checkSettlements(
         !resolved.some((entry) => entry.record === record),
     )
     .map((record) => wouldPay.get(record)!);
+  // A compacted task keeps none of its terms. Its job gets what the others
+  // leave, at most the reward its record noted. Several such jobs divide it by
+  // those rewards. Less than a tenth of the rewards is an extra of the others.
+  const compacted = paidSolOutcomes.filter((entry) => entry.payout === undefined);
+  const rewards = compacted.map(({ record }) => BigInt(record.rewardAmount));
+  const most = rewards.reduce((sum, reward) => sum + reward, 0n);
+  let left = paidSolOutcomes.reduce((rest, { payout }) => rest - (payout ?? 0n), delta);
+  if (left > most) left = most;
+  else if (left * 10n < most) left = 0n;
+  shareEarnings(left, rewards).forEach((payout, index) => {
+    compacted[index]!.payout = payout;
+  });
   const shares = shareEarnings(
     delta,
     paidSolOutcomes.map((entry) => entry.payout ?? 0n),

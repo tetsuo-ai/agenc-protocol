@@ -6,10 +6,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Address } from "@solana/kit";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_SELLER_TERMS } from "../src/client/seller-terms.js";
 import type { AgentView, OfferView } from "../src/client/types.js";
 import type { EarnOptions } from "../src/earn.js";
 import { readListing } from "../src/market.js";
-import { CENT, eventually, startWorld, type World } from "./harness.js";
+import { CENT, eventually, MARKER_SPACE, startWorld, type World } from "./harness.js";
 
 function earning(script: string, extra: Partial<EarnOptions> = {}): EarnOptions {
   return {
@@ -100,6 +101,53 @@ describe("several services for one agent", () => {
       ["Haiku Smith", "paid"],
       ["Line Writer", "paid"],
     ]);
+  }, 180_000);
+
+  it.each([
+    { tidied: "one job was", slots: 3 },
+    { tidied: "both jobs were", slots: 1 },
+  ])("are each paid under their own name when $tidied tidied before the seller looked", async ({ slots }) => {
+    world = await startWorld({ earn: earning(WORKS) });
+    const { wallet, sandbox } = world;
+    const worker = await wallet.createAgent("Worker");
+    const buyer = await wallet.createAgent("Buyer");
+    await wallet.fundAgent(buyer.id, { usdCents: 500 });
+    await wallet.setPolicy(buyer.id, { askAboveCents: 100, refill: REVIEW_ALLOWANCE });
+    await setEarnWithApproval(wallet, worker.id, true, 10);
+    await setOfferWithApproval(wallet, worker.id, LINES);
+    await setOfferWithApproval(wallet, worker.id, { ...HAIKU, terms: { ...DEFAULT_SELLER_TERMS, maxOpenJobs: slots } });
+    const live = await servicesReach(world, worker.id, (offer) => offer.status === "live");
+    const [lines, haiku] = live.earn.offers as [OfferView, OfferView];
+    const first = await wallet.hire({ agentId: buyer.id, listing: lines.listing!, request: "A line about tea." });
+    const second = await wallet.hire({ agentId: buyer.id, listing: haiku.listing!, request: "A haiku about rain." });
+    for (const { job } of [first, second]) {
+      await eventually(async () => (await wallet.getJob(job.id, true)).status === "delivered", 60_000);
+    }
+
+    // The seller is away while the buyer pays. A paid hire is tidied at once when its service has no free slot.
+    await setEarnWithApproval(wallet, worker.id, false);
+    for (const { job } of [first, second]) await confirmPayout(wallet, job.id);
+    await wallet.tick();
+    const tidied = await Promise.all([first, second].map(async ({ job }) => {
+      const { task } = await wallet.getJob(job.id, true);
+      return (await sandbox.chain.readAccountInfo(task as Address))!.data.length === MARKER_SPACE;
+    }));
+    expect(tidied).toEqual([true, slots === 1]);
+
+    const net = (cents: bigint): string => ((cents * CENT * 95n) / 100n).toString();
+    const paid = await agentView(world, worker.id);
+    expect(paid.earned.lamports).toBe(net(70n));
+    const working = await wallet.listJobs({ role: "working", agentId: worker.id }, true);
+    expect(working.map((job) => [job.title, job.status, job.price.lamports]).sort()).toEqual([
+      ["Haiku Smith", "paid", net(40n)],
+      ["Line Writer", "paid", net(30n)],
+    ]);
+    const notices = (await wallet.listActivity()).filter((entry) => entry.kind === "earned");
+    expect(notices.map((entry) => [entry.text, entry.amount?.lamports]).sort()).toEqual([
+      ["Worker was paid for Haiku Smith.", net(40n)],
+      ["Worker was paid for Line Writer.", net(30n)],
+    ]);
+    expect(paid.earn.jobsDone).toBe(2);
   }, 180_000);
 
   it("keep a job's listing only when the job came through one of the agent's own services", async () => {
