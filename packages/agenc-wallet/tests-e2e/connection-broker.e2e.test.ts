@@ -1,4 +1,5 @@
 import {
+  createHash,
   createPublicKey,
   generateKeyPairSync,
   randomBytes,
@@ -72,6 +73,49 @@ function client(invitation: MethodResult<"connections.invite">) {
     }
   };
 }
+
+it.each(["main", "agent"] as const)("hands a paired connection the files of a delivery it may read (%s balance pays)", async payer => {
+  const world = await startWorld();
+  const { wallet } = world;
+  const options = {
+    wallet,
+    ownerToken: randomBytes(32).toString("hex"),
+    socketPath: join(world.dataDir, "sock", "wallet.sock"),
+    grantFile: join(world.dataDir, "connections.json"),
+    agentExists: (id: string) => wallet.hasAgent(id),
+  };
+  const server = await serveWallet(options);
+  const owner = await connectWallet({ socketPath: options.socketPath, token: options.ownerToken });
+  try {
+    const { id: agentId } = await owner.call("agents.create", { name: "Alpha" });
+    if (payer === "agent") {
+      await wallet.fundAgent(agentId, { usdCents: 1000 });
+      await wallet.setPolicy(agentId, { askAboveCents: 500, refill: { enabled: false, topUpToCents: 0, perDayCents: 1000 } });
+    }
+    const invitation = await owner.call("connections.invite", { agentId, project: "First", label: "First terminal", access: "trade" });
+    const paired = client(invitation);
+    await paired("connections.info", {});
+    const bytes = Buffer.from("figures"), sha256 = createHash("sha256").update(bytes).digest("hex");
+    const inputs = await wallet.stageJobInputs([{ name: "internal.csv", bytes: bytes.length, sha256, base64: bytes.toString("base64") }], null, "Read inside the isolated room.");
+    const read = async (more: object) => {
+      const { job, approval } = await wallet.post({ agentId, request: "Prepare a report.", reward: { usdCents: 40 }, ...more });
+      if (approval) await wallet.decideApproval(approval.id, true);
+      expect(await wallet.getJob(job.id, true)).toMatchObject({ status: "waiting", approvalInMarket: payer === "main" });
+      await owner.call("connections.handoff", { id: invitation.id, jobId: job.id, permissions: ["artifacts"] });
+      return paired("handoff.file", { jobId: job.id, sha256 }).then(() => "read", (error: Error) => error.message);
+    };
+    // Nothing was delivered yet, so whoever may read it hears that there is no such file.
+    const none = await read({});
+    expect(none).not.toMatch(/Only the buyer/);
+    const secret = await read({ privateCommitment: inputs.commitment });
+    if (payer === "main") expect(secret).toBe("Only the buyer can collect the delivery.");
+    else expect(secret).not.toMatch(/Only the buyer/);
+  } finally {
+    owner.close();
+    await server.close();
+    await wallet.close();
+  }
+}, 45_000);
 
 it("keeps project budgets, operations, subscriptions and handoffs scoped across a broker restart", async () => {
   const world = await startWorld();

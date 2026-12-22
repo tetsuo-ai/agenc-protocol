@@ -262,7 +262,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     },
     "handoff.file": async (p,s) => {
       const g = book().permission(installation(s).id,p.jobId,"artifacts");
-      const file = await wallet.jobFile(g.jobId,text(p.sha256,"file"));
+      const file = await wallet.handoffFile(g.jobId,text(p.sha256,"file"));
       book().permission(installation(s).id,p.jobId,"artifacts");
       return {file};
     },

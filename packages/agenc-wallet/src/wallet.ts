@@ -8140,6 +8140,14 @@ export class AgencWallet {
     return result;
   }
 
+  /** A file for a paired connection. A private delivery the main balance paid for stays with the owner, its files as its text. */
+  async handoffFile(jobId: string, sha256: string) {
+    const job = this.#store.state.jobs[jobId];
+    if (job && job.payer !== "agent" && privateRequirementFromSpec(job.jobSpec))
+      throw new WalletError("NOT_ALLOWED", "Only the buyer can collect the delivery.");
+    return this.jobFile(jobId, sha256);
+  }
+
   /**
    * One file of a job's delivery. It is fetched from the delivery store by
    * the fingerprint the delivery lists for it, and handed over only when it
