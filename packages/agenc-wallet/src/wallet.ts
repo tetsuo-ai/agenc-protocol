@@ -7124,9 +7124,10 @@ export class AgencWallet {
    * Whether `provider` still holds its claim on the task. A pass's batch already holds the claim (`observeJobs`): it is
    * read from there, not once more on its own at every pass (0.1.31).
    */
-  async #holdsClaim(task: Address, provider: Address, read?: (key: Address) => Promise<unknown>): Promise<boolean> {
+  async #holdsClaim(task: Address, provider: Address, read?: Chain["readRawAccount"]): Promise<boolean> {
     const [claim] = await findClaimPda({ task, bidder: provider });
-    return (await (read ? read(claim) : this.#chain.readAccountInfo(claim))) !== null;
+    // Only the program's own record says so: anybody can send money to the address of a claim that was given back.
+    return await readProgramAccount(this.#chain, claim, getTaskClaimDiscriminatorBytes(), data => getTaskClaimDecoder().decode(data), read) !== null;
   }
 
   /** A daily refusal is not a missing payment. Keep the retry across a restart without advancing its backoff. */
@@ -10808,7 +10809,7 @@ export class AgencWallet {
     const recordMinimum = await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize());
     const firstClaimRecordRent = registration && provider
       ? await facade.workerRecordRent(rentReader(this.#chain), n => this.#chain.getMinimumBalanceForRentExemption(n), registration.address)
-      : registration && await this.#chain.readAccount((await findAgentStatsPda({ creatorAgent: registration.address }))[0])
+      : registration && (await this.#chain.readAccount((await findAgentStatsPda({ creatorAgent: registration.address }))[0]))?.length
         ? 0n : recordMinimum;
     if (provider) workingReserve += firstClaimRecordRent - recordMinimum;
     const required = registrationCost + workingReserve + listings + checks + networkReserve;

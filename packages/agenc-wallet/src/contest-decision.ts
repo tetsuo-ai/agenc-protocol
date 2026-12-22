@@ -63,12 +63,15 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
   if (raw.length !== keys.length) return contestUnavailable("The marketplace accounts could not be read.");
   const byKey = new Map(keys.map((key, i) => [key, raw[i]]));
   if (!byKey.get(lighthouse.RENT)?.data.length) return contestUnavailable("Current rent could not be verified. Refresh the quote.");
-  const needsRecord = (key: Address) => {
-    const existing = byKey.get(key);
-    if (existing && existing.owner !== program) return contestUnavailable("The marketplace record has an unexpected balance. Refresh the quote.");
-    return !existing;
-  };
   const balance = (key: Address) => byKey.get(key)?.lamports ?? 0n;
+  /** The rent of a record this decision creates, null when it is there. Money somebody sent to its address before counts towards it. */
+  const recordRent = async (key: Address, space: number): Promise<bigint | null> => {
+    const existing = byKey.get(key);
+    if (existing?.owner === program) return null;
+    if (existing && (existing.owner !== SYSTEM_PROGRAM_ADDRESS || existing.data.length)) return contestUnavailable("The marketplace record is not readable. Refresh the quote.");
+    const rent = await chain.getMinimumBalanceForRentExemption(space);
+    return rent > balance(key) ? rent - balance(key) : 0n;
+  };
   const bytes = (key: Address) => {
     const item = byKey.get(key);
     if (item?.owner !== program) return contestUnavailable("The contest record changed. Refresh the quote.");
@@ -108,7 +111,8 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
   const remaining = escrow ? escrow.amount - escrow.distributed : 0n;
   const bonds = await Promise.all([findCreatorCompletionBondPda({ task, creator: creator.address }),
     findWorkerCompletionBondPda({ task, workerAuthority: selected?.workerAuthority ?? claims[0]?.workerAuthority ?? creator.address })]);
-  if (bonds.some(([key]) => balance(key) !== 0n)) return contestUnavailable("This contest has an additional bond and needs a different quote.");
+  // Only the program's own record is a bond. Anybody can send money to the address of one, and the program ignores that.
+  if (bonds.some(([key]) => byKey.get(key)?.owner === program)) return contestUnavailable("This contest has an additional bond and needs a different quote.");
   const [creatorStats] = await findCreatorStatsPda({ authority: creator.address });
   if (input.action === "cleanup") {
     if (!terminal || account?.currentWorkers) return contestUnavailable("Recover the outstanding claims first.");
@@ -123,8 +127,9 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
       gross = remaining;
       transfer("Prize refund", creator.address, gross);
       transfer("Prize account rent", creator.address, balance(escrowKey) - gross);
-      if (needsRecord(creatorStats)) {
-        recordCost = await chain.getMinimumBalanceForRentExemption(getCreatorStatsSize());
+      const rent = await recordRent(creatorStats, getCreatorStatsSize());
+      if (rent !== null) {
+        recordCost = rent;
         transfer("Creator record rent", creatorStats, recordCost);
       }
     } else if (!terminal || !selected) return contestUnavailable("This claim is not ready to recover.");
@@ -161,8 +166,8 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     if (input.action === "reject") {
       const [stats] = await findAgentStatsPda({ creatorAgent: selected.workerAgent });
       for (const [key, space] of [[creatorStats, getCreatorStatsSize()], [stats, getAgentStatsSize()]] as const) {
-        if (!needsRecord(key)) continue;
-        const rent = await chain.getMinimumBalanceForRentExemption(space);
+        const rent = await recordRent(key, space);
+        if (rent === null) continue;
         recordCost += rent;
         transfer("Marketplace record rent", key, rent);
       }
