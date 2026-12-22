@@ -178,6 +178,13 @@ test("every install root pins the enforced Node and npm toolchain", async (t) =>
       },
       error: /duplicate \.npmrc key strict-allow-scripts/,
     },
+    {
+      name: "additional npm configuration",
+      mutate(project) {
+        project.npmrc += "offline=true\n";
+      },
+      error: /\.npmrc has an unreviewed key offline/,
+    },
   ];
 
   for (const scenario of cases) {

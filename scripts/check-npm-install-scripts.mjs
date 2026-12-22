@@ -93,6 +93,11 @@ function validateToolchain(lockfile, manifest, npmrc) {
       fail(`${lockfile}: .npmrc must set ${key}=${value}`);
     }
   }
+  for (const key of config.keys()) {
+    if (!Object.hasOwn(REQUIRED_NPM_CONFIG, key)) {
+      fail(`${lockfile}: .npmrc has an unreviewed key ${key}`);
+    }
+  }
 }
 
 function validateRegistryPackage(lockfile, path, record) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { auditArguments } from "./audit-all-npm-locks.mjs";
 
 // tests-integration is deliberately outside the npm workspace, but its locked
 // Anchor/web3 tree is also loaded by production deployment and fee rails. Keep
@@ -10,14 +11,7 @@ import { spawnSync } from "node:child_process";
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const result = spawnSync(
   npm,
-  [
-    "audit",
-    "--prefix",
-    "tests-integration",
-    "--omit=dev",
-    "--audit-level=low",
-    "--json",
-  ],
+  [...auditArguments("tests-integration", true), "--audit-level=low"],
   { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
 );
 

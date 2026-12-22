@@ -159,10 +159,25 @@ export function evaluateAudit({
   return { counts, reviewedAdvisories: [...used] };
 }
 
+// Command-line options win over every .npmrc and environment setting, so the
+// audit always asks the registry and always covers the whole group.
+export function auditArguments(root, runtime) {
+  return [
+    "audit",
+    "--prefix",
+    root,
+    "--json",
+    "--offline=false",
+    "--include=optional",
+    "--include=peer",
+    runtime ? "--omit=dev" : "--include=dev",
+  ];
+}
+
 function audit(root, runtime) {
   const result = spawnSync(
     process.platform === "win32" ? "npm.cmd" : "npm",
-    ["audit", "--prefix", root, "--json", ...(runtime ? ["--omit=dev"] : [])],
+    auditArguments(root, runtime),
     { cwd: ROOT, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
   );
   if (result.error || ![0, 1].includes(result.status))

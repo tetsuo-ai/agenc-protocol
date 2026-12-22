@@ -9,10 +9,13 @@ import {
   writeFileSync,
   existsSync,
 } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import {
+  auditArguments,
   evaluateAudit,
   LOCK_ROOTS,
   validateReviews,
@@ -284,4 +287,222 @@ test("an actual zero-finding report passes both modes without a review", () => {
       x.report.metadata.vulnerabilities[key] = 0;
     assert.equal(evaluateAudit(x).counts.total, 0);
   }
+});
+
+// A registry on this computer that knows one advisory for "example-library" and
+// one for "example-dev-tool", and an install root whose lock holds both.
+async function localAudit(t, root) {
+  const known = ["example-library", "example-dev-tool"];
+  const server = createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const reply = (body) => {
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify(body));
+      };
+      if (request.url === "/-/npm/v1/security/advisories/bulk") {
+        const raw = Buffer.concat(chunks);
+        const asked = JSON.parse(
+          request.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw,
+        );
+        reply(
+          Object.fromEntries(
+            known
+              .filter((name) => asked[name])
+              .map((name, index) => [
+                name,
+                [
+                  {
+                    id: index + 1,
+                    url: "https://github.com/advisories/GHSA-aaaa-bbbb-cccc",
+                    title: "A made-up advisory",
+                    severity: "high",
+                    vulnerable_versions: "<2.0.0",
+                  },
+                ],
+              ]),
+          ),
+        );
+        return;
+      }
+      const name = request.url.slice(1);
+      reply({
+        name,
+        "dist-tags": { latest: "1.2.3" },
+        versions: {
+          "1.2.3": {
+            name,
+            version: "1.2.3",
+            dist: { tarball: `https://registry.npmjs.org/${name}/-/x.tgz` },
+          },
+        },
+      });
+    });
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  t.after(() => server.close());
+
+  const manifest = {
+    name: "local-audit",
+    version: "1.0.0",
+    dependencies: { "example-library": "^1.2.3" },
+    devDependencies: { "example-dev-tool": "^1.2.3" },
+  };
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify(manifest));
+  writeFileSync(
+    join(root, "package-lock.json"),
+    JSON.stringify({
+      name: manifest.name,
+      version: manifest.version,
+      lockfileVersion: 3,
+      packages: {
+        "": manifest,
+        "node_modules/example-library": { version: "1.2.3" },
+        "node_modules/example-dev-tool": { version: "1.2.3", dev: true },
+      },
+    }),
+  );
+  return (file, args, settings = {}) =>
+    new Promise((done) => {
+      const env = {
+        ...process.env,
+        npm_config_registry: `http://127.0.0.1:${server.address().port}/`,
+        npm_config_cache: join(root, ".cache"),
+        npm_config_userconfig: join(root, "no-user-config"),
+        ...settings,
+      };
+      execFile(
+        file,
+        args,
+        { cwd: dirname(root), env, timeout: 60_000 },
+        (error, stdout, stderr) =>
+          done({ status: error ? (error.code ?? 1) : 0, stdout, stderr }),
+      );
+    });
+}
+
+for (const [label, settings] of [
+  ["no npm settings", {}],
+  ["offline", { npm_config_offline: "true" }],
+  ["omit dev", { npm_config_omit: "dev" }],
+  ["a production environment", { NODE_ENV: "production" }],
+]) {
+  test(`the npm audit covers its whole group with ${label}`, async (t) => {
+    const parent = mkdtempSync(join(tmpdir(), "agenc-audit-settings-"));
+    t.after(() => rmSync(parent, { recursive: true, force: true }));
+    const run = await localAudit(t, join(parent, "fixture"));
+    for (const [runtime, expected] of [
+      [false, ["example-dev-tool", "example-library"]],
+      [true, ["example-library"]],
+    ]) {
+      const result = await run(
+        "npm",
+        auditArguments("fixture", runtime),
+        settings,
+      );
+      assert.equal(result.status, 1, result.stderr);
+      const report = JSON.parse(result.stdout);
+      assert.deepEqual(Object.keys(report.vulnerabilities).sort(), expected);
+    }
+  });
+}
+
+test("the deployment audit reads the registry when npm is set to offline", async (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "agenc-deployment-audit-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  mkdirSync(join(parent, "scripts"));
+  for (const file of [
+    "audit-tests-integration.mjs",
+    "audit-all-npm-locks.mjs",
+    "check-npm-licenses.mjs",
+  ])
+    copyFileSync(new URL(file, import.meta.url), join(parent, "scripts", file));
+  const run = await localAudit(t, join(parent, "tests-integration"));
+  const web3 = join(parent, "tests-integration/node_modules/@solana/web3.js");
+  mkdirSync(web3, { recursive: true });
+  writeFileSync(
+    join(web3, "index.js"),
+    "module.exports = { PublicKey: class {} };",
+  );
+  const result = await run(
+    process.execPath,
+    [join(parent, "scripts/audit-tests-integration.mjs")],
+    { npm_config_offline: "true" },
+  );
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /dependency audit found vulnerabilities/);
+  assert.match(result.stderr, /example-library: high/);
+});
+
+test("the all-lock audit starts npm with these arguments for every root", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agenc-audit-arguments-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const file of [
+    "scripts/audit-all-npm-locks.mjs",
+    "scripts/check-npm-licenses.mjs",
+    "supply-chain/npm-license-policy.json",
+  ]) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    copyFileSync(new URL(`../${file}`, import.meta.url), join(root, file));
+  }
+  writeFileSync(
+    join(root, "supply-chain/npm-advisory-reviews.json"),
+    JSON.stringify({ schemaVersion: 1, reviews: [] }),
+  );
+  for (const lockRoot of LOCK_ROOTS) {
+    mkdirSync(join(root, lockRoot), { recursive: true });
+    writeFileSync(
+      join(root, lockRoot, "package-lock.json"),
+      JSON.stringify({ lockfileVersion: 3, packages: {} }),
+    );
+  }
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const calls = join(root, "calls.jsonl");
+  const empty = {
+    auditReportVersion: 2,
+    vulnerabilities: {},
+    metadata: {
+      vulnerabilities: {
+        info: 0,
+        low: 0,
+        moderate: 0,
+        high: 0,
+        critical: 0,
+        total: 0,
+      },
+    },
+  };
+  writeFileSync(
+    join(bin, "npm"),
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "--version") console.log("11.18.0");
+else {
+  require("node:fs").appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+  console.log(${JSON.stringify(JSON.stringify(empty))});
+}
+`,
+    { mode: 0o700 },
+  );
+  const result = spawnSync(
+    process.execPath,
+    [join(root, "scripts/audit-all-npm-locks.mjs")],
+    {
+      cwd: root,
+      env: { ...process.env, PATH: bin },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)),
+    LOCK_ROOTS.flatMap((lockRoot) => [
+      auditArguments(lockRoot, false),
+      auditArguments(lockRoot, true),
+    ]),
+  );
 });
