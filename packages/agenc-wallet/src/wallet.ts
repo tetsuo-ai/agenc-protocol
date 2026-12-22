@@ -25,7 +25,7 @@ import { JobExchangeSession } from "./job-exchange-session.js";
 import { ExchangeRelay } from "./exchange-relay.js";
 import { approvedRecipient } from "./private-inputs.js";
 import { walletRoomWork } from "./room-work.js";
-import { ExchangeJournal, JobExchange, approvedOutputs, approvedRequirement, confirmedParties, stagePrivateInputs, privateRequirementFromSpec, privateOutputPointer, openBuyerOutput, openLegacyBuyerOutput, digest, type Parties, type PrivateBundle } from "./private-inputs.js";
+import { ExchangeJournal, JobExchange, approvedOutputs, approvedPrivateInputs, approvedRequirement, confirmedParties, stagePrivateInputs, privateRequirementFromSpec, privateOutputPointer, openBuyerOutput, openLegacyBuyerOutput, digest, type Parties, type PrivateBundle } from "./private-inputs.js";
 import type { DeliveryBinding, DeliveryChunkAck, OutputAgreement, PrivateInputPart } from "./client/job-exchange.js";
 import { DEFAULT_OUTPUT_AGREEMENT, OutputAgreementError, checkOutputAgreement, outputAgreementCriterion, outputAgreementFromSpec, requiredDeliveryFiles } from "./client/job-exchange.js";
 import { startProviderHeartbeat, type ServingListing } from "./client/provider-heartbeat.js";
@@ -6137,7 +6137,7 @@ export class AgencWallet {
       if (background) this.#requiredFileWarning(job, null, null);
       return;
     }
-    const privateInputs = privateRequirementFromSpec(job.jobSpec);
+    const privateInputs = approvedPrivateInputs(job);
     const publicFiles = !privateInputs ? requiredDeliveryFiles(publishedOutputs(job.jobSpec)) : undefined;
     if (!privateInputs && !publicFiles) return;
     const task = job.task as Address;
@@ -6376,7 +6376,7 @@ export class AgencWallet {
     const submission = seen?.submission;
     const probe = this.#services.probeDelivery;
     if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
-        submission?.status !== SubmissionStatus.Submitted || (!probe && !finalFile) || privateRequirementFromSpec(job.jobSpec) ||
+        submission?.status !== SubmissionStatus.Submitted || (!probe && !finalFile) || approvedPrivateInputs(job) ||
         job.deliveryPointer?.hash !== submission.proofHashHex) return "kept";
     // A readable note is not a readable file. Never reuse an earlier text-only watch or a prior claim's checks.
     const key = deliveryReviewKey(submission.proofHashHex, submission.submissionCount,
@@ -6585,7 +6585,7 @@ export class AgencWallet {
     clock?: () => Promise<TrackingClock>, turnDownDeferred = false) {
     const submission = seen?.submission;
     if (!provider || job.role !== "buying" || job.terms?.contest || seen?.status !== "pending_validation" ||
-        submission?.status !== SubmissionStatus.Submitted || job.result !== null || privateRequirementFromSpec(job.jobSpec)) return false;
+        submission?.status !== SubmissionStatus.Submitted || job.result !== null || approvedPrivateInputs(job)) return false;
     const miss = job.deliveryMiss;
     if (miss?.hash !== submission.proofHashHex || job.deliveryPointer?.hash !== miss.hash ||
         miss.why !== "unpublished" || this.#verifiedFiles(job) || job.deliveryRead?.everReadable ||
@@ -6715,7 +6715,7 @@ export class AgencWallet {
     if (this.#fileChecks.has(job.id)) return true;
     if (job.chainStatus !== "pending_validation" || (job.requiredFileVerdict && !this.#asksForFileNow(job))) return false;
     // Inspection failed before the submission could be read. Never queue a file check for an open post.
-    try { return !!(privateRequirementFromSpec(job.jobSpec) || requiredDeliveryFiles(publishedOutputs(job.jobSpec))); }
+    try { return !!(approvedPrivateInputs(job) || requiredDeliveryFiles(publishedOutputs(job.jobSpec))); }
     catch { return false; }
   }
 
@@ -7192,7 +7192,7 @@ export class AgencWallet {
     const result = await this.#loadResult(pointer.hash, Buffer.from(pointer.dataBase64, "base64"), false,
       (why, issue) => { miss = why; workerIssue = issue; },
       requiredDeliveryFiles(publishedOutputs(job.jobSpec)));
-    if (privateRequirementFromSpec(job.jobSpec) && result && (!/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(result.text ?? "") || createHash("sha256").update(result.text ?? "").digest("hex") !== pointer.hash)) {
+    if (approvedPrivateInputs(job) && result && (!/^agenc\.private-output\.v[12]:[0-9a-f]{64}$/.test(result.text ?? "") || createHash("sha256").update(result.text ?? "").digest("hex") !== pointer.hash)) {
       this.#noteLook(key, null, "mismatch");
       this.#patchJob(job.id, entry => {
         if (entry.deliveryPointer?.hash === pointer.hash && entry.deliveryPointer.dataBase64 === pointer.dataBase64) entry.result = null;
@@ -7203,7 +7203,7 @@ export class AgencWallet {
     if (cached && !result) return; // Keep the earlier copy available offline.
     // Why this delivery could not be read, kept with it so the buyer is told (0.1.23: an outside worker's delivery
     // showed nothing but its fingerprint). A private delivery is read through its exchange, never from here.
-    const unread = result === null && miss !== undefined && !privateRequirementFromSpec(job.jobSpec) ? { hash: pointer.hash, why: miss, ...(workerIssue && { workerIssue }) } : undefined;
+    const unread = result === null && miss !== undefined && !approvedPrivateInputs(job) ? { hash: pointer.hash, why: miss, ...(workerIssue && { workerIssue }) } : undefined;
     if (result !== null || job.result !== null || job.deliveryMiss?.hash !== unread?.hash || job.deliveryMiss?.why !== unread?.why ||
         job.deliveryMiss?.workerIssue !== unread?.workerIssue) {
       this.#patchJob(job.id, (entry) => {
@@ -7986,7 +7986,7 @@ export class AgencWallet {
     const signer = await this.#vault.signer(job.payer === "main" ? MAIN_KEY : this.#agentRecord(job.agentId).keyId);
     const journal = await ExchangeJournal.open(this.#config.dataDir, signer);
     const current = await currentSubmission(this.#chain, job.task as Address, this.#knownProvider(job), signer.address);
-    const privateInputs = privateRequirementFromSpec(job.jobSpec);
+    const privateInputs = approvedPrivateInputs(job);
     const terms = privateInputs ? approvedOutputs(await this.#stagingJournal(), privateInputs) : publishedOutputs(job.jobSpec);
     const bundle = privateInputs ? await this.#buyerOutput(job, current.binding.deliveryHash, journal, signer, relay, current.binding) : undefined;
     // A legacy job without an agreement stays readable; only payment needs one.
@@ -8093,7 +8093,7 @@ export class AgencWallet {
 
   async collectJobOutput(jobId: string, relay: ExchangeRelay, agentId?: string) {
     const job = this.#ownedJob(jobId, agentId);
-    if ((agentId !== undefined && job.payer !== "agent") || !privateRequirementFromSpec(job.jobSpec)) {
+    if ((agentId !== undefined && job.payer !== "agent") || !approvedPrivateInputs(job)) {
       throw new WalletError("NOT_ALLOWED", "This caller has no private delivery to collect.");
     }
     return this.jobDelivery(jobId, agentId === undefined, agentId, undefined, relay);
@@ -8113,17 +8113,17 @@ export class AgencWallet {
       }
       return result;
     }
-    if (job.role === "buying" && !isOwner && job.payer !== "agent" && privateRequirementFromSpec(job.jobSpec)) {
+    if (job.role === "buying" && !isOwner && job.payer !== "agent" && approvedPrivateInputs(job)) {
       throw new WalletError("NOT_ALLOWED", "Only the buyer can collect the delivery.");
     }
     if (job.role === "buying" && job.outcome === "paid" && !job.finalDeliveryChecked) {
       throw new WalletError("NOT_FOUND", "The paid delivery has not been authenticated yet.");
     }
-    if (job.role === "buying" && privateRequirementFromSpec(job.jobSpec) && job.outcome !== "paid") {
+    if (job.role === "buying" && approvedPrivateInputs(job) && job.outcome !== "paid") {
       const { evidence } = await this.#deliveryEvidence(jobId, isOwner ? undefined : agentId, relay);
       return { text: evidence.text, textTruncated: false, files: evidence.files, uri: null, hash: evidence.binding.deliveryHash, verified: true };
     }
-    if (job.role === "buying" && privateRequirementFromSpec(job.jobSpec) && job.outcome === "paid") {
+    if (job.role === "buying" && approvedPrivateInputs(job) && job.outcome === "paid") {
       const bundle = await this.#settledPrivateOutput(job, relay);
       return { text: bundle.text, textTruncated: false, files: bundle.files.map(f => ({ name: f.name, bytes: f.bytes, sha256: f.sha256,
         type: deliveryFileType(f.name) ?? "application/octet-stream" })), uri: null, hash: job.deliveryPointer!.hash, verified: true };
@@ -8159,14 +8159,14 @@ export class AgencWallet {
   async jobFile(jobId: string, sha256: string, agentId?: string): Promise<DeliveryFile & { base64: string }> {
     const job = await this.getJob(jobId, agentId === undefined, agentId);
     const record = this.#store.state.jobs[jobId];
-    if (record && privateRequirementFromSpec(record.jobSpec) && record.outcome === "paid") {
+    if (record && approvedPrivateInputs(record) && record.outcome === "paid") {
       if (agentId !== undefined && record.payer !== "agent") throw new WalletError("NOT_ALLOWED", "Only the buyer can collect the delivery.");
       const bundle = await this.#settledPrivateOutput(record);
       const file = bundle.files.find(f => f.sha256 === sha256);
       if (!file || deliveryFileProblem(file.name, Buffer.from(file.base64, "base64"))) throw new WalletError("NOT_FOUND", "That file is not part of this delivery.");
       return { ...file, type: deliveryFileType(file.name)! };
     }
-    if ((agentId !== undefined && record?.outcome !== "paid" && job.role === "buying") || (record && privateRequirementFromSpec(record.jobSpec))) {
+    if ((agentId !== undefined && record?.outcome !== "paid" && job.role === "buying") || (record && approvedPrivateInputs(record))) {
       const { evidence } = await this.#deliveryEvidence(jobId, agentId);
       const file = evidence.files.find(f => f.sha256 === sha256);
       if (!file) throw new WalletError("NOT_FOUND", "That file is not part of this delivery.");
@@ -8323,7 +8323,7 @@ export class AgencWallet {
         const display = files?.display;
         if (!display || !quote.claimGeneration) throw new WalletError("NOT_AVAILABLE", "Reopen the job to verify the delivery before paying.");
         const [claim] = await findClaimPda({ task: job.task as Address, bidder: provider });
-        if (display.text && !files.textAsFile && !privateRequirementFromSpec(job.jobSpec) && isDrawing(display.text)) display.text = null;
+        if (display.text && !files.textAsFile && !approvedPrivateInputs(job) && isDrawing(display.text)) display.text = null;
         requireShownDelivery(display, { jobId, claim, generation: quote.claimGeneration,
           round: quote.submissionCount, hash: quote.deliveryHash }, shown);
       }
@@ -8440,7 +8440,7 @@ export class AgencWallet {
   async #missingReviewFiles(job: JobRecord, provider: Address, quote: ReviewQuote, agentId?: string,
     mode: "review" | "payment" | "change" = "review"): Promise<RequiredFileCheck | undefined> {
     const payment = mode === "payment";
-    const privateInputs = privateRequirementFromSpec(job.jobSpec);
+    const privateInputs = approvedPrivateInputs(job);
     if (privateInputs && agentId !== undefined && job.payer !== "agent") return;
     const agreement = await this.#reviewOutputAgreement(job, privateInputs);
     const required = requiredDeliveryFiles(agreement);
@@ -8496,7 +8496,7 @@ export class AgencWallet {
       if (files?.textAsFile) quote.textAsFile = true;
       // The first status read can precede the background check that records the warning.
       if (files?.missing.length && !job.requiredFileWarning && quote.actions.includes("change") &&
-          !privateRequirementFromSpec(job.jobSpec) && this.#services.postChangeRequest) {
+          !approvedPrivateInputs(job) && this.#services.postChangeRequest) {
         const now = this.#chainNowMs();
         if (quote.reviewEndsAt - now > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000)
           quote.fileChangeAt = files.textAsFile

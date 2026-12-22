@@ -289,6 +289,10 @@ export function privateRequirementFromSpec(spec: Record<string, unknown>): Priva
   return explicit ?? selected;
 }
 
+/** The private files a buyer approved for its own order: the check its quote carried. What was published never adds any. */
+export function approvedPrivateInputs(job: { acceptance: readonly string[] }): PrivateRequirement | undefined {
+  return privateRequirementFromSpec({ acceptance: job.acceptance });
+}
 
 export function approvedOutputs(journal: ExchangeJournal, requirement: PrivateRequirement) {
   const staged = journal.read<Staged>("stage/" + requirement.commitment);

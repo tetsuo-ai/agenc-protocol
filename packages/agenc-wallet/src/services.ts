@@ -20,6 +20,7 @@ import type { DetailsCache } from "./listing-details.js";
 import { hostedDiscovery } from "./hosted-discovery.js";
 import { requestJson, record, safeAddress, tidyText } from "./hosted-http.js";
 import { isJobSpecText } from "./job-spec-text.js";
+import { approvedPrivateInputs } from "./private-inputs.js";
 import type { ServiceState } from "./client/discovery.js";
 export { tidyText } from "./hosted-http.js";
 
@@ -870,7 +871,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         spec.shortDescription !== request.slice(0, JOB_SUMMARY_MAX) ||
         spec.fullDescription !== (needsDetails ? request : null) ||
         JSON.stringify(brief.acceptance) !== JSON.stringify(input.acceptance) ||
-        JSON.stringify(spec.deliverables) !== JSON.stringify(deliverables)
+        JSON.stringify(spec.deliverables) !== JSON.stringify(deliverables) ||
+        asksForMore(spec, { ...input, deliverables })
       ) {
         throw new WalletError("NOT_AVAILABLE", BRIEF_DIFFERS);
       }
@@ -1058,6 +1060,34 @@ const JOB_SUMMARY_MAX = 240;
 export { normalizeJobSpecText } from "./job-spec-text.js";
 
 const BRIEF_DIFFERS = "The published brief differs from the quote. Request a new quote.";
+
+const filled = (value: unknown): boolean =>
+  value != null && value !== "" && (typeof value !== "object" || Object.keys(value).length > 0);
+
+/**
+ * Whether a published brief asks for more than the quote did. Only the person who orders can fill these fields, and the
+ * worker or this wallet acts on them: private files, other files and limits for the work, a service of its own, and the
+ * copies of the request, the checks and the deliverable that stand beside the originals. Every other field is a note of
+ * the marketplace: it is left alone, so a note this version does not know stops no order.
+ */
+function asksForMore(
+  spec: Record<string, unknown>,
+  quote: Pick<PublishJobInput, "request" | "acceptance" | "listing"> & { deliverables: readonly string[] },
+): boolean {
+  const plan = record(spec.execution);
+  const files = approvedPrivateInputs(quote);
+  // The kit keeps each copy as an entry with its text under `description`.
+  const differs = (copies: unknown, originals: readonly string[]): boolean => filled(copies) && (!Array.isArray(copies) ||
+    copies.some((copy) => !originals.includes((typeof copy === "string" ? copy : record(copy)?.description) as string)));
+  return (
+    (spec.privateInputs !== undefined && (files === undefined || record(spec.privateInputs)?.commitment !== files.commitment)) ||
+    (filled(spec.summary) && spec.summary !== quote.request && spec.summary !== quote.request.slice(0, JOB_SUMMARY_MAX)) ||
+    (filled(spec.sourceListing) && spec.sourceListing !== quote.listing) ||
+    [spec.attachments, spec.constraints, spec.custom, plan?.inputs].some(filled) ||
+    differs(plan?.acceptanceCriteria, quote.acceptance) ||
+    differs(plan?.outputs, quote.deliverables)
+  );
+}
 
 /**
  * Whether every field of a brief is already in the form the marketplace kit

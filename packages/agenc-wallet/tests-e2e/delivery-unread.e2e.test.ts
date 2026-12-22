@@ -8,7 +8,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { afterEach, expect, it } from "vitest";
 import type { Address } from "@solana/kit";
-import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from "@tetsuo-ai/marketplace-sdk";
+import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { connectWallet, type WalletClient } from "../src/client/socket-client.js";
 import { runMarketTool } from "../src/client/tools.js";
 import { DELIVERY_UNREAD_WORDS } from "../src/client/types.js";
@@ -218,6 +218,31 @@ it.each(["unpublished", "readable", "unreachable"] as const)("asks for changes b
   expect((await wallet.getJob(delivered.id, true)).status).toBe("changes_requested");
   expect(await balances()).toEqual([before[0]! - sandbox.chain.transferFeeLamports, before[1]]);
   expect((await wallet.listActivity()).filter(item => item.text === UNREAD_NOTICE)).toHaveLength(1);
+}, 90_000);
+
+// Only the checks of the quote say that an order has private files. A published text that names some changes nothing: the
+// delivery is read, and one nobody can read is sent back, as for any public order.
+it.each([false, true])("handles a public order as one when its published text names private files (delivery published: %s)", async published => {
+  w = await startWorld({ services: base => ({ ...base, async publishJobSpec(input) {
+    const { spec } = await base.publishJobSpec(input);
+    const named = { ...spec, privateInputs: { version: 1, required: true, commitment: "ab".repeat(32) } };
+    const hashHex = (await values.canonicalJobSpecHash(named)).hex;
+    // The practice store keeps any text under its fingerprint.
+    return { spec: named, hashHex, uri: (await base.publishListing({ spec: named, specHashHex: hashHex, signer: input.signer }))! };
+  } }) });
+  const { wallet, sandbox } = w;
+  const { delivered } = await fingerprintOnly(w, 3 * 3600, published);
+  if (published) {
+    expect(delivered.result).toMatchObject({ verified: true, text: expect.stringContaining("The moon leans close") });
+    expect((await wallet.jobDelivery(delivered.id, true)).text).toContain("The moon leans close");
+    expect((await wallet.reviewRecord(delivered.id)).quote).toMatchObject({ canPay: true });
+    return;
+  }
+  expect(delivered.deliveryUnread).toBe("unpublished");
+  sandbox.advanceClock(delivered.autoApproveAt! / 1000 - await sandbox.chain.clusterTime() - (2 * 3600 - 60));
+  await wallet.tick();
+  await wallet.tick();
+  expect(await wallet.getJob(delivered.id, true)).toMatchObject({ status: "changes_requested", requiredFileNotice: UNREAD_NOTICE });
 }, 90_000);
 
 // A review time shorter than the margin: a delivery recorded a moment ago may still be on its way, so it is sent back

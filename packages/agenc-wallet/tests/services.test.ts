@@ -818,11 +818,43 @@ describe("publishing", () => {
       { deliverables: [(original.spec.deliverables as string[])[0]!.replace("41", "42")] },
       // Text that folds to the quote's is still not the quote's (0.1.22 review: the folded compare took any of it).
       { title: "Hire: Ｐroofread" }, { shortDescription: "Read my draft．" }, { acceptanceCriteria: ["Mark every typo．"] },
+      // Private files, other files and limits, a service of its own: the quote named none.
+      { privateInputs: { version: 1, required: true, commitment: "ab".repeat(32) } }, { privateInputs: null },
+      { attachments: [{ uri: "https://files.example/notes.txt" }] }, { constraints: { note: "Mark every name too." } },
+      { custom: { listingMetadata: { fulfilment: { servicePin: {} } } } }, { sourceListing: PROVIDER },
+      // The copies beside the originals say what the originals say.
+      { summary: "Read my letter." },
+      { execution: { acceptanceCriteria: [{ description: "Mark every typo." }, { description: "Mark every name too." }] } },
+      { execution: { acceptanceCriteria: ["Mark every name too."] } }, { execution: { acceptanceCriteria: "Mark every name too." } },
+      { execution: { outputs: [{ description: "Another deliverable." }] } }, { execution: { inputs: [{ uri: "https://files.example/notes.txt" }] } },
     ]) {
       const payload = { ...original.spec, ...change };
       const payloadSha256 = (await jobSpecHash(payload)).hex;
       const publisher = host(() => json({ uri: original.uri, payload, payloadSha256 }));
       await expect(publisher.publishJobSpec(job)).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+    }
+  });
+
+  it("takes the marketplace's own notes in a brief, and the copies it keeps of the approved text", async () => {
+    const commitment = "ab".repeat(32);
+    const job = {
+      title: "Proofread", request: "Read my draft.", acceptance: ["Mark every typo.", `Private input handoff v1: ${commitment}`],
+      terms: { deadline: 1_800_000_000, reviewWindowSecs: 41, eligibility: null, listingDurationSecs: 3600 },
+      listing: LISTING as Address, signer: await generateKeyPairSigner(),
+    };
+    const host = (route: Route) =>
+      createHostedServices({ fetchImpl: fakeFetch({ "POST https://agenc.ag/api/jobspecs": route }).fetch });
+    const { spec, uri } = await host(specStore()).publishJobSpec(job);
+    const plan = coffeeBrief.payload.execution;
+    const copies = job.acceptance.map((description, i) => ({ ...plan.acceptanceCriteria[0]!, id: `criterion.${i + 1}`, description }));
+    for (const change of [
+      { context: { source: "agenc.ag", version: 7 } }, { note: "Posted through the marketplace." }, { summary: job.request }, { sourceListing: LISTING },
+      { privateInputs: { version: 1, required: true, commitment } }, { execution: null }, { execution: { ...plan, acceptanceCriteria: [], outputs: [], note: "Kept." } },
+      { execution: { ...plan, acceptanceCriteria: copies, outputs: [{ ...plan.outputs[0]!, description: (spec.deliverables as string[])[0]! }] } },
+    ]) {
+      const payload = { ...spec, ...change };
+      const payloadSha256 = (await jobSpecHash(payload)).hex;
+      expect((await host(() => json({ uri, payload, payloadSha256 })).publishJobSpec(job)).spec).toEqual(payload);
     }
   });
 
