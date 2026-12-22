@@ -1006,9 +1006,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (!(raw instanceof Uint8Array)) {
           throw new Error("delivery upload expects raw bytes");
         }
-        if (raw.length > MAX_RESULT_BYTES) {
-          throw new Error("delivery is larger than the store accepts");
-        }
+        // Said as the store would: these bytes are refused, whenever they are sent.
+        if (raw.length > MAX_RESULT_BYTES) return new Response(null, { status: 413, statusText: "delivery is larger than the store accepts" });
         const digest = sha256Hex(raw);
         const ts = now();
         const message = new TextEncoder().encode(

@@ -49,7 +49,14 @@ export function resultDataFromHashHex(hashHex: string): Uint8Array {
 /** Thrown when the result uploader rejects or answers with a bad shape. */
 export class ResultUploadError extends Error {
   override name = "ResultUploadError";
+  /** `final`: the uploader refused these very bytes, so sending them again cannot help. */
+  constructor(message: string, readonly final = false) {
+    super(message);
+  }
 }
+
+/** Answers about the bytes themselves: malformed, too large, or of a kind the uploader does not take. */
+const FINAL_REFUSALS: ReadonlySet<number> = new Set([400, 413, 415, 422]);
 
 export const DEFAULT_MAX_RESULT_UPLOAD_RESPONSE_BYTES = 64 * 1024;
 export const MAX_RESULT_URI_BYTES = 256;
@@ -212,6 +219,7 @@ export async function uploadResult(options: {
   if (!response.ok) {
     throw new ResultUploadError(
       `result uploader answered ${response.status} ${response.statusText}`,
+      FINAL_REFUSALS.has(response.status),
     );
   }
   const contentType = response.headers.get("content-type") ?? "";

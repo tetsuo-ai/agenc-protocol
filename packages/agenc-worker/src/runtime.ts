@@ -96,6 +96,7 @@ import {
 import {
   resultDataFromHashHex,
   resultPlaceholderUri,
+  ResultUploadError,
   sha256Hex,
   uploadResult,
 } from "./result.js";
@@ -1386,7 +1387,9 @@ export function giveUpJob(
  * Count one failed attempt at the in-flight job. Below the cap the next
  * attempt waits (longer each time); at the cap the job is given up. A failed
  * upload of finished work is never given up for: sending it again costs
- * nothing, so it only waits, until the time to deliver runs out.
+ * nothing, so it only waits, until the time to deliver runs out. Bytes the
+ * uploader refuses for good are the exception: they are no work anybody can
+ * be paid for, and the claim is given back while that is free.
  */
 function noteJobFailure(
   ctx: WorkerContext,
@@ -2121,8 +2124,9 @@ async function continueExecutedResult(
     } catch (error) {
       const reason = formatDiagnosticError(error);
       ctx.log({ event: "task.upload-failed", task, reason });
-      noteJobFailure(ctx, task, `upload failed: ${reason}`, {
-        finishedWork: true,
+      const refused = error instanceof ResultUploadError && error.final;
+      noteJobFailure(ctx, task, refused ? `the delivery cannot be sent as it is: ${reason}` : `upload failed: ${reason}`, {
+        finishedWork: !refused,
       });
       return { status: "execution-failed", task, reason };
     }

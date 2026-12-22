@@ -302,6 +302,39 @@ describe("a job whose work keeps failing", () => {
     expect(again).toMatchObject({ status: "skipped", reason: "already-given-up" });
   });
 
+  it.each([400, 413, 415, 422])("is given up after three tries when its result is refused for good (%i), with the work run once", async status => {
+    const { stateDir, ctx, waitOut } = await heldJob();
+    const runs = path.join(stateDir, "runs");
+    ctx.config.executor = [process.execPath, "-e", `require("node:fs").appendFileSync(${JSON.stringify(runs)}, "x"); process.stdout.write("An answer nobody takes.")`, "{prompt}"];
+    ctx.config.resultUploader = "https://store.example/upload";
+    const upload = vi.fn(async () => new Response(null, { status }));
+    ctx.uploadFetch = upload as unknown as typeof fetch;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+      expect(upload).toHaveBeenCalledTimes(attempt);
+      if (attempt < 3) { expect(loadState(stateDir).openClaim).toMatchObject({ phase: "uploading", failures: attempt }); waitOut(); }
+    }
+    const state = loadState(stateDir);
+    expect(state.openClaim).toBeNull();
+    // Upkeep gives the claim back next, free of charge within its first hour.
+    expect(state.failedJobs).toEqual([expect.objectContaining({ task: TASK, cause: "attempts", attempts: 3, claimReleased: false,
+      reason: expect.stringContaining("the delivery cannot be sent as it is") })]);
+    expect(readFileSync(runs, "utf8")).toBe("x");
+  });
+
+  it.each([401, 408, 429, 500, 503])("keeps finished work for as long as the uploader only cannot take it now (%i)", async status => {
+    const { stateDir, ctx, waitOut } = await heldJob();
+    ctx.config.executor = [process.execPath, "-e", "process.stdout.write('Finished work.')", "{prompt}"];
+    ctx.config.resultUploader = "https://store.example/upload";
+    ctx.uploadFetch = (async () => new Response(null, { status })) as unknown as typeof fetch;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      await resumeOpenClaim(ctx, agent);
+      expect(loadState(stateDir).openClaim).toMatchObject({ phase: "uploading", failures: attempt });
+      waitOut();
+    }
+    expect(loadState(stateDir).failedJobs).toEqual([]);
+  });
+
   it("returns an expired chosen claim to its owner in the journal", async () => {
     const { stateDir, ctx, runs } = await heldJob({ task: taskData(TaskStatus.InProgress, { deadline: 1000n }) });
     const state = loadState(stateDir);

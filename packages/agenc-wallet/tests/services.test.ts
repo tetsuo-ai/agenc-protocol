@@ -1251,6 +1251,10 @@ describe("deliveries", () => {
     expect(await response.json()).toEqual({ uri: `agenc://result/sha256/${digest}` });
     expect(stored).toEqual(body);
     expect(createHostedServices({ fetchImpl: fetch }).resultUploader(signer)).toBeNull();
+    // One the store never takes is answered as the store would, unsent, so its worker knows that no later try helps.
+    stored = null;
+    const large = await uploader!.fetch(uploader!.url, { method: "POST", body: new Uint8Array(256 * 1024 + 1) });
+    expect({ status: large.status, stored }).toEqual({ status: 413, stored: null });
   });
 });
 
