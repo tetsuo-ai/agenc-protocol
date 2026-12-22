@@ -1,4 +1,4 @@
-import { BUYER_FILES_MISSING, MISSING_PULL_REQUEST, SELLER_SETUP_FAILURE } from "@tetsuo-ai/agenc-worker";
+import { BUYER_FILES_MISSING, ROOM_NOT_READY, MISSING_PULL_REQUEST, SELLER_SETUP_FAILURE } from "@tetsuo-ai/agenc-worker";
 import { expect, it } from "vitest";
 import { failureWords, SELLER_SETUP_WORDS } from "../src/earn.js";
 
@@ -11,7 +11,8 @@ it("says that a result without its pull request lacks the link, given back or ke
   expect(failureWords("executor exited with code 1")).toBe("the program that does the work kept failing");
 });
 
-it("says that the buyer's private files are missing when a claim was given back for them", () => {
-  expect(failureWords(`${BUYER_FILES_MISSING}, so the claim was given back within its first hour and the deposit came back`))
-    .toBe("the buyer did not send the private files it needs");
+it("says what a claim was given back for: the buyer's private files, or the job room", () => {
+  const back = ", so the claim was given back within its first hour and the deposit came back";
+  expect(failureWords(BUYER_FILES_MISSING + back)).toBe("the buyer did not send the private files it needs");
+  expect(failureWords(ROOM_NOT_READY + back)).toBe("its job room was not ready");
 });

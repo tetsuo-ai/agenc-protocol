@@ -630,6 +630,61 @@ describe("a job that waits for its buyer's private files", () => {
   });
 });
 
+describe("a job whose room is not ready any more after the claim", () => {
+  /** An automatic job claimed `minutes` ago, in a host that asks its room before every run. */
+  async function roomJob(minutes: number, check: () => Promise<void>) {
+    const held = await heldJob();
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const claimedAgo = (value: number) => held.accounts.set(claimPda, claimData(BigInt(1_800_000_000 - value * 60)));
+    claimedAgo(minutes);
+    const spend = mkdtempSync(path.join(tmpdir(), "agenc-worker-room-"));
+    enrollClaimBudget(spend, WALLET, claimPda);
+    pinClaim(path.join(spend, `${WALLET}-${claimPda}`), "core", 0);
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    Object.assign(held.ctx, { client: { send } as unknown as MarketplaceClient, modelSpendDir: spend, executorIdentity: () => "core", checkExecutionReady: check });
+    return { ...held, send, claimedAgo };
+  }
+
+  it("waits for the room while there is time, and gives the claim back before its free first hour ends", async () => {
+    const { ctx, stateDir, send, runs, claimedAgo, events } = await roomJob(1, async () => { throw new Error("The login has expired."); });
+    for (const minutes of [1, 30, 49]) {
+      claimedAgo(minutes);
+      expect(await resumeOpenClaim(ctx, agent)).toEqual({ status: "held", task: TASK });
+    }
+    expect(send).not.toHaveBeenCalled();
+    claimedAgo(52);
+    await resumeOpenClaim(ctx, agent);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(runs()).toBe(0);
+    expect(events).toContainEqual({ event: "claim.released", task: TASK, how: "released", signature: "release-sig", depositBack: true });
+    // Nothing ran, so this says nothing about the worker's other jobs.
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, consecutiveFailures: 0, failedJobs: [expect.objectContaining({ task: TASK, claimReleased: true,
+      reason: "the job room was not ready, so the claim was given back within its first hour and the deposit came back" })] });
+  });
+
+  it("does the job when the room is ready again in time", async () => {
+    let ready = false;
+    const { ctx, runs, send } = await roomJob(40, async () => { if (!ready) throw new Error("The login has expired."); });
+    await resumeOpenClaim(ctx, agent);
+    ready = true;
+    await resumeOpenClaim(ctx, agent);
+    expect(runs()).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("keeps the claim when the check was only cut short by a stop, and after the hour", async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const stopped = await roomJob(52, async () => stop.signal.throwIfAborted());
+    expect(await resumeOpenClaim(stopped.ctx, agent)).toEqual({ status: "held", task: TASK });
+    expect(stopped.send).not.toHaveBeenCalled();
+    const late = await roomJob(59, async () => { throw new Error("The login has expired."); });
+    expect(await resumeOpenClaim(late.ctx, agent)).toEqual({ status: "held", task: TASK });
+    expect(late.send).not.toHaveBeenCalled();
+    for (const { stateDir } of [stopped, late]) expect(loadState(stateDir).openClaim).toMatchObject({ task: TASK, phase: "claimed" });
+  });
+});
+
 describe("a job whose job spec cannot be fetched", () => {
   it("waits for it while there is time, without using up the job's attempts", async () => {
     const { stateDir, ctx, events, runs, waitOut } = await heldJob();
