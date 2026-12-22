@@ -259,6 +259,22 @@ describe("releasing a given-up job's claim", () => {
     });
   });
 
+  it("gives a claim back that one look did not find, and counts it as closed only when a later look finds none either", async () => {
+    for (const comesBack of [true, false]) {
+      const send = vi.fn(async () => ({ signature: "release-sig" }));
+      const w = await setup({ send });
+      givenUp(w.stateDir);
+      w.accounts.set(TASK, taskData(TaskStatus.InProgress));
+      expect(await releaseOwnClaims(w.ctx, agent)).toEqual([]);
+      expect(loadState(w.stateDir).failedJobs[0]?.claimReleased).toBe(false);
+      if (comesBack) w.accounts.set(w.claim, claimData(BigInt(NOW + 3_600), BigInt(NOW - 600)));
+      w.ctx.goneLooks!.set(TASK, w.ctx.goneLooks!.get(TASK)! - 4_000);
+      expect(await releaseOwnClaims(w.ctx, agent)).toEqual([{ task: TASK, how: comesBack ? "released" : "closed" }]);
+      expect(send).toHaveBeenCalledTimes(comesBack ? 1 : 0);
+      expect(loadState(w.stateDir).failedJobs[0]?.claimReleased).toBe(true);
+    }
+  });
+
   it("waits for expiry on a contest or bid task, which release_claim refuses", async () => {
     for (const taskType of [TaskType.Competitive, TaskType.BidExclusive]) {
       const send = vi.fn();

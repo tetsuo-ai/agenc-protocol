@@ -135,6 +135,30 @@ export async function readTaskAccount(
   );
 }
 
+/** An answer that something of a job is not there counts again after this long, or after four polls when those are shorter. */
+const GONE_AGAIN_MS = 60_000;
+/** How long a job has to read as missing, at every look, before it counts as gone. */
+const MISSING_JOB_MS = 3_600_000;
+
+/**
+ * Whether a job whose claim is not there any more is over for this worker. A job that ended says so itself, also after it
+ * was closed. Everything else can be one odd answer: a job that reads as open may be one from before the claim, and one that
+ * reads as missing is none, because a job's address never becomes empty again. So a job that goes on counts when a later look
+ * finds the same, a missing one after an hour of such looks. The looks are kept in memory: a restart begins again.
+ */
+export function jobIsOver(ctx: Pick<WorkerContext, "goneLooks" | "config">, task: string, read: facade.TaskAccountRead): boolean {
+  if (read.kind === "closed" || (read.kind === "task" && (read.task.status === TaskStatus.Completed || read.task.status === TaskStatus.Cancelled))) return true;
+  return goneAgain(ctx, task, read.kind === "missing" ? MISSING_JOB_MS : undefined);
+}
+
+/** Notes that something of a job was not there. True once every look for `span` found the same. */
+export function goneAgain(ctx: Pick<WorkerContext, "goneLooks" | "config">, key: string,
+  span = Math.min(GONE_AGAIN_MS, 4 * ctx.config.pollIntervalMs)): boolean {
+  const looks = (ctx.goneLooks ??= new Map()), since = looks.get(key), now = monotonicMs();
+  if (since === undefined) looks.set(key, now);
+  return since !== undefined && now - since >= span;
+}
+
 /** The Task, or null when it is gone or closed (nothing left to upkeep). */
 async function readTask(ctx: WorkerContext, task: Address): Promise<Task | null> {
   const read = await readTaskAccount(ctx, task);
@@ -386,7 +410,9 @@ export async function releaseOwnClaims(
   for (const job of waiting) {
     const task = job.task as Address;
     const claim = await readClaim(ctx, agent, task);
+    if (claim !== null) ctx.goneLooks?.delete(task);
     if (claim === null) {
+      if (!jobIsOver(ctx, task, await readTaskAccount(ctx, task))) continue;
       // Someone else's transaction closed it (a cancel returns it too).
       markReleased(ctx, task);
       released.push({ task, how: "closed" });

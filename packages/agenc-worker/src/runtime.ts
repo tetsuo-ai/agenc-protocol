@@ -125,6 +125,8 @@ import { formatDiagnosticError, redactSensitiveText } from "./redact.js";
 import {
   claimChainTime,
   clusterNowSeconds,
+  goneAgain,
+  jobIsOver,
   readTaskAccount,
   runUpkeep,
   sendReleaseClaim,
@@ -389,6 +391,8 @@ export type WorkerContext = {
   /** While a round of changes is worked on: the delivery its buyer holds (see `repeatDelivery`). */
   heldDelivery?: SubmissionIntent & { task: Address } | undefined;
   budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
+  /** Jobs whose claim or delivery was not there at the last looks, and since when (see `jobIsOver`). */
+  goneLooks?: Map<string, number>;
   checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; listing?: Address; signal?: AbortSignal; creator?: Address;
     privateInputs?: boolean; listingMetadata?: Uint8Array | null; requiredCapabilities?: bigint;
     revision?: boolean; reviewAttachments?: number; extraRoomFeatures?: boolean;
@@ -3325,7 +3329,21 @@ async function settleClaimAttempt(
     ? height && await ctx.chosenOutcome?.({ signature, lastValidBlockHeight: height })
     : await ctx.automaticClaimOutcome?.({ signature, ...(height && { lastValidBlockHeight: height }),
         ...(marker.claimSignedTransaction && { signedTransaction: marker.claimSignedTransaction }) });
-  if (!outcome || outcome === "pending" || outcome === "landed") return "pending";
+  if (outcome === "landed") {
+    // It landed, and its claim is not there. Either this look is behind, or the job ended or opened again meanwhile.
+    const read = await readTaskAccount(ctx, task);
+    if (read.kind === "task" && read.task.status !== TaskStatus.Open && read.task.status !== TaskStatus.Completed && read.task.status !== TaskStatus.Cancelled ||
+        !jobIsOver(ctx, task, read)) return "pending";
+    const reopened = read.kind === "task" && read.task.status === TaskStatus.Open;
+    giveUpJob(ctx, state, marker, {
+      cause: reopened ? "expired" : "cancelled",
+      reason: reopened ? "the claim ran out before the work was delivered" : "the task ended before the work was delivered",
+      ...(read.kind === "task" && { rewardAmount: read.task.rewardAmount.toString() }),
+      claimReleased: true,
+    });
+    return "landed";
+  }
+  if (!outcome || outcome === "pending") return "pending";
   // It can never land, so the job may be taken again: its signature reservation goes (0.1.23). A journal that cannot
   // be read keeps it, as before: the marker is cleared all the same.
   const [account] = await findClaimPda({ task, bidder: agent.agentPda });
@@ -3413,11 +3431,13 @@ export async function resumeOpenClaim(
       readSubmission(ctx, agent, task).catch(() => null)]);
     return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
   }
-  const [claim, decodedTask, submission] = await Promise.all([
+  const [claim, taskRead, submission] = await Promise.all([
     readClaim(ctx, agent, task),
-    readTask(ctx, task),
+    readTaskAccount(ctx, task),
     readSubmission(ctx, agent, task),
   ]);
+  const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
+  if (claim !== null) ctx.goneLooks?.delete(task);
 
   if (marker.chosen && marker.releaseRequestedAt && !ctx.dryRun) {
     if (!claim && !submission) {
@@ -3623,7 +3643,8 @@ export async function resumeOpenClaim(
   const canonicalLifecycleGone =
     claim === null &&
     submission === null &&
-    (taskIsReopenedOrTerminal || decodedTask === null);
+    (taskIsReopenedOrTerminal || decodedTask === null) &&
+    jobIsOver(ctx, task, taskRead);
   if (canonicalLifecycleGone) {
     ctx.log({ event: "task.open-claim-gone", task });
     const clearedState = loadState(ctx.stateDir);
@@ -4104,27 +4125,47 @@ export async function checkSettlements(
         readClaim(ctx, agent, task),
         readSubmission(ctx, agent, task),
       ]);
-      if (
+      const absent = claim !== null && !record.chosen && decodedTask.status === TaskStatus.InProgress && claimLooksLive(claim) &&
+        claim.proofHash.every((byte) => byte === 0) && (submission === null ||
+        (submission.account.status === SubmissionStatus.Rejected && hashHex(submission.account.proofHash) !== record.resultHashHex));
+      if (!absent) ctx.goneLooks?.delete("delivery " + task);
+      // The network confirmed this delivery once, and the chain does not have it: the job still waits for it. Its bytes are
+      // published, so the same delivery is handed in again.
+      const missing = absent && !insideReconciliationGrace && goneAgain(ctx, "delivery " + task);
+      if (missing || (
         claim !== null &&
         submission !== null &&
         isRevisionRequested(decodedTask, claim, submission.account) &&
         (!insideReconciliationGrace || submission.account.submissionCount >= counted!) &&
         submission.account.submissionCount > (record.modelBudget?.revisionRound ?? 0) &&
         hashHex(submission.account.proofHash) === record.resultHashHex
-      ) {
+      )) {
         try { ctx.assertNewClaimsOpen?.(); } catch { continue; }
         const previousSubmissions = state.submissions;
         state.submissions = state.submissions.filter(candidate => candidate !== record);
-        const revisionBudget = budgetForRevision(record.modelBudget, submission.account.submissionCount);
-        state.openClaim = {
+        const round = submission?.account.submissionCount;
+        const revisionBudget = missing ? record.modelBudget : budgetForRevision(record.modelBudget, round!);
+        state.openClaim = missing ? {
           task: record.task,
-          claimedAt: claimTimestamp(claim, record.submittedAt),
+          claimedAt: claimTimestamp(claim!, record.submittedAt),
+          phase: "submitting",
+          submission: { resultUri: record.resultUri, resultHashHex: record.resultHashHex, rewardAmount: record.rewardAmount, preparedAt: record.submittedAt },
+          ...(record.rewardValue && { rewardValue: record.rewardValue }),
+          ...(revisionBudget !== undefined ? { modelBudget: revisionBudget } : {}),
+          ...(record.jobEvidence !== undefined ? { jobEvidence: record.jobEvidence } : {}),
+          ...(record.jobEvidenceRef !== undefined ? { jobEvidenceRef: record.jobEvidenceRef } : {}),
+          ...(round !== undefined ? { revisionSubmissionCount: round } : {}),
+          ...(record.title !== undefined ? { title: record.title } : {}),
+          ...(record.listing !== undefined ? { listing: record.listing } : {}),
+        } : {
+          task: record.task,
+          claimedAt: claimTimestamp(claim!, record.submittedAt),
           phase: "claimed",
           ...(record.rewardValue && { rewardValue: record.rewardValue }),
           ...(record.chosen && { chosen: true }),
           ...(revisionBudget !== undefined ? { modelBudget: revisionBudget } : {}),
           ...(record.jobEvidenceRef !== undefined ? { jobEvidenceRef: record.jobEvidenceRef } : {}),
-          revisionSubmissionCount: submission.account.submissionCount,
+          revisionSubmissionCount: round!,
           ...(record.title !== undefined ? { title: record.title } : {}),
           ...(record.listing !== undefined ? { listing: record.listing } : {}),
         };
@@ -4139,10 +4180,10 @@ export async function checkSettlements(
           throw error;
         }
         revisionRestored = true;
-        ctx.log({
+        ctx.log(missing ? { event: "task.delivery-missing", task } : {
           event: "task.revision-requested",
           task,
-          round: submission.account.submissionCount,
+          round,
         });
       }
     } else if (decodedTask.status === TaskStatus.Completed) {

@@ -1650,6 +1650,10 @@ describe("transaction-boundary recovery", () => {
     const expired = loadState(stateDir);
     expired.openClaim!.claimedAt = "2000-01-01T00:00:00.000Z";
     saveState(stateDir, expired);
+    // A job that reads as missing is no answer either, until that goes on for an hour.
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "execution-failed" });
+    expect(loadState(stateDir).openClaim?.phase).toBe("claiming");
+    lookBack(ctx, TASK, 3_600_000);
     expect(await resumeOpenClaim(ctx, agent)).toBeNull();
     expect(loadState(stateDir).openClaim).toBeNull();
     expired.openClaim!.claimTransactionSignature = "from-an-older-wallet";
@@ -1906,10 +1910,64 @@ describe("transaction-boundary recovery", () => {
       ]);
       const ctx = context(stateDir, accounts, {}, []);
 
+      // One look can be an answer from before the claim. The same answer a while later is evidence.
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "execution-failed" });
+      expect(loadState(stateDir).openClaim?.phase).toBe(phase);
+      lookBack(ctx, TASK, 4_000);
       expect(await resumeOpenClaim(ctx, agent)).toBeNull();
       expect(loadState(stateDir).openClaim).toBeNull();
     }
   });
+
+  it("hands in finished work after a look that found none of the job's accounts, and gives it up only when that goes on for an hour", async () => {
+    const resultBytes = new TextEncoder().encode("finished work"), resultHashHex = sha256Hex(resultBytes);
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const start = () => {
+      const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-odd-look-"));
+      const state = emptyState();
+      state.openClaim = { task: TASK, claimedAt: "2023-11-14T22:13:20.000Z", phase: "executed",
+        execution: { resultBytesBase64: Buffer.from(resultBytes).toString("base64"), resultHashHex, rewardAmount: REWARD.toString(), executedAt: "2023-11-14T22:14:00.000Z" } };
+      saveState(stateDir, state);
+      const accounts = new Map<Address, Uint8Array>(), submitTaskResult = vi.fn(async () => ({ signature: "handed-in" }));
+      return { stateDir, accounts, submitTaskResult, ctx: context(stateDir, accounts, { submitTaskResult }, []) };
+    };
+    const once = start();
+    expect(await resumeOpenClaim(once.ctx, agent)).toMatchObject({ status: "execution-failed" });
+    lookBack(once.ctx, TASK, 600_000);
+    expect(await resumeOpenClaim(once.ctx, agent)).toMatchObject({ status: "execution-failed" });
+    once.accounts.set(TASK, taskData(TaskStatus.InProgress));
+    once.accounts.set(claimPda, claimData(claimPda));
+    expect(await resumeOpenClaim(once.ctx, agent)).toMatchObject({ status: "submitted" });
+    expect(once.submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(once.ctx.goneLooks?.has(TASK)).toBe(false);
+
+    const long = start();
+    await resumeOpenClaim(long.ctx, agent);
+    lookBack(long.ctx, TASK, 3_600_000);
+    expect(await resumeOpenClaim(long.ctx, agent)).toBeNull();
+    expect(loadState(long.stateDir)).toMatchObject({ openClaim: null, failedJobs: [{ task: TASK, cause: "cancelled", claimReleased: true }] });
+  });
+
+  it.each([["ended", TaskStatus.Cancelled, "cancelled"], ["opened again", TaskStatus.Open, "expired"]] as const)(
+    "frees the worker of a claim that landed and whose job has %s since", async (_what, status, cause) => {
+      const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-landed-and-gone-"));
+      const state = emptyState();
+      state.openClaim = { task: TASK, claimedAt: "2023-11-14T22:13:20.000Z", phase: "claiming", claimTransactionSignature: "landed-claim",
+        claimLastValidBlockHeight: "50", claimSignedTransaction: Buffer.from([1, 2, 3]).toString("base64") };
+      saveState(stateDir, state);
+      const accounts = new Map<Address, Uint8Array>([[TASK, taskData(TaskStatus.InProgress)]]);
+      const ctx = context(stateDir, accounts, {}, []);
+      ctx.automaticClaimOutcome = async () => "landed";
+      // The job goes on, so its claim is only not visible yet.
+      expect(await resumeOpenClaim(ctx, agent)).toEqual({ status: "held", task: TASK });
+      accounts.set(TASK, taskData(status));
+      if (status === TaskStatus.Open) {
+        expect(await resumeOpenClaim(ctx, agent)).toEqual({ status: "held", task: TASK });
+        lookBack(ctx, TASK, 4_000);
+      }
+      expect(await resumeOpenClaim(ctx, agent)).toBeNull();
+      expect(loadState(stateDir)).toMatchObject({ openClaim: null, failedJobs: [{ task: TASK, cause, claimReleased: true }] });
+    });
 
   it("does not retry an ambiguous recent submission until its blockhash can no longer land", async () => {
     const stateDir = mkdtempSync(
@@ -2058,6 +2116,7 @@ describe("transaction-boundary recovery", () => {
       owed.failedJobs.push({ task: PARENT, claimedAt: owed.submissions[0]!.submittedAt, failedAt: owed.submissions[0]!.submittedAt,
         cause: "attempts", chosen: false, attempts: 2, reason: "Retry limit.", claimReleased: false });
       saveState(stateDir, owed);
+      accounts.set(PARENT, taskData(TaskStatus.Cancelled));
       let closed = mode === "refund hold";
       ctx.assertNewClaimsOpen = () => {
         if (!closed) return;
@@ -2733,6 +2792,11 @@ describe("transaction-boundary recovery", () => {
   });
 });
 
+/** As if the look that noted `key` as not there had been that long ago. */
+function lookBack(ctx: WorkerContext, key: string, ms: number): void {
+  ctx.goneLooks!.set(key, ctx.goneLooks!.get(key)! - ms);
+}
+
 describe("settlement evidence coherence", () => {
   function pendingState(stateDir: string, submittedAt: string): string {
     const resultHashHex = sha256Hex(new TextEncoder().encode("pending result"));
@@ -2761,6 +2825,38 @@ describe("settlement evidence coherence", () => {
     expect(await checkSettlements(ctx, agent)).toEqual([]);
     expect(loadState(stateDir).submissions[0]?.settled).toBe(false);
     expect(loadState(stateDir).totalEarnedBaseline).toBe("50");
+  });
+
+  it.each([["first", null, undefined], ["second", new Uint8Array(32).fill(3), 1]] as const)(
+    "hands the %s delivery in again when the network confirmed it and the chain goes on without it", async (_round, earlier, revisionSubmissionCount) => {
+      const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-missing-delivery-"));
+      const resultHashHex = pendingState(stateDir, "2023-11-14T22:13:20.000Z");
+      const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+      const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
+      const accounts = new Map<Address, Uint8Array>([[TASK, taskData(TaskStatus.InProgress)], [claimPda, claimData(claimPda)]]);
+      if (earlier) accounts.set(submissionPda, submissionData(claimPda, earlier, SubmissionStatus.Rejected, new Uint8Array(32).fill(4)));
+      const submitTaskResult = vi.fn(async (_input: { proofHash: Uint8Array }) => ({ signature: "handed-in-again" }));
+      const ctx = context(stateDir, accounts, { submitTaskResult }, []);
+      expect(await checkSettlements(ctx, agent)).toEqual([]);
+      expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [{ task: TASK }] });
+      lookBack(ctx, "delivery " + TASK, 4_000);
+      await checkSettlements(ctx, agent);
+      expect(loadState(stateDir)).toMatchObject({ submissions: [], openClaim: { phase: "submitting", submission: { resultHashHex }, ...(revisionSubmissionCount && { revisionSubmissionCount }) } });
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+      expect(Buffer.from(submitTaskResult.mock.calls[0]![0].proofHash).toString("hex")).toBe(resultHashHex);
+    });
+
+  it("leaves a delivery alone that the claim or the job already shows", async () => {
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const carried = getTaskClaimEncoder().encode({ ...getTaskClaimDecoder().decode(claimData(claimPda)), proofHash: new Uint8Array(32).fill(9) });
+    for (const [status, claim] of [[TaskStatus.InProgress, new Uint8Array(carried)], [TaskStatus.PendingValidation, claimData(claimPda)]] as const) {
+      const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-shown-delivery-"));
+      pendingState(stateDir, "2023-11-14T22:13:20.000Z");
+      const ctx = context(stateDir, new Map<Address, Uint8Array>([[TASK, taskData(status)], [claimPda, claim]]), {}, []);
+      await checkSettlements(ctx, agent);
+      expect(ctx.goneLooks?.has("delivery " + TASK) ?? false).toBe(false);
+      expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [{ task: TASK, settled: false }] });
+    }
   });
 
   it("keeps a job's settlement accounts in the same RPC batch across the 100-address limit", async () => {
