@@ -85,6 +85,8 @@ export function approvalFeeLimit(chain: Chain): bigint {
 const MAX_TRANSACTION_BYTES = 1232;
 /** The only verdict worth paying for. */
 const STATUS_CLEAN = 0;
+/** A record that runs out has to be paid for again, so it lasts at least a week. Zero never runs out. */
+const MIN_RECORD_SECS = 7n * 24n * 60n * 60n;
 const SYSTEM_TRANSFER = 2;
 
 /**
@@ -138,7 +140,7 @@ export interface CheckedApproval {
  *  - for a service: at most a plain transfer from `payer` to `moderator` of
  *    no more than `maxDepositLamports`, and then one "record this approval"
  *    instruction of the marketplace program, for this target and this hash,
- *    as passed, in which `payer` takes no part;
+ *    as passed and for a week or longer, in which `payer` takes no part;
  *  - for a job (revision 9): only the "record this approval" instruction,
  *    for this target and this hash, in which `payer` is named once, as the
  *    record's rent payer.
@@ -153,6 +155,8 @@ export async function checkApprovalTransaction(
     moderator: Address;
     target: ApprovalTarget;
     maxDepositLamports: bigint;
+    /** The chain's clock. It is asked only about a record that runs out. */
+    clusterTime?: () => Promise<number>;
     maximumFee?: bigint;
     computeBudgetFor?: NonNullable<Chain["computeBudgetFor"]>;
   },
@@ -281,6 +285,10 @@ export async function checkApprovalTransaction(
   if (!sameBytes(fields.discriminator, discriminator)) refuse("the second step is not an approval");
   if (!sameBytes(fields.jobSpecHash, target.hash)) refuse("the approval is for other words");
   if (fields.status !== STATUS_CLEAN) refuse("the approval does not pass the words");
+  if (fields.expiresAt !== 0n) {
+    const now = await expected.clusterTime?.();
+    if (now === undefined || fields.expiresAt < BigInt(now) + MIN_RECORD_SECS) refuse("the approval runs out too soon");
+  }
 
   if (expected.computeBudgetFor && budget) {
     // The sample requested before signing covered just the payer, moderator and record.
@@ -309,11 +317,16 @@ export async function signApproval(
   target: ApprovalTarget,
   maximumFee = approvalFeeLimit(chain),
 ): Promise<CheckedApproval> {
+  // A service's record that is there already has its deposit. Renewing it costs the network fee only.
+  const [record] = await moderationRecord(target, payment.moderator);
+  const recorded = target.kind === "listing" &&
+    (await chain.readRawAccount(record))?.owner === AGENC_COORDINATION_PROGRAM_ADDRESS;
   const checked = await checkApprovalTransaction(payment.transaction, {
     payer: payer.address,
     moderator: payment.moderator,
     target,
-    maxDepositLamports: await approvalDeposit(chain, target.kind),
+    maxDepositLamports: recorded ? 0n : await approvalDeposit(chain, target.kind),
+    clusterTime: () => chain.clusterTime({ fresh: true }),
     maximumFee,
     ...(chain.computeBudgetFor && { computeBudgetFor: chain.computeBudgetFor }),
   });

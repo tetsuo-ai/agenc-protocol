@@ -518,6 +518,15 @@ const UNATTENDED = "Your bot takes no orders for this service right now. It goes
 /** The marketplace's safety check is asked at most this often per service. */
 const OFFER_CHECK_RETRY_MS = 60_000;
 /**
+ * What the safety checks of one service may cost in a day: so many payments, and so much in all. A passed check is paid
+ * once, so only a check that does not last or an owner who rewrites the words often comes near.
+ */
+const OFFER_CHECKS_PER_DAY = 12;
+const OFFER_CHECK_LAMPORTS_PER_DAY = 40_000_000n;
+/** The same words are paid for again after APPROVAL_SETTLE_MS, then after twice that, and so on up to this. */
+const OFFER_CHECK_LONGEST_WAIT_MS = 60 * 60_000;
+const OFFER_CHECKS_SPENT = "The wallet paid for this service's safety check several times today. It tries again tomorrow.";
+/**
  * For this long after a listing is created or its check is first asked, the check's result
  * is also read between housekeeping passes: it usually passes within seconds, and a
  * once-a-minute pass left a passed service off offer for up to 90 seconds. Only the result
@@ -3944,14 +3953,14 @@ export class AgencWallet {
    * Pay for a safety check the marketplace handed back. The transaction was
    * built by the approver: it is checked against what was asked for, signed
    * with the paying wallet's key, and sent. `sending` runs once it is signed,
-   * just before it goes out, so the caller can note that a payment may be on
-   * its way.
+   * just before it goes out, with everything it costs, so the caller can note
+   * that a payment may be on its way, or stop it.
    */
   async #payApproval(
     payer: KeyPairSigner,
     payment: ApprovalPayment,
     target: ApprovalTarget,
-    sending: () => void,
+    sending: (lamports: bigint) => void,
     prices?: Map<string, bigint>,
     maximumFee = approvalFeeLimit(this.#chain),
   ): Promise<string> {
@@ -3966,10 +3975,11 @@ export class AgencWallet {
     }
     const check = () => signApproval(this.#chain, payer, payment, target, maximumFee);
     const ready = prices ? await feeQuote.run({ prices }, check) : await check();
-    sending();
+    const lamports = ready.depositLamports + ready.feeLamports;
+    sending(lamports);
     const signature = target.kind === "listing"
       ? await withListingOperation({ kind: "approval", listings: [target.listing],
-          lamports: (ready.depositLamports + ready.feeLamports).toString() }, () => this.#chain.sendSigned(ready.transaction))
+          lamports: lamports.toString() }, () => this.#chain.sendSigned(ready.transaction))
       : await this.#chain.sendSigned(ready.transaction);
     this.#dropBalances();
     this.#emit({ type: "overview" });
@@ -11924,6 +11934,7 @@ export class AgencWallet {
       // not asked about again sooner than before.
       lastCheckAt: sameWords ? previous.lastCheckAt : null,
       refused: sameWords ? previous.refused : null,
+      ...(previous?.checkPayments && { checkPayments: previous.checkPayments }),
       signatures: previous?.signatures ?? {},
     };
     if (fundingQuoteId !== undefined) {
@@ -12688,13 +12699,16 @@ export class AgencWallet {
     if (offer.refused !== null) return settle("problem", offer.refused);
     const now = this.#now();
     const paidAt = offer.approvalAttemptAt ?? null;
+    const payments = (offer.checkPayments ?? []).filter((row) => Math.abs(now - row.at) < DAY_SECS * 1000);
+    const again = payments.filter((row) => row.hash === offer.specHashHex).length;
     if (
       (offer.lastCheckAt !== null && now - offer.lastCheckAt < OFFER_CHECK_RETRY_MS) ||
-      // A payment for the check that was already sent may still be landing.
-      (paidAt !== null && now - paidAt < APPROVAL_SETTLE_MS)
+      // A payment for the check that was already sent may still be landing. One that did not last is not repeated at once.
+      (paidAt !== null && now - paidAt < Math.min(OFFER_CHECK_LONGEST_WAIT_MS, APPROVAL_SETTLE_MS * 2 ** Math.max(0, again - 1)))
     ) {
       return settle("being_checked");
     }
+    if (payments.length >= OFFER_CHECKS_PER_DAY) return settle("problem", OFFER_CHECKS_SPENT);
     this.#patchOffer(agentId, offerId, (entry) => {
       // The first ask for these words starts the window of quick reads.
       if (entry.lastCheckAt === null) entry.checkFastUntil = now + OFFER_CHECK_FAST_WINDOW_MS;
@@ -12722,9 +12736,15 @@ export class AgencWallet {
           await this.#signer(agent.keyId),
           payment,
           target,
-          () => {
+          (lamports) => {
+            if (payments.reduce((sum, row) => sum + BigInt(row.lamports), lamports) > OFFER_CHECK_LAMPORTS_PER_DAY) {
+              const spent = new WalletError("NOT_AVAILABLE", OFFER_CHECKS_SPENT);
+              this.#personSteps.add(spent);
+              throw spent;
+            }
             this.#patchOffer(agentId, offerId, (entry) => {
               entry.approvalAttemptAt = this.#now();
+              entry.checkPayments = [...payments, { at: this.#now(), hash: offer.specHashHex, lamports: lamports.toString() }];
             });
           },
           budget?.prices,

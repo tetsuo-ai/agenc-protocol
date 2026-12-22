@@ -24,7 +24,9 @@ import {
   type TransactionSigner,
 } from "@solana/kit";
 import {
+  AGENC_COORDINATION_PROGRAM_ADDRESS,
   facade,
+  findListingModerationPda,
   findModerationAttestorPda,
   getListingModerationSize,
   getTaskModerationSize,
@@ -81,6 +83,7 @@ async function taskApproval(
     status?: number;
     roster?: boolean;
     rentPayer?: TransactionSigner;
+    expiresAt?: bigint;
   } = {},
 ): Promise<Instruction> {
   const moderator = overrides.moderator ?? approver;
@@ -95,16 +98,18 @@ async function taskApproval(
       ? { moderationAttestor: (await findModerationAttestorPda({ attestor: moderator.address }))[0] }
       : {}),
     ...VERDICT,
+    ...(overrides.expiresAt !== undefined && { expiresAt: overrides.expiresAt }),
   })) as Instruction;
 }
 
-async function listingApproval(): Promise<Instruction> {
+async function listingApproval(expiresAt = VERDICT.expiresAt): Promise<Instruction> {
   return (await facade.recordListingModeration({
     moderator: approver,
     listing: LISTING,
     jobSpecHash: HASH,
     status: 0,
     ...VERDICT,
+    expiresAt,
   })) as Instruction;
 }
 
@@ -206,7 +211,7 @@ describe("an approval this wallet will sign", () => {
   });
 
   it("gets the payer's signature only after it passed", async () => {
-    const chain = { getMinimumBalanceForRentExemption: async () => DEPOSIT } as unknown as Chain;
+    const chain = { getMinimumBalanceForRentExemption: async () => DEPOSIT, readRawAccount: async () => null } as unknown as Chain;
     const payment = { transaction: await honest(), moderator: approver.address };
 
     const ready = await signApproval(chain, payer, payment, TARGET);
@@ -229,6 +234,41 @@ describe("an approval this wallet will sign", () => {
     // A job's approval that also asks for a transfer: not signed either.
     const old = { transaction: await build([pay(DEPOSIT), await taskApproval()]), moderator: approver.address };
     await expect(signApproval(chain, payer, old, TARGET)).rejects.toMatchObject({ code: "NETWORK" });
+  });
+
+  it("for a service whose record exists, costs the network fee and no deposit", async () => {
+    const [record] = await findListingModerationPda({ listing: LISTING, jobSpecHash: HASH, moderator: approver.address });
+    const held = (owner: Address) => ({
+      getMinimumBalanceForRentExemption: async () => DEPOSIT,
+      readRawAccount: async (account: Address) => account === record ? { data: new Uint8Array(8), owner, lamports: DEPOSIT } : null,
+    }) as unknown as Chain;
+    const renewal = { transaction: await build([await listingApproval()]), moderator: approver.address };
+    const deposit = { transaction: await honestListing(), moderator: approver.address };
+    expect(await signApproval(held(AGENC_COORDINATION_PROGRAM_ADDRESS), payer, renewal, LISTING_TARGET))
+      .toMatchObject({ depositLamports: 0n, feeLamports: APPROVAL_FEE_LAMPORTS });
+    await expect(signApproval(held(AGENC_COORDINATION_PROGRAM_ADDRESS), payer, deposit, LISTING_TARGET))
+      .rejects.toMatchObject({ code: "NETWORK", cause: { message: expect.stringMatching(/above the deposit of 0/) } });
+    // Money sent to the address in advance does not make it a record.
+    expect((await signApproval(held(SYSTEM_PROGRAM_ADDRESS), payer, deposit, LISTING_TARGET)).depositLamports).toBe(DEPOSIT);
+  });
+
+  it("never runs out, or lasts a week or longer", async () => {
+    const now = 1_800_000_000;
+    const week = BigInt(now + 7 * 86_400);
+    const clusterTime = vi.fn(async () => now);
+    for (const [expected, approval] of [
+      [EXPECTED, (expiresAt: bigint) => taskApproval({ expiresAt })],
+      [LISTING_EXPECTED, listingApproval],
+    ] as const) {
+      await checkApprovalTransaction(await build([await approval(0n)]), { ...expected, clusterTime });
+      expect(clusterTime).not.toHaveBeenCalled();
+      await checkApprovalTransaction(await build([await approval(week)]), { ...expected, clusterTime });
+      for (const early of [BigInt(now) + 1n, week - 1n, 1n])
+        expect(await refused(await build([await approval(early)]), { ...expected, clusterTime })).toMatch(/runs out too soon/);
+      // Without the chain's clock nobody can tell.
+      expect(await refused(await build([await approval(week)]), expected)).toMatch(/runs out too soon/);
+      clusterTime.mockClear();
+    }
   });
 
   it("is not signed while the marketplace program is on another revision", async () => {
