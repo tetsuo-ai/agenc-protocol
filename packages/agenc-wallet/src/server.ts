@@ -15,6 +15,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
 import {
   AGENT_METHODS,
+  MAX_FRAME_BYTES,
   type MethodParams,
   type MethodResult,
   type RpcHello,
@@ -51,6 +52,7 @@ export function brokerSocketPath(socket: string): string {
 
 const MAX_CONNECTIONS = 64;
 const MAX_IN_FLIGHT = 16;
+const ANSWER_TOO_LARGE = "This is too large to show here.";
 const HELLO_TIMEOUT_MS = 5_000;
 
 /** Longest socket path every supported system accepts (macOS allows 103). */
@@ -537,9 +539,10 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     let inFlight = 0;
     let unsubscribe: (() => void) | null = null;
 
-    const send = (value: unknown): void => {
-      if (!socket.destroyed) socket.write(`${JSON.stringify(value)}\n`);
+    const write = (line: string): void => {
+      if (!socket.destroyed) socket.write(`${line}\n`);
     };
+    const send = (value: unknown): void => write(JSON.stringify(value));
     let nonce = paired ? randomBytes(32).toString("base64url") : null;
     let challenged = false;
     // A proof hello in progress (`hello-proof.ts`): its first message was answered.
@@ -623,7 +626,12 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
           socket.destroy();
           return;
         }
-        const respond = (response: RpcResponse): void => send(response);
+        // The client reads one line of at most MAX_FRAME_BYTES. A longer answer is refused in words, and the connection stays.
+        const respond = (response: RpcResponse): void => {
+          const line = JSON.stringify(response);
+          if (Buffer.byteLength(line) <= MAX_FRAME_BYTES) write(line);
+          else send({ id: response.id, ok: false, error: { code: "NOT_AVAILABLE", message: ANSWER_TOO_LARGE } } satisfies RpcResponse);
+        };
         const activeSession = session;
         if (!Object.hasOwn(table, request.method)) {
           respond({
