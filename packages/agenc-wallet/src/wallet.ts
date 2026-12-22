@@ -471,6 +471,8 @@ const IDLE_JOB_MS = 5 * 60_000;
 const REFUND_TIME_SLACK_MS = 60_000;
 /** An end this wallet booked is taken back when the marketplace still does not show it this long after it first did not. */
 const END_DOUBT_MS = 60_000;
+/** How long after its last deadline the deposits of a paid job wait for a delivery that cannot be downloaded. */
+const UNREAD_PAID_WAIT_SECS = 7 * 24 * 60 * 60;
 /** How the line about a refund in USDC starts when its transaction is not known. */
 const REFUND_RECORDED = "Refund recorded for ";
 const FROZEN_JOB_MS = 15 * 60_000;
@@ -7453,8 +7455,10 @@ export class AgencWallet {
       await this.#recoverPaidDelivery(this.#jobRecord(job.id), ownerRetry);
       if (!this.#jobRecord(job.id).finalDeliveryChecked) return;
       await this.#refreshDelivery(this.#jobRecord(job.id));
-      // Do not destroy the last on-chain pointer before retaining the delivery.
-      if (!this.#jobRecord(job.id).result?.verified) return;
+      // Do not destroy the on-chain pointer before retaining the delivery. After a week the deposits do not wait any longer: the
+      // checked pointer stays in the records and in the payment's own transaction, so a later download can still work.
+      const end = Math.max(job.deadline ?? 0, job.reviewDeadlineAt ?? 0);
+      if (!this.#jobRecord(job.id).result?.verified && (end === 0 || this.#chainNowMs() / 1000 < end + UNREAD_PAID_WAIT_SECS)) return;
     }
     // A verified pointer can be downloaded on its own schedule. Collecting deposits needs the chain.
     if (observed || job.tidied || job.task === null || (!ownerRetry && job.outcome === "paid" && this.#polls.held())) return;
