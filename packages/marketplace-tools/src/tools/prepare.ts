@@ -942,7 +942,10 @@ const prepareSubmit = defineTool<PrepareSubmitArgs, UnsignedInstructionView>({
   kind: "prepare",
   description:
     "Build an UNSIGNED submit_task_result instruction (a worker submits the result of a " +
-    "claimed task for creator review). Returns the unsigned instruction — NOT signed, " +
+    "claimed task for creator review). Before a revision, call get_task with pda and worker. " +
+    "Read the verified buyer note, include required attachments in the delivery manifest, " +
+    "and check the new proofHash differs from the old one. A pending submission cannot be replaced. " +
+    "Returns the unsigned instruction — NOT signed, " +
     "NOT sent. proofHash is the fixed 32-byte (64-hex-char) result/proof hash; resultData " +
     "is an OPTIONAL fixed 64-byte (128-hex-char) inline commitment — it is rejected (never " +
     "truncated or zero-padded) if it is any other length, so the committed bytes always " +
