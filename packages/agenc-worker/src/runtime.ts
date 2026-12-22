@@ -123,6 +123,7 @@ import {
 } from "./state.js";
 import { formatDiagnosticError, redactSensitiveText } from "./redact.js";
 import {
+  chainNowSeconds,
   claimChainTime,
   clusterNowSeconds,
   goneAgain,
@@ -1313,6 +1314,17 @@ function retryDelayMs(ctx: WorkerContext, failures: number): number {
   return Math.min(MAX_RETRY_DELAY_MS, base * 4 ** Math.max(0, failures - 1));
 }
 
+/** The longest a next try is put off: to the last minutes of a claim's free first hour. */
+const LONGEST_RETRY_WAIT_MS = 3_600_000;
+
+/**
+ * Whether a send noted at `at` (this computer's clock) is so fresh that it may still land unseen. One noted far in the
+ * future was noted before the clock was set back: it is not waited for.
+ */
+function freshlySent(at: number): boolean {
+  return Math.abs(Date.now() - at) < TRANSACTION_RECONCILIATION_GRACE_MS;
+}
+
 /**
  * Move the in-flight job into the given-up ledger and free the worker for
  * other work. The claim itself stays on the chain until it can be released.
@@ -1850,8 +1862,9 @@ async function resolveRevisionRequest(
 }
 
 /** A rejected submission with a still-engaged task/claim is request_changes. */
-function claimLooksLive(claim: TaskClaim): boolean {
-  const now = BigInt(Math.floor(Date.now() / 1_000));
+async function claimLooksLive(ctx: WorkerContext, claim: TaskClaim): Promise<boolean> {
+  // By the chain's clock: a wrong one of this computer must not hide a buyer's request for changes.
+  const now = BigInt(await clusterNowSeconds(ctx));
   return (
     claim.claimedAt > 0n &&
     claim.completedAt === 0n &&
@@ -1861,11 +1874,12 @@ function claimLooksLive(claim: TaskClaim): boolean {
   );
 }
 
-function isRevisionRequested(
+async function isRevisionRequested(
+  ctx: WorkerContext,
   task: Task,
   claim: TaskClaim,
   submission: TaskSubmission,
-): boolean {
+): Promise<boolean> {
   if (submission.status !== SubmissionStatus.Rejected) return false;
   if (
     task.status !== TaskStatus.InProgress &&
@@ -1873,7 +1887,7 @@ function isRevisionRequested(
   ) {
     return false;
   }
-  if (task.currentWorkers === 0 || !claimLooksLive(claim)) {
+  if (task.currentWorkers === 0 || !await claimLooksLive(ctx, claim)) {
     return false;
   }
   return true;
@@ -3446,7 +3460,7 @@ export async function resumeOpenClaim(
     }
     // The old journal only timestamped the send. Give it the existing
     // ambiguity window before offering another approval on a live claim.
-    if (Date.now() - Date.parse(marker.releaseRequestedAt) < TRANSACTION_RECONCILIATION_GRACE_MS)
+    if (freshlySent(Date.parse(marker.releaseRequestedAt)))
       return { status: "held", task };
     if (claim && decodedTask && !claim.isCompleted) {
       delete marker.releaseRequestedAt;
@@ -3464,7 +3478,7 @@ export async function resumeOpenClaim(
     submission !== null &&
     claim !== null &&
     decodedTask !== null &&
-    isRevisionRequested(decodedTask, claim, submission.account)
+    await isRevisionRequested(ctx, decodedTask, claim, submission.account)
   ) {
     revisionRound = true;
     if (marker.revisionSubmissionCount !== submission.account.submissionCount) {
@@ -3552,7 +3566,7 @@ export async function resumeOpenClaim(
       );
       if (
         Number.isFinite(reconciliationAt) &&
-        Date.now() - reconciliationAt < TRANSACTION_RECONCILIATION_GRACE_MS
+        freshlySent(reconciliationAt)
       ) {
         const reason =
           "submission broadcast outcome is still inside the reconciliation grace period";
@@ -3576,7 +3590,7 @@ export async function resumeOpenClaim(
     submission.account.status === SubmissionStatus.Rejected &&
     decodedTask !== null &&
     ((decodedTask.status === TaskStatus.Open &&
-      (claim === null || !claimLooksLive(claim))) ||
+      (claim === null || !await claimLooksLive(ctx, claim))) ||
       decodedTask.status === TaskStatus.Completed ||
       decodedTask.status === TaskStatus.Cancelled)
   ) {
@@ -3601,7 +3615,7 @@ export async function resumeOpenClaim(
     const startedAt = Date.parse(marker.claimedAt);
     if (
       Number.isFinite(startedAt) &&
-      Date.now() - startedAt < TRANSACTION_RECONCILIATION_GRACE_MS
+      freshlySent(startedAt)
     ) {
       const reason =
         "claim broadcast outcome is still inside the reconciliation grace period";
@@ -3696,7 +3710,7 @@ export async function resumeOpenClaim(
     // would only spend. The claim is released once it can be. A result
     // already being submitted is given until its claim runs out, since a
     // landed submission was handled above.
-    const now = await clusterNowSeconds(ctx);
+    const now = await chainNowSeconds(ctx);
     const deliverBy = Number(decodedTask.deadline);
     const claimEnds = Number(claim.expiresAt);
     // The time for the buyer's changes, from its request to the end of the job.
@@ -3707,8 +3721,9 @@ export async function resumeOpenClaim(
       return { status: "execution-failed", task, reason: "The last delivery is handed in again." };
     }
     if (
+      now !== null && (
       (marker.phase !== "submitting" && deliverBy > 0 && now > deliverBy) ||
-      (claimEnds > 0 && now > claimEnds)
+      (claimEnds > 0 && now > claimEnds))
     ) {
       if (marker.chosen) {
         if (!marker.ownerDecision) {
@@ -3726,10 +3741,11 @@ export async function resumeOpenClaim(
       });
       return null;
     }
-    // After a failed attempt the next one waits its turn.
+    // After a failed attempt the next one waits its turn. A turn further away than any wait was set before this
+    // computer's clock was set back, so it has come.
     const retryAt =
       marker.retryAt === undefined ? Number.NaN : Date.parse(marker.retryAt);
-    if (marker.phase !== "submitting" && Number.isFinite(retryAt) && Date.now() < retryAt) {
+    if (marker.phase !== "submitting" && Number.isFinite(retryAt) && Date.now() < retryAt && retryAt - Date.now() <= LONGEST_RETRY_WAIT_MS) {
       return {
         status: "execution-failed",
         task,
@@ -4053,7 +4069,7 @@ export async function checkSettlements(
     const submittedAt = Date.parse(record.submittedAt);
     const insideReconciliationGrace =
       Number.isFinite(submittedAt) &&
-      Date.now() - submittedAt < TRANSACTION_RECONCILIATION_GRACE_MS;
+      freshlySent(submittedAt);
     if (taskRead.kind === "closed") {
       // Revision 9: the creator closed the finished task and close_task
       // compacted it into a TaskMarker, which keeps only its final status.
@@ -4081,7 +4097,7 @@ export async function checkSettlements(
         } else {
           ctx.log({ event: "settlement.chain-state-incoherent", task });
         }
-      } else if (claim !== null && claimLooksLive(claim)) {
+      } else if (claim !== null && await claimLooksLive(ctx, claim)) {
         // A compacted task cannot keep a live claim.
         ctx.log({ event: "settlement.chain-state-incoherent", task });
       } else if (
@@ -4109,7 +4125,7 @@ export async function checkSettlements(
       if (
         submission !== null &&
         submission.account.status === SubmissionStatus.Rejected &&
-        (claim === null || !claimLooksLive(claim))
+        (claim === null || !await claimLooksLive(ctx, claim))
       ) {
         resolved.push({ record, outcome: "rejected", solDenominated: false });
       }
@@ -4135,7 +4151,7 @@ export async function checkSettlements(
       if (missing || (
         claim !== null &&
         submission !== null &&
-        isRevisionRequested(decodedTask, claim, submission.account) &&
+        await isRevisionRequested(ctx, decodedTask, claim, submission.account) &&
         (!insideReconciliationGrace || submission.account.submissionCount >= counted!) &&
         submission.account.submissionCount > (record.modelBudget?.revisionRound ?? 0) &&
         hashHex(submission.account.proofHash) === record.resultHashHex
@@ -4277,7 +4293,7 @@ export async function checkSettlements(
         decodedTask.currentWorkers === 0 &&
         submission !== null &&
         submission.account.status === SubmissionStatus.Rejected &&
-        (claim === null || !claimLooksLive(claim))
+        (claim === null || !await claimLooksLive(ctx, claim))
       ) {
         resolved.push({ record, outcome: "rejected", solDenominated: false });
       }
@@ -4689,7 +4705,7 @@ async function runUpLocked(
     0,
     ctx.config.upkeepIntervalMs ?? Math.max(1_000, 4 * ctx.config.pollIntervalMs),
   );
-  let lastUpkeepAt = Date.now();
+  let lastUpkeepAt = monotonicMs();
   await runUpkeep(ctx, agent, upkeepMemory);
   await resumeOpenClaim(ctx, agent);
   let claimsKnown = ctx.byHand !== true;
@@ -4736,8 +4752,8 @@ async function runUpLocked(
     void enqueue(async () => {
       try {
         await checkSettlements(ctx, agent);
-        if (Date.now() - lastUpkeepAt >= upkeepEveryMs) {
-          lastUpkeepAt = Date.now();
+        if (monotonicMs() - lastUpkeepAt >= upkeepEveryMs) {
+          lastUpkeepAt = monotonicMs();
           await runUpkeep(ctx, agent, upkeepMemory);
         }
         const resumed = await resumeOpenClaim(ctx, agent);

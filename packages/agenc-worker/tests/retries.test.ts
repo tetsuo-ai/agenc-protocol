@@ -23,7 +23,7 @@ import {
   type ProgramAccountsTransport,
   type TaskArgs,
 } from "@tetsuo-ai/marketplace-sdk";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   defaultPinnedRequester,
   JobSpecError,
@@ -370,6 +370,40 @@ describe("a job whose work keeps failing", () => {
     ]);
     // Somebody else ending a job is not the worker failing.
     expect(state.consecutiveFailures).toBe(0);
+  });
+});
+
+describe("this computer's clock, corrected or wrong", () => {
+  const DAY = 86_400_000;
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("tries again at once when the next try was set before the clock was set back", async () => {
+    const { stateDir, ctx, runs } = await heldJob();
+    const state = loadState(stateDir);
+    Object.assign(state.openClaim!, { failures: 1, retryAt: new Date(Date.now() + DAY).toISOString(), lastFailure: "executor exited with code 3" });
+    saveState(stateDir, state);
+    await resumeOpenClaim(ctx, agent);
+    expect(runs()).toBe(1);
+    // An ordinary wait, up to the longest one, is still waited out.
+    for (const wait of [60_000, 50 * 60_000]) {
+      const waiting = loadState(stateDir);
+      waiting.openClaim!.retryAt = new Date(Date.now() + wait).toISOString();
+      saveState(stateDir, waiting);
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ reason: expect.stringMatching(/waiting to try again/) });
+    }
+    expect(runs()).toBe(1);
+  });
+
+  it("never gives a job up by this computer's clock while the chain's cannot be read", async () => {
+    const { stateDir, ctx } = await heldJob({ task: taskData(TaskStatus.InProgress, { deadline: BigInt(Math.floor(Date.now() / 1_000) + 3_600) }) });
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + DAY);
+    ctx.clusterTime = async () => { throw new Error("429"); };
+    await resumeOpenClaim(ctx, agent);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: { task: TASK }, failedJobs: [] });
+    ctx.clusterTime = async () => Math.floor(now() / 1_000) + 3_601;
+    await resumeOpenClaim(ctx, agent);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, failedJobs: [{ cause: "expired" }] });
   });
 });
 

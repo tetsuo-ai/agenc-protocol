@@ -483,6 +483,23 @@ describe("auto-accepting a delivery nobody reviewed", () => {
     await collectOverdueReviews(w.ctx, agent, memory);
     expect(autoAcceptTaskResult).toHaveBeenCalledTimes(2);
   });
+
+  it("is sent again after a try that was timed by this computer's clock while that ran ahead", async () => {
+    const autoAcceptTaskResult = vi.fn(async () => { throw new Error("ReviewWindowNotElapsed"); });
+    const w = await setup({ autoAcceptTaskResult });
+    delivered(w.stateDir);
+    w.accounts.set(TASK, taskData(TaskStatus.PendingValidation));
+    w.accounts.set(w.submission, submissionData(w.claim, BigInt(NOW - 100)));
+    const chain = w.ctx.clusterTime!, own = Date.now.bind(Date), memory = new Map<string, number>();
+    const ahead = vi.spyOn(Date, "now").mockImplementation(() => own() + 10 * 365 * 86_400_000);
+    try {
+      w.ctx.clusterTime = async () => { throw new Error("429"); };
+      await collectOverdueReviews(w.ctx, agent, memory);
+    } finally { ahead.mockRestore(); }
+    w.ctx.clusterTime = chain;
+    await collectOverdueReviews(w.ctx, agent, memory);
+    expect(autoAcceptTaskResult).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("a delivery the buyer turned down (revision 9)", () => {

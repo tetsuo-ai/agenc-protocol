@@ -66,8 +66,13 @@ async function releaseClock(ctx:WorkerContext): Promise<number> {
   return claimChainTime(ctx.readAccount);
 }
 
-/** The cluster's clock in unix seconds, as well as this worker can tell. */
+/** The cluster's clock in unix seconds, or this computer's when it cannot be read. */
 export async function clusterNowSeconds(ctx: WorkerContext): Promise<number> {
+  return await chainNowSeconds(ctx) ?? Math.floor(Date.now() / 1_000);
+}
+
+/** The cluster's clock in unix seconds, or null when it cannot be read. A job is never given up by this computer's clock. */
+export async function chainNowSeconds(ctx: WorkerContext): Promise<number | null> {
   if (ctx.clusterTime !== undefined) {
     try {
       const seconds = await ctx.clusterTime();
@@ -87,9 +92,9 @@ export async function clusterNowSeconds(ctx: WorkerContext): Promise<number> {
       );
     }
   } catch {
-    // Fall back to this computer's clock.
+    // Not known now.
   }
-  return Math.floor(Date.now() / 1_000);
+  return null;
 }
 
 /** Seconds a failed upkeep transaction waits before it is sent again. */
@@ -217,7 +222,8 @@ async function reviewDebtSeconds(ctx: WorkerContext, task: Address): Promise<num
 
 function due(memory: UpkeepMemory, key: string, now: number): boolean {
   const last = memory.get(key);
-  return last === undefined || now - last >= UPKEEP_RETRY_SECONDS;
+  // One noted in the future was noted by this computer's clock, while the chain's could not be read.
+  return last === undefined || now - last >= UPKEEP_RETRY_SECONDS || now < last;
 }
 
 function failureText(error: unknown): string {

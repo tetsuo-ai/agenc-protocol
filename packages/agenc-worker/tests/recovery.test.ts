@@ -2251,6 +2251,43 @@ describe("transaction-boundary recovery", () => {
     }
   });
 
+  it("hands in a prepared delivery at once when its last send was noted before the clock was set back", async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-clock-back-"));
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const accounts = new Map<Address, Uint8Array>([[TASK, taskData(TaskStatus.InProgress)], [claimPda, claimData(claimPda)]]);
+    const submitTaskResult = vi.fn(async () => ({ signature: "handed-in" }));
+    const ctx = context(stateDir, accounts, { submitTaskResult }, []);
+    for (const [away, sent] of [[86_400_000, true], [60_000, false], [-60_000, false], [-180_000, true]] as const) {
+      submitTaskResult.mockClear();
+      const state = emptyState();
+      state.openClaim = { task: TASK, claimedAt: "2023-11-14T22:13:20.000Z", phase: "submitting", submission: { resultUri: "agenc://result/sha256/prepared", resultHashHex: "09".repeat(32),
+        rewardAmount: REWARD.toString(), preparedAt: "2023-11-14T22:14:00.000Z", lastBroadcastAt: new Date(Date.now() + away).toISOString() } };
+      saveState(stateDir, state);
+      expect((await resumeOpenClaim(ctx, agent))?.status).toBe(sent ? "submitted" : "execution-failed");
+      expect(submitTaskResult).toHaveBeenCalledTimes(sent ? 1 : 0);
+    }
+  });
+
+  it("sees a buyer's request for changes by the chain's clock, not by one that runs ahead", async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-clock-ahead-"));
+    const state = emptyState();
+    state.submissions.push({ task: TASK, submissionSignature: "first-delivery", resultUri: "agenc://result/sha256/first", resultHashHex: "03".repeat(32),
+      rewardAmount: REWARD.toString(), submittedAt: "2023-11-14T22:13:20.000Z", settled: false });
+    saveState(stateDir, state);
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
+    const claim = getTaskClaimDecoder().decode(claimData(claimPda)), chainNow = 1_700_000_300;
+    const ctx = context(stateDir, new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.InProgress)],
+      // It ends in a day. This computer thinks that was years ago.
+      [claimPda, new Uint8Array(getTaskClaimEncoder().encode({ ...claim, expiresAt: BigInt(chainNow + 86_400) }))],
+      [submissionPda, submissionData(claimPda, new Uint8Array(32).fill(3), SubmissionStatus.Rejected, new Uint8Array(32).fill(4))],
+    ]), {}, []);
+    ctx.clusterTime = async () => chainNow;
+    await checkSettlements(ctx, agent);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: { phase: "claimed", revisionSubmissionCount: 1 }, submissions: [] });
+  });
+
   it("does not immediately resend after a signature timeout while RPC still shows the stale Rejected revision", async () => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-revision-ambiguity-"),
@@ -3577,6 +3614,19 @@ describe("upkeep that cannot read the chain", () => {
     };
     await runUp(ctx, {signal:stop.signal});
     await result;
+  });
+
+  it("goes on after this computer's clock was set back by a day", async () => {
+    const { ctx, events } = await workerWithUpkeepDown();
+    ctx.config.pollIntervalMs = 20;
+    ctx.config.upkeepIntervalMs = 40;
+    const own = Date.now.bind(Date), controller = new AbortController();
+    const looks = () => events.filter(({ event }) => event === "upkeep.failed").length;
+    const running = runUp(ctx, { signal: controller.signal });
+    await vi.waitFor(() => expect(looks()).toBeGreaterThan(1), 5_000);
+    const back = vi.spyOn(Date, "now").mockImplementation(() => own() - 86_400_000), before = looks();
+    try { await vi.waitFor(() => expect(looks()).toBeGreaterThan(before + 1), 5_000); }
+    finally { back.mockRestore(); controller.abort(); await running; }
   });
 
   it("does not stop a long run when the first upkeep fails", async () => {
