@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { address, getSignatureFromTransaction } from "@solana/kit";
@@ -18,7 +18,8 @@ function fakeTx(seed: number) {
   };
 }
 
-type Behavior = "withheld" | "rejected" | "landed";
+/** "stopped": the process ended between the reservation and the signature. */
+type Behavior = "stopped" | "withheld" | "rejected" | "landed";
 
 function setup(options: { valid?: boolean; neverLanded?: boolean; status?: unknown } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "claim-operation-"));
@@ -37,15 +38,17 @@ function setup(options: { valid?: boolean; neverLanded?: boolean; status?: unkno
   const send = vi.fn(async (opts: Parameters<Parameters<typeof sendClaimOperation>[5]>[0], behavior: Behavior = "landed") => {
     const tx = fakeTx(++seed);
     opts.assertAuthorized?.("sign");
+    if (behavior === "stopped") throw new Error("The process ended.");
     opts.onSigned?.(tx as never);
     if (behavior === "withheld") throw new AgencError("The signed transaction was withheld.", { signature: "withheld" });
     opts.assertAuthorized?.("send", "sig");
     if (behavior === "rejected") throw new AgencError("Preflight rejected the transaction.", { signature: "rejected" });
     return { signature: "landed-" + seed };
   });
-  const run = (behavior: Behavior, extra: { check?: () => void; previous?: string } = {}) =>
-    sendClaimOperation(ctx, WORKER, TASK, "submit-1", "intent", options2 => send(options2, behavior), extra.check, extra.previous);
-  return { ctx, send, run, sendAndConfirm, resent };
+  const run = (behavior: Behavior, extra: { check?: () => void; previous?: string; intent?: string } = {}) =>
+    sendClaimOperation(ctx, WORKER, TASK, "submit-1", extra.intent ?? "intent", options2 => send(options2, behavior), extra.check, extra.previous);
+  const file = (name: string) => path.join(dir, readdirSync(dir)[0]!, name);
+  return { ctx, send, run, sendAndConfirm, resent, file };
 }
 
 describe("signed claim operations do not stick", () => {
@@ -96,5 +99,50 @@ describe("signed claim operations do not stick", () => {
     const confirmed = setup({ status: { err: null, confirmationStatus: "confirmed" } });
     expect(await confirmed.run("landed", { previous: "old-signature" })).toBe("old-signature");
     expect(confirmed.send).not.toHaveBeenCalled();
+  });
+
+  it("signs again after a stop between the reservation and the signature, also for another result", async () => {
+    for (const extra of [{}, { intent: "another result" }, { previous: "old-signature" }]) {
+      const t = setup();
+      await expect(t.run("stopped")).rejects.toThrow("The process ended.");
+      expect(existsSync(t.file("submit-1"))).toBe(true);
+      expect(await t.run("landed", extra)).toBe("landed-2");
+      expect(readFileSync(t.file("submit-1"), "utf8")).toBe(extra.intent ?? "intent");
+    }
+  });
+
+  it.each(["", '{"signature":"cut o'])("signs again when a stop cut off the record while it was written (%j)", async rest => {
+    const t = setup();
+    await expect(t.run("withheld")).rejects.toThrow("withheld");
+    writeFileSync(t.file("submit-1.signed"), rest);
+    expect(await t.run("landed")).toBe("landed-2");
+    expect(JSON.parse(readFileSync(t.file("submit-1.signed"), "utf8"))).toMatchObject({ dispatched: true });
+    expect(existsSync(t.file("submit-1.signed.next"))).toBe(false);
+  });
+
+  it("goes on when a stop left the record of an attempt without its reservation", async () => {
+    const t = setup();
+    await expect(t.run("withheld")).rejects.toThrow("withheld");
+    rmSync(t.file("submit-1"));
+    expect(await t.run("landed")).toBe("landed-2");
+  });
+
+  it("signs again after the saved transaction landed and failed for good, not while that can still change", async () => {
+    const err = { InstructionError: [2, { Custom: 1 }] };
+    const final = setup({ status: { err, confirmationStatus: "finalized" } });
+    await expect(final.run("rejected")).rejects.toThrow("Preflight");
+    expect(await final.run("landed")).toBe("landed-2");
+    expect(final.sendAndConfirm).not.toHaveBeenCalled();
+    const open = setup({ status: { err, confirmationStatus: "confirmed" } });
+    await expect(open.run("rejected")).rejects.toThrow("Preflight");
+    await expect(open.run("landed")).rejects.toThrow("requires chain confirmation");
+    expect(open.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses another result while a signed one may land", async () => {
+    const t = setup();
+    await expect(t.run("rejected")).rejects.toThrow("Preflight");
+    await expect(t.run("landed", { intent: "another result" })).rejects.toThrow("different signed operation");
+    expect(t.send).toHaveBeenCalledTimes(1);
   });
 });
