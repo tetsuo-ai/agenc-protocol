@@ -857,7 +857,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     gpa: rpc,
     contestHistory: (task, since, checkpoint) => network(() => readContestHistory(rpc, task, since, checkpoint)),
     escrowReceipt: (task, creator) => lookOn("escrow", task, look => readEscrowReceipt(rpc, task, creator, look), false),
-    findSettlementSignature: (task, worker) => findVerifiedSettlementSignature(rpc, task, undefined, worker),
+    findSettlementSignature: (task, worker) => findVerifiedSettlementSignature(rpc, task, undefined, worker, () => endedBy(task)),
     findEndSignature: (task) => lookOn("end", task, look => readEndSignature(rpc, task, undefined, look), false),
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),

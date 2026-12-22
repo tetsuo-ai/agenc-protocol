@@ -1,4 +1,4 @@
-import { getBase58Encoder, type Address } from "@solana/kit";
+import { getBase58Encoder, type Address, type Signature } from "@solana/kit";
 
 export const AGENC_PROGRAM_ID =
   "HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK" as Address;
@@ -17,12 +17,13 @@ type SignatureRecord = {
   signature?: unknown;
   err?: unknown;
   confirmationStatus?: unknown;
+  blockTime?: unknown;
 };
 
 type SettlementRpc = {
   getSignaturesForAddress(
     task: Address,
-    config: { limit: number; commitment: "finalized" },
+    config: { limit: number; commitment: "finalized"; before?: Signature },
   ): { send(): Promise<readonly SignatureRecord[]> };
   getTransaction(
     signature: string,
@@ -102,47 +103,64 @@ export function isVerifiedSettlementTransaction(
   });
 }
 
+/** A long history is read in pages of this many rows, and at most this many of them. */
+const HISTORY_ROWS = 100;
+const HISTORY_PAGES = 10;
+/** A block's own time and the time a program writes are the same clock. This much is left for rounding. */
+const ENDED_MARGIN_SECS = 60;
+
 /**
  * Scan a bounded finalized history and return only a transaction that actually
  * invoked an AgenC terminal settlement instruction for this exact Task PDA,
- * and for this worker's agent when one is given.
+ * and for this worker's agent when one is given. Anybody can name a task in a
+ * transaction, so in a history longer than `limit` rows from after the task
+ * ended (`endedAt`, unix seconds) are passed over unread.
  */
 export async function findVerifiedSettlementSignature(
   rpc: SettlementRpc,
   task: Address,
   limit = DEFAULT_SETTLEMENT_SIGNATURE_SCAN_LIMIT,
   worker?: Address,
+  endedAt?: () => Promise<number | null>,
 ): Promise<string | null> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("settlement signature scan limit must be in 1..100");
   }
-  const candidates = await rpc
-    .getSignaturesForAddress(task, { limit, commitment: "finalized" })
-    .send();
-  for (const candidate of candidates) {
-    if (
-      typeof candidate.signature !== "string" ||
-      candidate.err !== null ||
-      candidate.confirmationStatus !== "finalized"
-    ) {
-      continue;
-    }
-    const transaction = await rpc
-      .getTransaction(candidate.signature, {
-        commitment: "finalized",
-        encoding: "jsonParsed",
-        maxSupportedTransactionVersion: 0,
-      })
+  let before: Signature | undefined;
+  let ended: number | null | undefined;
+  let reads = 0;
+  for (let page = 0; page < HISTORY_PAGES; page += 1) {
+    const rows = page === 0 ? limit : HISTORY_ROWS;
+    const candidates = await rpc
+      .getSignaturesForAddress(task, { limit: rows, commitment: "finalized", ...(before && { before }) })
       .send();
-    if (
-      isVerifiedSettlementTransaction(transaction, {
-        task,
-        signature: candidate.signature,
-        ...(worker !== undefined && { worker }),
-      })
-    ) {
-      return candidate.signature;
+    if (candidates.length >= rows && ended === undefined) ended = await endedAt?.().catch(() => null) ?? null;
+    for (const candidate of candidates) {
+      if (typeof candidate.signature !== "string") continue;
+      before = candidate.signature as Signature;
+      if (candidate.err !== null || candidate.confirmationStatus !== "finalized") continue;
+      if (ended != null && candidate.blockTime != null && Number(candidate.blockTime) > ended + ENDED_MARGIN_SECS) continue;
+      if (reads === limit) return null;
+      reads += 1;
+      const transaction = await rpc
+        .getTransaction(candidate.signature, {
+          commitment: "finalized",
+          encoding: "jsonParsed",
+          maxSupportedTransactionVersion: 0,
+        })
+        .send();
+      if (
+        isVerifiedSettlementTransaction(transaction, {
+          task,
+          signature: candidate.signature,
+          ...(worker !== undefined && { worker }),
+        })
+      ) {
+        return candidate.signature;
+      }
     }
+    // Without the end of the task nothing says which rows can be passed over.
+    if (candidates.length < rows || ended === null) return null;
   }
   return null;
 }

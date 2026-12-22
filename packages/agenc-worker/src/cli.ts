@@ -30,6 +30,7 @@ import {
   createMarketplaceClient,
   createRpcTransport,
   taskThread,
+  getTaskDecoder,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   configFromEnv,
@@ -275,7 +276,10 @@ async function buildContext(
       baseUrl: config.taskThreadBaseUrl,
     }),
     findSettlementSignature: (task, worker) =>
-      findVerifiedSettlementSignature(rpc, task, undefined, worker),
+      findVerifiedSettlementSignature(rpc, task, undefined, worker, async () => {
+        const data = await readAccount(task);
+        return data === null ? null : Number(getTaskDecoder().decode(data).completedAt) || null;
+      }),
     // Live funding gates: registration checks the complete first-task budget;
     // every later fresh claim rechecks claim/submission rent, worst-case
     // contest deposit, and fee headroom immediately before broadcast.

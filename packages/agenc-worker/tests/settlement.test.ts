@@ -102,6 +102,30 @@ describe("verified settlement receipt attribution", () => {
     expect(calls).toEqual(["spam", SIGNATURE]);
   });
 
+  it.each([[5, 1], [150, 2], [900, 9]])("passes over %i transactions from after the task ended", async (later, pages) => {
+    const ENDED = 1_800_000_000, reads: string[] = [];
+    const rows = [
+      ...Array.from({ length: later }, (_, i) => ({ signature: `later ${i}`, err: null, confirmationStatus: "finalized", blockTime: BigInt(ENDED + 3_600) })),
+      { signature: SIGNATURE, err: null, confirmationStatus: "finalized", blockTime: BigInt(ENDED + 1) },
+      { signature: "claim", err: null, confirmationStatus: "finalized", blockTime: BigInt(ENDED - 600) },
+    ];
+    let asked = 0;
+    const rpc = {
+      getSignaturesForAddress: (_task: Address, { limit, before }: { limit: number; before?: string }) => ({ send: async () => {
+        asked += 1;
+        const from = before === undefined ? 0 : rows.findIndex((row) => row.signature === before) + 1;
+        return rows.slice(from, from + limit);
+      } }),
+      getTransaction: (signature: string) => ({ send: async () => { reads.push(signature); return signature === SIGNATURE ? transaction() : null; } }),
+    };
+    expect(await findVerifiedSettlementSignature(rpc, TASK, undefined, undefined, async () => ENDED)).toBe(SIGNATURE);
+    // A short history is read as before, and nobody asks when the task ended.
+    expect(reads).toEqual(later < 20 ? [...rows.slice(0, later).map((row) => row.signature), SIGNATURE] : [SIGNATURE]);
+    expect(asked).toBeLessThanOrEqual(pages + 1);
+    // While nobody knows when it ended, one look reads as much as before.
+    if (later > 20) expect(await findVerifiedSettlementSignature(rpc, TASK, undefined, undefined, async () => null)).toBeNull();
+  });
+
   it("returns null when no finalized terminal transaction can be proven", async () => {
     const rpc = {
       getSignaturesForAddress: () => ({
