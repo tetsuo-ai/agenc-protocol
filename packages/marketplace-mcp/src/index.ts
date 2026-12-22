@@ -49,6 +49,8 @@ export {
 
 export { buildToolContext } from "./context.js";
 
+export { type DiagnosticEndpoints } from "./redact.js";
+
 export {
   SERVER_NAME,
   SERVER_VERSION,

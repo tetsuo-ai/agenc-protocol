@@ -78,6 +78,13 @@ type EnvLike = Record<string, string | undefined>;
  */
 declare function resolveMcpConfig(env?: EnvLike): McpServerConfig;
 
+/** The configured values an error text can repeat: the endpoints and the key a server was built with. */
+interface DiagnosticEndpoints {
+    rpcUrl?: string | undefined;
+    indexerUrl?: string | undefined;
+    indexerApiKey?: string | undefined;
+}
+
 /**
  * Construct a {@link MarketplaceToolContext} from a server config.
  *
@@ -141,6 +148,12 @@ interface CreateMcpServerOptions {
      * readonly set (+ prepare set when `enableMutations`).
      */
     tools?: ReadonlyArray<MarketplaceTool>;
+    /**
+     * The endpoints and key behind `context`, so that no error text repeats them.
+     * Known already for a context from `buildToolContext`; pass the resolved
+     * config here when you put the context together yourself.
+     */
+    config?: DiagnosticEndpoints;
 }
 /** The result of {@link createMarketplaceMcpServer}: the wired MCP server. */
 interface MarketplaceMcpServer {
@@ -181,4 +194,4 @@ declare function selectTools(enableMutations: boolean): ReadonlyArray<Marketplac
  */
 declare function createMarketplaceMcpServer(options: CreateMcpServerOptions): MarketplaceMcpServer;
 
-export { type CreateMcpServerOptions, DEFAULT_RPC_URL, type EnvLike, type MarketplaceCluster, type MarketplaceMcpServer, type McpServerConfig, SERVER_NAME, SERVER_VERSION, buildToolContext, createMarketplaceMcpServer, envFlag, resolveMcpConfig, selectTools };
+export { type CreateMcpServerOptions, DEFAULT_RPC_URL, type DiagnosticEndpoints, type EnvLike, type MarketplaceCluster, type MarketplaceMcpServer, type McpServerConfig, SERVER_NAME, SERVER_VERSION, buildToolContext, createMarketplaceMcpServer, envFlag, resolveMcpConfig, selectTools };

@@ -44,7 +44,12 @@ import {
   type MarketplaceToolContext,
   type MarketplaceToolRegistry,
 } from "@tetsuo-ai/marketplace-tools";
-import { sanitizeDiagnostic } from "./redact.js";
+import { contextEndpoints } from "./context.js";
+import {
+  createDiagnosticSanitizer,
+  sanitizeDiagnostic,
+  type DiagnosticEndpoints,
+} from "./redact.js";
 
 /** This package's name + version, surfaced in the MCP `serverInfo`. */
 export const SERVER_NAME = "@tetsuo-ai/marketplace-mcp";
@@ -68,6 +73,12 @@ export interface CreateMcpServerOptions {
    * readonly set (+ prepare set when `enableMutations`).
    */
   tools?: ReadonlyArray<MarketplaceTool>;
+  /**
+   * The endpoints and key behind `context`, so that no error text repeats them.
+   * Known already for a context from `buildToolContext`; pass the resolved
+   * config here when you put the context together yourself.
+   */
+  config?: DiagnosticEndpoints;
 }
 
 /** The result of {@link createMarketplaceMcpServer}: the wired MCP server. */
@@ -140,6 +151,9 @@ export function createMarketplaceMcpServer(
   const requestedTools = options.tools ?? selectTools(enableMutations);
   const registry = createToolRegistry(requestedTools);
   const tools = [...registry.values()];
+  const sanitize = createDiagnosticSanitizer(
+    options.config ?? contextEndpoints(context),
+  );
 
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -175,7 +189,7 @@ export function createMarketplaceMcpServer(
       };
       return callResult;
     } catch (error) {
-      return toErrorResult(name, error);
+      return toErrorResult(name, error, sanitize);
     }
   });
 
@@ -212,10 +226,11 @@ function toStructured(result: unknown): Record<string, unknown> {
 export function toErrorResult(
   toolName: string,
   error: unknown,
+  sanitize: (text: string) => string = sanitizeDiagnostic,
 ): CallToolResult {
   const code =
     error instanceof MarketplaceToolError ? error.code : "TOOL_ERROR";
-  const message = sanitizeDiagnostic(
+  const message = sanitize(
     error instanceof Error ? error.message : String(error),
   );
   return {

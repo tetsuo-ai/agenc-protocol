@@ -19,6 +19,17 @@ import type {
   MarketplaceToolContext,
 } from "@tetsuo-ai/marketplace-tools";
 import type { McpServerConfig } from "./config.js";
+import type { DiagnosticEndpoints } from "./redact.js";
+
+/** The endpoints each context was built from, for the texts of its errors. */
+const endpoints = new WeakMap<MarketplaceToolContext, DiagnosticEndpoints>();
+
+/** The endpoints of a context that {@link buildToolContext} made. */
+export function contextEndpoints(
+  context: MarketplaceToolContext,
+): DiagnosticEndpoints | undefined {
+  return endpoints.get(context);
+}
 
 /**
  * Construct a {@link MarketplaceToolContext} from a server config.
@@ -58,5 +69,10 @@ export function buildToolContext(
   if (config.programAddress !== undefined) {
     ctx.programAddress = config.programAddress;
   }
+  endpoints.set(ctx, {
+    rpcUrl: config.rpcUrl,
+    indexerUrl: config.indexerUrl,
+    indexerApiKey: config.indexerApiKey,
+  });
   return ctx;
 }

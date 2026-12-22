@@ -32,7 +32,10 @@ Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK`.
 - **Endpoint URLs are redacted in diagnostics.** RPC and indexer URLs are redacted to
   their origin in **all** diagnostic output — boot/config logs, the fatal error handler,
   and tool-error results — so a URL carrying credentials in its path or query can never
-  leak into logs or a model's context (2026-07 audit L-4).
+  leak into logs or a model's context (2026-07 audit L-4). A server built in code uses the
+  configuration given to `buildToolContext`, and `process.env` as well. Pass the resolved
+  config as `config` to `createMarketplaceMcpServer` when you put the context together
+  yourself.
 - **Advertised schemas are enforced.** Every `tools/call` argument object is validated
   against the exact immutable schema returned by `tools/list` before dispatch. Missing,
   mistyped, out-of-range, nested-invalid, and undeclared fields return a sanitized tool
