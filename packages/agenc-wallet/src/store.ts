@@ -26,6 +26,13 @@ export const STATE_VERSION = 1;
 export const MAX_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_ACTIVITY = 1_000;
 const MAX_FINISHED_JOBS = 500;
+/** Only very long texts bring the records to this size. The oldest that hold no money then fall off, so open money can always be saved. */
+export const ROOMY_BYTES = 24 * 1024 * 1024;
+/** Requests that may wait for the owner at once: so many of one agent, and so much room for all of them. */
+export const MAX_WAITING_REQUESTS = 24;
+export const MAX_WAITING_BYTES = 4 * 1024 * 1024;
+/** Records of an older version can hold more. Their oldest requests lapse until this fits. */
+const MAX_KEPT_WAITING_BYTES = 5 * 1024 * 1024;
 export const MAX_WORK_RECORD_CACHE_BYTES = 4 * 1024 * 1024;
 const MAX_WORK_RECORDS = 1_000;
 
@@ -614,6 +621,70 @@ function isFinished(job: JobRecord): boolean {
   );
 }
 
+const sizeOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+
+/** Refuse one more request when this agent has too many waiting already, or all of them together take too much room. */
+export function admitWaitingRequest(state: Readonly<WalletState>, agentId: string, now: number): void {
+  const waiting = Object.values(state.approvals).filter((approval) => approval.status === "pending" && approval.expiresAt > now);
+  if (waiting.filter((approval) => approval.agentId === agentId).length >= MAX_WAITING_REQUESTS ||
+      waiting.reduce((sum, approval) => sum + sizeOf([approval, state.jobs[approval.jobId]]), 0) >= MAX_WAITING_BYTES)
+    throw new WalletError("NOT_ALLOWED", "Too many requests wait for the owner's answer. Try again after some of them are answered.");
+}
+
+/** Oldest first. */
+function finishedJobs(state: WalletState): JobRecord[] {
+  return Object.values(state.jobs).filter(isFinished).sort((a, b) => a.updatedAt - b.updatedAt);
+}
+
+function dropFinished(state: WalletState, jobs: readonly JobRecord[]): void {
+  for (const job of jobs) {
+    if (job.contestRegistration && job.terms?.contest && job.role === "buying" && job.payer === "main")
+      (state.contestRegistrations ??= {})[job.id] = job.contestRegistration;
+    if (job.idempotencyKey) {
+      const key = JSON.stringify([job.agentId, job.kind ?? "hire", job.idempotencyKey]);
+      (state.callReceipts ??= {})[key] = {
+        ...job, jobSpec: {}, result: null, changes: [],
+      };
+    }
+    delete state.jobs[job.id];
+  }
+  const liveJobs = new Set(Object.keys(state.jobs));
+  for (const approval of Object.values(state.approvals)) {
+    if (approval.status !== "pending" && !liveJobs.has(approval.jobId)) {
+      delete state.approvals[approval.id];
+    }
+  }
+}
+
+/** Bring records of `bytes` back to ROOMY_BYTES: waiting requests an older version let grow, then the oldest finished jobs. */
+function trim(state: WalletState, bytes: number): void {
+  const approvalBytes = new Map<string, number>();
+  for (const approval of Object.values(state.approvals))
+    approvalBytes.set(approval.jobId, (approvalBytes.get(approval.jobId) ?? 0) + sizeOf(approval));
+  const jobBytes = (job: JobRecord): number => sizeOf(job) + (approvalBytes.get(job.id) ?? 0);
+  const waiting = Object.values(state.approvals)
+    .filter((approval) => approval.status === "pending" && state.jobs[approval.jobId]?.phase === "needs_approval")
+    .sort((a, b) => a.createdAt - b.createdAt);
+  let waitingBytes = waiting.reduce((sum, approval) => sum + jobBytes(state.jobs[approval.jobId]!), 0);
+  for (const approval of waiting) {
+    if (waitingBytes <= MAX_KEPT_WAITING_BYTES) break;
+    const job = state.jobs[approval.jobId]!;
+    // A restored job may have been funded after the backup: the chain is asked before it can lapse.
+    if (job.fundingUnknown) continue;
+    waitingBytes -= jobBytes(job);
+    approval.status = "expired";
+    job.phase = "declined";
+    job.error = "Nobody approved this in time. Nothing was spent.";
+  }
+  const old: JobRecord[] = [];
+  for (const job of finishedJobs(state)) {
+    if (bytes <= ROOMY_BYTES) break;
+    bytes -= jobBytes(job);
+    old.push(job);
+  }
+  dropFinished(state, old);
+}
+
 /** Keep the file bounded: old finished jobs and old activity fall off. */
 function prune(state: WalletState): void {
   // Complete worker request evidence lives in its archive. These are disposable
@@ -639,26 +710,8 @@ function prune(state: WalletState): void {
   if (state.activity.length > MAX_ACTIVITY) {
     state.activity = state.activity.slice(state.activity.length - MAX_ACTIVITY);
   }
-  const finished = Object.values(state.jobs)
-    .filter(isFinished)
-    .sort((a, b) => a.updatedAt - b.updatedAt);
-  for (const job of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS))) {
-    if (job.contestRegistration && job.terms?.contest && job.role === "buying" && job.payer === "main")
-      (state.contestRegistrations ??= {})[job.id] = job.contestRegistration;
-    if (job.idempotencyKey) {
-      const key = JSON.stringify([job.agentId, job.kind ?? "hire", job.idempotencyKey]);
-      (state.callReceipts ??= {})[key] = {
-        ...job, jobSpec: {}, result: null, changes: [],
-      };
-    }
-    delete state.jobs[job.id];
-  }
-  const liveJobs = new Set(Object.keys(state.jobs));
-  for (const approval of Object.values(state.approvals)) {
-    if (approval.status !== "pending" && !liveJobs.has(approval.jobId)) {
-      delete state.approvals[approval.id];
-    }
-  }
+  const finished = finishedJobs(state);
+  dropFinished(state, finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS)));
 }
 
 function busy(): WalletError {
@@ -878,7 +931,12 @@ export class StateStore {
   }
 
   #save(): void {
-    const serialized = JSON.stringify(this.#state);
+    let serialized = JSON.stringify(this.#state);
+    const bytes = Buffer.byteLength(serialized);
+    if (bytes > ROOMY_BYTES) {
+      trim(this.#state, bytes);
+      serialized = JSON.stringify(this.#state);
+    }
     if (Buffer.byteLength(serialized) > MAX_STATE_BYTES) {
       throw new WalletError("INTERNAL", "The wallet's records exceed the storage limit.");
     }

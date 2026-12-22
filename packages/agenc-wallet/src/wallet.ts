@@ -255,6 +255,7 @@ import {
 import type { AgentRegistration } from "@tetsuo-ai/marketplace-sdk";
 import {
   acquireServiceLock,
+  admitWaitingRequest,
   StateStore,
   type ApprovalRecord,
   type AgentRecord,
@@ -3636,7 +3637,7 @@ export class AgencWallet {
         if (replaces) {
           if (draft.approvals[replaces]?.status !== "pending") throw new WalletError("NOT_AVAILABLE", "The original quote expired.");
           draft.approvals[replaces]!.status = "expired";
-        }
+        } else admitWaitingRequest(draft, job.agentId, now);
         draft.approvals[approvalId] = approval;
       });
       this.#emit({ type: "approval", approvalId });
