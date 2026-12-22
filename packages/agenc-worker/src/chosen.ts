@@ -24,6 +24,7 @@ export { chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeC
 import { chosenResult, isOwnResult } from "./chosen-own.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
 import { ONE_TRY_OVER } from "./one-job.js";
+import { SHARE_TO_RECORD } from "./pay-shares.js";
 import { resultDataFromHashHex, resultPlaceholderUri, uploadResult } from "./result.js";
 import { redactSensitiveText } from "./redact.js";
 
@@ -279,7 +280,7 @@ async function inspect(context: WorkerContext, agent: WorkerAgent, task: Address
     if (!verified || outcome.status !== "dry-run") {
       const refusal = roomRefusal();
       if (refusal) return refusal;
-      if (outcome.status === "skipped" && outcome.reason === ONE_TRY_OVER) return refused("policy", ONE_TRY_OVER);
+      if (outcome.status === "skipped" && (outcome.reason === ONE_TRY_OVER || outcome.reason === SHARE_TO_RECORD)) return refused("policy", outcome.reason);
       // The room's check refused it (a failed self-test, a room that cannot start): the room's words, never a failed
       // read's (0.1.23: T10 read "could not verify this task" while the room's check said why). Its own sentence for
       // people is the host's to say: what it found is kept outside the wallet.
@@ -464,7 +465,7 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
   }
   if (result.status === "held") return;
   if (result.status === "skipped" && result.reason === TOO_LITTLE_TIME) throw notTakeable("late");
-  if (result.status === "skipped" && result.reason === SHARED_JOB) throw new ChosenWorkRefused(SHARED_JOB, false);
+  if (result.status === "skipped" && (result.reason === SHARED_JOB || result.reason === SHARE_TO_RECORD)) throw new ChosenWorkRefused(result.reason, false);
   // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
   if (result.status === "skipped" && result.reason === "no-longer-open") {
     const eligibility = await takeableNow(ctx, agent, task).catch(() => null);

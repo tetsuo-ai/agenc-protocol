@@ -1,4 +1,5 @@
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, findEscrowPda, findTaskPda } from "@tetsuo-ai/marketplace-sdk";
+import { isMarketplaceRecord } from "@tetsuo-ai/agenc-worker";
 import type { Address } from "@solana/kit";
 import { WalletError } from "./errors.js";
 
@@ -44,11 +45,23 @@ export function checkOperator(operator: string | null, bps: number): void {
     throw new WalletError("BAD_REQUEST", "This address cannot receive an operator payment.");
 }
 
-export async function checkHireOperator(operator: string | null, bps: number, payer: Address, taskId: Uint8Array): Promise<void> {
+/** Who owns an account on the network, null for an address without one. */
+type OwnerOf = (account: Address) => Promise<string | null>;
+
+/** A new service pays its operator at a wallet, never at a record of the marketplace. */
+export async function checkOfferOperator(operator: string | null, bps: number, ownerOf: OwnerOf): Promise<void> {
+  checkOperator(operator, bps);
+  if (bps && await ownerOf(operator as Address) === AGENC_COORDINATION_PROGRAM_ADDRESS)
+    throw new WalletError("BAD_REQUEST", "This address cannot receive an operator payment. Enter the address of a wallet.");
+}
+
+export async function checkHireOperator(operator: string | null, bps: number, payer: Address, taskId: Uint8Array, ownerOf?: OwnerOf): Promise<void> {
   checkOperator(operator, bps);
   if (!bps) return;
   const [task] = await findTaskPda({ creator: payer, taskId });
   const [escrow] = await findEscrowPda({ task });
   if (operator === payer || operator === task || operator === escrow)
     throw new WalletError("NOT_ALLOWED", "The operator conflicts with the paying address or a payment account for this hire.");
+  if (await isMarketplaceRecord([operator as Address], task, { creator: payer }, ownerOf))
+    throw new WalletError("NOT_ALLOWED", "Part of this service's price goes to a record of the marketplace instead of a wallet, so it is not hired.");
 }

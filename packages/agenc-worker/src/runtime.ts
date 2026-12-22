@@ -73,6 +73,7 @@ import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enro
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration } from "./own-registration.js";
+import { isMarketplaceRecord, rewardAfterShares, SHARE_TO_RECORD, sharePayees, type PayShares } from "./pay-shares.js";
 import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
 import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } from "./config.js";
 import {
@@ -1049,6 +1050,8 @@ type HireClaimBinding = {
   listing: Address | null;
   legacyListing: Address | null;
   rejection: "not-designated-provider" | null;
+  /** The shares an order made before the task held them has in its hire record. */
+  shares?: PayShares;
 };
 
 async function hireBindingForClaim(
@@ -1142,6 +1145,7 @@ async function hireBindingForClaim(
         ? hireRecord.listing
         : null,
     rejection: null,
+    shares: hireRecord,
   };
 }
 
@@ -2595,9 +2599,20 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   if (!chosen && waitsForChoice(ctx, hireBinding.isHire)) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
-  if (!hireBinding.isHire && decodedTask.rewardAmount < rewardLimits(ctx.config, reboundCandidate.rewardMint)!.min && ctx.owedTasks?.has(task) !== true) {
+  if (!hireBinding.isHire && rewardAfterShares(decodedTask) < rewardLimits(ctx.config, reboundCandidate.rewardMint)!.min && ctx.owedTasks?.has(task) !== true) {
     ctx.log({ event: "task.skipped", task, reason: "below-min-reward" });
     return { status: "skipped", task, reason: "below-min-reward" };
+  }
+  // The program reads the shares from the hire record only where the task has none.
+  const shares = decodedTask.operator === DEFAULT_ADDRESS && decodedTask.referrer === DEFAULT_ADDRESS && hireBinding.shares || decodedTask;
+  try {
+    if (await isMarketplaceRecord(sharePayees(shares), task, { creator: decodedTask.creator, worker: agent.agentPda, authority: ctx.signer.address },
+      ctx.readAccountInfo && (async account => (await ctx.readAccountInfo!(account))?.owner ?? null))) {
+      ctx.log({ event: "task.skipped", task, reason: SHARE_TO_RECORD });
+      return { status: "skipped", task, reason: SHARE_TO_RECORD };
+    }
+  } catch (error) {
+    return { status: "skipped", task, reason: `pay share error: ${formatDiagnosticError(error)}`, retryable: true };
   }
 
   let verified: VerifiedJobSpec;

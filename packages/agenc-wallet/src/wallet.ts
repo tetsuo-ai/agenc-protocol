@@ -62,7 +62,7 @@ import { abortableTransport, fundedOfferId, inTransportScope, scopeAdapterReques
 import { describeSendFailure } from "./send-refusal.js";
 import { recordListingCreation, recordSellerDecision, sellerReceipt } from "./seller-operation.js";
 import { saveSellerOffer, type SellerEffect, type SellerDecision } from "./seller-decision.js";
-import { checkHireOperator, checkOperator } from "./payable-operator.js";
+import { checkHireOperator, checkOfferOperator, checkOperator } from "./payable-operator.js";
 import { fillCatalogTerms, reducesListingCapacity, resolveTerms, sameChainTerms, sellerProceeds, storedTerms } from "./seller-terms.js";
 import { sellerListingSpec, SUPPLIER_CURRENCY } from "./seller-terms.js";
 import { readListingsNow } from "./listing-now.js";
@@ -3424,7 +3424,7 @@ export class AgencWallet {
     if (payingCreator !== undefined && payingCreator !== (agentPays ? agent.address : this.mainAddress))
       throw new WalletError("PRICE_CHANGED", "The paying wallet changed while quoting. Request a new quote.");
     const taskId = values.randomId32();
-    await checkHireOperator(terms.operator, terms.operatorFeeBps, agentPays ? agent.address as Address : this.mainAddress, taskId);
+    await checkHireOperator(terms.operator, terms.operatorFeeBps, agentPays ? agent.address as Address : this.mainAddress, taskId, this.#ownerOf);
 
     const now = this.#now();
     const jobId = newId("job");
@@ -4170,7 +4170,7 @@ export class AgencWallet {
           terms.operator !== split.operator || terms.operatorFeeBps !== split.operatorFeeBps) {
         throw new WalletError("PRICE_CHANGED", "The listing or its payout terms changed. Request a fresh hire quote.");
       }
-      await checkHireOperator(terms.operator, terms.operatorFeeBps, address, values.hexToBytes(job.taskIdHex));
+      await checkHireOperator(terms.operator, terms.operatorFeeBps, address, values.hexToBytes(job.taskIdHex), this.#ownerOf);
     }
     if (job.terms.contest) {
       const costs = await entrantCosts(this.#chain);
@@ -10666,6 +10666,8 @@ export class AgencWallet {
     return remaining <= 0n ? 0n : (remaining * 10_000_000n) / rateMicros;
   }
 
+  readonly #ownerOf = async (account: Address) => (await this.#chain.readRawAccount(account))?.owner ?? null;
+
   /** Live funding plan. No signer, upload or transaction is used. */
   async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string): Promise<EarnFundingQuote> {
     const rate = await this.#freshRate().catch(() => null);
@@ -10691,7 +10693,9 @@ export class AgencWallet {
         if (offer.id === quotedOfferId) offer.depositUnits = String(amount);
       } else this.#checkOfferPrice(BigInt(offer.priceLamports));
       const terms = storedTerms(offer);
-      checkOperator(terms.operator, terms.operatorFeeBps);
+      // A service that is set now. One that is offered already keeps its terms.
+      if (offer.id === quotedOfferId) await checkOfferOperator(terms.operator, terms.operatorFeeBps, this.#ownerOf);
+      else checkOperator(terms.operator, terms.operatorFeeBps);
     }
     const price =
       wanted.length === 0

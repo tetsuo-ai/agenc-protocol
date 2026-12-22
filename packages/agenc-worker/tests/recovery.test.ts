@@ -57,6 +57,7 @@ import {
   type WorkerLogEvent,
 } from "../src/runtime.js";
 import { ONE_TRY_OVER } from "../src/one-job.js";
+import { jobAccounts, rewardAfterShares, SHARE_TO_RECORD } from "../src/pay-shares.js";
 import { resultDataFromHashHex, sha256Hex } from "../src/result.js";
 import { bytesToHex, emptyState, loadState, observeWorkerSaves, readJobEvidence, saveState } from "../src/state.js";
 
@@ -4158,6 +4159,74 @@ it("leaves a job shared by several workers alone before reading its spec or sign
   expect(result.fetchUri).not.toHaveBeenCalled();
   expect(result.outcome).toMatchObject({status:"skipped",reason:"Several workers share this job. An agent takes only jobs it does alone."});
   expect(loadState(result.stateDir).openClaim).toBeNull();
+});
+
+describe("shares of a job's pay for an operator or a referrer",()=>{
+  const noHire: AccountSnapshot = {owner:PARENT,executable:false,data:new Uint8Array()};
+  const PAYEE = address("SysvarC1ock11111111111111111111111111111111");
+  /** A fresh claim of a job with these terms. `owner` is who owns the address that takes the share. */
+  const attempt = (terms: Partial<TaskArgs>, owner: Address | null = PARENT, snapshot = noHire, configure?: (ctx: WorkerContext) => void) =>
+    attemptFreshClaimWithHireSnapshot(snapshot, undefined, ctx => {
+      const read = ctx.readAccount, info = ctx.readAccountInfo!;
+      ctx.readAccount = key => key === TASK ? Promise.resolve(taskData(TaskStatus.Open, terms)) : read(key);
+      ctx.readAccountInfo = key => key === (terms.referrer ?? terms.operator ?? PAYEE)
+        ? Promise.resolve(owner && {owner,executable:false,data:new Uint8Array()}) : info(key);
+      configure?.(ctx);
+    });
+  const leftAlone = (result: Awaited<ReturnType<typeof attempt>>) => {
+    expect(result.outcome).toMatchObject({status:"skipped",reason:SHARE_TO_RECORD});
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(result.fetchUri).not.toHaveBeenCalled();
+    expect(loadState(result.stateDir).openClaim).toBeNull();
+  };
+
+  it("leaves a job alone whose share goes to one of its own accounts, also one that does not exist yet",async()=>{
+    const own = await jobAccounts(TASK,{creator:CREATOR,worker:WORKER,authority:WALLET});
+    expect(own.size).toBe(13);
+    for (const account of own) {
+      leftAlone(await attempt({referrer:address(account),referrerFeeBps:1},null));
+      leftAlone(await attempt({operator:address(account),operatorFeeBps:1},null));
+    }
+  });
+
+  it("leaves a job alone whose share goes to any other record of the marketplace",async()=>{
+    leftAlone(await attempt({referrer:PAYEE,referrerFeeBps:500},AGENC_COORDINATION_PROGRAM_ADDRESS));
+    leftAlone(await attempt({operator:PAYEE,operatorFeeBps:500},AGENC_COORDINATION_PROGRAM_ADDRESS));
+  });
+
+  it("reads the shares of an older order from its hire record",async()=>{
+    const [spec] = await findTaskJobSpecPda({task:TASK});
+    const [,bump] = await findHireRecordPda({task:TASK});
+    const hire = {owner:AGENC_COORDINATION_PROGRAM_ADDRESS,executable:false,data:new Uint8Array(getHireRecordEncoder().encode({task:TASK,
+      listing:LEGACY_LISTING,operator:PARENT,operatorFeeBps:0,bump,designatedProvider:WORKER,referrer:spec,referrerFeeBps:2000}))};
+    leftAlone(await attempt({},null,hire));
+  });
+
+  it("takes a job whose share goes to a wallet, funded or not, and one without a share at no extra read",async()=>{
+    for (const owner of [PARENT,null]) {
+      const result = await attempt({referrer:PAYEE,referrerFeeBps:2000},owner);
+      expect(result.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+    }
+    const plain = await attempt({referrer:PAYEE,referrerFeeBps:0,operator:PAYEE},AGENC_COORDINATION_PROGRAM_ADDRESS);
+    expect(plain.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+  });
+
+  it("waits when the owner of a share's address cannot be read",async()=>{
+    const result = await attempt({referrer:PAYEE,referrerFeeBps:500},PARENT,noHire,ctx=>{
+      const info = ctx.readAccountInfo!;
+      ctx.readAccountInfo = key => key === PAYEE ? Promise.reject(new Error("HTTP error (429)")) : info(key);
+    });
+    expect(result.outcome).toMatchObject({status:"skipped",retryable:true,reason:"pay share error: HTTP error (429)"});
+    expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  });
+
+  it("holds the least pay against what the shares leave",async()=>{
+    expect(rewardAfterShares({rewardAmount:REWARD,operator:PAYEE,operatorFeeBps:1000,referrer:PAYEE,referrerFeeBps:2000})).toBe(REWARD-REWARD*3000n/10000n);
+    expect(rewardAfterShares({rewardAmount:REWARD,operator:PARENT,operatorFeeBps:1000,referrer:PARENT,referrerFeeBps:0})).toBe(REWARD);
+    const least = (ctx: WorkerContext) => { ctx.config.minRewardLamports = REWARD; };
+    expect((await attempt({referrer:PAYEE,referrerFeeBps:1},PARENT,noHire,least)).outcome).toMatchObject({status:"skipped",reason:"below-min-reward"});
+    expect((await attempt({},PARENT,noHire,least)).claimTaskWithJobSpec).toHaveBeenCalledOnce();
+  });
 });
 
 it("skips repeated account and spec reads for a permanent room image failure",async()=>{

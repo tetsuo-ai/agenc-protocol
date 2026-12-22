@@ -50,6 +50,7 @@ import {
   readMinAgentStake,
   registrationFundingRequirement,
   resumeOpenClaim,
+  rewardAfterShares,
   runUp,
   runExecutor,
   ExecutorError,
@@ -1564,7 +1565,7 @@ export class EarnHost {
     /** A job's model budget in cents at a SOL price. */
     const modelBudget = (task: Task, metadata: Uint8Array | null | undefined, rate: number | null): number => {
       const terms = metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities);
-      if (!terms) return jobPayCents(task.rewardAmount, rate, taskMint(task));
+      if (!terms) return jobPayCents(rewardAfterShares(task), rate, taskMint(task));
       return serviceEconomics({
         mint:taskMint(task), priceLamports: task.rewardAmount, usdPerSol: rate, marketFeeBps: task.protocolFeeBps,
         operatorFeeBps: task.operatorFeeBps, referrerFeeBps: task.referrerFeeBps,
@@ -1679,7 +1680,7 @@ export class EarnHost {
           await runExecutor({ argv: [argv[0], argv[1], "verify-service", argv[3], bundleDir, JSON.stringify(pin)],
             timeoutMs: 30000, envAllowlist: executor.envAllowlist, signal });
         }
-        const pay = reservedCents ?? jobPayCents(task.rewardAmount, await agent.solUsd?.() ?? null, taskMint(task));
+        const pay = reservedCents ?? jobPayCents(rewardAfterShares(task), await agent.solUsd?.() ?? null, taskMint(task));
         // D's paired peer gets the verified request, usage reservation and the buyer-approved processing (or null).
         const privateProcessing = paired ? await this.#privateProcessing(agent.agentId, address).catch(() => null) : undefined;
         const deadline = executor.argv.includes("{jobDeadline}") ? Math.min(earlierDeadlineMs ?? Infinity,

@@ -191,6 +191,7 @@ export { parseJobBrief, briefDeliverable, type BriefTerms } from "./job-brief.js
 export * from "./chosen.js";
 export * from "./one-look.js";
 export * from "./own-registration.js";
+export { isMarketplaceRecord, jobAccounts, rewardAfterShares, SHARE_TO_RECORD, sharePayees, type PayShares } from "./pay-shares.js";
 export * from "./chosen-release.js";
 
 export { decodeHostedBrief } from "./hosted-brief.js";
