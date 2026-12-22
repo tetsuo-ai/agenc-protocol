@@ -581,13 +581,24 @@ export function claimFundingRequirement(
 }
 
 /**
+ * Whether the buyer reviews every entry and picks a winner. Without that
+ * review the first delivery is paid, and the program treats a claim like that
+ * of any other job: its deposit, its early return and its end.
+ */
+function isContest(task: Task): boolean {
+  return (
+    (task.reserved[0] ?? 0) >= 1 &&
+    task.taskType === TaskType.Competitive &&
+    MANUAL_VALIDATION_SENTINEL.every((byte, i) => task.constraintHash[i] === byte)
+  );
+}
+
+/**
  * The deposit a claim of `task` puts down: the contest entry deposit for a
  * contest task, otherwise 10% of the worker's share with the 0.005 SOL floor.
  */
 export function claimDepositFor(task: Task): bigint {
-  const contest =
-    (task.reserved[0] ?? 0) >= 1 && task.taskType === TaskType.Competitive;
-  return contest
+  return isContest(task)
     ? CONTEST_ENTRY_DEPOSIT_LAMPORTS
     : values.claimDepositForTask(task);
 }
@@ -1690,7 +1701,7 @@ async function giveUpForSellerSetup(
   /** Why a chosen claim was not given back, for its owner's record. */
   let kept = "";
   // The task as read before the claim may still say Open: the claim itself decides.
-  if (decodedTask.taskType === TaskType.Competitive || decodedTask.taskType === TaskType.BidExclusive) {
+  if (isContest(decodedTask) || decodedTask.taskType === TaskType.BidExclusive) {
     kept = SELLER_SETUP_KEPT.contest;
   } else if (missingPR && (marker.submission || marker.revisionSubmissionCount !== undefined || marker.chosenAttempt)) {
     kept = "; prior work needs owner review";

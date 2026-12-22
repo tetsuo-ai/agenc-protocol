@@ -52,7 +52,7 @@ async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
   const reputation = !claimed && worker.reputation > 1000 ? Math.max(1000, worker.reputation - periods * 50) : worker.reputation;
   const discount = reputation >= 9500 ? 15 : reputation >= 9000 ? 10 : reputation >= 8000 ? 5 : 0;
   const protocolFeeBps = data.protocolFeeBps === 0 ? 0 : Math.max(1, data.protocolFeeBps - discount);
-  const contest = data.taskType === TaskType.Competitive && (data.reserved[0] ?? 0) >= 1;
+  const contest = !direct && data.taskType === TaskType.Competitive && (data.reserved[0] ?? 0) >= 1;
   const terms = await workerTerms(ctx, task, data);
   const slot = terms?.deposits.indexOf(agent.agentPda) ?? -1;
   const deposit = terms ? (claimed && slot < 0 ? 0n : terms.deposit) : claimDepositFor(data);
@@ -74,7 +74,7 @@ async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
     payoutValue: money(payout, terms?.mint, terms?.decimals),
     depositValue: money(deposit, terms?.mint, terms?.decimals),
     worker: ctx.signer.address, buyer: data.creator, treasury: getProtocolConfigDecoder().decode(protocolBytes).treasury,
-    direct, contest, selectionDeadline: contest ? Number(data.deadline + facade.CONTEST_SELECTION_WINDOW_SECS) : null,
+    direct, contest, ...(data.taskType === TaskType.Competitive && !contest && { race: true }), selectionDeadline: contest ? Number(data.deadline + facade.CONTEST_SELECTION_WINDOW_SECS) : null,
     deposit: deposit.toString(), deadline: Number(data.deadline), reviewSeconds: Number(config?.reviewWindowSecs ?? 0),
   };
 }

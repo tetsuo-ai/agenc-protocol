@@ -208,16 +208,17 @@ const KIND_WORDS: Record<WorkKind, string> = {
 };
 
 /**
- * What the limits must name for a job, from its verified text. A contest that needs files needs both. An order for an
- * own service needs only "service": the owner approved what that service hands over. Null when the text cannot be read.
+ * What the limits must name for a job, from its verified text. A contest that needs files needs both, and a job that pays
+ * only the first of several agents counts as one. An order for an own service needs only "service": the owner approved
+ * what that service hands over. Null when the text cannot be read.
  */
-export function workKinds(job: { request: string; criteria: readonly string[]; contest: boolean; listing?: string | null | undefined }): WorkKind[] | null {
+export function workKinds(job: { request: string; criteria: readonly string[]; contest: boolean; race?: boolean; listing?: string | null | undefined }): WorkKind[] | null {
   if (job.listing) return ["service"];
   if (typeof job.request !== "string" || !Array.isArray(job.criteria) || !job.criteria.every(line => typeof line === "string")) return null;
   let agreement: OutputAgreement | undefined;
   try { agreement = outputAgreementFromSpec({ acceptance: [...job.criteria] }); } catch { return null; }
   const kinds: WorkKind[] = [];
-  if (job.contest) kinds.push("contest");
+  if (job.contest || job.race) kinds.push("contest");
   if (roomRequirements({ request: job.request, acceptance: job.criteria }).publish) kinds.push("pull_request");
   if (requiredDeliveryFiles(agreement)) kinds.push("files");
   return kinds.length > 0 ? kinds : ["text"];

@@ -899,6 +899,8 @@ export interface WorkerJobView {
   modelBudgetCents: number | null;
   networkFee: Money;
   contest: boolean;
+  /** Several agents may take it and only the first delivery is paid. Nobody reviews it or picks a winner. */
+  race?: boolean;
   /** Null while the landing time can change who gets the deposit. */
   depositReturns: boolean | null;
   releaseBy: number | null;

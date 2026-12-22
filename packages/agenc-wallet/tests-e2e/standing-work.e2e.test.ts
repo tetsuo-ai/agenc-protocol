@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadState } from "@tetsuo-ai/agenc-worker";
+import { getTaskDecoder, getTaskEncoder, TaskType } from "@tetsuo-ai/marketplace-sdk";
 import { connectWallet } from "../src/client/index.js";
 import { serveWallet } from "../src/server.js";
 import { dropLimits } from "../src/standing-limits.js";
 import { StateStore } from "../src/store.js";
 import type { AgencWallet } from "../src/wallet.js";
-import { eventually, setEarnWithApproval, type World } from "./harness.js";
+import { CENT, eventually, setEarnWithApproval, type World } from "./harness.js";
 import { chainMs, CURRENCIES, executor, limitsFor, openJob, workingWorld } from "./standing-world.js";
 
 let world: World | undefined;
@@ -241,6 +242,54 @@ it("the kind comes from the verified job text, not from what the agent says", as
   await wallet.setLimits(id, await limitsFor(world, { work: { kinds: ["files"] } }));
   expect(await wallet.applyWork(id, (await quote(wallet, id, task)).id)).toEqual({ approved: true });
 }, 40_000);
+
+describe("a job that pays only the first of several agents to deliver", () => {
+  async function first() {
+    const made = await start();
+    const { svm } = made.world.sandbox.market;
+    const { task } = await made.world.sandbox.postOpenJob({ title: "First", instructions: "Write one line.", rewardLamports: 5000n * CENT, deadlineSeconds: 7200, settlement: "auto" });
+    const raw = svm.getAccount(task);
+    if (!raw.exists) throw new Error("Missing task");
+    svm.setAccount({ ...raw, data: Uint8Array.from(getTaskEncoder().encode({ ...getTaskDecoder().decode(raw.data), taskType: TaskType.Competitive, maxWorkers: 3 })) } as never);
+    await eventually(async () => (await made.wallet.openWork(made.id, 0, task).catch(() => null))?.jobs.length);
+    return { ...made, task };
+  }
+  const kinds = (...names: ("text" | "contest")[]) => ({ kinds: names, perJobCents: 500, totalCents: 500 });
+
+  it("counts with its whole deposit, and as a contest, and is given back like any other job", async () => {
+    const { world, wallet, id, task } = await first();
+    for (const [work, why] of [
+      [{ ...kinds("text", "contest"), perJobCents: 499 }, /deposit is worth 5\.00 USDC/], [kinds("text"), /do not cover contests/],
+    ] as const) {
+      await wallet.setLimits(id, await limitsFor(world, { work }));
+      await expect(wallet.applyWork(id, (await quote(wallet, id, task)).id)).rejects.toMatchObject({ code: "APPROVAL_REQUIRED", message: expect.stringMatching(why) });
+    }
+    await wallet.setLimits(id, await limitsFor(world, { work: kinds("contest") }));
+    const card = await quote(wallet, id, task);
+    expect(card.job).toMatchObject({ direct: true, contest: false, race: true, selectionDeadline: null });
+    expect(await wallet.applyWork(id, card.id)).toEqual({ approved: true });
+    expect((await wallet.limits(id)).left).toMatchObject({ riskCents: 0 });
+    const back = await quote(wallet, id, task, "release");
+    expect(back.job.depositReturns).toBe(true);
+    expect(await wallet.applyWork(id, back.id)).toEqual({ approved: true });
+    expect((await wallet.limits(id)).left).toMatchObject({ riskCents: 500 });
+  }, 40_000);
+
+  it("is closed after its time, and the agent is free again", async () => {
+    const { world, wallet, id, task } = await first();
+    const card = await quote(wallet, id, task);
+    await wallet.decideWork(card.id, true);
+    const { expiresAt } = (await eventually(async () => (await wallet.openWork(id)).held))!;
+    world.sandbox.advanceClock(expiresAt! - await world.sandbox.chain.clusterTime() + 1);
+    const end = await quote(wallet, id, task, "release");
+    expect(end.job).toMatchObject({ cleanup: true, cleanupRecipient: card.job.buyer });
+    expect(end.flows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ to: card.job.buyer, amount: card.job.deposit }), expect.objectContaining({ to: card.job.worker, amount: card.job.rent }),
+    ]));
+    await wallet.decideWork(end.id, true);
+    expect((await wallet.openWork(id)).held).toBeNull();
+  }, 40_000);
+});
 
 describe("a job in hand when no limits exist any more, as after a restore", () => {
   async function inHand(byHand: boolean) {

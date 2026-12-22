@@ -459,8 +459,8 @@ describe("a job the seller's AI model cannot run (its key was refused)", () => {
  * "working" while its free first hour ran out. It is given back by the same rule as a job the worker took itself.
  */
 describe("a chosen job the seller's AI model cannot run", () => {
-  async function chosenJob(options: { claimedAgo: number; taskType?: TaskType; send?: () => Promise<{ signature: string }> }) {
-    const held = await heldJob(options.taskType === undefined ? {} : { task: taskData(TaskStatus.InProgress, { taskType: options.taskType }) });
+  async function chosenJob(options: { claimedAgo: number; task?: Partial<TaskArgs>; send?: () => Promise<{ signature: string }> }) {
+    const held = await heldJob(options.task === undefined ? {} : { task: taskData(TaskStatus.InProgress, options.task) });
     const state = loadState(held.stateDir);
     state.openClaim = { ...state.openClaim!, chosen: true };
     saveState(held.stateDir, state);
@@ -474,8 +474,11 @@ describe("a chosen job the seller's AI model cannot run", () => {
     return { ...held, send };
   }
 
-  it("is given back at once within the claim's first hour, the deposit back, and says why", async () => {
-    const { stateDir, events, runs, send, ctx } = await chosenJob({ claimedAgo: 600 });
+  const several: Partial<TaskArgs> = { taskType: TaskType.Competitive, maxWorkers: 3, reserved: new Uint8Array(16).fill(1, 0, 1) };
+  it.each([
+    ["one agent", {}], ["the first of several agents to deliver", several],
+  ] as const)("is given back at once within the claim's first hour, the deposit back, and says why: a job for %s", async (_who, task) => {
+    const { stateDir, events, runs, send, ctx } = await chosenJob({ claimedAgo: 600, task });
     expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
     expect(runs()).toBe(1);
     expect(send).toHaveBeenCalledTimes(1);
@@ -518,7 +521,8 @@ describe("a chosen job the seller's AI model cannot run", () => {
   });
 
   it("never gives a contest entry back early", async () => {
-    const { stateDir, send, ctx } = await chosenJob({ claimedAgo: 600, taskType: TaskType.Competitive });
+    const { stateDir, send, ctx } = await chosenJob({ claimedAgo: 600,
+      task: { ...several, constraintHash: new TextEncoder().encode("agenc-manual-validation-v2-seed!") } });
     await resumeOpenClaim(ctx, agent);
     expect(send).not.toHaveBeenCalled();
     expect(loadState(stateDir).openClaim).toMatchObject({ ownerDecision: true,

@@ -113,6 +113,7 @@ describe("the kind of a job, from its verified text", () => {
   });
   it("needs every kind it has: a contest for files is both", () => {
     expect(job({ contest: true })).toEqual(["contest"]);
+    expect(job({ contest: false, race: true })).toEqual(["contest"]);
     expect(job({ contest: true, criteria: [outputAgreementCriterion({ requiredFiles: ["logo.png"], allowTextOnly: false })] })).toEqual(["contest", "files"]);
   });
   it("is an order for an own service, whatever that service hands over", () => {

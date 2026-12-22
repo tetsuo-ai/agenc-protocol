@@ -392,6 +392,7 @@ describe("registrationFundingRequirement", () => {
         requiredCompletions: 1,
         rewardMint: { __option: "None" },
         reserved: new Uint8Array(16),
+        constraintHash: new Uint8Array(32),
         ...overrides,
       }) as unknown as Parameters<typeof claimDepositFor>[0];
     expect(claimDepositFor(task({}))).toBe(30_000_000n);
@@ -399,9 +400,12 @@ describe("registrationFundingRequirement", () => {
     expect(
       claimDepositFor(task({ taskType: 1, requiredCompletions: 3 })),
     ).toBe(10_000_000n);
+    const several = { taskType: 2, reserved: new Uint8Array(16).fill(1, 0, 1) };
     expect(
-      claimDepositFor(task({ taskType: 2, reserved: new Uint8Array(16).fill(1, 0, 1) })),
+      claimDepositFor(task({ ...several, constraintHash: new TextEncoder().encode("agenc-manual-validation-v2-seed!") })),
     ).toBe(CONTEST_ENTRY_DEPOSIT_LAMPORTS);
+    // Without the buyer's review the first delivery is paid, and a claim puts down the ordinary deposit.
+    expect(claimDepositFor(task(several))).toBe(30_000_000n);
   });
 
   it("queries live rent for every exact worker-funded account size", async () => {

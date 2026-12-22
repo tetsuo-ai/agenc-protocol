@@ -80,7 +80,7 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
     })),
     feeReserve: money(open && BigInt(job.feeReserve) > fee ? job.feeReserve : fee, rate),
     modelBudgetCents: open ? job.modelBudgetCents : null, networkFee: money(fee, rate),
-    contest: job.contest, depositReturns: !open && releaseWindow && job.deposit !== "0" ? job.depositReturns : null,
+    contest: job.contest, ...(job.race && { race: true }), depositReturns: !open && releaseWindow && job.deposit !== "0" ? job.depositReturns : null,
     releaseWindow,
     releaseBy: open ? null : job.releaseBy, expiresAt: open ? null : job.expiresAt,
     resultHash: open ? null : job.resultHash, resultBytes: open ? null : job.resultBytes,
