@@ -123,6 +123,28 @@ describe("an order from after the backup", () => {
     down = false;
     await later(11);
     await found();
+    await later(3);
+    await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
+  }, 60_000);
+
+  it("is found too when the first list comes late and lacks it", async () => {
+    const { it, agent, order, lost } = await backedUp();
+    const placed = await order(post(agent.id));
+    // The new computer had no network for a while. The node that answers its first question is behind.
+    let down = true, behind = 1;
+    const { gpa } = it.world.sandbox.chain;
+    await lost({ chain: Object.create(asLocalnet(it.world.sandbox.chain), { gpa: { value: { getProgramAccounts: async (query: { filters: unknown[] }) => {
+      if (down) throw new Error("the network is down");
+      const rows = await (gpa as unknown as { getProgramAccounts(q: unknown): Promise<unknown[]> }).getProgramAccounts(query);
+      return query.filters.length === 2 && rows.length > 0 && behind-- > 0 ? [] : rows;
+    } } } }) as Chain });
+    down = false;
+    await later(5);
+    await eventually(async () => behind < 1 || null);
+    expect((await overview()).restoredOrders).toEqual({ state: "looking", found: 0 });
+    await later(3);
+    expect((await found())[0]).toMatchObject({ task: placed.task });
+    await later(3);
     await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
   }, 60_000);
 
@@ -158,6 +180,7 @@ describe("an order from after the backup", () => {
     await restoreForOwner({ dataDir, unlockSecret, ownerSecret: Buffer.from(SECRET, "base64"), text: readFileSync(file, "utf8"), password: CODE, network: "localnet", now: it.world.clock.now });
     await it.restart({ dataDir, unlockSecret });
     expect((await jobs()).map(({ id }) => id)).toEqual([first!.id]);
+    await it.wallet.tick();
     await later(4);
     await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
     expect(await jobs()).toHaveLength(1);

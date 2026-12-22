@@ -487,6 +487,8 @@ const RPC_SUMMARY_MS = 10 * 60_000;
  * read this much later counts the money in.
  */
 const BALANCE_SETTLE_MS = 60_000;
+/** After a restore, "not funded" counts for a job once the chain has said it this long. */
+const UNFUNDED_AGAIN_MS = 3 * 60_000;
 const STALE_PRICE_MS = 6 * 60 * 60_000;
 /** A paused connected listing resumes only when its first turn is affordable at a rate this much lower. */
 const RESUME_MARGIN = 0.02;
@@ -4645,6 +4647,9 @@ export class AgencWallet {
     return true;
   }
 
+  /** Since when the chain has shown no funded task for a restored job (`fundingUnknown`). */
+  readonly #unfundedSince = new Map<string, number>();
+
   /**
    * A restore brings a job back as the backup knew it. When its task was funded
    * after the backup, the chain already holds it under this job's own task ID:
@@ -4666,7 +4671,13 @@ export class AgencWallet {
     const task = await taskAddressFor(payer, values.hexToBytes(job.taskIdHex));
     const account = await readTask(this.#chain, task);
     if (account === null || account.creator !== payer) {
-      settle();
+      // A node that is behind says so too. It is asked again until it has said so for a few minutes.
+      const now = this.#now(), since = this.#unfundedSince.get(jobId);
+      if (since === undefined || now < since) this.#unfundedSince.set(jobId, now);
+      else if (now - since >= UNFUNDED_AGAIN_MS) {
+        this.#unfundedSince.delete(jobId);
+        settle();
+      }
       return false;
     }
     if (this.#ownerAway(job)) return false;

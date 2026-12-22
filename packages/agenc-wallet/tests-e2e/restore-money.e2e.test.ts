@@ -392,6 +392,57 @@ it("finds the funded escrow on its own, before the restored quote can lapse as u
   expect(funded - await world!.balance(agent.address)).toBeLessThanOrEqual(2n * world!.sandbox.chain.transferFeeLamports);
 }, 120_000);
 
+// One answer without the funded task can come from a node that is behind. It says nothing for good.
+it.each(["the quote ran out", "the owner declined it"])("still finds the funded escrow when the first answer lacked it and %s", async what => {
+  let hidden: string | undefined;
+  const w = world = await startWorld({ chain: base => ({ ...base, network: "localnet", readAccountInfo: async key => {
+    if (key !== hidden) return base.readAccountInfo(key);
+    hidden = undefined;
+    return null;
+  } }) });
+  const { wallet, listing, clock } = w;
+  const agent = await wallet.createAgent("Buyer");
+  await wallet.fundAgent(agent.id, { lamports: String(2_000_000_000n) });
+  await wallet.setPolicy(agent.id, { askAboveCents: 0, refill: { enabled: true, topUpToCents: 0, perDayCents: 2000 } });
+  const asked = await wallet.hire({ agentId: agent.id, listing, request: "A first haiku." });
+  const saved = path.join(mkdtempSync(path.join(tmpdir(), "agenc-restore-backup-")), "backup.agencbackup");
+  await wallet.exportBackup("a long enough password", saved);
+  const hired = await wallet.decideApproval(asked.approval!.id, true);
+  const funded = await w.balance(agent.address);
+  await wallet.close();
+  restored = await restoreElsewhere(w, saved);
+  hidden = hired.task!;
+  if (what === "the quote ran out") {
+    clock.now = asked.approval!.expiresAt + 1;
+    await restored.tick();
+    expect((await restored.getJob(asked.job.id, true)).status).toBe("needs_approval");
+  } else expect((await restored.decideApproval(asked.approval!.id, false)).status).toBe("declined");
+  expect(hidden).toBeUndefined();
+  await restored.tick();
+  const view = await restored.getJob(asked.job.id, true);
+  expect({ status: view.status, task: view.task, error: view.error ?? null }).toEqual({ status: "waiting", task: hired.task, error: null });
+  expect(funded - await w.balance(agent.address)).toBeLessThanOrEqual(2n * w.sandbox.chain.transferFeeLamports);
+}, 120_000);
+
+it("lets a restored quote lapse once the chain has shown no order for it for a few minutes", async () => {
+  world = await startWorld({ chain: asLocalnet });
+  const { wallet, listing, clock } = world;
+  const agent = await wallet.createAgent("Buyer");
+  await wallet.fundAgent(agent.id, { lamports: String(2_000_000_000n) });
+  await wallet.setPolicy(agent.id, { askAboveCents: 0, refill: { enabled: true, topUpToCents: 0, perDayCents: 2000 } });
+  const asked = await wallet.hire({ agentId: agent.id, listing, request: "A first haiku." });
+  const saved = path.join(mkdtempSync(path.join(tmpdir(), "agenc-restore-backup-")), "backup.agencbackup");
+  await wallet.exportBackup("a long enough password", saved);
+  await wallet.close();
+  restored = await restoreElsewhere(world, saved);
+  clock.now = asked.approval!.expiresAt + 1;
+  await restored.tick();
+  expect((await restored.getJob(asked.job.id, true)).status).toBe("needs_approval");
+  clock.now += 3 * 60_000;
+  await restored.tick();
+  expect(await restored.getJob(asked.job.id, true)).toMatchObject({ status: "declined", error: "Nobody approved this in time. Nothing was spent." });
+}, 120_000);
+
 it("keeps a restored quote that was never funded an ordinary quote: it can be approved once or declined", async () => {
   world = await startWorld({ chain: asLocalnet });
   const { wallet, listing } = world;

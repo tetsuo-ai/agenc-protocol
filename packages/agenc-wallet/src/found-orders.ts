@@ -40,7 +40,10 @@ export function searchOrders(state: WalletState, now: number): void {
   state.restoredOrders = { since: now };
 }
 
-/** What was signed just before the records went back can still land for about a minute. Then the last look. */
+/**
+ * What was signed just before the records went back can still land for about a minute. Then the last look. It comes this long
+ * after another one that worked, too: an answer without an order can come from a node that is behind.
+ */
 const SETTLED_MS = 3 * 60_000;
 const FIRST_RETRY_MS = 30_000;
 const LONGEST_RETRY_MS = 10 * 60_000;
@@ -105,6 +108,8 @@ interface Parts {
 export class FoundOrders {
   readonly #p: Parts;
   #nextAt = 0;
+  /** The first look that worked since this wallet opened. */
+  #lookedAt: number | undefined;
   #tries = 0;
   #said = "";
 
@@ -125,12 +130,15 @@ export class FoundOrders {
     const unread = () => Object.values(store.state.jobs).filter((job) => job.found && !job.found.text && job.phase === "active");
     if (mark.done && mark.services && unread().length === 0) return;
     const troubles: unknown[] = [];
-    if (!mark.done) await this.#search(mark.since).catch((error) => { troubles.push(error); });
-    if (!mark.services) await this.#searchServices(mark.since).catch((error) => { troubles.push(error); });
+    if (this.#lookedAt !== undefined && this.#lookedAt > now()) this.#lookedAt = undefined;
+    const lastFrom = Math.max(mark.since, this.#lookedAt ?? now()) + SETTLED_MS;
+    if (!mark.done) await this.#search(lastFrom).catch((error) => { troubles.push(error); });
+    if (!mark.services) await this.#searchServices(mark.since, lastFrom).catch((error) => { troubles.push(error); });
     for (const job of unread()) await this.#readText(job).catch((error) => { troubles.push(error); });
     if (troubles.length === 0) {
       this.#tries = 0;
-      this.#nextAt = store.state.restoredOrders?.done && store.state.restoredOrders.services ? 0 : mark.since + SETTLED_MS;
+      this.#lookedAt ??= now();
+      this.#nextAt = store.state.restoredOrders?.done && store.state.restoredOrders.services ? 0 : Math.max(mark.since, this.#lookedAt) + SETTLED_MS;
       return;
     }
     this.#nextAt = now() + Math.min(FIRST_RETRY_MS * 2 ** Math.min(this.#tries, 10), LONGEST_RETRY_MS);
@@ -139,7 +147,8 @@ export class FoundOrders {
     if (said !== this.#said) this.#p.log(`looking for orders this wallet does not know: ${this.#said = said}`);
   }
 
-  async #search(since: number): Promise<void> {
+  /** `lastFrom`: from then on a look is the last one. */
+  async #search(lastFrom: number): Promise<void> {
     const { store, chain, main, now } = this.#p;
     const began = now();
     const owners: [agentId: string, address: Address][] = [["", main],
@@ -164,16 +173,16 @@ export class FoundOrders {
         this.#p.changed([job.id]);
       }
     }
-    if (began < since + SETTLED_MS) return;
+    if (began < lastFrom) return;
     store.update((draft) => { if (draft.restoredOrders) draft.restoredOrders.done = true; });
     this.#p.changed([]);
   }
 
-  async #searchServices(since: number): Promise<void> {
+  async #searchServices(since: number, lastFrom: number): Promise<void> {
     const { store, now, withdrawForgotten } = this.#p;
     const began = now();
     for (const agentId of Object.keys(store.state.agents)) if (!await withdrawForgotten(agentId)) return;
-    if (began < since + SETTLED_MS) return;
+    if (began < lastFrom) return;
     store.update((draft) => { if (draft.restoredOrders?.since === since) draft.restoredOrders.services = true; });
   }
 
