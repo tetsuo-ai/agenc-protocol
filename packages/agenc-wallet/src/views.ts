@@ -431,6 +431,7 @@ export function jobView(
       { publicationVerified: job.publicationVerified === true && !job.postingSend }),
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
+    ...(job.found && { foundAfterRestore: { textKnown: job.found.text === true } }),
     ...(finalMissingFile && { finalMissingFile: true as const }),
     ...(finalMissingFile && job.requiredFileVerdict?.missing && { missingFiles: [...job.requiredFileVerdict.missing] }),
     ...(status === "delivered" && requiredFileNotice && job.requiredFileVerdict?.askAt !== undefined &&
@@ -439,6 +440,8 @@ export function jobView(
     ...(job.role === "working" && (status === "working" || status === "problem") && job.workSending !== undefined &&
       { sending: job.workSending === "cleanup" ? "release" as const : job.workSending }),
     ...(job.role === "working" && status === "working" && job.workSending === undefined && job.workResultReady && { resultReady: true as const }),
+    ...(job.role === "working" && (status === "working" || status === "problem") && job.workClaim && { round: job.workClaim.round,
+      ...(job.workClaim.signature !== undefined && { claimSignature: job.workClaim.signature }) }),
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     task: job.task,
@@ -552,6 +555,7 @@ export function approvalView(
   const principal = (units: string | bigint) => approval.mint ? money(units, null, approval.mint) : quotedMoney(units);
   return {
     ...(approval.spendLimitExceeded && { spendLimitExceeded: true }),
+    ...(approval.outsideLimits !== undefined && { outsideLimits: approval.outsideLimits }),
     ...(approval.contestOverage && { contestOverage: approval.contestOverage }),
     ...(approval.contestOverBudget && { contestOverBudget: true }),
     ...(approval.terms?.contest && { contestCosts: {

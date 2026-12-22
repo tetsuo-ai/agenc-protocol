@@ -9,15 +9,20 @@ import type { EarnOptions } from "./earn.js";
 export interface Bootstrap {
   unlockSecret: string;
   ownerToken: string;
+  /** The owner's lock (owner-guard.ts): the main balance and every owner step that spends need the owner's passphrase. */
+  owner?: { guard: boolean };
   earn?: {
     oneJob?: NonNullable<EarnOptions["oneJob"]>;
     waitForKeyDoor?: boolean;
+    /** Services are on offer only while the host says somebody is here (`earn.attend`). */
+    attended?: boolean;
     executor: {
       argv: string[];
       mode: string;
       connectedAgent?: string;
       isolatedJobRoom?: boolean;
       jobRoom?: boolean;
+      byHand?: boolean;
       reserveRevisionBudget?: boolean;
       envAllowlist?: string[];
       timeoutMs?: number;
@@ -48,6 +53,8 @@ export interface Bootstrap {
     artifactUploadUrl?: string | null;
     /** Marketplace registry the AgenC kit publishes deliveries to, read only. */
     artifactRegistryUrl?: string | null;
+    /** AgenC's own content hosts may have inner addresses here (`HostedServicesOptions.innerContentHosts`). */
+    innerContentHosts?: boolean;
   };
   /** Optional minimum price in micro-lamports per compute unit, subject to the transaction cap. */
   computeUnitPrice?: string;
@@ -117,6 +124,7 @@ function parseExecutor(
     envAllowlist: executor.envAllowlist ?? [],
     isolatedJobRoom: executor.isolatedJobRoom === true,
     ...(executor.jobRoom === true && { jobRoom: true }),
+    ...(executor.byHand === true && { byHand: true }),
     reserveRevisionBudget: executor.reserveRevisionBudget === true,
     timeoutMs: executor.timeoutMs ?? 15 * 60_000,
     ...(readiness && { readiness }),
@@ -175,6 +183,7 @@ export function earnOptions(bootstrap: Bootstrap): EarnOptions {
     executor: parseExecutor(executor),
     ...(selectionLimit && { oneJob: Object.freeze({ ...selectionLimit }) }),
     ...(bootstrap.earn?.waitForKeyDoor === true && { waitForKeyDoor: true }),
+    ...(bootstrap.earn?.attended === true && { attended: true }),
     ...(conditional && {
       defaultExecutorEnabled: () => {
         // Only the presence of the host setting matters. Its contents stay with the host.
@@ -247,5 +256,6 @@ export function earnOptions(bootstrap: Bootstrap): EarnOptions {
         }
       : {}),
     ...(bootstrap.earn?.ownJobsOnly === true ? { ownJobsOnly: true } : {}),
+    ...(bootstrap.hosted?.innerContentHosts === true && { innerContentHosts: true }),
   };
 }

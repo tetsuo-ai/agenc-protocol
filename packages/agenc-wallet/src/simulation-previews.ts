@@ -28,12 +28,14 @@ function keep<T>(entries: Map<string, T>, key: string, value: T) {
 export function forWorkAction(ctx: WorkerContext, action: "release" | "submit", preview: Chain["previewWork"],
   prices: Map<string, bigint>): WorkerContext {
   const simulate = ctx.simulateWork;
-  if (!preview || !simulate) return ctx;
+  if (!simulate || (!preview && !ctx.byHand)) return ctx;
   const alternatives = action === "submit" ? [RELEASE_CLAIM_DISCRIMINATOR] :
     [SUBMIT_TASK_RESULT_DISCRIMINATOR, COMPLETE_TASK_DISCRIMINATOR];
   return { ...ctx, simulateWork: (ix, guards) => {
     if (ix.programAddress !== AGENC_COORDINATION_PROGRAM_ADDRESS ||
       !alternatives.some(tag => tag.every((byte, i) => ix.data?.[i] === byte))) return simulate(ix, guards);
+    // A bot that works by hand has no other button to show.
+    if (ctx.byHand || !preview) return Promise.resolve(null);
     // Sample at the card's prices, but keep the other button entirely out
     // of the approved packet's compute estimates and expected fee.
     return feeQuote.run({ prices }, () => preview(ctx.signer.address, ix, guards, "watch"));

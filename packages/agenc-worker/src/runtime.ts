@@ -50,6 +50,7 @@ import {
   getTaskClaimDecoder,
   getTaskSubmissionDecoder,
   isTaskStateDirectlyClaimable,
+  listClaimsForWorker,
   listOpenTasks,
   listPinnedJobSpecHashes,
   lighthouse,
@@ -58,6 +59,7 @@ import {
   taskThread,
   TaskStatus,
   TaskType,
+  USDC_MINT,
   watchClaimableTasks,
   type MarketplaceClient,
   type SignedTransaction,
@@ -238,10 +240,18 @@ export type WorkerContext = {
   };
   /** A dedicated worker may only claim this exact public SOL job once. */
   readonly oneJob?: Readonly<OneJob>;
+  /** Orders for this worker's own services wait to be picked too, as open jobs do with `chooseOpenJobs`. */
+  chooseHires?: () => boolean;
+  /** The orders waiting for this worker, from their hire records. With `chooseHires` a list of work names them first. */
+  waitingHires?: (worker: Address) => Promise<readonly { task: Address; listing: Address }[]>;
   chooseOpenJobs?: () => boolean;
   /** Recheck a hosted service's current approval at admission and signing. */
   approvesTokenClaim?: (price: bigint, deposit: bigint) => boolean;
   checkChosenRoom?: (signal?: AbortSignal) => Promise<void>;
+  /** The owner's bot does the work: a job is held for the result it hands in, and no program is started for it. */
+  byHand?: boolean;
+  /** With `byHand`: whether the marketplace said since the start which jobs this worker holds. No new one is taken before that. */
+  claimsKnown?: () => boolean;
   /** Signing + sending (the hot wallet is this client's signer/fee payer). */
   client: MarketplaceClient;
   /** The hot-wallet signer (identical to `client.signer`). */
@@ -317,6 +327,11 @@ export type WorkerContext = {
   owedTasks?: ReadonlyMap<string, bigint>;
   /** Discover cheap service hires, then verify their provider before waiving the open-job floor. */
   acceptServiceHiresBelowMinReward?: boolean;
+  /**
+   * A hire with less than this many seconds of its time to deliver left, on the chain's clock, is not taken. That time
+   * runs from the order, so a worker whose computer slept can find one it could only fail. Its buyer gets the price back.
+   */
+  leastHireSecs?: number;
   /** Trusted host hook. Called before claiming and before every execution, including recovery. */
   /** `acceptance` is the verified spec's criteria, including the wallet's agreed-outputs line. */
   executorForTask?: (task: Task, address: Address, reservedCents?: number, listing?: Address | null, listingMetadata?: Uint8Array | null, request?: string, acceptance?: readonly string[], budgetTotalCents?: number, claimExpires?: bigint, claimRound?: string, beforeLaunch?: () => void, earlierDeadlineMs?:number, resumeRound?: boolean) => Promise<string[]>;
@@ -333,8 +348,8 @@ export type WorkerContext = {
   modelSpendDir?: string;
   modelBudgetCeiling?: (task: Task, listingMetadata: Uint8Array | null) => number | undefined;
   modelBudgetForTask?: (task: Task, address: Address, listingMetadata?: Uint8Array | null) => Promise<number>;
-  /** Wallet-local authority over canonical listing addresses. Rechecked before the claim journal. */
-  admitsListing?: (listing: Address) => boolean;
+  /** Wallet-local authority over canonical listing addresses. Rechecked before the claim journal. `chosen`: somebody picked this order. */
+  admitsListing?: (listing: Address, chosen: boolean) => boolean;
   /**
    * Host job-room self-test. Resolves only when execution is ready. Called
    * before every fresh claim, before its WAL or transaction. Throw to defer.
@@ -377,6 +392,8 @@ export interface VerifiedCandidate {
   task: Task;
   spec: VerifiedJobSpec;
   isHire: boolean;
+  /** For an order: the service it was made for, an old record's listing the claim must name, and what the service promised. */
+  hire?: { listing: Address; legacyListing: Address | null; metadata: Uint8Array | null };
 }
 
 /** The worker's on-chain identity. */
@@ -882,6 +899,11 @@ export type ClaimCandidate = {
   parentTask?: Address | null;
 };
 
+/** Whether this job waits until somebody picks it. Without a choice of its own an order is taken as it comes. */
+function waitsForChoice(ctx: WorkerContext, isHire: boolean): boolean {
+  return (isHire ? ctx.chooseHires?.() : ctx.chooseOpenJobs?.()) === true;
+}
+
 function passesLocalFilters(
   ctx: WorkerContext,
   state: WorkerState,
@@ -987,8 +1009,9 @@ export type ProcessOutcome =
   /**
    * `room`: the room refused the job (its check, its terms or its budget), not a read that failed.
    * `repriced`: only the price moved, and it gives the job another model budget. Nothing was signed.
+   * `unread`: the job's text could not be fetched or verified.
    */
-  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true; repriced?: true }
+  | { status: "skipped"; task: Address; reason: string; retryable?: boolean; room?: true; repriced?: true; unread?: true }
   | { status: "claim-failed"; task: Address; reason: string; repriced?: true }
   | { status: "execution-failed"; task: Address; reason: string };
 
@@ -2417,6 +2440,8 @@ async function listingMetadataForTask(
 
 /** A priced room (a connected agent's) whose login or image is not ready: no job can start in it. */
 export const LOCAL_ROOM_NOT_READY = "The selected room needs its login or image.";
+/** Why an order is left alone that came too late to be done ({@link WorkerContext.leastHireSecs}). */
+export const TOO_LITTLE_TIME = "too-little-time-left";
 
 /**
  * Attempt ONE candidate end-to-end: re-read + re-filter → verify job spec →
@@ -2532,13 +2557,23 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     ctx.log({ event: "task.skipped", task, reason: hireBinding.rejection });
     return { status: "skipped", task, reason: hireBinding.rejection };
   }
-  if (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)) {
+  if (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing, chosen)) {
     return { status: "skipped", task, reason: "listing-not-approved" };
+  }
+  if (hireBinding.isHire && ctx.leastHireSecs !== undefined && decodedTask.deadline > 0n) {
+    // Only the chain's clock counts, read now: this computer's own may still stand where it fell asleep.
+    const now = await ctx.clusterTime?.({ fresh: true }).catch(() => undefined);
+    const reason = now === undefined ? "chain-clock-unavailable"
+      : Number(decodedTask.deadline) - now < ctx.leastHireSecs ? TOO_LITTLE_TIME : null;
+    if (reason !== null) {
+      ctx.log({ event: "task.skipped", task, reason });
+      return { status: "skipped", task, reason, ...(now === undefined && { retryable: true }) };
+    }
   }
   // submit_task_result requires the manual-validation sentinel for every task type, so an automatic claim of any other task could not be submitted.
   if (!chosen && !hireBinding.isHire && !MANUAL_VALIDATION_SENTINEL.every((byte,i)=>decodedTask.constraintHash[i]===byte))
     return {status:"skipped",task,reason:"Automatic work requires buyer review."};
-  if (!chosen && !hireBinding.isHire && ctx.chooseOpenJobs?.()) {
+  if (!chosen && waitsForChoice(ctx, hireBinding.isHire)) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
   if (!hireBinding.isHire && decodedTask.rewardAmount < rewardLimits(ctx.config, reboundCandidate.rewardMint)!.min && ctx.owedTasks?.has(task) !== true) {
@@ -2562,7 +2597,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         ? formatDiagnosticError(error)
         : `job-spec error: ${formatDiagnosticError(error)}`;
     ctx.log({ event: "task.job-spec-rejected", task, reason });
-    return { status: "skipped", task, reason };
+    return { status: "skipped", task, reason, unread: true };
   }
 
   // Revision-4 hires have no buyer commitment and must be cancelled/re-hired;
@@ -2640,9 +2675,10 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     if (options.authorizeChosen && error instanceof TokenPaymentShortfall) throw error;
     return { status: "skipped", task, reason: formatDiagnosticError(error), retryable: true };
   }
-  const facts = { task: decodedTask, spec: verified, isHire: hireBinding.isHire };
+  const facts: VerifiedCandidate = { task: decodedTask, spec: verified, isHire: hireBinding.isHire,
+    ...(hireBinding.listing && { hire: { listing: hireBinding.listing, legacyListing: hireBinding.legacyListing, metadata: listingMetadata } }) };
   options.inspect?.(facts);
-  if (!ctx.dryRun && !hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) {
+  if (!ctx.dryRun && !options.authorizeChosen && waitsForChoice(ctx, hireBinding.isHire)) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
 
@@ -2744,9 +2780,10 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       ctx.signal?.throwIfAborted();
       if ((ctx.admissionGeneration?.() ?? "configured") !== generation ||
           (deadlineMs !== undefined && monotonicMs() >= deadlineMs) ||
+          (hireBinding.isHire && !options.authorizeChosen && ctx.chooseHires?.()) ||
           (options.authorizeChosen && ctx.chosenRoomCurrent?.() === false) ||
           (!hireBinding.isHire && !options.authorizeChosen && ctx.chooseOpenJobs?.()) ||
-          (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)))
+          (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing, chosen)))
         throw new Error("The claim admission changed.");
       if (guard) guard();
       // Said apart for the log (0.1.23): a chosen take refused here says why it was not sent.
@@ -2869,13 +2906,13 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       const room = assertAdmission;
       assertAdmission = () => { room(); quote(); };
     }
-  } else if (!hireBinding.isHire && ctx.chooseOpenJobs?.()) {
+  } else if (waitsForChoice(ctx, hireBinding.isHire)) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }
   options.signal?.throwIfAborted();
   ctx.signal?.throwIfAborted();
 
-  if (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing)) {
+  if (hireBinding.listing && ctx.admitsListing && !ctx.admitsListing(hireBinding.listing, chosen)) {
     return { status: "skipped", task, reason: "listing-not-approved" };
   }
   try { assertAdmission?.(); }
@@ -3636,6 +3673,16 @@ export async function resumeOpenClaim(
     claimedState.openClaim = { ...marker, phase: "claimed" };
     saveState(ctx.stateDir, claimedState);
   }
+  // Done by hand: nothing runs, so nothing can fail, use up a try or keep this lane busy while the bot works.
+  if (ctx.byHand) {
+    if (!marker.chosen) {
+      // The worker took this one by itself, before its jobs were done by hand. From here on the bot finishes it.
+      const state = loadState(ctx.stateDir);
+      state.openClaim = { ...state.openClaim!, chosen: true };
+      saveState(ctx.stateDir, state);
+    }
+    return { status: "held", task };
+  }
   let changesRequest: taskThread.TaskThreadEnvelope | null = null;
   let reviewInputs: ReviewInputFile[] = [];
   if (revisionRound) {
@@ -4339,6 +4386,40 @@ export type TickResult = {
 };
 
 /**
+ * A job this worker holds on the marketplace and its journal does not know: the folder came back some minutes older than
+ * the chain (a new computer with an earlier copy), or the journal was lost. Nobody would hand it in or give it back, and
+ * its deposit would go to the buyer. It is taken over as the job in hand, and one that was handed in already is booked by
+ * `resumeOpenClaim` like every delivery found on the chain. Only for work by hand, where somebody can go on with it.
+ */
+export async function takeOverForgottenClaims(ctx: WorkerContext, agent: WorkerAgent): Promise<void> {
+  const registration = await ctx.readAccount(agent.agentPda);
+  // Most starts end here, for one request.
+  if (!registration?.length || getAgentRegistrationDecoder().decode(registration).activeTasks === 0) return;
+  const claims = await listClaimsForWorker(ctx.gpa, agent.agentPda);
+  claims.sort((a, b) => Number(a.account.claimedAt - b.account.claimedAt));
+  for (const { account: claim } of claims) {
+    const { task } = claim;
+    const knows = ({ openClaim, submissions, failedJobs }: WorkerState) => openClaim?.task === task || [...submissions, ...failedJobs].some(row => row.task === task);
+    if (knows(loadState(ctx.stateDir))) continue;
+    const data = await readTask(ctx, task);
+    if (data === null || data.taskType === TaskType.Competitive) continue;
+    const [spec, hire] = await Promise.all([
+      fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount, ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) }).catch(() => null),
+      hireBindingForClaim(ctx, task, agent.agentPda).catch(() => null)]);
+    const title = spec === null ? undefined : jobTitle(spec.content);
+    const labels = { ...(title !== undefined && { title }), ...(hire?.listing && { listing: hire.listing as string }) };
+    const state = loadState(ctx.stateDir);
+    // One job in hand at a time. The journal's own comes first, and the next start finds this one again.
+    if (state.openClaim !== null) { ctx.log({ event: "task.forgotten-claim-waits", task }); return; }
+    state.openClaim = { task, claimedAt: new Date(Number(claim.claimedAt) * 1000).toISOString(), phase: "claimed", chosen: true,
+      ...(unwrapOption(data.rewardMint) === USDC_MINT && { rewardValue: money(data.rewardAmount, USDC_MINT, 6) }), ...labels };
+    saveState(ctx.stateDir, state);
+    ctx.log({ event: "task.claimed", task, signature: null, parentTask: null, recovered: true, ...labels });
+    await resumeOpenClaim(ctx, agent);
+  }
+}
+
+/**
  * One sweep tick (what `agenc-worker once` and the systemd/launchd timers
  * run): ensureRegistered → resume any crash-left claim, else claim + execute
  * + submit the best locally filtered candidate that passes the claim transaction
@@ -4455,6 +4536,14 @@ async function runUpLocked(
   let lastUpkeepAt = Date.now();
   await runUpkeep(ctx, agent, upkeepMemory);
   await resumeOpenClaim(ctx, agent);
+  let claimsKnown = ctx.byHand !== true;
+  ctx.claimsKnown = () => claimsKnown;
+  const findForgottenClaims = async (): Promise<void> => {
+    if (claimsKnown) return;
+    await takeOverForgottenClaims(ctx, agent);
+    claimsKnown = true;
+  };
+  await findForgottenClaims().catch(error => ctx.log({ event: "task.forgotten-claims-unread", reason: formatDiagnosticError(error) }));
 
   // Serialize every state-touching step through one chain: candidate
   // processing and timer-driven settlement checks never interleave. Steps
@@ -4496,6 +4585,7 @@ async function runUpLocked(
           await runUpkeep(ctx, agent, upkeepMemory);
         }
         const resumed = await resumeOpenClaim(ctx, agent);
+        await findForgottenClaims();
         const candidate = deferred.values().next().value;
         if (resumed === null && candidate !== undefined && !signal?.aborted && !ctx.discoveryHeld?.()) await attempt(candidate);
       } catch (error) {

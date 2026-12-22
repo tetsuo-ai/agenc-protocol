@@ -59,7 +59,7 @@ describe("feature routes use the feature owners' handlers", () => {
     expect(writeWork).not.toHaveBeenCalled();
     expect(await table["work.write"]({ agentId: "agent_1", task: "t", text: "Done." }, agent)).toEqual({ hash: "h" });
     await table["work.write"]({ agentId: "agent_2", task: "t", text: "Mine." }, owner);
-    expect(writeWork.mock.calls).toEqual([["agent_1", "t", "Done.", true, undefined], ["agent_2", "t", "Mine.", false, undefined]]);
+    expect(writeWork.mock.calls).toEqual([["agent_1", "t", "Done.", true, undefined, undefined], ["agent_2", "t", "Mine.", false, undefined, undefined]]);
     expect(AGENT_METHODS).toContain("work.write");
     expect(AGENT_METHODS).not.toContain("work.correct");
     expect(AGENT_METHODS).not.toContain("work.decide");

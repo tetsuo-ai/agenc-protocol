@@ -3,7 +3,28 @@ import type { ListingMethods } from "./client/listing-methods.js";
 import { WalletError } from "./errors.js";
 
 export function listingHandlers(wallet: AgencWallet) {
+  const seller = (p: { agentId?: string }, session: { role: string; agentId?: string | null }) => {
+    const id = session.role === "owner" ? p.agentId : session.agentId;
+    if (typeof id !== "string" || !id) throw new WalletError("BAD_REQUEST", "Choose a seller.");
+    return id;
+  };
+  const service = (id: unknown) => {
+    if (typeof id !== "string" || !id) throw new WalletError("BAD_REQUEST", "Choose a service.");
+    return id;
+  };
   return {
+    "earn.attend": async (p: ListingMethods["earn.attend"]["params"], session: { role: string; agentId?: string | null }) =>
+      wallet.attend(seller(p, session), p.seconds, p.offers),
+    "earn.withdraw": async (p: ListingMethods["earn.withdraw"]["params"], session: { role: string; agentId?: string | null }) =>
+      wallet.withdrawOffer(seller(p, session), service(p.offerId)),
+    "earn.keepOnOffer": async (p: ListingMethods["earn.keepOnOffer"]["params"], session: { role: string; agentId?: string | null }) => {
+      if (session.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can keep a service on offer.");
+      return wallet.keepOnOffer(seller(p, session), service(p.offerId), p.on);
+    },
+    "earn.retireOffer": async (p: ListingMethods["earn.retireOffer"]["params"], session: { role: string; agentId?: string | null }) => {
+      if (session.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can take a service off for good.");
+      return wallet.retireOffer(seller(p, session), service(p.offerId));
+    },
     "earn.checkRoom": async (p: ListingMethods["earn.checkRoom"]["params"], session: { role: string }) => {
       if (session.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only Desktop can request a room check.");
       if ("ready" in p) {

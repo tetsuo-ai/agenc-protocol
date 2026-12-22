@@ -5,6 +5,15 @@ import type { WalletState } from "../src/store.js";
 
 const agent = (id: string, earn: Record<string, unknown>) => ({ id, earn: { enabled: false, ...earn } });
 
+it("keeps the name the Grok bot is found by, and forgets the project folders and outside programs of the old computer", () => {
+  const scopes = { "grok-bot": "grok-bot", "agenc-desktop:outside-agent:codex": null, "external-project": null,
+    "/home/me/grok-bot": null, "C:\\Users\\me\\research": null };
+  const agents = Object.fromEntries(Object.keys(scopes).map((scope, index) => [`a${index}`, { id: `a${index}`, scope, earn: {} }]));
+  const state = { agents: { ...agents, none: { id: "none", scope: null, earn: {} } }, jobs: {} } as unknown as WalletState;
+  pauseRestoredBusiness(state, undefined, 1, false);
+  expect(Object.values(state.agents).map((agent) => agent.scope)).toEqual([...Object.values(scopes), null]);
+});
+
 it("asks for the job room only for agents that sold before the restore or still hold a claim", () => {
   const state = {
     agents: {

@@ -1,4 +1,5 @@
-import { agentOffers, type AgentRecord, type OfferRecord } from "./store.js";
+import { WHILE_ASLEEP_LEAST_SECS } from "./attendance.js";
+import { agentOffers, wantedDeliverySecs, type AgentRecord, type OfferRecord } from "./store.js";
 
 export type SellerEffect = { offer: OfferRecord; enableEarns?: true; setupId?: string } | { minPayCents: number };
 interface SellerSetupReceipt {
@@ -25,6 +26,8 @@ export function saveSellerOffer(agent: AgentRecord, offer: OfferRecord): void {
   if (previous) {
     // The chain may have confirmed a listing operation while the quote was open.
     offer = { ...offer, listing: previous.listing, listed: previous.listed, signatures: previous.signatures };
+    // A new price or new words change nothing about it. A shorter time to deliver ends it.
+    if (previous.whileAsleep && offer.wanted && wantedDeliverySecs(offer) >= WHILE_ASLEEP_LEAST_SECS) offer.whileAsleep = true;
     if (previous.specHashHex === offer.specHashHex) {
       offer.specUri = previous.specUri ?? null;
       offer.refused = previous.refused;

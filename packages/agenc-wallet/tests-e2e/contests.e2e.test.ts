@@ -86,13 +86,12 @@ async function welcomeDelivery() {
   return `Here is the welcome note.\n\n---\nFiles with this delivery:\n1. welcome.txt (text/plain, ${Buffer.byteLength(body)} bytes)\n   agenc://artifact/sha256/${hash}\n`;
 }
 
-async function postedWithFile(requiredFiles = outputs.requiredFiles, delivery?: string) {
+async function postedWithFile(requiredFiles = outputs.requiredFiles, delivery?: string, agentId?: string) {
   const { wallet, sandbox } = world;
-  const { approval } = await wallet.quotePost({
-    request: "Send a welcome note.", reward: { usdCents: 50 }, reviewWindowSecs: 5 * 3600,
-    outputs: { ...outputs, requiredFiles },
-  });
-  const job = await wallet.decideApproval(approval!.id, true);
+  const request = { request: "Send a welcome note.", reward: { usdCents: 50 }, reviewWindowSecs: 5 * 3600,
+    outputs: { ...outputs, requiredFiles } };
+  const made = agentId ? await wallet.post({ ...request, agentId }) : await wallet.quotePost(request);
+  const job = made.approval ? await wallet.decideApproval(made.approval.id, true) : made.job;
   const task = job.task as Address;
   const [pointer] = await findTaskJobSpecPda({ task });
   const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
@@ -152,6 +151,30 @@ it.each([
     expect.objectContaining({ note: "Missing required file: welcome.txt." }),
   ]);
 });
+
+it("asks for a missing file by itself only inside the agent's daily amount, and outside it on the owner's yes", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const delivery = async (budget: number) => {
+    const agent = await wallet.createAgent("Buyer");
+    sandbox.fund(agent.address as Address, SOL);
+    await wallet.setBudget(agent.id, 10_000);
+    const job = await postedWithFile(outputs.requiredFiles, listedDelivery(otherFile), agent.id);
+    await wallet.setBudget(agent.id, budget);
+    return { job, balance: () => world.balance(agent.address) };
+  };
+  const allowed = await delivery(10_000), limited = await delivery(0);
+  const paid = await allowed.balance(), held = await limited.balance();
+  await wallet.tick();
+  await wallet.tick();
+  expect((await wallet.getJob(allowed.job.id, true)).status).toBe("changes_requested");
+  expect(paid - await allowed.balance()).toBe(sandbox.chain.transferFeeLamports);
+  expect(await wallet.getJob(limited.job.id, true)).toMatchObject({ status: "delivered", requiredFileNotice: expect.stringContaining("daily allowance") });
+  expect(await limited.balance()).toBe(held);
+  expect((await wallet.reviewRecord(limited.job.id)).entries).toEqual([]);
+  expect((await confirmDecision(wallet, limited.job.id, "change", "Please attach welcome.txt.")).status).toBe("changes_requested");
+  expect(held - await limited.balance()).toBe(sandbox.chain.transferFeeLamports);
+}, 60_000);
 
 it("keeps the costs while a slow required file is unchecked, then allows payment after verification", async () => {
   let started: (() => void) | undefined;

@@ -1,3 +1,4 @@
+import { pendingBusinessPayments, unresolvedChildDispatch } from "./business-backup.js";
 import { servicePidFile } from "./client/service-lock.js";
 import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, lstatSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -28,6 +29,9 @@ function status(state: WorkerState): Status | null {
 
 /** A parent may disappear between reserving a paid round and saving its output. */
 export class PaidExecutions {
+  /** By hand no room is ever at work on a claim, so one in hand holds nothing open: the bot finishes it after the next start. */
+  constructor(private readonly byHand = false) {}
+
   #closing = false;
   #active = new Set<Promise<void>>();
 
@@ -36,7 +40,7 @@ export class PaidExecutions {
   saved(agent: string, state: WorkerState): void {
     const claim = activeClaim(state);
     const needsRoom = claim && !claim.ownerDecision && !claim.releaseRequestedAt && !claim.chosenAttempt &&
-      (claim.phase === "claiming" || claim.phase === "claimed");
+      (claim.phase === "claiming" || (claim.phase === "claimed" && !(claim.chosen && this.byHand)));
     const continuing = claim && (!claim.chosen || needsRoom) ? claim.task : undefined;
     const owesRefund = state.failedJobs.some(job => !job.chosen && !job.claimReleased);
     const previous = this.#journals.get(agent);
@@ -116,6 +120,41 @@ export function savedClaimStatus(data: string): Status | "idle" {
       if (state.businessRecovery?.requiresConsent) return "restoreConsent";
     }
     return found;
+  } catch { return "unknown"; }
+}
+
+/**
+ * Offline like the check above: whether something was signed whose end this wallet does not know yet. A price that is held
+ * until a delivery is approved is not one.
+ */
+export function savedPaymentStatus(data: string): "idle" | "paying" | "unknown" {
+  const file = join(data, "state.json");
+  try {
+    if (!lstatSync(file, { throwIfNoEntry: false })) return "idle";
+    const state = JSON.parse(readPrivateFile(file, MAX_STATE_BYTES)) as WalletState;
+    const open = pendingBusinessPayments(state).length > 0 ||
+      Object.values(state.reviewIntents ?? {}).some(intent => intent.receipt && !intent.reconciled) ||
+      Object.values(state.jobs).some(job => job.postingSend || job.contestPending || job.phase === "hiring") ||
+      Object.values(state.childHires ?? {}).some(unresolvedChildDispatch) ||
+      Object.values(state.agents).some(agent => agent.earn.pendingListingSends?.length ||
+        agent.refills.some(charge => charge.work && charge.signature));
+    return open ? "paying" : "idle";
+  } catch { return "unknown"; }
+}
+
+/**
+ * Offline as well: what still needs this wallet when nothing is under way. A price held for an order is decided or comes
+ * back only through it, and pay that is due after the review time is collected only by it. An update does not touch that,
+ * taking the program away does.
+ */
+export function savedHeldStatus(data: string): "idle" | "ordered" | "unpaid" | "unknown" {
+  const root = join(data, "earn"), file = join(data, "state.json");
+  try {
+    if (savedAgents(root).some(agent => loadState(join(root, agent)).submissions.some(row => !row.settled))) return "unpaid";
+    if (!lstatSync(file, { throwIfNoEntry: false })) return "idle";
+    const { jobs } = JSON.parse(readPrivateFile(file, MAX_STATE_BYTES)) as WalletState;
+    return Object.values(jobs).some(job => job.role === "buying" && (job.phase === "hired" || job.phase === "active") && job.outcome === null)
+      ? "ordered" : "idle";
   } catch { return "unknown"; }
 }
 

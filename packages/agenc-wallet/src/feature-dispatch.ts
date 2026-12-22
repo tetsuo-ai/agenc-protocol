@@ -8,12 +8,15 @@ import type { ExchangeMethods } from "./client/exchange-methods.js";
 import type { AgencWallet } from "./wallet.js";
 import { moneyHandlers } from "./money-handlers.js";
 import { listingHandlers } from "./listing-handlers.js";
+import { limitsHandlers } from "./limits-handlers.js";
+import type { LimitsMethods } from "./client/limits.js";
 
 type Features = MoneyMethods &
   ListingMethods &
   BusinessMethods &
   ChildHireMethods &
-  ExchangeMethods;
+  ExchangeMethods &
+  LimitsMethods;
 type Caller = { role: "owner" | "agent"; agentId: string | null; connection?: { id: string } };
 type Routes = {
   [K in keyof Features]: (
@@ -58,6 +61,7 @@ export function featureRoutes(
     // The feature owners' handlers, unchanged: A's money routes and E's listing routes with their owner checks.
     ...moneyHandlers(wallet),
     ...listingHandlers(wallet),
+    ...limitsHandlers(wallet),
     "jobs.inbox": (_, s) =>
       featureCall(wallet, "jobInbox", s.agentId ?? undefined),
     "jobs.dismiss": (p, s) =>
@@ -77,7 +81,7 @@ export function featureRoutes(
       featureCall(wallet, "correctWork", p.agentId, p.task, p.hash, p.note),
     "work.write": (p, s) => {
       if (s.role !== "owner" && p.agentId !== s.agentId) throw new WalletError("NOT_ALLOWED", "An agent can only write a delivery for its own job.");
-      return featureCall(wallet, "writeWork", agent(s, p.agentId), p.task, p.text, s.role !== "owner", p.claimId);
+      return featureCall(wallet, "writeWork", agent(s, p.agentId), p.task, p.text, s.role !== "owner", p.claimId, p.files);
     },
     "work.quoteManual": (p) =>
       featureCall(wallet, "quoteManualWork", p.agentId),

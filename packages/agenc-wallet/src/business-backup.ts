@@ -260,6 +260,9 @@ export function requireFreshRehearsals(
   );
 }
 
+/** The bot a wallet behind the owner's lock was made for. The owner's screen finds its money by this name after a restore. */
+const GROK_BOT = "grok-bot";
+
 /** Restored data supplies history. Admission and machine permissions are local. */
 export function pauseRestoredBusiness(
   state: WalletState,
@@ -271,7 +274,8 @@ export function pauseRestoredBusiness(
   const agents = Object.values(state.agents);
   for (const agent of agents) {
     if (agent.earn) delete agent.earn.pendingEnable;
-    if (agent.scope) agent.scope = null;
+    // A project folder or an outside program of the old computer gets no wallet here before the owner says so.
+    if (agent.scope && agent.scope !== GROK_BOT) agent.scope = null;
   }
   if (
     !(

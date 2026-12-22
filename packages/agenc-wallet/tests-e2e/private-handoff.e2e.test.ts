@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import type { Address } from "@solana/kit";
 import { afterEach, expect, it } from "vitest";
 import { AgencWallet } from "../src/wallet.js";
 import { bundleManifest, digest, privateInputCriterion, protectOutput, type Packet } from "../src/private-inputs.js";
@@ -20,7 +21,9 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-it.each([["post", false], ["hire", false], ["post", true], ["hire", true]] as const)("collects the protected %s return after payment=%s", async (kind, paid) => {
+// Behind the owner's lock the buyer's main key is not opened once. Every step has to do without it.
+const LOCKED = " behind the owner's lock";
+it.each([["post", false, ""], ["hire", false, ""], ["post", true, ""], ["hire", true, ""], ["post", false, LOCKED], ["hire", true, LOCKED]] as const)("collects the protected %s return after payment=%s%s", async (kind, paid, locked) => {
   const log: string[] = [];
   let relay: ExchangeRelay;
   // The practice catalog keeps no fulfilment terms. Read them from the listing
@@ -33,8 +36,9 @@ it.each([["post", false], ["hire", false], ["post", true], ["hire", true]] as co
         const fulfilment = payload ? listingDetails(payload).fulfilment : undefined;
         return fulfilment ? { ...row, fulfilment } : row;
       }));
-    } }), config: { log: text => log.push(text) } });
+    } }), config: { log: text => log.push(text), ownerGuard: locked !== "" } });
   const { wallet, sandbox } = world;
+  if (locked) await wallet.ownerGuard!.enroll(randomBytes(32));
   dir = mkdtempSync(join(tmpdir(), "agenc-private-job-"));
   // A local isolated executor double waits for the verified output pointer.
   // The public submission never contains its private text, file names or bytes.
@@ -46,8 +50,11 @@ it.each([["post", false], ["hire", false], ["post", true], ["hire", true]] as co
       checkExecutionReady: async () => {} } });
   sandbox.fund(seller.mainAddress, 5n * SOL);
   const provider = await seller.createAgent("Studio"), buyer = await wallet.createAgent("Client");
-  await wallet.fundAgent(buyer.id, { usdCents: 1000 });
-  await wallet.setPolicy(buyer.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+  if (locked) sandbox.fund(buyer.address as Address, SOL);
+  else {
+    await wallet.fundAgent(buyer.id, { usdCents: 1000 });
+    await wallet.setPolicy(buyer.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+  }
   const fileBytes = Buffer.from("original confidential figures");
   const file = { name: "internal.csv", bytes: fileBytes.length, sha256: digest(fileBytes), base64: fileBytes.toString("base64") };
   const req = await wallet.stageJobInputs([file], provider.address, "Read inside the isolated room.", { requiredFiles: ["answer.csv"], allowTextOnly: false });

@@ -36,7 +36,8 @@ export type TransferQuote = {
   /** Credit and retained are in the selected asset. Fee and maximumDebit are always SOL. */
   credit: Money; fee: Money; retained: Money; maximumDebit: Money; expiresAt: number;
 } & (
-  | { asset?: "SOL"; reserveNote?: string } // Saved SOL receipts from before the selector have no asset.
+  /** `jobInHand`: brought back from a bot with a job in hand, what stays for handing it in or giving it back, beside the network's minimum. */
+  | { asset?: "SOL"; reserveNote?: string; jobInHand?: Money } // Saved SOL receipts from before the selector have no asset.
   /** payer supplies the USDC. feePayer pays fee and rent and keeps retainedSol. */
   | { asset: "USDC"; feePayer: string; feeNote: string; rent: Money; createRecipientAccount: boolean; retainedSol: Money }
 );

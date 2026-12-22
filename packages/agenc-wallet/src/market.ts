@@ -173,7 +173,7 @@ export async function readAgent(
   );
 }
 
-async function readHireRecord(chain: Chain, task: Address): Promise<HireRecord | null> {
+export async function readHireRecord(chain: Chain, task: Address): Promise<HireRecord | null> {
   const [pda] = await findHireRecordPda({ task });
   return readProgramAccount(chain, pda, getHireRecordDiscriminatorBytes(), (data) =>
     getHireRecordDecoder().decode(data),
@@ -946,6 +946,8 @@ const STATUS_NAMES: Record<number, ChainTaskStatus> = {
   [TaskStatus.Disputed]: "disputed",
   [TaskStatus.RejectFrozen]: "reject_frozen",
 };
+
+export const taskStatusName = (task: Pick<Task, "status">): ChainTaskStatus | null => STATUS_NAMES[Number(task.status)] ?? null;
 
 /** A turned-down job, as the chain shows it (see the SDK's `readTurnDown`). */
 export interface TurnDownOnChain {
@@ -2178,7 +2180,7 @@ const HIRE_DESIGNATED_PROVIDER_OFFSET = 8 + 32 + 32 + 32 + 2 + 1;
 export async function waitingHires(
   chain: Chain,
   providerAgent: Address,
-): Promise<Array<{ task: Address; rewardLamports: bigint }>> {
+): Promise<Array<{ task: Address; rewardLamports: bigint; listing: Address }>> {
   const found = await resolveProgramAccountsTransport(chain.gpa).getProgramAccounts({
     filters: [
       { memcmp: { offset: 0, bytes: Uint8Array.from(getHireRecordDiscriminatorBytes()) } },
@@ -2190,7 +2192,7 @@ export async function waitingHires(
       },
     ],
   });
-  const waiting: Array<{ task: Address; rewardLamports: bigint }> = [];
+  const waiting: Array<{ task: Address; rewardLamports: bigint; listing: Address }> = [];
   let now: number | null = null;
   for (const entry of found) {
     let hire: HireRecord;
@@ -2204,7 +2206,7 @@ export async function waitingHires(
     if (task === null || Number(task.status) !== TaskStatus.Open) continue;
     now ??= await chain.clusterTime();
     if (task.deadline > 0n && Number(task.deadline) <= now) continue;
-    waiting.push({ task: hire.task, rewardLamports: task.rewardAmount });
+    waiting.push({ task: hire.task, rewardLamports: task.rewardAmount, listing: hire.listing });
   }
   return waiting;
 }

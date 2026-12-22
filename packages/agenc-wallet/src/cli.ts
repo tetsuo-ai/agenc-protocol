@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { DEFAULT_OUTPUT_AGREEMENT, outputAgreementCriterion } from "./client/job-exchange.js";
 import { earnOptions, type Bootstrap } from "./earn-bootstrap.js";
+import { ownerGuarded, takeSecret } from "./owner-guard.js";
 /**
  * Run the wallet as a local service.
  *
@@ -47,6 +48,7 @@ import { defaultSocketPath, serveWallet } from "./server.js";
 import { openDetailsCache } from "./listing-details.js";
 import { createHostedServices, type MarketServices } from "./services.js";
 import { readBackupFile, restoreBackup } from "./backup.js";
+import { restoreForOwner } from "./owner-restore.js";
 import { hideFromLog, logSafe } from "./log.js";
 import { listenForUnlock } from "./unlock-server.js";
 import { withAgentExecutors } from "./agent-executors.js";
@@ -54,7 +56,7 @@ import { unlockServerKeyFile } from "./client/unlock.js";
 import { KeyVault } from "./vault.js";
 import { acquireServiceLock } from "./store.js";
 import { parseBootstrap, standaloneSession, standaloneSettings, standaloneStatusTokens } from "./standalone.js";
-import { PaidExecutions, savedClaimStatus, waitForParentLoss } from "./update-handover.js";
+import { PaidExecutions, savedClaimStatus, savedHeldStatus, savedPaymentStatus, waitForParentLoss } from "./update-handover.js";
 import { AgencWallet } from "./wallet.js";
 
 const USAGE = `agenc-wallet
@@ -64,7 +66,7 @@ USAGE
   agenc-wallet provision [--data-dir <dir>] [--network <name>]
   agenc-wallet serve  [--data-dir <dir>] [--socket <path>] [--network <name>] [--rpc-url <url>]
                       [--unlock-socket <path>]
-  agenc-wallet update-status --data-dir <dir>
+  agenc-wallet update-status --data-dir <dir> [--payments] [--held]
   agenc-wallet status [--data-dir <dir>] [--socket <path>]
   agenc-wallet restore --file <backup> [--data-dir <dir>] [--network <name>]
 
@@ -86,6 +88,8 @@ BACKUPS
   {"unlockSecret":"<base64>","password":"<the backup's password>"}, or the
   unlock secret from the OS credential store and the password from AGENC_WALLET_BACKUP_PASSWORD.
   The wallet that was in the folder is moved into replaced-<time>, never deleted.
+  Behind the owner's lock add "owner":{"guard":true,"secret":"<base64>"}: the
+  passphrase secret the restored wallet is locked with.
 
 FLAGS
   --data-dir <dir>   wallet folder (default ~/.local/share/agenc-wallet)
@@ -94,6 +98,9 @@ FLAGS
                      temp folder when that path is too long for a socket)
   --network <name>   mainnet | devnet | localnet | sandbox
   --rpc-url <url>    Solana RPC endpoint (default: the network's public one)
+  --payments         update-status also looks for payments under way ("paying")
+  --held             and for what needs this wallet later: orders whose price is
+                     held ("ordered"), deliveries not paid yet ("unpaid")
   --unlock-socket <path>
                      run under a service manager: start locked and wait for
                      the host on this socket, in a folder private to you
@@ -195,6 +202,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
   const shared = new SharedReads({ enabled: false });
   const wallet = await AgencWallet.openConfigured({
     dataDir, unlockSecret: Buffer.from(bootstrap.unlockSecret, "base64"), create: !target.background,
+    ownerGuard: ownerGuarded(bootstrap),
   }, async () => {
     let chain: Chain;
     let services: MarketServices;
@@ -352,7 +360,7 @@ async function serve(values: Record<string, string | boolean | undefined>): Prom
     session = standaloneSession(baseDir, target.socketPath, settings.unlockSecret, true);
     bootstrap = { ...settings, ownerToken: session.ownerToken };
   }
-  const executions = hostManaged && network === "mainnet" ? new PaidExecutions() : undefined;
+  const executions = hostManaged && network === "mainnet" ? new PaidExecutions(bootstrap.earn?.executor?.byHand === true) : undefined;
   const parentGone = hostManaged ? waitForParentLoss(process.stdin, executions) : undefined;
   if (hostManaged) {
     // A vanished Desktop may also have closed both log pipes during startup.
@@ -514,8 +522,9 @@ async function restore(values: Record<string, string | boolean | undefined>): Pr
   const piped = process.stdin.isTTY ? "" : (await readStdinLine()).trim();
   let unlockSecret: string;
   let password: string;
+  let ownerSecret: Buffer | undefined;
   if (piped.length > 0) {
-    let line: { unlockSecret?: unknown; password?: unknown };
+    let line: { unlockSecret?: unknown; password?: unknown; owner?: Record<string, unknown> };
     try {
       line = JSON.parse(piped) as typeof line;
     } catch {
@@ -526,6 +535,7 @@ async function restore(values: Record<string, string | boolean | undefined>): Pr
     }
     unlockSecret = line.unlockSecret;
     password = line.password;
+    if (ownerGuarded(line)) ownerSecret = takeSecret(line.owner!, "secret");
   } else {
     unlockSecret = (await standaloneSettings(baseDir)).unlockSecret;
     password = process.env.AGENC_WALLET_BACKUP_PASSWORD ?? "";
@@ -534,14 +544,15 @@ async function restore(values: Record<string, string | boolean | undefined>): Pr
   if (secret.length < 32) {
     throw new WalletError("BAD_REQUEST", "The unlock secret is too short.");
   }
-  const { header, replaced } = await restoreBackup({
+  const input = {
     dataDir,
     unlockSecret: secret,
     text: readBackupFile(path.resolve(values.file)),
     password,
     network,
     now: Date.now(),
-  });
+  };
+  const { header, replaced } = await (ownerSecret ? restoreForOwner({ ...input, ownerSecret }).finally(() => ownerSecret!.fill(0)) : restoreBackup(input));
   process.stdout.write(
     `${JSON.stringify({ ok: true, main: header.main, agents: header.agents, createdAt: header.createdAt, replaced })}\n`,
   );
@@ -559,6 +570,8 @@ async function main(): Promise<number> {
       "rpc-url": { type: "string" },
       "unlock-socket": { type: "string" },
       file: { type: "string" },
+      payments: { type: "boolean" },
+      held: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
@@ -570,7 +583,10 @@ async function main(): Promise<number> {
   if (command === "update-status") {
     if (!values["data-dir"]) return 2;
     const data = path.resolve(values["data-dir"], "mainnet");
-    process.stdout.write(savedClaimStatus(data) + "\n");
+    let word: string = savedClaimStatus(data);
+    if (word === "idle" && values.payments) word = savedPaymentStatus(data);
+    if (word === "idle" && values.held) word = savedHeldStatus(data);
+    process.stdout.write(word + "\n");
     return 0;
   }
   if (command === "provision") return provision(values);

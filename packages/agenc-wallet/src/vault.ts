@@ -38,26 +38,31 @@ import {
   type KeyPairSigner,
 } from "@solana/kit";
 import { WalletError } from "./errors.js";
+import { newOwnerSeal, OwnerOpening, ownedByPassphrase, ownerKey, ownerOpening, removeUnfinishedVaults, withOwnerKey, type OwnerSealed } from "./owner-seal.js";
 
 const VAULT_VERSION = 1;
+/** The main key is sealed under the owner's passphrase (owner-seal.ts). A build that does not know the lock refuses the file. */
+const ENROLLED_VERSION = 2;
 const CHECK_PLAINTEXT = "agenc-wallet-vault-v1";
 const SCRYPT = { N: 32_768, r: 8, p: 1, maxmem: 96 * 1024 * 1024 } as const;
 const KEY_ID = /^[a-z][a-z0-9:_-]{0,63}$/;
-const MAX_VAULT_BYTES = 1024 * 1024;
+export const MAX_VAULT_BYTES = 1024 * 1024;
 
-interface SealedValue {
+export interface SealedValue {
   nonce: string;
   sealed: string;
 }
 
-interface VaultFile {
+export interface VaultFile {
   version: number;
   kdf: { name: "scrypt"; N: number; r: number; p: number; salt: string };
   check: SealedValue;
   keys: Record<string, SealedValue & { address: string }>;
+  /** Present in an enrolled vault only. */
+  owner?: OwnerSealed;
 }
 
-function seal(key: Buffer, plaintext: Uint8Array, aad: string): SealedValue {
+export function seal(key: Buffer, plaintext: Uint8Array, aad: string): SealedValue {
   const nonce = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   cipher.setAAD(Buffer.from(aad, "utf8"));
@@ -68,7 +73,7 @@ function seal(key: Buffer, plaintext: Uint8Array, aad: string): SealedValue {
   };
 }
 
-function open(key: Buffer, value: SealedValue, aad: string): Buffer {
+export function open(key: Buffer, value: SealedValue, aad: string): Buffer {
   const nonce = Buffer.from(value.nonce, "base64");
   const sealed = Buffer.from(value.sealed, "base64");
   if (nonce.length !== 12 || sealed.length < 16) {
@@ -173,7 +178,12 @@ export interface OpenVaultOptions {
   secret: Uint8Array;
   /** Create the vault when the file does not exist. Default true. */
   create?: boolean;
+  /** The owner's lock is on. An enrolled vault opens only with it. */
+  ownerGuard?: boolean;
 }
+
+const usableKdf = (kdf: VaultFile["kdf"] | undefined) =>
+  kdf?.name === "scrypt" && Number.isSafeInteger(kdf.N) && kdf.N >= 16_384 && kdf.N <= 1_048_576 && kdf.r === 8 && kdf.p === 1;
 
 export class KeyVault {
   readonly #file: string;
@@ -229,18 +239,17 @@ export class KeyVault {
     if (
       typeof parsed !== "object" ||
       parsed === null ||
-      parsed.version !== VAULT_VERSION ||
-      parsed.kdf?.name !== "scrypt" ||
-      !Number.isSafeInteger(parsed.kdf.N) ||
-      parsed.kdf.N < 16_384 ||
-      parsed.kdf.N > 1_048_576 ||
-      parsed.kdf.r !== 8 ||
-      parsed.kdf.p !== 1 ||
+      (parsed.version !== VAULT_VERSION && parsed.version !== ENROLLED_VERSION) ||
+      (parsed.version === ENROLLED_VERSION) !== (parsed.owner !== undefined) ||
+      !usableKdf(parsed.kdf) ||
       typeof parsed.keys !== "object" ||
-      parsed.keys === null
+      parsed.keys === null ||
+      (parsed.owner !== undefined && (!usableKdf(parsed.owner?.kdf) || typeof parsed.owner.keys !== "object" || parsed.owner.keys === null))
     ) {
       throw new WalletError("INTERNAL", "The wallet's key file is from a version this build cannot read.");
     }
+    if (parsed.owner !== undefined && options.ownerGuard !== true)
+      throw new WalletError("NOT_ALLOWED", "This wallet is locked with its owner's passphrase. It opens only in AgenC Market for Grok Bot.");
     const key = deriveKey(options.secret, Buffer.from(parsed.kdf.salt, "base64"), parsed.kdf);
     let check: Buffer;
     try {
@@ -254,24 +263,76 @@ export class KeyVault {
     if (check.length !== expected.length || !timingSafeEqual(check, expected)) {
       throw new WalletError("NOT_ALLOWED", "The wallet could not be unlocked with that secret.");
     }
+    if (parsed.owner !== undefined) removeUnfinishedVaults(options.file);
     return new KeyVault(options.file, key, parsed);
+  }
+
+  /** The main key is sealed under the owner's passphrase. */
+  get enrolled(): boolean {
+    return this.#data.owner !== undefined;
+  }
+
+  /** Prove the passphrase secret and open the owner's keys. The caller closes what it gets. */
+  async openForOwner(secret: Uint8Array): Promise<OwnerOpening> {
+    const sealed = this.#data.owner;
+    if (sealed === undefined) throw new WalletError("NOT_ALLOWED", "This wallet has no passphrase yet.");
+    return new OwnerOpening(sealed, await ownerKey(sealed, secret));
+  }
+
+  /**
+   * Seal the owner's keys under a passphrase secret: the first time from the machine's seal, later from `opened`. One
+   * file is replaced at once, so a stop leaves the earlier seal or the new one, never neither.
+   */
+  async sealForOwner(secret: Uint8Array, opened?: OwnerOpening): Promise<void> {
+    const next = await newOwnerSeal(secret);
+    try {
+      if (this.enrolled !== (opened !== undefined)) throw new WalletError("NOT_ALLOWED", "This wallet already has a passphrase.");
+      const data = structuredClone(this.#data);
+      let sealed = next.sealed;
+      for (const id of this.ids().filter(ownedByPassphrase)) {
+        const address = this.address(id);
+        const seed = opened?.seed(id) ?? open(this.#key, data.keys[id]!, keyAad(id, address));
+        try {
+          sealed = withOwnerKey(sealed, next.key, id, address, seed);
+        } finally {
+          seed.fill(0);
+        }
+        delete data.keys[id];
+      }
+      try {
+        writePrivateFileAtomic(this.#file, `${JSON.stringify({ ...data, version: ENROLLED_VERSION, owner: sealed }, null, 2)}\n`);
+      } finally {
+        // What the disk holds is what counts, also after a write that failed half way.
+        this.#data = JSON.parse(readPrivateFile(this.#file, MAX_VAULT_BYTES)) as VaultFile;
+        for (const id of Object.keys(this.#data.owner?.keys ?? {})) this.#signers.delete(id);
+      }
+      removeUnfinishedVaults(this.#file);
+    } finally {
+      next.key.fill(0);
+    }
   }
 
   #save(mode: "create" | "replace" = "replace"): void {
     writePrivateFileAtomic(this.#file, `${JSON.stringify(this.#data, null, 2)}\n`, mode);
   }
 
+  /** The entry only the passphrase opens, if `id` is such a key of an enrolled wallet. */
+  #owned(id: string): (SealedValue & { address: string }) | undefined {
+    const owner = this.#data.owner;
+    return owner !== undefined && Object.hasOwn(owner.keys, id) ? owner.keys[id] : undefined;
+  }
+
   has(id: string): boolean {
-    return Object.hasOwn(this.#data.keys, id);
+    return Object.hasOwn(this.#data.keys, id) || this.#owned(id) !== undefined;
   }
 
   ids(): string[] {
-    return Object.keys(this.#data.keys);
+    return [...Object.keys(this.#data.owner?.keys ?? {}), ...Object.keys(this.#data.keys)];
   }
 
   /** The public address of a stored key. */
   address(id: string): Address {
-    const entry = this.#data.keys[id];
+    const entry = this.#owned(id) ?? this.#data.keys[id];
     if (entry === undefined) {
       throw new WalletError("NOT_FOUND", "That wallet does not exist.");
     }
@@ -315,6 +376,12 @@ export class KeyVault {
   async #store(id: string, seed: Buffer): Promise<Address> {
     const signer = await createKeyPairSignerFromPrivateKeyBytes(seed);
     const address = signer.address;
+    const owner = this.#data.owner;
+    if (owner !== undefined && ownedByPassphrase(id)) {
+      this.#data = { ...this.#data, owner: withOwnerKey(owner, ownerOpening().key(), id, address, seed) };
+      this.#save();
+      return address;
+    }
     this.#data = {
       ...this.#data,
       keys: {
@@ -329,6 +396,8 @@ export class KeyVault {
 
   /** A signer for `id`. The private key inside it cannot be exported. */
   signer(id: string): Promise<KeyPairSigner> {
+    // Never kept: each use asks whether the owner is there.
+    if (this.#owned(id) !== undefined) return (async () => ownerOpening().signer(id))();
     const cached = this.#signers.get(id);
     if (cached !== undefined) return cached;
     const entry = this.#data.keys[id];
@@ -362,11 +431,11 @@ export class KeyVault {
    * person at the machine should ever reach this; no agent method does.
    */
   async exportSecretKey(id: string): Promise<Uint8Array> {
-    const entry = this.#data.keys[id];
+    const entry = this.#owned(id) ?? this.#data.keys[id];
     if (entry === undefined) {
       throw new WalletError("NOT_FOUND", "That wallet does not exist.");
     }
-    const seed = open(this.#key, entry, keyAad(id, entry.address));
+    const seed = this.#owned(id) ? ownerOpening().seed(id) : open(this.#key, entry, keyAad(id, entry.address));
     try {
       const { getAddressEncoder } = await import("@solana/kit");
       const out = new Uint8Array(64);

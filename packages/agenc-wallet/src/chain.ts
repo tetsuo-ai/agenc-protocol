@@ -50,6 +50,8 @@ import {
 import { readProtocolConfig } from "./market.js";
 import { reviewBlockhash } from "./review-blockhash.js";
 import { provenNeverLanded } from "./send-expiry.js";
+import { finalityReader } from "./finality.js";
+import type { FinalityRow } from "./client/owner-guard.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
 import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
 import { batchStatuses, marketplaceTransport } from "./rpc-transport.js";
@@ -84,6 +86,10 @@ export interface Chain {
   readonly savingNotice?: { resetAt: number; message: string } | undefined;
   readonly sendPause?: { resetAt: number; message: string } | undefined;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
+  /** The newest transactions that name this account, newest first, in one request. `at`: unix ms, null when the network keeps none. */
+  recentSignatures?(account: Address, limit: number): Promise<{ signature: string; at: number | null }[]>;
+  /** The network's own finalized answer for each signature, in the order asked (finality.ts). */
+  finality?(signatures: readonly string[]): Promise<FinalityRow[]>;
   accountChanges?(account: Address, before?: string, until?: string, owner?: Address, reads?: import("./money-history.js").HistoryReads): Promise<ChangePage>;
   operationBlockhashValid?(blockhash: Blockhash): Promise<boolean>;
   contestHistory?(task: Address, since: string | null, checkpoint?: import("./contest-history.js").ContestCheckpoint): Promise<import("./contest-history.js").ContestHistory>;
@@ -637,6 +643,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const reviewTransactions = new Map<string, readonly ReviewAnchor[]>();
   const chain: Chain = usesScopedRequests<Chain>({
     accountChange: (account, sig) => readAccountChange(rpc, account, sig as Signature),
+    recentSignatures: async (account, limit) => (await rpc.getSignaturesForAddress(account, { limit, commitment: "confirmed" }).send())
+      .map(row => ({ signature: String(row.signature), at: row.blockTime === null ? null : Number(row.blockTime) * 1000 })),
+    finality: finalityReader(rpc),
     accountChanges: (account, before, until, owner, reads) => readChangePage(rpc, account, before, until, owner, reads),
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,

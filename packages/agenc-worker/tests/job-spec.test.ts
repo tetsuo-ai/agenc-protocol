@@ -373,6 +373,31 @@ describe("public-only job-spec downloader", () => {
     expect(requested).toBe(false);
   });
 
+  it("accepts an inner address only for a named host, over https on its own port", async () => {
+    const asked: string[] = [];
+    let answer = "10.0.0.7";
+    const fetcher = createPublicUriFetcher({
+      maxBytes: 1024,
+      firstPartyHosts: new Set(["agenc.example"]),
+      resolver: async () => [{ address: answer, family: answer.includes(":") ? 6 : 4 }],
+      requester: async ({ url, address: pinned }) => {
+        asked.push(`${url.host} ${pinned.address}`);
+        return url.pathname === "/away" ? { kind: "redirect", location: "https://other.example/job" } : { kind: "success", bytes: NETWORK_BODY };
+      },
+    });
+    for (answer of ["10.0.0.7", "100.64.1.1", "198.18.0.9", "fd00::7"])
+      await expect(fetcher("https://agenc.example/job")).resolves.toEqual(NETWORK_BODY);
+    expect(asked).toHaveLength(4);
+    for (answer of ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "0.0.0.0"])
+      await expect(fetcher("https://agenc.example/job")).rejects.toThrow(/non-public/);
+    answer = "10.0.0.7";
+    for (const uri of ["http://agenc.example/job", "https://agenc.example:8443/job", "https://other.example/job", "https://sub.agenc.example/job", "https://10.0.0.7/job"])
+      await expect(fetcher(uri)).rejects.toThrow(/non-public/);
+    expect(asked).toHaveLength(4);
+    await expect(fetcher("https://agenc.example/away")).rejects.toThrow(/non-public/);
+    expect(asked).toHaveLength(5);
+  });
+
   it("pins the validated DNS answer into the request", async () => {
     const seen: string[] = [];
     const fetcher = createPublicUriFetcher({

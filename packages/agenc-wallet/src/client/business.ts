@@ -106,9 +106,11 @@ export interface BusinessMethods {
   /**
    * The owner's own delivery for a job this agent took, in place of its room's result (0.1.37). It sends nothing:
    * `work.quote` submit shows it with its costs and waits for the owner's yes. An agent may write for itself only.
+   * `files` go beside the text, up to eight, each with the name the job asks for. Without them a job that names one
+   * text file gets the text as that file. All of it must fit one message (`MAX_FRAME_BYTES`).
    */
   "work.write": {
-    params: { agentId: string; task: string; text: string; claimId?: string };
+    params: { agentId: string; task: string; text: string; claimId?: string; files?: { name: string; base64: string }[] };
     result: { hash: string };
   };
   "work.quoteManual": {

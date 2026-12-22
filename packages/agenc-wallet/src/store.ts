@@ -72,6 +72,10 @@ export interface OfferRecord {
   specUri?: string | null;
   /** False once the person withdrew the offer; the listing is then kept paused. */
   wanted: boolean;
+  /** The person took this service off the marketplace for good. Offering the same name again starts a new listing. */
+  retired?: true;
+  /** The person keeps it on offer also while nobody is here to do its orders (`EarnOptions.attended`). Ends when it is taken off. */
+  whileAsleep?: true;
   /** What the last housekeeping pass found. */
   status: "getting_ready" | "being_checked" | "live" | "paused" | "problem" | "awaiting_approval";
   /** The reason for a problem or a funding approval request. */
@@ -168,6 +172,9 @@ export interface AgentRecord {
   };
 }
 
+/** The time to deliver the person wants for a service, also before the marketplace has confirmed a new one. */
+export const wantedDeliverySecs = (offer: Pick<OfferRecord, "deliverySecs" | "pendingDeliverySecs">): number => offer.pendingDeliverySecs ?? offer.deliverySecs;
+
 /** The services an agent offers, whatever journal it came from. */
 export function agentOffers(agent: Pick<AgentRecord, "earn">): OfferRecord[] {
   const earn = agent.earn as AgentRecord["earn"];
@@ -220,6 +227,8 @@ export interface JobRecord {
    */
   workSending?: "claim" | "submit" | "release" | "cleanup";
   workResultReady?: true;
+  /** A job in hand only, read from the worker's journal and never saved here: its round, and its claim's signature in the first one. */
+  workClaim?: { round: number; signature?: string };
   contestRegistration?: ContestRegistration;
   contestEntries?: Array<import("./client/types.js").ContestEntry & { commitment?: string; observedEvent?: boolean; eventId?: string }>;
   contestQuote?: import("./client/types.js").ContestQuote;
@@ -438,7 +447,10 @@ export interface JobRecord {
     changes?: string;
     /** The buyer turned the delivery down and the price went on hold. */
     reject?: string;
-    /** This wallet settled a turned-down job once its review time ran out. */
+    /**
+     * This wallet settled a turned-down job once its review time ran out, or somebody else settled the job: the
+     * marketplace paid it when nobody reviewed it. The second is looked up when a caller asks for the receipt.
+     */
     settle?: string;
     rate?: string;
     close?: string;
@@ -454,6 +466,7 @@ export interface JobRecord {
 
 export interface ApprovalRecord {
   spendLimitExceeded?: true;
+  outsideLimits?: string;
   /** Absent on native and legacy records. Price and reward fields are in base units. */
   mint?: string;
   contestOverBudget?: boolean;
@@ -532,6 +545,8 @@ export interface WalletState extends ChildHireState {
   }>;
   workRecords?: Record<string, {
     usdcEarned?: string;
+    /** The transaction that paid this job, when it was found only after the job was settled. */
+    settlementSignature?: string;
     parties?: import("./client/business.js").JobParties;
     /** The parties were read after the task or claim closed, or the job ended. Lists stop re-reading them. */
     partiesFinal?: boolean;

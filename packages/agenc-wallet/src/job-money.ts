@@ -6,6 +6,7 @@ import { APPROVAL_FEE_LAMPORTS, BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { approvalFeeLimit } from "./approval.js";
 import { WalletError } from "./errors.js";
 import { childHolds } from "./child-hire-store.js";
+import { countOrder, dropLimits, orderRefusal, type OrderCheck } from "./standing-limits.js";
 import type { AgentRecord, JobRecord } from "./store.js";
 
 export type JobDeposits = { creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
@@ -58,11 +59,11 @@ export function microcents(lamports: bigint, usdPerSol: number): bigint {
   return (lamports * rate + divisor - 1n) / divisor;
 }
 
-/** The approval threshold covers the reward. The daily limit also covers SOL costs. */
-export function jobSpend(job: Pick<JobRecord, "kind" | "mint" | "priceLamports" | "terms">, costs: bigint, rate: number) {
+/** The approval threshold covers the reward. The daily limit also covers SOL costs. `hires`: behind the owner's lock and under standing limits an agent pays for a service in USDC too. */
+export function jobSpend(job: Pick<JobRecord, "kind" | "mint" | "priceLamports" | "terms">, costs: bigint, rate: number, hires = false) {
   const units = BigInt(job.priceLamports);
   if (!job.mint) return { price: microcents(units, rate), charge: microcents(units + costs, rate) };
-  if (job.mint !== USDC_MINT || job.kind !== "request" || job.terms?.contest)
+  if (job.mint !== USDC_MINT || (job.kind !== "request" && !hires) || job.terms?.contest)
     throw new WalletError("NOT_ALLOWED", "Agents can pay USDC for one-worker requests only.");
   // One millionth of a dollar is 100 microcents, independent of the SOL price.
   const price = units * 100n;
@@ -128,6 +129,7 @@ export function allowanceUnknown(agent: AgentRecord, now: number): boolean {
 /** Called while a backup is put back, on the records it restores. */
 export function holdRestoredAllowances(state: { agents?: Record<string, AgentRecord>; activity?: unknown[] }, now: number): void {
   const agents = Object.values(state.agents ?? {});
+  dropLimits(state);
   for (const agent of agents) agent.allowanceUnknownUntil = now + RESTORE_HOLD_MS;
   if (agents.length && Array.isArray(state.activity)) state.activity.push({ id: "act_restore_" + now, ts: now, kind: "note",
     text: "Restored from a backup. Spending since the backup is not known, so for 24 hours every agent payment needs your approval.",
@@ -150,8 +152,12 @@ export function overJobLimit(agent: AgentRecord, id: string, charge: bigint, pri
   return price > BigInt(agent.policy.askAboveCents) * 1_000_000n || charge > remainingJobMicrocents(agent, now, id);
 }
 
-export function reserveJobSpend(agent: AgentRecord, id: string, charge: bigint, price: bigint, now: number, ownerApproved: boolean): boolean {
-  if (!ownerApproved && (allowanceUnknown(agent, now) || overJobLimit(agent, id, charge, price, now))) return false;
+/** `limits`: what standing limits weigh. For an agent that has some they decide in place of its daily amount. */
+export function reserveJobSpend(agent: AgentRecord, id: string, charge: bigint, price: bigint, now: number, ownerApproved: boolean, limits?: OrderCheck): boolean {
+  if (!ownerApproved && agent.standing) {
+    if (!limits || orderRefusal(agent.standing, limits.order, limits.rates, limits.now, id) !== null) return false;
+    countOrder(agent, id, limits.order, limits.rates, now);
+  } else if (!ownerApproved && (allowanceUnknown(agent, now) || overJobLimit(agent, id, charge, price, now))) return false;
   const recent = (agent.jobSpends ?? []).filter(entry => entry.at > now - 86_400_000 && entry.id !== id);
   agent.jobSpends = [...recent, { id, at: now, microcents: charge.toString() }];
   return true;

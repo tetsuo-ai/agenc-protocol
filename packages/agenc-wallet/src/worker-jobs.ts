@@ -62,7 +62,7 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
   return {
     ...(!open && job.ownerDecision && { ownerDecision: true }),
     ...(!open && job.cleanup && { cleanup: true, cleanupRecipient: job.cleanupRecipient }),
-    task: job.task, title: job.title, reward: money(job.reward, rate, mint), payout: money(job.payout, rate, mint),
+    task: job.task, title: job.title, ...(job.listing !== undefined && { listing: job.listing }), reward: money(job.reward, rate, mint), payout: money(job.payout, rate, mint),
     deposit: money(job.deposit, rate, mint), deadline: job.deadline, reviewSeconds: job.reviewSeconds,
     ...(open && { offlineBlocker: typeof job.request === "string" && Array.isArray(job.criteria) &&
         job.criteria.every(line => typeof line === "string")

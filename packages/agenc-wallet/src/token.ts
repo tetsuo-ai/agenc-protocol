@@ -241,9 +241,9 @@ export async function tokenEntry(chain: Chain, owner: Address, price: bigint, li
   return { ...terms, missing: false, rent: 0n, balance };
 }
 
-export async function tokenRent(chain: Chain, accounts: ReturnType<typeof paymentAccounts>, price: bigint, task: Address, payer: string) {
+export async function tokenRent(chain: Chain, accounts: ReturnType<typeof paymentAccounts>, price: bigint, task: Address, payer: string, mayBeShort = false) {
   rewardTerms(accounts.entry, accounts.mint, accounts.bump, price);
-  requireUsdc(accounts.usdc, price, "reward", payer);
+  if (!mayBeShort) requireUsdc(accounts.usdc, price, "reward", payer);
   const rent = await facade.tokenCustodyRent(rentReader(chain),
     size => chain.getMinimumBalanceForRentExemption(size), task, USDC);
   return rent.vault + rent.ledger;

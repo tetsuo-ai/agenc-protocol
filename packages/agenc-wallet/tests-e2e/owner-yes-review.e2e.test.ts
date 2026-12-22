@@ -48,6 +48,20 @@ it("turns down an agent-paid delivery on the person's yes above the daily amount
   expect(charges(agent.id)).toHaveLength(1);
 });
 
+it("asks for changes to an agent-paid delivery on the person's yes above the daily amount, once, and counts it", async () => {
+  const { wallet, agent, jobId } = await agentPaidDelivery();
+  const { quote } = await wallet.reviewRecord(jobId, undefined, { termsOnly: true });
+  const before = await w!.balance(agent.address);
+  const draft = await wallet.draftReview(jobId, "change", "The haiku has four lines. Please send three.");
+  await expect(wallet.confirmReview(jobId, draft, false)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("confirm this decision in Market") });
+  expect(charges(agent.id)).toEqual([]);
+  expect((await wallet.confirmReview(jobId, draft, true)).status).toBe("changes_requested");
+  expect(before - await w!.balance(agent.address)).toBe(BigInt(quote!.fee.lamports));
+  expect(charges(agent.id)).toEqual([quote!.fee.lamports]);
+  await expect(wallet.confirmReview(jobId, draft, true)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  expect(charges(agent.id)).toHaveLength(1);
+});
+
 it("still refuses a turn-down an agent asks for on its own", async () => {
   const { wallet, agent, jobId } = await agentPaidDelivery();
   const before = await w!.balance(agent.address);

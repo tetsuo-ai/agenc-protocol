@@ -202,6 +202,20 @@ export function isPublicIpAddress(address: string): boolean {
   return false;
 }
 
+/**
+ * Addresses a network of its own uses behind one way out: private and shared ranges, and the range some of them answer
+ * names with (198.18.0.0/15). Never this computer, a link-local or a metadata address.
+ */
+function isInnerAddress(address: string): boolean {
+  if (isIP(address) === 4) {
+    const value = ipv4Number(address);
+    return value !== null && ([["10.0.0.0", 8], ["172.16.0.0", 12], ["192.168.0.0", 16], ["100.64.0.0", 10], ["198.18.0.0", 15]] as const)
+      .some(([base, prefix]) => ipv4InCidr(value, base, prefix));
+  }
+  const value = isIP(address) === 6 ? ipv6Number(address) : null;
+  return value !== null && ipv6InCidr(value, "fc00::", 7);
+}
+
 function hostnameWithoutBrackets(hostname: string): string {
   return hostname.startsWith("[") && hostname.endsWith("]")
     ? hostname.slice(1, -1)
@@ -233,6 +247,7 @@ async function defaultResolver(hostname: string): Promise<readonly ResolvedAddre
 async function resolvePublicAddress(
   url: URL,
   resolver: HostResolver,
+  firstPartyHosts?: ReadonlySet<string>,
 ): Promise<ResolvedAddress> {
   const hostname = hostnameWithoutBrackets(url.hostname);
   let addresses: readonly ResolvedAddress[];
@@ -247,7 +262,10 @@ async function resolvePublicAddress(
   // Reject the entire answer when even one record is non-public. Besides
   // blocking direct private targets, this prevents mixed-answer rebinding
   // tricks where connection retry semantics select a different record.
-  const nonPublic = addresses.find(({ address }) => !isPublicIpAddress(address));
+  // A host the embedder named is known by its certificate, whatever address
+  // the network it is reached through gives it.
+  const named = url.protocol === "https:" && url.port === "" && firstPartyHosts?.has(hostname) === true;
+  const nonPublic = addresses.find(({ address }) => !isPublicIpAddress(address) && !(named && isInnerAddress(address)));
   if (nonPublic !== undefined) {
     throw new JobSpecError(
       `refusing non-public job-spec target ${hostname} (${nonPublic.address})`,
@@ -377,6 +395,11 @@ export function createPublicUriFetcher(options: {
   maxRedirects?: number;
   resolver?: HostResolver;
   requester?: PinnedHttpRequester;
+  /**
+   * Exact names of hosts the embedder trusts by their certificate. Behind some networks every name has an inner
+   * address: for these hosts alone, over https on its own port, that is accepted. Absent: public addresses only.
+   */
+  firstPartyHosts?: ReadonlySet<string>;
 }): UriFetcher {
   if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
     throw new JobSpecError("job-spec byte cap must be a positive safe integer");
@@ -402,7 +425,7 @@ export function createPublicUriFetcher(options: {
       validateFetchUrl(current);
       let address: ResolvedAddress;
       try {
-        address = await withAbort(resolvePublicAddress(current, resolver), signal);
+        address = await withAbort(resolvePublicAddress(current, resolver, options.firstPartyHosts), signal);
       } catch (error) {
         if (error instanceof JobSpecError) throw error;
         if (request?.signal.aborted) throw new JobSpecUnreachableError("job-spec download cancelled");
