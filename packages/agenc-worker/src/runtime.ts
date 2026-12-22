@@ -1530,7 +1530,7 @@ async function releaseWithinGraceIfUnfetchable(
   // noteJobWait may already have given the job up.
   if (marker === null || marker.task !== task) return false;
   if (
-    decodedTask.status !== TaskStatus.InProgress ||
+    (decodedTask.status !== TaskStatus.InProgress && decodedTask.status !== TaskStatus.PendingValidation) ||
     decodedTask.taskType === TaskType.Competitive ||
     decodedTask.taskType === TaskType.BidExclusive
   ) {
@@ -3671,13 +3671,15 @@ export async function resumeOpenClaim(
 
   // A pending/terminal task with no readable canonical submission is an RPC
   // inconsistency, not permission to execute again. Retain the marker and wait
-  // for a coherent read rather than risking duplicate work.
-  const otherContestEntry = marker.chosen && !submission && !claim.isCompleted && !claim.isValidated &&
-    decodedTask.taskType === TaskType.Competitive && (decodedTask.reserved[0] ?? 0) >= 1 &&
+  // for a coherent read rather than risking duplicate work. A contest or a job
+  // with places for several workers goes under review with the first delivery
+  // of anybody: the others' claims stay open and may still be delivered on.
+  const othersDelivery = !submission && !claim.isCompleted && !claim.isValidated &&
+    (decodedTask.taskType === TaskType.Competitive || (decodedTask.taskType === TaskType.Collaborative && decodedTask.maxWorkers > 1)) &&
     decodedTask.constraintHash.some(byte => byte !== 0);
   if (
     decodedTask.status !== TaskStatus.InProgress &&
-    !((revisionRound || otherContestEntry) && decodedTask.status === TaskStatus.PendingValidation)
+    !((revisionRound || othersDelivery) && decodedTask.status === TaskStatus.PendingValidation)
   ) {
     const reason = `task status ${decodedTask.status} is not executable but its canonical submission is unavailable`;
     ctx.log({ event: "task.submission-recovery-pending", task, reason });

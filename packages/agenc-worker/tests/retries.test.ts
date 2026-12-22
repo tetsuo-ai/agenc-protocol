@@ -464,6 +464,58 @@ describe("a chosen job the seller's AI model cannot run", () => {
   });
 });
 
+/** The review sentinel every job with a review carries. */
+const REVIEWED = new TextEncoder().encode("agenc-manual-validation-v2-seed!");
+
+describe("a job with several places that another worker delivered on first", () => {
+  const places = (taskType: TaskType, maxWorkers = 2) => taskData(TaskStatus.PendingValidation, { taskType, maxWorkers, currentWorkers: maxWorkers,
+    constraintHash: REVIEWED, reserved: new Uint8Array([1, ...new Uint8Array(15)]) });
+
+  it.each([["shared by several workers", TaskType.Collaborative], ["a contest", TaskType.Competitive]])("is tried again and given up after its tries (%s)", async (_name, taskType) => {
+    const { stateDir, ctx, runs, waitOut } = await heldJob({ task: places(taskType) });
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+      expect(runs()).toBe(attempt);
+      if (attempt < 3) waitOut();
+    }
+    const state = loadState(stateDir);
+    expect(state.openClaim).toBeNull();
+    expect(state.failedJobs).toEqual([expect.objectContaining({ task: TASK, cause: "attempts", attempts: 3, claimReleased: false })]);
+  });
+
+  it.each([["shared by several workers", TaskType.Collaborative], ["a contest", TaskType.Competitive]])("still gets this worker's finished work (%s)", async (_name, taskType) => {
+    const { stateDir, ctx } = await heldJob({ task: places(taskType) });
+    ctx.config.executor = [process.execPath, "-e", "process.stdout.write('Finished work.')", "{prompt}"];
+    const submitTaskResult = vi.fn(async (_input: unknown, _options: unknown) => ({ signature: "delivery-sig" }));
+    ctx.client = { submitTaskResult } as unknown as MarketplaceClient;
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted", task: TASK });
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [expect.objectContaining({ task: TASK, submissionSignature: "delivery-sig" })] });
+  });
+
+  it("gives the claim on a shared job back within its first hour when the job spec cannot be fetched", async () => {
+    const { stateDir, ctx, accounts, runs } = await heldJob({ task: places(TaskType.Collaborative) });
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claimPda, claimData(BigInt(1_800_000_000 - 55 * 60)));
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    ctx.client = { send } as unknown as MarketplaceClient;
+    ctx.fetchUri = async () => { throw new Error("connect ECONNREFUSED specs.example"); };
+    await resumeOpenClaim(ctx, agent);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(runs()).toBe(0);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, failedJobs: [expect.objectContaining({ task: TASK, claimReleased: true })] });
+  });
+
+  it("leaves a job for one worker alone: its review can only be of this worker's own delivery", async () => {
+    for (const task of [places(TaskType.Exclusive, 1), places(TaskType.Collaborative, 1)]) {
+      const { stateDir, ctx, runs } = await heldJob({ task });
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "execution-failed", reason: expect.stringContaining("is not executable") });
+      expect(runs()).toBe(0);
+      expect(loadState(stateDir).openClaim).toMatchObject({ task: TASK, phase: "claimed" });
+    }
+  });
+});
+
 describe("a job whose job spec cannot be fetched", () => {
   it("waits for it while there is time, without using up the job's attempts", async () => {
     const { stateDir, ctx, events, runs, waitOut } = await heldJob();
