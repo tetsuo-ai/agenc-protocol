@@ -1,4 +1,5 @@
 import { holdRestoredAllowances, markRestoredJobs } from "./job-money.js";
+import { dropLimits } from "./standing-limits.js";
 import { ARCHIVE_FILE } from "./money-archive.js";
 import { BUSINESS_FILE, pauseRestoredBusiness, restoredBusiness, verifyPortableBusiness } from "./business-backup.js";
 import type { PortableBusiness } from "./client/business.js";
@@ -45,6 +46,7 @@ import path from "node:path";
 import { WalletError } from "./errors.js";
 import { acquireServiceLock } from "./store.js";
 import { KeyVault, syncFolder } from "./vault.js";
+import { lockedFolder, withOpening } from "./owner-seal.js";
 
 export const BACKUP_FORMAT = "agenc-wallet-backup";
 export const BACKUP_VERSION = 1;
@@ -60,7 +62,12 @@ const BACKUP_TOO_LARGE_TEXT = `That file is not an AgenC backup. It is larger th
 const MAX_CARRIED_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_CARRIED_FILES = 4_000;
 const MAIN_KEY = "main";
+/** Everything in a wallet folder that a restore replaces. */
+export const WALLET_FILES: readonly string[] = ["vault.json", "state.json", ARCHIVE_FILE, "earn", "job-exchange", BUSINESS_FILE,
+  "connection-grants.json", "business-rehearsals.json", "peers"];
 const KEY_ID = /^[a-z][a-z0-9:_-]{0,63}$/;
+/** Made and read by the earn host (earn.ts). */
+const SELECTED_WORK_MARK = "earn/.selected-work-only";
 
 /** What a backup says about itself without its password. */
 export interface BackupHeader {
@@ -134,7 +141,11 @@ function carriedFiles(dataDir: string): Record<string, string> {
     }
     if (info.isSymbolicLink()) return;
     if (info.isDirectory()) {
-      for (const name of readdirSync(absolute).sort()) take(path.posix.join(relative, name));
+      const names = readdirSync(absolute).sort();
+      // The mark of a wallet that was made for one job only. Older builds left it empty, and a backup carries files only:
+      // without this entry the restored wallet would take any job.
+      if (relative === SELECTED_WORK_MARK && names.length === 0) files[path.posix.join(relative, "keep")] = "";
+      for (const name of names) take(path.posix.join(relative, name));
       return;
     }
     const record = relative === ARCHIVE_FILE || relative === "state.json";
@@ -159,6 +170,10 @@ function carriedFiles(dataDir: string): Record<string, string> {
     files[relative] = readFileSync(absolute).toString("base64");
   };
   take("state.json");
+  if (files["state.json"]) {
+    const state = JSON.parse(Buffer.from(files["state.json"], "base64").toString("utf8"));
+    if (dropLimits(state)) files["state.json"] = Buffer.from(JSON.stringify(state), "utf8").toString("base64");
+  }
   take(ARCHIVE_FILE);
   if (files["state.json"] && !files[ARCHIVE_FILE] && JSON.parse(Buffer.from(files["state.json"], "base64").toString()).moneyArchiveId)
     throw new WalletError("INTERNAL", "The wallet receipt archive is missing.");
@@ -456,6 +471,8 @@ function safeRelative(relative: string): string | null {
 export async function restoreBackup(input: {
   dataDir: string;
   unlockSecret: Uint8Array;
+  /** Behind the owner's lock (owner-restore.ts): the main key goes under this passphrase secret, never under the unlock secret. */
+  ownerSecret?: Uint8Array;
   text: string;
   password: string;
   /** Refuse a backup made for another network than this folder serves. */
@@ -465,6 +482,8 @@ export async function restoreBackup(input: {
   if (!path.isAbsolute(input.dataDir)) {
     throw new WalletError("INTERNAL", "The wallet needs an absolute folder to keep its files in.");
   }
+  if (input.ownerSecret === undefined && lockedFolder(input.dataDir))
+    throw new WalletError("NOT_ALLOWED", "The wallet here is locked with its owner's passphrase. Restore in AgenC Market for Grok Bot.");
   const { header, content } = openBackup(input.text, input.password);
   assertSameMoney(header, input.network);
   const ids = Object.keys(content.keys);
@@ -513,7 +532,7 @@ export async function restoreBackup(input: {
   try {
     // Move the wallet that is here out of the way. Nothing is deleted.
     let replaced: string | null = null;
-    const present = ["vault.json", "state.json", ARCHIVE_FILE, "earn", "job-exchange", BUSINESS_FILE, "connection-grants.json", "business-rehearsals.json", "peers"].filter((name) =>
+    const present = WALLET_FILES.filter((name) =>
       existsSync(path.join(input.dataDir, name)),
     );
     if (present.length > 0) {
@@ -536,15 +555,22 @@ export async function restoreBackup(input: {
     }
 
     try {
-      const vault = KeyVault.open({ file: path.join(input.dataDir, "vault.json"), secret: input.unlockSecret });
-      for (const id of ids) {
-        const secret = Buffer.from(content.keys[id] as string, "base64");
-        try {
-          await vault.import(id, secret);
-        } finally {
-          secret.fill(0);
+      const vault = KeyVault.open({ file: path.join(input.dataDir, "vault.json"), secret: input.unlockSecret, ownerGuard: input.ownerSecret !== undefined });
+      const importKeys = async () => {
+        for (const id of ids) {
+          const secret = Buffer.from(content.keys[id] as string, "base64");
+          try {
+            await vault.import(id, secret);
+          } finally {
+            secret.fill(0);
+          }
         }
-      }
+      };
+      if (input.ownerSecret) {
+        await vault.sealForOwner(input.ownerSecret);
+        const opening = await vault.openForOwner(input.ownerSecret);
+        try { await withOpening(opening, importKeys); } finally { opening.close(); }
+      } else await importKeys();
       if (vault.address(MAIN_KEY) !== header.main) {
         throw new WalletError("BAD_REQUEST", "That backup is damaged and cannot be restored.");
       }
@@ -562,7 +588,7 @@ export async function restoreBackup(input: {
     } catch (error) {
       // Half a restore is worse than none: take out what was just written
       // and put the wallet that was here back exactly as it was.
-      for (const name of ["vault.json", "state.json", ARCHIVE_FILE, "earn", "job-exchange", BUSINESS_FILE, "connection-grants.json", "business-rehearsals.json", "peers"]) {
+      for (const name of WALLET_FILES) {
         rmSync(path.join(input.dataDir, name), { recursive: true, force: true });
       }
       if (replaced !== null) {

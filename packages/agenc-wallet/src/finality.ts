@@ -1,0 +1,44 @@
+// Is a payment final? (0.1.39) A payment is announced once and only when the network itself says that it can no longer
+// change, so nothing here is worked out from a balance, a delivery or the number of confirmations.
+import type { GetSignatureStatusesApi, GetTransactionApi, Rpc, Signature } from "@solana/kit";
+import type { FinalityRow } from "./client/owner-guard.js";
+import { WalletError } from "./errors.js";
+
+const MOST_SIGNATURES = 64;
+const MOST_KEPT = 1_000;
+
+export function finalityRequest(signatures: unknown): string[] {
+  if (!Array.isArray(signatures) || signatures.length === 0 || signatures.length > MOST_SIGNATURES ||
+      signatures.some(entry => typeof entry !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(entry)))
+    throw new WalletError("BAD_REQUEST", `Name 1 to ${MOST_SIGNATURES} transaction signatures.`);
+  return signatures as string[];
+}
+
+/** Reads finality from `rpc`. A final answer never changes, so it is asked for once. */
+export function finalityReader(rpc: Rpc<GetSignatureStatusesApi & GetTransactionApi>) {
+  const kept = new Map<string, FinalityRow>();
+  const keep = (answer: FinalityRow): FinalityRow => {
+    if (kept.size >= MOST_KEPT) kept.delete(kept.keys().next().value!);
+    kept.set(answer.signature, answer);
+    return answer;
+  };
+  return async (signatures: readonly string[]): Promise<FinalityRow[]> => {
+    const open = [...new Set(signatures)].filter(signature => !kept.has(signature));
+    const seen = new Map<string, FinalityRow>();
+    if (open.length > 0) {
+      const { value } = await rpc.getSignatureStatuses(open as Signature[], { searchTransactionHistory: true }).send();
+      if (value.length !== open.length) throw new WalletError("NETWORK", "The network's answer about these payments is incomplete. Try again.");
+      await Promise.all(open.map(async (signature, index) => {
+        const status = value[index];
+        if (status == null) { seen.set(signature, { signature, state: "unknown" }); return; }
+        // The finalized read names the block. It also has the last word: without it the payment is not final yet.
+        const tx = status.confirmationStatus !== "finalized" ? null : await rpc.getTransaction(signature as Signature,
+          { commitment: "finalized", encoding: "json", maxSupportedTransactionVersion: 0 }).send();
+        if (!tx?.meta) { seen.set(signature, { signature, state: "pending" }); return; }
+        seen.set(signature, keep(tx.meta.err !== null ? { signature, state: "failed" }
+          : { signature, state: "finalized", slot: Number(tx.slot), at: tx.blockTime == null ? null : Number(tx.blockTime) * 1000 }));
+      }));
+    }
+    return signatures.map(signature => seen.get(signature) ?? kept.get(signature)!);
+  };
+}

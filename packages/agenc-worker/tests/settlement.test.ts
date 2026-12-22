@@ -39,6 +39,20 @@ describe("verified settlement receipt attribution", () => {
     expect(isVerifiedSettlementTransaction(spam, { task: TASK, signature: SIGNATURE })).toBe(false);
   });
 
+  it("tells the settlement of one worker from that of another", async () => {
+    const paid = transaction();
+    paid.transaction.message.instructions[0]!.accounts = [TASK, OTHER];
+    const named = { task: TASK, signature: SIGNATURE };
+    expect(isVerifiedSettlementTransaction(paid, { ...named, worker: OTHER })).toBe(true);
+    expect(isVerifiedSettlementTransaction(paid, { ...named, worker: AGENC_PROGRAM_ID })).toBe(false);
+    const rpc = {
+      getSignaturesForAddress: () => ({ send: async () => [{ signature: SIGNATURE, err: null, confirmationStatus: "finalized" }] }),
+      getTransaction: () => ({ send: async () => paid }),
+    };
+    await expect(findVerifiedSettlementSignature(rpc, TASK, undefined, OTHER)).resolves.toBe(SIGNATURE);
+    await expect(findVerifiedSettlementSignature(rpc, TASK, undefined, AGENC_PROGRAM_ID)).resolves.toBeNull();
+  });
+
   it("skips spam/newer failed transactions and returns the bounded finalized settlement", async () => {
     const calls: string[] = [];
     const rpc = {

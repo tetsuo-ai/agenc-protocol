@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import type { RpcTransport } from "@solana/kit";
 import { createRpcChain } from "../src/chain.js";
-import { pythPrice, PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_FEED_ID } from "../src/pricing.js";
+import { pythPrice, PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID } from "../src/pricing.js";
 
 const ACCOUNT = Buffer.from(
   "IvEjY51+9M1gMUcENA3t3zcf1CRyFI8kjp0abRpesqw6zYt/1dayQwHvDYtv2izrpB2hXUCV0do5Kg0vjtDGx7wPTPrIwoC1bS2BBqsBAAAAYaU9AAAAAAD4////T7X4agAAAABOtfhqAAAAAJBN1a8BAAAAp4YeAAAAAADRJPsbAAAAAAA=",
@@ -48,6 +48,21 @@ describe("the price read", () => {
     expect(await source.solUsd()).toBeNull();
     expect(reads).toBe(2);
     void PYTH_SOL_USD_FEED_ID;
+  });
+
+  it("comes with the chain's time in the same call", async () => {
+    const asked: string[] = [];
+    const clock = Buffer.alloc(40);
+    clock.writeBigInt64LE(BigInt(PUBLISHED), 32);
+    const row = (data: Buffer, owner: string) => ({ data: [data.toString("base64"), "base64"], executable: false, lamports: 1, owner, rentEpoch: 0, space: data.length });
+    const transport = (async ({ payload }: { payload: { id: unknown; method: string; params: [string[]] } }) => {
+      asked.push(`${payload.method} ${payload.params[0].length}`);
+      return { jsonrpc: "2.0", id: payload.id, result: { context: { slot: 1 }, value: payload.params[0].map(key =>
+        key === PYTH_SOL_USD_ACCOUNT ? row(ACCOUNT, PYTH_RECEIVER_PROGRAM) : row(clock, "Sysvar1111111111111111111111111111111111111")) } };
+    }) as unknown as RpcTransport;
+    const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport, minRequestGapMs: 0 });
+    expect(await pythPrice(chain).solUsd()).toBeGreaterThan(0);
+    expect(asked).toEqual(["getMultipleAccounts 2"]);
   });
 });
 

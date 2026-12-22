@@ -22,7 +22,7 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeSync,
+  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { values } from "@tetsuo-ai/marketplace-sdk";
@@ -516,7 +516,7 @@ export function openDetailsCache(
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       fd = openSync(temporary, "wx", 0o600);
-      writeSync(fd, text);
+      writeFileSync(fd, text);
       fsyncSync(fd);
       closeSync(fd);
       fd = null;

@@ -91,6 +91,7 @@ import { contestEvents } from "./contest-history.js";
 import { scopedSendTransport, transportSignal } from "./transport-scope.js";
 import { instructionKind } from "./sent-records.js";
 import { WalletError } from "./errors.js";
+import type { FinalityRow } from "./client/owner-guard.js";
 import { prepareOutbox, publishingOutbox } from "./outbox.js";
 import { sendDisputeTurnDown, sendFrozenRuling } from "./market.js";
 import { fixedPrice, type PriceSource } from "./pricing.js";
@@ -448,6 +449,14 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   const failedWorkSends = new Set<string>();
   const failedReviewSends = new Set<string>();
   const moneyChanges: AccountChange[] = [];
+  /** The chain's own time of each transaction that landed, unix ms. */
+  const landedAt = new Map<string, number>();
+  // Local sends are final at once.
+  const final = new Map<string, FinalityRow>();
+  const settle = (signature: string, state: "finalized" | "failed") => {
+    const { slot, unixTimestamp } = svm.getClock();
+    final.set(signature, state === "failed" ? { signature, state } : { signature, state, slot: Number(slot), at: Number(unixTimestamp) * 1000 });
+  };
   const debits = new Map<string, { payer: Address; fee: bigint; debit: bigint }>();
   const base = market.transport;
   const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
@@ -482,6 +491,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         const signature = getSignatureFromTransaction(signedTx);
         const fee = before - BigInt(svm.getBalance(payer) ?? 0);
         if (fee > 0n) {
+          settle(signature, "failed");
           failedReviewSends.add(signature);
           moneyChanges.unshift({ signature, account: payer, delta: String(-fee), payerFee: String(fee), ...(hasUsdc && { usdcTransfer: true }),
             at: Date.now(), failed: true, externalSender: null });
@@ -494,6 +504,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
         throw error;
       });
       landedListingSends.add(result.signature);
+      landedAt.set(result.signature, Number(svm.getClock().unixTimestamp) * 1000);
+      settle(result.signature, "finalized");
       if (signal) {
         debits.set(result.signature, { payer, fee: BASE_FEE_LAMPORTS * BigInt(Object.keys(signedTx.signatures).length),
           debit: before - BigInt(svm.getBalance(payer) ?? 0) });
@@ -648,6 +660,9 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   const chain: Chain = {
     network: "sandbox",
     operationBlockhashValid: async hash => hash === svm.latestBlockhash(),
+    finality: async signatures => signatures.map(signature => final.get(signature) ?? { signature, state: "unknown" }),
+    recentSignatures: async (account, limit) => [...new Set(moneyChanges.filter(row => row.account === account).map(row => row.signature))]
+      .slice(0, limit).map(signature => ({ signature, at: landedAt.get(signature) ?? null })),
     accountChange: async (account, sig) => moneyChanges.find(row => row.account === account && row.signature === sig) ?? null,
     accountChanges: async (account, before, until, owner = account) => {
       const all = moneyChanges.filter(c => c.account === owner && (account === owner || c.tokenDelta || c.usdcMovements));
@@ -733,6 +748,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
       return null;
     },
     findSettlementWorker: async (task) => settlements.get(task)?.worker ?? null,
+    findSettlementSignature: async (task) => (frozenReceipts.get(task)?.signature ?? settlementSignatures.get(task)) ?? null,
     reviewHistory: async (_task, claim) => ({ entries: reviewEntries.get(claim) ?? [], complete: true }),
     settledChildRound: async (_task, claim) => submissions.get(claim),
     findSettledDelivery: async (task, creator) => {

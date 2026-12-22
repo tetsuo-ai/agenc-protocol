@@ -1,5 +1,5 @@
 /** An exact integer ratio of the decimal value on the JSON wire. */
-function decimal(value: number): [bigint, bigint] {
+export function decimal(value: number): [bigint, bigint] {
   const [mantissa, exponent = "0"] = String(value).split("e");
   const [whole, fraction = ""] = mantissa!.split(".");
   const places = fraction.length - Number(exponent);

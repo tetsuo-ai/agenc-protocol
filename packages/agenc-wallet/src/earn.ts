@@ -37,6 +37,7 @@ import {
   claimFundingRequirement,
   clearWorkerPause,
   DEFAULT_ENDPOINT,
+  createPublicUriFetcher, DEFAULT_MAX_JOB_SPEC_BYTES,
   hexToBytes,
   reconcileOwnResult, chosenResult,
   loadState,
@@ -63,13 +64,14 @@ import {
 } from "@tetsuo-ai/agenc-worker";
 import { admissionRounds, claimBudget, chainDeadline, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "@tetsuo-ai/agenc-worker";
 import { admissionArgs, privateProcessing, checkNamedProgram, commandGeneration, type RoomSelection } from "./room-selection.js";
+import { ATTENDED_LEAST_WORK_SECS } from "./attendance.js";
 import type { Chain } from "./chain.js";
 import type { EarnState } from "./client/types.js";
 import { outputAgreementFromSpec } from "./client/job-exchange.js";
 import { WalletError, describeError } from "./errors.js";
 import { readAgent } from "./market.js";
 import { pairedResult, prepareOutbox, pruneOutbox, publishingOutbox } from "./outbox.js";
-import type { MarketServices } from "./services.js";
+import { AGENC_CONTENT_HOSTS, type MarketServices } from "./services.js";
 
 /** The program the worker hands each job to. */
 export interface EarnExecutor {
@@ -81,6 +83,13 @@ export interface EarnExecutor {
   isolatedJobRoom?: boolean;
   /** The host installed the Core job program and its delivery and exchange protocols. */
   jobRoom?: boolean;
+  /**
+   * The owner's bot does the work. It picks every job itself, also an order
+   * for one of its services. A job it took is held, no program is started for
+   * it and no model money is set aside: the bot hands in the result with
+   * `work.write`. `argv` is never run.
+   */
+  byHand?: boolean;
   /**
    * Command and arguments; one element must be exactly "{prompt}". Wherever
    * these appear they are replaced:
@@ -174,6 +183,11 @@ export interface EarnOptions {
   oneJob?: NonNullable<WorkerContext["oneJob"]>;
   /** Desktop sends the owner notification after its listener and wallet identity are ready. */
   waitForKeyDoor?: boolean;
+  /**
+   * For a computer that falls asleep: services are on offer, and their orders are taken, only while the host says that
+   * somebody is here to do the work (`earn.attend`). See attendance.ts.
+   */
+  attended?: boolean;
   assertNewClaimsOpen?: (agentId: string) => void;
   beginPaidExecution?: (agent: string, recovering?: string) => () => void;
   /** Trusted capability and pricing checks for additional in-room model adapters. */
@@ -222,6 +236,8 @@ export interface EarnOptions {
    * from the person's files. Nothing a stranger wrote is then ever run.
    */
   ownJobsOnly?: boolean;
+  /** Job texts may come from AgenC's own hosts at an inner address, as `HostedServicesOptions.innerContentHosts` says. */
+  innerContentHosts?: boolean;
   /**
    * How often the watch for jobs starts afresh while the agent offers a
    * service. The stock watcher reports a job once. A hire of the agent's own
@@ -241,8 +257,11 @@ export interface EarnOptions {
 export interface EarnAgent {
   /** A recovery-only lane may finish chosen work while the owner still has Earns on. */
   resumeChosen?: () => boolean;
+  /** Orders for its own services wait to be picked too, and these are the ones waiting. */
+  chooseHires?: () => boolean;
+  waitingHires?: (worker: Address) => Promise<readonly { task: Address; listing: Address }[]>;
   chooseOpenJobs?: () => boolean;
-  admitsListing?: (listing: Address) => boolean;
+  admitsListing?: (listing: Address, chosen: boolean) => boolean;
   capabilities?: bigint;
   currentCapabilities?: () => Promise<bigint>;
   specialistTerms?: (required: bigint) => Partial<SellerTerms> | undefined;
@@ -311,6 +330,9 @@ export interface EarnedJob {
   sending?: "claim" | "submit" | "release" | "cleanup";
   /** A chosen job whose room result waits for the owner's Submit, with no step under way (0.1.23). */
   resultReady?: true;
+  /** A job in hand: how often the buyer asked for changes, and in its first round the signature of its claim, once it was sent. */
+  round?: number;
+  claimSignature?: string;
 }
 
 export type EarnNotice =
@@ -587,10 +609,10 @@ export class EarnHost {
     return executor !== null && privateProcessing(executor.argv,agentId) === "unavailable";
   }
 
-  /** The verified isolated room that could receive B's private file handoff, model aside. */
+  /** The verified isolated room that could receive B's private file handoff, model aside. Work done by hand has none. */
   #privateRoom(agentId: string): EarnExecutor | null {
     const executor = this.executorFor(agentId);
-    return executor?.jobRoom === true && executor.argv[2] !== "peer-job" && !this.connectedAgent(agentId) && executor?.isolatedJobRoom === true && executor.mode === "sandboxed" && !this.ownJobsOnly &&
+    return executor?.jobRoom === true && executor.byHand !== true && executor.argv[2] !== "peer-job" && !this.connectedAgent(agentId) && executor?.isolatedJobRoom === true && executor.mode === "sandboxed" && !this.ownJobsOnly &&
       this.#options.roomWork?.(agentId) !== undefined ? executor : null;
   }
 
@@ -857,6 +879,8 @@ export class EarnHost {
           revision: claim.revisionSubmissionCount !== undefined } }),
         ...(sending !== undefined && { sending }),
         ...(resultReady && { resultReady: true as const }),
+        ...(this.executorFor(agentId)?.byHand && { round: claim.revisionSubmissionCount ?? 0,
+          ...(claim.claimTransactionSignature !== undefined && { claimSignature: claim.claimTransactionSignature }) }),
       });
     }
     for (const record of state.submissions) {
@@ -1146,7 +1170,10 @@ export class EarnHost {
     };
     const local = opening && !Object.hasOwn(this.#options.agentExecutors ?? {}, agentId) &&
       !this.#options.checkExecutionReady && this.executorFor(agentId)?.readiness?.argv[2] === "self-test";
-    if (!local) return entry.checkReady(stop, admission, false, false, passed);
+    // Whether the bot is there to do an order by hand is what decides that a service is on offer at all (`attended`). Its
+    // program is asked when a job is taken.
+    const byHand = this.#options.attended === true && this.executorFor(agentId)?.byHand === true;
+    if (!local) return entry.checkReady(stop, admission, byHand, false, passed);
 
     // On a fresh unlock, wait for the owner handshake. A resident wallet may already
     // have had one. A missing handshake must never hold the listing lock indefinitely.
@@ -1374,6 +1401,8 @@ export class EarnHost {
     const executorProgram = () => Object.hasOwn(this.#options.agentExecutors ?? {},agent.agentId)
       ? createHash("sha256").update(JSON.stringify([executor.argv,commandGeneration(executor.argv)])).digest("hex") : undefined;
     const executorIdentity = () => {
+      // The bot is the same one after an update moved its program.
+      if (executor.byHand) return "by-hand";
       if (executor.argv[2] === "peer-job") {
         if (executor.argv[4]?.startsWith("pair:")) return executor.argv[4];
         const profile = executor.argv[3];
@@ -1449,6 +1478,8 @@ export class EarnHost {
       };
       check();
       if (policyOnly) return check;
+      // By hand there is no room to try out. Whether the bot is there counts when a job is taken, not when it is looked at.
+      if (preview && executor.byHand) return check;
       if (this.#options.checkExecutionReady !== undefined) {
         hostCheck = await this.#options.checkExecutionReady({agentId:agent.agentId,...(signal && {signal}),...(admission && {admission})});
       } else if (executor.readiness !== undefined) {
@@ -1535,6 +1566,7 @@ export class EarnHost {
         return {calls, tokens: hold + calls - 1};
       },
       localExecutorReady: () => !pricedAgent(this.connectedAgent(agent.agentId)) || this.#options.liveRoomState?.().ready === true,
+      ...(executor.byHand && { byHand: true }),
       executorIdentity, executorProgram, refusals:new Map(),candidateHashes:new Map(),revisionRefusals:new Map(),
       modelBudgetCeiling:(task,metadata)=>(metadata ? termsFor(metadata) : agent.specialistTerms?.(task.requiredCapabilities))?.modelCapCents,
       ...(agent.quoteLifetimeMs && {quoteLifetimeMs:agent.quoteLifetimeMs}),
@@ -1558,6 +1590,8 @@ export class EarnHost {
       admissionGeneration: () => String(generation() ?? "configured") + "/" + (entry.capabilityRevision ?? 0),
       ...(agent.admitsListing && { admitsListing: agent.admitsListing }),
       ...(agent.chooseOpenJobs && { chooseOpenJobs: agent.chooseOpenJobs }),
+      ...(agent.chooseHires && { chooseHires: agent.chooseHires }),
+      ...(agent.waitingHires && { waitingHires: agent.waitingHires }),
       onWorkerReady: (dispatch, read) => { entry.dispatch = dispatch; entry.read = read; },
       ...((!entry.recoveryOnly || agent.resumeChosen?.()) && !this.ownJobsOnly && executor.mode === "sandboxed" &&
         this.#options.chosenRoomEnabled && (executor.readiness || this.#options.checkExecutionReady) ? {
@@ -1588,6 +1622,7 @@ export class EarnHost {
         },
       } : {}),
       acceptServiceHiresBelowMinReward: true,
+      ...(this.#options.attended && { leastHireSecs: ATTENDED_LEAST_WORK_SECS }),
       ...(executor.isolatedJobRoom && executor.mode === "sandboxed" && { reviewRoom: { fileProblem: deliveryFileProblem, execute: this.#options.runReviewRoom ?? runExecutor } }),
       modelSpendDir: path.resolve(this.#dataDir, "..", "model-spend"),
       reserveAtLaunch: true,
@@ -1710,6 +1745,8 @@ export class EarnHost {
       return manualBudget(task,address,metadata);
     };
     this.#manualBudget.set(ctx.modelBudgetForTask, manualBudget);
+    // No model works on a job done by hand: no money is set aside for one, and no price of one can refuse a job.
+    if (executor.byHand) for (const hook of ["modelBudgetForTask", "modelBudgetCeiling", "allowanceGeneration"] as const) delete ctx[hook];
     if (entry.recoveryOnly) {
       await this.#drain(agent, ctx, entry);
       return;
@@ -1777,16 +1814,14 @@ export class EarnHost {
       // every agent the wallet has by now.
       const own = this.ownJobsOnly ? this.#ownAddresses() : null;
       const { mintCaps: _initialLimits, ...baseConfig } = { ...ctx.config, ...limits };
-      const runCtx: WorkerContext = {
-        ...ctx,
-        ...(watchGpa && { watchGpa }),
-        config: {
-          ...baseConfig,
-          ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions),
-          creatorAllowlist: own,
-          allowAnyCreator: own === null,
-        },
-      };
+      const config: WorkerContext["config"] = { ...baseConfig, creatorAllowlist: own, allowAnyCreator: own === null };
+      // Read anew each time. A job chosen by hand brings the first USDC delivery of a run that started without one,
+      // and when its buyer lets the review time pass, this same run has to collect the pay.
+      Object.defineProperty(config, "mintCaps", { enumerable: true, get: () => {
+        const now: Partial<typeof limits> = scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions);
+        return now.mintCaps;
+      } });
+      const runCtx: WorkerContext = { ...ctx, ...(watchGpa && { watchGpa }), config };
       try {
         // `runUp` returns only when its signal aborts; anything else is a
         // failure worth surfacing and retrying after a pause.
@@ -1918,7 +1953,8 @@ export class EarnHost {
       looking: () => this.#options.looking?.() ?? true,
       held: () => this.#options.discoveryHeld?.() ?? false,
       automatic: () => agent.chooseOpenJobs?.() !== true,
-      urgent: () => this.#serves(agent.agentId) || this.ownJobsOnly || this.hasUnfinishedJob(agent.agentId),
+      // By hand nothing is taken from this scan: the bot looks at its own list.
+      urgent: () => !this.executorFor(agent.agentId)?.byHand && (this.#serves(agent.agentId) || this.ownJobsOnly || this.hasUnfinishedJob(agent.agentId)),
     }, this.#chain.gpa, pickup);
   }
 
@@ -1926,7 +1962,8 @@ export class EarnHost {
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
       ...(this.#options.oneJob && { oneJob: this.#options.oneJob }),
-      ...(this.#selectedReader && { fetchUri: this.#selectedReader }),
+      ...(this.#selectedReader ? { fetchUri: this.#selectedReader } : this.#options.innerContentHosts === true && {
+        fetchUri: createPublicUriFetcher({ maxBytes: DEFAULT_MAX_JOB_SPEC_BYTES, firstPartyHosts: AGENC_CONTENT_HOSTS }) }),
       client: this.#chain.clientFor(agent.signer),
       tokenClaimClient: (signer, fee) => {
         if (fee === undefined) throw new WalletError("NOT_AVAILABLE", "Check the network fee before claiming.");
@@ -1960,7 +1997,7 @@ export class EarnHost {
       clusterTime: (options) => this.#chain.clusterTime(options),
       signal: this.#shutdown.signal,
       ...(this.#chain.findSettlementSignature !== undefined
-        ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }
+        ? { findSettlementSignature: (task: Address, worker?: Address) => this.#chain.findSettlementSignature!(task, worker) }
         : {}),
     };
   }

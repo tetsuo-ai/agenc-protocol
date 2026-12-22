@@ -50,7 +50,10 @@ export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () 
   /** The message checked before the blockhash, the balance found after it, and when. */
   let checked: { message: string; after: bigint; at: number } | undefined;
   return {
-    ...signer,
+    address: signer.address,
+    // Asked for each time: the owner's key can be locked again meanwhile.
+    get keyPair() { return signer.keyPair; },
+    signMessages: (...args) => signer.signMessages(...args),
     [signerChecksAdmission]:true,
     async [signerChecksBeforeBlockhash](transaction) {
       checked = undefined;

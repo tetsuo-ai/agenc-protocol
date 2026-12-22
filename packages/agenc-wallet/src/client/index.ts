@@ -25,6 +25,7 @@ export type {
   WalletNetwork,
   WalletOverview,
 } from "./types.js";
+export { ownerRun, type Finality, type FinalityRow, type GuardedMethod, type OwnerGuardMethods, type OwnerGuardState } from "./owner-guard.js";
 export {
   AGENT_METHODS,
   MAX_FRAME_BYTES,
@@ -39,6 +40,15 @@ export {
   type WalletMethod,
   type WalletMethods,
 } from "./protocol.js";
+export {
+  MAX_LIMITS_MS,
+  STANDING_AGENT_METHODS,
+  WORK_KINDS,
+  type BotLimits,
+  type LimitsInput,
+  type LimitsView,
+  type WorkKind,
+} from "./limits.js";
 export {
   connectWallet,
   createLineReader,

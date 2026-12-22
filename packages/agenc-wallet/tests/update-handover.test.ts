@@ -7,7 +7,9 @@ import { PassThrough } from "node:stream";
 import { once } from "node:events";
 import { afterEach, expect, it } from "vitest";
 import { ClaimAdmissionPaused, emptyState, loadState, saveState, type OpenClaim } from "@tetsuo-ai/agenc-worker";
-import { PaidExecutions, assertNewClaimsOpen, savedClaimStatus, waitForParentLoss, watchPaidClaims } from "../src/update-handover.js";
+import {
+  PaidExecutions, assertNewClaimsOpen, savedClaimStatus, savedHeldStatus, savedPaymentStatus, waitForParentLoss, watchPaidClaims,
+} from "../src/update-handover.js";
 
 const at = "2026-12-01T10:00:00.000Z";
 const task = "11111111111111111111111111111111";
@@ -267,6 +269,25 @@ it("continues a chosen claim after parent loss between its Take and the next roo
   expect(() => gate.beginWorker("worker", task)).toThrow(ClaimAdmissionPaused);
 });
 
+it.each([true, false])("lets a stop wait for a claim on its way, and for the job in hand only where a room works on it (by hand: %s)", async byHand => {
+  const f = profile();
+  const gate = new PaidExecutions(byHand);
+  clean.push(watchPaidClaims(f.data, ["worker"], gate));
+  f.mark({ ...base, phase: "claiming", chosen: true, claimTransactionSignature: "sent", claimLastValidBlockHeight: "11" });
+  let stopped = false;
+  const drained = gate.drain().then(() => { stopped = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(stopped).toBe(false);
+  f.mark({ ...base, phase: "claimed", chosen: true });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(stopped).toBe(byHand);
+  // The job stays in hand for the next start. A room hands its result over first.
+  expect(loadState(f.journal("worker")).openClaim).toMatchObject({ phase: "claimed" });
+  if (!byHand) f.mark({ ...base, phase: "executed", chosen: true, execution });
+  await drained;
+  expect(stopped).toBe(true);
+});
+
 it.each([false, true])("reports a restored claim and takes its checkpoint only after consent (%s)", async consent => {
   const f = profile();
   f.mark({ ...base, phase: "claimed" }, "agent_restored");
@@ -288,6 +309,50 @@ it.each([false, true])("reports a restored claim and takes its checkpoint only a
   if (!consent) expect(loadState(f.journal("agent_restored")).openClaim?.task).toBe(task);
 });
 
+
+it("knows offline whether a signed payment can still land, and takes a held price for none", () => {
+  const f = profile();
+  const receipt = { signature: "invented", lastValidBlockHeight: "9" };
+  const agent = { earn: {}, refills: [] };
+  const save = (state: object) => writeFileSync(join(f.data, "state.json"), JSON.stringify({ jobs: {}, agents: { a: agent }, ...state }), { mode: 0o600 });
+  expect(savedPaymentStatus(f.data)).toBe("idle");
+  for (const settled of [
+    {}, { jobs: { j: { phase: "active" }, k: { phase: "done" } } }, { moneyOperations: { m: { state: "confirmed", receipt } } },
+    { reviewIntents: { j: { receipt, reconciled: true }, k: { confirmed: false } } }, { agents: { a: { earn: { pendingListingSends: [] }, refills: [{ ts: 1, signature: "s" }] } } },
+  ]) { save(settled); expect(savedPaymentStatus(f.data), JSON.stringify(settled)).toBe("idle"); }
+  for (const open of [
+    { jobs: { j: { phase: "hiring" } } }, { jobs: { j: { phase: "hired", postingSend: { ...receipt, step: "activate" } } } }, { jobs: { j: { phase: "active", contestPending: receipt } } },
+    { moneyOperations: { m: { state: "pending", receipt } } }, { reviewIntents: { j: { receipt, confirmed: true } } },
+    { childHires: { c: { view: { phase: "dispatching" } } } }, { agents: { a: { earn: { pendingListingSends: [receipt] }, refills: [] } } },
+    { agents: { a: { earn: {}, refills: [{ ts: 1, signature: "s", work: { lastValidBlockHeight: "9", fee: "1", rate: 1 } }] } } },
+  ]) { save(open); expect(savedPaymentStatus(f.data), JSON.stringify(open)).toBe("paying"); }
+  writeFileSync(join(f.data, "state.json"), "?", { mode: 0o600 });
+  expect(savedPaymentStatus(f.data)).toBe("unknown");
+});
+
+it("knows offline what needs this wallet later: a held price, and a delivery that is not paid yet", () => {
+  const f = profile();
+  const order = { role: "buying", phase: "active", outcome: null };
+  const save = (jobs: object) => writeFileSync(join(f.data, "state.json"), JSON.stringify({ jobs, agents: {} }), { mode: 0o600 });
+  const delivered = (settled: boolean) => {
+    const state = loadState(f.journal("agent_worker"));
+    state.submissions = [{ task, submissionSignature: null, resultUri: "agenc://result", resultHashHex: execution.resultHashHex, rewardAmount: "1", submittedAt: at,
+      settled, ...(settled && { outcome: "accepted" as const, settledAt: at, earnedLamports: null, settlementSignature: null }) }];
+    saveState(f.journal("agent_worker"), state);
+  };
+  expect(savedHeldStatus(f.data)).toBe("idle");
+  save({ a: { ...order, phase: "done", outcome: "paid" }, b: { ...order, phase: "failed" }, c: { ...order, phase: "needs_approval" }, d: { ...order, role: "working" } });
+  expect(savedHeldStatus(f.data)).toBe("idle");
+  for (const phase of ["hired", "active"]) { save({ a: { ...order, phase } }); expect(savedHeldStatus(f.data), phase).toBe("ordered"); }
+  // The price is held, nothing is under way: an update may go on.
+  expect(savedPaymentStatus(f.data)).toBe("idle");
+  delivered(false);
+  expect(savedHeldStatus(f.data)).toBe("unpaid");
+  delivered(true);
+  expect(savedHeldStatus(f.data)).toBe("ordered");
+  writeFileSync(join(f.data, "state.json"), "?", { mode: 0o600 });
+  expect(savedHeldStatus(f.data)).toBe("unknown");
+});
 
 it("hands over the 0.1.24b signature-only journal and fences its recovery during the update", async () => {
   const f = profile();

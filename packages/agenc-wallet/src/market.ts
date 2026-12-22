@@ -173,7 +173,7 @@ export async function readAgent(
   );
 }
 
-async function readHireRecord(chain: Chain, task: Address): Promise<HireRecord | null> {
+export async function readHireRecord(chain: Chain, task: Address): Promise<HireRecord | null> {
   const [pda] = await findHireRecordPda({ task });
   return readProgramAccount(chain, pda, getHireRecordDiscriminatorBytes(), (data) =>
     getHireRecordDecoder().decode(data),
@@ -487,15 +487,17 @@ async function jobDeposits(
 ): Promise<JobDeposits> {
   const read = rentReader(chain);
   const minimum = async (size: number) => rent(size);
-  const allocation = async (key: Address, size: number) =>
-    facade.initializationRent(await read(key), size, minimum);
+  // An address that has to be derived is awaited in here. Between two reads of one Promise.all nobody would listen yet
+  // when the first of them fails, and a refused read (429) would end the whole process as an unhandled rejection.
+  const allocation = async (key: Address | Promise<readonly [Address, ...unknown[]]>, size: number) =>
+    facade.initializationRent(await read(typeof key === "string" ? key : (await key)[0]), size, minimum);
   const [taskRent, escrowRent, hireRent, validationRent, jobSpecRent, approvalRent, markerRent] =
     await Promise.all([
       tokenTask ? allocation(tokenTask, TASK_ACCOUNT_SPACE) : rent(TASK_ACCOUNT_SPACE),
-      tokenTask ? allocation((await findEscrowPda({task: tokenTask}))[0], getTaskEscrowSize()) : rent(getTaskEscrowSize()),
-      !hired ? 0n : tokenTask ? allocation((await findHireRecordPda({task: tokenTask}))[0], getHireRecordSize()) : rent(getHireRecordSize()),
-      tokenTask ? allocation((await findTaskValidationConfigPda({task: tokenTask}))[0], getTaskValidationConfigSize()) : rent(getTaskValidationConfigSize()),
-      tokenTask ? allocation((await findTaskJobSpecPda({task: tokenTask}))[0], TASK_JOB_SPEC_SPACE) : rent(TASK_JOB_SPEC_SPACE),
+      tokenTask ? allocation(findEscrowPda({task: tokenTask}), getTaskEscrowSize()) : rent(getTaskEscrowSize()),
+      !hired ? 0n : tokenTask ? allocation(findHireRecordPda({task: tokenTask}), getHireRecordSize()) : rent(getHireRecordSize()),
+      tokenTask ? allocation(findTaskValidationConfigPda({task: tokenTask}), getTaskValidationConfigSize()) : rent(getTaskValidationConfigSize()),
+      tokenTask ? allocation(findTaskJobSpecPda({task: tokenTask}), TASK_JOB_SPEC_SPACE) : rent(TASK_JOB_SPEC_SPACE),
       rent(getTaskModerationSize()),
       rent(getTaskMarkerSize()),
     ]);
@@ -944,6 +946,8 @@ const STATUS_NAMES: Record<number, ChainTaskStatus> = {
   [TaskStatus.Disputed]: "disputed",
   [TaskStatus.RejectFrozen]: "reject_frozen",
 };
+
+export const taskStatusName = (task: Pick<Task, "status">): ChainTaskStatus | null => STATUS_NAMES[Number(task.status)] ?? null;
 
 /** A turned-down job, as the chain shows it (see the SDK's `readTurnDown`). */
 export interface TurnDownOnChain {
@@ -2176,7 +2180,7 @@ const HIRE_DESIGNATED_PROVIDER_OFFSET = 8 + 32 + 32 + 32 + 2 + 1;
 export async function waitingHires(
   chain: Chain,
   providerAgent: Address,
-): Promise<Array<{ task: Address; rewardLamports: bigint }>> {
+): Promise<Array<{ task: Address; rewardLamports: bigint; listing: Address }>> {
   const found = await resolveProgramAccountsTransport(chain.gpa).getProgramAccounts({
     filters: [
       { memcmp: { offset: 0, bytes: Uint8Array.from(getHireRecordDiscriminatorBytes()) } },
@@ -2188,7 +2192,7 @@ export async function waitingHires(
       },
     ],
   });
-  const waiting: Array<{ task: Address; rewardLamports: bigint }> = [];
+  const waiting: Array<{ task: Address; rewardLamports: bigint; listing: Address }> = [];
   let now: number | null = null;
   for (const entry of found) {
     let hire: HireRecord;
@@ -2202,7 +2206,7 @@ export async function waitingHires(
     if (task === null || Number(task.status) !== TaskStatus.Open) continue;
     now ??= await chain.clusterTime();
     if (task.deadline > 0n && Number(task.deadline) <= now) continue;
-    waiting.push({ task: hire.task, rewardLamports: task.rewardAmount });
+    waiting.push({ task: hire.task, rewardLamports: task.rewardAmount, listing: hire.listing });
   }
   return waiting;
 }

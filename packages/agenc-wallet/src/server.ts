@@ -31,9 +31,12 @@ import type { AgencWallet } from "./wallet.js";
 import { AssignedRooms } from "./assigned-room.js";
 import { featureCall, featureRoutes } from "./feature-dispatch.js";
 import { ConnectionGrants } from "./connection-grants.js";
+import { ownerRoutes } from "./owner-guard.js";
 import { listenLocal } from "./client/windows-pipe.js";
 import { HELLO_NONCE, helloNonce, helloProof, sameProof, type HelloProofContext, type HelloProofStart } from "./client/hello-proof.js";
 import type { ConnectionScope } from "./client/connections.js";
+import { STANDING_AGENT_METHODS } from "./client/limits.js";
+import type { OwnerGuardMethods } from "./client/owner-guard.js";
 
 const CONNECTION_METHODS = new Set(["connections.attach", "connections.tool", "connections.info", "connections.changes", "connections.subscribe",
   "handoff.status", "handoff.delivery", "handoff.file", "handoff.propose"]);
@@ -104,6 +107,8 @@ interface Session {
   connection?: ConnectionScope;
   role: "owner" | "agent";
   agentId: string | null;
+  /** Aborted when the connection ends. */
+  gone?: AbortSignal;
 }
 
 type Handlers = {
@@ -146,7 +151,13 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     options.network==="mainnet" ? "https://agenc.ag" : options.exchangeOrigin) : undefined;
   // The seller's room run reads the same owner assignment as jobs.exchange.
   if (rooms) wallet.useAssignedRooms?.(rooms);
+  // Without the owner's lock its methods stay unknown requests, as before.
+  const lock = (wallet.ownerGuard ? {
+    ...ownerRoutes<Session>(wallet.ownerGuard, (method, params, session) => Reflect.apply(table[method], table, [params, session])),
+    "chain.finality": (p: MethodParams<"chain.finality">) => wallet.finality(p.signatures),
+  } : {}) as Pick<Handlers, keyof OwnerGuardMethods>;
   const table: Handlers = {
+    ...lock,
     ...featureRoutes(wallet, rooms),
     "connections.invite": async p => {
       if (!wallet.hasAgent(p.agentId)) throw new WalletError("NOT_FOUND", "Choose an existing wallet agent.");
@@ -261,7 +272,8 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       return wallet.setShared(object(p ?? {})) ?? { enabled: false, baseUrl: "" };
     },
     "work.list": (p, session) => p.resultWatch === true && p.workWatch === true && !p.scopedWork && owner(session)
-      ? Promise.resolve({ jobs: [], next: null, held: null }) : wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task, p.resultWatch === true, !owner(session)),
+      ? Promise.resolve({ jobs: [], next: null, held: null }) : p.facts === true && wallet.worksByHand(session.agentId ?? text(p.agentId, "agent"))
+      ? wallet.openWorkFacts(session.agentId ?? text(p.agentId, "agent")) : wallet.openWork(session.agentId ?? text(p.agentId, "agent"), p.offset, p.task, p.resultWatch === true, !owner(session)),
     "work.quote": (p, session) => wallet.quoteWork(session.agentId ?? text(p.agentId, "agent"), text(p.task, "task"), p.action, p.expectedResultHash, !owner(session), p.scopedWork === true),
     "work.pending": (p) => wallet.readPendingWork(p?.scopedWork === true, p?.workWatch === true),
     "work.decide": (p) => wallet.decideWork(text(p.id, "quote"), p.approve === true),
@@ -460,7 +472,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
   const brokerPath = brokerSocketPath(options.socketPath);
   const grants = options.grantFile ? new ConnectionGrants(options.grantFile, brokerPath) : null;
   const table = handlers(options.wallet, grants, options);
-  const agentMethods = new Set<string>(AGENT_METHODS);
+  const agentMethods = new Set<string>([...AGENT_METHODS, ...STANDING_AGENT_METHODS]);
   const sockets = new Set<Socket>();
   await prepareSocketPath(options.socketPath);
 
@@ -512,6 +524,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     }
     sockets.add(socket);
     let session: Session | null = null;
+    const gone = new AbortController();
     let inFlight = 0;
     let unsubscribe: (() => void) | null = null;
 
@@ -582,7 +595,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             socket.end();
             return;
           }
-          session = result;
+          session = { ...result, gone: gone.signal };
           clearTimeout(helloTimer);
           const reply: RpcHelloReply = {
             hello: 1,
@@ -649,6 +662,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               }
             }
             const params = object(request.params ?? {});
+            await options.wallet.ownerGuard?.admit(method, params, activeSession, id => options.wallet.untaken(id));
             watching = activeSession.role === "owner" && params.workWatch === true &&
               !(method === "overview" && params.localOnly === true) &&
               (method === "overview" || method === "work.pending" || method === "work.list" || method === "work.quote");
@@ -679,6 +693,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     socket.on("data", read);
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
+      gone.abort();
       clearTimeout(helloTimer);
       unsubscribe?.();
       sockets.delete(socket);

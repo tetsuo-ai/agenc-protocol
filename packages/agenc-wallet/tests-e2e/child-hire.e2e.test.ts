@@ -68,9 +68,10 @@ it("separates two escrows, recovers the same owner decision, imports only verifi
   expect(spent).toBeLessThan(before);
   expect(before - spent).toBeLessThanOrEqual(BigInt(one.maxDebit.lamports));
   expect(await world.balance(buyer.address)).toBe(parentBalance);
-  // The client loses the reply. Reopen before retrying the same decision.
+  // The client loses the reply. Reopen before retrying the same decision. Without the seller's program: a job whose program
+  // was stopped in the middle is given up at the next start, since nobody knows what its model spent.
   await wallet.close();
-  wallet = world.wallet = await world.reopen();
+  wallet = world.wallet = await world.reopen({ earn: { executor: null } });
   const reopenedBalance = await world.balance(seller.address);
   expect((await wallet.childHires.decide(grant.parentTask, one.quote.id, true)).child.task).toBe(
     funded.child.task,

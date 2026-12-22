@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   centsToLamports,
   decodePythPrice,
@@ -35,6 +35,27 @@ describe("the on-chain price", () => {
     expect(await source.solUsd({ fresh: true })).toBeNull();
     raw = account;
     expect(await source.solUsd({ fresh: true })).toBeGreaterThan(0);
+  });
+
+  it("is as old as the chain's clock says, not as a computer's that stood still", async () => {
+    const price = (chainSecs: number | null, computerSecs: number) => {
+      vi.setSystemTime(computerSecs * 1000);
+      return pythPrice({
+        readRawAccount: async () => ({ owner: PYTH_RECEIVER_PROGRAM, data: ACCOUNT, lamports: 1n }),
+        clusterTime: async () => { if (chainSecs === null) throw new Error("no answer"); return chainSecs; },
+      }).solUsd({ fresh: true });
+    };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // The computer slept for three hours, and its clock with it.
+      expect(await price(PUBLISHED + 5, PUBLISHED - 3 * 3600)).toBeCloseTo(71.64297517, 6);
+      // Such a clock does not make an old price a current one either.
+      expect(await price(PUBLISHED + 16 * 60, PUBLISHED + 5)).toBeNull();
+      // Without an answer from the chain this computer's clock counts, as before.
+      expect(await price(null, PUBLISHED + 5)).toBeCloseTo(71.64297517, 6);
+      expect(await price(null, PUBLISHED - 3 * 3600)).toBeNull();
+      expect(await price(null, PUBLISHED + 16 * 60)).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it("refuses a stale price", () => {

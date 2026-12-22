@@ -13,12 +13,13 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   claimFeeReserve, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
-  readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY,
+  readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY, TOO_LITTLE_TIME,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
 import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } from "./state.js";
 import { decodeHostedBrief } from "./hosted-brief.js";
+import { oneLook, type Seen } from "./one-look.js";
 export { chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard } from "./chosen-own.js";
 import { chosenResult, isOwnResult } from "./chosen-own.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
@@ -82,6 +83,19 @@ function candidate(task: Address, data: Task) {
     requiredCapabilities: data.requiredCapabilities, parentTask: unwrapOption(data.dependsOn) };
 }
 
+/** Never a job of the worker's own, and an order for one of its services only where orders are picked. */
+function notPickable(ctx: WorkerContext, facts: Pick<VerifiedCandidate, "task" | "isHire">): boolean {
+  return (facts.isHire && ctx.chooseHires?.() !== true) || facts.task.creator === ctx.signer.address;
+}
+
+/** What `openTerms` reads. The last check of a claim reads it again right before the signature, so its first one may take it from the quote. */
+async function termAccounts(agent: WorkerAgent, task: Address): Promise<Address[]> {
+  const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
+  const own = await Promise.all([findTaskValidationConfigPda({ task }), findProtocolConfigPda(), facade.findTokenLedgerPda(task),
+    findTaskSubmissionPda({ claim }), findWorkerStatsPda({ worker: agent.agentPda })]);
+  return [task, agent.agentPda, claim, USDC_MINT as Address, ...own.map(([account]) => account)];
+}
+
 async function openTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, facts: VerifiedCandidate, reservedCents?: number) {
   const terms = await openTermsOrShort(ctx, agent, task, facts, reservedCents);
   return terms && "shortLamports" in terms ? null : terms;
@@ -91,17 +105,18 @@ async function openTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
 type ShortOfMoney = { shortLamports: bigint };
 
 async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Address, facts: VerifiedCandidate, reservedCents?: number) {
-  if (facts.isHire || facts.task.creator === ctx.signer.address || !ctx.simulateWork) return null;
+  if (notPickable(ctx, facts) || !ctx.simulateWork) return null;
   const details = await taskTerms(ctx, agent, task, facts.task);
   if (!details) return null;
   const parentTask = unwrapOption(facts.task.dependsOn);
   const ix = await facade.claimTaskWithJobSpec({ ...tokenInput(ctx, unwrapOption(facts.task.rewardMint)), task, worker: agent.agentPda, authority: ctx.signer,
-    jobSpecHash: facts.spec.jobSpecHash, ...(parentTask && { parentTask }) });
+    jobSpecHash: facts.spec.jobSpecHash, ...(parentTask && { parentTask }), ...(facts.hire?.legacyListing && { legacyListing: facts.hire.legacyListing }) });
   const [simulation, modelBudgetCents] = await Promise.all([
     ctx.simulateWork(ix, [assertTaskClaimGeneration(task, facts.task)]),
-    reservedCents ?? ctx.modelBudgetForTask?.(facts.task, task),
+    reservedCents ?? ctx.modelBudgetForTask?.(facts.task, task, facts.hire?.metadata),
   ]);
-  if (!modelBudgetCents || !Number.isSafeInteger(modelBudgetCents) || modelBudgetCents <= 0) return null;
+  // No model works on a job done by hand, so it needs no money for one.
+  if (!ctx.byHand && (!modelBudgetCents || !Number.isSafeInteger(modelBudgetCents) || modelBudgetCents <= 0)) return null;
   const token = details.ledgerVersion
     ? await tokenClaimCosts(ctx, task, facts.task, agent.agentPda, details.ledgerVersion, simulation) : null;
   const depositLamports = token ? 0n : BigInt(details.deposit);
@@ -124,7 +139,8 @@ async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Ad
   const brief = decodeHostedBrief(facts.spec.content);
   return {
     ...details, title: jobTitle(facts.spec.content) ?? "Open job", request: brief.request, criteria: brief.acceptance, brief: brief.raw,
-    modelBudgetCents, specHash: bytesToHex(facts.spec.jobSpecHash), rent: claimRent.toString(), simulation,
+    ...(facts.hire && { listing: facts.hire.listing }),
+    modelBudgetCents: modelBudgetCents ?? null, specHash: bytesToHex(facts.spec.jobSpecHash), rent: claimRent.toString(), simulation,
     ...(token && { ledgerGrowth: token.ledgerGrowth.toString() }),
     futureRent: submissionRent.toString(), recordRent: recordRent.toString(), feeReserve: claimFeeReserve(fee).toString(),
   };
@@ -146,8 +162,12 @@ const eligibilityReasons = {
   policy: ["This task does not meet the worker's verified job or spending requirements.", false],
   unavailable: ["Market could not verify this task or simulate the claim. Try again.", true],
   released: ["This agent gave this job back, so it cannot take the same job again.", false],
+  late: ["This order has too little of its time left. The buyer gets the price back when that time ends.", false],
   room: ["The selected room cannot take this job.", true],
 } as const;
+
+/** Why a job is left out whose text could not be fetched, or is not what the job committed to. */
+const TEXT_UNREAD = "The text of this job could not be read from here.";
 
 export function workEligibility(task: string, code: keyof typeof eligibilityReasons, reason?: string) {
   const [message, retryable] = eligibilityReasons[code];
@@ -205,8 +225,23 @@ function notTakeable(code: keyof typeof eligibilityReasons): ChosenWorkRefused {
   return new ChosenWorkRefused(message, retryable);
 }
 
-async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, exact = false) {
-  const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason) });
+/** What the list can say of a job it leaves out: only what this look read of it. The title is the buyer's words. */
+type SeenWork = { title?: string; reward?: { units: string; mint: Address | null }; listing?: Address };
+/** Kept, so that a job whose refusal is known, and is not read again, still has its name. */
+const seenWork = new Map<Address, SeenWork>();
+const SEEN_MAX = 500;
+function seenOf(task: Address): SeenWork {
+  const seen = seenWork.get(task) ?? {};
+  if (!seenWork.has(task) && seenWork.size >= SEEN_MAX) seenWork.delete(seenWork.keys().next().value!);
+  seenWork.set(task, seen);
+  return seen;
+}
+/** A job the list leaves out, with the words an exact look at it gives. */
+export type LeftOutWork = ReturnType<typeof workEligibility> & SeenWork;
+
+async function inspect(context: WorkerContext, agent: WorkerAgent, task: Address, exact = false) {
+  const { ctx } = oneLook(context), seen = seenOf(task);
+  const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason), seen });
   // The room's own words when it refused this job (its tools, model budget or image).
   const roomRefusal = () => {
     const cached = cachedJobRefusal(ctx,task,true);
@@ -217,13 +252,15 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, ex
     if (loadState(ctx.stateDir).failedJobs.some(job => job.task === task &&
       (job.cause === "released" || (job.cause === "attempts" && job.claimReleased)))) return refused("released");
     if (ctx.localExecutorReady?.() === false) return refused("room", LOCAL_ROOM_NOT_READY);
+    if (ctx.claimsKnown?.() === false) return refused("unavailable");
     const refusal = roomRefusal();
     if (refusal) return refusal;
     const read = await readTaskAccount(ctx, task);
     if (read.kind !== "task") return refused(read.kind);
+    seen.reward = { units: read.task.rewardAmount.toString(), mint: unwrapOption(read.task.rewardMint) };
     const now = await ctx.clusterTime!();
     const eligibility = await claimEligibility(ctx, agent, task, read.task, now, exact);
-    if (eligibility.code !== "available") return { job: null, eligibility };
+    if (eligibility.code !== "available") return { job: null, eligibility, seen };
     const registration = await ctx.readAccount(agent.agentPda);
     if (!registration?.length) return refused("registration");
     const worker = getAgentRegistrationDecoder().decode(registration);
@@ -233,7 +270,11 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, ex
     const reputation = worker.reputation > 1000 ? Math.max(1000, worker.reputation - periods * 50) : worker.reputation;
     if (reputation < read.task.minReputation) return refused("reputation");
     let verified: VerifiedCandidate | undefined;
-    const outcome = await processCandidate({ ...ctx, dryRun: true }, agent, candidate(task, read.task), { inspect: facts => { verified = facts; } });
+    const outcome = await processCandidate({ ...ctx, dryRun: true }, agent, candidate(task, read.task), { inspect: facts => {
+      verified = facts;
+      const title = jobTitle(facts.spec.content);
+      if (title !== undefined) seen.title = title;
+    } });
     if (!verified || outcome.status !== "dry-run") {
       const refusal = roomRefusal();
       if (refusal) return refusal;
@@ -242,12 +283,15 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, ex
       // read's (0.1.23: T10 read "could not verify this task" while the room's check said why). Its own sentence for
       // people is the host's to say: what it found is kept outside the wallet.
       if (outcome.status === "skipped" && outcome.room) return refused("room");
+      // A bot that works by hand tells its owner why: the text lies where this computer cannot open it.
+      if (outcome.status === "skipped" && outcome.unread && ctx.byHand) return refused("unavailable", TEXT_UNREAD);
+      if (outcome.status === "skipped" && outcome.reason === TOO_LITTLE_TIME) return refused("late");
       return refused(outcome.status === "skipped" && (outcome.retryable || /error|unreachable/i.test(outcome.reason)) ? "unavailable" : "policy");
     }
-    if (verified.isHire || read.task.creator === ctx.signer.address) return refused("policy");
+    if (notPickable(ctx, verified)) return refused("policy");
     const job = await openTermsOrShort(ctx, agent, task, verified);
     if (job && "shortLamports" in job) return { ...refused("funds"), shortLamports: job.shortLamports };
-    return job ? { job, eligibility } : refused("unavailable");
+    return job ? { job, eligibility, seen } : refused("unavailable");
   } catch (error) {
     if (error instanceof TokenPaymentShortfall) {
       if (error.shortfall?.mint !== USDC_MINT) return refused("funds", error.message);
@@ -265,7 +309,7 @@ async function inspect(ctx: WorkerContext, agent: WorkerAgent, task: Address, ex
 // gone (expired, a wallet restart, another worker's, or one a chat made up) lists again
 // from the start and says `relisted`, so the chat drops what it had. A new listing is
 // never read at an old index.
-type Listing = { key: string; addresses: Address[]; used: number };
+type Listing = { key: string; addresses: Address[]; orders: ReadonlyMap<Address, Address>; used: number };
 const listings = new Map<number, Listing>();
 const PAGE_SPAN = 2 ** 20;
 const LISTING_TTL_MS = 300000;
@@ -273,13 +317,43 @@ const LISTINGS_PER_WORKER = 4;
 const LISTINGS_MAX = 128;
 let generation = 0;
 
+/** The most jobs one page names as left out. Their words are short, so they fit beside a full page of jobs. */
+const LEFT_OUT_MAX = 100;
+
 /** Jobs left out of a page only because the agent's own money cannot pay to take them. */
 export type ShortOfMoneyJobs = { jobs: number; neededLamports: string };
+
+/** What the marketplace's list alone says of an open job. `own`: an order for one of this worker's services. */
+export interface OpenWorkFacts { task: Address; units: string; mint: Address | null; deadline: number; contest: boolean; own: boolean }
+
+/**
+ * Every open job by one scan of the marketplace, without an exact look at any. An exact look costs ten to twenty weighted
+ * requests, and AgenC's own connection gives two a second: a bot that waits for work looks closer only at the jobs that can
+ * be for it.
+ */
+export async function openWorkFacts(ctx: WorkerContext, agent: WorkerAgent): Promise<OpenWorkFacts[]> {
+  const rows = await listDirectClaimableTasks(ctx.gpa, { capabilities: ctx.config.capabilities,
+    nowUnixTimestamp: BigInt(await ctx.clusterTime!()), deadlineSafetySeconds: 0n });
+  const orders = new Set((await ordersToPick(ctx, agent)).keys());
+  const facts = (task: Address, data: Task, own: boolean): OpenWorkFacts => ({ task, units: data.rewardAmount.toString(), mint: unwrapOption(data.rewardMint),
+    deadline: Number(data.deadline), contest: data.taskType === TaskType.Competitive, own });
+  const listed = rows.map(({ address, account }) => facts(address, account, orders.delete(address)));
+  // An order the scan did not name is read by itself.
+  const rest = await Promise.all([...orders].map(async task => { const read = await readTaskAccount(ctx, task); return read.kind === "task" ? [facts(task, read.task, true)] : []; }));
+  return [...rest.flat(), ...listed];
+}
+
+/** The orders for this worker's own services that wait to be picked, each with its listing. None where the worker takes them itself. */
+async function ordersToPick(ctx: WorkerContext, agent: WorkerAgent): Promise<ReadonlyMap<Address, Address>> {
+  const waiting = ctx.chooseHires?.() ? await ctx.waitingHires?.(agent.agentPda) : undefined;
+  return new Map(waiting?.map(row => [row.task, row.listing]));
+}
 
 export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, offset: number, task?: Address) {
   if (task) {
     const exact = await inspect(ctx, agent, task, true);
     return { jobs: exact.job ? [exact.job] : [], next: null, eligibility: exact.eligibility,
+      ...(ctx.byHand && !exact.job && { leftOut: [{ ...exact.eligibility, ...exact.seen }] }),
       ...("shortLamports" in exact && { shortOfMoney: { jobs: 1, neededLamports: exact.shortLamports!.toString() } }),
       ...("shortUsdc" in exact && { shortOfUsdc: { jobs: 1, add: money(exact.shortUsdc!, USDC_MINT).display } }) };
   }
@@ -297,7 +371,10 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
       nowUnixTimestamp: BigInt(await ctx.clusterTime!()), deadlineSafetySeconds: 0n });
     rows.sort((a, b) => (unwrapOption(a.account.rewardMint) ?? "").localeCompare(unwrapOption(b.account.rewardMint) ?? "") || (a.account.rewardAmount === b.account.rewardAmount ? a.address.localeCompare(b.address, "en")
       : a.account.rewardAmount > b.account.rewardAmount ? -1 : 1));
-    page = { key, addresses: rows.slice(0, PAGE_SPAN - 1).map(r => r.address), used: now };
+    // Somebody paid for these and waits: they come before every open job, whatever that pays.
+    const orders = await ordersToPick(ctx, agent);
+    const addresses = [...orders.keys(), ...rows.map(r => r.address).filter(address => !orders.has(address))];
+    page = { key, addresses: addresses.slice(0, PAGE_SPAN - 1), orders, used: now };
     current = ++generation;
     const own = [...listings].filter(([, entry]) => entry.key === key);
     for (const [old] of own.slice(0, Math.max(0, own.length - LISTINGS_PER_WORKER + 1))) listings.delete(old);
@@ -306,6 +383,7 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   }
   page.used = now;
   const jobs: OpenWork[] = [];
+  const leftOut: LeftOutWork[] = [];
   let index = Math.min(start, page.addresses.length);
   let shortJobs = 0;
   let needed: bigint | null = null;
@@ -316,49 +394,59 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   pageRows: while (jobs.length < 10 && index < page.addresses.length) {
     const batch = page.addresses.slice(index, index + Math.min(4, 10 - jobs.length));
     const results = await Promise.all(batch.map(address => inspect(ctx, agent, address)));
-    for (const result of results) {
+    for (const [at, result] of results.entries()) {
       const { job } = result;
       if (job !== null) {
         const size = Buffer.byteLength(JSON.stringify(job));
         if (jobs.length && bytes + size > 800 * 1024) break pageRows;
         jobs.push(job);
         bytes += size;
-      } else if ("shortLamports" in result) {
-        shortJobs++;
-        if (needed === null || result.shortLamports! < needed) needed = result.shortLamports!;
-      } else if ("shortUsdc" in result) {
-        usdcJobs++;
-        if (neededUsdc === null || result.shortUsdc! < neededUsdc) neededUsdc = result.shortUsdc!;
+      } else {
+        const listing = page.orders.get(batch[at]!);
+        if (leftOut.length < LEFT_OUT_MAX) leftOut.push({ ...result.eligibility, ...result.seen, ...(listing && { listing }) });
+        if ("shortLamports" in result) {
+          shortJobs++;
+          if (needed === null || result.shortLamports! < needed) needed = result.shortLamports!;
+        } else if ("shortUsdc" in result) {
+          usdcJobs++;
+          if (neededUsdc === null || result.shortUsdc! < neededUsdc) neededUsdc = result.shortUsdc!;
+        }
       }
       index++;
     }
   }
   const shortOfMoney: ShortOfMoneyJobs | undefined = needed === null ? undefined : { jobs: shortJobs, neededLamports: needed.toString() };
   return { jobs, next: index >= page.addresses.length ? null : current * PAGE_SPAN + index,
+    ...(ctx.byHand && leftOut.length > 0 && { leftOut }),
     ...(neededUsdc !== null && { shortOfUsdc: { jobs: usdcJobs, add: money(neededUsdc, USDC_MINT).display } }),
     ...(relisted && { relisted: true as const }), ...(shortOfMoney && { shortOfMoney }) };
 }
 
-/** `budgetLimit`: the model budget the person saw, in cents. A take never gets more. */
+/** `budgetLimit`: the model budget the person saw, in cents. A take never gets more. `quoted`: what its quote read. */
 export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal, task: Address,
   authorize: (job: OpenWork, readCurrent: () => Promise<OpenWork | null>) => Promise<void | (() => void)>,
-  reachedTransport?: () => boolean, budgetLimit?: number) {
-  const read = await readTaskAccount(ctx, task);
+  reachedTransport?: () => boolean, budgetLimit?: number, quoted?: Seen) {
+  const first = oneLook(ctx, quoted, await termAccounts(agent, task));
+  const read = await readTaskAccount(first.ctx, task);
   if (read.kind !== "task") throw notTakeable(read.kind);
   if (!ctx.withChosenRoom) throw new Error("This job is unavailable.");
-  const take = () => ctx.withChosenRoom!(room => processCandidate({ ...ctx, signal: room }, agent, candidate(task, read.task), {
+  if (ctx.claimsKnown?.() === false) throw notTakeable("unavailable");
+  const take = (look = oneLook(ctx)) => ctx.withChosenRoom!(room => processCandidate({ ...look.ctx, signal: room }, agent, candidate(task, read.task), {
     signal, ...(reachedTransport && { reachedChosenTransport: reachedTransport }), ...(budgetLimit !== undefined && { budgetLimit }),
     authorizeChosen: async (facts, budget) => {
-      const job = await openTerms(ctx, agent, task, facts, budget);
+      const job = await openTerms(look.ctx, agent, task, facts, budget);
       if (!job) throw new Error("The chosen job changed.");
+      // From here on nothing is taken from this look: the last check before the signature reads all of it again.
+      look.end();
       return authorize(job, async () => {
-        const current = await readTaskAccount(ctx, task);
+        const { ctx: now } = oneLook(ctx);
+        const current = await readTaskAccount(now, task);
         if (current.kind !== "task") return null;
-        return openTerms(ctx, agent, task, { ...facts, task: current.task }, budget);
+        return openTerms(now, agent, task, { ...facts, task: current.task }, budget);
       });
     },
   }));
-  let result = await take();
+  let result = await take(first);
   // The price moved meanwhile and gives this job another model budget. Nothing was signed, so it is tried once more at the
   // new price: every check runs again, and `authorize` compares the amounts the person approved again.
   if ("repriced" in result) {
@@ -373,6 +461,7 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
     throw new ChosenWorkRefused((cached?.retryable && roomWords(cached.reason)) || (result.reason === LOCAL_ROOM_NOT_READY ? result.reason : roomRefused), retryable);
   }
   if (result.status === "held") return;
+  if (result.status === "skipped" && result.reason === TOO_LITTLE_TIME) throw notTakeable("late");
   // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
   if (result.status === "skipped" && result.reason === "no-longer-open") {
     const eligibility = await takeableNow(ctx, agent, task).catch(() => null);
@@ -449,7 +538,8 @@ function releaseGuards(window: ReturnType<typeof chosenReleaseWindow> | null, st
   ];
 }
 
-export async function heldWork(ctx: WorkerContext, agent: WorkerAgent, proposal = false) {
+export async function heldWork(context: WorkerContext, agent: WorkerAgent, proposal = false, quoted?: Seen) {
+  const { ctx } = oneLook(context, quoted);
   const marker = loadState(ctx.stateDir).openClaim;
   if (!marker?.chosen || !ctx.simulateWork) return null;
   const task = marker.task as Address;
@@ -511,10 +601,13 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent, proposal 
   const enoughTime = now + RELEASE_LANDING_MARGIN_SECS < expiresAt;
   const claimGuards = heldClaimGuards(task, read.task, claimPda, claim.claimedAt);
   const guards = [...claimGuards, ...releaseGuards(terms.contest || cleanup ? null : window, releaseState, terms)];
+  // Both are built before either is simulated. A simulation that is refused at once (429) while the other instruction is
+  // still being built would have no listener, and an unhandled rejection ends the process.
+  const releasing = noPendingSend && cleanup && (live || terminal) ? await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal) :
+    idle && !terms.contest && enoughTime ? await releaseInstruction(ctx, agent, terms) : null;
+  const delivering = canDeliver && room ? await deliveryInstruction(ctx, agent, terms, read.task, execution!.resultHashHex) : null;
   const [release, submit] = await Promise.all([
-    noPendingSend && cleanup && (live || terminal) ? ctx.simulateWork(await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal), guards) :
-      idle && !terms.contest && enoughTime ? ctx.simulateWork(await releaseInstruction(ctx, agent, terms), guards) : null,
-    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, execution!.resultHashHex), claimGuards) : null,
+    releasing && ctx.simulateWork(releasing, guards), delivering && ctx.simulateWork(delivering, claimGuards),
   ]);
   // Expiry can return the deposit to the worker (for example after a dispute),
   // or pay the buyer or contest treasury. Use the simulated movement.
@@ -536,7 +629,7 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent, proposal 
   const releaseDeferred = !!(mint && release && terms.deposit !== "0" && await tokenDeferred(ctx, mint, recipient));
   const submitDeferred = !!(mint && submit && await tokenDeferred(ctx, mint, terms.worker));
   return { ...terms, ...(mint && { releaseDeferred, submitDeferred }), cleanup, terminal, cleanupRecipient, ownerDecision: !execution && marker.ownerDecision === true,
-    title: marker.title ?? "Chosen job",
+    title: marker.title ?? "Chosen job", ...(marker.listing !== undefined && { listing: marker.listing }),
     claimedAt: Number(claim.claimedAt), expiresAt, releaseBy: terms.contest || cleanup ? null : releaseBy, depositReturns,
     releaseWindow: terms.contest || cleanup ? null : { ...window, lateRecipient }, releaseState,
     correctionEndsAt: marker.modelBudget?.correctionCents && !cleanup
@@ -551,8 +644,8 @@ export type { WorkSimulation };
 
 export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal,
   task: Address, action: "submit" | "release", authorize: (job: HeldWork, readCurrent: () => Promise<HeldWork | null>) => Promise<void | (() => void)>,
-  prepare: (intent?: SubmissionIntent) => void, proposal = false) {
-  const held = await heldWork(ctx, agent, proposal);
+  prepare: (intent?: SubmissionIntent) => void, proposal = false, quoted?: Seen) {
+  const held = await heldWork(ctx, agent, proposal, quoted);
   if (held?.task !== task || !(action === "submit" ? held.canSubmit : held.canRelease))
     throw new Error("This action is no longer available for this claim.");
   const read = await readTaskAccount(ctx, task);

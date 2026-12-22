@@ -70,9 +70,13 @@ export function decodePythPrice(
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-/** Read SOL/USD from the Pyth price account on `chain`. */
+/**
+ * Read SOL/USD from the Pyth price account on `chain`. How old a price is, the chain's own clock says, read in the same
+ * call: this computer's may still stand where it fell asleep, and then every price is from the future. This computer's
+ * counts when the chain does not tell its time. `now` stands in for both.
+ */
 export function pythPrice(
-  chain: Pick<Chain, "readRawAccount">,
+  chain: Pick<Chain, "readRawAccount"> & Partial<Pick<Chain, "clusterTime">>,
   options: { account?: Address; now?: () => number } = {},
 ): PriceSource {
   const account = options.account ?? PYTH_SOL_USD_ACCOUNT;
@@ -85,11 +89,12 @@ export function pythPrice(
   const read = async (): Promise<number | null> => {
     let value: number | null = null;
     try {
-      const raw = await chain.readRawAccount(account);
+      const [raw, chainSecs] = await Promise.all([chain.readRawAccount(account),
+        options.now ? undefined : chain.clusterTime?.({ fresh: true }).catch(() => undefined)]);
       if (raw !== null && raw.owner === PYTH_RECEIVER_PROGRAM) {
         value = decodePythPrice(raw.data, {
           feedIdHex: PYTH_SOL_USD_FEED_ID,
-          nowSecs: Math.floor(now() / 1000),
+          nowSecs: chainSecs ?? Math.floor(now() / 1000),
         });
       }
     } catch {

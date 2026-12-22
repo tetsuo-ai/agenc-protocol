@@ -4,6 +4,8 @@ import type { BusinessMethods } from "./business.js";
 import type { ChildHireMethods } from "./child-hire.js";
 import type { ExchangeMethods } from "./exchange-methods.js";
 import type { ConnectionMethods } from "./connections.js";
+import type { LimitsMethods } from "./limits.js";
+import type { OwnerGuardMethods } from "./owner-guard.js";
 import type { DiscoveryQuery, DiscoveryPage } from "./discovery.js";
 // The request/response table of the wallet service. One entry per method;
 // the server and the client are both typed from it, so they cannot drift.
@@ -46,15 +48,25 @@ export type ServiceOfferInput = SellerOfferInput;
 /** Automatic room-result reads wait out the wallet's RPC pause, including Retry-After. */
 interface WorkWatch { workWatch?: true; scopedWork?: true }
 
-export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods {
+export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods, LimitsMethods, OwnerGuardMethods {
   "work.list": {
-    params: WorkWatch & { agentId: string; offset?: number; task?: string; resultWatch?: boolean };
+    /** facts: answer `open` alone. Only for an agent whose bot works by hand, any other wallet leaves it out. */
+    params: WorkWatch & { agentId: string; offset?: number; task?: string; resultWatch?: boolean; facts?: boolean };
     /** shortOfMoney: open jobs this page left out only because the agent's own money cannot pay the claim deposit and rent; needs is the least more money that takes one of them, and add that amount in dollars rounded up to a cent. */
     /** next names a page of one listing; pass it back as offset. relisted: that listing was gone, so these jobs are page 1 of a new listing and replace every job read before. */
     result: { roomFailure?: string; eligibility?:{task:string;code:string;message:string;retryable:boolean}; relisted?: true;
       shortOfMoney?: { jobs: number; needs: Money; add: string };
       /** Least additional USDC needed for one excluded deposit. SOL costs are separate. */
       shortOfUsdc?: { jobs: number; add: string };
+      /** Every open job in SOL or USDC by what one scan of the marketplace says of it, without an exact look. `own`: an order for a service of this agent. */
+      open?: { task: string; reward: Money; deadline: number; contest: boolean; own: boolean }[];
+      /**
+       * For an agent whose bot works by hand: jobs on this page it cannot take, each with the reason an exact look at it gives. At most 100. The title is the buyer's.
+       * `listing`: an order for one of its own services. Those come first here and in `jobs`, where the agent picks its orders itself.
+       */
+      leftOut?: { task: string; title?: string; reward?: Money; listing?: string; code: string; message: string; retryable: boolean }[];
+      /** For an agent whose bot works by hand: the marketplace's clock as it was read for this answer (unix seconds). Every time of a job is by this clock. */
+      now?: number;
       jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
   };
   "work.quote": {
@@ -157,6 +169,11 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       reviewWindowSecs?: number;
       /** Makes a retried call return the same job instead of hiring twice. */
       idempotencyKey?: string;
+      /**
+       * Only a quote: it waits for the owner, also inside the agent's own allowance. A host asks for one to show the exact
+       * figures without sending anything.
+       */
+      askOwner?: true;
     };
     result: { job: JobView; approval: ApprovalView | null };
   };
@@ -191,6 +208,8 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       reviewWindowSecs?: number;
       /** Makes a retried call return the same job instead of posting twice. */
       idempotencyKey?: string;
+      /** As in market.hire: only a quote, which waits for the owner. */
+      askOwner?: true;
     };
     result: { job: JobView; approval: ApprovalView | null };
   };
@@ -403,7 +422,7 @@ export type MethodResult<M extends WalletMethod> = WalletMethods[M]["result"];
  * wallets, change its own rules, approve its own request, or withdraw.
  */
 export const AGENT_METHODS: readonly WalletMethod[] = [
-  "agents.self", "jobs.inbox", "jobs.dismiss", "listings.inquiries", "listings.message", "jobs.ratingQuote", "earn.operation", "jobs.readDeliveryChunk", "jobs.exchange", "jobs.acknowledgeDeliveryChunk",
+  "agents.self", "jobs.inbox", "jobs.dismiss", "listings.inquiries", "listings.message", "jobs.ratingQuote", "earn.operation", "earn.attend", "earn.withdraw", "jobs.readDeliveryChunk", "jobs.exchange", "jobs.acknowledgeDeliveryChunk",
   "work.list",
   "work.quote",
   "work.write",

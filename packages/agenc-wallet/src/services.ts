@@ -493,6 +493,11 @@ export interface HostedServicesOptions {
   /** Fetcher for provider-controlled URLs. Defaults to the SSRF-guarded one. */
   publicFetcher?: UriFetcher;
   /**
+   * This computer's network gives every host an inner address (a Grok computer does). AgenC's own content hosts are then
+   * known by their certificate instead (`AGENC_CONTENT_HOSTS`). Every other host still needs a public address.
+   */
+  innerContentHosts?: boolean;
+  /**
    * Where checked descriptions of services are remembered. Defaults to one
    * that lasts as long as the process (see {@link openDetailsCache}).
    */
@@ -564,6 +569,10 @@ export const FIXED_STORE_OBJECTS: Readonly<Record<string, readonly string[]>> = 
   ],
 };
 
+/** Where AgenC itself keeps job texts and deliveries. What is read from there is still checked against the chain. */
+export const AGENC_CONTENT_HOSTS: ReadonlySet<string> = new Set(
+  [DEFAULT_SITE_URL, "https://marketplace.agenc.tech", ...Object.keys(FIXED_STORE_OBJECTS)].map(url => new URL(url).hostname));
+
 /** Marketplace services backed by the public AgenC endpoints. */
 export function createHostedServices(options: HostedServicesOptions = {}): MarketServices {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -583,7 +592,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       ? null
       : trimBase(options.specUploadUrl ?? `${siteUrl}/api/jobspecs`, "description store");
   const publicFetcher =
-    options.publicFetcher ?? createPublicUriFetcher({ maxBytes: MAX_RESULT_BYTES });
+    options.publicFetcher ?? createPublicUriFetcher({ maxBytes: MAX_RESULT_BYTES,
+      ...(options.innerContentHosts === true && { firstPartyHosts: AGENC_CONTENT_HOSTS }) });
 
   // The control for "the store says not found": one object this wallet put in the delivery store, or read from it
   // and checked against its fingerprint. A store that answers for that object has not lost its files. (A job

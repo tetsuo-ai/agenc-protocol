@@ -256,6 +256,28 @@ it("counts the automatic turn-down once and waits when only the fee fits the dai
   expect((await wallet.reviewRecord(limited.jobId)).entries).toEqual([]);
 });
 
+it("asks for changes by itself only inside the agent's daily amount, and outside it on the owner's yes", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  wallet.turnDownUnreadableSetting(false);
+  const allowed = await agentDelivery(w, 83);
+  const limited = await agentDelivery(w, 84);
+  await wallet.setBudget(limited.agent.id, 0);
+  const paid = await allowed.balance(), held = await limited.balance();
+  pass(w, 200); // Inside the last two hours, where the wallet sends an unread delivery back.
+  await wallet.tick();
+  await wallet.tick();
+  // The same pass sends the one and not the other: nothing the wallet decides by itself counts as the owner's yes.
+  expect((await wallet.getJob(allowed.jobId, true)).status).toBe("changes_requested");
+  expect(paid - await allowed.balance()).toBe(sandbox.chain.transferFeeLamports);
+  expect((await wallet.getJob(limited.jobId, true)).status).toBe("delivered");
+  expect(await limited.balance()).toBe(held);
+  expect((await wallet.reviewRecord(limited.jobId)).entries).toEqual([]);
+  const draft = await wallet.draftReview(limited.jobId, "change", "Please upload the couplet.");
+  expect((await wallet.confirmReview(limited.jobId, draft, true)).status).toBe("changes_requested");
+  expect(held - await limited.balance()).toBe(sandbox.chain.transferFeeLamports);
+}, 60_000);
+
 const WORDS = /^This delivery can't be read\. Turn it down before .+ or it is paid automatically\.$/;
 
 it("warns at once when a delivery cannot be read, in the job, the activity and the inbox", async () => {
