@@ -87,7 +87,7 @@ export async function withChildSettlement<T>(
       cost > BigInt(hold.review) ||
       fee > remainingChildFees(r) ||
       !agent.policy.refill.enabled ||
-      microcents(cost, rate) > remainingJobMicrocents(agent, now(), undefined, job.id, rate)
+      microcents(cost, rate) > remainingJobMicrocents(agent, now(), undefined, job.id)
     )
       throw new WalletError("NOT_ALLOWED", "The supplier settlement exceeds the approved fees or allowance.");
   };

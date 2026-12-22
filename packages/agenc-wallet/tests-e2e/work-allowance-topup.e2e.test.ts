@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { readDelivery } from "./standing-world.js";
 
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
@@ -63,4 +64,42 @@ it("lets the person's yes cover a hand-picked job above the daily amount, and st
   // The claim was counted against the day: nothing is left of it now.
   const submit = await wallet.quoteWork(id, task, "submit");
   expect(submit.dailyRemaining.lamports).toBe("0");
+}, 60000);
+
+// The same money also decides about a delivery and gives stars: those come out of the agent's own wallet too.
+it("lets an agent pay for a delivery it read and rate it on the day of its top-up", async () => {
+  world = await startWorld();
+  const { wallet, sandbox, listing } = world;
+  const { id } = await wallet.createAgent("Buyer");
+  await wallet.setBudget(id, 1000);
+  // Nothing more moves over from the main balance today.
+  expect((await wallet.quoteEarn(id)).dailyRemaining.lamports).toBe("0");
+  const { job, approval } = await wallet.hire({ agentId: id, listing, request: "A haiku about salt." });
+  expect(approval).toBeNull();
+  expect(await sandbox.workOnce()).toBe(1);
+  expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+  await readDelivery(wallet, job.id, id);
+  const { quote } = await wallet.reviewRecord(job.id, id, { termsOnly: true });
+  expect((await wallet.approveJob(job.id, undefined, false, id, quote!.id)).status).toBe("paid");
+  const stars = await wallet.quoteRating(job.id, 5, false, id);
+  expect((await wallet.rateJob(job.id, 5, false, id, stars.id)).rating).toBe(5);
+}, 60000);
+
+it("still keeps what an agent spends on decisions and hires within its daily amount, top-up or not", async () => {
+  world = await startWorld();
+  const { wallet, sandbox, listing } = world;
+  const { id } = await wallet.createAgent("Buyer");
+  await wallet.fundAgent(id, { usdCents: 5000 });
+  const { approval: priced } = await wallet.hire({ agentId: id, listing, request: "A haiku about salt." }, true);
+  const cents = Math.ceil(priced!.total!.usdCents!);
+  await wallet.setPolicy(id, { askAboveCents: cents, refill: { enabled: true, topUpToCents: 1, perDayCents: cents } });
+  const { job, approval } = await wallet.hire({ agentId: id, listing, request: "A haiku about salt." });
+  expect(approval).toBeNull();
+  expect(await sandbox.workOnce()).toBe(1);
+  expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+  await wallet.setPolicy(id, { askAboveCents: cents, refill: { enabled: true, topUpToCents: 1, perDayCents: 1 } });
+  await readDelivery(wallet, job.id, id);
+  const { quote } = await wallet.reviewRecord(job.id, id, { termsOnly: true });
+  await expect(wallet.approveJob(job.id, undefined, false, id, quote!.id)).rejects.toMatchObject({ message: "This review would exceed the agent's daily allowance." });
+  expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
 }, 60000);

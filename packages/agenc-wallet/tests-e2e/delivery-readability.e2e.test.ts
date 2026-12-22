@@ -11,8 +11,10 @@ import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from 
 import { AUTO_TURN_DOWN_NOTE } from "../src/delivery-readability.js";
 import { readProtocolConfig } from "../src/market.js";
 import { unreadableDeliveryWords } from "../src/client/types.js";
+import { PRACTICE_SERVICES } from "../src/sandbox.js";
 import { createHostedServices } from "../src/services.js";
 import { CENT, eventually, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
+import { limitsFor } from "./standing-world.js";
 
 let w: World | undefined;
 afterEach(async () => {
@@ -231,6 +233,58 @@ it("waits for the owner at a zero daily limit and accepts one explicit turn-down
   expect(done.deliveryRead?.waitingForOwner).toBeUndefined();
   await wallet.tick();
   expect(before - await balance()).toBe(total);
+});
+
+it("turns one down by itself on a day whose whole amount was topped up", async () => {
+  w = await startWorld();
+  const { wallet } = w;
+  const agent = await wallet.createAgent("Buyer");
+  // The one spending setting: the wallet moves the day's whole amount to the agent at once.
+  await wallet.setBudget(agent.id, 1000);
+  const { delivered } = await fingerprintOnly(w, 5 * 3600, 85, agent.id);
+  expect((await wallet.quoteEarn(agent.id)).dailyRemaining.lamports).toBe("0");
+  const { quote } = await wallet.reviewRecord(delivered.id, undefined, { termsOnly: true });
+  const before = await w.balance(agent.address);
+  pass(w, 131);
+  await wallet.tick();
+  expect(await wallet.getJob(delivered.id, true)).toMatchObject({ status: "in_review", deliveryRead: { turnedDown: true } });
+  expect(before - await w.balance(agent.address)).toBe(BigInt(quote!.rejectionTotal.lamports));
+});
+
+it.each(["on", "switched off"])("turns one down by itself for an agent under standing limits, which have no daily amount (%s)", async state => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const agent = await wallet.createAgent("Buyer");
+  sandbox.fund(agent.address as Address, SOL);
+  await wallet.setLimits(agent.id, await limitsFor(w, { work: null }));
+  const { delivered } = await fingerprintOnly(w, 5 * 3600, 86, agent.id);
+  if (state === "switched off") await wallet.endLimits(agent.id);
+  const { quote } = await wallet.reviewRecord(delivered.id, undefined, { termsOnly: true });
+  const before = await w.balance(agent.address);
+  pass(w, 131);
+  await wallet.tick();
+  expect(await wallet.getJob(delivered.id, true)).toMatchObject({ status: "in_review", deliveryRead: { turnedDown: true } });
+  expect(before - await w.balance(agent.address)).toBe(BigInt(quote!.rejectionTotal.lamports));
+  // Turned down once, whatever comes after.
+  await wallet.tick();
+  expect(before - await w.balance(agent.address)).toBe(BigInt(quote!.rejectionTotal.lamports));
+});
+
+it("sends one without its file back by itself for an agent under standing limits", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w;
+  const listing = await sandbox.addService(PRACTICE_SERVICES.find(service => service.picture === true)!);
+  const agent = await wallet.createAgent("Buyer");
+  sandbox.fund(agent.address as Address, SOL);
+  await wallet.setLimits(agent.id, await limitsFor(w, { work: null }));
+  const { job, approval } = await wallet.hire({ agentId: agent.id, listing, request: "A postcard for my desk.",
+    outputs: { requiredFiles: ["welcome.txt"], allowTextOnly: false } });
+  expect(approval).toBeNull();
+  expect(await sandbox.workOnce()).toBe(1);
+  const before = await w.balance(agent.address);
+  for (let looks = 0; looks < 3; looks++) { await wallet.tick(); pass(w, 1); }
+  expect((await wallet.getJob(job.id, true)).status).toBe("changes_requested");
+  expect(before - await w.balance(agent.address)).toBe(sandbox.chain.transferFeeLamports);
 });
 
 it("counts the automatic turn-down once and waits when only the fee fits the daily limit", async () => {

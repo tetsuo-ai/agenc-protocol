@@ -1764,7 +1764,7 @@ export class AgencWallet {
     return this.#children ??= new ChildHires({
       chain: this.#chain, services: this.#services, store: this.#store,
       agent: id => this.#agentRecord(id), now: this.#now, rate: async () => (await this.#freshRate(true))!,
-      room: (agent, rate, except) => this.#dailyRoom(agent, rate, except), lock: (key, run) => this.#lock(key, run),
+      room: (agent, rate, except) => this.#workRoom(agent, rate, except), lock: (key, run) => this.#lock(key, run),
       quote: async params => {
         const fingerprint = jobIdentity(params, true);
         const { approval } = await this.#singleJobCall(params.agentId, "hire", params.idempotencyKey, fingerprint,
@@ -5308,7 +5308,7 @@ export class AgencWallet {
             if (!policy || childDigest(policy) !== childDigest(live.view.policy)) refuseChild("The supplier policy changed before dispatch.");
             const agent = this.#agentRecord(job.agentId);
             const held = childHolds(agent).childHolds?.[job.id];
-            if (!held || BigInt(live.view.maxDebit.lamports) > this.#dailyRoom(agent, held.rate, job.id))
+            if (!held || BigInt(live.view.maxDebit.lamports) > this.#workRoom(agent, held.rate, job.id))
               refuseChild("The daily allowance changed before dispatch.");
             this.#store.update(draft => {
               childForJob(draft, job)!.send = receipt;
@@ -8714,10 +8714,13 @@ export class AgencWallet {
         throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
           `This decision needs ${words.cost(cost)}, and the wallet must keep ${words.cost(floor)} after it. Add at least ${words.add(cost + floor - balance)}.`);
       }
-      // Behind the owner's lock no daily amount is held against it. The owner's own decision, and sending back what lacks
-      // what was ordered, then do not wait for a price while the review time runs on: the last one seen will do.
+      // Behind the owner's lock and under standing limits no daily amount is held against it. The owner's own decision, and
+      // the wallet's own about a delivery that lacks what was ordered or cannot be read, then do not wait for a price while
+      // the review time runs on: the last one seen will do.
+      const noDailyAmount = agentId !== null && (this.ownerGuard !== undefined || this.#agentRecord(agentId).standing !== undefined);
+      const byItself = automaticChange !== undefined || guard !== undefined;
       const rate = agentId === null ? null : await this.#freshRate().catch(() => null) ??
-        (this.ownerGuard && (ownerYes || automaticChange) ? this.#store.state.lastSolUsd?.value ?? null : null);
+        (noDailyAmount && (ownerYes || byItself) ? this.#store.state.lastSolUsd?.value ?? null : null);
       // Without a dollar price the charge cannot be counted against the agent's
       // day, so refuse before signing, as contest decisions do.
       if (agentId !== null && rate === null) throw new WalletError("NETWORK", "Dollar prices are unavailable. Try again in a minute.");
@@ -8730,11 +8733,12 @@ export class AgencWallet {
         // amount, once. It is still counted against the day. What the wallet
         // decides by itself (a turn-down, a request for changes) stays inside it.
         gate?.check();
-        // Behind the owner's lock an agent has no daily amount. Every decision there is the owner's own yes, except sending
-        // back a delivery that lacks what was ordered: that pays nobody and costs one fee.
-        const covered = ownerYes || (this.ownerGuard !== undefined && automaticChange !== undefined);
+        // Behind the owner's lock and under standing limits an agent has no daily amount. Every decision there is the
+        // owner's own yes or the limits', except sending back or turning down a delivery that lacks what was ordered: that
+        // pays nobody. Behind the lock the wallet only sends back (`#autoTurnDownOn`).
+        const covered = ownerYes || (noDailyAmount && byItself);
         if (agentId !== null && !gate && !covered &&
-            cost > this.#dailyRoom(this.#agentRecord(agentId), rate, undefined, child ? job.id : undefined)) {
+            cost > this.#workRoom(this.#agentRecord(agentId), rate, undefined, child ? job.id : undefined)) {
           guard?.onLimit();
           throw new ReviewFundingShortfall("NOT_ALLOWED", "This review would exceed the agent's daily allowance.");
         }
@@ -9298,7 +9302,7 @@ export class AgencWallet {
           ...(job.payer === "agent" && rate !== null && { allowance: { agentId: job.agentId, usdPerSol: rate } }),
           reserve: (draft, _receipt, fee) => {
             const debit = BigInt(quote.rent.lamports) + fee;
-            if (job.payer === "agent" && (rate === null || (!(withApproval && isOwner) && debit > this.#dailyRoom(draft.agents[job.agentId]!, rate)) ||
+            if (job.payer === "agent" && (rate === null || (!(withApproval && isOwner) && debit > this.#workRoom(draft.agents[job.agentId]!, rate)) ||
               !reserveJobSpend(draft.agents[job.agentId]!, quote.id, microcents(debit, rate), microcents(debit, rate), this.#now(), isOwner)))
               throw new WalletError("NOT_ALLOWED", "The rating exceeds the agent's allowance.");
           } });
@@ -10628,7 +10632,7 @@ export class AgencWallet {
       );
   }
 
-  /** One allowance shared by refills, registration, listings and upkeep. */
+  /** One allowance shared by refills, registration, listings and upkeep: what the main balance may still hand over today. */
   #dailyRoom(agent: AgentRecord, rate: number | null, except?: string, reviewFor?: string): bigint {
     const rule = agent.policy.refill;
     if (rate === null || !rule.enabled || rule.perDayCents <= 0) return 0n;
@@ -10638,16 +10642,17 @@ export class AgencWallet {
   }
 
   /**
-   * A worker action spends the agent's own money. A top-up that moved that
-   * money in was already counted against the day when it moved, so count only
-   * what the agent spends, as a hire does. Counting both left $0.00 right
-   * after the person raised the daily amount.
+   * A worker action, a decision about a delivery, stars and a supplier spend
+   * the agent's own money. A top-up that moved that money in was already
+   * counted against the day when it moved, so count only what the agent
+   * spends, as a hire does. Counting both left $0.00 right after the person
+   * raised the daily amount.
    */
-  #workRoom(agent: AgentRecord, rate: number | null): bigint {
+  #workRoom(agent: AgentRecord, rate: number | null, except?: string, reviewFor?: string): bigint {
     const rule = agent.policy.refill;
     if (rate === null || !rule.enabled || rule.perDayCents <= 0) return 0n;
     const rateMicros = BigInt(Math.ceil(rate * 1_000_000));
-    const remaining = remainingJobMicrocents(agent, this.#now());
+    const remaining = remainingJobMicrocents(agent, this.#now(), except, reviewFor);
     return remaining <= 0n ? 0n : (remaining * 10_000_000n) / rateMicros;
   }
 
