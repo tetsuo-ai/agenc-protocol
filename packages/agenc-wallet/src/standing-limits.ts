@@ -95,9 +95,10 @@ export interface StandingRecord {
 
 /**
  * The newest transactions an agent's wallet signed, each written down before it left, and since when (the chain's clock, ms).
- * `others`: those of the newest on the chain that somebody else paid for.
+ * `others`: those of the newest on the chain that somebody else paid for. `upTo`: the newest one on the chain when a longer
+ * comparison found nothing missing, so none before it is compared again.
  */
-export interface SignedSteps { since: number; last: string[]; others?: string[] }
+export interface SignedSteps { since: number; last: string[]; others?: string[]; upTo?: string }
 
 declare module "./store.js" {
   interface AgentRecord {
@@ -455,29 +456,64 @@ export function rememberSigned(agent: { signed?: SignedSteps }, signature: strin
   if (agent.signed && !agent.signed.last.includes(signature)) agent.signed.last = [...agent.signed.last, signature].slice(-REMEMBERED);
 }
 
+/** Beyond the newest ones a comparison reads this many rows at once, and in one look at most this many pages and receipts. */
+const PAGE_ROWS = 100;
+const LOOK_PAGES = 10;
+const LOOK_RECEIPTS = 25;
+
+/** Where a comparison that takes several looks goes on: with what came before `before`. `top`: the newest one it covers. */
+export interface ComparedSoFar { top?: string; before?: string; others?: string[] }
+
 /**
  * Whether this wallet paid for a transaction that its records do not know. Every one it signs is written down before it
  * leaves, so the records are older than the chain then: the computer's folder came back some minutes older, or a copy of
- * this wallet runs elsewhere. Payments of others are looked at once and prove nothing. `records` is read after the network
- * has answered: a step this wallet signed meanwhile is in its records, and can be in the answer as well. `others` is for the
- * next look: who paid for a transaction never changes.
+ * this wallet runs elsewhere. Payments of others are looked at once and prove nothing. They can fill the newest places, so
+ * then it goes on until one that this wallet knew when it opened (`known`), and throws while that takes another look.
+ * `records` is read after the network has answered: a step this wallet signed meanwhile is in its records, and can be in the
+ * answer as well. `others` and `upTo` are for the next start: who paid for a transaction never changes.
  */
-export async function missedStep(records: () => SignedSteps, address: Address, chain: Pick<Chain, "recentSignatures" | "accountChange">): Promise<{ missed: boolean; others: string[] }> {
-  const others: string[] = [];
+export async function missedStep(records: () => SignedSteps, address: Address, chain: Pick<Chain, "recentSignatures" | "accountChange">,
+  known: ReadonlySet<string> = new Set(records().last), place: ComparedSoFar = {}): Promise<{ missed: boolean; others: string[]; upTo?: string }> {
+  const others = place.others ?? [];
   if (!chain.recentSignatures || !chain.accountChange) return { missed: false, others };
   const later = (cause?: unknown): never => {
     throw new WalletError("NETWORK", "The wallet's records could not be compared with the network yet. Try again in a moment.", { cause });
   };
-  for (const { signature, at } of await chain.recentSignatures(address, COMPARED).catch(later)) {
+  type Row = { signature: string; at: number | null };
+  const before = ({ at }: Row) => at !== null && at < records().since + LANDING_MS;
+  let receipts = 0;
+  const payer = async (row: Row): Promise<"known" | "other" | "missing"> => {
     const signed = records();
-    if (signed.last.includes(signature) || (at !== null && at < signed.since + LANDING_MS)) continue;
-    if (!signed.others?.includes(signature)) {
-      const change = await chain.accountChange(address, signature).catch(later) ?? later();
-      if (BigInt(change.payerFee) > 0n) return { missed: true, others };
+    if (signed.last.includes(row.signature) || before(row)) return "known";
+    if (signed.others?.includes(row.signature)) return "other";
+    receipts += 1;
+    const change = await chain.accountChange!(address, row.signature).catch(later) ?? later();
+    return BigInt(change.payerFee) > 0n ? "missing" : "other";
+  };
+  /** Nothing older than this row is compared: the wallet knew it when it opened, or an earlier comparison came this far. */
+  const reached = (row: Row) => known.has(row.signature) || row.signature === records().upTo || before(row);
+  if (place.before === undefined) {
+    const rows = await chain.recentSignatures(address, COMPARED).catch(later);
+    for (const row of rows) {
+      const who = await payer(row);
+      if (who === "missing") return { missed: true, others };
+      if (who === "other") others.push(row.signature);
     }
-    others.push(signature);
+    if (rows.length < COMPARED || rows.some(reached)) return { missed: false, others };
+    Object.assign(place, { top: rows[0]!.signature, before: rows.at(-1)!.signature, others });
+    receipts = 0;
   }
-  return { missed: false, others };
+  for (let page = 0; page < LOOK_PAGES; page += 1) {
+    const rows = await chain.recentSignatures(address, PAGE_ROWS, place.before).catch(later);
+    for (const row of rows) {
+      if (reached(row)) return { missed: false, others, upTo: place.top! };
+      if (receipts >= LOOK_RECEIPTS) return later();
+      if (await payer(row) === "missing") return { missed: true, others };
+      place.before = row.signature;
+    }
+    if (rows.length < PAGE_ROWS) return { missed: false, others, upTo: place.top! };
+  }
+  return later();
 }
 
 // ---------------------------------------------------------------- what became of a step

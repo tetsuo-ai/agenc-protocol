@@ -665,8 +665,10 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     network: "sandbox",
     operationBlockhashValid: async hash => hash === svm.latestBlockhash(),
     finality: async signatures => signatures.map(signature => final.get(signature) ?? { signature, state: "unknown" }),
-    recentSignatures: async (account, limit) => [...new Set(moneyChanges.filter(row => row.account === account).map(row => row.signature))]
-      .slice(0, limit).map(signature => ({ signature, at: landedAt.get(signature) ?? null })),
+    recentSignatures: async (account, limit, before) => {
+      const all = [...new Set(moneyChanges.filter(row => row.account === account).map(row => row.signature))], from = before ? all.indexOf(before) + 1 : 0;
+      return all.slice(from, from + limit).map(signature => ({ signature, at: landedAt.get(signature) ?? null }));
+    },
     accountChange: async (account, sig) => moneyChanges.find(row => row.account === account && row.signature === sig) ?? null,
     accountChanges: async (account, before, until, owner = account) => {
       const all = moneyChanges.filter(c => c.account === owner && (account === owner || c.tokenDelta || c.usdcMovements));

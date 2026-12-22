@@ -600,7 +600,10 @@ describe("records that came back older than the chain", () => {
   const own = (signature: string) => ({ signature, payerFee: "5000" }), foreign = (signature: string) => ({ signature, payerFee: "0" });
   const chain = (rows: { signature: string; payerFee: string; at?: number | null }[], unread: string[] = []) => {
     const looked: string[] = [];
-    return { looked, recentSignatures: async () => rows.map(({ signature, at = NOW + DAY / 2 }) => ({ signature, at })),
+    return { looked, recentSignatures: async (_account: string, limit: number, before?: string) => {
+        const from = before === undefined ? 0 : rows.findIndex(row => row.signature === before) + 1;
+        return rows.slice(from, from + limit).map(({ signature, at = NOW + DAY / 2 }) => ({ signature, at }));
+      },
       accountChange: async (_account: string, signature: string) => { looked.push(signature); return unread.includes(signature) ? null : rows.find(row => row.signature === signature) ?? null; } } as never as Parameters<typeof missedStep>[2] & { looked: string[] };
   };
   const agent = () => ({ signed: { since: NOW, last: [] as string[] } });
@@ -644,6 +647,38 @@ describe("records that came back older than the chain", () => {
     expect(await missedStep(() => signed, "agent" as never, news)).toEqual({ missed: false, others: ["new", ...others] });
     expect(news.looked).toEqual(["new"]);
     expect(await missedStep(() => signed, "agent" as never, chain([own("a"), foreign("pay"), own("lost"), foreign("older pay")], others))).toMatchObject({ missed: true });
+  });
+  it("are noticed behind any number of transactions of others, a few receipts a look", async () => {
+    const owner = agent(), others = Array.from({ length: 60 }, (_, i) => foreign(`other ${i}`));
+    rememberSigned(owner, "a");
+    const compare = async (rows: ReturnType<typeof own>[]) => {
+      const place = {}, facts = chain(rows), known = new Set(owner.signed.last);
+      for (let looks = 1; ; looks++) {
+        const answer = await missedStep(() => owner.signed, "agent" as never, facts, known, place).catch((error: { code: string }) => { if (error.code !== "NETWORK" || looks > 9) throw error; });
+        if (answer) return { ...answer, looks, receipts: facts.looked.length };
+      }
+    };
+    expect(await compare([...others, own("lost"), own("a")])).toMatchObject({ missed: true, looks: 2, receipts: 61 });
+    expect(await compare([...others, own("a"), own("older than what it knew")])).toMatchObject({ missed: false, looks: 2, receipts: 60, upTo: "other 0" });
+    // Twelve are compared as before, also past one it knows.
+    expect(await compare([...others.slice(0, 5), own("a"), own("lost")])).toMatchObject({ missed: true, looks: 1 });
+    // The next start goes back to where this one began, and no further.
+    Object.assign(owner.signed, { upTo: "other 0" });
+    expect(await compare([...Array.from({ length: 20 }, (_, i) => foreign(`new ${i}`)), ...others, own("a")])).toMatchObject({ missed: false, looks: 1, receipts: 20, upTo: "new 0" });
+  });
+  it("are noticed when the wallet signed something before they were compared", async () => {
+    const owner = agent(), others = Array.from({ length: 12 }, (_, i) => foreign(`other ${i}`));
+    rememberSigned(owner, "a");
+    const known = new Set(owner.signed.last);
+    rememberSigned(owner, "since it opened");
+    expect(await missedStep(() => owner.signed, "agent" as never, chain([own("since it opened"), ...others, own("lost"), own("a")]), known)).toMatchObject({ missed: true });
+  });
+  it("are not compared for ever when a server always gives the same page", async () => {
+    const owner = agent(), rows = Array.from({ length: 100 }, (_, i) => foreign(`other ${i}`));
+    rememberSigned(owner, "a");
+    Object.assign(owner.signed, { others: rows.map(row => row.signature) });
+    const facts = { ...chain(rows), recentSignatures: async (_account: string, limit: number) => rows.slice(0, limit).map(row => ({ signature: row.signature, at: NOW + DAY })) };
+    await expect(missedStep(() => owner.signed, "agent" as never, facts as never)).rejects.toMatchObject({ code: "NETWORK" });
   });
   it("remember the newest 64, which is more than are compared", () => {
     const owner = agent();

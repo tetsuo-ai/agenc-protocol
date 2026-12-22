@@ -90,7 +90,7 @@ export interface Chain {
   readonly sendPause?: { resetAt: number; message: string } | undefined;
   accountChange?(account: Address, signature: string): Promise<AccountChange | null>;
   /** The newest transactions that name this account, newest first, in one request. `at`: unix ms, null when the network keeps none. */
-  recentSignatures?(account: Address, limit: number): Promise<{ signature: string; at: number | null }[]>;
+  recentSignatures?(account: Address, limit: number, before?: string): Promise<{ signature: string; at: number | null }[]>;
   /** The network's own finalized answer for each signature, in the order asked (finality.ts). */
   finality?(signatures: readonly string[]): Promise<FinalityRow[]>;
   accountChanges?(account: Address, before?: string, until?: string, owner?: Address, reads?: import("./money-history.js").HistoryReads): Promise<ChangePage>;
@@ -648,7 +648,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const reviewTransactions = new Map<string, readonly ReviewAnchor[]>();
   const chain: Chain = usesScopedRequests<Chain>({
     accountChange: (account, sig) => readAccountChange(rpc, account, sig as Signature),
-    recentSignatures: async (account, limit) => (await rpc.getSignaturesForAddress(account, { limit, commitment: "confirmed" }).send())
+    recentSignatures: async (account, limit, before) => (await rpc.getSignaturesForAddress(account, { limit, commitment: "confirmed", ...(before && { before: before as Signature }) }).send())
       .map(row => ({ signature: String(row.signature), at: row.blockTime === null ? null : Number(row.blockTime) * 1000 })),
     finality: finalityReader(rpc),
     accountChanges: (account, before, until, owner, reads) => readChangePage(rpc, account, before, until, owner, reads),

@@ -1,5 +1,5 @@
 import { boundPostPayees, type BoundPost } from "./bound-post.js";
-import { claimFacts, claimRefusal, countClaim, countFinish, countStep, depositReturns, dropOrder, endedClaims, followOrder, limitsView, missedStep, newLimits, orderFacts, orderRefusal, outsideLimits, paymentRefusal, LIMITS_CHANGED, raiseOrder, rememberSigned, settleStep, StandingGate, standingRecord, stepAccounts, watchedChain, type ClaimFacts } from "./standing-limits.js";
+import { claimFacts, claimRefusal, countClaim, countFinish, countStep, depositReturns, dropOrder, endedClaims, followOrder, limitsView, missedStep, type ComparedSoFar, newLimits, orderFacts, orderRefusal, outsideLimits, paymentRefusal, LIMITS_CHANGED, raiseOrder, rememberSigned, settleStep, StandingGate, standingRecord, stepAccounts, watchedChain, type ClaimFacts } from "./standing-limits.js";
 import { STANDING_CAPABILITIES, type LimitsInput, type LimitsView } from "./client/limits.js";
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
 import type { SharedReads } from "./shared-reads.js";
@@ -1187,6 +1187,9 @@ export class AgencWallet {
   readonly #watchedResults = new Map<string, { task: string; claimId: string; hashes: Set<string> }>();
   /** Agents whose records were compared with the chain since this wallet opened (`#checkRecords`). */
   readonly #recordsChecked = new Set<string>();
+  /** What each agent's records knew of its own transactions when this wallet opened, and a comparison that takes several looks. */
+  readonly #signedAtOpen = new Map<string, ReadonlySet<string>>();
+  readonly #comparing = new Map<string, ComparedSoFar>();
   /** When a payment without a known transaction was looked for last, by job. */
   readonly #paymentLooks = new Map<string, number>();
   readonly #deliveredLooks = new Map<string, number>();
@@ -1233,6 +1236,7 @@ export class AgencWallet {
         if (Object.values(state.agents).some(agent => agent.allowanceUnknownUntil !== undefined)) searchOrders(state, this.#now());
       }) }) : undefined;
     this.#store = store;
+    for (const agent of Object.values(store.state.agents)) this.#signedAtOpen.set(agent.id, new Set(agent.signed?.last));
     this.#releaseLock = releaseLock;
     this.#claimActivity = watch?.activity;
     this.#restoreClaims = watch?.consentGranted;
@@ -10697,11 +10701,16 @@ export class AgencWallet {
   async #checkRecords(agentId: string): Promise<void> {
     if (!this.ownerGuard || this.#recordsChecked.has(agentId)) return;
     const { signed, address } = this.#agentRecord(agentId);
-    const { missed: behind, others } = signed ? await missedStep(() => this.#agentRecord(agentId).signed!, address as Address, this.#chain) : { missed: false, others: [] };
+    const place = this.#comparing.get(agentId) ?? {};
+    this.#comparing.set(agentId, place);
+    const { missed: behind, others, upTo } = signed ? await missedStep(() => this.#agentRecord(agentId).signed!, address as Address, this.#chain,
+      this.#signedAtOpen.get(agentId) ?? new Set(), place) : { missed: false, others: [], upTo: undefined };
     const since = signed && !behind ? signed.since : (await this.#readTrackingClock(true)).seconds * 1000;
     this.#recordsChecked.add(agentId);
+    this.#comparing.delete(agentId);
     if (signed && !behind) {
-      if (others.some(signature => !signed.others?.includes(signature))) this.#store.update(draft => { draft.agents[agentId]!.signed!.others = others; });
+      if (upTo || others.some(signature => !signed.others?.includes(signature)))
+        this.#store.update(draft => { Object.assign(draft.agents[agentId]!.signed!, { others, ...(upTo && { upTo }) }); });
       return;
     }
     this.#store.update(draft => {
