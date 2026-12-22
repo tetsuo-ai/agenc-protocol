@@ -7,6 +7,7 @@ import path from "node:path";
 import { loadState } from "@tetsuo-ai/agenc-worker";
 import type { Address } from "@solana/kit";
 import { afterEach, expect, it } from "vitest";
+import type { Chain, RawAccount } from "../src/chain.js";
 import { withFiles } from "../src/client/delivery-files.js";
 import { connectWallet, type WalletClient } from "../src/client/socket-client.js";
 import type { OutputAgreement } from "../src/client/job-exchange.js";
@@ -27,13 +28,13 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const file = (name: string, text: string) => ({ name, base64: Buffer.from(text).toString("base64") });
 const CSV = "name,open\nMail,3\n";
 
-async function start({ asks = false, byHand = true, ...more }: { asks?: boolean; byHand?: boolean } & Pick<NonNullable<Parameters<typeof startWorld>[0]>, "chain" | "services"> = {}) {
+async function start({ asks = false, byHand = true, pollIntervalMs = 60, ...more }: { asks?: boolean; byHand?: boolean; pollIntervalMs?: number } & Pick<NonNullable<Parameters<typeof startWorld>[0]>, "chain" | "services"> = {}) {
   let there = true, asked = 0;
   const started = path.join(mkdtempSync(path.join(tmpdir(), "by-hand-")), "started");
   // An order for a service would run this. A job done by hand never may.
   const executor = { argv: [process.execPath, "-e", "require('node:fs').writeFileSync(process.argv[1],'')", started, "{prompt}"],
     mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, ...(byHand && { byHand }), timeoutMs: 60_000, envAllowlist: [] };
-  world = await startWorld({ ...more, earn: { executor, chosenRoomEnabled: () => true, pollIntervalMs: 60,
+  world = await startWorld({ ...more, earn: { executor, chosenRoomEnabled: () => true, pollIntervalMs,
     checkExecutionReady: async () => { if (asks) { asked++; if (!there) throw new Error("No bot waits."); } } } });
   const { wallet } = world;
   const { id } = await wallet.createAgent("Bot");
@@ -130,6 +131,46 @@ it("waits again after the buyer asks for changes, and hands in the next round", 
     expect(await job.delivered()).toBe(true);
   } finally { Date.now = real; }
 }, 90_000);
+
+it("hears what the buyer did when the bot asks about the job, and believes no read that is older than its delivery", async () => {
+  // A node of the network that is behind: `seen` is what the last look read, `behind` is what every look gets instead.
+  let seen = new Map<Address, RawAccount | null>(), behind: typeof seen | undefined;
+  const { id, bot, jobId } = await start({ pollIntervalMs: 3_600_000, chain: chain => new Proxy(chain, { get(target, key: keyof Chain) {
+    const value = Reflect.get(target, key, target) as unknown;
+    if (key !== "readRawAccounts") return typeof value === "function" ? value.bind(target) as unknown : value;
+    return async (accounts: readonly Address[], slot?: number) => {
+      const rows = await target.readRawAccounts(accounts, slot);
+      if (!behind) accounts.forEach((account, at) => seen.set(account, rows[at]!));
+      return accounts.map((account, at) => behind?.has(account) ? behind.get(account)! : rows[at]!);
+    };
+  } }) });
+  const job = await world!.sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await take(id, job.task);
+  const handInHarbor = async () => handIn(id, job.task, (await bot.call("work.write", { agentId: id, task: job.task, text: "Harbor" })).hash);
+  /** One question of the bot. The next one that looks comes ten seconds later. */
+  const ask = async () => { world!.clock.now += 10_000; const { job: row } = await bot.call("jobs.get", { jobId: jobId(job.task) }); return [row.status, row.round]; };
+
+  await handInHarbor();
+  expect(await ask()).toEqual(["delivered", undefined]);
+  await job.requestChanges();
+  seen = new Map();
+  expect(await ask()).toEqual(["working", 1]);
+
+  // The same words again. A node that is behind still shows the wish for changes to the first delivery of them.
+  const old = new Map(seen);
+  await handInHarbor();
+  behind = old;
+  expect(old.has(job.task as Address)).toBe(true);
+  expect(await ask()).toEqual(["delivered", undefined]);
+  behind = undefined;
+  expect(await ask()).toEqual(["delivered", undefined]);
+  await job.requestChanges();
+  expect(await ask()).toEqual(["working", 2]);
+
+  await handInHarbor();
+  await job.turnDown();
+  expect(await ask()).toEqual(["in_review", undefined]);
+}, 60_000);
 
 it("asks whether the bot is there when a job is taken, not when jobs are looked at", async () => {
   const { wallet, id, bot, there } = await start({ asks: true });

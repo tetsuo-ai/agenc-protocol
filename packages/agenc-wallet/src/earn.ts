@@ -458,6 +458,8 @@ export class EarnHost {
   /** Agents whose owner hands in a delivery of their own: their room stops, and none starts until it is kept (0.1.37). */
   readonly #heldRooms = new Map<string, number>();
   readonly #manualBudget = new WeakMap<object, WorkerContext["modelBudgetForTask"]>();
+  /** Every worker of this wallet writes its deliveries down here, see `WorkerContext.deliveredCounts`. */
+  readonly #deliveredCounts = new Map<string, number>();
   /**
    * Aborted when the wallet closes. A job program in progress is then killed
    * at once (it would otherwise outlive the wallet, spending with nobody to
@@ -1081,11 +1083,10 @@ export class EarnHost {
   }
 
   /**
-   * This wallet just paid a job one of its own agents delivered: read the
-   * settlement now rather than at the next poll (rt11-b: the seller's row
-   * still read "Delivered" about 70 s after the buyer paid). True when read.
+   * Read now, rather than at the next poll, what became of a delivered job: this wallet just paid it (rt11-b: the
+   * seller's row still read "Delivered" about 70 s after the buyer paid), or a bot asks about it. True when read.
    */
-  async checkPaidNow(agentId: string, task: string): Promise<boolean> {
+  async checkDeliveredNow(agentId: string, task: string): Promise<boolean> {
     if (!this.jobs(agentId).some((job) => job.task === task && job.state === "delivered")) return false;
     const dispatch = this.activeHeldLane(agentId, false);
     if (!dispatch) return false;
@@ -2009,6 +2010,7 @@ export class EarnHost {
       readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
       readAccountInfo: this.#chain.readAccountInfo,
       stateDir,
+      deliveredCounts: this.#deliveredCounts,
       ...(this.#chain.claimDispatched && { claimDispatched: signature => this.#chain.claimDispatched!(signature) }),
       ...(this.#options.beginPaidExecution && { beginPaidExecution: (recovering?: string) => this.#options.beginPaidExecution!(agent.agentId, recovering) }),
       ...(this.#options.assertNewClaimsOpen && { assertNewClaimsOpen: () => this.#options.assertNewClaimsOpen!(agent.agentId) }),

@@ -112,14 +112,14 @@ it.each([
   await offer(service("Tea Lines"));
   await bot.call("earn.attend", { seconds: 90 });
   await eventually(async () => { await world.wallet.tick(); return (await view("Tea Lines")).status === "live"; });
-  const lines = (word: string) => world.log.filter(line => line.includes(word)).length;
+  const failed = () => world.log.filter(line => /earn .*: (trying again soon|stopped) \(/.test(line)).length;
 
   // Somebody looks again: the worker starts afresh, and the first thing it reads is refused.
   network.looking = false;
   await new Promise(resolve => setTimeout(resolve, 600));
   network.refusal = error();
   network.looking = true;
-  await eventually(async () => lines("trying again soon") === 1);
+  await eventually(async () => failed() === 1);
   network.refusal = undefined;
   const seen = new Set<string | null>();
   for (const until = Date.now() + 7_000; Date.now() < until;) {
@@ -128,16 +128,16 @@ it.each([
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   expect([...seen].sort()).toEqual(["Active", "live"]);
-  expect([lines("trying again soon"), lines("stopped (")]).toEqual([1, 0]);
+  expect(failed()).toBe(1);
 
   // The same trouble for more than a minute: nobody can take an order, so the service goes off as soon as that can be sent.
   network.looking = false;
   await new Promise(resolve => setTimeout(resolve, 600));
   network.refusal = error();
   network.looking = true;
-  await eventually(async () => lines("trying again soon") === 2);
+  await eventually(async () => failed() === 2);
   vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 61_000 });
-  await eventually(async () => lines("stopped (") === 1, 10_000);
+  await eventually(async () => failed() === 3, 10_000);
   vi.useRealTimers();
   network.refusal = undefined;
   await eventually(async () => { await world.wallet.tick(); return await state("Tea Lines") === "Paused"; });

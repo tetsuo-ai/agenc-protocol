@@ -736,6 +736,8 @@ function registrationFacts(account: AgentRegistration): RegistrationFacts {
 
 /** How often a payment or refund without a known transaction is looked for again. Two such looks cost little, one a second would not. */
 const PAYMENT_LOOK_MS = 10_000;
+/** A look at one delivered job waits behind the worker's other steps, but the bot that asked waits no longer than this. */
+const DELIVERED_WAIT_MS = 4_000;
 
 export interface WalletConfig {
   parentExecutions?: PaidExecutions;
@@ -1154,6 +1156,7 @@ export class AgencWallet {
   readonly #recordsChecked = new Set<string>();
   /** When a payment without a known transaction was looked for last, by job. */
   readonly #paymentLooks = new Map<string, number>();
+  readonly #deliveredLooks = new Map<string, number>();
   #workQuoteCheck: Promise<void> | null = null;
   /**
    * A chosen step whose signed attempt did not go through, by agent and job (0.1.23): the next quote for the same
@@ -5649,7 +5652,7 @@ export class AgencWallet {
   #sellerSeesPaid(task: string | null): void {
     if (task === null || this.#closed) return;
     for (const agentId of Object.keys(this.#store.state.agents)) {
-      void this.#earn.checkPaidNow(agentId, task).then((read) => {
+      void this.#earn.checkDeliveredNow(agentId, task).then((read) => {
         if (!read || this.#closed) return;
         this.#emit({ type: "activity" });
         this.#emit({ type: "overview" });
@@ -7811,8 +7814,10 @@ export class AgencWallet {
       if (match === null || this.#store.state.agents[match[1]!] === undefined || (agentId !== undefined && match[1] !== agentId)) {
         throw new WalletError("NOT_FOUND", "That job does not exist.");
       }
-      const found = this.#earnJobs(match[1]!).find((job) => job.id === jobId);
+      const row = () => this.#earnJobs(match[1]!).find((job) => job.id === jobId);
+      let found = row();
       if (found === undefined) throw new WalletError("NOT_FOUND", "That job does not exist.");
+      if (await this.#lookAtDelivered(found)) found = row() ?? found;
       await this.#workDelivery(found);
       return this.#openedJob(await this.#withPayment(found), isOwner);
     }
@@ -7834,6 +7839,22 @@ export class AgencWallet {
     // looking behind the answer and tells it as a change of the job. In any other wallet a finished job opens without the network.
     if (this.ownerGuard) this.#backgroundWork(this.#foreignSettlement(this.#jobRecord(jobId)));
     return this.#openedJob(this.#jobRecord(jobId), isOwner);
+  }
+
+  /**
+   * A person tells a bot that works by hand what the buyer did before the wallet's next look at the job. So the bot's
+   * question about one delivered job looks at it now, at most once in PAYMENT_LOOK_MS: is it paid, does the buyer want
+   * changes, is it turned down. True when it was read.
+   */
+  async #lookAtDelivered(job: JobRecord): Promise<boolean> {
+    if (job.chainStatus !== "pending_validation" || !job.task || !this.#earn.executorFor(job.agentId)?.byHand ||
+        Math.abs(this.#now() - (this.#deliveredLooks.get(job.id) ?? 0)) < PAYMENT_LOOK_MS) return false;
+    this.#deliveredLooks.set(job.id, this.#now());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<false>(resolve => { timer = setTimeout(resolve, DELIVERED_WAIT_MS, false); });
+    const looks = [this.#earn.checkDeliveredNow(job.agentId, job.task), this.#watchFrozenWork(job.task as Address).then(() => true)];
+    const seen = Promise.all(looks.map(look => look.catch(() => false))).then(done => done.includes(true));
+    return Promise.race([seen, late]).finally(() => clearTimeout(timer));
   }
 
   /**

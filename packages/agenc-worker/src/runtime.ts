@@ -369,6 +369,11 @@ export type WorkerContext = {
   roundCapacity?: (acceptance: readonly string[]) => {calls:number; tokens:number} | undefined;
   executorProgram?: () => string | undefined;
   capabilityRefusals?: Map<Address, string>;
+  /**
+   * The deliveries this process handed in, each with the number the chain gives it. A read can be older than a delivery for
+   * a while. One that counts it is not, so a change request it shows is believed at once.
+   */
+  deliveredCounts?: Map<string, number>;
   candidateHashes?: Map<Address,string>;
   candidateScan?: number;
   refusals?: Map<string,{hash:string; snapshot?:string | undefined; scan?:number; generation:string; reason:string; expires?:number; retryAt?:number; unchanged:()=>boolean}>;
@@ -1944,6 +1949,7 @@ function commitSubmission(
   };
   state.submissions.push(record);
   saveState(ctx.stateDir, state);
+  if (marker !== null) ctx.deliveredCounts?.set(record.task, (marker.revisionSubmissionCount ?? 0) + 1);
   ctx.log({
     event:
       options.recovered === true
@@ -3996,12 +4002,13 @@ export async function checkSettlements(
         resolved.push({ record, outcome: "rejected", solDenominated: false });
       }
     } else if (
-      !insideReconciliationGrace &&
       !revisionRestored &&
       state.openClaim === null &&
       (decodedTask.status === TaskStatus.InProgress ||
         decodedTask.status === TaskStatus.PendingValidation)
     ) {
+      const counted = ctx.deliveredCounts?.get(record.task);
+      if (insideReconciliationGrace && counted === undefined) continue;
       const [claim, submission] = await Promise.all([
         readClaim(ctx, agent, task),
         readSubmission(ctx, agent, task),
@@ -4010,6 +4017,7 @@ export async function checkSettlements(
         claim !== null &&
         submission !== null &&
         isRevisionRequested(decodedTask, claim, submission.account) &&
+        (!insideReconciliationGrace || submission.account.submissionCount >= counted!) &&
         submission.account.submissionCount > (record.modelBudget?.revisionRound ?? 0) &&
         hashHex(submission.account.proofHash) === record.resultHashHex
       ) {

@@ -42,6 +42,9 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   let release!: () => void;
   const capturedSend = new Promise<void>(resolve => { captured = resolve; });
   const waitForNewDelivery = new Promise<void>(resolve => { release = resolve; });
+  // The seller reads the request at once. Its next round waits until both copies of the record were compared.
+  let compared!: () => void;
+  const recordsCompared = new Promise<void>(resolve => { compared = resolve; });
   world = await startWorld({
     chain: history.chain,
     transport: base => {
@@ -62,6 +65,7 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
     }),
     earn: { runReviewRoom: async ({ reviewInputs }) => {
       expect(reviewInputs?.map(f => f.name)).toEqual(["brief.txt"]);
+      await recordsCompared;
       return { stdout: Buffer.from(reviewInputs![0]!.bytes), exitCode: 0 };
     }, executor: { argv: [process.execPath, "-e",
       "process.stdout.write('First delivery')", "{prompt}"],
@@ -130,6 +134,7 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   expect(sellerCopy.resubmitBy).toEqual(revision.resubmitBy);
   expect(revision.resubmitBy).toBeGreaterThan(0);
   expect((await wallet.jobFile(sellerJob.id, revision.entries[0]!.attachments[0]!.hash)).base64).toBe(contents);
+  compared();
 
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(Date.now() + 130_000);
