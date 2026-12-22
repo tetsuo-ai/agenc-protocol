@@ -184,6 +184,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       acceptance?: string[];
       /** Exact delivery deadline, in Unix seconds. */
       deadline?: number;
+      /** Time to look at the delivery before it is paid by itself. Below an hour the order waits for the person. */
       reviewWindowSecs?: number;
       /** Makes a retried call return the same job instead of hiring twice. */
       idempotencyKey?: string;

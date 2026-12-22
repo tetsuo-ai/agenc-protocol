@@ -130,7 +130,7 @@ import { beforeContestExpiry, contestSigner } from "./contest-deadline.js";
 import type { ContestAction, ContestQuote } from "./client/types.js";
 import { ceilingLamports, jobNetworkFees, jobSpend, overJobLimit, purchaseStepFee, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
 import { allowanceUnknown, RESTORED_ALLOWANCE_TEXT } from "./job-money.js";
-import { jobIdentity, publishedAcceptance, resolveJobTerms, type TermsInput } from "./job-terms.js";
+import { briefReview, jobIdentity, publishedAcceptance, resolveJobTerms, type TermsInput } from "./job-terms.js";
 import { legacyRefreshLimit, buildJobQuote, checkPriceLimit, checkSeen, jobCosts, buyerPriceLimit, allowanceRate } from "./job-quote.js";
 import type { JobTerms, ServiceView } from "./client/types.js";
 import { WALLET_CAPABILITIES } from "./client/types.js";
@@ -3419,7 +3419,7 @@ export class AgencWallet {
     const agentPays = covered || this.ownerGuard !== undefined;
     // Paid without a question only at a price the order names. Without one the person sees what the service costs now.
     const named = ceiling !== undefined || params.expectedPriceLamports !== undefined || params.seen !== undefined;
-    const autonomous = named && !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
+    const autonomous = named && !briefReview(params) && !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
     if (payingCreator !== undefined && payingCreator !== (agentPays ? agent.address : this.mainAddress))
       throw new WalletError("PRICE_CHANGED", "The paying wallet changed while quoting. Request a new quote.");
     const taskId = values.randomId32();
@@ -3879,7 +3879,7 @@ export class AgencWallet {
     const rate = terms.rate;
     if (terms.mint) {
       // Try the agent first. A shortfall in either currency requires a separate main-balance approval.
-      const record = await this.#requestRecord(agent.id, key, terms, rate === null || params.askOwner === true ? "needs_approval" : "cleared", "agent");
+      const record = await this.#requestRecord(agent.id, key, terms, rate === null || params.askOwner === true || briefReview(params) ? "needs_approval" : "cleared", "agent");
       record.inputFingerprint = fingerprint;
       return this.#queueJob(record, "agent", null, rate, false);
     }
@@ -3892,7 +3892,7 @@ export class AgencWallet {
     // Without a price the budget cannot be checked, so a person decides.
     const withinLimit = agent.standing ? rate !== null : rewardCents !== null && rewardCents <= agent.policy.askAboveCents;
     const covered = agentBalance >= need;
-    const autonomous = !terms.terms.contest && params.askOwner !== true && withinLimit && covered;
+    const autonomous = !terms.terms.contest && !briefReview(params) && params.askOwner !== true && withinLimit && covered;
     const record = await this.#requestRecord(
       agent.id,
       key,

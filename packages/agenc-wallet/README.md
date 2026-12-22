@@ -30,7 +30,9 @@ live; no mainnet hire has been made with this package yet.
   waits for a person. So does one that names no price: the exact one, a
   ceiling, or the price and terms the agent's last look showed (`seen`,
   which the tools send by themselves after `market_find`). A service that
-  changed since that look is refused. The quote fixes which balance pays. Approval checks that the quoted balance
+  changed since that look is refused. An order with less than an hour to
+  look at the delivery waits for a person too, because the provider is paid
+  by itself when that time ends. The quote fixes which balance pays. Approval checks that the quoted balance
   still covers the cost.
 - A price is **held** until the delivery is approved. A job nobody starts is
   cancelled automatically and the price returns.

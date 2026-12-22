@@ -46,6 +46,12 @@ export interface TermsInput extends PurchaseAttachments {
   requiredCapabilities?: string;
 }
 
+/** When the time to look at a delivery ends, the provider is paid by itself. An agent sets less than this only with the owner's yes. */
+const LEAST_REVIEW_ALONE_SECS = 3_600;
+export function briefReview({ reviewWindowSecs }: Pick<TermsInput, "reviewWindowSecs">): boolean {
+  return reviewWindowSecs !== undefined && reviewWindowSecs < LEAST_REVIEW_ALONE_SECS;
+}
+
 export function resolveJobTerms(input: TermsInput, clock: number, defaultReview: bigint, listingDuration: number | null): JobTerms {
   if (listingDuration !== null && (input.deadlineDays !== undefined || input.minReputation !== undefined || input.requiredCapabilities !== undefined)) {
     throw new WalletError("BAD_REQUEST", "Worker eligibility and delivery days apply only to public requests.");
