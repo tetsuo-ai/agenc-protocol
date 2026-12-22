@@ -13,6 +13,7 @@ import {
   getDisputeBondEncoder,
   findProtocolConfigPda,
   findTaskSubmissionPda,
+  findTaskValidationConfigPda,
   getProtocolConfigEncoder,
   getTaskClaimEncoder,
   getTaskEncoder,
@@ -278,6 +279,30 @@ describe("releasing a given-up job's claim", () => {
     expect(await releaseOwnClaims(w.ctx, agent)).toEqual([{ task: TASK, how: "closed" }]);
     expect(send).not.toHaveBeenCalled();
     expect(loadState(w.stateDir).failedJobs[0]?.claimReleased).toBe(true);
+  });
+
+  it.each([["money sent to it afterwards", new Uint8Array()], ["the bytes of a closed account", new Uint8Array(203).fill(7).fill(255, 0, 8)]])(
+    "counts a closed claim as released when its address holds %s", async (_what, left) => {
+      const send = vi.fn();
+      const w = await setup({ send });
+      givenUp(w.stateDir);
+      w.accounts.set(TASK, taskData(TaskStatus.Cancelled));
+      w.accounts.set(w.claim, left);
+      expect(await releaseOwnClaims(w.ctx, agent)).toEqual([{ task: TASK, how: "closed" }]);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+  it("gives a claim back although somebody sent money to the address of its delivery and of its review terms", async () => {
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    const w = await setup({ send });
+    givenUp(w.stateDir);
+    w.accounts.set(TASK, taskData(TaskStatus.InProgress));
+    w.accounts.set(w.claim, claimData(BigInt(NOW + 3_600), BigInt(NOW - 600)));
+    w.accounts.set(w.submission, new Uint8Array());
+    w.accounts.set((await findTaskValidationConfigPda({ task: TASK }))[0], new Uint8Array());
+    expect(await releaseOwnClaims(w.ctx, agent)).toEqual([{ task: TASK, how: "released" }]);
+    // This task has no review terms: the optional account is left out.
+    expect(send.mock.calls[0]![0][0]!.accounts?.[4]?.address).toBe(AGENC_COORDINATION_PROGRAM_ADDRESS);
   });
 
   it("sends a refused release again only after a wait", async () => {

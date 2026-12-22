@@ -71,7 +71,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
-import type { AccountInfoReader } from "./account-reader.js";
+import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration } from "./own-registration.js";
 import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
 import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } from "./config.js";
@@ -802,7 +802,7 @@ export async function ensureRegistered(
     saveState(ctx.stateDir, state);
   }
   const [agentPda] = await findAgentPda({ agentId });
-  const existing = await ctx.readAccount(agentPda);
+  const existing = recordBytes(await ctx.readAccount(agentPda));
   if (existing !== null) {
     const registration = getAgentRegistrationDecoder().decode(existing);
     if (registration.authority !== ctx.signer.address) {
@@ -1175,7 +1175,7 @@ export async function readClaim(
   task: Address,
 ): Promise<TaskClaim | null> {
   const [claimPda] = await findClaimPda({ task, bidder: agent.agentPda });
-  const data = await ctx.readAccount(claimPda);
+  const data = recordBytes(await ctx.readAccount(claimPda));
   if (data === null) return null;
   const claim = getTaskClaimDecoder().decode(data);
   if (claim.task !== task || claim.worker !== agent.agentPda) {
@@ -1199,7 +1199,7 @@ async function readSubmission(
 ): Promise<OnChainSubmission | null> {
   const [claimPda] = await findClaimPda({ task, bidder: agent.agentPda });
   const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
-  const data = await ctx.readAccount(submissionPda);
+  const data = recordBytes(await ctx.readAccount(submissionPda));
   if (data === null) return null;
   const account = getTaskSubmissionDecoder().decode(data);
   if (
@@ -4743,7 +4743,7 @@ export async function workerStatus(
   let registered = false;
   if (state.agentIdHex !== null) {
     [agentPda] = await findAgentPda({ agentId: hexToBytes(state.agentIdHex) });
-    registered = (await ctx.readAccount(agentPda)) !== null;
+    registered = recordBytes(await ctx.readAccount(agentPda)) !== null;
   }
   let balanceLamports: bigint | null = null;
   if (options.getBalance !== undefined) {

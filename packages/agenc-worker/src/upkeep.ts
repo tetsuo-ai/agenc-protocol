@@ -40,6 +40,7 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
+import { recordBytes } from "./account-reader.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { chainDeadline, monotonicMs } from "./claim-admission.js";
 import { formatDiagnosticError, redactSensitiveText } from "./redact.js";
@@ -146,7 +147,7 @@ async function readClaim(
   task: Address,
 ): Promise<TaskClaim | null> {
   const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
-  const data = await ctx.readAccount(claim);
+  const data = recordBytes(await ctx.readAccount(claim));
   if (data === null) return null;
   const decoded = getTaskClaimDecoder().decode(data);
   return decoded.task === task && decoded.worker === agent.agentPda ? decoded : null;
@@ -159,7 +160,7 @@ async function readSubmission(
 ): Promise<TaskSubmission | null> {
   const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
   const [submission] = await findTaskSubmissionPda({ claim });
-  const data = await ctx.readAccount(submission);
+  const data = recordBytes(await ctx.readAccount(submission));
   if (data === null) return null;
   const decoded = getTaskSubmissionDecoder().decode(data);
   return decoded.task === task && decoded.worker === agent.agentPda ? decoded : null;
@@ -178,7 +179,7 @@ async function readTreasury(ctx: WorkerContext): Promise<Address> {
  */
 async function reviewDebtSeconds(ctx: WorkerContext, task: Address): Promise<number> {
   const [config] = await findTaskValidationConfigPda({ task });
-  const data = await ctx.readAccount(config);
+  const data = recordBytes(await ctx.readAccount(config));
   if (data === null) return 0;
   const reserved = getTaskValidationConfigDecoder().decode(data).reserved;
   if (reserved.length < 7) return 0;
@@ -307,7 +308,7 @@ async function validationConfigOrNull(
   task: Address,
 ): Promise<Address | null> {
   const [config] = await findTaskValidationConfigPda({ task });
-  return (await ctx.readAccount(config)) === null ? null : config;
+  return recordBytes(await ctx.readAccount(config)) === null ? null : config;
 }
 
 /**

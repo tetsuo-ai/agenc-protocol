@@ -2765,6 +2765,22 @@ describe("settlement evidence coherence", () => {
     });
   });
 
+  it.each([["money sent to them afterwards", new Uint8Array()], ["the bytes of closed accounts", new Uint8Array(203).fill(7).fill(255, 0, 8)]])(
+    "books a paid job whose closed claim and submission addresses hold %s", async (_what, left) => {
+      const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-settlement-closed-"));
+      pendingState(stateDir, "2000-01-01T00:00:00.000Z");
+      const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+      const [submission] = await findTaskSubmissionPda({ claim });
+      for (const task of [taskMarkerData(TaskStatus.Completed), taskData(TaskStatus.Completed)]) {
+        pendingState(stateDir, "2000-01-01T00:00:00.000Z");
+        const ctx = context(stateDir, new Map<Address, Uint8Array>([
+          [TASK, task], [claim, left], [submission, left], [WORKER, agentRegistrationData(150n)],
+        ]), {}, []);
+        expect(await checkSettlements(ctx, agent)).toMatchObject([{ outcome: "accepted" }]);
+        expect(loadState(stateDir).submissions[0]?.settled).toBe(true);
+      }
+    });
+
   it("does not call a transient Open task rejected while its canonical submission is Submitted", async () => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-settlement-open-"),

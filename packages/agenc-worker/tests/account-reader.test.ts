@@ -1,6 +1,6 @@
 import { address, type Address } from "@solana/kit";
 import { describe, expect, it, vi } from "vitest";
-import { createSolanaAccountReaders } from "../src/account-reader.js";
+import { createSolanaAccountReaders, recordBytes } from "../src/account-reader.js";
 
 const ACCOUNT = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const SYSTEM_PROGRAM = address("11111111111111111111111111111111");
@@ -144,5 +144,17 @@ describe("Solana CLI account-reader adapter", () => {
     await expect(readers.readAccountInfo(ACCOUNT)).rejects.toThrow(
       /RPC account (?:info|data) is (?:malformed|not canonical base64)/,
     );
+  });
+});
+
+describe("a record at one of the program's addresses", () => {
+  it("is none where nobody wrote, where only money lies and where a closed one was kept from going away", () => {
+    expect(recordBytes(null)).toBeNull();
+    expect(recordBytes(new Uint8Array())).toBeNull();
+    expect(recordBytes(new Uint8Array(203).fill(7).fill(255, 0, 8))).toBeNull();
+  });
+  it("is every other content, so an unexpected one is still an error for its reader", () => {
+    for (const bytes of [Uint8Array.of(1), new Uint8Array(203), new Uint8Array(203).fill(255, 0, 7), new Uint8Array(7).fill(255)])
+      expect(recordBytes(bytes)).toBe(bytes);
   });
 });
