@@ -92,6 +92,9 @@ it("gives the wallet to one of two first starts at the same moment", async () =>
     import { acquireDirectoryLock } from "./src/store.ts";
     process.stdin.once("data", async from => {
       const won = [];
+      // Every round has its own directory. Keep each lock until both
+      // processes have reported. A delayed second start cannot win in series.
+      const held = [];
       for (const [round, dir] of process.argv.slice(1).entries()) {
         const at = Number(from) + round * 150;
         await new Promise(done => setTimeout(done, at - Date.now() - 20));
@@ -99,19 +102,27 @@ it("gives the wallet to one of two first starts at the same moment", async () =>
         let release;
         try { release = acquireDirectoryLock(dir, "service-lock.sqlite"); } catch { /* the other one won */ }
         won.push(release ? 1 : 0);
-        if (release) setTimeout(release, 100);
+        if (release) held.push(release);
       }
       process.stdout.write(JSON.stringify(won));
-      process.stdin.destroy();
+      process.stdin.once("end", () => { for (const release of held) release(); });
+      process.stdin.resume();
     });
     process.stdout.write("ready");
   `, ...dirs], { stdio: ["pipe", "pipe", "inherit"] }));
-  const said = starts.map(start => once(start.stdout, "data"));
-  await Promise.all(said);
-  const results = starts.map(start => once(start.stdout, "data"));
-  const from = String(Date.now() + 100);
-  for (const start of starts) start.stdin.write(from);
-  const [first, second] = (await Promise.all(results)).map(([won]) => JSON.parse(String(won)) as number[]);
+  const exits = starts.map(start => once(start, "exit"));
+  const [first, second] = await (async () => {
+    try {
+      await Promise.all(starts.map(start => once(start.stdout, "data")));
+      const results = starts.map(start => once(start.stdout, "data"));
+      const from = String(Date.now() + 100);
+      for (const start of starts) start.stdin.write(from);
+      return (await Promise.all(results)).map(([won]) => JSON.parse(String(won)) as number[]);
+    } finally {
+      for (const start of starts) start.stdin.end();
+      await Promise.all(exits);
+    }
+  })();
   const winners = first!.map((won, round) => won + second![round]!);
   expect(Math.max(...winners)).toBe(1);
   // Without the wait both give up in most rounds. One slow round of a busy computer may still end that way.

@@ -6,7 +6,9 @@ import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Address } from "@solana/kit";
+import { findTaskJobSpecPda } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
+import { restoreBackup } from "../src/backup.js";
 import type { Chain } from "../src/chain.js";
 import type { WalletClient } from "../src/client/socket-client.js";
 import { parseUsdc, USDC_MINT } from "../src/client/format.js";
@@ -15,6 +17,7 @@ import { restoreForOwner } from "../src/owner-restore.js";
 import type { WalletState } from "../src/store.js";
 import { CENT, eventually, ownerShown, SOL } from "./harness.js";
 import { GuardedWorld, NEEDS_OWNER, OTHER_SECRET, outsideWorker, SECRET, Traffic } from "./guarded-world.js";
+import { limitsFor } from "./standing-world.js";
 
 const programPath = process.env.AGENC_USDC_PROGRAM;
 const CODE = "K7QF-2M9X-0ABC-DEFG-HJKM-NPQR-STVW";
@@ -52,7 +55,7 @@ async function backedUp(usdc = false) {
     /** The new computer starts the service again. */
     return () => it.restart({ dataDir, unlockSecret, ...overrides });
   };
-  return { it, agent, bot, traffic, order, lost };
+  return { it, agent, bot, traffic, order, lost, file };
 }
 const post = (agentId: string, more = {}) => (bot: WalletClient) => bot.call("market.post", { agentId, request: POEM, reward: { usdCents: 30 }, ...more });
 const jobs = async () => (await guarded!.owner.call("jobs.list", {})).jobs;
@@ -189,6 +192,57 @@ describe("an order from after the backup", () => {
     expect((await it.owner.call("jobs.refund", { jobId: row.id })).job.status).toBe("refunded");
   }, 60_000);
 
+  it("is found too when it reaches the marketplace only after the first look", async () => {
+    const { it, agent, order, lost } = await backedUp();
+    const placed = await order(post(agent.id));
+    // The old computer sent it in its last second. The marketplace shows it a minute later.
+    let there = false;
+    const { gpa } = it.world.sandbox.chain;
+    await lost({ chain: Object.create(asLocalnet(it.world.sandbox.chain), { gpa: { value: { getProgramAccounts: async (query: never) =>
+      there ? (gpa as { getProgramAccounts(q: never): Promise<unknown> }).getProgramAccounts(query) : [] } } }) as Chain });
+    for (const minutes of [0, 1]) await later(minutes);
+    expect((await overview()).restoredOrders).toEqual({ state: "looking", found: 0 });
+    there = true;
+    await later(3);
+    expect((await found())[0]).toMatchObject({ task: placed.task });
+    await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
+  }, 60_000);
+
+  it("is found too when the passphrase is set only after the restore", async () => {
+    const { it, agent, order, file } = await backedUp();
+    const placed = await order(post(agent.id));
+    await it.stop();
+    const [dataDir, unlockSecret] = [mkdtempSync(path.join(tmpdir(), "guard-found-new-")), randomBytes(32)];
+    await restoreBackup({ dataDir, unlockSecret, text: readFileSync(file, "utf8"), password: CODE, network: "localnet", now: it.world.clock.now });
+    await it.restart({ dataDir, unlockSecret });
+    await it.owner.call("owner.enroll", { secret: OTHER_SECRET });
+    expect((await found())[0]).toMatchObject({ task: placed.task, title: placed.title });
+  }, 60_000);
+
+  it("is never shown with the words of another order", async () => {
+    const { it, agent, order, lost } = await backedUp();
+    const [mine, other] = [await order(post(agent.id)), await order(post(agent.id, { request: "Write a short poem about the hills." }))];
+    const [wrong, right] = await Promise.all([mine, other].map(async ({ task }) => (await findTaskJobSpecPda({ task: task as Address }))[0]));
+    const { readAccount } = it.world.sandbox.chain;
+    await lost({ chain: Object.create(asLocalnet(it.world.sandbox.chain), { readAccount: { value: (key: Address) => readAccount(key === wrong ? right! : key) } }) as Chain });
+    const rows = await eventually(async () => { await it.wallet.tick(); const all = await jobs(); return all.length === 2 && all.some((row) => row.foundAfterRestore?.textKnown) ? all : null; });
+    expect(rows.find(({ task }) => task === other.task)).toMatchObject({ request: "Write a short poem about the hills.", foundAfterRestore: { textKnown: true } });
+    expect(rows.find(({ task }) => task === mine.task)).toMatchObject({ request: "", foundAfterRestore: { textKnown: false } });
+  }, 60_000);
+
+  it("is no contest: those have records and rules of their own", async () => {
+    const { it, agent, order, lost } = await backedUp();
+    const deadline = await it.world.sandbox.chain.clusterTime() + 900;
+    const contest = await order(() => it.wallet.post({ agentId: agent.id, request: "Enter a poem about rain.", acceptance: ["Use three lines."], reward: { lamports: "90000001" }, contestEntries: 3, reviewWindowSecs: 60, deadline }) as never);
+    const plain = await order(post(agent.id));
+    expect(contest.task).not.toBeNull();
+    await lost();
+    expect((await found())[0]).toMatchObject({ task: plain.task });
+    await later(4);
+    await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
+    expect(await jobs()).toHaveLength(1);
+  }, 60_000);
+
   it("leaves no trace in a wallet that has no such order, and none in one that was never restored", async () => {
     const { it, lost } = await backedUp();
     expect((await overview()).restoredOrders).toBeUndefined();
@@ -265,7 +319,10 @@ describe("an order found after a restore is handled like any other", () => {
     if (what === "paid") {
       const pay = { jobId: row!.id, quoteId: quote.id, shown: await ownerShown(it.wallet, row!.id, quote) };
       await expect(it.owner.call("jobs.approve", pay)).rejects.toMatchObject(NEEDS_OWNER);
-      await expect(bot.call("jobs.approve", { jobId: row!.id, quoteId: quote.id })).rejects.toThrow();
+      // New limits let the bot pay for its orders alone. This one was not made under them.
+      await run("limits.set", { agentId: agent.id, limits: await limitsFor(it.world) });
+      await expect(bot.call("jobs.approve", { jobId: row!.id, quoteId: quote.id }))
+        .rejects.toMatchObject({ code: "APPROVAL_REQUIRED", message: "This order was not made under these limits, so the owner pays for it." });
       expect((await run("jobs.approve", pay) as { job: { status: string } }).job.status).toBe("paid");
       expect(await it.world.balance(worker.address) - before).toBeGreaterThan(20n * CENT);
       // Its deposits come back later, and nothing is paid twice, also by a new start.

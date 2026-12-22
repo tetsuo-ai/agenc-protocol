@@ -227,6 +227,18 @@ describe("a folder that comes back some minutes older, without a restore", () =>
     expect(JSON.parse(readFileSync(path.join(dir, "state.json"), "utf8")).agents[id].signed.since).toBe(since);
   }, 60_000);
 
+  it("finds the order the folder does not know, and pays it only with the owner's yes", async () => {
+    const { world, wallet, id } = await older((before, id) => order(before, id, "post", "SOL"));
+    const known = (await wallet.listJobs({ role: "buying" }, true)).map(job => job.id);
+    await wallet.tick();
+    const found = await eventually(async () => { world.clock.now += 60_000; await wallet.tick(); const jobs = await wallet.listJobs({ role: "buying" }, true); return jobs.length === 2 && jobs.find(job => !known.includes(job.id)); });
+    expect(found).toMatchObject({ status: "waiting", agentId: id });
+    await wallet.setLimits(id, await limitsFor(world));
+    // It is none of the orders of any limits.
+    expect(await record(wallet, id)).toMatchObject({ orders: 3, spendCents: 1000 });
+    await expect(wallet.approveJob(found.id, undefined, false, id, "any")).rejects.toMatchObject({ code: "APPROVAL_REQUIRED", message: expect.stringMatching(/not made under these limits/) });
+  }, 60_000);
+
   it("goes on when nothing of its own is missing: only the owner's money came in meanwhile", async () => {
     const { world, wallet, id, dir } = await older((before, id) => before.fundAgent(id, { usdCents: 100 }));
     await wallet.tick();

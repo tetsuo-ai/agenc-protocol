@@ -663,6 +663,9 @@ function busy(): WalletError {
   return new WalletError("BUSY", "The wallet is already open in another program on this computer.");
 }
 
+/** Every lock that is held. Node closes a database that nothing refers to any more, and its lock would be gone with it. */
+const heldLocks = new Set<DatabaseSync>();
+
 /** Keep SQLite's OS file lock until close. Never unlink the database inode. */
 export function acquireDirectoryLock(directory: string, name: string): () => void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -678,7 +681,11 @@ export function acquireDirectoryLock(directory: string, name: string): () => voi
     if ((error as { errcode?: number }).errcode === 5) throw busy();
     throw error;
   }
-  return () => db.close();
+  heldLocks.add(db);
+  return () => {
+    heldLocks.delete(db);
+    db.close();
+  };
 }
 
 function processIsAlive(pid: number): boolean {

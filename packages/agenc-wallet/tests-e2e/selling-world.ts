@@ -26,7 +26,8 @@ export async function stopSelling(): Promise<void> { for (const one of running.s
 
 const STATE = Array.from(getSetServiceListingStateDiscriminatorBytes());
 
-export async function sellingWorld({ work = { kinds: ["service"] }, offer: input = service("Tea Lines") }: { work?: Partial<WorkLimits> | "none" | "off"; offer?: SellerOfferInput } = {}) {
+export async function sellingWorld({ work = { kinds: ["service"] }, offer: input = service("Tea Lines"), asked = async () => {} }:
+  { work?: Partial<WorkLimits> | "none" | "off"; offer?: SellerOfferInput; /** Goes on while the host's program is asked. */ asked?: () => Promise<void> } = {}) {
   /** How often a service was put on or taken off offer. */
   let changes = 0;
   /** What the host's program says before a job is taken: whether a bot waits (Desktop, bot/work/hand.ts). */
@@ -38,7 +39,7 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
       if ("instructions" in message && message.instructions.some(ix => STATE.every((byte, i) => ix.data?.[i] === byte))) changes++;
       return receipt;
     } }),
-    earn: { attended: true, checkExecutionReady: async () => { if (!waits) throw new Error("No bot waits."); }, chosenRoomEnabled: () => true, pollIntervalMs: 100, executor: {
+    earn: { attended: true, checkExecutionReady: async ({ signal }) => { await asked(); signal?.throwIfAborted(); if (!waits) throw new Error("No bot waits."); }, chosenRoomEnabled: () => true, pollIntervalMs: 100, executor: {
       argv: [process.execPath, "-e", "process.exit(3)", "{prompt}"], mode: "sandboxed", isolatedJobRoom: true, jobRoom: true, byHand: true, envAllowlist: [], timeoutMs: 20_000 } } });
   running.push(world);
   await world.openUsdc();

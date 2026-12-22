@@ -39,6 +39,31 @@ live; no mainnet hire has been made with this package yet.
   The wallet verifies the target, deposit, compute limit and priority fee before adding
   the payer's signature. A hosted moderator must include the requested budget.
 
+## Standing limits
+
+An owner can say yes in advance. `limits.set` names what one agent may do alone, and until when. For that agent they decide in
+place of its daily amount.
+
+- **Work**: which kinds of jobs (`text`, `files`, `pull_request`, `contest`, and `service` for an order of its own service), how
+  many, the most deposit per job and in total, and the least a job of others must pay.
+- **Buying**: how many orders, the most per order and in total, and whether the agent may pay for what it ordered under these
+  limits after it read the delivery.
+- The most **network cost** of all steps together, and an **end** at most 31 days ahead. The end goes by the chain's clock.
+
+The wallet weighs each step on what it read itself: the verified job text, its own quote, the chain's clock and a fresh dollar
+price. It does so right before it signs and once more after. A step is counted at the highest price it was checked at, in the
+same write that reserves it, so a stop at any moment neither forgets nor doubles one. A deposit or a price that comes back in
+full is free again. A deposit that is lost stays counted.
+
+Outside the limits nothing is signed. `work.apply` answers `APPROVAL_REQUIRED`, a purchase answers with its quote, and
+`outsideLimits` says in one sentence why. The owner can still say yes to exactly that quote.
+
+When limits end or are switched off (`limits.off`), nothing new is taken, ordered or paid alone. What is under way is finished: a
+job in hand is delivered or given back without limits. New limits start all counts at zero. A backup does not carry them.
+
+For an agent with limits the worker takes nothing by itself. The agent picks from `work.list`, asks for a quote (`work.quote`) and
+applies it (`work.apply`), also for orders of its own services. Those stand first in the list and name their `listing`.
+
 ## What a job costs
 
 Measured against the program in the sandbox, and the same accounts exist on
@@ -467,6 +492,13 @@ business. A host whose executor cannot yet keep a job away from the person's
 files sets `earn.ownJobsOnly` in the start-up line: the agent then takes jobs
 only from this wallet's own addresses, and nothing a stranger wrote is run.
 `overview.earning` says which applies: `off`, `own-jobs` or `open`.
+
+### Work done by hand
+
+With `earn.executor.byHand` in the start-up line the host's own bot does the work. No program is started for a job, no model money
+is set aside, and nothing is taken by itself: the bot picks jobs and orders from `work.list`, and hands in with `work.write` (a
+text and up to eight files), `work.quote` and `work.apply`. A job in hand stays there over a stop, and a stop does not wait for
+it. How long it may take is written on the chain (`deadline`, `expiresAt`).
 
 ## Offering a service
 

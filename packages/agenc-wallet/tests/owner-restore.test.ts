@@ -206,6 +206,12 @@ describe("a backup put back behind the owner's lock", () => {
   });
 });
 
+it("a wallet that gets its passphrase works for nobody before its owner says so again", () => {
+  const state = { agents: { a1: { id: "a1", earn: { enabled: true }, policy: { askAboveCents: 500, refill: { enabled: true, topUpToCents: 500, perDayCents: 500 } } } }, jobs: {} } as unknown as WalletState;
+  withoutPermissions(state);
+  expect(state.agents.a1).toMatchObject({ earn: { enabled: false }, policy: { askAboveCents: 0, refill: { enabled: false, perDayCents: 0 } } });
+});
+
 describe("a restore in AgenC Desktop, over a wallet that is there", () => {
   const over = (dataDir: string, text: string, password: string) =>
     restoreBackup({ dataDir, unlockSecret: randomBytes(32), text, password, network: "mainnet", now: clock += 1000 });

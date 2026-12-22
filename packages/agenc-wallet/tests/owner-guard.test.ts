@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ownerGuarded, OwnerGuard, OWNER_RULES, ownerRoutes, takeSecret } from "../src/owner-guard.js";
-import { KeyVault } from "../src/vault.js";
+import type { Chain } from "../src/chain.js";
+import { reservationSigner } from "../src/child-reservations.js";
+import { newOwnerSeal, ownerKey } from "../src/owner-seal.js";
+import { KeyVault, seal } from "../src/vault.js";
 
 /** Stops the process at the n-th step that reaches the disk: from there on nothing is written any more. */
 const disk = vi.hoisted(() => ({ steps: 0, stopAt: Infinity }));
@@ -103,6 +106,19 @@ describe("the list of owner methods", () => {
       expect([method, await free(method)]).toEqual([method, false]);
   });
 
+  it("lets the exchange of an order be read, and nothing of it be sent", async () => {
+    for (const action of ["status", "history", "grantPreview"]) expect([action, await free("jobs.exchange", { request: { action } })]).toEqual([action, true]);
+    for (const request of [{ action: "grant" }, { action: "collect" }, {}, undefined]) expect([request, await free("jobs.exchange", { request })]).toEqual([request, false]);
+  });
+
+  it("answers no agent's connection with the lock's own methods, whatever the server lets through", async () => {
+    const routes = ownerRoutes(guard, async () => "ran");
+    const secret = first().toString("base64");
+    for (const [method, route] of Object.entries(routes))
+      await expect((route as (params: object, caller: object) => Promise<unknown>)({ secret, next: secret, method: "overview", params: {} }, { role: "agent" }), method)
+        .rejects.toMatchObject({ code: "NOT_ALLOWED", message: "Only the person who owns this wallet can do that." });
+  });
+
   it("only reads before a passphrase is set, for the owner and for an agent", async () => {
     const fresh = mkdtempSync(path.join(tmpdir(), "agenc-wallet-owner-new-"));
     const vault = vaultIn(fresh);
@@ -170,6 +186,33 @@ describe("the seal", () => {
     }
     expect(vault.address("main")).toBe(main);
     expect((await vault.signer("agent:one")).address).toBe(vault.address("agent:one"));
+  });
+
+  it("is set once: a second one is refused before anything is taken away", async () => {
+    const vault = vaultIn();
+    await vault.create("main");
+    let taken = 0;
+    const guard = new OwnerGuard({ vault, dataDir: folder, now: () => now, beforeEnroll: () => { taken += 1; } });
+    await guard.enroll(first());
+    await expect(guard.enroll(second())).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    expect(taken).toBe(1);
+  });
+
+  it("changed twice at the same time, opens with the one that was confirmed", async () => {
+    const { guard } = await enrolled();
+    const third = Buffer.alloc(32, 11);
+    const answers = await Promise.allSettled([guard.change(first(), second()), guard.change(first(), third)]);
+    expect(answers.map(({ status }) => status)).toEqual(["fulfilled", "rejected"]);
+    const again = guardOf(vaultIn());
+    expect(await again.check(second())).toEqual({ ok: true });
+    await expect(again.check(third)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  });
+
+  it("takes a file whose check says something else for no passphrase at all", async () => {
+    const { key, sealed } = await newOwnerSeal(first());
+    const check = seal(key, Buffer.from("something else"), "agenc-wallet:owner-check");
+    await expect(ownerKey({ ...sealed, check }, first())).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "That is not this wallet's passphrase." });
+    expect((await ownerKey(sealed, first())).equals(key)).toBe(true);
   });
 
   it("does not open without the lock, and says so in a plain sentence", async () => {
@@ -278,6 +321,17 @@ describe("wrong passphrases", () => {
     expect(await refuse(guard, first())).toBe("right");
   });
 
+  it("do not count a fault that says nothing about the passphrase", async () => {
+    const { vault, guard } = await enrolled();
+    for (let tries = 0; tries < 8; tries += 1) {
+      vi.spyOn(vault, "openForOwner").mockRejectedValueOnce(new Error("the memory is full"));
+      await expect(guard.check(first())).rejects.toThrow("the memory is full");
+    }
+    expect(guard.state().waitUntil).toBeNull();
+    expect(guardOf(vaultIn()).state().waitUntil).toBeNull();
+    expect(await guard.check(first())).toEqual({ ok: true });
+  });
+
   it("do not count a request that is no passphrase at all", async () => {
     const { guard } = await enrolled();
     const routes = ownerRoutes(guard, async () => undefined);
@@ -374,6 +428,26 @@ describe("one step", () => {
       expect((await vault.signer("main")).address).toBe(main);
     });
   });
+});
+
+it("a step that is over leaves zeros where its key was", async () => {
+  const { vault } = await enrolled();
+  const opening = await vault.openForOwner(first());
+  const key = opening.key();
+  expect(key.some((byte) => byte !== 0)).toBe(true);
+  opening.close();
+  expect(key.every((byte) => byte === 0)).toBe(true);
+});
+
+it("a signer wrapped for reserved money hands the key out only while the step runs", async () => {
+  const { vault, main } = await enrolled();
+  const opening = await vault.openForOwner(first());
+  const wrapped = reservationSigner(await opening.signer("main"), {} as Chain, () => 0n);
+  expect(wrapped.address).toBe(main);
+  expect(wrapped.keyPair.privateKey.type).toBe("private");
+  opening.close();
+  expect(() => wrapped.keyPair).toThrow(/that step is over/);
+  await expect((async () => wrapped.signMessages([]))()).rejects.toThrow(/that step is over/);
 });
 
 describe("the secret", () => {

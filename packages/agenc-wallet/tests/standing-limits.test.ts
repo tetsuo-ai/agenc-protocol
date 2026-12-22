@@ -594,7 +594,7 @@ describe("records that came back older than the chain", () => {
       accountChange: async (_account: string, signature: string) => { looked.push(signature); return unread.includes(signature) ? null : rows.find(row => row.signature === signature) ?? null; } } as never as Parameters<typeof missedStep>[2] & { looked: string[] };
   };
   const agent = () => ({ signed: { since: NOW, last: [] as string[] } });
-  const look = (owner: ReturnType<typeof agent>, facts: ReturnType<typeof chain>) => missedStep(owner.signed, "agent" as never, facts);
+  const look = (owner: ReturnType<typeof agent>, facts: ReturnType<typeof chain>) => missedStep(() => owner.signed, "agent" as never, facts);
   it("are noticed by one transaction of its own they do not know", async () => {
     const owner = agent();
     for (const signature of ["a", "b", "b"]) rememberSigned(owner, signature);
@@ -614,7 +614,7 @@ describe("records that came back older than the chain", () => {
   });
   it("are not decided about while a receipt cannot be read, and are taken as they are where the chain has no history", async () => {
     await expect(look(agent(), chain([own("x")], ["x"]))).rejects.toMatchObject({ code: "NETWORK" });
-    expect(await missedStep(agent().signed, "agent" as never, {})).toBe(false);
+    expect(await missedStep(() => agent().signed, "agent" as never, {})).toBe(false);
   });
   it("remember the newest 64, which is more than are compared", () => {
     const owner = agent();
