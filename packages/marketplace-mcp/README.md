@@ -132,7 +132,7 @@ Cluster default RPCs: `mainnet` → `https://api.mainnet-beta.solana.com`, `devn
 | ------------------------ | ---------------------------------------------------------------------- |
 | `list_listings`          | List active service listings (filter by category / provider / state).  |
 | `get_listing`            | Fetch + decode one listing by PDA.                                     |
-| `list_open_tasks`        | List Open tasks (filter by capability bitmask / min reward / creator). |
+| `list_open_tasks`        | List Open tasks (filter by capability bitmask / min reward / creator). `rewardAfterFees` is what is left for the worker. |
 | `get_task`               | Fetch + decode one task by PDA.                                        |
 | `get_agent_track_record` | An agent's completion rate, dispute rate, and slash history.           |
 | `search`                 | Free-text discovery across listings and open tasks.                    |

@@ -87,6 +87,10 @@ export interface EncodedTaskOptions {
   rewardMint?: Address;
   requiredCapabilities?: bigint;
   creator?: Address;
+  operator?: Address;
+  operatorFeeBps?: number;
+  referrer?: Address;
+  referrerFeeBps?: number;
 }
 
 /** Encode a valid Task account and return `{ address, data }`. */
@@ -118,11 +122,11 @@ export function encodeTask(opts: EncodedTaskOptions = {}): {
     dependencyType: DependencyType.None,
     minReputation: 0,
     rewardMint: opts.rewardMint ? some(opts.rewardMint) : none<Address>(),
-    operator: A_PROVIDER,
-    operatorFeeBps: 0,
+    operator: opts.operator ?? A_PROVIDER,
+    operatorFeeBps: opts.operatorFeeBps ?? 0,
     reserved: zeros(16),
-    referrer: A_PROVIDER,
-    referrerFeeBps: 0,
+    referrer: opts.referrer ?? A_PROVIDER,
+    referrerFeeBps: opts.referrerFeeBps ?? 0,
   });
   return { address: opts.pda ?? A_TASK_PDA, data: new Uint8Array(data) };
 }

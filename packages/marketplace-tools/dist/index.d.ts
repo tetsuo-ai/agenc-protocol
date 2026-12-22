@@ -200,6 +200,20 @@ interface TaskView {
     /** Reward amount in lamports (or token base units) as a decimal string. */
     rewardAmount: string;
     reward: Money;
+    /**
+     * What comes off the reward before a worker is paid, in basis points (100 = 1%). The creator names the
+     * `referrer` and its share, a listing its `operator`. Both are null when nobody takes such a share. A worker
+     * with a high reputation pays a slightly lower marketplace fee.
+     */
+    fees: {
+        marketplaceBps: number;
+        operatorBps: number;
+        operator: string | null;
+        referrerBps: number;
+        referrer: string | null;
+    };
+    /** The reward after these fees. Compare this with what the work costs. A task for several workers splits it. */
+    rewardAfterFees: Money;
     /** SPL reward mint, or null for SOL. */
     rewardMint: string | null;
     /** Lifecycle status variant name (e.g. `"Open"`). */

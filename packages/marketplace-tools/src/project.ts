@@ -59,6 +59,20 @@ export interface TaskView {
   /** Reward amount in lamports (or token base units) as a decimal string. */
   rewardAmount: string;
   reward: Money;
+  /**
+   * What comes off the reward before a worker is paid, in basis points (100 = 1%). The creator names the
+   * `referrer` and its share, a listing its `operator`. Both are null when nobody takes such a share. A worker
+   * with a high reputation pays a slightly lower marketplace fee.
+   */
+  fees: {
+    marketplaceBps: number;
+    operatorBps: number;
+    operator: string | null;
+    referrerBps: number;
+    referrer: string | null;
+  };
+  /** The reward after these fees. Compare this with what the work costs. A task for several workers splits it. */
+  rewardAfterFees: Money;
   /** SPL reward mint, or null for SOL. */
   rewardMint: string | null;
   /** Lifecycle status variant name (e.g. `"Open"`). */
@@ -100,6 +114,31 @@ export interface TaskView {
   jobSpecPinned: boolean | null;
 }
 
+/** The default address: the program stores it where no payee was named. */
+const NOBODY = "11111111111111111111111111111111";
+
+/** Who takes a share of the reward, as the program carves it: each share is rounded down on its own. */
+function taskFees(task: Task): { fees: TaskView["fees"]; left: bigint } {
+  const share = (payee: Address, bps: number) =>
+    payee === NOBODY || bps <= 0 ? { bps: 0, payee: null } : { bps, payee: String(payee) };
+  const operator = share(task.operator, task.operatorFeeBps);
+  const referrer = share(task.referrer, task.referrerFeeBps);
+  const off = [task.protocolFeeBps, operator.bps, referrer.bps].reduce(
+    (sum, bps) => sum + (task.rewardAmount * BigInt(bps)) / 10_000n,
+    0n,
+  );
+  return {
+    fees: {
+      marketplaceBps: task.protocolFeeBps,
+      operatorBps: operator.bps,
+      operator: operator.payee,
+      referrerBps: referrer.bps,
+      referrer: referrer.payee,
+    },
+    left: task.rewardAmount - off,
+  };
+}
+
 /**
  * Project a decoded {@link Task} into a JSON-safe {@link TaskView}.
  *
@@ -113,13 +152,17 @@ export function projectTask(
   jobSpecPinned: boolean | null = null,
   decimals?: number,
 ): TaskView {
+  const mint = task.rewardMint.__option === "Some" ? task.rewardMint.value : "SOL";
+  const { fees, left } = taskFees(task);
   return {
     pda: String(pda),
     taskId: toHex(task.taskId),
     creator: String(task.creator),
     requiredCapabilities: n(task.requiredCapabilities),
     rewardAmount: n(task.rewardAmount),
-    reward: money(task.rewardAmount, task.rewardMint.__option === "Some" ? task.rewardMint.value : "SOL", decimals),
+    reward: money(task.rewardAmount, mint, decimals),
+    fees,
+    rewardAfterFees: money(left, mint, decimals),
     rewardMint:
       task.rewardMint.__option === "Some"
         ? String(task.rewardMint.value)
