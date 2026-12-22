@@ -9,6 +9,8 @@ const SETTLEMENT_INSTRUCTIONS = Object.freeze([
   { name: "auto_accept_task_result", discriminator: [217, 200, 76, 0, 144, 80, 23, 241], taskIndex: 0 },
   { name: "complete_task", discriminator: [109, 167, 192, 41, 129, 108, 220, 196], taskIndex: 0 },
   { name: "resolve_dispute", discriminator: [231, 6, 202, 6, 96, 103, 12, 230], taskIndex: 1 },
+  // The reviewers' ruling on a turn-down. The byte after its name says whether the worker is paid.
+  { name: "resolve_reject_frozen", discriminator: [64, 51, 69, 144, 38, 227, 148, 59, 1], taskIndex: 0 },
 ]);
 
 type SignatureRecord = {

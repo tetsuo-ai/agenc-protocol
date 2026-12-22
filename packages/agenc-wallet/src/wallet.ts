@@ -10350,7 +10350,7 @@ export class AgencWallet {
   async #checkRecords(agentId: string): Promise<void> {
     if (!this.ownerGuard || this.#recordsChecked.has(agentId)) return;
     const { signed, address } = this.#agentRecord(agentId);
-    const behind = signed !== undefined && await missedStep(signed, address as Address, this.#chain);
+    const behind = signed !== undefined && await missedStep(() => this.#agentRecord(agentId).signed!, address as Address, this.#chain);
     const since = signed && !behind ? signed.since : (await this.#readTrackingClock(true)).seconds * 1000;
     this.#recordsChecked.add(agentId);
     if (signed && !behind) return;
@@ -10575,6 +10575,7 @@ export class AgencWallet {
       throw new WalletError("NOT_ALLOWED", `${agent.name} stopped earning for good.`);
     }
     const wanted = offers.filter((offer) => offer.wanted);
+    const byHand = this.#earn.executorFor(agent.id)?.byHand === true;
     let usdcDeposits = 0n, usdcAvailable = 0n, usdcAccountRent = 0n;
     let provider: Awaited<ReturnType<typeof tokenEntry>> | undefined;
     for (const offer of wanted) {
@@ -10585,7 +10586,9 @@ export class AgencWallet {
         if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC price is below the marketplace minimum.");
         usdcAvailable = terms.balance;
         const amount = price/10n > terms.deposit ? price/10n : terms.deposit;
-        usdcDeposits += BigInt(storedTerms(offer).maxOpenJobs) * amount;
+        // By hand one job is in hand at a time, whatever the services: its deposit is back before the next one goes out.
+        if (byHand) usdcDeposits = amount > usdcDeposits ? amount : usdcDeposits;
+        else usdcDeposits += BigInt(storedTerms(offer).maxOpenJobs) * amount;
         if (offer.id === quotedOfferId) offer.depositUnits = String(amount);
       } else this.#checkOfferPrice(BigInt(offer.priceLamports));
       const terms = storedTerms(offer);
@@ -10820,6 +10823,7 @@ export class AgencWallet {
     }
     const admission = price !== null && quotedTerms ? await this.#serviceAdmission(agentId, price, quotedTerms, quotedSpec,mint) : undefined;
     const chainExpires = await this.#chain.clusterTime() + 300;
+    await this.#earn.knowRegistration(agentId, agent.address as Address);
     const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id);
     if (admission) quote.serviceAdmission = admission;
     quote.confirmAction = true;

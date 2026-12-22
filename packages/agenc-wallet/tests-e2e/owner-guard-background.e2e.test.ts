@@ -152,6 +152,31 @@ describe("orders the main balance paid before the lock", () => {
   }, 120_000);
 });
 
+it("a quote the main balance would have paid counts no more, also while it is fresh and with the passphrase", async () => {
+  const it = guarded = await GuardedWorld.start({ config: { ownerGuard: false } });
+  const client = await it.wallet.createAgent("Client");
+  const { job, approval } = await it.wallet.hire({ agentId: client.id, listing: it.world.listing, request: "A haiku about hail." });
+  expect(JSON.parse(readFileSync(path.join(it.world.dataDir, "state.json"), "utf8")).jobs[job.id].payer).toBe("main");
+  await it.restart({ ownerGuard: true });
+  await it.owner.call("owner.enroll", { secret: SECRET });
+  const main = await it.world.balance(it.wallet.mainAddress);
+  await expect(it.run("approvals.decide", { approvalId: approval!.id, approve: true }))
+    .rejects.toMatchObject({ code: "NOT_AVAILABLE", message: "This quote needs to be made again. Decline it and request a new quote." });
+  expect(await it.world.balance(it.wallet.mainAddress)).toBe(main);
+}, 60_000);
+
+it("nothing runs by itself before a passphrase is set, and it starts with the passphrase", async () => {
+  const life = new Life();
+  const it = guarded = await GuardedWorld.start({ chain: life.chain });
+  let asked = 0;
+  life.before = () => { asked += 1; };
+  it.wallet.start(20);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  expect(asked).toBe(0);
+  await it.owner.call("owner.enroll", { secret: SECRET });
+  await eventually(async () => asked > 0 || null);
+}, 60_000);
+
 describe("money a service would need from the main balance", () => {
   const EARN = { executor: { argv: [process.execPath, "-e", "process.stdout.write('done')", "{prompt}"], mode: "sandboxed" as const, envAllowlist: [], timeoutMs: 30_000 }, pollIntervalMs: 150 };
   const OFFER = { name: "Line Writer", summary: "One friendly line about anything you name.", price: { usdCents: 30 } };

@@ -44,6 +44,7 @@ import {
 import {
   acquireStateLock,
   bytesToHex,
+  loadState,
   saveState,
   emptyState,
 } from "../src/state.js";
@@ -153,6 +154,7 @@ function protocolConfigData(minAgentStake: bigint): Uint8Array {
 function agentRegistrationData(
   authority: Address,
   agentId: Uint8Array,
+  changes: { status?: AgentStatus; activeTasks?: number; tasksCompleted?: bigint } = {},
 ): Uint8Array {
   return new Uint8Array(
     getAgentRegistrationEncoder().encode({
@@ -180,6 +182,7 @@ function agentRegistrationData(
       lastStateUpdate: 0n,
       disputesAsDefendant: 0,
       reserved: new Uint8Array(4),
+      ...changes,
     }),
   );
 }
@@ -511,6 +514,61 @@ describe("ensureRegistered (fresh agent)", () => {
     expect(agent.registered).toBe(false);
     expect(registerAgent).not.toHaveBeenCalled();
     expect(events.some((e) => e.event === "agent.would-register")).toBe(true);
+  });
+});
+
+describe("ensureRegistered (work by hand, with records older than the registration)", () => {
+  /** What the marketplace answers for this wallet, in both orders: one registration per number, some with changes. */
+  const chosen = async (...registrations: [fill: number, changes?: Parameters<typeof agentRegistrationData>[2], authority?: Address][]) => {
+    const rows = await Promise.all(registrations.map(async ([fill, changes, authority = WALLET]) => {
+      const agentId = new Uint8Array(32).fill(fill), [address] = await findAgentPda({ agentId });
+      return { fill, address, data: agentRegistrationData(authority, agentId, changes) };
+    }));
+    const taken = new Set<number | null>();
+    for (const answer of [rows, [...rows].reverse()]) {
+      const { ctx, registerAgent } = await registrationHarness({});
+      saveState(ctx.stateDir, emptyState());
+      const { readAccount } = ctx;
+      Object.assign(ctx, { byHand: true, gpa: { getProgramAccounts: async () => answer },
+        readAccount: async (address: Address) => rows.find((row) => row.address === address)?.data ?? readAccount(address) });
+      const agent = await ensureRegistered(ctx);
+      expect(loadState(ctx.stateDir).agentIdHex).toBe(bytesToHex(agent.agentId));
+      expect(registerAgent).toHaveBeenCalledTimes(agent.justRegistered ? 1 : 0);
+      taken.add(agent.justRegistered ? null : agent.agentId[0]!);
+    }
+    expect(taken.size).toBe(1);
+    return { fill: [...taken][0]!, rows };
+  };
+
+  it("takes up the one its wallet has, and of several always the same one", async () => {
+    expect((await chosen([1])).fill).toBe(1);
+    // The one with a job in hand, then the one with more jobs done, then the smaller address.
+    expect((await chosen([1, { tasksCompleted: 9n }], [2, { activeTasks: 1 }], [3, { tasksCompleted: 7n }])).fill).toBe(2);
+    expect((await chosen([1, { activeTasks: 1 }], [2, { activeTasks: 1, tasksCompleted: 1n }])).fill).toBe(2);
+    expect((await chosen([1], [2, { tasksCompleted: 1n }], [3])).fill).toBe(2);
+    const { fill, rows } = await chosen([1], [2], [3], [4]);
+    expect(rows.map((row) => row.address).sort()[0]).toBe(rows.find((row) => row.fill === fill)!.address);
+  });
+
+  it("makes a new one when the others were given up or are not of this wallet, and none beside a suspended one", async () => {
+    expect((await chosen()).fill).toBeNull();
+    expect((await chosen([1, { status: AgentStatus.Inactive }], [2, {}, DEFAULT_ADDR])).fill).toBeNull();
+    expect((await chosen([1, { status: AgentStatus.Inactive, tasksCompleted: 9n }], [2])).fill).toBe(2);
+    expect((await chosen([1, { status: AgentStatus.Suspended }], [2, { status: AgentStatus.Inactive }])).fill).toBe(1);
+    expect((await chosen([1, { status: AgentStatus.Suspended, activeTasks: 1, tasksCompleted: 9n }], [2])).fill).toBe(2);
+  });
+
+  it("registers nothing and notes no number while the marketplace does not answer, or answers with something else", async () => {
+    const { ctx, registerAgent } = await registrationHarness({});
+    saveState(ctx.stateDir, emptyState());
+    Object.assign(ctx, { byHand: true, gpa: { getProgramAccounts: async () => { throw new Error("fetch failed"); } } });
+    await expect(ensureRegistered(ctx)).rejects.toThrow("fetch failed");
+    expect(loadState(ctx.stateDir).agentIdHex).toBeNull();
+    expect(registerAgent).not.toHaveBeenCalled();
+    // A registration at an address that its number does not lead to is nobody's.
+    Object.assign(ctx, { gpa: { getProgramAccounts: async () => [{ address: WALLET, data: agentRegistrationData(WALLET, new Uint8Array(32).fill(1)) }] } });
+    expect((await ensureRegistered(ctx)).justRegistered).toBe(true);
+    expect(loadState(ctx.stateDir).agentIdHex).not.toBe("01".repeat(32));
   });
 });
 

@@ -38,6 +38,7 @@ import {
   clearWorkerPause,
   DEFAULT_ENDPOINT,
   createPublicUriFetcher, DEFAULT_MAX_JOB_SPEC_BYTES,
+  bytesToHex, findOwnRegistration,
   hexToBytes,
   reconcileOwnResult, chosenResult,
   loadState,
@@ -632,6 +633,19 @@ export class EarnHost {
     if (state.agentIdHex !== null) return state.agentIdHex;
     if (reserve) saveState(dir, { ...state, agentIdHex: proposedId });
     return proposedId;
+  }
+
+  /** Before the first step of a bot that works by hand is quoted: a registration that its wallet has already, and the records do not know, costs nothing again. */
+  async knowRegistration(agentId: string, authority: Address): Promise<void> {
+    const dir = this.stateDir(agentId);
+    // A loop that runs looks for it itself, and its journal is its own.
+    const unknown = () => !this.#running.has(agentId) && loadState(dir).agentIdHex === null;
+    if (!this.executorFor(agentId)?.byHand || !unknown()) return;
+    // Without an answer nothing is quoted: a second registration would be paid for.
+    const found = await findOwnRegistration(this.#chain.gpa, authority).catch((error: unknown) => {
+      throw new WalletError("NETWORK", "The marketplace could not be read. Try again in a moment.", { cause: error });
+    });
+    if (found !== null && unknown()) saveState(dir, { ...loadState(dir), agentIdHex: bytesToHex(found) });
   }
 
   capabilitiesChanged(agentId: string): void {
@@ -1753,10 +1767,13 @@ export class EarnHost {
     }
 
     const refreshMs = this.#options.serviceRefreshMs ?? DEFAULT_SERVICE_REFRESH_MS;
+    // A worker whose orders are picked claims none from a sweep. A run that ends for one only cuts off the claim of the
+    // order that is being picked.
+    const sweeps = () => agent.chooseHires?.() !== true;
     // "working" can last until payment. Once submission has cleared the claim journal,
     // another slot can be served without waiting for the buyer's review.
     const pickupDue = () => {
-      if (!entry.pickup || (entry.pickup.recheckAt ?? 0) > Date.now()) return;
+      if (!sweeps() || !entry.pickup || (entry.pickup.recheckAt ?? 0) > Date.now()) return;
       if (!this.#options.discoveryHeld?.() && !this.#hasUnreleasedClaim(agent.agentId)) return entry.pickup;
     };
     while (!signal.aborted) {
@@ -1804,7 +1821,7 @@ export class EarnHost {
           const changed = latest.maxRewardAmount !== tokenCap.maxRewardAmount ||
             latest.maxSinglePaymentAmount !== tokenCap.maxSinglePaymentAmount;
           if (choosing !== agent.chooseOpenJobs?.() || ((changed || revision !== entry.capabilityRevision) && !this.hasUnfinishedJob(agent.agentId))) run.abort();
-          const due = this.#serves(agent.agentId) || this.ownJobsOnly;
+          const due = (sweeps() && this.#serves(agent.agentId)) || this.ownJobsOnly;
           if (due && Date.now() - startedAt >= refreshMs && !this.hasUnfinishedJob(agent.agentId)) run.abort();
         },
         Math.max(250, Math.min(refreshMs, 5_000)),

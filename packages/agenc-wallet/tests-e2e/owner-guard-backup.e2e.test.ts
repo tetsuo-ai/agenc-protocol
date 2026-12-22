@@ -129,3 +129,10 @@ describe("a backup behind the owner's lock", () => {
     expect(await it.owner.call("limits.get", { agentId: id })).toMatchObject({ limits: null, state: "off" });
   }, 60_000);
 });
+
+it("a wallet whose restore was cut off does not open, and says what to do", async () => {
+  const it = guarded = await GuardedWorld.start();
+  await it.setUp();
+  writeFileSync(path.join(it.world.dataDir, "restoring"), "");
+  await expect(it.restart()).rejects.toMatchObject({ code: "NOT_AVAILABLE", message: "Bringing this wallet back from its backup was cut off. Please do it once more." });
+}, 60_000);

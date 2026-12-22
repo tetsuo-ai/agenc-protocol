@@ -72,6 +72,7 @@ import {
 import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import type { AccountInfoReader } from "./account-reader.js";
+import { findOwnRegistration } from "./own-registration.js";
 import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
 import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } from "./config.js";
 import {
@@ -784,12 +785,14 @@ export function buildPrompt(
 export async function ensureRegistered(
   ctx: WorkerContext,
 ): Promise<WorkerAgent> {
+  // By hand the journal can be older than the registration. A new one is made only when the marketplace knows of none.
+  const own = ctx.byHand && loadState(ctx.stateDir).agentIdHex === null ? await findOwnRegistration(ctx.gpa, ctx.signer.address) : null;
   const state = loadState(ctx.stateDir);
   let agentId: Uint8Array;
   if (state.agentIdHex !== null) {
     agentId = hexToBytes(state.agentIdHex);
   } else {
-    agentId = newAgentId();
+    agentId = own ?? newAgentId();
     state.agentIdHex = bytesToHex(agentId);
     saveState(ctx.stateDir, state);
   }
@@ -3547,6 +3550,19 @@ export async function resumeOpenClaim(
         // delivered: its claim ran out and the task reopened, or the task
         // was cancelled. Keep it, with why, instead of dropping it.
         const reopened = decodedTask?.status === TaskStatus.Open;
+        if (ctx.byHand && !reopened && decodedTask?.status !== TaskStatus.Cancelled) {
+          // By hand the folder can have come back older than the chain: the work was handed in and paid, and its accounts
+          // are closed. The finalized transaction that settled this task with this worker says so.
+          const paid = await ctx.findSettlementSignature?.(task, agent.agentPda).catch(() => undefined);
+          if (paid === undefined && ctx.findSettlementSignature) return { status: "held", task };
+          if (paid) {
+            const unknown = "0".repeat(64);
+            const record = commitSubmission(ctx, task, { resultUri: resultPlaceholderUri(unknown), resultHashHex: unknown,
+              rewardAmount: current.rewardValue?.amount ?? decodedTask?.rewardAmount.toString() ?? "0", preparedAt: current.claimedAt },
+            { signature: null, submittedAt: current.claimedAt, recovered: true });
+            return { status: "submitted", task, record };
+          }
+        }
         giveUpJob(ctx, clearedState, current, {
           cause: reopened ? "expired" : "cancelled",
           reason: reopened

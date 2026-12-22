@@ -1,4 +1,5 @@
 import { getBase58Decoder, type Address } from "@solana/kit";
+import { getResolveRejectFrozenInstructionDataEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -51,6 +52,19 @@ describe("verified settlement receipt attribution", () => {
     };
     await expect(findVerifiedSettlementSignature(rpc, TASK, undefined, OTHER)).resolves.toBe(SIGNATURE);
     await expect(findVerifiedSettlementSignature(rpc, TASK, undefined, AGENC_PROGRAM_ID)).resolves.toBeNull();
+  });
+
+  it("takes the reviewers' ruling on a turn-down for a settlement only when it pays the worker", () => {
+    const ruling = (approveCompletion: boolean) => {
+      const sent = transaction();
+      sent.transaction.message.instructions[0] = { programId: AGENC_PROGRAM_ID, accounts: [TASK, OTHER],
+        data: getBase58Decoder().decode(getResolveRejectFrozenInstructionDataEncoder().encode({ approveCompletion, rationaleHash: new Uint8Array(32).fill(1), rationaleUri: "" })) };
+      return sent;
+    };
+    const named = { task: TASK, signature: SIGNATURE };
+    expect(isVerifiedSettlementTransaction(ruling(true), { ...named, worker: OTHER })).toBe(true);
+    expect(isVerifiedSettlementTransaction(ruling(true), { ...named, worker: AGENC_PROGRAM_ID })).toBe(false);
+    expect(isVerifiedSettlementTransaction(ruling(false), { ...named, worker: OTHER })).toBe(false);
   });
 
   it("skips spam/newer failed transactions and returns the bounded finalized settlement", async () => {

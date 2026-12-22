@@ -190,6 +190,7 @@ export {
 export { parseJobBrief, briefDeliverable, type BriefTerms } from "./job-brief.js";
 export * from "./chosen.js";
 export * from "./one-look.js";
+export * from "./own-registration.js";
 export * from "./chosen-release.js";
 
 export { decodeHostedBrief } from "./hosted-brief.js";

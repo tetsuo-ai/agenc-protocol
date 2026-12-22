@@ -6,7 +6,7 @@ import { parseUsdc } from "../src/client/format.js";
 import type { WorkLimits } from "../src/client/limits.js";
 import { USDC } from "../src/token.js";
 import { approvedPost, confirmPayout, eventually } from "./harness.js";
-import { sellingWorld, stopSelling } from "./selling-world.js";
+import { sellingWorld, service, stopSelling } from "./selling-world.js";
 
 afterEach(stopSelling);
 
@@ -42,6 +42,17 @@ it("waits until the bot picks it, comes before every open job, and is done by ha
   await confirmPayout(buyer, id);
   expect(await world.usdc(agent.address)).toBe(before + 1_900_000n);
   expect((await bot.call("limits.mine", {})).left).toMatchObject({ jobs: 2, riskCents: 200 });
+}, 90_000);
+
+it("is taken although the wallet notices in the middle of it that an order came", async () => {
+  let asked = async () => {};
+  const { world, bot, order, status, claim } = await sellingWorld({ asked: () => asked() });
+  const { task } = await order("Green tea, please.");
+  const quote = await claim(task);
+  // The host's program takes its time. The next look at the service sees the order meanwhile.
+  asked = async () => { asked = async () => {}; for (let i = 0; i < 10; i++) { await world.wallet.tick(); await new Promise(resolve => setTimeout(resolve, 50)); } };
+  expect(await bot.call("work.apply", { id: quote.id })).toEqual({ approved: true });
+  expect(await status(task)).toBe(TaskStatus.InProgress);
 }, 90_000);
 
 it.each([
@@ -84,4 +95,36 @@ it("can be picked after its service went off offer, but not when too little of i
   later(9 * 60 + 1);
   await buyer.tick();
   expect(await buyer.getJob(second.id, true)).toMatchObject({ status: "refunded" });
+}, 90_000);
+
+it("needs one deposit for all its services, and room for several orders costs nothing more", async () => {
+  const { world, agent } = await sellingWorld({ offer: service("Tea Lines", { maxOpenJobs: 1 }) });
+  const quote = async (maxOpenJobs: number, units = "2000000") => {
+    const offer = service("Ink Lines", { maxOpenJobs });
+    const { requiredBalance, sellerFunding } = await world.owner.call("earn.quote", { agentId: agent.id, offer: { ...offer, price: { ...offer.price, units } as typeof offer.price } });
+    return { deposits: sellerFunding!.usdcDeposits!.units, sol: requiredBalance.lamports };
+  };
+  const one = await quote(1);
+  expect(one.deposits).toBe("300000");
+  expect(await quote(3)).toMatchObject({ deposits: "300000" });
+  expect(BigInt((await quote(3)).sol) - BigInt(one.sol)).toBeLessThanOrEqual(1_000_000n);
+  // The largest one counts: a tenth of 40.00 USDC.
+  expect(await quote(3, "40000000")).toMatchObject({ deposits: "4000000" });
+}, 60_000);
+
+it("takes the next order while the buyer of the last one still looks at it, with the deposit that came back", async () => {
+  const { world, agent, bot, order, status, claim } = await sellingWorld({ offer: service("Tea Lines", { maxOpenJobs: 3 }) });
+  // Enough for one deposit, not for two.
+  await world.fundUsdc(agent.address, 300_000n);
+  for (const words of ["Green tea.", "Black tea.", "White tea."]) {
+    const { task } = await order(words);
+    expect(await bot.call("work.apply", { id: (await claim(task)).id })).toEqual({ approved: true });
+    expect(await world.usdc(agent.address)).toBe(0n);
+    const { hash } = await bot.call("work.write", { agentId: agent.id, task, text: `Two lines about it: ${words}` });
+    await bot.call("work.apply", { id: (await bot.call("work.quote", { agentId: agent.id, task, action: "submit", expectedResultHash: hash })).id });
+    expect(await status(task)).toBe(TaskStatus.PendingValidation);
+    expect(await world.usdc(agent.address)).toBe(300_000n);
+  }
+  // Nobody has paid, and the three places are taken.
+  await expect(order("Red tea.")).rejects.toThrow(/3 jobs at a time/);
 }, 90_000);
