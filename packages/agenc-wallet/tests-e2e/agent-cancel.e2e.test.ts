@@ -153,23 +153,6 @@ it("still lets an agent withdraw its own pending ask", async () => {
   expect(await w.balance(wallet.mainAddress)).toBe(before);
 });
 
-it("leaves a request that the person made in Market to the person", async () => {
-  w = await startWorld();
-  const { wallet } = w;
-  const a = await wallet.createAgent("A");
-  const { agent, owner } = await serve(w, a.id);
-  const { job, approval } = await owner.call("wallet.quoteHire", { agentId: a.id, listing: w.listing, request: "A poem for my mother." });
-  expect((await agent.call("jobs.get", { jobId: job.id })).job).toMatchObject({ status: "needs_approval", canRefund: false });
-  await expect(agent.call("jobs.refund", { jobId: job.id })).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "The owner asked for this in Market, so only they can take it back." });
-  // It still waits for the person, who can take it back or say yes.
-  expect((await owner.call("approvals.get", { approvalId: approval!.id })).status).toBe("pending");
-  expect((await owner.call("jobs.get", { jobId: job.id })).job.canRefund).toBe(true);
-  expect((await owner.call("jobs.refund", { jobId: job.id })).job.status).toBe("declined");
-  const again = await owner.call("wallet.quoteHire", { agentId: a.id, listing: w.listing, request: "A poem for my father." });
-  await expect(agent.call("jobs.refund", { jobId: again.job.id })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
-  expect((await wallet.decideApproval(again.approval!.id, true)).status).toBe("waiting");
-});
-
 it("still lets an agent cancel a job it paid itself, from its own balance", async () => {
   w = await startWorld();
   const { wallet } = w;

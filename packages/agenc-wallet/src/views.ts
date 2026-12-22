@@ -493,7 +493,7 @@ export function jobView(
     canAskChanges: !lastRound && !finalMissingFile && !job.terms?.contest && buying && status === "delivered" && context.changesCanBeSent,
     canRefund:
       !job.postingSend && buying && (!job.terms?.contest || status === "needs_approval") &&
-      ((status === "needs_approval" && (context.isOwner || !job.askedInMarket)) ||
+      (status === "needs_approval" ||
         refundQuote !== undefined ||
         // Turning down a delivery is a person's call, not an agent's.
         canTurnDown),

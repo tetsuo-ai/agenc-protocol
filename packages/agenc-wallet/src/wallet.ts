@@ -3520,7 +3520,6 @@ export class AgencWallet {
       inputFingerprint: fingerprint,
       buyerMaxPriceCents: params.maxPriceCents ?? null,
       ...(alone && !named && { unpriced: true as const }),
-      ...(quoteOnly && { askedInMarket: true as const }),
       ...(params.maxPriceCents !== undefined && { maxPriceCents: params.maxPriceCents }),
       terms: jobTerms,
       ...(listingRow?.details === "ready" && { fulfilment: fulfilment ?? {} }),
@@ -9356,8 +9355,6 @@ export class AgencWallet {
       return this.quoteContest(jobId, { entryId: "", action: "cancel" }, agentId);
     }
     if (initial.phase === "needs_approval") {
-      // An agent takes back what it asked for itself, also when the main balance would pay. The person's own request stays theirs.
-      if (!isOwner && initial.askedInMarket) throw new WalletError("NOT_ALLOWED", "The owner asked for this in Market, so only they can take it back.");
       const approval = Object.values(this.#store.state.approvals).find(
         (entry) => entry.jobId === jobId && entry.status === "pending",
       );

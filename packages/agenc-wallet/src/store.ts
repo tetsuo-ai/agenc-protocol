@@ -270,8 +270,6 @@ export interface JobRecord {
   buyerMaxPriceCents?: number | null;
   /** The agent's own limits cover this hire, but it named no price. */
   unpriced?: true;
-  /** The person asked for the price of this hire in Market. Only they take such a request back. */
-  askedInMarket?: true;
   maxPriceCents?: number;
   /** Costs and expiry of the exact quote authorized for this job. */
   ownerApproved?: boolean;
