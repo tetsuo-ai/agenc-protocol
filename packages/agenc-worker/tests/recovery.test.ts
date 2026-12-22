@@ -4132,6 +4132,18 @@ it.each([
   expect(result.outcome).toMatchObject({status:"skipped",reason:"Automatic work requires buyer review."});
 });
 
+it("leaves a job shared by several workers alone before reading its spec or signing",async()=>{
+  const shared = taskData(TaskStatus.Open, {taskType:TaskType.Collaborative,maxWorkers:2,requiredCompletions:2});
+  const result = await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()}, undefined, ctx => {
+    const read = ctx.readAccount;
+    ctx.readAccount = key => key === TASK ? Promise.resolve(shared) : read(key);
+  });
+  expect(result.claimTaskWithJobSpec).not.toHaveBeenCalled();
+  expect(result.fetchUri).not.toHaveBeenCalled();
+  expect(result.outcome).toMatchObject({status:"skipped",reason:"Several workers share this job. An agent takes only jobs it does alone."});
+  expect(loadState(result.stateDir).openClaim).toBeNull();
+});
+
 it("skips repeated account and spec reads for a permanent room image failure",async()=>{
   const check=vi.fn(async()=>{throw Object.assign(new Error("Invalid installed image."),{name:"RoomImageError"});});
   const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},check);

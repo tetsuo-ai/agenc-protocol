@@ -13,7 +13,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   claimFeeReserve, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
-  readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY, TOO_LITTLE_TIME,
+  readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY, SHARED_JOB, TOO_LITTLE_TIME,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
@@ -187,6 +187,7 @@ async function claimEligibility(ctx: WorkerContext, agent: WorkerAgent, task: Ad
     const claim = await readClaim(ctx, agent, task);
     if (claim && !claim.isCompleted) return workEligibility(task, code, alreadyTaken);
   }
+  if (code === "available" && data.taskType === TaskType.Collaborative) return workEligibility(task, "policy", SHARED_JOB);
   return workEligibility(task, code);
 }
 
@@ -337,7 +338,8 @@ export async function openWorkFacts(ctx: WorkerContext, agent: WorkerAgent): Pro
   const orders = new Set((await ordersToPick(ctx, agent)).keys());
   const facts = (task: Address, data: Task, own: boolean): OpenWorkFacts => ({ task, units: data.rewardAmount.toString(), mint: unwrapOption(data.rewardMint),
     deadline: Number(data.deadline), contest: data.taskType === TaskType.Competitive, own });
-  const listed = rows.map(({ address, account }) => facts(address, account, orders.delete(address)));
+  const listed = rows.filter(({ account }) => account.taskType !== TaskType.Collaborative)
+    .map(({ address, account }) => facts(address, account, orders.delete(address)));
   // An order the scan did not name is read by itself.
   const rest = await Promise.all([...orders].map(async task => { const read = await readTaskAccount(ctx, task); return read.kind === "task" ? [facts(task, read.task, true)] : []; }));
   return [...rest.flat(), ...listed];
@@ -462,6 +464,7 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
   }
   if (result.status === "held") return;
   if (result.status === "skipped" && result.reason === TOO_LITTLE_TIME) throw notTakeable("late");
+  if (result.status === "skipped" && result.reason === SHARED_JOB) throw new ChosenWorkRefused(SHARED_JOB, false);
   // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
   if (result.status === "skipped" && result.reason === "no-longer-open") {
     const eligibility = await takeableNow(ctx, agent, task).catch(() => null);

@@ -2451,6 +2451,8 @@ async function listingMetadataForTask(
 export const LOCAL_ROOM_NOT_READY = "The selected room needs its login or image.";
 /** Why an order is left alone that came too late to be done ({@link WorkerContext.leastHireSecs}). */
 export const TOO_LITTLE_TIME = "too-little-time-left";
+/** Why a job with places for several workers (`TaskType.Collaborative`) is left alone. In a contest each entrant does the whole job. */
+export const SHARED_JOB = "Several workers share this job. An agent takes only jobs it does alone.";
 
 /**
  * Attempt ONE candidate end-to-end: re-read + re-filter → verify job spec →
@@ -2582,6 +2584,10 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   // submit_task_result requires the manual-validation sentinel for every task type, so an automatic claim of any other task could not be submitted.
   if (!chosen && !hireBinding.isHire && !MANUAL_VALIDATION_SENTINEL.every((byte,i)=>decodedTask.constraintHash[i]===byte))
     return {status:"skipped",task,reason:"Automatic work requires buyer review."};
+  if (decodedTask.taskType === TaskType.Collaborative) {
+    ctx.log({ event: "task.skipped", task, reason: SHARED_JOB });
+    return { status: "skipped", task, reason: SHARED_JOB };
+  }
   if (!chosen && waitsForChoice(ctx, hireBinding.isHire)) {
     return { status: "skipped", task, reason: "waiting-for-owner-choice" };
   }

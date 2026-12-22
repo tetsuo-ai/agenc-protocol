@@ -217,6 +217,19 @@ it("distinguishes this worker's claim from another worker's on a full job", asyn
   expect(await inspect()).toMatchObject({ eligibility: { code: "occupied", message: expect.stringContaining("This job was taken by someone else.") } });
 });
 
+it("says why a job shared by several workers is not offered, and names a full one as taken", async () => {
+  const { ctx, accounts, stateDir } = await heldJob();
+  saveState(stateDir, emptyState());
+  accounts.delete((await findClaimPda({ task: TASK, bidder: WORKER }))[0]);
+  const look = async (currentWorkers: number) => {
+    accounts.set(TASK, taskData(TaskStatus.InProgress, { taskType: TaskType.Collaborative, maxWorkers: 2, requiredCompletions: 2, currentWorkers }));
+    return browseOpenWork(ctx, agent, 0, TASK);
+  };
+  expect(await look(1)).toMatchObject({ jobs: [], eligibility: { code: "policy", retryable: false,
+    message: "Several workers share this job. An agent takes only jobs it does alone." } });
+  expect(await look(2)).toMatchObject({ jobs: [], eligibility: { code: "occupied" } });
+});
+
 describe("a job whose work keeps failing", () => {
   it("is tried again only after a wait that grows, and given up after three attempts with why", async () => {
     const { stateDir, ctx, events, runs, waitOut } = await heldJob();

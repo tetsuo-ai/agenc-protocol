@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { generateKeyPairSigner, getAddressDecoder, type KeyPairSigner } from "@solana/kit";
 import { getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, TaskStatus, TaskType } from "@tetsuo-ai/marketplace-sdk";
+import { loadState } from "@tetsuo-ai/agenc-worker";
 import { EarnHost } from "../src/earn.js";
 import { createPublicCatalog } from "../src/public-discovery.js";
 import { listingMessageText, verifyListingMessage, type ListingHeartbeat, type ListingQuestion, type SignedListing, type ListingAgreement, type ListingMessage } from "../src/client/listing-exchange.js";
@@ -66,12 +67,24 @@ it("reports exact revision 9 eligibility and never claims during inspection", as
   for (const [changes, code] of [
     [{ requiredCapabilities: 8n }, "capability"], [{ minReputation: 10_000 }, "reputation"],
     [{ deadline: 1n }, "expired"], [{ maxWorkers: 1, currentWorkers: 1 }, "occupied"],
-    [{ status: TaskStatus.InProgress, taskType: TaskType.Collaborative, maxWorkers: 2, currentWorkers: 1 }, "available"],
-    [{ status: TaskStatus.PendingValidation, taskType: TaskType.Collaborative, maxWorkers: 2, currentWorkers: 1 }, "available"],
+    [{ status: TaskStatus.InProgress, taskType: TaskType.Collaborative, maxWorkers: 2, currentWorkers: 1 }, "policy"],
+    [{ status: TaskStatus.PendingValidation, taskType: TaskType.Collaborative, maxWorkers: 2, currentWorkers: 1 }, "policy"],
+    [{ taskType: TaskType.Competitive, maxWorkers: 3 }, "available"], [{}, "available"],
   ] as const) {
     patch(changes);
     expect((await inspect()).eligibility).toMatchObject({ task, code });
   }
+  // A job shared by several workers is neither quoted nor taken, and a bot that looks for work does not see it.
+  const open = async () => (await wallet.openWorkFacts(worker.id)).open!.map(row => row.task);
+  expect(await open()).toEqual([task]);
+  const card = await wallet.quoteWork(worker.id, task, "claim");
+  const shared = "Several workers share this job. An agent takes only jobs it does alone.";
+  patch({ taskType: TaskType.Collaborative, maxWorkers: 2 });
+  expect(await open()).toEqual([]);
+  await expect(wallet.quoteWork(worker.id, task, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED", message: shared });
+  await expect(wallet.decideWork(card.id, true)).rejects.toMatchObject({ message: shared });
+  expect(loadState(path.join(world.dataDir, "earn", worker.id)).openClaim).toBeNull();
+  patch({});
   expect((await wallet.openWork(worker.id, 0, (await generateKeyPairSigner()).address)).eligibility).toMatchObject({ code: "missing" });
   // C supplies the rehearsed local mask. The registration must independently support every requested bit.
   const lane = EarnHost.prototype.workerLane;
