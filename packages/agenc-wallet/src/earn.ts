@@ -66,7 +66,7 @@ import {
 import { admissionRounds, claimBudget, chainDeadline, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "@tetsuo-ai/agenc-worker";
 import { admissionArgs, privateProcessing, checkNamedProgram, commandGeneration, type RoomSelection } from "./room-selection.js";
 import { ATTENDED_LEAST_WORK_SECS } from "./attendance.js";
-import type { Chain } from "./chain.js";
+import { isNetworkTrouble, type Chain } from "./chain.js";
 import type { EarnState } from "./client/types.js";
 import { outputAgreementFromSpec } from "./client/job-exchange.js";
 import { WalletError, describeError } from "./errors.js";
@@ -398,6 +398,13 @@ function chosenMintLimits(minimum = 1n) {
 }
 
 const RESTART_DELAY_MS = 20_000;
+/**
+ * A refused or lost read passes within seconds. An agent that was looking for jobs until then counts as looking for this
+ * long, and tries again soon: its services stay on offer, instead of going off and back on with a transaction each, and
+ * no buyer is refused in between.
+ */
+const PASSING_TROUBLE_MS = 60_000;
+const PASSING_RETRY_MS = 5_000;
 // Moderation and SetTaskJobSpec follow the hire in separate transactions.
 const HIRE_PIN_RECHECK_MS = 30_000;
 export const DEFAULT_SERVICE_REFRESH_MS = 15 * 60_000;
@@ -414,6 +421,8 @@ interface Running {
   read?: WorkerDispatch | undefined;
   recoveryOnly: boolean;
   discovering: boolean;
+  /** When the network trouble began that keeps its worker from starting again. Not set while the worker runs. */
+  troubleSince?: number | undefined;
   firstDiscovery: Promise<void>;
   finishStartup: () => void;
   awaitingListings: boolean;
@@ -1307,6 +1316,7 @@ export class EarnHost {
     const log = (event: WorkerLogEvent): void => {
       switch (event.event) {
         case "watch.started":
+          entry.troubleSince = undefined;
           if (!entry.discovering) {
             entry.discovering = true;
             setState("watching");
@@ -1852,12 +1862,17 @@ export class EarnHost {
         }
       } catch (error) {
         if (signal.aborted) break;
-        entry.discovering = false;
-        entry.finishStartup();
-        this.#log(`earn ${agent.agentId}: stopped (${describeError(error)})`);
-        setState("error", earnFailureText(error));
+        entry.troubleSince ??= Date.now();
+        const network = isNetworkTrouble(error) || (error instanceof WalletError && error.code === "NETWORK");
+        const passing = network && entry.discovering && Date.now() - entry.troubleSince < PASSING_TROUBLE_MS;
+        this.#log(`earn ${agent.agentId}: ${passing ? "trying again soon" : "stopped"} (${describeError(error)})`);
+        if (!passing) {
+          entry.discovering = false;
+          entry.finishStartup();
+          setState("error", earnFailureText(error));
+        }
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, RESTART_DELAY_MS);
+          const timer = setTimeout(resolve, passing ? PASSING_RETRY_MS : RESTART_DELAY_MS);
           signal.addEventListener(
             "abort",
             () => {
@@ -1867,7 +1882,7 @@ export class EarnHost {
             { once: true },
           );
         });
-        if (!signal.aborted) setState("starting");
+        if (!signal.aborted && !passing) setState("starting");
       } finally {
         delete entry.wakeForHire;
         clearInterval(refresh);
