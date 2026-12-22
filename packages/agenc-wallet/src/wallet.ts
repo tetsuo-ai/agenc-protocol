@@ -158,6 +158,7 @@ import {
   KeyDoorUnavailable,
   maximumOfferPrice,
   failureWords,
+  repeatedWords,
   type EarnedJob,
   type EarnNotice,
   type EarnOptions,
@@ -11299,6 +11300,16 @@ export class AgencWallet {
     if (notice.type === "state" && this.#earn.state(agentId).state === "working") {
       const marker = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
       if (marker) this.#backgroundWork(this.#sellerParties(agentId, marker.task, true).then(() => {}));
+    }
+    if (notice.type === "repeated") {
+      const entry = this.#earn.jobs(agentId).find((job) => job.task === notice.task), jobId = `earn_${agentId}_${notice.task}`;
+      this.#store.update((draft) => {
+        const agent = draft.agents[agentId];
+        if (agent) this.#note(draft, { kind: "note", agentId, jobId,
+          text: `${agent.name} sends its delivery for ${entry ? this.#earnedJobName(agent, entry) : "a job"} again without changes: ${repeatedWords(notice.reason)}. The buyer decides about it.` });
+      });
+      this.#emit({ type: "activity" });
+      this.#emit({ type: "job", jobId });
     }
     if (notice.type === "paid" || notice.type === "failed") {
       const jobId = `earn_${agentId}_${notice.task}`;

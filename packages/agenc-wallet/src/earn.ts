@@ -344,6 +344,8 @@ export type EarnNotice =
   | { type: "claim-ended"; task: string; reason: "released" | "expired" | "closed" }
   | { type: "paid"; task: string; mint?: string | undefined; earnedLamports: bigint; signature: string | null }
   | { type: "failed"; task: string; failure: EarnFailure }
+  /** The changes a buyer asked for could not be made, so the delivery it holds is handed in again as it was. */
+  | { type: "repeated"; task: string; reason: string }
   /** A chosen step's signed attempt did not land ("expired") or was refused on chain ("failed"), and was cleared (0.1.23). */
   | { type: "attempt-ended"; task: string; action: "claim" | "submit" | "release"; outcome: "expired" | "failed" };
 
@@ -2060,6 +2062,10 @@ export class EarnHost {
             reason: reason === "released" || reason === "expired" ? reason : "closed" });
         }
         break;
+      case "task.delivery-repeated":
+        this.#log(`earn ${agentId}: hands in the last delivery of ${String(event.task)} again: ${String(event.reason ?? "")}`);
+        if (typeof event.task === "string") this.#notify(agentId, { type: "repeated", task: event.task, reason: String(event.reason ?? "") });
+        break;
       case "chosen.attempt-ended":
         if (typeof event.task === "string" && (event.action === "claim" || event.action === "submit" || event.action === "release") &&
           (event.outcome === "expired" || event.outcome === "failed")) {
@@ -2122,6 +2128,14 @@ export function failureWords(reason: string): string {
   if (/upload/i.test(reason)) return "the finished work could not be sent";
   if (/ran out|time to deliver/i.test(reason)) return "the time to deliver ran out";
   return "the program that does the work kept failing";
+}
+
+/** Why a delivery is handed in again without the changes its buyer asked for. */
+export function repeatedWords(reason: string): string {
+  if (/too large/i.test(reason)) return "the buyer's note is too long to work with";
+  if (/buyer's note|revision inputs/i.test(reason)) return "the buyer's note could not be read";
+  if (/nearly over/i.test(reason)) return "there is no time left for the changes";
+  return failureWords(reason);
 }
 
 /** The agent's line while it takes no new job after several failed in a row. */

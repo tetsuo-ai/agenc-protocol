@@ -386,6 +386,8 @@ export type WorkerContext = {
    */
   allowanceGeneration?: (task:Task, metadata:Uint8Array|null, limit?:number)=>string;
   revisionRefusals?: Map<Address,string>;
+  /** While a round of changes is worked on: the delivery its buyer holds (see `repeatDelivery`). */
+  heldDelivery?: SubmissionIntent & { task: Address } | undefined;
   budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
   checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; listing?: Address; signal?: AbortSignal; creator?: Address;
     privateInputs?: boolean; listingMetadata?: Uint8Array | null; requiredCapabilities?: bigint;
@@ -1387,6 +1389,36 @@ export function giveUpJob(
   return job;
 }
 
+/** In the last twelfth of the time for a buyer's changes, and never later than five minutes before its end, the delivery it holds is handed in again. */
+const REPEAT_DELIVERY_SHARE = 12;
+const REPEAT_DELIVERY_LEAST_SECS = 300;
+
+/**
+ * The changes a buyer asked for cannot be made: its note cannot be read or used, the work failed at every try, or the
+ * time for them is nearly over. The buyer holds a delivery, so that one is handed in again as it was, and the buyer decides
+ * about it. Giving the claim back instead would return the price of work that was delivered. Only for a job the worker
+ * took by itself: one its owner chose stays the owner's. Returns true when the job goes on this way.
+ */
+function repeatDelivery(ctx: WorkerContext, task: Address, reason: string): boolean {
+  const { task: heldTask, ...delivery } = ctx.heldDelivery ?? { task: null };
+  const state = loadState(ctx.stateDir);
+  const marker = state.openClaim;
+  if (heldTask !== task || !("resultHashHex" in delivery) || marker === null || marker.task !== task || marker.chosen) return false;
+  const {
+    execution: _execution,
+    retryAt: _retryAt,
+    fetchWaits: _waits,
+    fetchFailingSince: _since,
+    lastFetchFailureAt: _last,
+    ...rest
+  } = marker;
+  const line = reasonLine(reason);
+  state.openClaim = { ...rest, phase: "submitting", submission: delivery, lastFailure: line };
+  saveState(ctx.stateDir, state);
+  ctx.log({ event: "task.delivery-repeated", task, reason: line, ...(marker.title !== undefined ? { title: marker.title } : {}) });
+  return true;
+}
+
 /**
  * Count one failed attempt at the in-flight job. Below the cap the next
  * attempt waits (longer each time); at the cap the job is given up. A failed
@@ -1418,6 +1450,7 @@ function noteJobFailure(
   );
   const line = reasonLine(reason);
   if (options.noRetry || (failures >= maxAttempts && options.finishedWork !== true)) {
+    if (repeatDelivery(ctx, task, line)) return;
     giveUpJob(ctx, state, { ...marker, failures, lastFailure: line }, {
       cause: "attempts",
       reason: line,
@@ -1479,9 +1512,11 @@ function noteJobWait(
     // The detail stays in the log: a timeout in it would read as the work
     // taking too long.
     const hours = Math.max(1, Math.round(limitMs / 3_600_000));
+    const long = `${what} could not be fetched for ${hours} hour${hours === 1 ? "" : "s"}`;
+    if (repeatDelivery(ctx, task, long)) return;
     giveUpJob(ctx, state, { ...marker, lastFailure: line }, {
       cause: "attempts",
-      reason: `${what} could not be fetched for ${hours} hour${hours === 1 ? "" : "s"}`,
+      reason: long,
       rewardAmount: rewardAmount.toString(),
       claimReleased: false,
     });
@@ -1632,6 +1667,7 @@ async function giveUpForSellerSetup(
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker === null || marker.task !== task) return;
   const failure = missingPR ? MISSING_PULL_REQUEST : SELLER_SETUP_FAILURE;
+  if (repeatDelivery(ctx, task, failure)) return;
   // An automatic job that cannot be safely returned now waits for its owner.
   const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ranWork: true, failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
@@ -2019,9 +2055,11 @@ async function submitPreparedResult(
         if (isReleasedClaimRound(dir) && !existsSync(join(dir,"admission")) &&
             await ctx.roomWork?.verifySavedOutput?.(task,account,intent.resultHashHex)) pinClaim(dir,"core",0);
       }
+      // The buyer holds these bytes already: whatever program is selected now has no part in handing them in again.
+      const repeated = ctx.heldDelivery?.task === task && ctx.heldDelivery.resultHashHex === intent.resultHashHex;
       assertAuthorized = () => {
         // A completed delivery drains after the seller turns off new claims.
-        if (ctx.executorIdentity && ctx.modelSpendDir) requireClaimExecutor(join(ctx.modelSpendDir,ctx.signer.address+"-"+account),ctx.executorIdentity(),false,ctx.executorProgram?.());
+        if (ctx.executorIdentity && ctx.modelSpendDir && !repeated) requireClaimExecutor(join(ctx.modelSpendDir,ctx.signer.address+"-"+account),ctx.executorIdentity(),false,ctx.executorProgram?.());
         if (monotonicMs() >= end || ctx.admissionGeneration?.() !== generation) throw new Error("The claim admission changed.");
       };
     }
@@ -3432,6 +3470,16 @@ export async function resumeOpenClaim(
       marker = loadState(ctx.stateDir).openClaim!;
     }
   }
+  ctx.heldDelivery = undefined;
+  if (revisionRound && !marker.chosen && !ctx.byHand) {
+    const resultHashHex = hashHex(submission!.account.proofHash);
+    ctx.heldDelivery = {
+      task, resultHashHex, resultUri: resultPlaceholderUri(resultHashHex),
+      rewardAmount: decodedTask!.rewardAmount.toString(),
+      // Nothing of it was sent in this round, so no earlier send has to be waited for.
+      preparedAt: new Date(Date.now() - TRANSACTION_RECONCILIATION_GRACE_MS).toISOString(),
+    };
+  }
 
   // Submission is checked before execution. This is the critical restart
   // boundary: a transaction that landed before process death is ledgered from
@@ -3630,6 +3678,13 @@ export async function resumeOpenClaim(
     const now = await clusterNowSeconds(ctx);
     const deliverBy = Number(decodedTask.deadline);
     const claimEnds = Number(claim.expiresAt);
+    // The time for the buyer's changes, from its request to the end of the job.
+    const end = Math.min(...[deliverBy, claimEnds].filter((time) => time > 0));
+    if (revisionRound && marker.phase !== "submitting" && Number.isFinite(end) && now <= end &&
+        end - now <= Math.max(REPEAT_DELIVERY_LEAST_SECS, (end - Number(submission!.account.rejectedAt)) / REPEAT_DELIVERY_SHARE) &&
+        repeatDelivery(ctx, task, "the time for the buyer's changes is nearly over")) {
+      return { status: "execution-failed", task, reason: "The last delivery is handed in again." };
+    }
     if (
       (marker.phase !== "submitting" && deliverBy > 0 && now > deliverBy) ||
       (claimEnds > 0 && now > claimEnds)

@@ -15,6 +15,7 @@ import {
   findTaskJobSpecPda,
   findTaskPda,
   findTaskSubmissionPda,
+  getTaskClaimDecoder,
   getTaskClaimEncoder,
   getAgentRegistrationEncoder,
   getHireRecordEncoder,
@@ -22,6 +23,7 @@ import {
   getTaskEncoder,
   getTaskJobSpecEncoder,
   getTaskMarkerEncoder,
+  getTaskSubmissionDecoder,
   getTaskSubmissionEncoder,
   money,
   SubmissionStatus,
@@ -35,7 +37,7 @@ import {
   type ProgramAccountsTransport,
   type TaskArgs,
 } from "@tetsuo-ai/marketplace-sdk";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountSnapshot } from "../src/account-reader.js";
 import {
   AGENT_STATS_ACCOUNT_SIZE,
@@ -2144,9 +2146,11 @@ describe("transaction-boundary recovery", () => {
       expect(loadState(stateDir).openClaim?.modelBudget).toEqual({ totalCents: 50, remainingCents: 0 });
       expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
       expect(submitTaskResult).not.toHaveBeenCalled();
-      // It never gets a new budget, so no later try can run it: the job is given up and its claim can go back.
-      expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [],
-        failedJobs: [{ task: TASK, claimReleased: false, reason: expect.stringMatching(/no model budget remaining/) }] });
+      // It never gets a new budget, so no later try can run it. The buyer holds a delivery, which is handed in again as it was.
+      expect(loadState(stateDir)).toMatchObject({ submissions: [], failedJobs: [],
+        openClaim: { phase: "submitting", submission: { resultHashHex: previousHashHex }, lastFailure: expect.stringMatching(/no model budget remaining/) } });
+      expect((await resumeOpenClaim(ctx, agent))?.status).toBe("submitted");
+      expect(submittedHashes).toEqual([previousHashHex]);
       return;
     }
     expect((await resumeOpenClaim(ctx, agent))?.status).toBe("submitted");
@@ -2519,7 +2523,8 @@ describe("transaction-boundary recovery", () => {
       ],
     ]);
     const events: WorkerLogEvent[] = [];
-    const ctx = context(stateDir, accounts, {}, events);
+    const submitTaskResult = vi.fn(async (_input: { proofHash: Uint8Array }) => ({ signature: "same-delivery-again" }));
+    const ctx = context(stateDir, accounts, { submitTaskResult }, events);
     ctx.fetchUri = async () => body;
     ctx.taskThreadTransport = {
       baseUrl: "https://threads.example",
@@ -2529,23 +2534,95 @@ describe("transaction-boundary recovery", () => {
       },
     };
     ctx.config.executor = ["/must/not/execute", "{prompt}"];
-    for (let look = 0; look < 3 && loadState(stateDir).openClaim !== null; look += 1) {
+    for (let look = 0; look < 3; look += 1) {
       expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
       const waiting = loadState(stateDir);
-      if (waiting.openClaim !== null) {
-        waiting.openClaim.retryAt = new Date(Date.now() - 1_000).toISOString();
+      if (look < 2) {
+        waiting.openClaim!.retryAt = new Date(Date.now() - 1_000).toISOString();
         saveState(stateDir, waiting);
       }
     }
-    const after = loadState(stateDir);
-    expect(after.openClaim).toBeNull();
-    expect(after.failedJobs).toEqual([
-      expect.objectContaining({ cause: "attempts", reason: expect.stringMatching(/too large to run/) }),
-    ]);
     // No work ran, so the worker keeps taking jobs.
+    const after = loadState(stateDir);
     expect(after.consecutiveFailures).toBe(2);
     expect(after.pause).toBeNull();
     expect(events.some((event) => event.event === "worker.paused")).toBe(false);
+    // The buyer holds a delivery: that one is handed in again, and the claim is not given back.
+    expect(after.failedJobs).toEqual([]);
+    expect(after.openClaim).toMatchObject({ phase: "submitting", revisionSubmissionCount: 1, lastFailure: expect.stringMatching(/too large to run/) });
+    expect(submitTaskResult).not.toHaveBeenCalled();
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(submitTaskResult.mock.calls[0]![0].proofHash).toEqual(new Uint8Array(32).fill(3));
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, failedJobs: [],
+      submissions: [{ task: TASK, resultHashHex: "03".repeat(32), submissionSignature: "same-delivery-again", settled: false }] });
+  });
+
+  describe("a delivery whose buyer asks for changes that cannot be made", () => {
+    const ASKED_AT = 1_700_000_200;
+    /** The buyer asked a moment ago and gave a day. Its note is on no host. */
+    async function asked(options: { chosen?: true } = {}) {
+      const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-same-delivery-"));
+      const state = emptyState();
+      state.openClaim = { task: TASK, claimedAt: "2023-11-14T22:13:20.000Z", phase: "claimed", revisionSubmissionCount: 1, ...options };
+      saveState(stateDir, state);
+      const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+      const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
+      const claim = getTaskClaimDecoder().decode(claimData(claimPda));
+      const submission = getTaskSubmissionDecoder().decode(submissionData(claimPda, new Uint8Array(32).fill(3), SubmissionStatus.Rejected, new Uint8Array(32).fill(4)));
+      const accounts = new Map<Address, Uint8Array>([
+        [TASK, taskData(TaskStatus.InProgress)],
+        [claimPda, new Uint8Array(getTaskClaimEncoder().encode({ ...claim, expiresAt: BigInt(ASKED_AT + 86_400) }))],
+        [submissionPda, new Uint8Array(getTaskSubmissionEncoder().encode({ ...submission, rejectedAt: BigInt(ASKED_AT) }))],
+      ]);
+      const submitTaskResult = vi.fn(async (_input: { proofHash: Uint8Array }) => ({ signature: "same-delivery-again" }));
+      const events: WorkerLogEvent[] = [];
+      const ctx = context(stateDir, accounts, { submitTaskResult }, events);
+      let now = ASKED_AT + 60;
+      ctx.clusterTime = async () => now;
+      vi.setSystemTime(now * 1_000);
+      ctx.config.executor = ["/must/not/execute", "{prompt}"];
+      ctx.taskThreadTransport = { baseUrl: "https://threads.example", post: async () => { throw new Error("not used"); },
+        get: async () => { throw new taskThread.ContentTransportError("could not be reached", { status: 0 }); } };
+      const later = (seconds: number) => { now += seconds; vi.setSystemTime(now * 1_000); };
+      return { stateDir, ctx, submitTaskResult, later, held: () => loadState(stateDir), events };
+    }
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("is handed in again when the note could not be fetched for six hours", async () => {
+      const { ctx, later, held, submitTaskResult } = await asked();
+      ctx.config.maxFetchWaitMs = 6 * 3_600_000;
+      // A try at least every half hour, the longest wait.
+      for (let look = 0; look < 14 && held().openClaim?.phase === "claimed"; look += 1) { await resumeOpenClaim(ctx, agent); later(1_800); }
+      expect(held()).toMatchObject({ failedJobs: [], openClaim: { phase: "submitting", lastFailure: "the buyer's note could not be fetched for 6 hours" } });
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+      expect(submitTaskResult.mock.calls[0]![0].proofHash).toEqual(new Uint8Array(32).fill(3));
+    });
+
+    it("waits for a room that can make them, and is handed in again when a twelfth of the time is left", async () => {
+      const { ctx, later, held, submitTaskResult, events } = await asked();
+      delete ctx.reviewRoom;
+      for (let hour = 0; hour < 21; hour += 1) {
+        expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ reason: "This revision needs an isolated job room." });
+        later(3_600);
+      }
+      expect(submitTaskResult).not.toHaveBeenCalled();
+      later(3_600);
+      expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+      expect(held().openClaim).toMatchObject({ phase: "submitting", submission: { resultHashHex: "03".repeat(32) } });
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+      expect(submitTaskResult).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.event === "task.delivery-repeated")).toHaveLength(1);
+    });
+
+    it("stays with its owner when the owner chose the job", async () => {
+      const { ctx, later, held, submitTaskResult } = await asked({ chosen: true });
+      delete ctx.reviewRoom;
+      for (let hour = 0; hour < 23; hour += 1) { await resumeOpenClaim(ctx, agent); later(3_600); }
+      expect(held().openClaim).toMatchObject({ phase: "claimed", chosen: true });
+      expect(submitTaskResult).not.toHaveBeenCalled();
+    });
   });
 
   it("counts a buyer's note the host refuses for good (404) as a failed try", async () => {
