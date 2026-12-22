@@ -27,7 +27,7 @@ import {
 } from "./client/protocol.js";
 import { createLineReader, WalletClientError, type WalletClient } from "./client/socket-client.js";
 import { toWalletErrorShape, WalletError } from "./errors.js";
-import { describeSendFailure } from "./send-refusal.js";
+import { describeSendFailure, thrownAt } from "./send-refusal.js";
 import type { AgencWallet } from "./wallet.js";
 
 import { AssignedRooms } from "./assigned-room.js";
@@ -699,7 +699,9 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
           } catch (error) {
             // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
             // buyer decision or worker step says why. Never an error's own words, which can carry a credential.
-            if (!(error instanceof WalletError) || error.cause !== undefined) log(`${method}: ${describeSendFailure(error)}`);
+            // One that is no refusal of the wallet also says where it was thrown.
+            if (!(error instanceof WalletError) || error.cause !== undefined)
+              log(`${method}: ${describeSendFailure(error)}${error instanceof WalletError ? "" : thrownAt(error)}`);
             const retryAt = watching ? options.wallet.workWatchRetryAt(error) : undefined;
             respond({ id: request.id, ok: false, error: { ...toWalletErrorShape(error), ...(retryAt && { retryAt }) } });
           } finally {

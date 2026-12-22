@@ -59,7 +59,7 @@ import { recordSent } from "./sent-records.js";
 import { disputeMovedLamports, disputeNoteText, hireMovedLamports, turnDownNoteText } from "./money-words.js";
 import { paymentBackLamports, paymentBackNoteText, tidiedNoteText } from "./money-words.js";
 import { abortableTransport, fundedOfferId, inTransportScope, scopeAdapterRequests, listingRequest, transportSignal, withListingOperation, type ListingOperation, type AllowanceCharge, type PendingListingSend } from "./transport-scope.js";
-import { describeSendFailure } from "./send-refusal.js";
+import { describeSendFailure, thrownAt } from "./send-refusal.js";
 import { recordListingCreation, recordSellerDecision, sellerReceipt } from "./seller-operation.js";
 import { saveSellerOffer, type SellerEffect, type SellerDecision } from "./seller-decision.js";
 import { checkHireOperator, checkOfferOperator, checkOperator } from "./payable-operator.js";
@@ -498,6 +498,10 @@ const RECORD_WAIT_MS = 4_000;
 const REVIEW_TERMS_MS = 40_000;
 /** The record's history read: room for the pages and receipts of readReviewHistory (review-history.ts) plus the queue. */
 const REVIEW_HISTORY_MS = 9_000;
+/** How long the owner's word after a restore waits for what was signed before it. The later passes look up the rest. */
+const RESTORED_LOOK_MS = 20_000;
+/** How long the list of restored work waits for one answer of the network. */
+const RESTORED_READ_MS = 5_000;
 /** How long the marketplace's fee rate is used before it is read again. */
 const FEE_RATE_TTL_MS = 10 * 60_000;
 /** After the fee rate could not be read, how long before it is tried again. */
@@ -9758,7 +9762,7 @@ export class AgencWallet {
     const pending = new Set(pendingBusinessPayments(state).map(payment => payment.receipt.signature));
     for (const child of Object.values(state.childHires ?? {})) {
       if (!unresolvedChildDispatch(child) || !child.send) continue;
-      const outcome = await this.#chain.reviewSendOutcome?.(child.send);
+      const outcome = this.#chain.reviewSendOutcome && await reviewRead(this.#chain.reviewSendOutcome(child.send), RESTORED_READ_MS);
       if (outcome !== "landed" && outcome !== "failed") pending.add(child.send.signature);
     }
     for (const prior of Object.values(state.reviewIntents ?? {}))
@@ -9768,7 +9772,11 @@ export class AgencWallet {
       for (const charge of agent.refills) if (charge.work && charge.signature) pending.add(charge.signature);
       const registration = await this.#earn.marketplaceAgent(agent.id);
       if (registration) {
-        const waiting = await waitingHires(this.#chain, registration);
+        // What the network does not name now is found once this agent works again.
+        const waiting = await reviewRead(waitingHires(this.#chain, registration).catch(error => {
+          this.#log(`restored orders of ${agent.id}: ${describeSendFailure(error)}`);
+          return [];
+        }), RESTORED_READ_MS) ?? [];
         for (const hire of waiting) if (!obligations.some(j => j.agentId === agent.id && j.role === "working" && j.task === hire.task))
           obligations.push({ jobId: "earn_" + agent.id + "_" + hire.task, role: "working", agentId: agent.id, task: hire.task, unclaimed:true, title: "Unclaimed hire" });
       }
@@ -9777,26 +9785,53 @@ export class AgencWallet {
     return {...recovery, obligations, pendingSignatures: [...pending], drafts: portable?.drafts.length ?? 0, services: portable?.services.length ?? 0};
   }
 
-  /** The owner confirmed this device. Restoring never switches Earns back on.
-   * Reconciliation reads landed receipts; no new transaction is originated. */
+  /** Whether the network says that a step signed before the restore can still land. It lands or runs out within minutes. */
+  async #restoredSendOnItsWay(): Promise<boolean> {
+    const state = this.#store.state, agents = Object.values(state.agents);
+    const receipts: PendingListingSend[] = [
+      ...pendingBusinessPayments(state).map(payment => payment.receipt as PendingListingSend),
+      ...Object.values(state.childHires ?? {}).flatMap(child => unresolvedChildDispatch(child) && child.send ? [child.send] : []),
+      ...Object.values(state.reviewIntents ?? {}).flatMap(({ receipt, reconciled }) => receipt && !reconciled ? [receipt] : []),
+      ...agents.flatMap(agent => agent.earn.pendingListingSends ?? []),
+      ...agents.flatMap(agent => agent.refills.flatMap(({ signature, work }) => signature && work ? [{ signature, lastValidBlockHeight: work.lastValidBlockHeight }] : [])),
+    ];
+    for (const receipt of receipts) {
+      const outcome = this.#chain.workOutcome ? this.#chain.workOutcome(receipt) : this.#chain.reviewSendOutcome?.(receipt);
+      if (await outcome?.catch(() => undefined) === "pending") return true;
+    }
+    return false;
+  }
+
+  /**
+   * The owner confirmed this device. Restoring never switches Earns back on, and no new transaction is originated here.
+   * What was signed before is looked up as far as the network answers in time. The passes of this wallet look up the
+   * rest, as they do after every start, so neither a busy network nor an old job that is over holds this up.
+   */
   async confirmRestoredDevice(restoredAt: number) {
     return this.#lock("business-recovery", async () => {
-      const initial = await this.businessStatus();
-      if (!initial?.requiresConsent || initial.restoredAt !== restoredAt) throw new WalletError("NOT_ALLOWED", "Review this restore again.");
-      const money = this as AgencWallet & { operationOutcome?(id:string): Promise<unknown> };
-      for (const payment of pendingBusinessPayments(this.#store.state)) await money.operationOutcome?.(payment.id);
-      for (const jobId of Object.keys(this.#store.state.reviewIntents ?? {}))
-        await this.#reconcileReview(jobId);
+      const recovery = this.#store.state.businessRecovery;
+      if (!recovery?.requiresConsent || recovery.restoredAt !== restoredAt) throw new WalletError("NOT_ALLOWED", "Review this restore again.");
+      const until = monotonicMs() + RESTORED_LOOK_MS;
+      const look = async <T>(what: string, step: () => Promise<T>): Promise<T | null> => {
+        const left = until - monotonicMs();
+        return left <= 0 ? null : reviewRead(step().catch(error => {
+          this.#log(`restored, ${what} is looked up later: ${describeSendFailure(error)}${thrownAt(error)}`);
+          return null;
+        }), left);
+      };
+      for (const payment of pendingBusinessPayments(this.#store.state)) await look("a payment", () => this.operationOutcome(payment.id));
+      for (const jobId of Object.keys(this.#store.state.reviewIntents ?? {})) await look("a decision", () => this.#reconcileReview(jobId));
       const checks: (()=>void)[] = [];
       for (const id of Object.keys(this.#store.state.agents)) {
-        await this.#reconcileWorkAllowance(id);
-        await this.#reconcileListingSends(id);
+        await look(`a step of ${id}`, () => this.#reconcileWorkAllowance(id));
+        await look(`a listing of ${id}`, () => this.#reconcileListingSends(id));
         this.#store.update(draft => { draft.agents[id]!.earn.enabled = false; });
-        if (restoredSeller(this.#store.state, id, this.#earn.hasUnfinishedJob(id)))
+        // Done by hand: no program runs for a job, so there is no room to check.
+        if (restoredSeller(this.#store.state, id, this.#earn.hasUnfinishedJob(id)) && this.#earn.executorFor(id)?.byHand !== true)
           checks.push(await checkBusinessRoom(this.#config.earn, id, () => this.#earn.executorFor(id)));
       }
-      const current = await this.businessStatus();
-      if (current?.pendingSignatures.length) throw new WalletError("NOT_AVAILABLE", "A signed operation is still pending. Check again after confirmation.");
+      if (await look("what is on its way", () => this.#restoredSendOnItsWay()))
+        throw new WalletError("NOT_AVAILABLE", "A signed operation is still pending. Check again after confirmation.", { retryable: true });
       requireFreshRehearsals(this.#config.dataDir, restoredAt, restoredBusiness(this.#config.dataDir));
       checks.forEach(check=>check());
       this.#config.parentExecutions?.assertOpen();

@@ -124,14 +124,17 @@ function assertPassword(password: unknown): asserts password is string {
   }
 }
 
-/** The journal and the work ledgers: everything but the keys and the lock. */
+/** What a worker holds while it runs. It belongs to that process, and a wallet that comes back has none yet. */
+const WORKER_LOCK = /^earn\/[^/]+\/\.active\.lock(?:\.|$)/;
+
+/** The journal and the work ledgers: everything but the keys and the locks. */
 function carriedFiles(dataDir: string): Record<string, string> {
   const files: Record<string, string> = {};
   let count = 0, total = 0;
   const take = (relative: string): void => {
     // Device-local service directories contain passing rehearsal receipts.
     // PortableBusiness carries the immutable source files separately.
-    if (relative.split("/")[2] === "service-bundles") return;
+    if (relative.split("/")[2] === "service-bundles" || WORKER_LOCK.test(relative)) return;
     const absolute = path.join(dataDir, relative);
     let info;
     try {
@@ -496,8 +499,8 @@ export async function restoreBackup(input: {
     if (safe === null || typeof body !== "string") {
       throw new WalletError("BAD_REQUEST", "That backup is damaged and cannot be restored.");
     }
-    // Old archives could include the rehearsal cache in the worker tree.
-    if (relative.split("/")[2] === "service-bundles") continue;
+    // Old archives could include the rehearsal cache and the worker's lock in the worker tree.
+    if (relative.split("/")[2] === "service-bundles" || WORKER_LOCK.test(relative)) continue;
     let bytes = Buffer.from(body, "base64");
     if (safe === "state.json") {
       // The records were sealed a moment before the backup was noted in them.

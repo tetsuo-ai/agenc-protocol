@@ -150,3 +150,16 @@ export function describeSendFailure(error: unknown): string {
   const rest = others === 0 ? "" : `${shown.length > 0 ? " " : ""}(and ${others} other line${others === 1 ? "" : "s"})`;
   return `${words.join(" <- ")}; program logs: ${shown.join(" | ")}${rest}`;
 }
+
+/** How many calls a log line names, the nearest first. */
+const FRAMES = 8;
+const FRAME = /^\s+at (?:(?:async |new )*([\w$.#<>[\] ]{1,80}) \()?[^()\n]*?([\w.-]{1,60}:\d+:\d+)\)?$/gm;
+
+/** Where an error was thrown, for the service log: the functions and lines of this program. Never the error's words. */
+export function thrownAt(error: unknown): string {
+  if (!(error instanceof Error) || typeof error.stack !== "string") return "";
+  const words = error.stack.indexOf(error.message);
+  if (words < 0) return "";
+  const calls = [...error.stack.slice(words + error.message.length).matchAll(FRAME)].slice(0, FRAMES).map(([, name, line]) => name ? `${name} ${line}` : line);
+  return calls.length > 0 ? ` at ${calls.join(" < ")}` : "";
+}

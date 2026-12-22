@@ -26,25 +26,30 @@ export async function checkBusinessRoom(
       "Enable the isolated job room on this device first.",
     );
   let hostCheck: void | (() => void);
-  if (options.checkExecutionReady)
-    hostCheck = await options.checkExecutionReady({ agentId });
-  else {
-    const { readiness, envAllowlist } = executor;
-    if (!readiness)
-      throw new WalletError(
-        "NOT_AVAILABLE",
-        "The room self-test is unavailable.",
-      );
-    await runExecutor({
-      argv: [...readiness.argv.map((arg) =>
-        arg === "{roomCore}"
-          ? (options.liveRoomState?.().coreCommand ?? "room-agent")
-          : arg.replaceAll("{agent}", agentId),
-      ), ...admissionArgs(readiness.argv,options.liveRoomState?.())],
-      timeoutMs: readiness.timeoutMs ?? 30_000,
-      envAllowlist,
-      maxStdoutBytes: 65536,
-    });
+  try {
+    if (options.checkExecutionReady)
+      hostCheck = await options.checkExecutionReady({ agentId });
+    else {
+      const { readiness, envAllowlist } = executor;
+      if (!readiness)
+        throw new WalletError(
+          "NOT_AVAILABLE",
+          "The room self-test is unavailable.",
+        );
+      await runExecutor({
+        argv: [...readiness.argv.map((arg) =>
+          arg === "{roomCore}"
+            ? (options.liveRoomState?.().coreCommand ?? "room-agent")
+            : arg.replaceAll("{agent}", agentId),
+        ), ...admissionArgs(readiness.argv,options.liveRoomState?.())],
+        timeoutMs: readiness.timeoutMs ?? 30_000,
+        envAllowlist,
+        maxStdoutBytes: 65536,
+      });
+    }
+  } catch (error) {
+    if (error instanceof WalletError) throw error;
+    throw new WalletError("NOT_AVAILABLE", "The job room is not ready on this device. Try again in a minute.", { cause: error, retryable: true });
   }
   const current = () => {
     if (hostCheck) hostCheck();
