@@ -4749,6 +4749,8 @@ export type WorkerStatus = {
   registered: boolean;
   balanceLamports: bigint | null;
   openClaim: WorkerState["openClaim"];
+  /** Set while no new job is taken because several in a row failed. */
+  pause: WorkerState["pause"];
   submissions: SubmissionRecord[];
 };
 
@@ -4779,6 +4781,7 @@ export async function workerStatus(
     registered,
     balanceLamports,
     openClaim: state.openClaim,
+    pause: state.pause,
     submissions: state.submissions,
   };
 }

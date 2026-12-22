@@ -97,6 +97,7 @@ Subcommands:
 | `up`     | long-running: register if needed, watch claim candidates, attempt claim → execute → submit, report settlements |
 | `once`   | one sweep + claim + execute + submit, then exit — what the timers run                                          |
 | `status` | readonly: registration, wallet balance, open claim, recent submissions                                         |
+| `resume` | takes new jobs again after several in a row failed (stop `up` first)                                           |
 
 `--dry-run` on `up`/`once` previews claims without signing anything.
 
@@ -183,11 +184,17 @@ agent to read it**. The worker is built around that assumption:
   host that refuses for good (any other 4xx, such as 404 or 410) counts as a
   failed attempt.
   After `maxFailedJobsInARow` (3) given-up jobs in a row the worker takes no
-  new job (`worker.paused`) until `clearWorkerPause(stateDir)` is called. A
+  new job (`worker.paused`) until `agenc-worker resume` (or
+  `clearWorkerPause(stateDir)`) ends that. `once`, `up` and `status` say so. A
   delivered job resets the count. Only a job one of whose tries ran its work
   counts, whatever its last failure was; a job none of whose tries ran work
   (its job spec or the buyer's note could not be read, or it was too large to
   run) does not.
+- **A send without an answer is not the end of a job.** When the RPC endpoint
+  refuses or drops a send, the worker keeps the signed bytes. It sends those
+  same bytes again while their blockhash is valid. It signs again only when
+  finalized state proves that they never landed and never can, and a claim is
+  let go on the same proof. Without that proof it sends nothing and waits.
 - **It looks after its own jobs.** Once a delivery's review window has passed
   with no review, the worker sends `auto_accept_task_result` itself, so it is
   paid when a buyer goes quiet (never for contests, which cannot be

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * `agenc-worker <up|once|status>` — install a reviewed, exact package version
+ * `agenc-worker <up|once|status|resume>` — install a reviewed, exact package version
  * first; timer units never resolve mutable registry state at startup.
  *
  * - `up`     long-running: register if needed, watch claim candidates, claim →
@@ -8,6 +8,7 @@
  * - `once`   a single sweep + claim + execute + submit, then exit — what the
  *            systemd/launchd timers run (see templates/).
  * - `status` readonly: registration, wallet balance, open claim, submissions.
+ * - `resume` take new jobs again after several in a row failed.
  *
  * Config precedence: flags > `AGENC_WORKER_*` env > config file (default
  * `~/.config/agenc-worker/config.json`). `--dry-run` previews claims without
@@ -20,10 +21,11 @@ import { claimChainTime } from "./upkeep.js";
 import {
   createKeyPairSignerFromBytes,
   createSolanaRpc, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder,
-  type Address,
+  type Address, type Signature,
 } from "@solana/kit";
 import {
   createMarketplaceClient,
+  createRpcTransport,
   taskThread,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
@@ -38,9 +40,12 @@ import {
 import { createPublicUriFetcher } from "./job-spec.js";
 import { createSolanaAccountReaders } from "./account-reader.js";
 import { formatDiagnosticError } from "./redact.js";
+import { savedSendHooks } from "./send-expiry.js";
 import { findVerifiedSettlementSignature } from "./settlement.js";
+import { loadState } from "./state.js";
 import { loadSolanaKeypairFile } from "./wallet.js";
 import {
+  clearWorkerPause,
   lamportsToSol,
   runTickOnce,
   runUp,
@@ -52,12 +57,13 @@ import {
 const USAGE = `agenc-worker — one-command AgenC marketplace worker
 
 USAGE
-  agenc-worker <up|once|status> [flags]
+  agenc-worker <up|once|status|resume> [flags]
 
 SUBCOMMANDS
   up       register if needed, watch claim candidates, claim -> execute -> submit (long-running)
   once     one sweep + claim + execute + submit, then exit (what the timers run)
   status   readonly: registration, balance, open claim, recent submissions
+  resume   take new jobs again after several in a row failed (stop "up" first)
 
 FUNDING (registration and recurring work are NOT free)
   Registration stakes live ProtocolConfig.minAgentStake and pays account rent;
@@ -164,6 +170,15 @@ function flagsToConfigInput(values: {
   return input;
 }
 
+/** Several jobs in a row failed and no new one is taken. Said with every run until somebody ends it. */
+function logPause(stateDir: string): void {
+  const { pause } = loadState(stateDir);
+  if (pause !== null) {
+    logLine({ event: "worker.paused", since: pause.since, reason: pause.reason,
+      note: 'No new job is taken. Run "agenc-worker resume" once the cause is dealt with.' });
+  }
+}
+
 /** Load the 64-byte Solana keypair JSON and build a kit signer. */
 async function loadSigner(walletPath: string) {
   try {
@@ -182,7 +197,13 @@ async function buildContext(
 ): Promise<{ ctx: WorkerContext; rpc: ReturnType<typeof createSolanaRpc> }> {
   const signer = await loadSigner(config.walletPath);
   const rpc = createSolanaRpc(config.rpcUrl);
-  const client = createMarketplaceClient({ rpc, signer });
+  const transport = createRpcTransport({ rpc });
+  // A saved send can be older than the statuses a node keeps at hand.
+  transport.getSignatureStatus = async (signature) => {
+    const [status] = (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value;
+    return status ? { confirmationStatus: status.confirmationStatus ?? null, err: status.err } : null;
+  };
+  const client = createMarketplaceClient({ transport, signer });
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(
     async (address) => {
       const { value } = await rpc
@@ -202,7 +223,9 @@ async function buildContext(
     config,
     client,
     signer,
-    tokenClaimClient: authority => createMarketplaceClient({ rpc, signer: authority }),
+    tokenClaimClient: authority => createMarketplaceClient({ transport, signer: authority }),
+    // A send without an answer (a busy or refusing node) is sent again or settled, never waited for without an end.
+    ...savedSendHooks(rpc),
     async simulateTokenClaim(transaction) {
       const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(transaction), {
         sigVerify: false, replaceRecentBlockhash: true, encoding: "base64", commitment: "confirmed",
@@ -282,7 +305,7 @@ async function main(): Promise<number> {
     return values.help === true ? 0 : 2;
   }
   const subcommand = positionals[0];
-  if (subcommand !== "up" && subcommand !== "once" && subcommand !== "status") {
+  if (subcommand !== "up" && subcommand !== "once" && subcommand !== "status" && subcommand !== "resume") {
     process.stderr.write(`unknown subcommand: ${subcommand}\n\n${USAGE}`);
     return 2;
   }
@@ -294,6 +317,10 @@ async function main(): Promise<number> {
     configFromEnv(process.env),
     loadConfigFile(configPath, { explicit: values.config !== undefined }),
   );
+  if (subcommand === "resume") {
+    process.stdout.write(clearWorkerPause(config.stateDir) ? "The worker takes new jobs again.\n" : "The worker was not paused.\n");
+    return 0;
+  }
   const dryRun = values["dry-run"] === true;
   const { ctx, rpc } = await buildContext(config, dryRun);
 
@@ -309,6 +336,8 @@ async function main(): Promise<number> {
       `agent pda:   ${status.agentPda ?? "(none)"}`,
       `registered:  ${status.registered ? "yes" : "no"}`,
       `open claim:  ${status.openClaim === null ? "none" : `${status.openClaim.task} (since ${status.openClaim.claimedAt})`}`,
+      ...(status.pause === null ? [] :
+        [`paused:      since ${status.pause.since}, no new job is taken: ${status.pause.reason}. "agenc-worker resume" ends this.`]),
       `submissions: ${status.submissions.length}`,
     ];
     for (const record of status.submissions.slice(-10)) {
@@ -334,6 +363,7 @@ async function main(): Promise<number> {
       outcome: result.outcome?.status ?? "idle",
       settlements: result.settlements.length,
     });
+    logPause(config.stateDir);
     return result.outcome?.status === "execution-failed" ? 1 : 0;
   }
 
@@ -345,6 +375,7 @@ async function main(): Promise<number> {
   };
   process.once("SIGINT", () => stop("SIGINT"));
   process.once("SIGTERM", () => stop("SIGTERM"));
+  logPause(config.stateDir);
   await runUp(ctx, { signal: controller.signal });
   return 0;
 }

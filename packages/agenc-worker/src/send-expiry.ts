@@ -1,4 +1,4 @@
-// Proof that a signed transaction this wallet saved never landed and never can.
+// Proof that a signed transaction that was saved never landed and never can.
 // Settling a payment as failed releases its payer and its allowance, so a wrong
 // "it expired" is a possible second payment. A signature that is merely missing
 // is not enough: a lagging node has not seen it yet, and a node without history
@@ -11,7 +11,10 @@ import {
   type Blockhash, type GetBlockApi, type GetEpochInfoApi, type GetSignatureStatusesApi,
   type GetSignaturesForAddressApi, type IsBlockhashValidApi, type Rpc, type Signature,
 } from "@solana/kit";
-import type { PendingListingSend } from "./transport-scope.js";
+import type { WorkerContext } from "./runtime.js";
+
+/** What is kept of a signed transaction whose outcome is not known yet. */
+export interface SavedSend { signature: string; lastValidBlockHeight: string; signedTransaction?: string }
 
 type ExpiryRpc = Rpc<GetEpochInfoApi & IsBlockhashValidApi & GetSignatureStatusesApi & GetSignaturesForAddressApi & GetBlockApi>;
 
@@ -32,7 +35,7 @@ const HISTORY_PAGES = 40;
  *    from without containing the signature.
  * False means "not proven", never "landed". Errors are the caller's "not proven".
  */
-export async function provenNeverLanded(rpc: ExpiryRpc, receipt: PendingListingSend): Promise<boolean> {
+export async function provenNeverLanded(rpc: ExpiryRpc, receipt: SavedSend): Promise<boolean> {
   if (!receipt.signedTransaction) return false;
   const tx = getTransactionDecoder().decode(Buffer.from(receipt.signedTransaction, "base64"));
   if (getSignatureFromTransaction(tx) !== receipt.signature) return false;
@@ -72,4 +75,23 @@ export async function provenNeverLanded(rpc: ExpiryRpc, receipt: PendingListingS
     before = oldest.signature;
   }
   return false;
+}
+
+/**
+ * What a worker on a plain connection needs to go on after a send without an answer: whether a saved transaction can
+ * still land, and what became of an automatic claim. Both read finalized state, and "pending" is the answer to any doubt.
+ */
+export function savedSendHooks(rpc: ExpiryRpc): Required<Pick<WorkerContext, "operationLifetime" | "automaticClaimOutcome">> {
+  return {
+    operationLifetime: {
+      blockhashValid: async blockhash => (await rpc.isBlockhashValid(blockhash as Blockhash, { commitment: "confirmed" }).send()).value,
+      neverLanded: receipt => provenNeverLanded(rpc, receipt),
+    },
+    async automaticClaimOutcome({ signature, lastValidBlockHeight, signedTransaction }) {
+      const [status] = (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value;
+      if (status) return status.confirmationStatus !== "finalized" ? "pending" : status.err === null ? "landed" : "failed";
+      if (!lastValidBlockHeight || !signedTransaction) return "pending";
+      return await provenNeverLanded(rpc, { signature, lastValidBlockHeight, signedTransaction }).catch(() => false) ? "expired" : "pending";
+    },
+  };
 }

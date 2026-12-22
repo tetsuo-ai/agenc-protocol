@@ -35,6 +35,7 @@ import {
 import {
   createSolanaAccountReaders,
   findVerifiedSettlementSignature,
+  provenNeverLanded,
   type AccountInfoReader, type WorkSimulation, type WorkerContext,
 } from "@tetsuo-ai/agenc-worker";
 import type { WalletNetwork } from "./client/types.js";
@@ -50,7 +51,6 @@ import {
 } from "./settlement.js";
 import { readProtocolConfig } from "./market.js";
 import { reviewBlockhash } from "./review-blockhash.js";
-import { provenNeverLanded } from "./send-expiry.js";
 import { finalityReader } from "./finality.js";
 import type { FinalityRow } from "./client/owner-guard.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
