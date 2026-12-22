@@ -742,7 +742,7 @@ function refill(s) {
 
 /** A refusal by the program or the chain is an answer. Anything else is a mistake in this test. */
 const suspicious =
-  /ArithmeticOverflow|CorruptedData|panicked|UnbalancedInstruction|InsufficientFundsForRent|ExternalAccount|AccountDidNotSerialize|InvalidRealloc|exceeded|insufficient lamports|InsufficientEscrow/;
+  /ArithmeticOverflow|CorruptedData|panicked|UnbalancedInstruction|InsufficientFundsForRent|ExternalAccount|AccountDidNotSerialize|InvalidRealloc|exceeded CUs|ComputationalBudgetExceeded|ProgramFailedToComplete|insufficient lamports|InsufficientEscrow/;
 async function attempt(s, name, work, seen) {
   s.w.svm.expireBlockhash();
   const undo = !seen.quiet && !s.token && name !== "gift" && s.r.chance(0.06) ? refill(s) : null;
