@@ -697,6 +697,8 @@ const MAX_OFFERS_PER_AGENT = 10;
 /** How many earlier jobs may still wait for payment while a new hire is taken. */
 const OFFER_SPARE_JOBS = 4n;
 const DAY_SECS = 24 * 60 * 60;
+/** Less than this from somebody else, far below a cent, stands in the money history only. As lines of the activity such amounts would push the rest out. */
+const LEAST_LISTED_LAMPORTS = 50_000n;
 /** How long whoever takes a posted request has to deliver, unless it says otherwise. */
 const DEFAULT_REQUEST_DAYS = 7;
 
@@ -13534,7 +13536,8 @@ export class AgencWallet {
         if (this.#closed) break;
         await indexAccountChanges(this.#chain, this.#store, account, this.mainAddress, own, (draft, row) => {
           received = true;
-          this.#note(draft, { kind: "added", text: "Money arrived in your balance.", lamports: BigInt(row.delta) + BigInt(row.payerFee), signature: row.signature });
+          const lamports = BigInt(row.delta) + BigInt(row.payerFee);
+          if (lamports >= LEAST_LISTED_LAMPORTS) this.#note(draft, { kind: "added", text: "Money arrived in your balance.", lamports, signature: row.signature });
         }, reads, (draft, row) => {
           if (this.#usdcActivity(draft, row)) received = true;
         }, { token: this.#historyTokens.get(id) != null || tokenOwners.has(account), unfinishedOnly: mode === "unfinished" });

@@ -19,6 +19,19 @@ async function arrivals(w: World): Promise<string[]> {
 }
 
 describe("money arriving in the main balance", () => {
+  it("has a line of its own from an amount somebody can mean, and every amount is in the history", async () => {
+    world = await startWorld();
+    const { wallet, sandbox } = world;
+    await wallet.tick();
+    const [start, amounts] = [(await wallet.readMoneyHistory()).rows.length, [1n, 2n, 890_880n, 49_999n, 50_000n]];
+    for (const lamports of amounts) sandbox.fund(wallet.mainAddress, lamports);
+    await wallet.overview({ fresh: true });
+    await wallet.tick();
+    const lines = (await wallet.listActivity()).filter((entry) => entry.kind === "added").map((entry) => entry.amount?.lamports);
+    expect(lines.sort()).toEqual(["50000", (5n * SOL).toString(), "890880"]);
+    expect((await wallet.readMoneyHistory()).rows.slice(0, -start).map((row) => row.delta).sort()).toEqual(amounts.map(String).sort());
+  });
+
   it("is not said of a job's deposits coming back", async () => {
     world = await startWorld();
     const { wallet, sandbox, listing, clock } = world;
