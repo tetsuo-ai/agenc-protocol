@@ -340,7 +340,9 @@ Notes:
 - **stateDir** — holds the worker's 32-byte agent id, the at-most-one open
   claim, privately persisted executor stdout while upload/submission is in
   flight, the submission ledger used to report settlements, and the jobs it
-  gave up (each with its name, its listing when it was a hire, and why). `up`/`once`
+  gave up (each with its name, its listing when it was a hire, and why). `once`
+  also leaves `looks.json` there: what the network did not show it at the last
+  runs, because one such answer decides nothing. `up`/`once`
   take an exclusive active lock, so the same state directory cannot be driven
   by two worker processes concurrently. Linux locks include boot ID and process
   start time to survive PID reuse. On platforms where that identity is not

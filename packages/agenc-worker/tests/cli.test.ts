@@ -2,7 +2,7 @@
 // is no end of a job: the saved send goes out again or is settled, and never a second one beside it.
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -55,11 +55,11 @@ async function world() {
       lastTaskCreated: 0n, lastDisputeInitiated: 0n, taskCount24h: 0, disputeCount24h: 0, rateLimitWindowStart: 0n, activeDisputeVotes: 0,
       lastVoteTimestamp: 0n, lastStateUpdate: 0n, disputesAsDefendant: 0, reserved: new Uint8Array(4) }))],
   ]);
-  const holdJob = () => {
+  const holdJob = (status = TaskStatus.InProgress) => {
     accounts.set(TASK, new Uint8Array(getTaskEncoder().encode({
       taskId: new Uint8Array(32).fill(1), creator: CREATOR, requiredCapabilities: 1n, description: new Uint8Array(64).fill(2),
       constraintHash: Buffer.from("agenc-manual-validation-v2-seed!"), rewardAmount: 4_200_000n, maxWorkers: 1, currentWorkers: 1,
-      status: TaskStatus.InProgress, taskType: TaskType.Exclusive, createdAt: 1n, deadline: BigInt(NOW + 86_400), completedAt: 0n, escrow: NONE,
+      status, taskType: TaskType.Exclusive, createdAt: 1n, deadline: BigInt(NOW + 86_400), completedAt: 0n, escrow: NONE,
       result: new Uint8Array(64), completions: 0, requiredCompletions: 1, bump: 250, protocolFeeBps: 100, dependsOn: NONE,
       dependencyType: DependencyType.Data, minReputation: 0, rewardMint: null, operator: NONE, operatorFeeBps: 0, reserved: new Uint8Array(16),
       referrer: NONE, referrerFeeBps: 0 })));
@@ -129,7 +129,7 @@ async function world() {
   });
   const save = (openClaim: OpenClaim | null, more: Partial<ReturnType<typeof emptyState>> = {}) =>
     saveState(dir, { ...emptyState(), agentIdHex: Buffer.from(agentId).toString("hex"), openClaim, ...more });
-  return { dir, signer, node, sent, statuses, holdJob, save, run };
+  return { dir, signer, node, sent, statuses, holdJob, save, run, accounts, claimPda };
 }
 
 const text = Buffer.from("Finished work.");
@@ -193,6 +193,21 @@ describe("the command line worker", { timeout: 60_000 }, () => {
     expect((await run("once")).events).toContainEqual(expect.objectContaining({ event: "tick.done", outcome: "idle" }));
     expect(loadState(dir).openClaim).toBeNull();
     expect(sent).toEqual([]);
+  });
+
+  it("lets go of a job that is open again without its claim at a later run, not at the first look", async () => {
+    const { run, dir, save, holdJob, accounts, claimPda } = await world();
+    holdJob(TaskStatus.Open);
+    accounts.delete(claimPda);
+    const { execution: _none, ...claimed } = finished;
+    save({ ...claimed, phase: "claimed" });
+    expect((await run("once")).events).toContainEqual(expect.objectContaining({ event: "tick.done", outcome: "execution-failed" }));
+    expect(loadState(dir).openClaim).toMatchObject({ task: TASK });
+    // Each run is a process of its own. The next one goes on from what this one saw.
+    const looks = path.join(dir, "looks.json");
+    if (existsSync(looks)) writeFileSync(looks, JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(readFileSync(looks, "utf8")) as Record<string, number>).map(([key, at]) => [key, at - 61_000]))));
+    expect((await run("once")).events).toContainEqual(expect.objectContaining({ event: "tick.done", outcome: "idle" }));
+    expect(loadState(dir)).toMatchObject({ openClaim: null, failedJobs: [expect.objectContaining({ task: TASK, cause: "expired", claimReleased: true })] });
   });
 
   it("says that it takes no new jobs after several failed, and takes them again when told to", async () => {

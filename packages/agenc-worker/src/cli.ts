@@ -16,7 +16,10 @@
  *
  * @module cli
  */
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { monotonicMs } from "./boot-clock.js";
 import { claimChainTime } from "./upkeep.js";
 import {
   createKeyPairSignerFromBytes,
@@ -168,6 +171,28 @@ function flagsToConfigInput(values: {
     input.executorTimeoutMs = values["executor-timeout"];
   }
   return input;
+}
+
+/** Where a single run leaves what the network did not show it (`goneLooks`), for the next run. Nothing depends on it but time. */
+const LOOKS_FILE = "looks.json";
+
+/** The looks of the runs before, on the clock since the computer started. After a restart of the computer they begin again. */
+function readLooks(stateDir: string): Map<string, number> {
+  try {
+    const saved = Object.entries(JSON.parse(readFileSync(join(stateDir, LOOKS_FILE), "utf8")) as Record<string, unknown>);
+    const now = monotonicMs();
+    return new Map(saved.filter((look): look is [string, number] => typeof look[1] === "number" && look[1] <= now));
+  } catch {
+    return new Map();
+  }
+}
+
+function writeLooks(stateDir: string, looks: ReadonlyMap<string, number>): void {
+  const file = join(stateDir, LOOKS_FILE);
+  try {
+    if (looks.size === 0) rmSync(file, { force: true });
+    else writeFileSync(file, JSON.stringify(Object.fromEntries(looks)), { mode: 0o600 });
+  } catch { /* The next run looks again. */ }
 }
 
 /** Several jobs in a row failed and no new one is taken. Said with every run until somebody ends it. */
@@ -356,7 +381,9 @@ async function main(): Promise<number> {
   }
 
   if (subcommand === "once") {
-    const result = await runTickOnce(ctx);
+    // Each run is a process of its own. What has to be seen twice goes on from what the run before saw.
+    const looks = ctx.goneLooks = readLooks(config.stateDir);
+    const result = await runTickOnce(ctx).finally(() => writeLooks(config.stateDir, looks));
     logLine({
       event: "tick.done",
       candidates: result.candidateCount,
