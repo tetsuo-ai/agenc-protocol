@@ -8495,7 +8495,8 @@ export class AgencWallet {
     const job = this.#reviewJob(jobId, agentId);
     const provider = await reviewRead(this.#reviewProvider(job));
     const task = job.task as Address | null;
-    if (!task || !provider) return { entries: [], historyAvailable: !task, termsAvailable: !task, resubmitBy: null, quote: null, draft: null };
+    const notes = { notesPublic: true as const, ...(this.#noteNeedsConsent(job) && { notesNeedConsent: true as const }) };
+    if (!task || !provider) return { entries: [], historyAvailable: !task, termsAvailable: !task, resubmitBy: null, quote: null, draft: null, ...notes };
     const [claim] = await findClaimPda({ task, bidder: provider });
     const rate = await reviewRead(this.#displayRate());
     // A terms read waits for the costs as long as the connection needs (REVIEW_TERMS_MS), still bounded;
@@ -8577,7 +8578,17 @@ export class AgencWallet {
         ...(notSent && { notSent: true as const }), ...(again && { review: again }) } }),
       historyIncomplete: history?.missing === true, historyAvailable: history?.complete === true, termsAvailable: terms !== null,
       resubmitBy: terms?.resubmitBy ?? null, quote,
-      draft: draft && draft.quoteId === terms?.quote?.id ? draft : null };
+      draft: draft && draft.quoteId === terms?.quote?.id ? draft : null, ...notes };
+  }
+
+  /**
+   * Whether the person has to agree that the note of a decision is public: the files of this job are for its two sides
+   * only. So does a job whose text is not known here (a taken one between two rounds) or cannot be read.
+   */
+  #noteNeedsConsent(job: JobRecord): boolean {
+    if (job.request === "" && job.acceptance.length === 0) return true;
+    try { return !!(privateRequirementFromSpec(job.jobSpec) ?? privateRequirementFromSpec({ acceptance: job.acceptance })); }
+    catch { return true; }
   }
 
   async draftReview(jobId: string, action: ReviewAction, note: string, attachments?: ReviewAttachment[], agentId?: string): Promise<ReviewDraft> {
@@ -8903,6 +8914,8 @@ export class AgencWallet {
     if (!isOwner) throw this.#reviewRequired(false);
     const initial = this.#reviewJob(jobId);
     if (!initial.task || !input) throw new WalletError("BAD_REQUEST", "Choose a delivery to review.");
+    if (input.publicNote !== true && this.#noteNeedsConsent(initial))
+      throw new WalletError("NOT_ALLOWED", "Anybody can read the note and files of a decision, also when the job's own files are private. Confirm that first. Nothing was sent.");
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
     try {
       await approvedSend(() => this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner")),

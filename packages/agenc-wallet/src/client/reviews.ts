@@ -10,6 +10,8 @@ export interface ReviewDraft {
 }
 export interface ReviewConfirmation extends ReviewDraft {
   files?: { name: string; base64: string }[];
+  /** The person was told that anybody can read this note and these files. Needed when the record says `notesNeedConsent`. */
+  publicNote?: true;
 }
 export interface ReviewQuote {
   id: string;
@@ -102,4 +104,8 @@ export interface ReviewRecord {
   resubmitBy: number | null;
   quote: ReviewQuote | null;
   draft: ReviewDraft | null;
+  /** The note and files of a change request, a turn-down or a dispute are published: anybody can read them. Absent from wallets before 0.1.39. */
+  notesPublic?: true;
+  /** The job has private files, or its text is not known just now: such a decision is sent only with `publicNote`. */
+  notesNeedConsent?: true;
 }
