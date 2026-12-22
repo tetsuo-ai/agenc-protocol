@@ -22,7 +22,7 @@ it.each(["stays away", "comes back"])("gives a job back in its free first hour w
   await setEarnWithApproval(world.wallet, agent.id, true, 10);
   const job = await world.sandbox.postOpenJob({ title: "First", instructions: "Write two lines.", rewardLamports: 1_000n * CENT, deadlineSeconds: 24 * 3_600 });
   const buyer = getTaskDecoder().decode((await world.sandbox.chain.readAccount(job.task))!).creator;
-  await eventually(() => loadState(folder).openClaim?.phase === "claimed", 30_000);
+  await eventually(async () => loadState(folder).openClaim?.phase === "claimed", 30_000);
   const [bidder] = await findAgentPda({ agentId: hexToBytes(loadState(folder).agentIdHex!) });
   const [claim] = await findClaimPda({ task: job.task as Address, bidder });
   const open = () => world!.sandbox.market.svm.getAccount(claim).exists;
@@ -37,7 +37,7 @@ it.each(["stays away", "comes back"])("gives a job back in its free first hour w
     return;
   }
   world.sandbox.advanceClock(7 * 60);
-  await eventually(() => loadState(folder).failedJobs.some(row => row.task === job.task && row.claimReleased), 30_000);
+  await eventually(async () => loadState(folder).failedJobs.some(row => row.task === job.task && row.claimReleased), 30_000);
   expect(open()).toBe(false);
   expect((await world.wallet.listJobs({ role: "working" }, true)).find(row => row.task === job.task)).toMatchObject({ status: "failed",
     statusText: "Your agent could not do this job: its job room was not ready. It was given back and the deposit came back." });
