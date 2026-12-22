@@ -25,6 +25,11 @@ export interface ReviewQuote {
   treasury?: string;
   payer?: string;
   dailyLimitCents?: number | null;
+  /**
+   * SOL the paying agent's own balance lacks for each decision, counted anew at each read: its cost and the network's
+   * minimum. Behind the owner's lock only. Empty: enough is there. Absent: not known.
+   */
+  missing?: { approve?: Money; change?: Money; reject?: Money };
   /** Only true permits payment. Null means the required files still need checking. */
   canPay: boolean | null;
   paymentBlockedReason?: string;

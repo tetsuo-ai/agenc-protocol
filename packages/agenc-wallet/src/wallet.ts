@@ -286,6 +286,10 @@ const MAIN_KEY = "main";
 /** Behind the owner's lock the main key is closed: files staged for an order are kept under a key of their own. */
 const STAGING_KEY = "staging";
 const AGENT_SHORT = "The agent's balance is too low for this.";
+type Spendable = { sol: bigint; usdc: bigint };
+/** What is missing for an order, to the last unit. Zero or less: enough is there. */
+const lacking = (job: JobRecord, deposits: bigint, has: Spendable): Spendable => ({
+  sol: (job.mint ? 0n : BigInt(job.priceLamports)) + deposits - has.sol, usdc: job.mint ? BigInt(job.priceLamports) - has.usdc : 0n });
 const OWNER_PAID_TEXT = "Your own balance paid for this order before it was locked. AgenC only follows it: paying, cancelling and taking money back need your passphrase.";
 /**
  * A payment for a safety check that was sent is given this long to show up
@@ -1209,6 +1213,7 @@ export class AgencWallet {
         this.#emit({ type: "activity" });
         this.#emit({ type: "overview" });
       },
+      withdrawForgotten: agentId => this.#withdrawForgotten(agentId),
     });
     this.#discovery = new ServiceDiscovery({
       rate: () => this.#displayRate(), listServices: (filters) => this.#services.listServices(filters),
@@ -3496,14 +3501,33 @@ export class AgencWallet {
   /** What the agent's own balance lacks for an order that waits although the limits cover it, or null when nothing is missing. */
   async #missingMoney(job: JobRecord, deposits: bigint): Promise<string | null> {
     if (job.payer !== "agent") return null;
-    const address = this.#agentRecord(job.agentId).address as Address;
-    const { sol, usdc } = job.mint ? await this.#readBalancesNow("payment", address) : { sol: await this.#chain.getBalance(address), usdc: 0n };
-    const price = BigInt(job.priceLamports);
-    const lamports = (job.mint ? 0n : price) + deposits + await this.#floor() + await this.#serviceHold(address) - sol;
-    const add = [...(job.mint && usdc < price ? [usdcText(price - usdc)] : []),
+    const { sol, usdc } = lacking(job, deposits, await this.#spendable(job));
+    const add = [...(usdc > 0n ? [usdcText(usdc)] : []),
       // Rounded up to a figure a person can type.
-      ...(lamports > 0n ? [solText((lamports + 99_999n) / 100_000n * 100_000n)] : [])];
+      ...(sol > 0n ? [solText((sol + 99_999n) / 100_000n * 100_000n)] : [])];
     return add.length === 0 ? null : `${AGENT_SHORT} Add ${add.join(" and ")}, then approve this quote.`;
+  }
+
+  /** What the agent can spend on its order now: its balance without the network's minimum and what its live service keeps aside. */
+  async #spendable(job: JobRecord): Promise<Spendable> {
+    const address = this.#agentRecord(job.agentId).address as Address;
+    const [{ sol, usdc }, floor, hold] = await Promise.all([
+      job.mint ? this.#readBalancesNow("payment", address) : this.#chain.getBalance(address).then(sol => ({ sol, usdc: 0n })),
+      this.#floor(), this.#serviceHold(address)]);
+    return { sol: sol - floor - hold, usdc };
+  }
+
+  /** Behind the owner's lock a waiting quote says what the paying agent's balance lacks for it at this moment. */
+  async #withMissing(view: ApprovalView, reads = new Map<string, Promise<Spendable | null>>()): Promise<ApprovalView> {
+    const job = this.#store.state.jobs[view.jobId];
+    if (!this.ownerGuard || job?.payer !== "agent" || job.phase !== "needs_approval" || !job.approvedCosts) return view;
+    // A quote can be read without the network too, then without this. Quotes that are read together share one look.
+    const key = `${job.agentId} ${job.mint ?? ""}`;
+    if (!reads.has(key)) reads.set(key, reviewRead(this.#spendable(job)));
+    const has = await reads.get(key)!;
+    if (has === null) return view;
+    const { sol, usdc } = lacking(job, BigInt(job.approvedCosts.total), has), rate = this.#store.state.approvals[view.id]?.quoteRate ?? null;
+    return { ...view, missing: { ...(sol > 0n && { sol: money(sol, rate) }), ...(usdc > 0n && { usdc: money(usdc, null, USDC) }) } };
   }
 
   async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
@@ -3573,7 +3597,7 @@ export class AgencWallet {
       if (allowed) {
         await this.#advance(job.id);
         const pending = this.#store.state.approvals[approvalId]!;
-        return { job: await this.#jobView(this.#jobRecord(job.id), false), approval: pending.status === "pending" ? approvalView(pending, name, rate) : null };
+        return { job: await this.#jobView(this.#jobRecord(job.id), false), approval: pending.status === "pending" ? await this.#withMissing(approvalView(pending, name, rate)) : null };
       }
       job.phase = "needs_approval";
     }
@@ -3605,7 +3629,7 @@ export class AgencWallet {
     }
     return {
       job: await this.#jobView(job, record.agentId === ""),
-      approval: approvalView(approval, name, rate),
+      approval: await this.#withMissing(approvalView(approval, name, rate)),
     };
   }
 
@@ -3647,7 +3671,7 @@ export class AgencWallet {
     const name = agentId === "" ? "You" : this.#store.state.agents[agentId]?.name ?? "An agent";
     return {
       job: await this.#jobView(existing, agentId === ""),
-      approval: approval === undefined ? null : approvalView(approval, name, rate),
+      approval: approval === undefined ? null : await this.#withMissing(approvalView(approval, name, rate)),
     };
   }
 
@@ -3681,7 +3705,8 @@ export class AgencWallet {
    * activity once it is there.
    */
   async #foreignSettlement(job: JobRecord): Promise<string | null> {
-    const look = this.#chain.findSettlementSignature;
+    // In a wallet without the lock this read stays as it is.
+    const look = this.ownerGuard ? this.#chain.findEndSignature : this.#chain.findSettlementSignature;
     if (job.outcome === null || job.task === null || job.terms?.contest || !look ||
         job.signatures.accept || job.signatures.cancel || job.signatures.settle ||
         Math.abs(this.#now() - (this.#paymentLooks.get(job.id) ?? 0)) < PAYMENT_LOOK_MS) return null;
@@ -3975,6 +4000,12 @@ export class AgencWallet {
   }
 
   async getApproval(id: string) {
+    const approval = await this.#withMissing(this.#savedApproval(id).approval);
+    // It can have been decided during that look.
+    return { ...this.#savedApproval(id), approval };
+  }
+
+  #savedApproval(id: string) {
     const entry = this.#panelQuotes.get(id)?.approval ?? this.#store.state.approvals[id];
     if (!entry) throw new WalletError("NOT_FOUND", "That quote is no longer available.");
     const name = entry.agentId === "" ? "You" : this.#store.state.agents[entry.agentId]?.name ?? "An agent";
@@ -3983,18 +4014,19 @@ export class AgencWallet {
 
   async approvalListPage(after?: string) {
     const page = await this.approvalPage(after);
-    const approvals: ApprovalView[] = [];
+    const approvals: ApprovalView[] = [], reads = new Map<string, Promise<Spendable | null>>();
+    const asRead = () => Promise.all(approvals.map(view => this.#withMissing(view, reads)));
     let bytes = 0;
     for (const { id } of page.entries) {
-      const { approval } = await this.getApproval(id);
+      const { approval } = this.#savedApproval(id);
       bytes += Buffer.byteLength(JSON.stringify(approval)) + 1;
       if (bytes > 512 * 1024 && approvals.length) {
         const last = approvals.at(-1)!;
-        return { approvals, next: String(last.createdAt).padStart(16, "0") + ":" + last.id };
+        return { approvals: await asRead(), next: String(last.createdAt).padStart(16, "0") + ":" + last.id };
       }
       approvals.push(approval);
     }
-    return { approvals, next: page.next };
+    return { approvals: await asRead(), next: page.next };
   }
 
   async approvalOutcome(id: string) {
@@ -4006,7 +4038,7 @@ export class AgencWallet {
       if (receipt) return { status: receipt.phase === "declined" ? "declined" as const : "approved" as const, job: await this.#jobView(receipt, true) };
       throw new WalletError("NOT_FOUND", "That quote is no longer available.");
     }
-    const { status, approval } = await this.getApproval(id);
+    const { status, approval } = this.#savedApproval(id);
     const job = panel?.job ?? this.#jobRecord(entry.jobId);
     return { status, approval, job: await this.#jobView(job, true) };
   }
@@ -7811,7 +7843,7 @@ export class AgencWallet {
    * by hand: it tells its owner of a payment when that very transaction is final.
    */
   async #withPayment(job: JobRecord): Promise<JobRecord> {
-    const look = this.#chain.findSettlementSignature;
+    const look = this.#chain.findEndSignature;
     if (job.outcome !== "paid" || !job.task || job.signatures.accept || !look || !this.#earn.executorFor(job.agentId)?.byHand ||
         Math.abs(this.#now() - (this.#paymentLooks.get(job.id) ?? 0)) < PAYMENT_LOOK_MS) return job;
     this.#paymentLooks.set(job.id, this.#now());
@@ -8343,6 +8375,18 @@ export class AgencWallet {
     });
   }
 
+  /** The same for each decision on a delivery. Unlike an order, a decision may also take the last lamport. */
+  async #missingForReview(job: JobRecord, quote: ReviewQuote, rate: number | null): Promise<void> {
+    if (!this.ownerGuard || job.role !== "buying" || job.payer !== "agent") return;
+    const has = await reviewRead(Promise.all([
+      this.#spendingJob.run(job.id, () => this.#chain.getBalance(this.#agentRecord(job.agentId).address as Address)), this.#floor()]));
+    if (has === null) return;
+    const [balance, floor] = has;
+    const lacks = (cost: Money) => BigInt(cost.lamports) === balance ? 0n : BigInt(cost.lamports) + floor - balance;
+    const fee = lacks(quote.fee), rejection = lacks(quote.rejectionTotal);
+    quote.missing = { ...(fee > 0n && { approve: money(fee, rate), change: money(fee, rate) }), ...(rejection > 0n && { reject: money(rejection, rate) }) };
+  }
+
   async #reviewOutputAgreement(job: JobRecord, privateInputs: ReturnType<typeof privateRequirementFromSpec>) {
     return privateInputs ? approvedOutputs(await this.#stagingJournal(), privateInputs) : publishedOutputs(job.jobSpec);
   }
@@ -8395,6 +8439,7 @@ export class AgencWallet {
     ]);
     const quote = terms?.quote ?? null;
     if (quote?.canPay) quote.claim = claim;
+    if (quote) await this.#missingForReview(job, quote, rate);
     const files = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId,
       job.result?.files?.length ? "payment" : "review"), termsWait()) : undefined;
     if (quote && files !== undefined) {
@@ -10350,10 +10395,13 @@ export class AgencWallet {
   async #checkRecords(agentId: string): Promise<void> {
     if (!this.ownerGuard || this.#recordsChecked.has(agentId)) return;
     const { signed, address } = this.#agentRecord(agentId);
-    const behind = signed !== undefined && await missedStep(() => this.#agentRecord(agentId).signed!, address as Address, this.#chain);
+    const { missed: behind, others } = signed ? await missedStep(() => this.#agentRecord(agentId).signed!, address as Address, this.#chain) : { missed: false, others: [] };
     const since = signed && !behind ? signed.since : (await this.#readTrackingClock(true)).seconds * 1000;
     this.#recordsChecked.add(agentId);
-    if (signed && !behind) return;
+    if (signed && !behind) {
+      if (others.some(signature => !signed.others?.includes(signature))) this.#store.update(draft => { draft.agents[agentId]!.signed!.others = others; });
+      return;
+    }
     this.#store.update(draft => {
       const agent = draft.agents[agentId]!;
       // What it lacks is known now, so it remembers anew from here.
@@ -11872,6 +11920,30 @@ export class AgencWallet {
     });
     this.#emit({ type: "overview" });
     return this.#oneAgentView(agentId);
+  }
+
+  /** Behind the owner's lock: services of an agent that are on offer and in no record (found-orders.ts). They can be put on offer again. */
+  async #withdrawForgotten(agentId: string): Promise<boolean> {
+    // Until then the old computer may still do their orders.
+    if (this.#store.state.businessRecovery?.requiresConsent) return false;
+    const agent = this.#agentRecord(agentId);
+    await this.#earn.knowRegistration(agentId, agent.address as Address);
+    const provider = await this.#earn.marketplaceAgent(agentId);
+    if (provider === null) return true;
+    const onOffer = (await listingsOf(this.#chain, provider)).filter(({ listing }) => Number(listing.state) === LISTING_STATE_ACTIVE);
+    // Read after the marketplace: one that goes on offer in this moment stands in the records first.
+    const known = new Set(agentOffers(this.#agentRecord(agentId)).map(offer => offer.listingIdHex));
+    const forgotten = onOffer.filter(({ listing }) => !known.has(values.bytesToHex(new Uint8Array(listing.listingId))));
+    if (forgotten.length === 0) return true;
+    await sendListingStates(this.#chain, await this.#signer(agent.keyId), provider, forgotten.map(({ address }) => address), "Paused");
+    this.#dropBalances();
+    this.#store.update(draft => {
+      for (const { listing } of forgotten) this.#note(draft, { kind: "note", agentId, jobId: null,
+        text: `The service "${values.decodeListingName(new Uint8Array(listing.name))}" was missing here. It was found on the marketplace and taken off offer.` });
+    });
+    this.#emit({ type: "activity" });
+    this.#emit({ type: "overview" });
+    return true;
   }
 
   /** The agent takes one of its own services off offer, in a wallet that follows who is here. Putting it back is the owner's. */

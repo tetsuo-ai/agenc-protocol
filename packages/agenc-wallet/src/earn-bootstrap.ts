@@ -1,5 +1,5 @@
 import { USDC_MINT } from "@tetsuo-ai/marketplace-sdk";
-import { lstatSync, readFileSync, watch } from "node:fs";
+import { lstatSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import type { WalletNetwork } from "./client/types.js";
 import { liveRoomSelection, type LiveRoom } from "./room-selection.js";
@@ -233,13 +233,19 @@ export function earnOptions(bootstrap: Bootstrap): EarnOptions {
     path.isAbsolute(chosenRoomSetting)
       ? {
           watchChosenRoom: (revoke: () => void) => {
-            const watcher = watch(
-              path.dirname(chosenRoomSetting),
-              (_event, file) => {
-                if (!file || file === path.basename(chosenRoomSetting))
-                  revoke();
-              },
-            );
+            let watcher: FSWatcher;
+            try {
+              watcher = watch(
+                path.dirname(chosenRoomSetting),
+                (_event, file) => {
+                  if (!file || file === path.basename(chosenRoomSetting))
+                    revoke();
+                },
+              );
+            } catch {
+              // A crowded computer has no watcher left (EMFILE). A take reads the setting every 25 ms as well.
+              return () => {};
+            }
             watcher.on("error", revoke);
             return () => watcher.close();
           },

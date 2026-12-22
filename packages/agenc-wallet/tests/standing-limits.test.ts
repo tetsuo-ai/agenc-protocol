@@ -594,7 +594,7 @@ describe("records that came back older than the chain", () => {
       accountChange: async (_account: string, signature: string) => { looked.push(signature); return unread.includes(signature) ? null : rows.find(row => row.signature === signature) ?? null; } } as never as Parameters<typeof missedStep>[2] & { looked: string[] };
   };
   const agent = () => ({ signed: { since: NOW, last: [] as string[] } });
-  const look = (owner: ReturnType<typeof agent>, facts: ReturnType<typeof chain>) => missedStep(() => owner.signed, "agent" as never, facts);
+  const look = async (owner: ReturnType<typeof agent>, facts: ReturnType<typeof chain>) => (await missedStep(() => owner.signed, "agent" as never, facts)).missed;
   it("are noticed by one transaction of its own they do not know", async () => {
     const owner = agent();
     for (const signature of ["a", "b", "b"]) rememberSigned(owner, signature);
@@ -614,7 +614,26 @@ describe("records that came back older than the chain", () => {
   });
   it("are not decided about while a receipt cannot be read, and are taken as they are where the chain has no history", async () => {
     await expect(look(agent(), chain([own("x")], ["x"]))).rejects.toMatchObject({ code: "NETWORK" });
-    expect(await missedStep(() => agent().signed, "agent" as never, {})).toBe(false);
+    // The same words when the network refuses to answer at all.
+    const busy = () => Promise.reject(new Error("429 Too Many Requests"));
+    for (const refused of [{ recentSignatures: busy }, { accountChange: busy }])
+      await expect(look(agent(), { ...chain([own("x")]), ...refused } as never)).rejects.toMatchObject({ code: "NETWORK", message: expect.stringMatching(/could not be compared/) });
+    expect(await missedStep(() => agent().signed, "agent" as never, {})).toEqual({ missed: false, others: [] });
+  });
+  it("ask only once who paid for a transaction of others", async () => {
+    const owner = agent();
+    rememberSigned(owner, "a");
+    const paid = [foreign("pay"), own("a"), foreign("older pay")];
+    const { missed, others } = await missedStep(() => owner.signed, "agent" as never, chain(paid));
+    expect({ missed, others }).toEqual({ missed: false, others: ["pay", "older pay"] });
+    // The next start asks for the list alone, then only about what is new. A step they lack is found between those of others.
+    const signed = { ...owner.signed, others };
+    const quiet = chain(paid, others), news = chain([foreign("new"), ...paid], others);
+    expect(await missedStep(() => signed, "agent" as never, quiet)).toEqual({ missed: false, others });
+    expect(quiet.looked).toEqual([]);
+    expect(await missedStep(() => signed, "agent" as never, news)).toEqual({ missed: false, others: ["new", ...others] });
+    expect(news.looked).toEqual(["new"]);
+    expect(await missedStep(() => signed, "agent" as never, chain([own("a"), foreign("pay"), own("lost"), foreign("older pay")], others))).toMatchObject({ missed: true });
   });
   it("remember the newest 64, which is more than are compared", () => {
     const owner = agent();

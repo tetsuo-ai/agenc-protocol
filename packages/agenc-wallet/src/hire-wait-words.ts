@@ -40,15 +40,16 @@ export function workingHireText(deadline: number | null, now: number): string {
 /**
  * Why a service refuses a new hire at its limit of open jobs. With the
  * buyer's own unfinished hire of it, that hire is named with the time its
- * price comes back, which is when the service is free again at the latest.
+ * price comes back when nobody delivers. A delivery alone frees nothing: the
+ * marketplace counts a job until it is paid or cancelled.
  */
 export function busyServiceText(maxOpenJobs: number, own: { title: string; refundAt: number | null; canCancel: boolean } | null, now: number): string {
   const limit = maxOpenJobs === 1 ? "one job at a time" : `${maxOpenJobs} jobs at a time`;
   if (own !== null) {
     const until = own.refundAt === null
-      ? "until that job is delivered or cancelled"
-      : `until that job is delivered or cancelled, ${formatWait(own.refundAt, now)} at the latest`;
+      ? "until that job is paid or cancelled"
+      : `until that job is paid or cancelled, ${formatWait(own.refundAt, now)} at the latest if nobody delivers`;
     return `That service takes ${limit}, and your earlier hire of it (${own.title}) is not finished. It is busy ${until}.${own.canCancel ? " You can cancel that job in Jobs." : ""}`;
   }
-  return `That service takes ${limit} and is doing that many now. It takes new jobs again when one is delivered or cancelled. Try again later.`;
+  return `That service takes ${limit} and is doing that many now. It takes new jobs again when one is paid or cancelled. Try again later.`;
 }

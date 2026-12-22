@@ -6,6 +6,9 @@
 // Behind the owner's lock the wallet then looks up every order of its own addresses there. One that is in no record gets
 // one, filled from the chain. From then on it is an order like any other: the same steps, the same questions to the owner,
 // no second way of sending anything. It never counts as inside limits, so the bot pays none alone.
+//
+// A service that went on offer in between is the other way round: it stays on offer for everybody, nobody does its orders,
+// and only this wallet can take it off. So one that is in no record is taken off offer.
 import { getAddressEncoder, type Address } from "@solana/kit";
 import { fetchAndVerifyJobSpec, parseJobBrief } from "@tetsuo-ai/agenc-worker";
 import { getTaskDecoder, getTaskDiscriminatorBytes, resolveProgramAccountsTransport, TASK_CREATOR_OFFSET, TaskType, values, type Task } from "@tetsuo-ai/marketplace-sdk";
@@ -20,8 +23,11 @@ import { taskMint } from "./token.js";
 
 declare module "./store.js" {
   interface WalletState {
-    /** These records may be older than what the wallet did (`searchOrders`). `done`: every order of it on the marketplace is in them. */
-    restoredOrders?: { since: number; done?: true };
+    /**
+     * These records may be older than what the wallet did (`searchOrders`). `done`: every order of it on the marketplace is in
+     * them. `services`: no service of it is on offer that they lack.
+     */
+    restoredOrders?: { since: number; done?: true; services?: true };
   }
   interface JobRecord {
     /** It was in no record and was found on the marketplace. `text`: its public text was read and fits its fingerprint. */
@@ -92,6 +98,8 @@ interface Parts {
   /** Says once in the activity that an order was found. */
   note: (draft: WalletState, job: JobRecord) => void;
   changed: (jobIds: readonly string[]) => void;
+  /** Takes the services of this agent off offer that are in no record. False: not before the owner says that the old computer is gone. */
+  withdrawForgotten: (agentId: string) => Promise<boolean>;
 }
 
 export class FoundOrders {
@@ -109,19 +117,20 @@ export class FoundOrders {
       state: restoredOrders.done ? "done" : "looking", found: Object.values(jobs).filter((job) => job.found).length } };
   }
 
-  /** One look, in a pass of the wallet. It reads only. What did not work is tried again after 30 seconds, then ever later. */
+  /** One look, in a pass of the wallet. For orders it reads only. What did not work is tried again after 30 seconds, then ever later. */
   async look(): Promise<void> {
     const { store, now } = this.#p;
     const mark = store.state.restoredOrders;
     if (mark === undefined || now() < this.#nextAt) return;
     const unread = () => Object.values(store.state.jobs).filter((job) => job.found && !job.found.text && job.phase === "active");
-    if (mark.done && unread().length === 0) return;
+    if (mark.done && mark.services && unread().length === 0) return;
     const troubles: unknown[] = [];
     if (!mark.done) await this.#search(mark.since).catch((error) => { troubles.push(error); });
+    if (!mark.services) await this.#searchServices(mark.since).catch((error) => { troubles.push(error); });
     for (const job of unread()) await this.#readText(job).catch((error) => { troubles.push(error); });
     if (troubles.length === 0) {
       this.#tries = 0;
-      this.#nextAt = store.state.restoredOrders?.done ? 0 : mark.since + SETTLED_MS;
+      this.#nextAt = store.state.restoredOrders?.done && store.state.restoredOrders.services ? 0 : mark.since + SETTLED_MS;
       return;
     }
     this.#nextAt = now() + Math.min(FIRST_RETRY_MS * 2 ** Math.min(this.#tries, 10), LONGEST_RETRY_MS);
@@ -158,6 +167,14 @@ export class FoundOrders {
     if (began < since + SETTLED_MS) return;
     store.update((draft) => { if (draft.restoredOrders) draft.restoredOrders.done = true; });
     this.#p.changed([]);
+  }
+
+  async #searchServices(since: number): Promise<void> {
+    const { store, now, withdrawForgotten } = this.#p;
+    const began = now();
+    for (const agentId of Object.keys(store.state.agents)) if (!await withdrawForgotten(agentId)) return;
+    if (began < since + SETTLED_MS) return;
+    store.update((draft) => { if (draft.restoredOrders?.since === since) draft.restoredOrders.services = true; });
   }
 
   /** The words the order was published with, when the marketplace's store still has them and they fit the task's fingerprint. */

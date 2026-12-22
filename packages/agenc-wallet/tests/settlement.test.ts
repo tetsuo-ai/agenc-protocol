@@ -28,7 +28,9 @@ import {
   SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR,
   TASK_COMPLETED_EVENT_DISCRIMINATOR,
   getAcceptTaskResultInstructionDataEncoder,
+  getAcceptTurnDownInstructionDataEncoder,
   getAutoAcceptTaskResultInstructionDataEncoder,
+  getCancelTaskInstructionDataEncoder,
   getCloseTaskInstructionDataEncoder,
   getCompleteTaskInstructionDataEncoder,
   getExpireRejectFrozenInstructionDataEncoder,
@@ -45,6 +47,7 @@ import {
   type SettlementHistoryRpc,
 } from "../src/settlement.js";
 
+import { readEndSignature } from "../src/job-end.js";
 import { ata, SPL, tokenFunds, USDC } from "../src/token.js";
 import { readAccountChange } from "../src/money-history.js";
 import { readSettledDelivery, settledDeliveryFromLogs } from "../src/delivery-history.js";
@@ -186,6 +189,36 @@ describe("a job's history", () => {
 // Revision 9: a tidied job's record is compacted into a marker without its
 // price, so what it paid is read from the events the program logged when it
 // settled, and its service from the event of its hire.
+describe("the transaction that ended a job", () => {
+  const sent = (data: ArrayLike<number>, count = 19): SentInstruction => ({ programAddress: PROGRAM, accounts: accounts(count, 4), data: Uint8Array.from(data) });
+  const ruling = (approveCompletion: boolean) => sent(getResolveRejectFrozenInstructionDataEncoder().encode({ approveCompletion, rationaleHash: new Uint8Array(32).fill(1), rationaleUri: "" }));
+  /** Newest first, as the network answers. Only what is final. */
+  const node = (...rows: { signature: string; err?: unknown; instructions: SentInstruction[] }[]) => ({
+    getSignaturesForAddress: (address: Address, config: { commitment: string }) => ({ send: async () =>
+      address === TASK && config.commitment === "finalized" ? rows.map(({ signature, err }) => ({ signature, err: err ?? null })) : [] }),
+    getTransaction: (signature: string) => ({ send: async () => {
+      const row = rows.find(entry => entry.signature === signature)!;
+      return answer(row.instructions.map(asSent), { signature, err: row.err });
+    } }),
+  }) as unknown as SettlementHistoryRpc;
+
+  it.each([
+    ["the buyer paid", accept()], ["nobody reviewed it in time", autoAccept()], ["it needed no review", complete()],
+    ["the buyer cancelled", sent(getCancelTaskInstructionDataEncoder().encode({}))],
+    ["the time to dispute a turn-down ran out", sent(getExpireRejectFrozenInstructionDataEncoder().encode({}))],
+    ["the provider accepted the turn-down", sent(getAcceptTurnDownInstructionDataEncoder().encode({ expectedDeadline: 1n }))],
+    ["the reviewers paid the provider", ruling(true)], ["the reviewers gave the price back", ruling(false)],
+  ] as const)("is found when %s", async (_, end) => {
+    const rows = [{ signature: "tidied", instructions: [tidy()] }, { signature: "ended", instructions: [end] }, { signature: "before", instructions: [tidy()] }];
+    expect(await readEndSignature(node(...rows), TASK)).toBe("ended");
+  });
+
+  it("is none that failed, and none of another job", async () => {
+    expect(await readEndSignature(node({ signature: "failed", err: { InstructionError: [0, "Custom"] }, instructions: [accept()] },
+      { signature: "another", instructions: [accept(OTHER_TASK)] }, { signature: "tidied", instructions: [tidy()] }), TASK)).toBeNull();
+  });
+});
+
 const BUYER = at(4);
 const TASK_ID = new Uint8Array(32).fill(9);
 const LISTING = at(5);

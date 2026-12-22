@@ -1731,11 +1731,13 @@ export async function sendCancel(
   const { instruction, token } = await cancelInstruction(chain, buyer, task, providerAgent);
   // Both currencies pay record rent in SOL. Recheck rent and balance after
   // quoting the fee, and bind that fee to the signed transaction.
+  let most: bigint | undefined;
   const result = await tokenSend(chain, buyer, [instruction], async () => {
     const rent = await creatorRecordCost(chain, buyer.address, undefined, token);
     if (approvedRent !== undefined && rent > BigInt(approvedRent))
       throw new WalletError("PRICE_CHANGED", "Refund costs changed. Review the new cost before cancelling.");
-    return [rent];
+    // Another cancel of this wallet can have made the record meanwhile. This one only costs less then.
+    return [most = most !== undefined && rent < most ? most : rent];
   });
   return result.signature;
 }
