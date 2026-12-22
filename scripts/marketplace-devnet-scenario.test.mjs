@@ -179,6 +179,25 @@ test("buildRemoteProverConfig lets env override configured endpoint timeout and 
   });
 });
 
+test("a prover token is sent over https, or over http to this computer", () => {
+  const build = (endpoint, env = {}, source = {}) =>
+    buildRemoteProverConfig(source, { AGENC_PROVER_ENDPOINT: endpoint, ...env });
+  const token = { AGENC_PROVER_API_KEY: "invented-token" };
+  const refused = /^Error: Security: Prover endpoint must use https when a token is sent \(http only for this computer\)$/;
+  for (const endpoint of ["http://prover.example.com", "http://127.0.0.1.example.com", "http://localhost.example.com:8080", "http://10.0.0.5:8080", "HTTP://PROVER.example.com"]) {
+    assert.throws(() => build(endpoint, token), refused, endpoint);
+    assert.throws(() => build(endpoint, { AGENC_PROVER_HEADERS_JSON: '{"X-Api-Key":"invented-token"}' }), refused, endpoint);
+    assert.throws(() => build(endpoint, {}, { headers: { cookie: "invented=1" } }), refused, endpoint);
+    assert.throws(() => build(`${endpoint}/?t=invented-token`), refused, endpoint);
+    // Without a token nothing changes.
+    assert.equal(build(endpoint).endpoint, endpoint);
+    assert.deepEqual(build(endpoint, {}, { headers: { "x-proof-mode": "remote" } }).headers, { "x-proof-mode": "remote" });
+  }
+  for (const endpoint of ["https://prover.example.com/?t=invented-token", "http://127.0.0.1:8080", "http://127.1:8080", "http://localhost:8080/prove?t=1"]) {
+    assert.equal(build(endpoint, token).headers.Authorization, "Bearer invented-token", endpoint);
+  }
+});
+
 test("buildRemoteProverConfigFromEnv requires a secure endpoint", () => {
   assert.throws(
     () => buildRemoteProverConfigFromEnv({}),

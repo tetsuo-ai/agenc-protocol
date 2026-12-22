@@ -147,6 +147,21 @@ function validateProverEndpoint(proverEndpoint) {
   }
 }
 
+const THIS_COMPUTER = /^(?:localhost|127(?:\.\d{1,3}){3})$/u;
+const SECRET_HEADER = /auth|token|key|secret|cookie|pass|credential|session|signature/iu;
+
+// Over http a token can be read on the way. It is sent over https, or to this
+// computer. A token can also stand in the endpoint's query.
+function requireProtectedToken(endpoint, headers) {
+  const { protocol, hostname, search } = new URL(endpoint);
+  if (protocol === "https:" || THIS_COMPUTER.test(hostname)) return;
+  if (search !== "" || Object.keys(headers).some((name) => SECRET_HEADER.test(name))) {
+    throw new Error(
+      "Security: Prover endpoint must use https when a token is sent (http only for this computer)",
+    );
+  }
+}
+
 export function parsePositiveTimeoutMs(rawValue, label = "AGENC_PROVER_TIMEOUT_MS") {
   if (rawValue == null || rawValue === "") {
     return undefined;
@@ -243,6 +258,7 @@ export function buildRemoteProverConfig(
     mergeProverHeaders(baseHeaders, configuredHeaders),
     overrideHeaders,
   );
+  requireProtectedToken(endpoint, headers);
   const timeoutMs = parsePositiveTimeoutMs(
     pickConfiguredValue(envSource.AGENC_PROVER_TIMEOUT_MS, configSource.timeoutMs),
     typeof envSource.AGENC_PROVER_TIMEOUT_MS === "string"
