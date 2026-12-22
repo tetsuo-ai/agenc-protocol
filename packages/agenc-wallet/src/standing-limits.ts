@@ -681,9 +681,11 @@ export function stepAccounts(transaction: Transaction): ReadonlySet<string> | nu
 
 /**
  * The wallet's chain, telling `signed` of every transaction in the moment it is signed and before it leaves, whoever
- * built it: the worker, a purchase, or the marketplace's moderator with this wallet as its payer.
+ * built it: the worker, a purchase, or the marketplace's moderator with this wallet as its payer. `clock` hears every
+ * answer about the chain's clock.
  */
-export function watchedChain(chain: Chain, signed: (payer: Address, transaction: Transaction, lastValidBlockHeight?: bigint) => void): Chain {
+export function watchedChain(chain: Chain, signed: (payer: Address, transaction: Transaction, lastValidBlockHeight?: bigint) => void,
+  clock?: (seconds: number) => void): Chain {
   const clientFor: Chain["clientFor"] = (signer, options) => {
     const client = chain.clientFor(signer, options);
     return new Proxy({} as typeof client, {
@@ -701,5 +703,10 @@ export function watchedChain(chain: Chain, signed: (payer: Address, transaction:
     signed(getCompiledTransactionMessageDecoder().decode(transaction.messageBytes).staticAccounts[0]!, transaction);
     return chain.sendSigned(transaction);
   };
-  return Object.create(chain, { clientFor: { value: clientFor }, sendSigned: { value: sendSigned } }) as Chain;
+  const clusterTime: Chain["clusterTime"] = async options => {
+    const seconds = await chain.clusterTime(options);
+    clock?.(seconds);
+    return seconds;
+  };
+  return Object.create(chain, { clientFor: { value: clientFor }, sendSigned: { value: sendSigned }, clusterTime: { value: clusterTime } }) as Chain;
 }

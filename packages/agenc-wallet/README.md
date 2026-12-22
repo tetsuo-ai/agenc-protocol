@@ -583,7 +583,8 @@ if the agent's balance or the intended offer changes before continuing.
 `earn.quote` and `earn.approveFunding` are owner-only RPC methods.
 
 Automatic registration, offer creation, edits and description-check funding
-share the agent's rolling 24-hour refill allowance. All transferred money,
+share the agent's rolling 24-hour refill allowance. The 24 hours pass by the
+chain's clock, not by this computer's. All transferred money,
 including reserves and the transfer fee, counts. An above-budget `earn.set`
 throws `APPROVAL_REQUIRED`; background offers show `status: "problem"` with
 an approval message and move no money. Quote and explicitly approve funding

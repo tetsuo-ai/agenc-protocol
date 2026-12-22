@@ -138,6 +138,7 @@ export interface AgentRecord {
   earnedLamports: string;
   /** Automatic top-ups in the last day, for the per-day rule. */
   refills: AllowanceCharge[];
+  /** Dated, like the top-ups, by the chain's clock (`allowanceClock`). */
   jobSpends?: { id: string; at: number; microcents: string | null }[];
   /** Set by a restore: until then the ledger may miss spends made after the backup. */
   allowanceUnknownUntil?: number;
@@ -541,6 +542,11 @@ export interface WalletState extends ChildHireState {
   setupQuotes?: Record<string, { quote: import("./client/types.js").EarnFundingQuote; chainExpires?: number; action: string; before: string; offers: OfferRecord[] }>;
   version: number;
   createdAt: number;
+  /**
+   * What the dates of an allowance day go by (`dateByChainClock`). "restored": the chain's clock was not read yet since a backup was
+   * put back, so its hold has not started. Absent: an older version dated them by this computer's clock.
+   */
+  allowanceClock?: "chain" | "restored";
   agents: Record<string, AgentRecord>;
   jobs: Record<string, JobRecord>;
   /** Seller delivery cache and durable review-change timestamps. */
@@ -609,6 +615,7 @@ function emptyState(now: number): WalletState {
   return {
     version: STATE_VERSION,
     createdAt: now,
+    allowanceClock: "chain",
     agents: {},
     jobs: {},
     approvals: {},

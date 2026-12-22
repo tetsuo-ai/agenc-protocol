@@ -286,6 +286,8 @@ interface ChildWalletPorts {
   store: StateStore;
   agent(id: string): AgentRecord;
   now(): number;
+  /** The time the daily amounts go by. */
+  day(): number;
   rate(): Promise<number>;
   room(agent: AgentRecord, rate: number, except?: string): bigint;
   lock<T>(key: string, action: () => Promise<T>): Promise<T>;
@@ -710,7 +712,7 @@ export class ChildHires {
               if (
                 max > BigInt(r.view.policy.maxDebitLamports) ||
                 max > this.p.room(agent, rate) ||
-                charge > remainingJobMicrocents(agent, this.p.now())
+                charge > remainingJobMicrocents(agent, this.p.day())
               )
                 refuseChild("The seller's remaining daily allowance is too low.");
               // The parent slot, ordinary allowance and ordinary keyed job commit together.
@@ -719,7 +721,7 @@ export class ChildHires {
                 job.id,
                 microcents(BigInt(view.quote.total!.lamports), rate),
                 0n,
-                this.p.now(),
+                this.p.day(),
                 true,
               );
               (childHolds(agent).childHolds ??= {})[job.id] = {

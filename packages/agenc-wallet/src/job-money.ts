@@ -7,7 +7,7 @@ import { approvalFeeLimit } from "./approval.js";
 import { WalletError } from "./errors.js";
 import { childHolds } from "./child-hire-store.js";
 import { countOrder, dropLimits, orderRefusal, type OrderCheck } from "./standing-limits.js";
-import type { AgentRecord, JobRecord } from "./store.js";
+import type { AgentRecord, JobRecord, WalletState } from "./store.js";
 
 export type JobDeposits = { creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
@@ -70,7 +70,7 @@ export function jobSpend(job: Pick<JobRecord, "kind" | "mint" | "priceLamports" 
   return { price, charge: price + microcents(costs, rate) };
 }
 
-/** Unknown charges from an older wallet require approval until they age out. */
+/** Unknown charges from an older wallet require approval until they age out. `now`: the chain's time, here and below. */
 export function remainingJobMicrocents(agent: AgentRecord, now: number, except?: string, reviewFor?: string, rate?: number): bigint {
   let room = BigInt(agent.policy.refill.perDayCents) * 1_000_000n;
   const holds = childHolds(agent).childHolds;
@@ -126,11 +126,48 @@ export function allowanceUnknown(agent: AgentRecord, now: number): boolean {
   return agent.allowanceUnknownUntil !== undefined && now < agent.allowanceUnknownUntil;
 }
 
+const DAY_MS = 86_400_000;
+/** Two answers about the chain's clock can differ by some seconds. A date this little ahead is from just now. */
+const CLOCK_SLACK_MS = 60_000;
+
+/**
+ * An allowance day passes by the chain's clock, which nobody can set on this computer. It says `chain` now, and this computer's
+ * clock `computer`. A date by this computer's clock keeps its age: an older version wrote it. None lies ahead: a date from a clock
+ * that was ahead counts as made now, so it holds an agent for a day at most. The hold of a restore starts with the first reading
+ * after it. Spending leaves the records here and nowhere else, once its day is over. True when something changes. `look` only asks.
+ */
+export function dateByChainClock(state: Pick<WalletState, "agents" | "allowanceClock">, chain: number, computer: number, look = false): boolean {
+  const by = state.allowanceClock;
+  const dated = (at: number) => by !== "chain" ? Math.min(at + chain - computer, chain) : at > chain + CLOCK_SLACK_MS ? chain : at;
+  let moved = by !== "chain";
+  const move = (from: number, to: number, write: (at: number) => void) => {
+    if (from === to) return;
+    moved = true;
+    if (!look) write(to);
+  };
+  for (const agent of Object.values(state.agents)) {
+    const counts = (at: number) => dated(at) > chain - DAY_MS, waits = (charge: AgentRecord["refills"][number]) => !!charge.work || counts(charge.ts);
+    if (!agent.refills.every(waits) || agent.jobSpends?.some(spend => !counts(spend.at))) {
+      moved = true;
+      if (!look) agent.refills = agent.refills.filter(waits);
+      if (!look && agent.jobSpends) agent.jobSpends = agent.jobSpends.filter(spend => counts(spend.at));
+    }
+    for (const spend of agent.jobSpends ?? []) move(spend.at, dated(spend.at), at => { spend.at = at; });
+    for (const charge of agent.refills) move(charge.ts, dated(charge.ts), at => { charge.ts = at; });
+    const until = agent.allowanceUnknownUntil;
+    if (until !== undefined) move(until, (by === "restored" ? chain : dated(until - RESTORE_HOLD_MS)) + RESTORE_HOLD_MS,
+      at => { agent.allowanceUnknownUntil = at; });
+  }
+  if (!look) state.allowanceClock = "chain";
+  return moved;
+}
+
 /** Called while a backup is put back, on the records it restores. */
-export function holdRestoredAllowances(state: { agents?: Record<string, AgentRecord>; activity?: unknown[] }, now: number): void {
+export function holdRestoredAllowances(state: { agents?: Record<string, AgentRecord>; activity?: unknown[]; allowanceClock?: WalletState["allowanceClock"] }, now: number): void {
   const agents = Object.values(state.agents ?? {});
   dropLimits(state);
   for (const agent of agents) agent.allowanceUnknownUntil = now + RESTORE_HOLD_MS;
+  if (agents.length) state.allowanceClock = "restored";
   if (agents.length && Array.isArray(state.activity)) state.activity.push({ id: "act_restore_" + now, ts: now, kind: "note",
     text: "Restored from a backup. Spending since the backup is not known, so for 24 hours every agent payment needs your approval.",
     lamports: null, agentId: null, jobId: null, signature: null });
@@ -158,7 +195,7 @@ export function reserveJobSpend(agent: AgentRecord, id: string, charge: bigint, 
     if (!limits || orderRefusal(agent.standing, limits.order, limits.rates, limits.now, id) !== null) return false;
     countOrder(agent, id, limits.order, limits.rates, now);
   } else if (!ownerApproved && (allowanceUnknown(agent, now) || overJobLimit(agent, id, charge, price, now))) return false;
-  const recent = (agent.jobSpends ?? []).filter(entry => entry.at > now - 86_400_000 && entry.id !== id);
-  agent.jobSpends = [...recent, { id, at: now, microcents: charge.toString() }];
+  const others = (agent.jobSpends ?? []).filter(entry => entry.id !== id);
+  agent.jobSpends = [...others, { id, at: now, microcents: charge.toString() }];
   return true;
 }

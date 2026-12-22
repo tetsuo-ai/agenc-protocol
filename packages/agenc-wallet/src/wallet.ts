@@ -129,7 +129,7 @@ import { contestPlan } from "./contest-decision.js";
 import { beforeContestExpiry, contestSigner } from "./contest-deadline.js";
 import type { ContestAction, ContestQuote } from "./client/types.js";
 import { ceilingLamports, jobNetworkFees, jobSpend, overJobLimit, purchaseStepFee, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
-import { allowanceUnknown, RESTORED_ALLOWANCE_TEXT } from "./job-money.js";
+import { allowanceUnknown, dateByChainClock, RESTORED_ALLOWANCE_TEXT } from "./job-money.js";
 import { briefReview, jobIdentity, publishedAcceptance, resolveJobTerms, type TermsInput } from "./job-terms.js";
 import { legacyRefreshLimit, buildJobQuote, checkPriceLimit, checkSeen, jobCosts, buyerPriceLimit, allowanceRate } from "./job-quote.js";
 import type { JobTerms, ServiceView } from "./client/types.js";
@@ -771,6 +771,11 @@ export interface WalletConfig {
   listingRelay?: typeof fetch;
   earn?: EarnOptions;
   now?: () => number;
+  /**
+   * Milliseconds that only run forward, for what a changed clock must not move. Default: since this computer started, sleep
+   * included. Where a test gives `now` its time passes here too, unless it gives this as well.
+   */
+  boot?: () => number;
   /** Diagnostic sink. Lines may contain addresses; never show them in a panel. */
   log?: (line: string) => void;
   /** Optional earlier refund timeout for unstarted hires. Default: the on-chain delivery deadline. */
@@ -1204,7 +1209,8 @@ export class AgencWallet {
     this.#config = config;
     // Spending helpers see free SOL. Overview uses the actual multi-account balances.
     this.#chain = scopedChainReads(watchedChain(spendingChain(config.chain, store, () => this.#spendingJob.getStore(),
-      (payer, run) => this.#lock("debit:" + payer, run)), (payer, tx, lastValid) => this.#countSigned(payer, tx, lastValid)));
+      (payer, run) => this.#lock("debit:" + payer, run)), (payer, tx, lastValid) => this.#countSigned(payer, tx, lastValid),
+      seconds => this.#heardChainClock(seconds)));
     this.#services = scopeAdapterRequests(config.services, ["trustedModerators", "publishListing", "attestListing"]);
     this.#vault = vault;
     this.ownerGuard = config.ownerGuard ? new OwnerGuard({ vault, dataDir: config.dataDir, ...(config.now && { now: config.now }),
@@ -1218,6 +1224,7 @@ export class AgencWallet {
     this.#claimActivity = watch?.activity;
     this.#restoreClaims = watch?.consentGranted;
     this.#now = config.now ?? Date.now;
+    this.#boot = config.boot ?? config.now ?? (clockOrPast() === Infinity ? () => performance.now() : clockOrPast);
     this.#polls = config.polls ?? new PollPolicy(this.#now);
     this.#attendance = config.earn?.attended === true ? new Attendance(this.#now) : null;
     this.#log = config.log ?? (() => {});
@@ -1789,6 +1796,7 @@ export class AgencWallet {
       }),
       advance: id => this.#advance(id, true),
       notify: id => { this.#emit({ type: "approval", approvalId: id }); this.#emit({ type: "overview" }); },
+      day: () => this.#dayNow(),
       authorizeShare: async (job, binding) => {
         const signer = await this.#payerSigner(job);
         if ((await readTask(this.#chain, binding.parentTask as Address))?.creator !== signer.address)
@@ -2028,7 +2036,9 @@ export class AgencWallet {
       name: agent.name,
       scope: agent.scope ?? null,
       budgetCents: agent.policy.refill.perDayCents,
-      ...(allowanceUnknown(agent, this.#now()) && { allowanceUnknownUntil: agent.allowanceUnknownUntil!, allowanceUnknownText: RESTORED_ALLOWANCE_TEXT }),
+      // Told as a time of this computer's clock, which the person reads it by.
+      ...(allowanceUnknown(agent, this.#dayNow()) && { allowanceUnknownUntil: agent.allowanceUnknownUntil! - this.#dayNow() + this.#now(),
+        allowanceUnknownText: RESTORED_ALLOWANCE_TEXT }),
       address: agent.address,
       balance: money(balance ?? 0n, rate),
       usdcBalance: this.#tokenBalance(balances, agent.id),
@@ -2589,9 +2599,8 @@ export class AgencWallet {
   }
 
   #reserveCharge(agent: AgentRecord, charge: AllowanceCharge, signature?: string): void {
-    const cutoff = this.#now() - 86_400_000;
-    agent.refills = agent.refills.filter((item) => item.work || item.ts > cutoff);
-    if (charge.ts <= cutoff) return;
+    const day = this.#dayMs();
+    if (day !== null && charge.ts <= day - 86_400_000) return;
     const existing = agent.refills.find((item) => item.id === charge.id);
     if (!existing) agent.refills.push({ ...charge, ...(signature && { signature }) });
     else if (signature) existing.signature = signature;
@@ -2692,11 +2701,12 @@ export class AgencWallet {
       let reservation: AllowanceCharge | undefined;
       if (funding !== undefined) {
         const rate = await this.#freshRate().catch(() => null);
+        if (!funding.approved) await this.#knowDay();
         const charge = lamports + fee;
         const dailyRoom = this.#dailyRoom(this.#agentRecord(agent.id), rate);
         if (funding.exact && BigInt(funding.exact.dailyRemaining.lamports) !== dailyRoom)
           throw new WalletError("PRICE_CHANGED", "The remaining daily allowance changed. Review a new quote.");
-        if (!funding.approved && allowanceUnknown(this.#agentRecord(agent.id), this.#now()))
+        if (!funding.approved && allowanceUnknown(this.#agentRecord(agent.id), this.#dayNow()))
           throw new WalletError("APPROVAL_REQUIRED", RESTORED_ALLOWANCE_TEXT);
         if (!funding.approved && charge > dailyRoom) {
           throw new WalletError(
@@ -2708,7 +2718,7 @@ export class AgencWallet {
         // send or crash keeps its charge, so retrying cannot bypass the cap.
         const reserved = {
           id: funding.decision ? newId("refill") : id,
-          ts: this.#now(),
+          ts: this.#dayNow(),
           lamports: charge.toString(),
           usdCents: rate === null ? null :
             Number((charge * BigInt(Math.ceil(rate * 1_000_000)) + 9_999_999n) / 10_000_000n) / 1_000_000,
@@ -3615,7 +3625,7 @@ export class AgencWallet {
       if (payer === "agent" && rate !== null) {
         const allIn = microcents(BigInt(job.priceLamports) + jobCosts(deposits).extra, rate);
         const agent = this.#agentRecord(record.agentId);
-        const remaining = remainingJobMicrocents(agent, now, job.id);
+        const remaining = remainingJobMicrocents(agent, this.#dayNow(), job.id);
         job.contestOverage = (allIn > remaining ? allIn - remaining : 0n).toString();
         approval.contestOverage = job.contestOverage;
         job.contestOverBudget = allIn > remaining;
@@ -3626,8 +3636,9 @@ export class AgencWallet {
     const limits = spend && { order: orderFacts(job), rates: [rate!], now: chainNow * 1000 };
     if (job.phase === "cleared" && spend) {
       await this.#checkRecords(job.agentId);
+      await this.#knowDay();
       const allowed = await this.#lock(this.#payerLock(job), async () => this.#store.update(draft => {
-        if (!reserveJobSpend(draft.agents[job.agentId]!, job.id, spend.charge, spend.price, now, false, limits!)) return false;
+        if (!reserveJobSpend(draft.agents[job.agentId]!, job.id, spend.charge, spend.price, this.#dayNow(), false, limits!)) return false;
         draft.jobs[job.id] = job;
         draft.approvals[approvalId] = { ...approval, status: "approved" };
         return true;
@@ -3642,7 +3653,7 @@ export class AgencWallet {
     const standing = job.agentId === "" ? undefined : this.#agentRecord(job.agentId).standing;
     if (standing) approval.outsideLimits = (limits && orderRefusal(standing, limits.order, limits.rates, limits.now)) ??
       await this.#missingMoney(job, deposits.total).catch(() => null) ?? (job.unpriced ? "No price was named for this service, so the owner decides." : "The owner decides about this purchase.");
-    else if (job.mint && spend && overJobLimit(this.#agentRecord(job.agentId), job.id, spend.charge, spend.price, now))
+    else if (job.mint && spend && overJobLimit(this.#agentRecord(job.agentId), job.id, spend.charge, spend.price, this.#dayNow()))
       approval.spendLimitExceeded = true;
     if (panel) {
       // Drafts shown while typing cannot appear as jobs or spend. A restart invalidates them.
@@ -4426,15 +4437,16 @@ export class AgencWallet {
     const { charge, price } = jobSpend(job, jobCosts(deposits).extra, chargeRate, this.#paysHires(job.agentId));
     const limits = this.#agentRecord(job.agentId).standing && { order: orderFacts(job), rates: [rate, chargeRate],
       now: (await this.#readTrackingClock(true)).seconds * 1000 };
+    if (!job.ownerApproved) await this.#knowDay();
     const approved = this.#store.update(draft => {
       const agent = draft.agents[job.agentId]!;
       if (job.terms?.contest) {
-        if (charge > remainingJobMicrocents(agent, this.#now(), job.id) + BigInt(job.contestOverage ?? "0")) {
+        if (charge > remainingJobMicrocents(agent, this.#dayNow(), job.id) + BigInt(job.contestOverage ?? "0")) {
           throw new WalletError("PRICE_CHANGED", "The remaining daily allowance changed. Request a new contest quote.");
         }
         draft.jobs[job.id]!.contestCreditMicrocents = microcents(2n * this.#chain.transferFeeLamports + deposits.cancellationRent, rate).toString();
       }
-      if (reserveJobSpend(agent, job.id, charge, price, this.#now(), job.ownerApproved === true, limits)) return true;
+      if (reserveJobSpend(agent, job.id, charge, price, this.#dayNow(), job.ownerApproved === true, limits)) return true;
       agent.jobSpends = agent.jobSpends?.filter(entry => entry.id !== job.id) ?? [];
       draft.jobs[job.id]!.phase = "needs_approval";
       const approval = job.approvalId && draft.approvals[job.approvalId];
@@ -4442,7 +4454,7 @@ export class AgencWallet {
       if (limits) {
         approval.outsideLimits = orderRefusal(agent.standing, limits.order, limits.rates, limits.now, job.id) ?? LIMITS_CHANGED;
         dropOrder(agent, job.id);
-      } else if (job.mint && !allowanceUnknown(agent, this.#now())) approval.spendLimitExceeded = true;
+      } else if (job.mint && !allowanceUnknown(agent, this.#dayNow())) approval.spendLimitExceeded = true;
       approval.status = "pending";
       return false;
     });
@@ -4682,7 +4694,7 @@ export class AgencWallet {
         // The restored ledger does not hold this purchase. Count it from now, at the quote's rate. The chain says who paid.
         const agent = entry.payer === "agent" ? draft.agents[entry.agentId] : undefined;
         if (agent && approval.quoteRate) reserveJobSpend(agent, entry.id,
-          jobSpend(entry, BigInt(approval.depositsLamports), approval.quoteRate, true).charge, 0n, this.#now(), true);
+          jobSpend(entry, BigInt(approval.depositsLamports), approval.quoteRate, true).charge, 0n, this.#dayNow(), true);
       }
     });
     this.#emit({ type: "overview" });
@@ -4744,7 +4756,7 @@ export class AgencWallet {
             // A terminal account can arrive before the fee receipt. Keep its hold
             // and reconcile on reads and subsequent ticks, even after settlement.
             await this.#lock(this.#payerLock(before), async () => {
-              await reconcileChildSettlement(this.#store, this.#chain, before, this.#now());
+              await reconcileChildSettlement(this.#store, this.#chain, before, this.#dayNow());
               if (!protectFiles) await this.#reconcileReview(jobId);
             }).catch(error => this.#log(`supplier receipt ${jobId}: ${describeError(error)}`));
           }
@@ -4961,8 +4973,8 @@ export class AgencWallet {
           delete child.send;
         }
         const spend = state.agents[entry.agentId]!.jobSpends?.find(row => row.id === entry.id);
-        if (spend) spend.at = this.#now();
-        else if (hold) reserveJobSpend(state.agents[entry.agentId]!, entry.id, microcents(BigInt(hold.purchase), hold.rate), 0n, this.#now(), true);
+        if (spend) spend.at = this.#dayNow();
+        else if (hold) reserveJobSpend(state.agents[entry.agentId]!, entry.id, microcents(BigInt(hold.purchase), hold.rate), 0n, this.#dayNow(), true);
       }
       if (entry.phase === "failed") entry.error = null;
       entry.phase = "hired";
@@ -5039,7 +5051,7 @@ export class AgencWallet {
           const holds = childHolds(agent).childHolds;
           const child = childForJob(state, entry)!;
           const rate = holds?.[job.id]?.rate ?? state.approvals[child.view.quote.id]?.quoteRate;
-          if (rate) reserveJobSpend(agent, job.id, microcents(debit, rate), 0n, this.#now(), true);
+          if (rate) reserveJobSpend(agent, job.id, microcents(debit, rate), 0n, this.#dayNow(), true);
           if (holds) delete holds[job.id];
           entry.phase = child.view.phase = "failed";
           entry.error = "The supplier hire did not land.";
@@ -5585,7 +5597,9 @@ export class AgencWallet {
     return this.#lock(this.#payerLock(job), () => this.#spendingJob.run(job.id, async () => {
       await this.#reconcileReview(job.id);
       const rent = action === "cancel" ? await creatorRecordCost(this.#chain, this.#agentRecord(job.agentId).address as Address) : 0n;
-      return withChildSettlement(this.#store, this.#chain, job, action, rent, this.#now, (await this.#freshRate(true))!, dispatch);
+      const rate = (await this.#freshRate(true))!;
+      await this.#knowDay();
+      return withChildSettlement(this.#store, this.#chain, job, action, rent, () => this.#dayNow(), rate, dispatch);
     }));
   }
 
@@ -7065,7 +7079,7 @@ export class AgencWallet {
 
   #contestExpense(job: JobRecord, quote: ContestQuote, feeOnly = false) {
     // Funding already reserved two settlement/cleanup fees and the first cancellation record.
-    const reservation = this.#agentRecord(job.agentId).jobSpends?.find(row => row.id === job.id && row.at > this.#now() - 86_400_000);
+    const reservation = this.#agentRecord(job.agentId).jobSpends?.find(row => row.id === job.id && row.at > this.#dayNow() - 86_400_000);
     const credit = reservation ? BigInt(job.contestCreditMicrocents ?? 0) : 0n;
     const expense = microcents(BigInt(quote.networkFee.lamports) + (feeOnly ? 0n : BigInt(quote.recordCost.lamports)), quote.rate!);
     return { charge: expense > credit ? expense - credit : 0n, credit: expense < credit ? credit - expense : 0n };
@@ -7073,7 +7087,7 @@ export class AgencWallet {
 
   #contestOverage(job: JobRecord, quote: ContestQuote) {
     if (job.payer !== "agent") return 0n;
-    const extra = this.#contestExpense(job, quote).charge - remainingJobMicrocents(this.#agentRecord(job.agentId), this.#now());
+    const extra = this.#contestExpense(job, quote).charge - remainingJobMicrocents(this.#agentRecord(job.agentId), this.#dayNow());
     return extra > 0n ? extra : 0n;
   }
 
@@ -7102,7 +7116,7 @@ export class AgencWallet {
                 if (this.#contestOverage(job, q) > BigInt(q.overageMicrocents ?? "0")) {
                   throw new WalletError("PRICE_CHANGED", "The remaining allowance changed. Review a new quote.");
                 }
-                reserveJobSpend(draft.agents[job.agentId]!, q.id, expense.charge, 0n, this.#now(), true);
+                reserveJobSpend(draft.agents[job.agentId]!, q.id, expense.charge, 0n, this.#dayNow(), true);
                 const failed = this.#contestExpense(job, q, true);
                 record.contestFailedExpense = { credit: failed.credit.toString(), charge: failed.charge.toString() };
                 record.contestCreditMicrocents = expense.credit.toString();
@@ -8322,7 +8336,7 @@ export class AgencWallet {
     const limited = !isOwner && (this.ownerGuard !== undefined || this.#agentRecord(initial.agentId).standing !== undefined);
     // Paid already: an answer that was lost is given again, as for everybody.
     if (limited && initial.outcome !== "paid") await this.#paymentGate(initial);
-    else if (!isOwner && allowanceUnknown(this.#agentRecord(initial.agentId), this.#now())) throw new WalletError("NOT_ALLOWED", RESTORED_ALLOWANCE_TEXT);
+    else if (!isOwner && await this.#heldByRestore(initial.agentId)) throw new WalletError("NOT_ALLOWED", RESTORED_ALLOWANCE_TEXT);
     // Without its text nobody can say whether this is what was ordered.
     if (initial.found && !initial.found.text && initial.outcome !== "paid")
       throw new WalletError("NOT_AVAILABLE", "The text of this order could not be read yet. AgenC goes on trying. Look again in a few minutes.", { retryable: true });
@@ -8696,11 +8710,11 @@ export class AgencWallet {
           const actual = prior.action === "approve" || outcome === "failed" ? paid.fee : paid.debit;
           entry.lamports = String(actual);
           entry.usdCents = reviewChargeCents(actual, prior.rate);
-          if (child) entry.ts = this.#now();
+          if (child) entry.ts = this.#dayNow();
         } else if (child) {
           const actual = prior.action === "approve" || outcome === "failed" ? paid.fee : paid.debit;
           this.#reserveCharge(state.agents[prior.agentId]!, {id:"review:" + jobId + ":" + receipt.signature,
-            ts:this.#now(), lamports:String(actual), usdCents:reviewChargeCents(actual,prior.rate)}, receipt.signature);
+            ts:this.#dayNow(), lamports:String(actual), usdCents:reviewChargeCents(actual,prior.rate)}, receipt.signature);
         }
       }
       if (outcome === "landed") {
@@ -8728,7 +8742,7 @@ export class AgencWallet {
     const payer = await this.#payerSigner(job);
     const agentId = job.payer === "main" ? null : job.agentId;
     await this.#lock(this.#payerLock(job), async () => {
-      await reconcileChildSettlement(this.#store, this.#chain, job, this.#now());
+      await reconcileChildSettlement(this.#store, this.#chain, job, this.#dayNow());
       await this.#reconcileReview(jobId);
       const prior = this.#store.state.reviewIntents?.[jobId];
       if (prior?.confirmed && (prior.disputeHash || prior.quoteId === quote.id))
@@ -8769,6 +8783,7 @@ export class AgencWallet {
       // Without a dollar price the charge cannot be counted against the agent's
       // day, so refuse before signing, as contest decisions do.
       if (agentId !== null && rate === null) throw new WalletError("NETWORK", "Dollar prices are unavailable. Try again in a minute.");
+      if (agentId !== null && !gate && !ownerYes && !this.ownerGuard) await this.#knowDay();
       const checkRoom = () => {
         const child = childForJob(this.#store.state, job);
         const held = child && agentId && childHolds(this.#agentRecord(agentId)).childHolds?.[job.id];
@@ -8833,7 +8848,7 @@ export class AgencWallet {
               }
               if (agentId !== null && rate !== null) {
                 this.#reserveCharge(state.agents[agentId]!, { id: "review:" + jobId + ":" + receipt.signature,
-                  ts: this.#now(), lamports: String(cost),
+                  ts: this.#dayNow(), lamports: String(cost),
                   usdCents: reviewChargeCents(cost, rate),
                 }, receipt.signature);
               }
@@ -9343,6 +9358,7 @@ export class AgencWallet {
         if (!this.#store.operation(quote.id)) await this.#checkMoneyPending(buyer);
         const payer = await this.#payerSigner(job);
         const rate = await this.#freshRate();
+        if (job.payer === "agent" && !(withApproval && isOwner)) await this.#knowDay();
         await this.#chain.assertSigningRevision?.();
         const op = await sendOperation({ chain: this.#chain, store: this.#store, signer: payer, id: quote.id,
           checkExpiry: () => this.#checkQuoteExpiry(quote.expiresAt),
@@ -9352,7 +9368,7 @@ export class AgencWallet {
           reserve: (draft, _receipt, fee) => {
             const debit = BigInt(quote.rent.lamports) + fee;
             if (job.payer === "agent" && (rate === null || (!(withApproval && isOwner) && debit > this.#workRoom(draft.agents[job.agentId]!, rate)) ||
-              !reserveJobSpend(draft.agents[job.agentId]!, quote.id, microcents(debit, rate), microcents(debit, rate), this.#now(), isOwner)))
+              !reserveJobSpend(draft.agents[job.agentId]!, quote.id, microcents(debit, rate), microcents(debit, rate), this.#dayNow(), isOwner)))
               throw new WalletError("NOT_ALLOWED", "The rating exceeds the agent's allowance.");
           } });
         if (op.state !== "confirmed") throw new WalletError("NETWORK", `Rating ${quote.id} is ${op.state}. Check its signature.`);
@@ -10299,7 +10315,7 @@ export class AgencWallet {
         this.#store.update(draft => {
           const spender = draft.agents[agentId]!;
           this.#reserveCharge(spender, {
-            id, lamports: charge.lamports, usdCents: Number(micros) / 1_000_000, ts: this.#now(),
+            id, lamports: charge.lamports, usdCents: Number(micros) / 1_000_000, ts: this.#dayNow(),
             signature: receipt.signature, work: { lastValidBlockHeight: receipt.lastValidBlockHeight, ...(receipt.signedTransaction && { signedTransaction: receipt.signedTransaction }), fee: job.networkFee.lamports, rate: rate! },
           });
           // Counted in the write that reserves it. `check` above weighed it against this very journal.
@@ -10705,7 +10721,7 @@ export class AgencWallet {
         // Found with a debit after its time: more than the fee left, so it landed. Else the worker's journal tells.
         settleStep(agent, receipt.signature, outcome !== "expired" ? outcome : measured === undefined ? "expired" : measured > BigInt(fee) ? "landed" : "failed");
         delete current.work;
-        current.ts = this.#now();
+        current.ts = this.#dayNow();
         if (outcome === "expired" && measured === undefined) agent.refills = agent.refills.filter(c => c !== current);
         if (outcome === "failed" || measured !== undefined) {
           const paid = measured ?? BigInt(fee);
@@ -10731,7 +10747,7 @@ export class AgencWallet {
     const rule = agent.policy.refill;
     if (rate === null || !rule.enabled || rule.perDayCents <= 0) return 0n;
     const rateMicros = BigInt(Math.ceil(rate * 1_000_000));
-    const remaining = remainingJobMicrocents(agent, this.#now(), except, reviewFor, rate);
+    const remaining = remainingJobMicrocents(agent, this.#dayNow(), except, reviewFor, rate);
     return remaining <= 0n ? 0n : (remaining * 10_000_000n) / rateMicros;
   }
 
@@ -10746,7 +10762,7 @@ export class AgencWallet {
     const rule = agent.policy.refill;
     if (rate === null || !rule.enabled || rule.perDayCents <= 0) return 0n;
     const rateMicros = BigInt(Math.ceil(rate * 1_000_000));
-    const remaining = remainingJobMicrocents(agent, this.#now(), except, reviewFor);
+    const remaining = remainingJobMicrocents(agent, this.#dayNow(), except, reviewFor);
     return remaining <= 0n ? 0n : (remaining * 10_000_000n) / rateMicros;
   }
 
@@ -10892,6 +10908,7 @@ export class AgencWallet {
     const balance = await this.#chain.getBalance(agent.address as Address);
     const fromMain = required > balance ? required - balance : 0n;
     const fee = fromMain === 0n ? 0n : this.#chain.transferFeeLamports;
+    const waitsOut = fromMain > 0n && await this.#heldByRestore(agent.id).catch(() => true);
     const room = this.#dailyRoom(agent, rate);
     const registrationRent = registration ? 0n : await this.#chain.getMinimumBalanceForRentExemption(566);
     const lockedStake = registration ? 0n : registrationCost - registrationRent - FEE_HEADROOM_LAMPORTS;
@@ -10928,7 +10945,7 @@ export class AgencWallet {
       transferFee: sellerMoney(fee, rate),
       totalFromMain: sellerMoney(fromMain + fee, rate),
       dailyRemaining: sellerMoney(room, rate),
-      requiresApproval: fromMain + fee > room || (fromMain > 0n && allowanceUnknown(agent, this.#now())),
+      requiresApproval: fromMain + fee > room || waitsOut,
     };
   }
 
@@ -12896,6 +12913,45 @@ export class AgencWallet {
 
   /** The chain's clock as a pass last read it (0.1.31). */
   #lastChainClock: TrackingClock | null = null;
+
+  readonly #boot: () => number;
+  /** The last answer about the chain's clock, whoever asked, and the time since this computer started when it came. */
+  #dayClock: { ms: number; boot: number } | null = null;
+
+  /** The dates of the allowance day follow this clock before anything is weighed by it. */
+  #heardChainClock(seconds: number): void {
+    if (this.#closed) return;
+    const ms = seconds * 1000, boot = this.#boot();
+    try {
+      if (dateByChainClock(this.#store.state, ms, this.#now(), true)) this.#store.update(draft => dateByChainClock(draft, ms, this.#now()));
+      this.#dayClock = { ms, boot };
+    } catch (error) { this.#log(`allowance dates: ${describeError(error)}`); }
+  }
+
+  /**
+   * The chain's time (ms), by which an allowance day passes: its clock as last read, moved on by the time since, which nobody can
+   * set. Null until it was read since this wallet opened.
+   */
+  #dayMs(): number | null {
+    const passed = this.#dayClock === null ? NaN : this.#boot() - this.#dayClock.boot;
+    return passed >= 0 && Number.isFinite(passed) ? this.#dayClock!.ms + passed : null;
+  }
+
+  /** The same for what the owner sees or decides. Until the chain's clock was read it is this computer's. */
+  #dayNow(): number { return this.#dayMs() ?? this.#now(); }
+
+  /** Before the wallet spends by itself. Without the chain's clock nobody knows what is left of the day, as without a price. */
+  async #knowDay(): Promise<void> {
+    if (this.#dayMs() === null) await this.#chain.clusterTime();
+    if (this.#dayMs() === null) throw new WalletError("NETWORK", "The network's clock could not be read. Try again in a minute.");
+  }
+
+  /** Whether the agent still waits out the day after a restore. */
+  async #heldByRestore(agentId: string): Promise<boolean> {
+    if (this.#agentRecord(agentId).allowanceUnknownUntil === undefined) return false;
+    await this.#knowDay();
+    return allowanceUnknown(this.#agentRecord(agentId), this.#dayNow());
+  }
   readonly #workerRecords = new Map<Address, { at: number; raw: RawAccount | null }>();
 
   #forgetWorker(jobId: string): void {
@@ -13309,9 +13365,11 @@ export class AgencWallet {
     // Independent receipts can share the same history status query.
     await Promise.all(pending.map(op => this.operationOutcome(op.id).catch(() => null)));
     if (this.ownerGuard || this.#chain.savingReserve || this.#chain.rpcPaused) return;
+    // The hold of a restore starts when the chain's clock is read for the first time, so that is not left for later.
+    if (this.#store.state.allowanceClock === "restored") await this.#knowDay().catch(() => undefined);
     const agents = Object.values(this.#store.state.agents).filter(agent => {
       const rule = agent.policy.refill;
-      return rule.enabled && rule.topUpToCents > 0 && rule.perDayCents > 0 && !allowanceUnknown(agent, this.#now());
+      return rule.enabled && rule.topUpToCents > 0 && rule.perDayCents > 0 && !allowanceUnknown(agent, this.#dayNow());
     });
     if (agents.length === 0) return;
     const rate = await this.#freshRate().catch(() => null);
@@ -13322,12 +13380,13 @@ export class AgencWallet {
       const rule = agent.policy.refill;
       if (!rule.enabled || rule.topUpToCents <= 0 || rule.perDayCents <= 0) continue;
       // After a restore nothing moves to an agent without the owner for a day.
-      if (allowanceUnknown(agent, this.#now())) continue;
+      if (allowanceUnknown(agent, this.#dayNow())) continue;
       const balance = await this.#chain.getBalance(agent.address as Address);
       const target = centsToLamports(rule.topUpToCents, rate);
       // Top up only once the wallet has fallen to half its target, so small
       // spends do not each cost a transfer.
       if (balance * 2n > target) continue;
+      try { await this.#knowDay(); } catch { return; }
       const allowance = this.#dailyRoom(agent, rate);
       const room = allowance > this.#chain.transferFeeLamports ? allowance - this.#chain.transferFeeLamports : 0n;
       const amount = target - balance < room ? target - balance : room;

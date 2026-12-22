@@ -26,6 +26,11 @@ afterEach(async () => {
 });
 const asLocalnet = (chain: Chain): Chain =>
   Object.create(chain, { network: { value: "localnet", enumerable: true } }) as Chain;
+/** Time passes for this computer and on the marketplace. */
+const pass = (seconds: number) => {
+  world!.clock.now += seconds * 1000;
+  world!.sandbox.advanceClock(seconds);
+};
 
 it("does not hand an agent a fresh daily allowance when an earlier backup is restored", async () => {
   world = await startWorld({ chain: asLocalnet });
@@ -84,9 +89,9 @@ it("does not hand an agent a fresh daily allowance when an earlier backup is res
   expect(await world.balance(agent.address)).toBeLessThan(balanceBefore);
 
   // One minute before the day is over the agent still asks. After it, the allowance is its own again.
-  world.clock.now += 86_400_000 - 60_000;
+  pass(86_400 - 60);
   expect(await alone(restored, 300)).toBe(false);
-  world.clock.now += 60_000;
+  pass(60);
   expect((await restored.overview()).agents.find(a => a.id === agent.id)!.allowanceUnknownUntil).toBeUndefined();
   expect(await alone(restored, 301)).toBe(true);
 }, 120_000);
@@ -118,9 +123,33 @@ it("does not top an agent up again after a restore, until the owner's day is ove
   expect(await world.balance(agent.address)).toBe(emptied);
   expect(await world.balance(wallet.mainAddress)).toBe(main);
   // A day after the restore the automatic top-up works again.
-  world.clock.now += 86_400_000;
+  pass(86_400);
   await restored.tick();
   expect(await world.balance(agent.address)).toBeGreaterThan(emptied);
+}, 120_000);
+
+it("holds a restored agent for a day by the marketplace's clock, whatever this computer's clock says", async () => {
+  let boot = 0;
+  world = await startWorld({ chain: asLocalnet, config: { boot: () => boot } });
+  const { wallet, clock, listing } = world;
+  const agent = await wallet.createAgent("Buyer");
+  await wallet.fundAgent(agent.id, { lamports: String(SOL) });
+  await wallet.setPolicy(agent.id, { askAboveCents: 300, refill: { enabled: true, topUpToCents: 0, perDayCents: 300 } });
+  const saved = path.join(mkdtempSync(path.join(tmpdir(), "agenc-restore-backup-")), "backup.agencbackup");
+  await wallet.exportBackup("a long enough password", saved);
+  await wallet.close();
+  restored = await restoreElsewhere(world, saved);
+  const alone = async (request: string) => (await restored!.hire({ agentId: agent.id, listing, request })).approval === null;
+  const heldUntil = async () => (await restored!.overview()).agents.find(row => row.id === agent.id)!.allowanceUnknownUntil;
+  expect(await alone("A haiku right after the restore.")).toBe(false);
+  // Only this computer's clock is set forward, by two days. The person still reads how long it lasts by that clock.
+  clock.now += 2 * 86_400_000;
+  expect(await alone("A haiku after the clock was set.")).toBe(false);
+  expect(await heldUntil()).toBe(clock.now + 86_400_000);
+  pass(86_400);
+  boot += 86_400_000;
+  expect(await heldUntil()).toBeUndefined();
+  expect(await alone("A haiku a day later.")).toBe(true);
 }, 120_000);
 
 it("lets an agent whose limits were left out of the backup ask the owner, also after the first day", async () => {
@@ -142,11 +171,12 @@ it("lets an agent whose limits were left out of the backup ask the owner, also a
   restored = await restoreElsewhere(world, saved);
   const main = await world.balance(wallet.mainAddress), own = await world.balance(agent.address);
   expect(await asks(restored, "A haiku on the first day.")).toBe(true);
-  world.clock.now += 86_400_000 + 60_000;
+  pass(86_460);
   await restored.tick();
   expect(await asks(restored, "A haiku on the second day.")).toBe(true);
   expect(await world.balance(wallet.mainAddress)).toBe(main);
-  expect(await world.balance(agent.address)).toBe(own);
+  // Nothing left it. The open order's time is over on the marketplace, so its money came back.
+  expect(await world.balance(agent.address)).toBeGreaterThan(own);
   // The owner decides anew.
   await restored.setBudget(agent.id, 1000);
   expect(await asks(restored, "A haiku inside the new daily amount.")).toBe(false);
@@ -171,7 +201,7 @@ it("asks the owner for seller funding after a restore, even inside the daily all
   const quote = await restored.quoteEarn(seller.id, { ...input, setupId: "restore-funding-2" });
   expect(quote.fromMain.lamports).toBe(known.fromMain.lamports);
   expect(quote.requiresApproval).toBe(true);
-  world.clock.now += 86_400_000;
+  pass(86_400);
   expect((await restored.quoteEarn(seller.id, { ...input, setupId: "restore-funding-3" })).requiresApproval).toBe(false);
 }, 120_000);
 

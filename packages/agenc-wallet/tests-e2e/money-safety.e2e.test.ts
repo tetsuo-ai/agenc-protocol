@@ -5,6 +5,7 @@ import { EarnHost } from "../src/earn.js";
 import { connectWallet } from "../src/client/socket-client.js";
 import { serveWallet } from "../src/server.js";
 import { readListing } from "../src/market.js";
+import type { WalletState } from "../src/store.js";
 import type { Address } from "@solana/kit";
 import { CENT, SOL, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -82,6 +83,7 @@ describe("selling money safety", () => {
     await wallet.tick();
     expect(await world.balance(wallet.mainAddress)).toBeGreaterThanOrEqual(before);
     clock.now += 86_400_001;
+    world.sandbox.advanceClock(86_401);
     await wallet.tick();
     expect((await view(a.id)).balance.usdCents).toBe(299.95);
   });
@@ -421,4 +423,97 @@ describe("selling money safety", () => {
       await server.close();
     }
   });
+});
+
+describe("the day of an allowance", () => {
+  const DAY = 86_400;
+  /** An agent whose daily amount covers one order. `boot` is the time since this computer started, which no one can set. */
+  async function oneOrderADay(options: Parameters<typeof startWorld>[0] = {}) {
+    let boot = 0;
+    world = await startWorld({ ...options, config: { boot: () => boot } });
+    const { sandbox, clock, listing } = world;
+    const agent = await world.wallet.createAgent("Buyer");
+    sandbox.fund(agent.address as Address, SOL);
+    await world.wallet.setPolicy(agent.id, { askAboveCents: 210, refill: { enabled: true, topUpToCents: 0, perDayCents: 210 } });
+    return {
+      agent,
+      /** Whether the agent ordered without asking. */
+      alone: async (request: string) => (await world!.wallet.hire({ agentId: agent.id, listing, request })).approval === null,
+      /** Time passes for this computer and on the marketplace. */
+      pass: (seconds: number) => { clock.now += seconds * 1000; boot += seconds * 1000; sandbox.advanceClock(seconds); },
+      /** Closed, its records changed, and open again. */
+      reopen: async (change: (state: WalletState) => void = () => {}) => {
+        await world!.wallet.close();
+        const file = path.join(world!.dataDir, "state.json"), state = JSON.parse(readFileSync(file, "utf8")) as WalletState;
+        change(state);
+        writeFileSync(file, JSON.stringify(state));
+        world!.wallet = await world!.reopen();
+      },
+    };
+  }
+
+  it("passes by the marketplace's clock, also when this computer's clock is set forward or back", async () => {
+    const { alone, pass, reopen } = await oneOrderADay();
+    expect(await alone("The one order of the day.")).toBe(true);
+    expect(await alone("A second one.")).toBe(false);
+    for (const days of [1, 1, -9]) {
+      world!.clock.now += days * DAY * 1000 + 1;
+      expect(await alone(`After the clock moved by ${days} days.`)).toBe(false);
+    }
+    // What is already counted stays, also for what is written before the marketplace's clock is read again.
+    world!.clock.now += 20 * DAY * 1000;
+    await reopen();
+    expect(await alone("After another move and a restart.")).toBe(false);
+    pass(DAY - 60);
+    expect(await alone("A minute before the day is over.")).toBe(false);
+    pass(61);
+    expect(await alone("The next day.")).toBe(true);
+    expect(await alone("A second one on the next day.")).toBe(false);
+  }, 60_000);
+
+  it("counts an order dated ahead as made now, for a day and no longer", async () => {
+    const { agent, alone, pass, reopen } = await oneOrderADay();
+    expect(await alone("The one order of the day.")).toBe(true);
+    await reopen(state => { state.agents[agent.id]!.jobSpends![0]!.at += 365 * DAY * 1000; });
+    expect(await alone("The same day.")).toBe(false);
+    pass(DAY + 1);
+    expect(await alone("The next day.")).toBe(true);
+  }, 60_000);
+
+  it("goes on counting what an older version dated by this computer's clock", async () => {
+    const { agent, alone, pass, reopen } = await oneOrderADay();
+    expect(await alone("The one order of the day.")).toBe(true);
+    // This computer is three days behind the marketplace, and the order an hour old.
+    world!.clock.now = (await world!.sandbox.chain.clusterTime() - 3 * DAY) * 1000;
+    await reopen(state => {
+      delete state.allowanceClock;
+      state.agents[agent.id]!.jobSpends![0]!.at = world!.clock.now - 3_600_000;
+    });
+    expect(await alone("The same day.")).toBe(false);
+    pass(DAY - 3_600 + 1);
+    expect(await alone("The next day.")).toBe(true);
+  }, 60_000);
+
+  it("moves nothing by itself while the network's clock cannot be read", async () => {
+    let silent = true, reads = 0;
+    const { agent } = await oneOrderADay({ chain: chain => Object.create(chain, { clusterTime: { value: async (...args: []) => {
+      reads++;
+      if (silent) throw new Error("No answer.");
+      return chain.clusterTime(...args);
+    } } }) });
+    const { wallet, sandbox } = world!;
+    const target = await wallet.createAgent("Empty");
+    await wallet.setPolicy(target.id, { askAboveCents: 0, refill: { enabled: true, topUpToCents: 500, perDayCents: 500 } });
+    await wallet.tick();
+    expect(await world!.balance(target.address)).toBe(0n);
+    silent = false;
+    await wallet.tick();
+    expect(await world!.balance(target.address)).toBeGreaterThan(0n);
+    // Read once, it is known from then on. A pass without anything to move does not ask for it.
+    const before = reads;
+    await wallet.tick();
+    sandbox.fund(agent.address as Address, SOL);
+    await wallet.tick();
+    expect(reads).toBe(before);
+  }, 60_000);
 });
