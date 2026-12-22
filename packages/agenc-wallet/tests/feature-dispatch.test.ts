@@ -75,9 +75,15 @@ describe("feature routes use the feature owners' handlers", () => {
     expect(AGENT_METHODS).not.toContain("listings.preferences");
   });
 
-  it("keeps supplier consent and refresh on the owner channel", async () => {
-    const childHires = { authorizeShare: vi.fn(async () => "grant"), refresh: vi.fn(async () => ({})) };
+  it("keeps supplier terms, consent, refresh and the decision on the owner channel", async () => {
+    const childHires = { authorizeShare: vi.fn(async () => "grant"), refresh: vi.fn(async () => ({})), setPolicy: vi.fn(async () => "policy"), decide: vi.fn(async () => "decided") };
     const table = routes({ childHires });
+    const policy = { sellerAgentId: "agent_1", listing: "L".repeat(32), policy: null } as never, decision = { parentTask: "t", quoteId: "q", approve: true };
+    expect(await code(() => table["child.policy"](policy, agent))).toBe("NOT_ALLOWED");
+    expect(await code(() => table["child.decide"](decision, agent))).toBe("NOT_ALLOWED");
+    expect([childHires.setPolicy, childHires.decide].flatMap(route => route.mock.calls)).toEqual([]);
+    expect([await table["child.policy"](policy, owner), await table["child.decide"](decision, owner)]).toEqual(["policy", "decided"]);
+    expect(childHires.decide).toHaveBeenCalledExactlyOnceWith("t", "q", true);
     expect(await code(() => table["child.authorizeShare"]({ jobId: "j", binding: {} as never }, agent))).toBe("NOT_ALLOWED");
     expect(await code(() => table["child.refresh"]({ parentTask: "t", quoteId: "q" }, agent))).toBe("NOT_ALLOWED");
     expect(await table["child.authorizeShare"]({ jobId: "j", binding: {} as never }, owner)).toBe("grant");

@@ -119,15 +119,17 @@ export function featureRoutes(
         throw new WalletError("NOT_ALLOWED", "Only the paying agent can confirm it received a delivery.");
       return featureCall(wallet, "acknowledgeDeliveryChunk", p.jobId, agent(s), p.ack, ...(s.connection ? [s.connection.id] : []));
     },
-    "child.policy": (p) =>
-      child("setPolicy", p.sellerAgentId, p.listing, p.policy),
+    "child.policy": (p, s) => {
+      if (s.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can do this in Market.");
+      return child("setPolicy", p.sellerAgentId, p.listing, p.policy);
+    },
     // E: a caller-written share grant is refused; the buyer's signed approval arrives through the order exchange.
     "child.request": async (p) => {
       if (p.shareGrant !== undefined)
         throw new WalletError("NOT_ALLOWED", "The buyer approves shared files in Market. The approval arrives with the order.");
       return child("request", p.grant, p.request);
     },
-    // Consent and refresh stay on the owner channel (never in AGENT_METHODS or the paired allowlist).
+    // Terms, consent, refresh and the decision stay on the owner channel (never in AGENT_METHODS or the paired allowlist).
     "child.authorizeShare": (p, s) => {
       if (s.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can do this in Market.");
       return child("authorizeShare", p.jobId, p.binding);
@@ -137,7 +139,10 @@ export function featureRoutes(
       return child("refresh", p.parentTask, p.quoteId);
     },
     "child.timeline": (p) => child("timeline", p.parentTask),
-    "child.decide": (p) => child("decide", p.parentTask, p.quoteId, p.approve),
+    "child.decide": (p, s) => {
+      if (s.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can do this in Market.");
+      return child("decide", p.parentTask, p.quoteId, p.approve);
+    },
     "child.delivery": async (p) => {
       const { text, files, ...binding } = await child<ChildResult>(
         "delivery",
