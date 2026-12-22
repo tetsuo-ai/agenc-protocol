@@ -3716,7 +3716,7 @@ export async function resumeOpenClaim(
     const claimEnds = Number(claim.expiresAt);
     // The time for the buyer's changes, from its request to the end of the job.
     const end = Math.min(...[deliverBy, claimEnds].filter((time) => time > 0));
-    if (revisionRound && marker.phase !== "submitting" && Number.isFinite(end) && now <= end &&
+    if (now !== null && revisionRound && marker.phase !== "submitting" && Number.isFinite(end) && now <= end &&
         end - now <= Math.max(REPEAT_DELIVERY_LEAST_SECS, (end - Number(submission!.account.rejectedAt)) / REPEAT_DELIVERY_SHARE) &&
         repeatDelivery(ctx, task, "the time for the buyer's changes is nearly over")) {
       return { status: "execution-failed", task, reason: "The last delivery is handed in again." };
@@ -4142,7 +4142,7 @@ export async function checkSettlements(
         readClaim(ctx, agent, task),
         readSubmission(ctx, agent, task),
       ]);
-      const absent = claim !== null && !record.chosen && decodedTask.status === TaskStatus.InProgress && claimLooksLive(claim) &&
+      const absent = claim !== null && !record.chosen && decodedTask.status === TaskStatus.InProgress && await claimLooksLive(ctx, claim) &&
         claim.proofHash.every((byte) => byte === 0) && (submission === null ||
         (submission.account.status === SubmissionStatus.Rejected && hashHex(submission.account.proofHash) !== record.resultHashHex));
       if (!absent) ctx.goneLooks?.delete("delivery " + task);
