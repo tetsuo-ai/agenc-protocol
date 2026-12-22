@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Chain } from "../src/chain.js";
 import type { WalletState } from "../src/store.js";
 import { type TransactionSigner, type Address } from "@solana/kit";
 import { createHash } from "node:crypto";
 import { JobSpecError, JobSpecUnreachableError, uploadResult } from "@tetsuo-ai/agenc-worker";
-import { findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
+import { findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskDiscriminatorBytes, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { inTransportScope } from "../src/transport-scope.js";
 import { serveWallet } from "../src/server.js";
@@ -1180,6 +1181,49 @@ it("reconciles funding on read and refunds an interrupted publication on a fresh
   expect((await world.wallet.decideContest(job.id, quote.id, true)).status).toBe("refunded");
   expect(dispatches).toBe(count + 1);
 });
+
+it.each(["knows its signature", "has forgotten its signature"] as const)("keeps the prize of a contest whose answer was lost while the network %s", async how => {
+  let lose = false, behind = false;
+  const state = () => JSON.parse(readFileSync(join(world.dataDir, "state.json"), "utf8")) as WalletState;
+  const isTask = (data: Uint8Array | null | undefined) => !!data && Buffer.from(data.subarray(0, 8)).equals(Buffer.from(getTaskDiscriminatorBytes()));
+  world = await startWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      const receipt = await base.sendAndConfirm(tx, guard);
+      if (!lose) return receipt;
+      const [task] = Object.values(state().jobs).flatMap(job => job.task && job.phase === "hiring" ? [job.task as Address] : []);
+      if (!task || !world.sandbox.market.svm.getAccount(task).exists) return receipt;
+      // The contest is there. The wallet hears nothing, and for some minutes the network answers from before.
+      lose = false;
+      behind = true;
+      throw new Error("The connection was lost.");
+    } }),
+    chain: base => Object.create(base, {
+      readAccountInfo: { value: async (...args: Parameters<Chain["readAccountInfo"]>) => { const row = await base.readAccountInfo(...args); return behind && isTask(row?.data) ? null : row; } },
+      readRawAccounts: { value: async (...args: Parameters<Chain["readRawAccounts"]>) => (await base.readRawAccounts(...args)).map(row => behind && isTask(row?.data) ? null : row) },
+      workOutcome: { value: async (...args: Parameters<NonNullable<Chain["workOutcome"]>>) => behind && how === "has forgotten its signature" ? "expired" : base.workOutcome!(...args) },
+    }) as Chain,
+  });
+  const { wallet, sandbox, clock } = world;
+  const pass = async (seconds: number) => { clock.now += seconds * 1000; sandbox.advanceClock(seconds); await wallet.tick(); };
+  const quoted = await wallet.quotePost({ ...brief, deadline: await sandbox.chain.clusterTime() + 900 });
+  const before = await world.balance(wallet.mainAddress);
+  lose = true;
+  const job = await wallet.decideApproval(quoted.approval!.id, true);
+  expect(job.status).toBe("starting");
+  expect(state().jobs[job.id]).toMatchObject({ signatures: { hire: expect.any(String) }, hireLastValidBlockHeight: expect.any(String) });
+  for (let n = 0; n < 4; n++) await pass(50);
+  const late = await wallet.getJob(job.id, true);
+  // Without an answer about its signature nobody says that nothing was spent.
+  expect({ status: late.status, error: late.error ?? null }).toEqual(how === "knows its signature" ? { status: "starting", error: null }
+    : { status: "failed", error: expect.stringMatching(/could not be confirmed/) });
+  behind = false;
+  await pass(50);
+  expect((await wallet.getJob(job.id, true)).error ?? null).toBeNull();
+  // The owner takes the prize back like that of any other contest.
+  const quote = (await wallet.refundJob(job.id, true)).contestQuote!;
+  expect((await wallet.decideContest(job.id, quote.id, true)).status).toBe("refunded");
+  expect(before - await world.balance(wallet.mainAddress)).toBeLessThan(BigInt(brief.reward.lamports));
+}, 60_000);
 
 it("protects a posted job that asks for a file without naming it", async () => {
   world = await startWorld();

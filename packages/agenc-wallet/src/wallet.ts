@@ -4828,7 +4828,7 @@ export class AgencWallet {
               await this.#reconcileCreation(before, () => this.#childLanded(before), "order");
             // A signature can become readable after the creation grace period.
             // A detail read only adopts a matching task. It never funds another one.
-            if (!child && !before.terms?.contest && (before.phase === "hiring" || before.phase === "failed") &&
+            if (!child && (before.phase === "failed" || (before.phase === "hiring" && !before.terms?.contest)) &&
                 before.task && before.payer && before.hireAttemptAt !== null) {
               await this.#stepHire(before, true);
               if (this.#jobRecord(jobId).phase === "hired") continue;
@@ -5144,7 +5144,12 @@ export class AgencWallet {
       }
     }
     if (job.hireAttemptAt !== null && this.#now() - job.hireAttemptAt > HIRE_RECONCILE_GRACE_MS) {
-      this.#failJob(job.id, job.mint || signature
+      // That nothing was spent is said of a signed one only with the proof. Without it the task is looked for again whenever
+      // somebody opens the job.
+      const never = !!signature && !!lastValidBlockHeight && await this.#chain.sendNeverLands?.({ signature, lastValidBlockHeight,
+        ...(job.hireTransaction && { signedTransaction: job.hireTransaction }) }).catch(() => false) === true;
+      if (never) this.#failJob(job.id, didNotReachMarketplace(what), "unsent");
+      else this.#failJob(job.id, job.mint || signature
         ? "The task could not be confirmed. Check its address and balances before retrying. A SOL fee may apply."
         : didNotReachMarketplace(what));
       await this.#countFailedPurchase(job.id);
@@ -5232,7 +5237,7 @@ export class AgencWallet {
       if (signed) throw new WalletError("NOT_AVAILABLE", "The funding transaction is awaiting confirmation.");
       const signature = getSignatureFromTransaction(tx);
       signed = signature;
-      if (!child && !job.terms?.contest) this.#patchJob(job.id, entry => {
+      if (!child) this.#patchJob(job.id, entry => {
         entry.signatures.hire = signature;
         entry.hireLastValidBlockHeight = tx.lifetimeConstraint.lastValidBlockHeight.toString();
         entry.hireTransaction = getBase64EncodedWireTransaction(tx);
@@ -5250,7 +5255,7 @@ export class AgencWallet {
       // Token rent and fee reads can fail before the SDK has a transaction to dispatch.
       // Once signed, even a 429 can be a lost reply or a failed confirmation read.
       const failure = creationFailure(error, signed);
-      if (signed && !child && !job.terms?.contest) {
+      if (signed && !child) {
         if (await landed().catch(() => false)) this.#markHired(job.id);
         else if (failure === "failed" || assertionFailed(error)) await this.#checkCreationReceipt(this.#jobRecord(job.id), what, error);
         return;
@@ -5261,7 +5266,7 @@ export class AgencWallet {
       }
       this.#log(`job ${job.id} ${what}: ${describeError(error)}`);
       const signature = signed;
-      if (signature && (child || job.terms?.contest)) this.#patchJob(job.id, entry => { entry.signatures.hire = signature; }, false);
+      if (signature) this.#patchJob(job.id, entry => { entry.signatures.hire = signature; }, false);
       if (await landed().catch(() => false)) {
         this.#markHired(job.id);
       } else if (childForJob(this.#store.state, job)?.send) {
@@ -5276,9 +5281,9 @@ export class AgencWallet {
             entry.hireRetries = (entry.hireRetries ?? 0) + 1;
           });
         } else {
-          // An ordinary purchase that was not signed cost nothing, so nothing of it stays in the agent's day.
+          // A purchase that was not signed cost nothing, so nothing of it stays in the agent's day. A supplier's counts itself.
           this.#failJob(job.id, hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined).message,
-            signed || child || job.terms?.contest ? undefined : "unsent");
+            signed || child ? undefined : "unsent");
         }
       }
       // Otherwise the outcome is unknown: the next pass reconciles it.
@@ -5301,7 +5306,7 @@ export class AgencWallet {
       reviewWindowSecs: BigInt(job.terms?.reviewWindowSecs ?? this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS),
     };
     const landed = (): Promise<boolean> => requestLanded(this.#chain, authority, task, intent);
-    if (await this.#reconcileCreation(job, landed, "request", readOnly && !job.terms?.contest) || readOnly) return;
+    if (await this.#reconcileCreation(job, landed, "request", readOnly && (!job.terms?.contest || job.phase === "failed")) || readOnly) return;
     const payer = await this.#payerSigner(job);
     await this.#lock(this.#payerLock(job), async () => {
       let deposits;
@@ -5338,7 +5343,7 @@ export class AgencWallet {
       }
       const chainExpiry = job.contestRegistration ? await this.#chain.clusterTime() + Math.floor((job.approvedCosts!.expiresAt - this.#now()) / 1000) : 0;
       await this.#sendCreation(job, "request", landed, options => job.contestRegistration
-        ? sendContest(this.#chain, payer, intent, job.contestRegistration, chainExpiry) : sendRequest(this.#chain, payer, intent, options));
+        ? sendContest(this.#chain, payer, intent, job.contestRegistration, chainExpiry, options) : sendRequest(this.#chain, payer, intent, options));
     });
   }
 
@@ -8057,7 +8062,7 @@ export class AgencWallet {
       this.#deliveryLooks.reopen(this.#lookKey(job.id, pointer), this.#now());
     }
     if (job.phase !== "needs_approval" && job.phase !== "declined" &&
-        (job.phase !== "failed" || (job.task && job.hireAttemptAt !== null && !job.terms?.contest && !childForJob(this.#store.state, job)))) {
+        (job.phase !== "failed" || (job.task && job.hireAttemptAt !== null && !childForJob(this.#store.state, job)))) {
       await this.#advance(jobId, false, isOwner && agentId === undefined ? "owner" : true);
     }
     // The job is shown with what is known. A bot tells its owner of such a payment once it is final, so its wallet goes on

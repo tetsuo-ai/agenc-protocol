@@ -6,7 +6,7 @@ import {
   getTaskAttestorConfigSize, getAgentStatsSize, getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, getTaskClaimSize,
   getTaskSubmissionDecoder, getTaskSubmissionSize,
   getTaskSubmissionDiscriminatorBytes, resolveProgramAccountsTransport, SubmissionStatus, values,
-  lighthouse,
+  lighthouse, type SendOptions,
 } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import type { ContestEntry } from "./client/types.js";
@@ -58,7 +58,8 @@ export async function entrantCosts(chain: Chain) {
   return { entryRentLamports: (claim! + submission!).toString(), workerRecordLamports: workerRecord!.toString() };
 }
 
-export async function sendContest(chain: Chain, creator: KeyPairSigner, intent: RequestIntent, registration: ContestRegistration, expiresAt: number) {
+export async function sendContest(chain: Chain, creator: KeyPairSigner, intent: RequestIntent, registration: ContestRegistration, expiresAt: number,
+  options?: Pick<SendOptions, "onSigned" | "assertAuthorized">) {
   const agentId = values.hexToBytes(registration.agentId);
   const [creatorAgent] = await findAgentPda({ agentId });
   const { instructions } = await facade.createContestTask({
@@ -70,7 +71,7 @@ export async function sendContest(chain: Chain, creator: KeyPairSigner, intent: 
   const register = registration.rent === "0" ? [] : [await facade.registerAgent({
     authority: creator, agentId, endpoint: "https://agenc.ag", metadataUri: null, capabilities: 1n, stakeAmount: BigInt(registration.stake),
   })];
-  return (await chain.clientFor(creator).send([lighthouse.assertClockBefore(expiresAt), ...register, ...instructions])).signature;
+  return (await chain.clientFor(creator).send([lighthouse.assertClockBefore(expiresAt), ...register, ...instructions], options)).signature;
 }
 
 export async function liveContestEntries(chain: Chain, task: Address, minSlot?: number) {
