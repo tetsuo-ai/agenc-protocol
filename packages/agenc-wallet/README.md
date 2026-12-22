@@ -349,7 +349,7 @@ only proves the secret. It cannot change the table.
 `@tetsuo-ai/agenc-wallet/client` has no dependencies beyond `node:net`.
 
 ```ts
-import { connectWallet, runMarketTool } from "@tetsuo-ai/agenc-wallet/client";
+import { connectWallet, runMarketTool, ShownServices } from "@tetsuo-ai/agenc-wallet/client";
 
 // The owner: everything.
 const owner = await connectWallet({ socketPath, token: ownerToken });
@@ -358,11 +358,13 @@ await owner.call("agents.fund", { agentId: agent.id, amount: { usdCents: 500 } }
 
 // An agent: only its own find, hire, post, status and review.
 const lane = await connectWallet({ socketPath, token: ownerToken, actAs: agent.id });
-const found = await runMarketTool(lane, agent.id, "market_find", { query: "logo" });
+// One for each conversation. Without it a hire that gives no max_price_usd waits for the person.
+const shown = new ShownServices();
+const found = await runMarketTool(lane, agent.id, "market_find", { query: "logo" }, { shown });
 const hired = await runMarketTool(lane, agent.id, "market_hire", {
   service: found.services[0].id,
   request: "A simple logo for a bakery called Crumb.",
-});
+}, { shown });
 ```
 
 `MARKET_TOOLS` holds the five tool definitions (`market_find`, `market_hire`,
