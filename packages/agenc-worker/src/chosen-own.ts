@@ -3,6 +3,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
 import { TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { syncDir } from "./claim-admission.js";
 import { parseJobBrief } from "./job-brief.js";
 import { fetchAndVerifyJobSpec } from "./job-spec.js";
 import { needsPrivateRoom } from "./room-work.js";
@@ -14,7 +15,7 @@ import { readTaskAccount } from "./upkeep.js";
 export class OwnResultRefused extends Error {}
 
 /** What a delivery the owner writes must fit: the reward, and the job's checks as its buyer fixed them on the network. */
-export interface OwnResultTerms { rewardAmount: string; acceptance: string[] }
+export interface OwnResultTerms { request: string; rewardAmount: string; acceptance: string[] }
 
 /**
  * Read before the job's room is stopped, so a network fault stops nothing. The job text comes from the network, as the
@@ -34,10 +35,11 @@ export async function ownResultTerms(ctx: WorkerContext, task: Address): Promise
     const held = loadState(ctx.stateDir).openClaim;
     const kept = held?.task === task ? readJobEvidence(ctx.stateDir, held) : undefined;
     if (!kept) throw error;
-    return { rewardAmount, acceptance: kept.acceptance };
+    return { rewardAmount, request: kept.request, acceptance: kept.acceptance };
   }
   if (needsPrivateRoom(spec)) throw new OwnResultRefused("This job has private files. Only its job room can deliver it.");
-  return { rewardAmount, acceptance: parseJobBrief(spec).acceptance };
+  const {request, acceptance} = parseJobBrief(spec);
+  return { rewardAmount, request, acceptance };
 }
 
 /** Only the room may put bytes in the journal. Earlier readers see a stopped, claimed job for a personal save. */
@@ -67,7 +69,7 @@ function stage(file: string, value: unknown) {
 /** Older journals have strict keys. Keep the link to the signed Take beside the journal. */
 export function recordTakeCard(dir: string, claim: OpenClaim, id: string): void {
   const file = join(dir, TAKE);
-  try { renameSync(stage(file, { ...binding(claim), id }), file); }
+  try { renameSync(stage(file, { ...binding(claim), id }), file); syncDir(dir); }
   catch { /* Without a link the room cannot inherit a chat. */ }
 }
 
@@ -86,6 +88,7 @@ export function recordRoomResult(dir: string, claim: OpenClaim): void {
   try {
     renameSync(stage(file, { ...binding(claim), worker: loadState(dir).agentIdHex,
       hash: claim.execution.resultHashHex, executedAt: claim.execution.executedAt }), file);
+    syncDir(dir);
   } catch { /* The owner can still inspect the result. Nobody else may read it. */ }
 }
 
@@ -179,6 +182,7 @@ export function keepOwnResult(dir: string, task: Address, body: Buffer, rewardAm
   const record = { ...binding(marker), execution, proposal };
   if (proposal) {
     renameSync(stage(path, record), path);
+    syncDir(dir);
     return { hash };
   }
   const current = chosenResult(dir, marker);
@@ -194,5 +198,6 @@ export function keepOwnResult(dir: string, task: Address, body: Buffer, rewardAm
   renameSync(draft, path);
   renameSync(temp, recovery);
   rmSync(join(dir, PROPOSAL), { force: true });
+  syncDir(dir);
   return { hash };
 }

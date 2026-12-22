@@ -218,6 +218,7 @@ it("keeps the worker model budget, claim collateral and refunds independent of S
     },
   } as never;
   const job = workerJob(open, 123, 5000n);
+  expect(job.offlineBlocker).toMatch(/could not verify/);
   expect(formatMoney(job.reward)).toBe("1.000001 USDC");
   expect(formatMoney(job.deposit)).toBe("0.30 USDC");
   const { flows, charge } = quoteTransfers(open, "claim", 123);

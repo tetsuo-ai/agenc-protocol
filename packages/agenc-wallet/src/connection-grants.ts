@@ -7,7 +7,7 @@ import {
   randomUUID,
   verify,
 } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   ConnectionScope,
@@ -17,6 +17,7 @@ import type {
 } from "./client/connections.js";
 import { WalletError } from "./errors.js";
 import { jobGrant } from "./job-grants.js";
+import { writePrivateFileAtomic } from "./vault.js";
 
 interface Entry extends ConnectionScope {
   key: string | null;
@@ -96,13 +97,7 @@ export class ConnectionGrants {
     }
   }
   #save(next: State) {
-    const temporary = this.file + "." + randomUUID();
-    writeFileSync(temporary, JSON.stringify(next), {
-      flag: "wx",
-      mode: 0o600,
-      flush: true,
-    });
-    renameSync(temporary, this.file);
+    writePrivateFileAtomic(this.file, JSON.stringify(next));
     this.#state = next;
   }
   #replace(entry: Entry) {

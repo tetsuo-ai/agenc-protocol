@@ -116,7 +116,7 @@ describe("the wallet under a service manager", () => {
     expect(opened).toEqual({ socket: service.walletSocket, ownerToken: line.ownerToken, unlocked: true });
     const owner = await connectWallet({ socketPath: opened.socket, token: opened.ownerToken });
     const overview = await owner.call("overview", {});
-    expect(overview.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
+    expect(overview.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "worker-waiver-v1", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
     expect(overview.main.balance.usdCents).toBe(5_000);
     const agent = await owner.call("agents.create", { name: "Worker" });
     const worker = await connectWallet({ socketPath: opened.socket, token: opened.ownerToken, actAs: agent.id });
@@ -136,7 +136,7 @@ describe("the wallet under a service manager", () => {
     expect(again).toEqual({ socket: service.walletSocket, ownerToken: line.ownerToken, unlocked: false });
     const back = await connectWallet({ socketPath: again.socket, token: again.ownerToken });
     const reconnected = await back.call("overview", {});
-    expect(reconnected.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
+    expect(reconnected.capabilities).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "worker-waiver-v1", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview", "usdc", "money-operations", "usdc-transfers", "usdc-credits", "private-job-inputs", "child-hires"]);
     expect(reconnected.agents.map((entry) => entry.id)).toContain(agent.id);
     expect(await back.call("earn.checkRoom", { ready: true })).toEqual({});
     back.close();

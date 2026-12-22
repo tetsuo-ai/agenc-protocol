@@ -1,3 +1,4 @@
+import { matchesJob, reserveJob, type OneJob } from "./one-job.js";
 import { recordRoomResult } from "./chosen-own.js";
 import { checkTokenDebit, rewardLimits, tokenInput, workerTerms, tokenClaimCosts } from "./token-reward.js";
 import { join } from "node:path";
@@ -7,6 +8,8 @@ import { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, cl
 import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
+import { roomBlocker, missingPullRequest, type RoomAccess } from "./room-requirements.js";
+import { jobTried, ONE_TRY_OVER } from "./one-job.js";
 import { parseJobBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
 // worker never holds more than one open claim) → verify the job spec against
@@ -212,6 +215,8 @@ export const FETCH_RESUME_GAP_MS = 2 * MAX_RETRY_DELAY_MS;
 /** Everything the worker loop needs, injected (see cli.ts for the RPC wiring). */
 export type WorkSimulation = { fee: string; baseFee?: string; changes: { address: Address; delta: string }[] };
 export type WorkerContext = {
+  /** Host attestation for the exact executor being considered. Absent means offline. */
+  roomAccess?: (task: Address) => Promise<RoomAccess>;
   config: WorkerRuntimeConfig;
   /** Optional host controls, installed only inside the live worker lock. */
   onWorkerReady?: (dispatch: WorkerDispatch | null, read?: WorkerDispatch) => void;
@@ -231,6 +236,8 @@ export type WorkerContext = {
     blockhashValid(blockhash: string): Promise<boolean>;
     neverLanded(receipt: { signature: string; signedTransaction: string; lastValidBlockHeight: string }): Promise<boolean>;
   };
+  /** A dedicated worker may only claim this exact public SOL job once. */
+  readonly oneJob?: Readonly<OneJob>;
   chooseOpenJobs?: () => boolean;
   /** Recheck a hosted service's current approval at admission and signing. */
   approvesTokenClaim?: (price: bigint, deposit: bigint) => boolean;
@@ -1539,6 +1546,8 @@ async function releaseWithinGraceIfUnfetchable(
  * cannot run it (`SELLER_SETUP_EXIT`). The wallet words such a job from it.
  */
 export const SELLER_SETUP_FAILURE = "the seller's AI model could not run this job, so it was not tried again";
+/** The start of the reason of a job whose result lacks the pull request it asks for. Its program did run. */
+export const MISSING_PULL_REQUEST = "The required GitHub pull request is missing. No delivery was submitted";
 
 /**
  * Why a chosen claim whose job the seller's setup could not run was kept for
@@ -1572,10 +1581,13 @@ async function giveUpForSellerSetup(
   agent: WorkerAgent,
   task: Address,
   decodedTask: Task,
+  missingPR = false,
 ): Promise<void> {
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker === null || marker.task !== task) return;
-  const failed: OpenClaim = { ...marker, ranWork: true, failures: (marker.failures ?? 0) + 1 };
+  const failure = missingPR ? MISSING_PULL_REQUEST : SELLER_SETUP_FAILURE;
+  // An automatic job that cannot be safely returned now waits for its owner.
+  const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ranWork: true, failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
   let released = false;
   /** Why a chosen claim was not given back, for its owner's record. */
@@ -1583,9 +1595,13 @@ async function giveUpForSellerSetup(
   // The task as read before the claim may still say Open: the claim itself decides.
   if (decodedTask.taskType === TaskType.Competitive || decodedTask.taskType === TaskType.BidExclusive) {
     kept = SELLER_SETUP_KEPT.contest;
+  } else if (missingPR && (marker.submission || marker.revisionSubmissionCount !== undefined || marker.chosenAttempt)) {
+    kept = "; prior work needs owner review";
   } else if (!ctx.dryRun) {
     try {
       const claim = await readClaim(ctx, agent, task);
+      if (missingPR && (!claim || claim.isCompleted || claim.isValidated || await readSubmission(ctx,agent,task) !== null))
+        throw new Error("Could not verify an unsubmitted claim.");
       const now = claim === null ? 0 : await clusterNowSeconds(ctx);
       if (claim !== null && Number(claim.claimedAt) + Number(values.CLAIM_RELEASE_GRACE_SECS) - now >= RELEASE_LANDING_MARGIN_SECS) {
         const signature = await sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n);
@@ -1601,8 +1617,8 @@ async function giveUpForSellerSetup(
   }
   giveUpJob(ctx, loadState(ctx.stateDir), failed, {
     cause: "attempts",
-    reason: released ? `${SELLER_SETUP_FAILURE}; the claim was given back and the deposit came back`
-      : marker.chosen ? SELLER_SETUP_FAILURE + kept : SELLER_SETUP_FAILURE,
+    reason: released ? `${failure}; the claim was given back and the deposit came back`
+      : failed.chosen ? failure + kept : failure,
     rewardAmount: decodedTask.rewardAmount.toString(),
     claimReleased: released,
   });
@@ -2338,6 +2354,10 @@ async function runAndSaveResult(
     return { status: "execution-failed", task, reason };
   } finally { clearInterval(watch); }
 
+  if (missingPullRequest(brief, stdout.toString("utf8"))) {
+    await giveUpForSellerSetup(ctx, agent, task, decodedTask, true);
+    return { status:"execution-failed", task, reason: MISSING_PULL_REQUEST + "." };
+  }
   const resultBytes = new Uint8Array(stdout);
   const execution: ExecutionIntent = {
     resultBytesBase64: Buffer.from(resultBytes).toString("base64"),
@@ -2444,6 +2464,12 @@ export async function processCandidate(
 async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, candidate: ClaimCandidate,
   options: CandidateOptions, beforeClaim: () => void): Promise<ProcessOutcome> {
   const task = candidate.task;
+  const limit = ctx.oneJob && { ...ctx.oneJob };
+  const outside = () => ({status:"skipped" as const, task, reason:"Outside the local single-job limit."});
+  if (limit && (limit.task !== task || limit.worker !== ctx.signer.address ||
+      (limit.rewardMint ?? null) !== (candidate.rewardMint ?? null) ||
+      !Number.isSafeInteger(limit.expiresAt) || Date.now() >= limit.expiresAt)) return outside();
+  if (limit && jobTried(ctx.stateDir, limit)) return {status:"skipped", task, reason:ONE_TRY_OVER};
   const generation = ctx.admissionGeneration?.() ?? "configured";
   if (ctx.localExecutorReady?.() === false)
     return {status:"skipped", task, reason:LOCAL_ROOM_NOT_READY, retryable:true, room:true};
@@ -2576,7 +2602,22 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     return { status: "skipped", task, reason };
   }
 
+  // The USDC pilot uses an existing chosen-work quote. A selection never
+  // authorizes the worker to debit a token deposit on its own.
+  if (limit && (hireBinding.isHire || (limit.rewardMint !== undefined && !chosen) ||
+      !matchesJob(limit, {task, worker:ctx.signer.address, buyer:decodedTask.creator,
+        mint:reboundCandidate.rewardMint, amount:String(decodedTask.rewardAmount), generation:taskClaimGeneration(decodedTask),
+        specHash:Buffer.from(verified.jobSpecHash).toString("hex")}))) return outside();
   const verifiedSpec = JSON.parse(new TextDecoder().decode(verified.content));
+  if (!hireBinding.isHire && !options.authorizeChosen && !options.inspect) {
+    const brief = parseJobBrief(verifiedSpec);
+    const room = await ctx.roomAccess?.(task).catch(() => undefined);
+    const reason = roomBlocker(brief, room);
+    if (reason) {
+      ctx.log({event:"task.room-incompatible", task, reason});
+      return {status:"skipped",task,reason};
+    }
+  }
   const privateInputs = needsPrivateRoom(verifiedSpec);
   const admitExchange = async () => {
     if (privateInputs && !ctx.roomWork) throw new ExecutorCapabilityError("A verified private room is required.");
@@ -2591,6 +2632,8 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   let tokenTerms: Awaited<ReturnType<typeof workerTerms>>;
   try {
     tokenTerms = await workerTerms(ctx, task, decodedTask);
+    if (limit?.rewardMint !== undefined && (!tokenTerms || tokenTerms.mint !== limit.rewardMint ||
+        tokenTerms.decimals !== 6 || String(tokenTerms.deposit) !== limit.depositUnits)) return outside();
     if (tokenTerms && !ctx.dryRun) await checkTokenDebit(ctx, tokenTerms.mint, tokenTerms.deposit, "deposit", tokenTerms.decimals);
   } catch (error) {
     if (options.authorizeChosen && error instanceof TokenPaymentShortfall) throw error;
@@ -2693,6 +2736,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       ...(budget !== undefined && rounds(budget))});
     roomCheck = false;
     assertAdmission = () => {
+      if (limit && Date.now() >= limit.expiresAt) throw new Error("The local job selection expired.");
       try { ctx.assertNewClaimsOpen?.(); }
       catch (error) { admissionsClosed = true; throw error; }
       options.signal?.throwIfAborted();
@@ -2838,6 +2882,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     ...(repriced && { repriced: true as const }) }; }
   // One parent-loss checkpoint covers the first dispatch, confirmation,
   // execution and durable submission. Recovery takes its own checkpoint.
+  if (limit && !reserveJob(ctx.stateDir, limit)) return outside();
   beforeClaim();
   const claimStartedAt = new Date().toISOString();
   // Write-ahead marker: if the process dies anywhere after this point, startup
@@ -3805,7 +3850,7 @@ export async function checkSettlements(
     record: SubmissionRecord;
     outcome: NonNullable<SubmissionRecord["outcome"]>;
     solDenominated: boolean;
-    /** What the task's own terms pay this worker (paid SOL outcomes only). */
+    /** What the task's own terms pay this worker (paid SOL outcomes only). A compacted task has none. */
     payout?: bigint;
   }> = [];
   let revisionRestored = false;
@@ -4103,6 +4148,18 @@ export async function checkSettlements(
         !resolved.some((entry) => entry.record === record),
     )
     .map((record) => wouldPay.get(record)!);
+  // A compacted task keeps none of its terms. Its job gets what the others
+  // leave, at most the reward its record noted. Several such jobs divide it by
+  // those rewards. Less than a tenth of the rewards is an extra of the others.
+  const compacted = paidSolOutcomes.filter((entry) => entry.payout === undefined);
+  const rewards = compacted.map(({ record }) => BigInt(record.rewardAmount));
+  const most = rewards.reduce((sum, reward) => sum + reward, 0n);
+  let left = paidSolOutcomes.reduce((rest, { payout }) => rest - (payout ?? 0n), delta);
+  if (left > most) left = most;
+  else if (left * 10n < most) left = 0n;
+  shareEarnings(left, rewards).forEach((payout, index) => {
+    compacted[index]!.payout = payout;
+  });
   const shares = shareEarnings(
     delta,
     paidSolOutcomes.map((entry) => entry.payout ?? 0n),

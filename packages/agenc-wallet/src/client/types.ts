@@ -232,7 +232,7 @@ export interface AgentView {
 }
 
 /** Capabilities advertised by this service on every overview. */
-export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview"] as const);
+export const WALLET_CAPABILITIES = Object.freeze(["earn-finishing", "job-terms", "job-spend-quotes", "contests", DISCOVERY_CAPABILITY, "chosen-work", "delivery-review-v4", "worker-waiver-v1", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview"] as const);
 
 export interface WalletOverview {
   /**
@@ -830,6 +830,8 @@ export interface WalletErrorShape {
 export type WorkAction = "claim" | "submit" | "release";
 
 export interface WorkerJobView {
+  /** Computed by the wallet from verified terms. Absent on older wallets and held jobs. */
+  offlineBlocker?: string | null;
   /** An expired claim uses the release action to request an owner-approved cleanup. */
   cleanup?: boolean;
   ownerDecision?: boolean;

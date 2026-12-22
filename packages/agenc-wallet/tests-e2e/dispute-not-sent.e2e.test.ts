@@ -6,7 +6,7 @@ import path from "node:path";
 import { getSignatureFromTransaction, type Address } from "@solana/kit";
 import { getTaskSubmissionDiscriminatorBytes, lighthouse, taskThread } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
-import { WalletError } from "../src/errors.js";
+import { toWalletErrorShape, WalletError } from "../src/errors.js";
 import type { WalletState } from "../src/store.js";
 import { confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -429,6 +429,36 @@ it("recovers a failed file upload after restart without a second bond or an earl
   expect(Buffer.from((await w.sandbox.services.fetchFile(hash))!)).toEqual(bytes);
 }, 120_000);
 
+it("refuses an acceptance whose quote is a minute old, whose fee changed or whose time runs out on the way", async () => {
+  let fee: string | null = null, late = false;
+  w = await startWorld({ earn: EARN, chain: base => ({ ...base, simulateWork: async (...args) => {
+    const sim = await base.simulateWork!(...args);
+    if (late) w!.clock.now += 60_000;
+    return sim && fee ? { ...sim, fee } : sim;
+  } }) });
+  const { wallet } = w;
+  const { seller, sellerJob: { id } } = await turnedDown();
+  w.clock.now = Number(await w.sandbox.chain.clusterTime()) * 1000;
+  const before = await w.balance(seller.address);
+  const refused = (quote: { id: string } | null) => expect(wallet.acceptTurnDown(id, quote!.id, true, true)).rejects.toThrow(/changed/);
+  const old = await wallet.turnDownQuote(id, true);
+  w.clock.now += 60_000;
+  await refused(old);
+  const cheaper = await wallet.turnDownQuote(id, true);
+  fee = String(BigInt(cheaper!.feeLamports) - 1n);
+  await refused(cheaper);
+  fee = null;
+  const slow = await wallet.turnDownQuote(id, true);
+  late = true;
+  await refused(slow);
+  late = false;
+  // Nothing went out, and the job can still be disputed or accepted.
+  expect(await w.balance(seller.address)).toBe(before);
+  expect(await wallet.getJob(id, true)).toMatchObject({ status: "in_review", canDispute: true });
+  const now = await wallet.turnDownQuote(id, true);
+  expect((await wallet.acceptTurnDown(id, now!.id, true, true)).signature).toBeTruthy();
+}, 90_000);
+
 it("waits for the original signature after a lost reply and publishes only the confirmed dispute", async () => {
   let waiting = false;
   let sends = 0;
@@ -472,3 +502,70 @@ it("waits for the original signature after a lost reply and publishes only the c
   expect(before - await w.balance(seller.address)).toBe(BigInt(terms.disputeTotal.lamports));
   expect(charges(seller.id)).toHaveLength(1);
 }, 120_000);
+
+it.each([true,false])("says that an acceptance without an answer is not confirmed, landed: %s",async landed=>{
+  let losing=false;
+  w=await startWorld({earn:EARN,transport:base=>({...base,async sendAndConfirm(tx,guard) {
+    if (!losing) return base.sendAndConfirm(tx,guard);
+    losing=false;
+    if (landed) await base.sendAndConfirm(tx,guard);
+    throw new Error("fetch failed");
+  }})});
+  const {wallet}=w;
+  const {sellerJob:{id}}=await turnedDown();
+  w.clock.now=Number(await w.sandbox.chain.clusterTime())*1000;
+  const quote=await wallet.turnDownQuote(id,true);
+  losing=true;
+  // What the wallet's service answers. It said "Nothing was changed by this request", also when the buyer had the refund.
+  expect(await wallet.acceptTurnDown(id,quote!.id,true,true).catch(toWalletErrorShape))
+    .toEqual({code:"NETWORK",message:"The network has not confirmed the acceptance. Check the job before you try again."});
+  const again=await wallet.turnDownQuote(id,true);
+  if (landed) expect(again).toBeNull();
+  else expect((await wallet.acceptTurnDown(id,again!.id,true,true)).signature).toBeTruthy();
+},90_000);
+
+it("only the owner can confirm a simulated worker waiver, once, with a current quote",async()=>{
+  let supported=false;
+  w=await startWorld({earn:EARN,chain:base=>({...base,simulateWork:(...args)=>supported?base.simulateWork!(...args):Promise.resolve(null)})});
+  // Use normal supported execution for the initial claim and delivery.
+  supported=true;
+  const {seller,sellerJob}=await turnedDown();
+  const {wallet}=w;
+  const id=sellerJob.id;
+  w.clock.now=Number(await w.sandbox.chain.clusterTime())*1000;
+  await expect(wallet.turnDownQuote(id,false)).rejects.toThrow(/owner/);
+  supported=false;
+  expect(await wallet.turnDownQuote(id,true)).toBeNull();
+  supported=true;
+  const quote=await wallet.turnDownQuote(id,true);
+  expect(quote).toMatchObject({worker:seller.address,task:sellerJob.task,jobId:id});
+  await expect(wallet.acceptTurnDown(id,quote!.id,true,false)).rejects.toThrow(/explicitly/);
+  await expect(wallet.acceptTurnDown(id,quote!.id,false,true)).rejects.toThrow(/owner/);
+  await expect(wallet.acceptTurnDown(id,"stale",true,true)).rejects.toThrow(/changed/);
+  const attempts=await Promise.allSettled([wallet.acceptTurnDown(id,quote!.id,true,true),wallet.acceptTurnDown(id,quote!.id,true,true)]);
+  expect(attempts.filter(r=>r.status==="fulfilled")).toHaveLength(1);
+  expect(await wallet.turnDownQuote(id,true).catch(()=>null)).toBeNull();
+},90_000);
+
+it.each([false,true])("shows an accepted turn-down as over at once, with its reply lost: %s",async lost=>{
+  let losing=false;
+  w=await startWorld({earn:EARN,transport:base=>({...base,async sendAndConfirm(tx,guard) {
+    const result=await base.sendAndConfirm(tx,guard);
+    if (losing) throw unreachable();
+    return result;
+  }})});
+  const {seller,sellerJob:{id}}=await turnedDown();
+  // From here only the acceptance itself can refresh the job: no housekeeping, and the worker looks every ten minutes.
+  await w.wallet.close();
+  const wallet=w.wallet=await w.reopen({earn:{...EARN,pollIntervalMs:600_000}});
+  await eventually(async()=>(await wallet.overview()).agents.find(a=>a.id===seller.id)?.earn.state==="watching");
+  w.clock.now=Number(await w.sandbox.chain.clusterTime())*1000;
+  expect(await wallet.getJob(id,true)).toMatchObject({canDispute:true});
+  const quote=await wallet.turnDownQuote(id,true);
+  losing=lost;
+  const accepted=wallet.acceptTurnDown(id,quote!.id,true,true);
+  if (lost) await expect(accepted).rejects.toThrow();
+  else expect((await accepted).signature).toBeTruthy();
+  expect(await wallet.getJob(id,true)).toMatchObject({canDispute:false,turnDown:null});
+  await eventually(async()=>(await wallet.getJob(id,true)).status==="refunded",5_000);
+},90_000);

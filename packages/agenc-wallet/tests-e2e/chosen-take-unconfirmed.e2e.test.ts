@@ -14,6 +14,7 @@ import { afterEach, expect, it } from "vitest";
 import path from "node:path";
 import type { Address } from "@solana/kit";
 import { ExecutorBudgetError, loadState } from "@tetsuo-ai/agenc-worker";
+import { findTaskJobSpecPda, getTaskDecoder, getTaskJobSpecDecoder } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
@@ -262,4 +263,36 @@ it("says the take is under way on its row from the moment its claim is written a
   expect(await decided).toEqual({ approved: true });
   expect(await row(task)).toMatchObject({ status: "working", statusText: "Your agent is working on this job." });
   expect((await row(task))?.sending).toBeUndefined();
+}, 30_000);
+
+it.each(["was never sent", "never landed"])("says that the only try of a one-job profile is over when its take %s, and offers the job no more", async how => {
+  const { id, task, sends, network } = await setup();
+  const { chain } = world!.sandbox;
+  const chosen = getTaskDecoder().decode((await chain.readAccount(task))!);
+  const spec = getTaskJobSpecDecoder().decode((await chain.readAccount((await findTaskJobSpecPda({ task }))[0]))!);
+  const worker = (await world!.wallet.overview()).agents.find(agent => agent.id === id)!.address;
+  await world!.wallet.close();
+  const wallet = world!.wallet = await world!.reopen({ earn: { ...EARN, checkExecutionReady: async () => {}, oneJob: {
+    task, worker, buyer: chosen.creator, rewardLamports: String(45n * CENT), generation: "0",
+    specHash: Buffer.from(spec.jobSpecHash).toString("hex"), expiresAt: Date.now() + 60_000,
+  } } });
+  wallet.chooseWork(id, true);
+  await eventually(async () => (await wallet.openWork(id, 0, task).catch(() => null))?.jobs.length === 1);
+  const quote = await wallet.quoteWork(id, task, "claim");
+  const before = await world!.balance(worker);
+  if (how === "never landed") sends.next = "drop";
+  else {
+    network.blockhash = Promise.reject(new Error("fetch failed"));
+    network.blockhash.catch(() => {});
+  }
+  // The rule for one job allows no second try, so "Take it again" would never work.
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow(
+    "The take did not go through. At most its network fee was spent. This profile tries a job only once, and its try for this job is over. Select another job.");
+  network.blockhash = null;
+  expect(await world!.balance(worker)).toBe(before);
+  expect(journal(id).openClaim).toBeNull();
+  expect(await wallet.openWork(id, 0, task)).toMatchObject({ jobs: [],
+    eligibility: { code: "policy", message: expect.stringContaining("tries a job only once"), retryable: false } });
+  await expect(wallet.quoteWork(id, task, "claim")).rejects.toThrow();
+  expect(wallet.pendingWork()).toEqual([]);
 }, 30_000);

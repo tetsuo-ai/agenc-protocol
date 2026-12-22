@@ -191,6 +191,7 @@ import {
 import {
   getAcceptBidInstructionAsync,
   getAcceptTaskResultInstructionAsync,
+  getAcceptTurnDownInstructionAsync,
   getApplyDisputeSlashInstructionAsync,
   getApplyInitiatorSlashInstructionAsync,
   getAssignDisputeResolverInstructionAsync,
@@ -299,6 +300,7 @@ import {
   getWithdrawTokenCreditInstruction,
   parseAcceptBidInstruction,
   parseAcceptTaskResultInstruction,
+  parseAcceptTurnDownInstruction,
   parseApplyDisputeSlashInstruction,
   parseApplyInitiatorSlashInstruction,
   parseAssignDisputeResolverInstruction,
@@ -407,6 +409,7 @@ import {
   parseWithdrawTokenCreditInstruction,
   type AcceptBidAsyncInput,
   type AcceptTaskResultAsyncInput,
+  type AcceptTurnDownAsyncInput,
   type ApplyDisputeSlashAsyncInput,
   type ApplyInitiatorSlashAsyncInput,
   type AssignDisputeResolverAsyncInput,
@@ -455,6 +458,7 @@ import {
   type ModerationHeartbeatAsyncInput,
   type ParsedAcceptBidInstruction,
   type ParsedAcceptTaskResultInstruction,
+  type ParsedAcceptTurnDownInstruction,
   type ParsedApplyDisputeSlashInstruction,
   type ParsedApplyInitiatorSlashInstruction,
   type ParsedAssignDisputeResolverInstruction,
@@ -1424,6 +1428,7 @@ export enum AgencCoordinationInstruction {
   VoteProposal,
   WithdrawReputationStake,
   WithdrawTokenCredit,
+  AcceptTurnDown,
 }
 
 export function identifyAgencCoordinationInstruction(
@@ -2618,6 +2623,17 @@ export function identifyAgencCoordinationInstruction(
   ) {
     return AgencCoordinationInstruction.WithdrawTokenCredit;
   }
+  if (
+    containsBytes(
+      data,
+      getFixedBytesEncoder(8).encode(
+        new Uint8Array([169, 207, 122, 78, 47, 79, 191, 107]),
+      ),
+      0,
+    )
+  ) {
+    return AgencCoordinationInstruction.AcceptTurnDown;
+  }
   throw new SolanaError(
     SOLANA_ERROR__PROGRAM_CLIENTS__FAILED_TO_IDENTIFY_INSTRUCTION,
     { instructionData: data, programName: "agencCoordination" },
@@ -2950,7 +2966,10 @@ export type ParsedAgencCoordinationInstruction<
     } & ParsedWithdrawReputationStakeInstruction<TProgram>)
   | ({
       instructionType: AgencCoordinationInstruction.WithdrawTokenCredit;
-    } & ParsedWithdrawTokenCreditInstruction<TProgram>);
+    } & ParsedWithdrawTokenCreditInstruction<TProgram>)
+  | ({
+      instructionType: AgencCoordinationInstruction.AcceptTurnDown;
+    } & ParsedAcceptTurnDownInstruction<TProgram>);
 
 export function parseAgencCoordinationInstruction<TProgram extends string>(
   instruction: Instruction<TProgram> & InstructionWithData<ReadonlyUint8Array>,
@@ -3717,6 +3736,13 @@ export function parseAgencCoordinationInstruction<TProgram extends string>(
         ...parseWithdrawTokenCreditInstruction(instruction),
       };
     }
+    case AgencCoordinationInstruction.AcceptTurnDown: {
+      assertIsInstructionWithAccounts(instruction);
+      return {
+        instructionType: AgencCoordinationInstruction.AcceptTurnDown,
+        ...parseAcceptTurnDownInstruction(instruction),
+      };
+    }
     default:
       throw new SolanaError(
         SOLANA_ERROR__PROGRAM_CLIENTS__UNRECOGNIZED_INSTRUCTION_TYPE,
@@ -4268,6 +4294,10 @@ export type AgencCoordinationPluginInstructions = {
   withdrawTokenCredit: (
     input: WithdrawTokenCreditInput,
   ) => ReturnType<typeof getWithdrawTokenCreditInstruction> &
+    SelfPlanAndSendFunctions;
+  acceptTurnDown: (
+    input: AcceptTurnDownAsyncInput,
+  ) => ReturnType<typeof getAcceptTurnDownInstructionAsync> &
     SelfPlanAndSendFunctions;
 };
 
@@ -5037,6 +5067,11 @@ export function agencCoordinationProgram() {
             addSelfPlanAndSendFunctions(
               client,
               getWithdrawTokenCreditInstruction(input),
+            ),
+          acceptTurnDown: (input) =>
+            addSelfPlanAndSendFunctions(
+              client,
+              getAcceptTurnDownInstructionAsync(input),
             ),
         },
         pdas: {

@@ -382,6 +382,9 @@ if (typeof renderVisitor !== "function") {
 // renderVisitor scaffolds a whole standalone package (package.json + src/generated/…).
 // We only want the client modules, flattened directly under our src/generated/.
 const tmp = mkdtempSync(path.join(tmpdir(), "codama-"));
+// Codama names shared PDAs after the first instruction using each seed.
+// Append new exits to keep the public creatorStats and disputeBond seed APIs stable.
+idl.instructions.sort((a, b) => Number(a.name === "accept_turn_down") - Number(b.name === "accept_turn_down"));
 const codama = createFromRoot(rootNodeFromAnchor(idl));
 
 // cancelTask.agentStats is the only AgentStats handler whose PDA is seeded on an

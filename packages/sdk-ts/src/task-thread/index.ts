@@ -20,13 +20,14 @@ export {
   DEFAULT_MAX_CONTENT_RESPONSE_BYTES,
   createContentTransport,
   ContentTransportError,
-  type ContentTransport,
-  type ContentTransportOptions,
-  type ContentBodyReader,
-  type ContentBodyStream,
-  type ContentFetchLike,
-  type UploadTicket,
 } from "./transport.js";
+// Keep namespace types local when tsup splits declarations into shared chunks.
+export type ContentBodyReader = import("./transport.js").ContentBodyReader;
+export type ContentBodyStream = import("./transport.js").ContentBodyStream;
+export type ContentFetchLike = import("./transport.js").ContentFetchLike;
+export type ContentTransport = import("./transport.js").ContentTransport;
+export type ContentTransportOptions = import("./transport.js").ContentTransportOptions;
+export type UploadTicket = import("./transport.js").UploadTicket;
 export {
   DEFAULT_MAX_TASK_THREAD_MESSAGES,
   postTaskMessage,

@@ -790,7 +790,7 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
     "utf8",
   );
   const names = deriveFullProgramInstructionNames(source);
-  assert.equal(names.length, 108);
+  assert.equal(names.length, 109);
   assert.ok(names.includes("dispute_rejection"));
   assert.ok(names.includes("release_claim"));
   assert.ok(names.includes("reclaim_orphan_task_child"));
@@ -806,11 +806,11 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
   const privateNames = deriveProgramInstructionNames(source, {
     privateZk: true,
   });
-  assert.equal(privateNames.length, 111);
+  assert.equal(privateNames.length, 112);
   assert.ok(privateNames.includes("complete_task_private"));
   const canary = deriveProgramInstructionNames(source, { mainnetCanary: true });
   assert.equal(canary.length, 25);
-  for (const name of ["set_reward_mint", "withdraw_token_credit"]) {
+  for (const name of ["set_reward_mint", "withdraw_token_credit", "accept_turn_down"]) {
     assert.ok(names.includes(name), `default missing ${name}`);
     assert.ok(privateNames.includes(name), `private-zk missing ${name}`);
     assert.ok(!canary.includes(name), `unexpected canary instruction ${name}`);
@@ -840,7 +840,7 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
         source.replace("pub fn set_reward_mint", "fn set_reward_mint"),
         cargo,
       ),
-    /production Rust surface must be exactly 108 instructions, found 107/,
+    /production Rust surface must be exactly 109 instructions, found 108/,
   );
   assert.throws(
     () =>
@@ -861,7 +861,7 @@ test("derives the full instruction surface from Rust and rejects stale IDL inven
   );
   assert.deepEqual(
     assertIdlMatchesProgramInstructions(instructions, surfaces.production),
-    { sourceCount: 108, idlCount: 108 },
+    { sourceCount: 109, idlCount: 109 },
   );
   const missing = instructions.filter((ix) => ix.name !== "set_reward_mint");
   assert.throws(

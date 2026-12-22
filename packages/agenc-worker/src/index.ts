@@ -1,3 +1,4 @@
+export { missingPullRequest, roomBlocker, roomRequirements, type RoomAccess } from "./room-requirements.js";
 export { requireClaimExecutor, claimBudget, admissionRounds } from "./revision-budget.js";
 export { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "./claim-admission.js";
 // @tetsuo-ai/agenc-worker — programmatic surface.
@@ -102,6 +103,7 @@ export {
   readMinAgentStake,
   registrationFundingRequirement,
   RELEASE_LANDING_MARGIN_SECS,
+  MISSING_PULL_REQUEST,
   SELLER_SETUP_FAILURE,
   SELLER_SETUP_KEPT,
   resumeOpenClaim,
@@ -132,6 +134,7 @@ export {
   type WorkerRuntimeConfig,
   type WorkerStatus,
 } from "./runtime.js";
+export { jobTried, ONE_TRY_OVER } from "./one-job.js";
 export {
   acquireStateLock,
   readProcessIdentity,

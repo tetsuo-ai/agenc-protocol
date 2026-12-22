@@ -55,6 +55,7 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
+import { ONE_TRY_OVER } from "../src/one-job.js";
 import { resultDataFromHashHex, sha256Hex } from "../src/result.js";
 import { bytesToHex, emptyState, loadState, observeWorkerSaves, readJobEvidence, saveState } from "../src/state.js";
 
@@ -109,6 +110,19 @@ function taskData(
   overrides: Partial<TaskArgs> = {},
 ): Uint8Array {
   return new Uint8Array(getTaskEncoder().encode(taskArgs(status, overrides)));
+}
+
+/** What close_task leaves of a finished task: its status, and none of its terms. */
+function taskMarkerData(status: TaskStatus): Uint8Array {
+  return new Uint8Array(
+    getTaskMarkerEncoder().encode({
+      creator: CREATOR,
+      status,
+      flags: 0b11,
+      closedAt: 1_800_000_000n,
+      reserved: new Uint8Array(6),
+    }),
+  );
 }
 
 function claimData(claimPda: Address, worker: Address = WORKER): Uint8Array {
@@ -2692,16 +2706,6 @@ describe("settlement evidence coherence", () => {
   });
 
   it("reads a compacted task (revision 9 TaskMarker) instead of failing to decode it", async () => {
-    const marker = (status: TaskStatus) =>
-      new Uint8Array(
-        getTaskMarkerEncoder().encode({
-          creator: CREATOR,
-          status,
-          flags: 0b11,
-          closedAt: 1_800_000_000n,
-          reserved: new Uint8Array(6),
-        }),
-      );
     // A paid job the buyer tidied: the accept closed the claim and the
     // submission, close_task left a Completed marker, and the agent's total
     // moved. The job counts as paid.
@@ -2712,7 +2716,7 @@ describe("settlement evidence coherence", () => {
     const paid = context(
       paidDir,
       new Map<Address, Uint8Array>([
-        [TASK, marker(TaskStatus.Completed)],
+        [TASK, taskMarkerData(TaskStatus.Completed)],
         [WORKER, agentRegistrationData(150n)],
       ]),
       {},
@@ -2732,7 +2736,7 @@ describe("settlement evidence coherence", () => {
     const waiting = context(
       waitingDir,
       new Map<Address, Uint8Array>([
-        [TASK, marker(TaskStatus.Completed)],
+        [TASK, taskMarkerData(TaskStatus.Completed)],
         [WORKER, agentRegistrationData(50n)],
       ]),
       {},
@@ -2748,7 +2752,7 @@ describe("settlement evidence coherence", () => {
     pendingState(cancelledDir, "2000-01-01T00:00:00.000Z");
     const cancelled = context(
       cancelledDir,
-      new Map<Address, Uint8Array>([[TASK, marker(TaskStatus.Cancelled)]]),
+      new Map<Address, Uint8Array>([[TASK, taskMarkerData(TaskStatus.Cancelled)]]),
       {},
       [],
     );
@@ -2944,15 +2948,16 @@ describe("settlement evidence coherence", () => {
   const FIRST_PAY = REWARD - REWARD / 100n;
   const SECOND_PAY = SECOND_REWARD - SECOND_REWARD / 100n;
 
-  function twoPendingJobs(stateDir: string): void {
+  function twoPendingJobs(stateDir: string, firstReward = REWARD, secondReward = SECOND_REWARD): void {
     pendingState(stateDir, "2000-01-01T00:00:00.000Z");
     const state = loadState(stateDir);
+    state.submissions[0]!.rewardAmount = firstReward.toString();
     state.submissions.push({
       task: SECOND_TASK,
       submissionSignature: "second-signature",
       resultUri: "agenc://result/sha256/second",
       resultHashHex: sha256Hex(new TextEncoder().encode("second result")),
-      rewardAmount: SECOND_REWARD.toString(),
+      rewardAmount: secondReward.toString(),
       submittedAt: "2000-01-01T00:00:00.000Z",
       settled: false,
     });
@@ -2987,17 +2992,23 @@ describe("settlement evidence coherence", () => {
     expect(events.filter((event) => event.event === "settlement.observed")).toHaveLength(2);
   });
 
-  it("counts two jobs paid in one round, each with what it paid", async () => {
+  it.each([
+    ["full", "full"],
+    ["compacted", "full"],
+    ["full", "compacted"],
+    ["compacted", "compacted"],
+  ])("counts two jobs paid in one round, each with what it paid (%s, %s)", async (first, second) => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-settlement-two-paid-"),
     );
     twoPendingJobs(stateDir);
+    const paidTask = (form: string, rewardAmount: bigint): Uint8Array =>
+      form === "compacted"
+        ? taskMarkerData(TaskStatus.Completed)
+        : taskData(TaskStatus.Completed, { rewardAmount });
     const accounts = new Map<Address, Uint8Array>([
-      [TASK, taskData(TaskStatus.Completed)],
-      [
-        SECOND_TASK,
-        taskData(TaskStatus.Completed, { rewardAmount: SECOND_REWARD }),
-      ],
+      [TASK, paidTask(first, REWARD)],
+      [SECOND_TASK, paidTask(second, SECOND_REWARD)],
       [WORKER, agentRegistrationData(50n + FIRST_PAY + SECOND_PAY)],
     ]);
     const events: WorkerLogEvent[] = [];
@@ -3041,6 +3052,48 @@ describe("settlement evidence coherence", () => {
         .filter(({ event }) => event === "settlement.observed")
         .map(({ earnedLamports }) => earnedLamports),
     ).toEqual([FIRST_PAY.toString(), SECOND_PAY.toString()]);
+  });
+
+  it.each([
+    ["an ordinary job", 3_000_000n, 2_850_000n],
+    ["a job with an operator's share", 3_000_000n, 2_550_000n],
+    ["the first of two group workers", 3_000_001n, 1_425_001n],
+    ["the second of two group workers", 3_000_001n, 1_425_000n],
+  ])("credits %s what the other job leaves once its task is compacted", async (_job, reward, pay) => {
+    const stateDir = mkdtempSync(
+      path.join(tmpdir(), "agenc-worker-settlement-compacted-"),
+    );
+    const other = { rewardAmount: 4_000_000n, protocolFeeBps: 500 };
+    twoPendingJobs(stateDir, reward, other.rewardAmount);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskMarkerData(TaskStatus.Completed)],
+      [SECOND_TASK, taskData(TaskStatus.Completed, other)],
+      [WORKER, agentRegistrationData(50n + pay + 3_800_000n)],
+    ]);
+    const reports = await checkSettlements(context(stateDir, accounts, {}, []), agent);
+    expect(reports.map((report) => [report.task, report.earnedLamports])).toEqual([
+      [TASK, pay],
+      [SECOND_TASK, 3_800_000n],
+    ]);
+  });
+
+  it("does not call a small extra of another job the pay of a compacted one", async () => {
+    const stateDir = mkdtempSync(
+      path.join(tmpdir(), "agenc-worker-settlement-compacted-extra-"),
+    );
+    twoPendingJobs(stateDir);
+    // Only the first job was paid, a little over its terms.
+    const extra = REWARD / 1_000n;
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.Completed)],
+      [SECOND_TASK, taskMarkerData(TaskStatus.Completed)],
+      [WORKER, agentRegistrationData(50n + FIRST_PAY + extra)],
+    ]);
+    const reports = await checkSettlements(context(stateDir, accounts, {}, []), agent);
+    expect(reports.map((report) => [report.task, report.earnedLamports])).toEqual([
+      [TASK, FIRST_PAY + extra],
+      [SECOND_TASK, 0n],
+    ]);
   });
 
   it("divides what came in by each job's terms when it is not what they pay", async () => {
@@ -3105,6 +3158,36 @@ describe("settlement evidence coherence", () => {
     expect(loadState(stateDir).submissions.every((record) => record.settled)).toBe(
       true,
     );
+  });
+
+  it("still pays the waiting job when its pay lands beside that of a compacted one", async () => {
+    const stateDir = mkdtempSync(
+      path.join(tmpdir(), "agenc-worker-settlement-compacted-late-"),
+    );
+    twoPendingJobs(stateDir);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskMarkerData(TaskStatus.Completed)],
+      [
+        SECOND_TASK,
+        taskData(TaskStatus.PendingValidation, { rewardAmount: SECOND_REWARD }),
+      ],
+      [WORKER, agentRegistrationData(50n + FIRST_PAY + SECOND_PAY)],
+    ]);
+    const ctx = context(stateDir, accounts, {}, []);
+    // Its terms are gone. It takes at most the reward its record noted.
+    const first = await checkSettlements(ctx, agent);
+    expect(first.map((report) => [report.task, report.earnedLamports])).toEqual([
+      [TASK, REWARD],
+    ]);
+
+    accounts.set(
+      SECOND_TASK,
+      taskData(TaskStatus.Completed, { rewardAmount: SECOND_REWARD }),
+    );
+    const second = await checkSettlements(ctx, agent);
+    expect(second.map((report) => [report.task, report.earnedLamports])).toEqual([
+      [SECOND_TASK, FIRST_PAY + SECOND_PAY - REWARD],
+    ]);
   });
 
   it("counts a small extra with the job just paid while another waits on, as in a dispute", async () => {
@@ -4074,5 +4157,44 @@ describe("a chosen Submit with no status left once the job is completed", () => 
     const after = await settle({ reserved: generation(8n) });
     expect(after.submissions).toEqual([]);
     expect(after.openClaim?.chosenAttempt).toBeUndefined();
+  });
+});
+
+describe("local one-job admission", () => {
+  const noHire = { owner: PARENT, executable: false, data: new Uint8Array() };
+  const limit = async () => ({
+    worker: WALLET, task: TASK, buyer: CREATOR, rewardLamports: String(REWARD), generation: "0",
+    specHash: (await values.canonicalJobSpecHash({ title: "direct task", summary: "classify hire account" })).hex,
+    expiresAt: Date.now() + 60_000,
+  });
+
+  it("reserves one matching job before dispatch and never reuses a lost response", async () => {
+    const oneJob = await limit();
+    const first = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx => Object.assign(ctx, { oneJob }));
+    expect(first.claimTaskWithJobSpec).toHaveBeenCalledOnce();
+    expect(existsSync(path.join(first.stateDir, "one-job-" + TASK))).toBe(true);
+    const second = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx =>
+      Object.assign(ctx, { stateDir: first.stateDir, oneJob: { ...oneJob, expiresAt: Date.now() + 120_000 } }));
+    expect(second.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(second.outcome).toEqual({ status: "skipped", task: TASK, reason: ONE_TRY_OVER });
+  });
+
+  it.each([
+    { worker: CREATOR }, { task: PARENT }, { buyer: WORKER }, { generation: "1" },
+    { rewardLamports: "1" }, { specHash: "0".repeat(64) }, { expiresAt: 1 },
+  ])("refuses changed or expired limits before the claim journal %j", async patch => {
+    const oneJob = { ...await limit(), ...patch };
+    const run = await attemptFreshClaimWithHireSnapshot(noHire, async () => {}, ctx => Object.assign(ctx, { oneJob }));
+    expect(run.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(run.outcome).toMatchObject({status:"skipped", reason:"Outside the local single-job limit."});
+    expect(loadState(run.stateDir).openClaim).toBeNull();
+  });
+
+  it("preserves an unused selection if the room cannot execute the job", async () => {
+    const oneJob = await limit();
+    const run = await attemptFreshClaimWithHireSnapshot(noHire, async () => {throw new Error("offline");},
+      ctx => Object.assign(ctx, {oneJob}));
+    expect(run.claimTaskWithJobSpec).not.toHaveBeenCalled();
+    expect(existsSync(path.join(run.stateDir, "one-job-" + TASK))).toBe(false);
   });
 });

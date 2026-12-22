@@ -7,12 +7,13 @@
 
 Program: `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` (`agenc_coordination` v0.1.0).
 
-**108 instructions**, sorted alphabetically. Accounts are listed in wire order; PDA seeds use `"literal"`, `account:<path>`, and `arg:<path>` notation.
+**109 instructions**, sorted alphabetically. Accounts are listed in wire order; PDA seeds use `"literal"`, `account:<path>`, and `arg:<path>` notation.
 
 ## Index
 
 - [`accept_bid`](#accept_bid)
 - [`accept_task_result`](#accept_task_result)
+- [`accept_turn_down`](#accept_turn_down)
 - [`apply_dispute_slash`](#apply_dispute_slash)
 - [`apply_initiator_slash`](#apply_initiator_slash)
 - [`assign_dispute_resolver`](#assign_dispute_resolver)
@@ -179,6 +180,41 @@ Accept a creator-reviewed submission and settle rewards.
 ### Args (0)
 
 _None._
+
+## accept_turn_down
+
+The signing worker accepts an undisputed revision 9 rejection, waiving
+the rest of the dispute window. Same refund and rent path as expiry.
+
+### Accounts (19)
+
+| # | Account | Writable | Signer | Optional | PDA / address | Notes |
+|---|---|---|---|---|---|---|
+| 1 | `task` | yes |  |  | PDA ["task", account:task.creator (Task), account:task.task_id (Task)] |  |
+| 2 | `claim` | yes |  |  | PDA ["claim", account:task, account:claim.worker (TaskClaim)] |  |
+| 3 | `escrow` | yes |  |  | PDA ["escrow", account:task] |  |
+| 4 | `task_submission` | yes |  |  | PDA ["task_submission", account:claim] |  |
+| 5 | `worker` | yes |  |  | PDA ["agent", account:worker.agent_id (AgentRegistration)] |  |
+| 6 | `protocol_config` | yes |  |  | PDA ["protocol"] |  |
+| 7 | `treasury` | yes |  |  |  |  |
+| 8 | `creator` | yes |  |  |  |  |
+| 9 | `worker_authority` | yes |  |  |  |  |
+| 10 | `hire_record` |  |  |  | PDA ["hire", account:task] | system-owned PDA. A legacy live record carries fee terms not stamped on Task. |
+| 11 | `operator` | yes |  | yes |  |  |
+| 12 | `referrer` | yes |  | yes |  |  |
+| 13 | `authority` | yes | yes |  |  | Permissionless caller. Writable (revision 9): it pays for a missing record. |
+| 14 | `creator_completion_bond` | yes |  |  | PDA ["completion_bond", account:task, account:creator] | refunded on this no-fault timeout exit. Making it omittable would let a caller strand a live bond into the terminal task, where reclaim_completion_bond can never reach it once the Task PDA is closed. Pass the derived PDA even for an un-bonded task (empty system account); settle_completion_bond no-ops on it. |
+| 15 | `worker_completion_bond` | yes |  |  | PDA ["completion_bond", account:task, account:worker_authority] | worker authority (audit F5/F12); refunded on this no-fault exit. |
+| 16 | `system_program` |  |  |  | address `11111111111111111111111111111111` |  |
+| 17 | `dispute_bond` | yes |  |  | PDA ["dispute_bond", account:task] | system-owned account with no data means "not disputed" (whatever lamports it holds); a live bond is validated and settled by `settle_dispute_bond`. |
+| 18 | `worker_stats` | yes |  |  | PDA ["agent_stats", account:worker] | here. REQUIRED: no counter moves (the freeze counted the rejection). Created when missing by `ensure_agent_stats`, paid by `authority`. |
+| 19 | `creator_stats` | yes |  |  | PDA ["creator_stats", account:creator] | to the task creator), seeds-pinned here. REQUIRED: no counter moves (the freeze counted the rejection). Created when missing by `ensure_creator_stats`, paid by `authority`. |
+
+### Args (1)
+
+| # | Arg | Type |
+|---|---|---|
+| 1 | `expected_deadline` | `i64` |
 
 ## apply_dispute_slash
 

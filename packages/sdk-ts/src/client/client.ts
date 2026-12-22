@@ -536,6 +536,11 @@ export interface MarketplaceClient {
     input: FacadeInput<typeof facade.expireRejectFrozen>,
     options?: SendOptions,
   ): Promise<SendResult>;
+  /** Only the signing worker may waive a turn-down. */
+  acceptTurnDown(
+    input: FacadeInput<typeof facade.acceptTurnDown>,
+    options?: SendOptions,
+  ): Promise<SendResult>;
   /** Build (facade.disputeRejection) and send a dispute_rejection transaction (revision 9). */
   disputeRejection(
     input: FacadeInput<typeof facade.disputeRejection>,
@@ -1067,6 +1072,7 @@ export function createMarketplaceClient(
     applyInitiatorSlash: viaFacade(facade.applyInitiatorSlash),
     resolveRejectFrozen: viaFacade(facade.resolveRejectFrozen),
     expireRejectFrozen: viaFacade(facade.expireRejectFrozen),
+    acceptTurnDown: viaFacade(facade.acceptTurnDown),
     disputeRejection: viaFacade(facade.disputeRejection),
     assignDisputeResolver: viaFacade(facade.assignDisputeResolver),
     revokeDisputeResolver: viaFacade(facade.revokeDisputeResolver),

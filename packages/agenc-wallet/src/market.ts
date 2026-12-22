@@ -1509,6 +1509,39 @@ export async function sendFrozenExpiry(
   return { signature: result.signature, paidProvider: turnDown.expiryDue === "pays_provider" };
 }
 
+export async function waiverPlan(chain: Chain, task: Address, providerAgent: Address, authority: TransactionSigner) {
+  // Capability is proven by simulation of the actual new instruction against the
+  // current deployment. A revision number alone never enables a waiver.
+  if (!chain.simulateWork || (chain.network !== "sandbox" && !chain.assertSigningRevision)) return null;
+  await chain.assertSigningRevision?.();
+  const account = await readTask(chain, task);
+  if (!account || account.status !== TaskStatus.RejectFrozen) return null;
+  const frozen = await readTurnDownOnChain(chain, task, providerAgent, undefined, undefined, account);
+  if (!frozen?.disputable || !frozen.disputeOpen || frozen.rulingUntil !== null ||
+      await chain.clusterTime({fresh:true}) > frozen.disputeUntil) return null;
+  const payees = await settlementPayees(chain, account, providerAgent);
+  if (payees.workerAuthority !== authority.address) return null;
+  const [[claim], [hireRecord], rents] = await Promise.all([
+    findClaimPda({task,bidder:providerAgent}), findHireRecordPda({task}),
+    tokenRecordRents(chain,account.creator,providerAgent),
+  ]);
+  // Never sign an unquoted record allocation.
+  if (rents.some(r => r !== 0n)) return null;
+  const base = await facade.acceptTurnDown({
+    task, claim, worker:providerAgent, treasury:payees.treasury, creator:account.creator, workerAuthority:authority.address,
+    authority, hireRecord, expectedDeadline: BigInt(frozen.disputeUntil),
+    ...(payees.operator !== null && {operator:payees.operator}),
+    ...(payees.referrer !== null && {referrer:payees.referrer}),
+  });
+  const tokens = taskMint(account) && await payeeTokens(task,account,authority.address,payees.treasury);
+  const ix = tokens ? prefix(base,tokens.frozen,19) : base;
+  const sim = await chain.simulateWork(authority.address,ix);
+  if (!sim || BigInt(sim.fee) <= 0n || BigInt(sim.fee) > chain.transferFeeLamports) return null;
+  const change = sim.changes.find(c => c.address === authority.address);
+  if (!change || BigInt(change.delta) < -BigInt(sim.fee)) return null;
+  return {ix, terms:{task, worker:authority.address, buyer:account.creator, deadline:frozen.disputeUntil*1000, feeLamports:sim.fee}};
+}
+
 /**
  * What the dispute's bond account costs at send time, priced from the Rent bytes the transaction then asserts
  * (0.1.24, as a turn-down's records are): a Rent change before it lands fails the transaction instead of costing

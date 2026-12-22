@@ -287,6 +287,28 @@ function killExecutor(child: ReturnType<typeof spawn>): void {
 }
 
 /**
+ * Why a host's readiness probe did not pass, from the report it prints on
+ * stdout (`{"ok":false,"checks":[...],"failure":"..."}`): its reason, or which
+ * checks failed. Null when it printed none. One bounded line for the log.
+ */
+function probeReason(stdout: Buffer): string | null {
+  type Report = { failure?: unknown; checks?: unknown } | null;
+  let report: Report;
+  try {
+    report = JSON.parse(stdout.toString("utf8").trim().split("\n").at(-1) ?? "") as Report;
+  } catch {
+    return null;
+  }
+  const failed = (Array.isArray(report?.checks) ? report.checks as ({ id?: unknown; ok?: unknown } | null)[] : [])
+    .filter((check) => check?.ok === false).map((check) => String(check!.id));
+  const said = typeof report?.failure === "string" ? report.failure
+    : failed.length > 0 ? `these checks were not as expected: ${failed.join(", ")}` : "";
+  // eslint-disable-next-line no-control-regex
+  const line = said.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").trim().slice(0, 300);
+  return line === "" ? null : line;
+}
+
+/**
  * Spawn the executor argv with `shell: false`, pass the prompt as one argv
  * element, capture stdout (bounded), and drain stderr through a separate cap.
  */
@@ -490,9 +512,12 @@ export async function runExecutor(options: {
         return;
       }
       if (exitCode !== 0) {
+        // Only a probe's words are the host's own: a job program's output is
+        // shaped by its task and stays out of the operator's log.
+        const why = prompt === undefined ? probeReason(Buffer.concat(chunks)) : null;
         reject(
           new ExecutorError(
-            `executor exited with code ${exitCode} — task execution failed, nothing submitted`,
+            `executor exited with code ${exitCode} — task execution failed, nothing submitted${why === null ? "" : ` (${why})`}`,
             { exitCode, signal: null, reason: "exit" },
           ),
         );

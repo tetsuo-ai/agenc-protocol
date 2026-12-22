@@ -1,3 +1,4 @@
+import { USDC_MINT } from "@tetsuo-ai/marketplace-sdk";
 import { lstatSync, readFileSync, watch } from "node:fs";
 import path from "node:path";
 import type { WalletNetwork } from "./client/types.js";
@@ -9,6 +10,7 @@ export interface Bootstrap {
   unlockSecret: string;
   ownerToken: string;
   earn?: {
+    oneJob?: NonNullable<EarnOptions["oneJob"]>;
     waitForKeyDoor?: boolean;
     executor: {
       argv: string[];
@@ -122,6 +124,23 @@ function parseExecutor(
 }
 
 export function earnOptions(bootstrap: Bootstrap): EarnOptions {
+  const selectionLimit = bootstrap.earn?.oneJob;
+  if (selectionLimit !== undefined) {
+    const key = (value: unknown) => typeof value === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value);
+    const u64 = (value: unknown) => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value) &&
+      BigInt(value) < (1n << 64n);
+    const positive = (n: unknown) => u64(n) && n !== "0";
+    const fields = Object.keys(selectionLimit ?? {});
+    const amountOK = selectionLimit && (selectionLimit.rewardMint === undefined
+      ? fields.length === 7 && positive(selectionLimit.rewardLamports)
+      : fields.length === 9 && selectionLimit.rewardMint === USDC_MINT &&
+        positive(selectionLimit.rewardUnits) && positive(selectionLimit.depositUnits));
+    if (!amountOK || !key(selectionLimit.worker) || !key(selectionLimit.buyer) || !key(selectionLimit.task) ||
+        !u64(selectionLimit.generation) ||
+        typeof selectionLimit.specHash !== "string" || !/^[0-9a-f]{64}$/.test(selectionLimit.specHash) ||
+        !Number.isSafeInteger(selectionLimit.expiresAt))
+      throw new WalletError("BAD_REQUEST", "Invalid single-job limit.");
+  }
   const conditional = bootstrap.earn?.conditionalRoom;
   if (
     conditional !== undefined &&
@@ -154,6 +173,7 @@ export function earnOptions(bootstrap: Bootstrap): EarnOptions {
     );
   return {
     executor: parseExecutor(executor),
+    ...(selectionLimit && { oneJob: Object.freeze({ ...selectionLimit }) }),
     ...(bootstrap.earn?.waitForKeyDoor === true && { waitForKeyDoor: true }),
     ...(conditional && {
       defaultExecutorEnabled: () => {

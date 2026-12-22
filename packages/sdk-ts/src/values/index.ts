@@ -77,8 +77,9 @@ export {
 export {
   LISTING_CATEGORIES,
   isListingCategory,
-  type ListingCategory,
 } from "./categories.js";
+// Keep namespace types local when tsup splits declarations into shared chunks.
+export type ListingCategory = import("./categories.js").ListingCategory;
 export {
   AGENT_METADATA_VERSION,
   AGENT_METADATA_SCHEMA_ID,

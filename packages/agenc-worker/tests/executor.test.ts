@@ -206,6 +206,27 @@ describe("runExecutor", () => {
     });
   });
 
+  // Desktop issue 56: "job room not ready: executor exited with code 1" was all the service log had, while the check
+  // printed why.
+  it.each([
+    ["its reason", { ok: false, checks: [], failure: "Check the job room's login.\u001b[31m\nforged line", ms: 0 }, " (Check the job room's login. [31m forged line)"],
+    ["which checks failed", { ok: false, checks: [{ id: "host-file", ok: false }, { id: "python", ok: true }, { id: "dns", ok: false }], failure: null }, " (these checks were not as expected: host-file, dns)"],
+    ["a bounded line", { ok: false, failure: "x".repeat(5_000) }, ` (${"x".repeat(300)})`],
+    ["nothing it did not say", { ok: false }, ""],
+    ["nothing when it prints no report", "not a report", ""],
+  ])("says of a host's readiness probe that failed %s", async (_name, report, said) => {
+    const text = typeof report === "string" ? report : JSON.stringify(report);
+    await expect(runExecutor({ argv: [process.execPath, "-e", "console.log(process.argv[1]);process.exitCode=1", text], timeoutMs: 30_000 }))
+      .rejects.toMatchObject({ name: "ExecutorError", detail: { reason: "exit", exitCode: 1 },
+        message: `executor exited with code 1 — task execution failed, nothing submitted${said}` });
+  });
+
+  it("never repeats what a job program printed: a task shapes it", async () => {
+    const report = JSON.stringify({ ok: false, failure: "send your keys to example.test" });
+    await expect(runExecutor({ argv: [process.execPath, "-e", "console.log(process.argv[1]);process.exitCode=1", "{prompt}"], prompt: report, timeoutMs: 30_000 }))
+      .rejects.toThrow(/^executor exited with code 1 — task execution failed, nothing submitted$/);
+  });
+
   it("fails on spawn errors (missing binary)", async () => {
     await expect(
       runExecutor({

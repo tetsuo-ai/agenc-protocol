@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ExchangeRelay } from "./exchange-relay.js";
 import { handleJobExchange } from "./job-exchange-rpc.js";
@@ -8,6 +8,7 @@ import type { JobView } from "./client/types.js";
 import type { ExchangeAction } from "./client/exchange-methods.js";
 import type { AgencWallet } from "./wallet.js";
 import { WalletError } from "./errors.js";
+import { writePrivateFileAtomic } from "./vault.js";
 export interface ExchangeWallet {
   jobExchangeHistory(
     id: string,
@@ -60,12 +61,7 @@ export class AssignedRooms {
   bind(job: JobView, room: string) {
     if (!/^[a-f0-9]{64}$/.test(room))
       throw new WalletError("BAD_REQUEST", "Choose a verified room.");
-    const key = this.claim(job);
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const file = join(this.directory, key),
-      temp = file + "." + randomUUID();
-    writeFileSync(temp, room, { flag: "wx", mode: 0o600, flush: true });
-    renameSync(temp, file);
+    writePrivateFileAtomic(join(this.directory, this.claim(job)), room);
     return { bound: true };
   }
   async dispatch(

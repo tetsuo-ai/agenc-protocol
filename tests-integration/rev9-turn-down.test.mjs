@@ -807,3 +807,49 @@ test("rev9 turn-down: only a ruling on a revision 9 freeze emits RejectionDisput
     }
   }
 });
+
+function waiveIx(w, t, signer = w.provider, deadline = t.disputeDeadline) {
+  return rev9(signer).methods.acceptTurnDown(new BN(deadline))
+    .accounts(exitAccounts(w,t,signer.publicKey)).instruction();
+}
+
+test("worker waiver refunds once, frees the slot and excludes disputes and expiry", async () => {
+  const w = await freshWorld({ moderationEnabled: true });
+  const t = await frozenTask(w), caller = crankerFor(w);
+  expectFail(send(w.svm, await waiveIx(w,t,caller), [caller]), "UnauthorizedAgent", "third party");
+  expectFail(send(w.svm, await waiveIx(w,t,t.creator), [t.creator]), "UnauthorizedAgent", "buyer");
+  expectFail(send(w.svm, await waiveIx(w,t,w.provider,t.disputeDeadline-1), [w.provider]), "RejectionDisputeWindowClosed", "stale decision");
+  assert.equal(status(w,t.task), "RejectFrozen");
+  const before = snapshot(w,t);
+  const waiver = await waiveIx(w,t);
+  expectOk(send(w.svm,waiver,[w.provider]),"worker accepts");
+  assert.equal(status(w,t.task), "Cancelled");
+  assert.deepEqual(deltas(w,t,before), {buyer:before.escrow, worker:before.claimRent + before.submissionRent - TX_FEE, treasury:0n});
+  assert.ok([t.claim,t.submission,t.escrow].every(key => isClosed(w.svm,key)));
+  assert.equal(Number(decode(w.svm,"AgentRegistration",w.providerAgent).active_tasks),0);
+  assert.equal(Number(decode(w.svm,"Task",t.task).current_workers),0);
+  const refunded = bal(w,t.creator.publicKey);
+  w.svm.expireBlockhash();
+  expectFail(send(w.svm,waiver,[w.provider]),"AccountNotInitialized","second waiver");
+  expectFail(send(w.svm,await disputeIx(w,t),[w.provider]),"AccountNotInitialized","late dispute");
+  warpTo(w,t.disputeDeadline+1);
+  expectFail(send(w.svm,await expireIx(w,t,caller),[caller]),"AccountNotInitialized","second refund");
+  assert.equal(bal(w,t.creator.publicKey),refunded);
+});
+
+test("a filed dispute or elapsed deadline excludes a waiver", async () => {
+  for (const filed of [true,false]) {
+    const w = await freshWorld({moderationEnabled:true});
+    const t = await frozenTask(w), waiver = await waiveIx(w,t);
+    if (filed) expectOk(send(w.svm,await disputeIx(w,t),[w.provider]),"file first");
+    else warpTo(w,t.disputeDeadline+1);
+    expectFail(send(w.svm,waiver,[w.provider]),filed ? "InvalidDisputeBond" : "RejectionDisputeWindowClosed","lost race");
+    assert.equal(status(w,t.task),"RejectFrozen");
+    if (!filed) {
+      const caller = crankerFor(w);
+      expectOk(send(w.svm,await expireIx(w,t,caller),[caller]),"ordinary refund");
+      w.svm.expireBlockhash();
+      expectFail(send(w.svm,waiver,[w.provider]),"AccountNotInitialized","already refunded");
+    }
+  }
+});

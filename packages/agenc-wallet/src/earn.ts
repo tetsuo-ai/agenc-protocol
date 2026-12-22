@@ -24,7 +24,7 @@ import { recordServiceBudget } from "./service-budget.js";
 import { readServiceRehearsal } from "./service-rehearsal.js";
 import { validServicePin, type SellerTerms } from "./client/seller-terms.js";
 import { serviceEconomics } from "./service-economics.js";
-import { lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Address, KeyPairSigner } from "@solana/kit";
@@ -52,6 +52,7 @@ import {
   runExecutor,
   ExecutorError,
   runUpkeep,
+  MISSING_PULL_REQUEST,
   SELLER_SETUP_FAILURE,
   type ExecutorMode,
   type UpkeepMemory,
@@ -145,7 +146,32 @@ export interface JobAdmission {
   deadlineMs?: number;
 }
 
+/** Offline copy for one explicitly selected job. No network fallback or URL supplied by the caller.
+ * The worker still verifies the canonical payload against the on-chain job record for every use. */
+export function selectedJobReader(selection: WorkerContext["oneJob"], input: Uint8Array): NonNullable<WorkerContext["fetchUri"]> {
+  if (!selection || !/^[a-f0-9]{64}$/.test(selection.specHash) ||
+      !(input instanceof Uint8Array) || !input.length || input.length > 256 * 1024) {
+    throw new Error("Invalid local job instructions.");
+  }
+  const exact = "https://hppmdbethfb8gze5.public.blob.vercel-storage.com/job-specs/" + selection.specHash + ".json";
+  const bytes = Uint8Array.from(input);
+  return async (uri, options) => {
+    options?.signal?.throwIfAborted();
+    if (uri !== exact) throw new Error("These instructions are for a different job.");
+    return bytes.slice();
+  };
+}
+
+/** The limit of a dedicated profile started without a selection: no job fits it. */
+const NO_JOB: NonNullable<WorkerContext["oneJob"]> = Object.freeze({
+  worker: "", task: "", buyer: "", specHash: "", generation: "", rewardLamports: "", expiresAt: 0,
+});
+
 export interface EarnOptions {
+  /** Local launchers only. Never accepted through account or agent settings. */
+  selectedJobEnvelope?: Uint8Array;
+  /** Optional restriction for a dedicated one-job wallet, set only by its local launcher. */
+  oneJob?: NonNullable<WorkerContext["oneJob"]>;
   /** Desktop sends the owner notification after its listener and wallet identity are ready. */
   waitForKeyDoor?: boolean;
   assertNewClaimsOpen?: (agentId: string) => void;
@@ -389,6 +415,7 @@ export class EarnHost {
   readonly #chain: Chain;
   readonly #services: MarketServices;
   readonly #options: EarnOptions;
+  readonly #selectedReader?: WorkerContext["fetchUri"];
   readonly #dataDir: string;
   readonly #log: (line: string) => void;
   readonly #notify: (agentId: string, notice: EarnNotice) => void;
@@ -424,7 +451,28 @@ export class EarnHost {
   }) {
     this.#chain = deps.chain;
     this.#services = deps.services;
-    this.#options = deps.options;
+    // A dedicated profile must never fall back to unrestricted pickup on
+    // restart. Missing policy still permits recovery of existing work.
+    const marker = path.join(deps.dataDir, ".selected-work-only");
+    if (deps.options.selectedJobEnvelope !== undefined) {
+      this.#selectedReader = selectedJobReader(deps.options.oneJob, deps.options.selectedJobEnvelope);
+    }
+    if (deps.options.oneJob) {
+      mkdirSync(marker, { recursive: true, mode: 0o700 });
+      if (!lstatSync(marker).isDirectory()) throw new Error("Invalid job restriction.");
+      // A backup carries files, not empty folders. Without one the restored profile would take any job.
+      writeFileSync(path.join(marker, "keep"), "", { mode: 0o600 });
+      const parent = openSync(deps.dataDir, "r");
+      try { fsyncSync(parent); } finally { closeSync(parent); }
+      this.#options = { ...deps.options, oneJob: Object.freeze({ ...deps.options.oneJob }) };
+    } else {
+      let limited = true;
+      try { lstatSync(marker); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        limited = false;
+      }
+      this.#options = limited ? { ...deps.options, oneJob: NO_JOB } : deps.options;
+    }
     this.#dataDir = deps.dataDir;
     this.#log = deps.log;
     this.#notify = deps.notify;
@@ -1247,6 +1295,10 @@ export class EarnHost {
           }
           break;
         }
+        case "task.room-incompatible":
+          this.#log("earn " + agent.agentId + ": skipped " + String(event.task) + ": " + String(event.reason));
+          setState("watching", "Job skipped. " + String(event.reason));
+          break;
         case "task.execution-not-ready":
           this.#log(`earn ${agent.agentId}: job room not ready: ${String(event.reason ?? "")}`);
           setState("error", "The job room is not ready. No job was taken.");
@@ -1873,6 +1925,8 @@ export class EarnHost {
   /** How the worker reaches the chain as this agent. */
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
+      ...(this.#options.oneJob && { oneJob: this.#options.oneJob }),
+      ...(this.#selectedReader && { fetchUri: this.#selectedReader }),
       client: this.#chain.clientFor(agent.signer),
       tokenClaimClient: (signer, fee) => {
         if (fee === undefined) throw new WalletError("NOT_AVAILABLE", "Check the network fee before claiming.");
@@ -1986,6 +2040,7 @@ export const SELLER_SETUP_WORDS = "the AI model for paid jobs could not run it";
  */
 export function failureWords(reason: string): string {
   if (reason.startsWith(SELLER_SETUP_FAILURE)) return SELLER_SETUP_WORDS;
+  if (reason.startsWith(MISSING_PULL_REQUEST)) return "its result has no link to the GitHub pull request the job asks for";
   if (/timed out|timeout/i.test(reason)) return "it took longer than a job may take";
   if (/job spec/i.test(reason)) return "the job's description could not be read";
   if (/too large/i.test(reason)) return "the job is too large to run";

@@ -653,7 +653,11 @@ export function acquireDirectoryLock(directory: string, name: string): () => voi
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(directory, name));
   try {
-    db.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+    // Two simultaneous first starts may both hold a transient shared lock
+    // while one upgrades to EXCLUSIVE. Let the loser close before returning
+    // BUSY to the winner. Never proceed without the exclusive OS lock.
+    db.exec(name === "service-lock.sqlite" ? "PRAGMA busy_timeout=75" : "PRAGMA busy_timeout=0");
+    db.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     db.close();
     if ((error as { errcode?: number }).errcode === 5) throw busy();

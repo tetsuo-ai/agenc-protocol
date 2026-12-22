@@ -102,8 +102,19 @@ function assertKeyId(id: string): void {
   }
 }
 
-/** Write a private file so a crash never leaves a half-written vault. */
-export function writePrivateFileAtomic(file: string, body: string, mode: "replace" | "create" = "replace"): void {
+/** Flush a folder to disk. Until then a power cut can undo a rename in it and bring the old file back. */
+export function syncFolder(folder: string): void {
+  if (process.platform === "win32") return;
+  const fd = openSync(folder, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Write a private file so a crash never leaves a half-written vault, and a power cut never brings the old one back. */
+export function writePrivateFileAtomic(file: string, body: string | Uint8Array, mode: "replace" | "create" = "replace"): void {
   const directory = path.dirname(file);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(
@@ -125,14 +136,7 @@ export function writePrivateFileAtomic(file: string, body: string, mode: "replac
   } finally {
     if (existsSync(temporary)) unlinkSync(temporary);
   }
-  if (mode === "create" && process.platform !== "win32") {
-    const dir = openSync(directory, "r");
-    try {
-      fsyncSync(dir);
-    } finally {
-      closeSync(dir);
-    }
-  }
+  syncFolder(directory);
 }
 
 /** Read a private file, refusing symlinks and files other users can read. */

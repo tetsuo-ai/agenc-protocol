@@ -1,3 +1,4 @@
+import { boundPostPayees, type BoundPost } from "./bound-post.js";
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
 import type { SharedReads } from "./shared-reads.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
@@ -29,7 +30,7 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
+import { jobTried, ONE_TRY_OVER, missingPullRequest, buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
 import { draftOutbox, prepareOutbox, pruneOutbox } from "./outbox.js";
 import { deliveryText, ownDelivery } from "./own-delivery.js";
 import { checkWorkFiles, correctionInputs, hasDeliveryFiles, inspectWorkChunk, workFileSource } from "./work-inspection.js";
@@ -208,7 +209,7 @@ import {
   cancelShortfall,
   creatorRecordCost,
   sendDisputeTurnDown,
-  sendFrozenExpiry,
+  sendFrozenExpiry, waiverPlan,
   sendCreateListing,
   sendHire,
   sendListingState,
@@ -267,7 +268,7 @@ import { priceCeiling } from "./price-ceiling.js";
 import { providerCannotFundText, serviceNeedsMoney } from "./service-needs-money.js";
 import { SERVICE_HOLD_APPROVAL, SERVICE_HOLD_RATING, SERVICE_HOLD_REFUSAL, serviceHoldLamports } from "./service-hold.js";
 import { DISCOVERY_CAPABILITY } from "./client/discovery.js";
-import { KeyVault } from "./vault.js";
+import { KeyVault, syncFolder } from "./vault.js";
 import { activityView, amountWords, approvalView, jobStatus, jobView, money } from "./views.js";
 
 const MAIN_KEY = "main";
@@ -5393,7 +5394,7 @@ export class AgencWallet {
     this.#emit({ type: "overview" });
   }
 
-  /** One of this wallet's own agents delivered the job just paid: its row reads the payment now. */
+  /** One of this wallet's own agents delivered the job just paid or given up: its row reads the settlement now. */
   #sellerSeesPaid(task: string | null): void {
     if (task === null || this.#closed) return;
     for (const agentId of Object.keys(this.#store.state.agents)) {
@@ -7203,6 +7204,73 @@ export class AgencWallet {
     throw this.#reviewRequired(isOwner);
   }
 
+  readonly #waivers = new Map<string, {
+    id:string; jobId:string; task:string; worker:string; buyer:string; deadline:number; feeLamports:string; expiresAt:number;
+  }>();
+
+  async turnDownQuote(jobId: string, isOwner: boolean) {
+    if (!isOwner) throw new WalletError("NOT_ALLOWED", "Only the worker's owner can accept a turn-down.");
+    const job = this.#reviewJob(jobId);
+    if (job.role !== "working" || !job.task) return null;
+    const agent = this.#agentRecord(job.agentId);
+    const provider = await this.#reviewProvider(job);
+    if (!provider) return null;
+    const plan = await waiverPlan(this.#chain,job.task as Address,provider,createNoopSigner(agent.address as Address));
+    if (!plan) return null;
+    const now = this.#now();
+    for (const [key, prior] of this.#waivers) if (prior.expiresAt <= now) this.#waivers.delete(key);
+    const quote = {...plan.terms,jobId,id:newId("waive"),expiresAt:Math.min(now+60_000,plan.terms.deadline)};
+    if (quote.expiresAt <= now) return null;
+    this.#waivers.set(jobId,quote);
+    return {...quote};
+  }
+
+  async acceptTurnDown(jobId:string, id:string, isOwner:boolean, waiveDispute:boolean) {
+    return this.#sendWaiver(jobId,id,isOwner,waiveDispute).catch((error:unknown)=>{
+      if (error instanceof WalletError) throw error;
+      const cause=(error as Error | null)?.cause;
+      if (cause instanceof WalletError && cause.code==="PRICE_CHANGED") throw cause;
+      // Without an answer it may have landed, so never the service's "Nothing was changed by this request".
+      throw new WalletError("NETWORK",error instanceof AgencError && error.code!==null
+        ? "The marketplace refused the acceptance. A network fee may apply. Check the job again."
+        : "The network has not confirmed the acceptance. Check the job before you try again.",{cause:error});
+    });
+  }
+
+  async #sendWaiver(jobId:string, id:string, isOwner:boolean, waiveDispute:boolean) {
+    if (!isOwner || !waiveDispute) throw new WalletError("NOT_ALLOWED","The worker's owner must explicitly waive the dispute.");
+    return this.#lock("frozen-work",async()=>{
+      const quote=this.#waivers.get(jobId);
+      const changed=()=>new WalletError("PRICE_CHANGED","The turn-down or fee changed. Check the job again.");
+      if (!quote || quote.id!==id || quote.expiresAt<=this.#now()) throw changed();
+      this.#waivers.delete(jobId);
+      const job=this.#reviewJob(jobId);
+      if (job.role!=="working" || job.task!==quote.task) throw changed();
+      const provider=await this.#reviewProvider(job);
+      const agent=this.#agentRecord(job.agentId);
+      if (!provider || quote.worker!==agent.address) throw changed();
+      await this.#checkMoneyPending(agent.address);
+      const signer=await this.#signer(agent.keyId);
+      const plan=await waiverPlan(this.#chain,quote.task as Address,provider,signer);
+      if (!plan || plan.terms.worker!==quote.worker || plan.terms.buyer!==quote.buyer ||
+          plan.terms.deadline!==quote.deadline || plan.terms.feeLamports!==quote.feeLamports) throw changed();
+      const assertAuthorized=()=>{ if (this.#now()>=quote.expiresAt) throw changed(); };
+      assertAuthorized();
+      try {
+        const {signature}=await this.#chain.clientFor(signer,{expectedFee:BigInt(quote.feeLamports)})
+          .send([plan.ix],{maxRetries:0,assertAuthorized});
+        return {signature};
+      } finally {
+        // Read the job now, also after a lost reply. Until the next pass it would still offer a dispute.
+        await this.#scanFrozenWork(quote.task as Address).catch(error=>this.#log(`turned-down work check: ${describeError(error)}`));
+        this.#sellerSeesPaid(quote.task);
+        this.#dropBalances();
+        this.#emit({ type:"job",jobId });
+        this.#emit({ type:"overview" });
+      }
+    });
+  }
+
   #sellerCreditMessage(jobId: string) {
     const deferred = this.#deferredSellerPayments.get(jobId);
     return (deferred
@@ -7859,6 +7927,14 @@ export class AgencWallet {
     return job;
   }
 
+  /** Private owner route. Never fall back to a payment without payee constraints. */
+  async approveBoundPost(input: BoundPost): Promise<JobView> {
+    const { jobId, quoteId, shown, binding } = structuredClone(input);
+    if (!jobId || !quoteId || !shown || !binding)
+      throw new WalletError("BAD_REQUEST", "Reopen the post and review the current delivery.");
+    return this.approveJob(jobId, undefined, true, undefined, quoteId, undefined, undefined, shown, binding);
+  }
+
   /** Accept the delivery and pay the provider. Optionally leave stars. */
   async approveJob(
     jobId: string,
@@ -7870,7 +7946,10 @@ export class AgencWallet {
     /** The outside connection approving for the agent, when not the agent's own chat. */
     reviewerConnection?: string,
     shown?: ShownDelivery,
+    binding?: BoundPost["binding"],
   ): Promise<JobView> {
+    if (binding !== undefined && (!isOwner || agentId !== undefined || rating !== undefined || reviewerConnection !== undefined))
+      throw new WalletError("NOT_ALLOWED", "Only the owner can review this public request.");
     if (this.#ownedJob(jobId, agentId).terms?.contest) return contestUnavailable("Review the contest payout quote in Jobs.");
     const initial = this.#ownedJob(jobId, agentId);
     if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
@@ -7911,7 +7990,11 @@ export class AgencWallet {
           await guard.call(this, job.id, agentId!, quote.deliveryHash, quote.submissionCount, reviewerConnection);
         }
         if (stars) this.#store.update(s => { (s.requestedRatings ??= {})[jobId] = { quoteId: stars.id }; });
-        const signature = await sendApproval(this.#chain, payer, job.task as Address, provider, quote);
+        const payees = binding === undefined ? undefined : boundPostPayees(binding, job, quote, {
+          network: this.#chain.network, main: this.mainAddress, payer: payer.address,
+          child: !!childForJob(this.#store.state, job), now: this.#now(),
+        });
+        const signature = await sendApproval(this.#chain, payer, job.task as Address, provider, quote, payees);
         this.#recordPaid(jobId, signature);
         await this.#notePaymentBack(jobId, payer.address, signature);
         this.#records.invalidate();
@@ -9118,6 +9201,7 @@ export class AgencWallet {
               return file ?? local(sha);
             });
             for (const sha of move) renameSync(path.join(staging, sha), path.join(outbox, sha));
+            if (move.size) syncFolder(outbox);
           });
         const corrected = loadWorkerState(ctx.stateDir).openClaim;
         if (corrected?.execution?.resultHashHex === result.hash) recordRoomResult(ctx.stateDir, corrected);
@@ -9151,6 +9235,7 @@ export class AgencWallet {
       if (release) await this.#earn.started(agentId);
       // Every other fault comes before the room stops: the network, the text itself, a full disk.
       const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target)).catch(refused);
+      if (missingPullRequest(terms, text)) throw new WalletError("NOT_ALLOWED", "Include the required GitHub pull request URL before submitting this job.");
       const { body, file } = ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);
       const dir = this.#earn.stateDir(agentId);
       const outbox = path.join(dir, proposal ? "proposal-outbox" : "own-outbox");
@@ -9172,6 +9257,7 @@ export class AgencWallet {
             if (file && staged) {
               prepareOutbox(outbox);
               renameSync(staged, path.join(outbox, file.sha256));
+              syncFolder(outbox);
             }
             const kept = keepOwnResult(ctx.stateDir, target, body, terms.rewardAmount, deliveryText, proposal);
             for (const [id, { quote }] of this.#workQuotes) {
@@ -9767,6 +9853,8 @@ export class AgencWallet {
       if (action !== "claim") finish = this.#claimActivity?.(agentId, action === "submit" ? "submitting" : "releasing");
       await approvedSend(runApprovedWork, () => Math.min(entry.deadline - monotonicMs(), entry.quote.expiresAt - this.#now()));
     } catch (error) {
+      if (action === "claim" && this.#onlyTryOver(agentId, task))
+        throw new WalletError("NOT_ALLOWED", `The take did not go through. At most its network fee was spent. ${ONE_TRY_OVER}`, { cause: error });
       if (takeAgain) this.#offerTakeAgain(agentId, task);
       throw error;
     } finally { try { finish?.(); } finally { checkpoint?.(); } }
@@ -9832,6 +9920,14 @@ export class AgencWallet {
     this.#backgroundWork(this.quoteWork(agentId, task, "claim").then(() => undefined, (error: unknown) => {
       this.#log(`earn ${agentId}: offering a take again: ${describeError(error)}`);
     }));
+  }
+
+  /** A one-job profile used its only try for this job, and no claim is open or waits for the network. */
+  #onlyTryOver(agentId: string, task: string): boolean {
+    const limit = this.#config.earn?.oneJob;
+    if (limit?.task !== task) return false;
+    const dir = this.#earn.stateDir(agentId);
+    try { return jobTried(dir, limit) && loadWorkerState(dir).openClaim === null; } catch { return false; }
   }
 
   /** Keep what became of a chosen step's try for that job's next quote of the same step (`WorkerQuote.lastTry`). */
@@ -9980,7 +10076,28 @@ export class AgencWallet {
         : updateFee;
     // One claim can need the permanent worker record. Every advertised slot
     // needs its own claim/submission rents, price-dependent bond and fees.
-    const firstJob = await this.#earn.jobReserve(price);
+    // A worker restricted to one USDC job pays its deposit in USDC. Keep
+    // the SOL rents and fee headroom. Check the actual token account before
+    // removing the generic SOL deposit, or verify an existing escrowed claim.
+    const selected = this.#config.earn?.oneJob;
+    const held = registration && !wanted.length && selected && selected.rewardMint === String(USDC) &&
+      selected.worker === agent.address && selected.expiresAt > this.#now() &&
+      this.#earn.chosenClaimTask(agent.id) === selected.task
+      ? loadWorkerState(this.#earn.stateDir(agent.id)).openClaim : null;
+    const tokenHeld = held?.chosen && held.task === selected?.task && workerMint(held) === USDC;
+    if (registration && !wanted.length && selected?.rewardMint === String(USDC) &&
+        selected.worker === agent.address && selected.expiresAt > this.#now() &&
+        !this.#earn.hasChosenClaim(agent.id) && selected.rewardUnits && selected.depositUnits) {
+      const reward = BigInt(selected.rewardUnits);
+      const terms = await tokenEntry(this.#chain, agent.address as Address, reward, true);
+      const deposit = reward / 10n > terms.deposit ? reward / 10n : terms.deposit;
+      if (!terms.missing && reward >= terms.reward && deposit === BigInt(selected.depositUnits) && terms.balance >= deposit) {
+        usdcAvailable = terms.balance;
+        usdcDeposits = deposit;
+      }
+    }
+    const tokenOnlyJob = tokenHeld || (!wanted.length && usdcDeposits > 0n);
+    const firstJob = await this.#earn.jobReserve(tokenOnlyJob ? 0n : price);
     let workingReserve = firstJob;
     const deposits = await this.#earn.jobDeposits();
     if (wanted.length) {
@@ -10060,7 +10177,7 @@ export class AgencWallet {
     const lockedStake = registration ? 0n : registrationCost - registrationRent - FEE_HEADROOM_LAMPORTS;
     const slots = wanted.length ? wanted.reduce((sum, offer) => sum + BigInt(storedTerms(offer).maxOpenJobs), 0n) : 1n;
     const refundableClaimRent = slots * deposits;
-    const claimDeposits = wanted.length ? wanted.filter(o => !o.mint).reduce((sum, offer) => sum + BigInt(storedTerms(offer).maxOpenJobs) *
+    const claimDeposits = tokenOnlyJob ? 0n : wanted.length ? wanted.filter(o => !o.mint).reduce((sum, offer) => sum + BigInt(storedTerms(offer).maxOpenJobs) *
       values.claimDepositLamports(BigInt(offer.priceLamports)), 0n) : firstJob - refundableClaimRent -
       await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize()) - FEE_HEADROOM_LAMPORTS;
     const keep = await this.#keepOnAll(agent);
