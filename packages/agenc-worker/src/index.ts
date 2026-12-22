@@ -1,5 +1,5 @@
 export { provenNeverLanded, savedSendHooks, type SavedSend } from "./send-expiry.js";
-export { missingPullRequest, roomBlocker, roomRequirements, type RoomAccess } from "./room-requirements.js";
+export { missingPullRequest, OFFLINE_ROOM, roomBlocker, roomRequirements, type RoomAccess } from "./room-requirements.js";
 export { requireClaimExecutor, claimBudget, admissionRounds } from "./revision-budget.js";
 export { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "./claim-admission.js";
 // @tetsuo-ai/agenc-worker — programmatic surface.

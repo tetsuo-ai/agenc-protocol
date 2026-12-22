@@ -48,6 +48,8 @@ it.each([
   "Provide three PR headlines for a charity run.", "Create release notes from the pull request titles below.", "Create a pull request template for our team.",
   "Make a summary of the pull request below.", "Provide a review of the pull request below.", "Make a checklist for pull request reviews.",
   "Create a list of ten beaches near San Juan, PR.",
+  "Provide three PR angles for the launch of our bakery.", "Send a PR blurb of 50 words.", "Deliver the PR as text in two languages.",
+  "Write a PR story about our shop and send it.",
   "Write the patch as text. You don't need to open a pull request.", "No need to open a PR. Send the diff as text.",
   "Return the diff. A pull request is not needed.", "Send the patch without opening a pull request.", "Please do not open or submit a PR.",
   "There is no need for a pull request, send the diff.", "Provide the changed file, not a pull request.",

@@ -8,7 +8,7 @@ import { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, cl
 import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
-import { roomBlocker, missingPullRequest, type RoomAccess } from "./room-requirements.js";
+import { roomBlocker, roomRequirements, missingPullRequest, type RoomAccess } from "./room-requirements.js";
 import { jobTried, ONE_TRY_OVER } from "./one-job.js";
 import { parseJobBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
@@ -2745,10 +2745,12 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         mint:reboundCandidate.rewardMint, amount:String(decodedTask.rewardAmount), generation:taskClaimGeneration(decodedTask),
         specHash:Buffer.from(verified.jobSpecHash).toString("hex")}))) return outside();
   const verifiedSpec = JSON.parse(new TextDecoder().decode(verified.content));
-  if (!hireBinding.isHire && !options.authorizeChosen && !options.inspect) {
+  if (!options.authorizeChosen && !options.inspect) {
     const brief = parseJobBrief(verifiedSpec);
     const room = await ctx.roomAccess?.(task).catch(() => undefined);
-    const reason = roomBlocker(brief, room);
+    // An order is for what the seller offered, so only what its host says of the room keeps it from being taken, and only
+    // for a pull request: a result without one would be thrown away after the work (`missingPullRequest`).
+    const reason = hireBinding.isHire && !(room && roomRequirements(brief).publish) ? null : roomBlocker(brief, room);
     if (reason) {
       ctx.log({event:"task.room-incompatible", task, reason});
       return {status:"skipped",task,reason};

@@ -8,7 +8,8 @@ type Brief = { request: string; acceptance: readonly string[] };
 // "PR" is public relations too, and a text can be about a pull request that is there already. Only these known cases are
 // taken out. Any other word next to it still means a request: a job left alone costs less than one that cannot be delivered.
 const otherThing = new RegExp("\\b(?:pr|pull[ -]request)[ -](?:plan|strateg(?:y|ie)|pitch(?:e)?|campaign|agenc(?:y|ie)|firm|kit|text|headline|idea|contact|" +
-  "title|description|template|comment|review|checklist|summar(?:y|ie)|guideline)s?\\b(?!-)" +
+  "title|description|template|comment|review|checklist|summar(?:y|ie)|guideline|angle|blurb|release|stor(?:y|ie)|stunt|outreach|coverage)s?\\b(?!-)" +
+  "|\\bpr as (?:plain )?text\\b" +
   "|\\b(?:reviews?|summar(?:y|ies)|lists?) of (?:(?:a|the|this|that|our) )?(?:pr|pull[ -]request)\\b(?! (?:you|at|in|on|from|#|\\d))|\\bsan juan, pr\\b", "gi");
 // A refusal is clear where its clause ends: "Do not send a PR, send the diff", not "Do not send a PR without tests".
 const refusal = new RegExp("(?:\\b(?:(?:do not|don't|never|no need to)(?: (?:need|have) to)?|(?<!\\b(?:no|not|don't|never|nothing)\\b[^\\n.]{0,80})without) " +
@@ -32,6 +33,9 @@ export function roomRequirements(brief: Brief) {
   const internet = read || /\b(?:browse|search) (?:the )?(?:web|internet)|\b(?:live|current|latest) (?:web|price|weather|news|exchange rate)|\b(?:internet|network|web) access (?:is )?required|\b(?:fetch|download|visit|browse|read|scrape)\b[^\n]{0,60}https?:\/\//i.test(required);
   return { internet, read, publish, repository };
 }
+
+/** A room of the host that is shut off from every network. */
+export const OFFLINE_ROOM: RoomAccess = Object.freeze({ internet: false, readRepositories: [], publishPullRequests: [] });
 
 export function roomBlocker(brief: Brief, room?: RoomAccess): string | null {
   const needs = roomRequirements(brief);
