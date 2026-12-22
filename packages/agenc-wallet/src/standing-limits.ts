@@ -18,7 +18,7 @@ import type { Chain } from "./chain.js";
 import type { JobRecord } from "./store.js";
 import { roomRequirements, type OpenWork, type WorkerState } from "@tetsuo-ai/agenc-worker";
 import { USDC_MINT } from "./client/format.js";
-import type { WorkerQuote } from "./client/types.js";
+import type { AgentPolicy, WorkerQuote } from "./client/types.js";
 import { MAX_LIMITS_MS, WORK_KINDS, type BotLimits, type LimitsEnd, type LimitsInput, type LimitsView, type WorkKind } from "./client/limits.js";
 import { WalletError } from "./errors.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
@@ -555,12 +555,16 @@ export function endedClaims(agent: Standing, worker: Pick<WorkerState, "openClai
 
 // ---------------------------------------------------------------- the view
 
-/** Limits never travel in a backup: after a restore they are off. True when there were any. */
-export function dropLimits(state: { agents?: Record<string, Standing> }): boolean {
+/**
+ * Limits never travel in a backup: after a restore they are off. The daily amount from before them, which they had
+ * replaced, does not stand in for them again: the agent asks until its owner decides anew. True when there were any.
+ */
+export function dropLimits(state: { agents?: Record<string, Standing & { policy?: AgentPolicy }> }): boolean {
   let dropped = false;
   for (const agent of Object.values(state.agents ?? {})) {
     if (agent.standing === undefined) continue;
     delete agent.standing;
+    agent.policy = { askAboveCents: 0, refill: { enabled: false, topUpToCents: 0, perDayCents: 0 } };
     dropped = true;
   }
   return dropped;

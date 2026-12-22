@@ -657,9 +657,12 @@ describe("records that came back older than the chain", () => {
 });
 
 it("leaves the limits out of a backup and off after a restore", () => {
-  const state = { agents: { a: agent(), b: {} }, activity: [] };
+  const daily = { askAboveCents: 1000, refill: { enabled: true, topUpToCents: 1000, perDayCents: 1000 } };
+  const state = { agents: { a: { ...agent(), policy: daily }, b: { policy: daily } }, activity: [] };
   expect(dropLimits(state)).toBe(true);
-  expect(state.agents.a).toEqual({});
+  // The daily amount from before the limits does not take their place. One without limits keeps its own.
+  expect(state.agents.a).toEqual({ policy: { askAboveCents: 0, refill: { enabled: false, topUpToCents: 0, perDayCents: 0 } } });
+  expect(state.agents.b).toEqual({ policy: daily });
   expect(dropLimits(state)).toBe(false);
   const restored = { agents: { a: agent() }, activity: [] } as never as Parameters<typeof holdRestoredAllowances>[0];
   holdRestoredAllowances(restored, NOW);

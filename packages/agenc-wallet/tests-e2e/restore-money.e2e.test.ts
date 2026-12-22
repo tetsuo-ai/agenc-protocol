@@ -14,6 +14,7 @@ import { readListing } from "../src/market.js";
 import { RESTORED_ALLOWANCE_TEXT } from "../src/job-money.js";
 import { openParentFixture } from "./child-hire-fixture.js";
 import { HAIKU, SOL, startWorld, type World } from "./harness.js";
+import { limitsFor } from "./standing-world.js";
 
 let world: World | null = null;
 let restored: AgencWallet | null = null;
@@ -120,6 +121,35 @@ it("does not top an agent up again after a restore, until the owner's day is ove
   world.clock.now += 86_400_000;
   await restored.tick();
   expect(await world.balance(agent.address)).toBeGreaterThan(emptied);
+}, 120_000);
+
+it("lets an agent whose limits were left out of the backup ask the owner, also after the first day", async () => {
+  world = await startWorld({ chain: asLocalnet });
+  const { wallet, listing } = world;
+  const agent = await wallet.createAgent("Buyer");
+  // A daily amount from before the limits. With limits it decides nothing any more.
+  await wallet.setBudget(agent.id, 1000);
+  await wallet.setLimits(agent.id, await limitsFor(world, { work: null, buy: { orders: 1, perOrderCents: 25, totalCents: 25, payAlone: false } }));
+  const asks = async (w: AgencWallet, request: string) => (await w.hire({ agentId: agent.id, listing, request })).approval !== null;
+  expect(await asks(wallet, "A haiku inside the limits.")).toBe(false);
+  expect(await asks(wallet, "A haiku after the one order they allow.")).toBe(true);
+  const saved = path.join(mkdtempSync(path.join(tmpdir(), "agenc-restore-backup-")), "backup.agencbackup");
+  await wallet.exportBackup("a long enough password", saved);
+  // The wallet that goes on keeps what its owner chose.
+  expect((await wallet.limits(agent.id)).limits).not.toBeNull();
+  await wallet.close();
+
+  restored = await restoreElsewhere(world, saved);
+  const main = await world.balance(wallet.mainAddress), own = await world.balance(agent.address);
+  expect(await asks(restored, "A haiku on the first day.")).toBe(true);
+  world.clock.now += 86_400_000 + 60_000;
+  await restored.tick();
+  expect(await asks(restored, "A haiku on the second day.")).toBe(true);
+  expect(await world.balance(wallet.mainAddress)).toBe(main);
+  expect(await world.balance(agent.address)).toBe(own);
+  // The owner decides anew.
+  await restored.setBudget(agent.id, 1000);
+  expect(await asks(restored, "A haiku inside the new daily amount.")).toBe(false);
 }, 120_000);
 
 it("asks the owner for seller funding after a restore, even inside the daily allowance", async () => {
