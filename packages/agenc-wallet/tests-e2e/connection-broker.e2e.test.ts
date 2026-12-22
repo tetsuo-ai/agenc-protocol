@@ -16,6 +16,7 @@ import { connectWallet } from "../src/client/socket-client.js";
 import type { MethodResult } from "../src/client/protocol.js";
 import { serveWallet } from "../src/server.js";
 import { ConnectionGrants } from "../src/connection-grants.js";
+import { PRACTICE_SERVICES } from "../src/sandbox.js";
 import { startWorld } from "./harness.js";
 
 function client(invitation: MethodResult<"connections.invite">) {
@@ -296,4 +297,35 @@ it("holds an order from a paired connection to what market_find showed that conn
     await server.close();
     await world.wallet.close();
   }
+}, 90_000);
+
+it("hands a connection the files of the delivery it was given, and no other file of that job", async () => {
+  const world = await startWorld(), { wallet, sandbox } = world;
+  const options = { wallet, ownerToken: randomBytes(32).toString("hex"), socketPath: join(world.dataDir, "sock", "wallet.sock"),
+    grantFile: join(world.dataDir, "connections.json"), agentExists: (id: string) => wallet.hasAgent(id) };
+  const server = await serveWallet(options), owner = await connectWallet({ socketPath: options.socketPath, token: options.ownerToken });
+  try {
+    const listing = await sandbox.addService(PRACTICE_SERVICES.find(service => service.picture === true)!);
+    const agent = await owner.call("agents.create", { name: "Alpha" });
+    // The owner pays this one: the agent has no money of its own.
+    const { job: { id: jobId }, approval } = await wallet.hire({ agentId: agent.id, listing, request: "A postcard for my desk." });
+    await wallet.decideApproval(approval!.id, true);
+    expect(await sandbox.workOnce()).toBe(1);
+    const picture = (await wallet.getJob(jobId, true)).result!.files[0]!;
+    // The owner's own reference for the seller is a file of the job too.
+    const bytes = Buffer.from("name,room\nOlga,12\n"), sha256 = createHash("sha256").update(bytes).digest("hex");
+    await wallet.confirmReview(jobId, { ...await wallet.draftReview(jobId, "change", "Please use this list."),
+      files: [{ name: "guests.csv", base64: bytes.toString("base64") }] }, true);
+    expect(Buffer.from((await wallet.jobFile(jobId, sha256)).base64, "base64")).toEqual(bytes);
+
+    const invited = await owner.call("connections.invite", { agentId: agent.id, project: "First", label: "Reader", access: "read" });
+    const read = client(invited);
+    await read("connections.info", {});
+    await owner.call("connections.handoff", { id: invited.id, jobId, permissions: ["status", "artifacts"] });
+    const { result } = await read("handoff.delivery", { jobId }) as MethodResult<"handoff.delivery">;
+    const shown = result.files[0]!;
+    expect(shown.name).toBe(picture.name);
+    expect((await read("handoff.file", { jobId, sha256: shown.sha256 }) as MethodResult<"handoff.file">).file.name).toBe(picture.name);
+    await expect(read("handoff.file", { jobId, sha256 })).rejects.toThrow(/not part of this delivery/);
+  } finally { owner.close(); await server.close(); await wallet.close(); }
 }, 45_000);

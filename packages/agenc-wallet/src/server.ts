@@ -261,8 +261,11 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       return {result};
     },
     "handoff.file": async (p,s) => {
-      const g = book().permission(installation(s).id,p.jobId,"artifacts");
-      const file = await wallet.handoffFile(g.jobId,text(p.sha256,"file"));
+      const g = book().permission(installation(s).id,p.jobId,"artifacts"), sha256 = text(p.sha256,"file");
+      // Only what `handoff.delivery` shows this connection. The file itself is then read as the owner, who granted it.
+      const {files} = await wallet.jobDelivery(g.jobId,false,g.payer);
+      if (!files.some(file => file.sha256 === sha256)) throw new WalletError("NOT_FOUND", "That file is not part of this delivery.");
+      const file = await wallet.handoffFile(g.jobId,sha256);
       book().permission(installation(s).id,p.jobId,"artifacts");
       return {file};
     },
