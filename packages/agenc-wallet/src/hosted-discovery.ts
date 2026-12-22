@@ -19,6 +19,8 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const CATALOG_TTL_MS = 20_000;
 
 const CATALOG_PAGE_SIZE = 100;
+/** As many as a service's own description can have (`listingDetails`). */
+const MAX_LISTED_TAGS = 8;
 /** How long a provider's list of finished jobs is kept before it is read again. */
 const FINISHED_TTL_MS = 10 * 60_000;
 /** A provider's finished jobs are read in pages of this many, with no page cutoff. */
@@ -229,7 +231,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
       // The list does not carry these today. They are kept as a fallback for
       // a list that does, and never override what the description itself says.
       listedTags: (Array.isArray(item.tags) ? item.tags : typeof item.tags === "string" ? item.tags.split(",") : [])
-        .flatMap((tag: unknown) => tidyText(tag, 64) ?? []),
+        .slice(0, MAX_LISTED_TAGS).flatMap((tag: unknown) => tidyText(tag, 64) ?? []),
       listedCategory: tidyText(item.category, 40),
       specHashHex: HEX64.test(specHash) ? specHash : null,
       specUri: /^https:\/\/[^\s]{1,500}$/.test(specUri) ? specUri : null,

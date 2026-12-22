@@ -238,6 +238,19 @@ describe("the catalog", () => {
     expect((await services.listServices()).map((row) => row.listing)).toEqual([LISTING, TASK]);
   });
 
+  it("leaves out a row without an address, one that is there twice on its page, and tags beyond eight", async () => {
+    const row = (pda: unknown, more = {}) => ({ ...LIVE_ITEM, specUri: "", specHash: "", pda, ...more });
+    const items = [row(LISTING), null, row(undefined), row(LISTING, { name: "Again" }), row(TASK, { tags: Array.from({ length: 5_000 }, (_, i) => `tag ${i}`) })];
+    const services = createHostedServices({ fetchImpl: fakeFetch({
+      // Two pages, so what is left out must not hold up the end of the list.
+      "GET https://agenc.ag/api/listings": ({ url }) => json({ total: items.length,
+        items: url.searchParams.get("page") === "1" ? items.slice(0, 4) : items.slice(4) }),
+    }).fetch });
+    const rows = await services.listServices();
+    expect(rows.map((entry) => [entry.listing, entry.name])).toEqual([[LISTING, LIVE_ITEM.name], [TASK, LIVE_ITEM.name]]);
+    expect(rows[1]!.tags).toEqual(Array.from({ length: 8 }, (_, i) => `tag ${i}`));
+  });
+
   it("says so plainly when the catalog is down", async () => {
     const { fetch } = fakeFetch({});
     await expect(createHostedServices({ fetchImpl: fetch }).listServices()).rejects.toMatchObject({

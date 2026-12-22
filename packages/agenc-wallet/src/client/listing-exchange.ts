@@ -107,23 +107,21 @@ export interface ListingExchangeView {
   threads: ListingThread[];
 }
 
-export async function verifiedExchange(view: ListingExchangeView, identity: ListingIdentity, now: number) {
+/** What the relay holds for a listing, as far as each message verifies by itself: one that does not is left out alone. */
+export async function verifiedExchange(view: ListingExchangeView, identity: ListingIdentity, now: number): Promise<ListingExchangeView> {
   if (!Array.isArray(view.threads) || view.threads.length > 32) throw new Error("The inquiry list is invalid.");
-  if (view.heartbeat) {
-    if (view.heartbeat.message.kind !== "availability") throw new Error("Invalid availability signal.");
-    await verifyListingMessage(view.heartbeat, identity, now, true);
+  const verified = (signed: SignedListing | null | undefined, kind: ListingMessage["kind"], allowExpired?: boolean) =>
+    Promise.resolve(signed).then(async (found) => found?.message.kind === kind &&
+      (await verifyListingMessage(found, identity, now, allowExpired), true)).catch(() => false);
+  const threads: ListingThread[] = [];
+  for (const thread of view.threads) {
+    const { question, reply } = thread ?? {};
+    if (!await verified(question, "question")) continue;
+    const answered = reply && await verified(reply, "reply", true) && reply.message.buyer === question.message.buyer &&
+      reply.message.questionSignature === question.signature && reply.message.issued >= question.message.issued;
+    threads.push(answered ? thread : { question });
   }
-  for (const { question, reply } of view.threads) {
-    if (question.message.kind !== "question") throw new Error("Invalid listing question.");
-    await verifyListingMessage(question, identity, now);
-    if (reply) {
-      if (reply.message.kind !== "reply" || reply.message.buyer !== question.message.buyer ||
-          reply.message.questionSignature !== question.signature || reply.message.issued < question.message.issued)
-        throw new Error("The reply does not belong to this question.");
-      await verifyListingMessage(reply, identity, now, true);
-    }
-  }
-  return { identity, heartbeat: view.heartbeat, threads: view.threads };
+  return { identity, heartbeat: await verified(view.heartbeat, "availability", true) ? view.heartbeat : null, threads };
 }
 
 export async function selectedListingTerms(agreement: ListingAgreement, listing: ListingIdentity, buyer: string, now: number) {
