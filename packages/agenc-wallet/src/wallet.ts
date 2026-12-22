@@ -6761,7 +6761,6 @@ export class AgencWallet {
   // schedule. A short review on one job never speeds up its neighbours.
   #observationDue(job: JobRecord, now: number): boolean {
     const absent = this.#absent.get(job.id) ?? 0;
-    if (absent >= 2) return false;
     const served = this.#jobServed.get(job.id);
     if (served === undefined || served > now) return true;
     const age = now - served;
@@ -6769,7 +6768,9 @@ export class AgencWallet {
     if (retry !== undefined) return now >= retry;
     const { visible, looking } = this.#polls.settings;
     const first = Math.min(visible && looking ? MARKET_JOB_MS : IDLE_JOB_MS, this.#firstSightMs(job));
-    if (absent) return age >= first;
+    // A task the chain did not show is looked for again soon, then at the idle pace and at the job's own moments below.
+    // Never given up: a node can answer without an account for a while, and a funded task never leaves its address empty.
+    if (absent === 1) return age >= first;
     // Keep jobs on common one- and five-minute boundaries even after the
     // window hides or a separate protection check brings one job forward.
     const due = (period: number) => age >= period || (now >= this.#pollEpoch &&
@@ -6801,7 +6802,12 @@ export class AgencWallet {
         job.autoRefundTimeoutAt ?? Infinity);
       if (served < refundAt && now >= refundAt) return true;
     }
-    return due(first);
+    return due(absent ? IDLE_JOB_MS : first);
+  }
+
+  /** Looked for twice and not shown by the chain: its next look waits for the idle pace or a moment of its own. */
+  #absentWaits(job: JobRecord, now: number): boolean {
+    return (this.#absent.get(job.id) ?? 0) >= 2 && !this.#observationDue(job, now);
   }
 
   #trackDueSubmissions(): void {
@@ -6824,7 +6830,7 @@ export class AgencWallet {
     for (const job of Object.values(this.#store.state.jobs)) {
       if (job.role !== "buying" || job.phase !== "active" || !job.task || job.terms?.contest ||
           this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`) ||
-          (this.#absent.get(job.id) ?? 0) >= 2 || (this.#failedRetryAt(job) ?? 0) > now) continue;
+          this.#absentWaits(job, now) || (this.#failedRetryAt(job) ?? 0) > now) continue;
       if (!held && !this.#customInterval) {
         if (this.#observationDue(job, now)) due.add(job.id);
         continue;
@@ -12947,8 +12953,8 @@ export class AgencWallet {
     const open = Object.values(this.#store.state.jobs).filter(
       (job) =>
         (!only || only.has(job.id)) &&
-        // An answered probe can override a failure wait. It cannot revive a confirmed absence.
-        !(periodic && job.phase === "active" && ((this.#absent.get(job.id) ?? 0) >= 2 ||
+        // An answered probe can override a failure wait, not the wait of a task the chain did not show.
+        !(periodic && job.phase === "active" && (this.#absentWaits(job, now) ||
           this.#locks.has(`job:${job.id}`) || this.#observing.has(`job:${job.id}`))) &&
         !this.#inspectionWaiting(job.id) &&
         !(periodic && !only && !ignoreRetryWait && !this.#customInterval && job.phase === "active" &&
@@ -13469,7 +13475,7 @@ export class AgencWallet {
         ids.add(job.id);
         continue;
       }
-      if (job.phase !== "active" || job.terms?.contest || job.chainStatus === "reject_frozen" || this.#absent.has(job.id)) continue;
+      if (job.phase !== "active" || job.terms?.contest || job.chainStatus === "reject_frozen") continue;
       let served = this.#jobServed.get(job.id) ?? 0;
       if (served > now) served = 0;
       if (job.chainStatus === "pending_validation" && typeof job.reviewDeadlineAt === "number") {

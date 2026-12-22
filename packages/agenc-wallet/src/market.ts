@@ -1202,7 +1202,7 @@ export async function inspectJob(
   const raw = await (read ?? snapshotReader(chain))(task);
   const taskRead = facade.decodeTaskAccount(raw);
   if (taskRead.kind === "missing") {
-    // Only an explicit null can retire a background watch. A wrong owner
+    // Only an explicit null slows a background watch down. A wrong owner
     // or an empty account says nothing about a marketplace task.
     if (raw !== null && read) throw new WalletError("NETWORK", "The job account could not be verified.");
     return null;

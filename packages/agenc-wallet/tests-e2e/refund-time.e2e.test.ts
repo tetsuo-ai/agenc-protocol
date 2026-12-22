@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { Address } from "@solana/kit";
 import { getTaskDecoder, getTaskMarkerDecoder, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
+import type { RawAccount } from "../src/chain.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { StateStore } from "../src/store.js";
 import { approvedPost, MARKER_SPACE, startWorld, type World } from "./harness.js";
@@ -59,8 +60,21 @@ it("saves a refund time that moved by a minute, also in small steps", async () =
 });
 
 // Kept up to a minute off, the saved time no longer says when to look: the look is timed by the chain's own deadline.
-it.each([["early", -55_000], ["late", 55_000]])("refunds at the chain's deadline when the saved time is almost a minute %s", async (_side, off) => {
-  const w = world = await startWorld({ config: { now: () => Date.now() } });
+// So it is after two looks that did not find the job (the first pass and the one five minutes later).
+it.each([["when the saved time is almost a minute early", -55_000, 0], ["when the saved time is almost a minute late", 55_000, 0],
+  ["after two looks without the job's account", 0, 2]])("refunds at the chain's deadline %s", async (_case, off, looksWithout) => {
+  let hidden: string | undefined, unseen = looksWithout;
+  const see = (keys: readonly Address[], rows: (RawAccount | null)[]) => {
+    const at = keys.indexOf(hidden as Address);
+    if (at < 0 || unseen === 0) return rows;
+    unseen--;
+    return rows.map((row, i) => i === at ? null : row);
+  };
+  const w = world = await startWorld({ config: { now: () => Date.now() }, chain: base => ({
+    ...base,
+    async readRawAccount(account) { return see([account], [await base.readRawAccount(account)])[0]!; },
+    async readRawAccounts(keys, slot) { return see(keys, await base.readRawAccounts(keys, slot)); },
+  }) });
   const { id, task } = await approvedPost(w.wallet, request);
   await w.wallet.close();
   const deadline = JSON.parse(stateOf(w)).jobs[id].requestDeadline as number;
@@ -74,6 +88,7 @@ it.each([["early", -55_000], ["late", 55_000]])("refunds at the chain's deadline
   store.close();
   const polls = new PollPolicy(() => Date.now());
   w.wallet = await w.reopen({ polls });
+  hidden = task!;
   w.wallet.setPolls({ looking: false, visible: false, backgroundPolling: true });
   w.wallet.start();
   const step = async () => {
@@ -85,6 +100,7 @@ it.each([["early", -55_000], ["late", 55_000]])("refunds at the chain's deadline
   for (let i = 0; i < 7 * 60 - 1; i++) await step();
   expect(await status()).toBe("waiting");
   expect(refundTime(w, id)).toBe(Date.now() + 1_000 + off);
+  expect(unseen).toBe(0);
   let late = 0;
   for (; await status() === "waiting" && late < 120; late++) await step();
   expect(await status()).toBe("refunded");

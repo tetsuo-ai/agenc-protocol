@@ -4,7 +4,7 @@ import type { Address } from "@solana/kit";
 import { facade, findAgentPda, findClaimPda, findTaskJobSpecPda, findTaskSubmissionPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
-import type { Chain } from "../src/chain.js";
+import type { Chain, RawAccount } from "../src/chain.js";
 import { StateStore } from "../src/store.js";
 import type { ChildHireRecord } from "../src/child-hire-store.js";
 import { PollPolicy } from "../src/poll-policy.js";
@@ -337,7 +337,7 @@ it("sees an automatic payment just after the third delivery's deadline and stops
   expect((rpc.counts().batched.third ?? 0) + (rpc.counts().singles.third ?? 0)).toBeLessThanOrEqual(1);
 }, 120_000);
 
-it("rechecks an absent task once, excludes failed batches and lets an owner refresh recover it", async () => {
+it("looks for an absent task at the idle pace, excludes failed batches and lets an owner refresh recover it", async () => {
   let key: Address | undefined;
   let attempts = 0;
   let offline = true;
@@ -367,19 +367,44 @@ it("rechecks an absent task once, excludes failed batches and lets an owner refr
   key = job.task;
   await startTimer(w);
   await advance(w, 910);
-  expect.soft(attempts).toBe(3);
+  // The failed batch, two looks close together, then one every five minutes.
+  expect.soft(attempts).toBe(6);
   expect(await status(w, job.id)).toBe("waiting");
   // A different job can end a rate-limit pause. The recovery pass
-  // must still leave a confirmed absent task alone.
+  // must still leave the absent task to its own pace.
   polls.noteRefusal(60_000);
   await advance(w, 10);
   expect(probes).toBe(1);
-  expect.soft(attempts).toBe(3);
+  expect.soft(attempts).toBe(6);
   offline = false;
   await job.take();
   expect((await w.wallet.getJob(job.id, true)).status).toBe("working");
   await job.deliver();
   await advance(w, 60);
+  await settle(250);
+  expect(await status(w, job.id)).toBe("delivered");
+}, 90_000);
+
+it("sees a delivery by itself after two looks that did not find the job", async () => {
+  let key: Address | undefined, hidden = 2;
+  const see = (keys: readonly Address[], rows: (RawAccount | null)[]) => {
+    if (key === undefined || hidden === 0 || !keys.includes(key)) return rows;
+    hidden--;
+    return rows.map((row, i) => keys[i] === key ? null : row);
+  };
+  world = await startWorld({ config: { now: () => Date.now() }, chain: base => ({
+    ...base,
+    async readRawAccount(account) { return see([account], [await base.readRawAccount(account)])[0]!; },
+    async readRawAccounts(keys, slot) { return see(keys, await base.readRawAccounts(keys, slot)); },
+  }) });
+  const w = world;
+  const job = await post(w, "claimed", "hidden", new Map());
+  key = job.task;
+  await startTimer(w);
+  await advance(w, 90);
+  expect(hidden).toBe(0);
+  await job.deliver();
+  await advance(w, 300);
   await settle(250);
   expect(await status(w, job.id)).toBe("delivered");
 }, 90_000);
