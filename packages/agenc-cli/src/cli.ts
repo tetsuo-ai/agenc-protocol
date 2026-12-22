@@ -34,7 +34,7 @@ SUBCOMMANDS
             anything else -> worker loop; writes agenc.config.json + owned files)
   dev       sandbox show: counterparty bots hire + complete your listing and
             the LIVE 4-way settlement split is printed. Uses the localnet
-            stack when one is discoverable, else falls back to the in-process
+            stack when one is running, else falls back to the in-process
             sandbox (litesvm) — zero setup on a cold machine
   promote   readonly go-live checklist diff (RPC, wallet, version pins, ...)
 
@@ -47,7 +47,8 @@ FLAGS
     --env-file <path>          explicit .localnet/env.json (beats discovery; implies --localnet)
     --purge                    verified stop + ledger purge, then re-boot (implies --localnet)
     --sandbox                  force the in-process litesvm sandbox (skip localnet discovery)
-    --localnet                 require the localnet stack (fail instead of falling back)
+    --localnet                 require the localnet stack: boot it from its agenc-protocol
+                               checkout when it is down (fail instead of falling back)
   promote:
     --json                     machine-readable checklist output
   --dir <path>                 project directory (default: cwd)

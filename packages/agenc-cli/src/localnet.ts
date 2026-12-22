@@ -3,7 +3,7 @@
 // `agenc dev` NEVER touches mainnet/devnet: the resolved endpoint must be a
 // loopback URL and the env file must say cluster=localnet.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { ReadonlyUint8Array } from "@solana/kit";
 import {
@@ -262,11 +262,21 @@ function isLoopbackUrl(rpcUrl: string): boolean {
   }
 }
 
+/** An RPC address for output: scheme and host, without path, query or login. */
+export function rpcOrigin(rpcUrl: string): string {
+  try {
+    const { origin } = new URL(rpcUrl);
+    return origin === "null" ? "an unreadable address" : origin;
+  } catch {
+    return "an unreadable address";
+  }
+}
+
 /** Throw unless the URL is loopback — `agenc dev` must never leave the box. */
 export function assertLocalOnly(rpcUrl: string): void {
   if (!isLoopbackUrl(rpcUrl)) {
     throw new LocalnetError(
-      `agenc dev refuses non-local RPC endpoints (got ${rpcUrl}) — the dev ` +
+      `agenc dev refuses non-local RPC endpoints (got ${rpcOrigin(rpcUrl)}) — the dev ` +
         `sandbox is localnet-only; use \`agenc promote\` to audit mainnet readiness`,
     );
   }
@@ -285,7 +295,7 @@ function parseEnvFile(envPath: string): LocalnetEnv {
   }
   if (env.cluster !== "localnet") {
     throw new LocalnetError(
-      `${envPath}: cluster is "${env.cluster}", not "localnet" — agenc dev ` +
+      `${envPath}: cluster is ${JSON.stringify(env.cluster)}, not "localnet" — agenc dev ` +
         `only runs against the local sandbox`,
     );
   }
@@ -310,7 +320,7 @@ export function findLocalnetEnv(
     if (!existsSync(explicit)) {
       throw new LocalnetError(`localnet env file not found: ${explicit}`);
     }
-    return parseEnvFile(explicit);
+    return parseEnvFile(path.resolve(explicit));
   }
   let dir = path.resolve(startDir);
   for (;;) {
@@ -626,6 +636,91 @@ function localnetDownTooling(repoRoot: string): string | null {
   return existsSync(script) ? script : null;
 }
 
+function isRegularFile(file: string): boolean {
+  try {
+    return lstatSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a folder is a checkout of agenc-protocol: its root manifest names the
+ * repository and the program's crate is there, all as regular files. The
+ * localnet scripts of any other folder are never started.
+ */
+export function isProtocolCheckout(repoRoot: string): boolean {
+  const manifest = path.join(repoRoot, "package.json");
+  if (
+    !isRegularFile(manifest) ||
+    !isRegularFile(
+      path.join(repoRoot, "programs", "agenc-coordination", "Cargo.toml"),
+    )
+  ) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(manifest, "utf8")) as {
+      name?: unknown;
+      private?: unknown;
+    } | null;
+    return parsed?.name === "agenc-protocol" && parsed.private === true;
+  } catch {
+    return false;
+  }
+}
+
+/** A path for the terminal: control and direction characters are not printed. */
+export function printablePath(file: string): string {
+  return file.replace(
+    /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu,
+    "?",
+  );
+}
+
+/** The command that starts the stack an env file belongs to. */
+export function localnetStartCommand(envPath: string): string {
+  const shown = printablePath(path.resolve(envPath));
+  const quoted = /^[\w@%+=:,./-]+$/u.test(shown)
+    ? shown
+    : `'${shown.replaceAll("'", "'\\''")}'`;
+  return `agenc dev --localnet --env-file ${quoted}`;
+}
+
+/**
+ * What the localnet scripts get of this process' environment: where tools,
+ * home and temporary files are, the language and the terminal. Everything else
+ * stays here.
+ */
+const LOCALNET_SCRIPT_VARIABLES = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "XDG_RUNTIME_DIR",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "RUST_LOG",
+  "SystemRoot",
+] as const;
+
+export function localnetScriptEnvironment(
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of LOCALNET_SCRIPT_VARIABLES) {
+    if (source[name] !== undefined) env[name] = source[name];
+  }
+  return env;
+}
+
 async function runLocalnetScript(
   repoRoot: string,
   script: string,
@@ -634,6 +729,7 @@ async function runLocalnetScript(
   await new Promise<void>((resolve, reject) => {
     const child = spawn(process.execPath, [script, ...args], {
       cwd: repoRoot,
+      env: localnetScriptEnvironment(),
       stdio: ["ignore", "inherit", "inherit"],
     });
     child.once("error", reject);
@@ -651,7 +747,8 @@ async function runLocalnetScript(
 }
 
 /**
- * Boot (or re-boot) the localnet stack via the sdk repo's own tooling.
+ * Boot (or re-boot) the localnet stack via the sdk repo's own tooling, which
+ * has to lie in a checkout of agenc-protocol.
  * `purge` first delegates the complete stop-and-wipe operation to
  * localnet-down. localnet-up never starts unless that child exits successfully.
  */
@@ -665,6 +762,12 @@ export async function bootLocalnet(
       `no localnet tooling at ${repoRoot}/scripts/localnet-up.mjs\n\n${SETUP_INSTRUCTIONS}`,
     );
   }
+  if (!isProtocolCheckout(repoRoot)) {
+    throw new LocalnetError(
+      `${printablePath(repoRoot)} is not a checkout of agenc-protocol, so its ` +
+        `scripts are not started.\n\n${SETUP_INSTRUCTIONS}`,
+    );
+  }
   const log = options.log ?? (() => {});
   if (options.purge === true) {
     const downScript = localnetDownTooling(repoRoot);
@@ -673,9 +776,9 @@ export async function bootLocalnet(
         `no localnet purge tooling at ${repoRoot}/scripts/localnet-down.mjs`,
       );
     }
-    log(`purging localnet sandbox: node ${downScript} --purge`);
+    log(`purging localnet sandbox: node ${printablePath(downScript)} --purge`);
     await runLocalnetScript(repoRoot, downScript, ["--purge"]);
   }
-  log(`booting localnet sandbox: node ${script} --dev-ready`);
+  log(`booting localnet sandbox: node ${printablePath(script)} --dev-ready`);
   await runLocalnetScript(repoRoot, script, ["--dev-ready"]);
 }

@@ -110,8 +110,13 @@ devnet (non-loopback RPC endpoints are refused outright):
 
 1. **localnet** — if a `.localnet/env.json` stack is discoverable and
    `127.0.0.1:8899` answers with the program deployed, it reuses the running
-   stack; a dead stack is re-booted via the agenc-protocol repo's
-   `scripts/localnet-up.mjs` when discoverable.
+   stack. A stack that is down is never started by a plain `agenc dev`: it
+   prints the full path of the script and the command to type
+   (`agenc dev --localnet --env-file <path>`). With `--localnet`, `--purge` or
+   `--env-file` it runs `scripts/localnet-up.mjs`, only from a checkout of
+   agenc-protocol and with a short list of environment variables (`PATH`,
+   `HOME`, language, terminal and temporary folder). Your other variables are
+   not passed on.
 2. **in-process sandbox (litesvm)** — otherwise it falls back to the REAL
    compiled agenc-coordination program run in-process (the `.so` ships inside
    `@tetsuo-ai/marketplace-sdk`'s testing assets). Zero toolchain, zero
@@ -141,7 +146,8 @@ Then, all with throwaway funded wallets:
 
 Flags: `--dir <path>` (project root; default cwd), `--sandbox` (force the
 in-process litesvm mode, skip localnet discovery), `--localnet` (require the
-localnet stack; fail with setup instructions instead of falling back),
+localnet stack: start it from its agenc-protocol checkout when it is down, fail
+with setup instructions instead of falling back),
 `--env-file <path>` (explicit `.localnet/env.json`; implies `--localnet`),
 `--purge` (run the SDK tooling's verified stop-and-ledger-purge rail to
 completion, then re-boot; implies `--localnet`).

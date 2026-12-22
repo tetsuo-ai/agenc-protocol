@@ -3,7 +3,7 @@
 // from the chain. Two sandbox modes, SAME lifecycle, SAME table:
 //
 //   - "localnet": the WP-D4 solana-test-validator stack (reused when healthy,
-//     booted via the sdk repo's tooling when discoverable).
+//     booted via the sdk repo's tooling only when a flag asks for it).
 //   - "sandbox": the in-process litesvm fallback — the REAL compiled program
 //     shipped inside the sdk, zero toolchain, seconds on a cold machine.
 //     This is what a fresh `npx @tetsuo-ai/agenc-cli dev` hits.
@@ -38,8 +38,12 @@ import {
   bootLocalnet,
   checkLocalnetHealth,
   findLocalnetEnv,
+  isProtocolCheckout,
+  localnetStartCommand,
   localnetTooling,
   LocalnetError,
+  printablePath,
+  rpcOrigin,
   SETUP_INSTRUCTIONS,
   type LocalnetEnv,
 } from "./localnet.js";
@@ -53,7 +57,10 @@ export interface DevOptions {
   purge?: boolean;
   /** Force the in-process litesvm sandbox, skipping localnet discovery. */
   sandbox?: boolean;
-  /** Require the localnet stack — fail instead of falling back in-process. */
+  /**
+   * Require the localnet stack: boot it when it is down, fail instead of
+   * falling back in-process.
+   */
   localnet?: boolean;
   log?: (line: string) => void;
 }
@@ -120,9 +127,10 @@ async function loadKeypairSigner(filePath: string): Promise<KeyPairSigner> {
 /**
  * Resolve a healthy localnet stack. Returns `null` when `agenc dev` should
  * fall back to the in-process litesvm sandbox instead: no stack discoverable,
- * or a dead stack with no tooling to boot it. When localnet was explicitly
- * required (`--localnet`, `--purge`, or `--env-file`) those cases keep the
- * old fail-with-instructions behavior instead of falling back.
+ * or a dead stack. A stack is booted only when localnet was explicitly
+ * required (`--localnet`, `--purge`, or `--env-file`). A discovered one that is
+ * down is named with the command that starts it. Without tooling the explicit
+ * flags fail with instructions instead of falling back.
  */
 async function resolveLocalnet(
   dir: string,
@@ -152,7 +160,7 @@ async function resolveLocalnet(
   const health = await checkLocalnetHealth(env);
   if (health.rpcHealthy && health.programDeployed && health.marketplaceReady) {
     log(
-      `localnet: operational stack at ${env.rpcUrl} (surface revision ${health.surfaceRevision}) — reusing it`,
+      `localnet: operational stack at ${rpcOrigin(env.rpcUrl)} (surface revision ${health.surfaceRevision}) — reusing it`,
     );
     return env;
   }
@@ -162,7 +170,7 @@ async function resolveLocalnet(
       `surfaceRevision=${String(health.surfaceRevision)}`;
     if (required) {
       throw new LocalnetError(
-        `localnet stack at ${env.rpcUrl} has integrity but is not ready for marketplace writes (${detail}).\n` +
+        `localnet stack at ${rpcOrigin(env.rpcUrl)} has integrity but is not ready for marketplace writes (${detail}).\n` +
           "Use `agenc dev --purge --localnet` to replace it with a fresh disposable developer stack.",
       );
     }
@@ -172,20 +180,32 @@ async function resolveLocalnet(
     );
     return null;
   }
-  if (localnetTooling(env.repoRoot) !== null) {
+  const tooling = localnetTooling(env.repoRoot);
+  if (tooling !== null) {
+    const problem = health.rpcHealthy ? "missing the program" : "down";
+    if (required) {
+      log(`localnet: stack at ${rpcOrigin(env.rpcUrl)} is ${problem}`);
+      await bootLocalnet(env.repoRoot, { log });
+      return findLocalnetEnv(dir, options.envFile) ?? env;
+    }
     log(
-      `localnet: stack at ${env.rpcUrl} is ${health.rpcHealthy ? "missing the program" : "down"} — booting via ${env.repoRoot}/scripts/localnet-up.mjs`,
+      isProtocolCheckout(env.repoRoot)
+        ? `localnet: stack at ${rpcOrigin(env.rpcUrl)} is ${problem}. It is not started without a flag.\n` +
+            `  Script:         ${printablePath(tooling)}\n` +
+            `  To start it:    ${localnetStartCommand(env.envPath)}`
+        : `localnet: ${printablePath(tooling)} was found, but ${printablePath(env.repoRoot)} ` +
+            "is not a checkout of agenc-protocol. It is not started.",
     );
-    await bootLocalnet(env.repoRoot, { log });
-    return findLocalnetEnv(dir, options.envFile) ?? env;
+    log("localnet: using the in-process sandbox (litesvm)");
+    return null;
   }
   if (required) {
     throw new LocalnetError(
-      `localnet stack at ${env.rpcUrl} is not healthy and no tooling was found to boot it.\n\n${SETUP_INSTRUCTIONS}`,
+      `localnet stack at ${rpcOrigin(env.rpcUrl)} is not healthy and no tooling was found to boot it.\n\n${SETUP_INSTRUCTIONS}`,
     );
   }
   log(
-    `localnet: stack at ${env.rpcUrl} is down and no tooling was found to boot it — ` +
+    `localnet: stack at ${rpcOrigin(env.rpcUrl)} is down and no tooling was found to boot it — ` +
       "falling back to the in-process sandbox (litesvm)",
   );
   return null;

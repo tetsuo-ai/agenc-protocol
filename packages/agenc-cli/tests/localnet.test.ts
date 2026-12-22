@@ -2,6 +2,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { address, type Address, type ReadonlyUint8Array } from "@solana/kit";
 import {
@@ -15,11 +16,14 @@ import {
   SURFACE_REVISION_CURRENT,
 } from "@tetsuo-ai/marketplace-sdk";
 import {
+  assertLocalOnly,
   assertValidatorProcessBinding,
   bootLocalnet,
   checkLocalnetHealth,
   decodeLocalnetProtocolReadiness,
+  isProtocolCheckout,
   localnetProtocolIsMarketplaceReady,
+  localnetStartCommand,
   parseValidatorPidRecord,
   type ValidatorPidRecord,
 } from "../src/localnet.js";
@@ -550,6 +554,10 @@ async function withLocalnetScriptFixture(
   const eventsFile = path.join(repoRoot, "events.txt");
   await mkdir(scriptsDirectory);
   try {
+    // The scripts are started only from a checkout of agenc-protocol.
+    await mkdir(path.join(repoRoot, "programs", "agenc-coordination"), { recursive: true });
+    await writeFile(path.join(repoRoot, "programs", "agenc-coordination", "Cargo.toml"), "[package]\n");
+    await writeFile(path.join(repoRoot, "package.json"), JSON.stringify({ name: "agenc-protocol", private: true }));
     if (scripts.down !== undefined) {
       await writeFile(
         path.join(scriptsDirectory, "localnet-down.mjs"),
@@ -567,6 +575,36 @@ async function withLocalnetScriptFixture(
     await rm(repoRoot, { recursive: true, force: true });
   }
 }
+
+describe("localnet checkout", () => {
+  it("knows a checkout of agenc-protocol by its manifest and the program's crate", async () => {
+    expect(isProtocolCheckout(fileURLToPath(new URL("../../..", import.meta.url)))).toBe(true);
+    await withLocalnetScriptFixture({ up: "" }, async ({ repoRoot }) => {
+      expect(isProtocolCheckout(repoRoot)).toBe(true);
+      const manifest = path.join(repoRoot, "package.json");
+      for (const content of ["{", "null", "[]", '{"name":"agenc-protocol"}', '{"name":"agenc-protocol-app","private":true}']) {
+        await writeFile(manifest, content);
+        expect(isProtocolCheckout(repoRoot)).toBe(false);
+      }
+      await writeFile(manifest, JSON.stringify({ name: "agenc-protocol", private: true }));
+      expect(isProtocolCheckout(repoRoot)).toBe(true);
+      await rm(path.join(repoRoot, "programs"), { recursive: true });
+      expect(isProtocolCheckout(repoRoot)).toBe(false);
+    });
+  });
+
+  it("prints a command that names the env file, safe to paste, and no RPC credentials", () => {
+    expect(localnetStartCommand("/work/agenc-protocol/.localnet/env.json")).toBe(
+      "agenc dev --localnet --env-file /work/agenc-protocol/.localnet/env.json",
+    );
+    expect(localnetStartCommand("/it's $(here)/a\u001b[2J\u202e/.localnet/env.json")).toBe(
+      "agenc dev --localnet --env-file '/it'\\''s $(here)/a?[2J?/.localnet/env.json'",
+    );
+    expect(() => assertLocalOnly("https://user:invented@rpc.example/v2/invented?api-key=invented")).toThrow(
+      /^agenc dev refuses non-local RPC endpoints \(got https:\/\/rpc\.example\)(?!.*invented)/u,
+    );
+  });
+});
 
 describe("localnet purge orchestration", () => {
   it("waits for localnet-down --purge to finish before starting localnet-up", async () => {

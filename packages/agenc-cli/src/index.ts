@@ -48,6 +48,7 @@ export { GpaSimulator } from "./gpa-sim.js";
 export {
   assertLocalOnly,
   bootLocalnet,
+  isProtocolCheckout,
   checkLocalnetHealth,
   findLocalnetEnv,
   LocalnetError,
