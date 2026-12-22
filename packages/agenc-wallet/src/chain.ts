@@ -161,7 +161,7 @@ export interface Chain {
   readonly transferFeeLamports: bigint;
   /** Most recent verified settlement transaction for a task, when known. */
   escrowReceipt?(task: Address, creator?: Address): Promise<EscrowReceipt | null>;
-  findSettlementSignature?(task: Address): Promise<string | null>;
+  findSettlementSignature?(task: Address, worker?: Address): Promise<string | null>;
   /** Confirmed review instructions and costs from the claim history. */
   reviewHistory?(task: Address, claim: Address, before?: string): Promise<ReviewHistory>;
   /** Delivery commitment from a settled task's authenticated transaction history. */
@@ -843,7 +843,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     gpa: rpc,
     contestHistory: (task, since, checkpoint) => network(() => readContestHistory(rpc, task, since, checkpoint)),
     escrowReceipt: (task, creator) => network(() => readEscrowReceipt(rpc, task, creator)),
-    findSettlementSignature: (task) => findVerifiedSettlementSignature(rpc, task),
+    findSettlementSignature: (task, worker) => findVerifiedSettlementSignature(rpc, task, undefined, worker),
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),
     settledChildRound: (task, claim, signature) => network(() => deliveryBeforeDecision(rpc, task, claim, {signature})),

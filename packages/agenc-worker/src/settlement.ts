@@ -49,10 +49,13 @@ function instructionData(value: unknown): Uint8Array | null {
   }
 }
 
-/** Pure verification for a finalized transaction returned by Solana JSON-RPC. */
+/**
+ * Pure verification for a finalized transaction returned by Solana JSON-RPC.
+ * With `worker`, the settlement must also name that worker's agent.
+ */
 export function isVerifiedSettlementTransaction(
   value: unknown,
-  { task, signature }: { task: Address; signature: string },
+  { task, signature, worker }: { task: Address; signature: string; worker?: Address },
 ): boolean {
   if (!value || typeof value !== "object") return false;
   const transaction = value as {
@@ -91,6 +94,7 @@ export function isVerifiedSettlementTransaction(
     return SETTLEMENT_INSTRUCTIONS.some(
       ({ discriminator, taskIndex }) =>
         accounts[taskIndex] === task &&
+        (worker === undefined || accounts.includes(worker)) &&
         discriminator.every((byte, index) => data[index] === byte),
     );
   });
@@ -98,12 +102,14 @@ export function isVerifiedSettlementTransaction(
 
 /**
  * Scan a bounded finalized history and return only a transaction that actually
- * invoked an AgenC terminal settlement instruction for this exact Task PDA.
+ * invoked an AgenC terminal settlement instruction for this exact Task PDA,
+ * and for this worker's agent when one is given.
  */
 export async function findVerifiedSettlementSignature(
   rpc: SettlementRpc,
   task: Address,
   limit = DEFAULT_SETTLEMENT_SIGNATURE_SCAN_LIMIT,
+  worker?: Address,
 ): Promise<string | null> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("settlement signature scan limit must be in 1..100");
@@ -130,6 +136,7 @@ export async function findVerifiedSettlementSignature(
       isVerifiedSettlementTransaction(transaction, {
         task,
         signature: candidate.signature,
+        ...(worker !== undefined && { worker }),
       })
     ) {
       return candidate.signature;

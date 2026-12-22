@@ -277,11 +277,12 @@ export type WorkerContext = {
   /** SDK content-rails transport used to resolve anchored change requests. */
   taskThreadTransport?: ReturnType<typeof taskThread.createContentTransport>;
   /**
-   * Optional settlement-signature lookup (task PDA → most recent tx signature).
-   * When present and a settlement is observed, the receipt URL is printed;
-   * when absent the report falls back to earnings + task PDA.
+   * Optional settlement-signature lookup (task PDA → most recent tx signature,
+   * for one worker's agent when given). When present and a settlement is
+   * observed, the receipt URL is printed; when absent the report falls back to
+   * earnings + task PDA. It is also the evidence that a token job was paid.
    */
-  findSettlementSignature?: (task: Address) => Promise<string | null>;
+  findSettlementSignature?: (task: Address, worker?: Address) => Promise<string | null>;
   /**
    * Live wallet balance lookup. The CLI always wires this. Readonly, dry-run,
    * and recovery-only embedders may omit it, but every path that starts a new
@@ -4052,6 +4053,16 @@ export async function checkSettlements(
           solDenominated: unwrapOption(decodedTask.rewardMint) === null,
           payout: expectedWorkerPayout(decodedTask),
         });
+      } else if (
+        claim === null &&
+        submission === null &&
+        (await ctx.findSettlementSignature?.(task, agent.agentPda).catch(() => null))
+      ) {
+        // The AgentRegistration does not count token pay. The finalized
+        // transaction that settled this task with this worker does. Waiting
+        // for the buyer to close the task instead can take forever: after an
+        // auto-accept the buyer is away.
+        resolved.push({ record, outcome: "accepted", solDenominated: false });
       }
     } else if (decodedTask.status === TaskStatus.Open) {
       if (insideReconciliationGrace) continue;
@@ -4183,6 +4194,7 @@ export async function checkSettlements(
       try {
         settlementSignature = await ctx.findSettlementSignature(
           record.task as Address,
+          agent.agentPda,
         );
       } catch {
         settlementSignature = null;

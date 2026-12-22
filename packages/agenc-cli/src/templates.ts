@@ -1834,8 +1834,8 @@ const ctx = {
   taskThreadTransport: taskThread.createContentTransport({
     baseUrl: config.taskThreadBaseUrl,
   }),
-  findSettlementSignature: async (task) =>
-    findVerifiedSettlementSignature(rpc, task),
+  findSettlementSignature: async (task, worker) =>
+    findVerifiedSettlementSignature(rpc, task, undefined, worker),
 };
 
 const controller = new AbortController();

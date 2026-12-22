@@ -226,8 +226,8 @@ async function buildContext(
     taskThreadTransport: taskThread.createContentTransport({
       baseUrl: config.taskThreadBaseUrl,
     }),
-    findSettlementSignature: (task) =>
-      findVerifiedSettlementSignature(rpc, task),
+    findSettlementSignature: (task, worker) =>
+      findVerifiedSettlementSignature(rpc, task, undefined, worker),
     // Live funding gates: registration checks the complete first-task budget;
     // every later fresh claim rechecks claim/submission rent, worst-case
     // contest deposit, and fee headroom immediately before broadcast.

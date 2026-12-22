@@ -1960,7 +1960,7 @@ export class EarnHost {
       clusterTime: (options) => this.#chain.clusterTime(options),
       signal: this.#shutdown.signal,
       ...(this.#chain.findSettlementSignature !== undefined
-        ? { findSettlementSignature: (task: Address) => this.#chain.findSettlementSignature!(task) }
+        ? { findSettlementSignature: (task: Address, worker?: Address) => this.#chain.findSettlementSignature!(task, worker) }
         : {}),
     };
   }

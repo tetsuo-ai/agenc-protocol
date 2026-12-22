@@ -23,6 +23,7 @@ import {
   getTaskJobSpecEncoder,
   getTaskMarkerEncoder,
   getTaskSubmissionEncoder,
+  money,
   SubmissionStatus,
   TASK_DISCRIMINATOR,
   TASK_JOB_SPEC_DISCRIMINATOR,
@@ -2907,6 +2908,41 @@ describe("settlement evidence coherence", () => {
 
     expect(await checkSettlements(ctx, agent)).toEqual([]);
     expect(loadState(stateDir).submissions[0]?.settled).toBe(false);
+    expect(loadState(stateDir).totalEarnedBaseline).toBe("50");
+  });
+
+  it("reports a token job paid from its finalized settlement, also while the buyer has not closed the task", async () => {
+    const stateDir = mkdtempSync(
+      path.join(tmpdir(), "agenc-worker-settlement-spl-paid-"),
+    );
+    pendingState(stateDir, "2000-01-01T00:00:00.000Z");
+    const pending = loadState(stateDir);
+    pending.submissions[0]!.rewardValue = money(1_000_000n, PARENT, 6);
+    saveState(stateDir, pending);
+    const accounts = new Map<Address, Uint8Array>([
+      [TASK, taskData(TaskStatus.Completed, { rewardMint: PARENT })],
+      [WORKER, agentRegistrationData(50n)],
+    ]);
+    const events: WorkerLogEvent[] = [];
+    let settled: string | null = null;
+    const asked: unknown[][] = [];
+    const ctx = {
+      ...context(stateDir, accounts, {}, events),
+      findSettlementSignature: async (...args: unknown[]) => {
+        asked.push(args);
+        return settled;
+      },
+    };
+
+    // Not final yet, or somebody else's: nothing is said.
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(asked).toEqual([[TASK, WORKER]]);
+    settled = "5".repeat(88);
+    expect(await checkSettlements(ctx, agent)).toMatchObject([
+      { task: TASK, outcome: "accepted", earnedLamports: null, settlementSignature: "5".repeat(88) },
+    ]);
+    expect(await checkSettlements(ctx, agent)).toEqual([]);
+    expect(events.filter((entry) => entry.event === "settlement.observed")).toHaveLength(1);
     expect(loadState(stateDir).totalEarnedBaseline).toBe("50");
   });
 
