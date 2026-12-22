@@ -66,7 +66,8 @@ function readTerms(text: unknown): BriefTerms | undefined {
 
 export function parseJobBrief(spec: Record<string, unknown>) {
   const descriptions = [spec.instructions, spec.fullDescription, spec.details].filter(value => value != null && value !== "");
-  const request = descriptions[0] ?? spec.shortDescription ?? spec.summary ?? "";
+  // The last two are how buyers with software of their own write it. They count only where no other field has the request.
+  const request = descriptions[0] ?? spec.shortDescription ?? spec.summary ?? [spec.description, spec.prompt].find(value => typeof value === "string" && value !== "") ?? "";
   const checks = spec.acceptance ?? spec.acceptanceCriteria ?? [];
   if (typeof request !== "string" || descriptions.some(value => value !== request) ||
       !Array.isArray(checks) || !checks.every((item): item is string => typeof item === "string") ||
@@ -79,4 +80,32 @@ export function parseJobBrief(spec: Record<string, unknown>) {
   }
   const terms = readTerms(spec.deliverable ?? (Array.isArray(deliverables) ? deliverables[0] : undefined));
   return { request, acceptance: checks as string[], ...(terms && { terms }) };
+}
+
+/** An address of a buyer's file is no longer than this. */
+const MAX_FILE_ADDRESS = 2_048;
+
+/**
+ * What the program that does a job gets of its published text: the title, the request, the checks (with the lines the
+ * wallet and its room read there), the deliverable, and the buyer's files by address and fingerprint. That is what both
+ * sides see and what the buyer's wallet compares before it pays.
+ *
+ * Every other field is left out, because nobody looked at it: `context`, `custom`, `constraints`, `execution` with its
+ * plan, review plan and policies, `sourceListing`, `kind`, `schemaVersion`, `privateInputs` (the room gets such files from
+ * the exchange), an attachment's `label` and `note`, the second copies of the request (`shortDescription`, `summary` and
+ * so on), and any field that is not known here. Whether a job fits the room is still decided on the whole text.
+ */
+export function programBrief(spec: Record<string, unknown>): Record<string, unknown> {
+  const { request, acceptance } = parseJobBrief(spec);
+  const deliverables = Array.isArray(spec.deliverables) ? spec.deliverables.filter((item): item is string => typeof item === "string") : [];
+  const files = (Array.isArray(spec.attachments) ? spec.attachments : []).flatMap((file: { uri?: unknown; sha256?: unknown } | null) =>
+    typeof file?.uri === "string" && file.uri.length <= MAX_FILE_ADDRESS && URL.canParse(file.uri)
+      ? [{ uri: file.uri, ...(typeof file.sha256 === "string" && /^[a-f0-9]{64}$/.test(file.sha256) && { sha256: file.sha256 }) }] : []);
+  return {
+    ...(typeof spec.title === "string" && { title: spec.title }),
+    ...(request && { instructions: request }),
+    ...(acceptance.length > 0 && { acceptance }),
+    ...(typeof spec.deliverable === "string" ? { deliverable: spec.deliverable } : deliverables.length > 0 && { deliverables }),
+    ...(files.length > 0 && { attachments: files }),
+  };
 }

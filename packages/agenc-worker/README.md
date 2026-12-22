@@ -125,6 +125,12 @@ agent to read it**. The worker is built around that assumption:
   (The unit suite proves this by round-tripping
   `; rm -rf ~ $(evil)` through a stub executor and asserting it arrives as a
   single untouched argument.)
+- **The program gets what both sides see.** Of a job spec it is given the
+  title, the request, the checks, the deliverable and the addresses and
+  fingerprints of the buyer's files. Every other field (`context`, `custom`,
+  `constraints`, `execution`, notes on a file, fields the worker does not know)
+  stays out of the prompt. A job whose text says nothing about the work is
+  skipped before a claim.
 - **No ambient agent authority.** The safe default runs Claude in a fresh
   `0700` scratch cwd/HOME with a scrubbed environment, no MCP/built-in tools,
   no project or user customizations, no skills/slash commands, and no session

@@ -10,7 +10,7 @@ import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
 import { roomBlocker, roomRequirements, missingPullRequest, type RoomAccess } from "./room-requirements.js";
 import { jobTried, ONE_TRY_OVER } from "./one-job.js";
-import { parseJobBrief } from "./job-brief.js";
+import { parseJobBrief, programBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
 // worker never holds more than one open claim) → verify the job spec against
 // its on-chain hash → claim → execute via the operator's own coding-agent CLI
@@ -725,7 +725,8 @@ export function decodeTaskDescription(bytes: Uint8Array): string {
  * Build the executor prompt. Task description + job-spec content are
  * UNTRUSTED DATA: they are fenced and labeled so the executor treats them as
  * work input, and they reach the executor as a single argv element — never a
- * shell, never eval, never an executed file (see executor.ts).
+ * shell, never eval, never an executed file (see executor.ts). Of a job spec
+ * only the fields of `programBrief` go in.
  */
 export function buildPrompt(
   description: string,
@@ -766,12 +767,7 @@ export function buildPrompt(
       let document: unknown;
       try { document = JSON.parse(spec); } catch { /* A plain-text spec can begin with a brace. */ }
       if (document && typeof document === "object" && !Array.isArray(document)) {
-        const fields = document as Record<string, unknown>;
-        const brief = parseJobBrief(fields);
-        if (brief.terms) {
-          for (const key of ["instructions", "details", "summary", "shortDescription", "fullDescription", "acceptance", "acceptanceCriteria"]) delete fields[key];
-          spec = JSON.stringify({ ...fields, instructions: brief.request, acceptance: brief.acceptance });
-        }
+        spec = JSON.stringify(programBrief(document as Record<string, unknown>));
       }
     }
     lines.push(
@@ -2733,6 +2729,9 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     const description = decodeTaskDescription(
       new Uint8Array(decodedTask.description),
     );
+    // An order says its work in the service it was made from. Any other job has only its text.
+    if (!hireBinding.isHire && Object.keys(programBrief(JSON.parse(new TextDecoder().decode(verified.content)))).length === 0)
+      throw new Error("The job's text says nothing about the work.");
     prompt = buildPrompt(description, verified.content, null, listingMetadata);
     // This is intentionally BEFORE dry-run reporting and, critically, before
     // claimTaskWithJobSpec. A pinned but oversized task can never strand a
