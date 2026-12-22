@@ -380,8 +380,9 @@ it("repairs an older archive row from the ATA cursor and reads a shared signatur
           preTokenBalances: [token(incoming ? "1" : "10")], postTokenBalances: [token(incoming ? "21" : "1")] } };
     } }),
   };
+  let connection = rpc;
   const chain: Pick<Chain, "accountChanges"> = {
-    accountChanges: (...args) => readChangePage(rpc as never, ...args),
+    accountChanges: (...args) => readChangePage(connection as never, ...args),
   };
   const pass = () => indexAccountChanges(chain as Chain, store, buyer, buyer, new Set([buyer]), () => { throw Error("Unexpected SOL deposit"); });
   try {
@@ -401,6 +402,11 @@ it("repairs an older archive row from the ATA cursor and reads a shared signatur
     expect(store.state.moneyCursors?.[account]).toEqual({ head: "incoming", owner: buyer });
     store.update(s => { delete s.moneyCursors; });
     fetched = 0;
+    await pass();
+    // Both were read on this connection already. A new one reads each of them once.
+    expect(fetched).toBe(0);
+    store.update(s => { delete s.moneyCursors; });
+    connection = { ...rpc };
     await pass();
     expect(fetched).toBe(2);
   } finally { store.close(); }

@@ -515,7 +515,8 @@ describe("what a settlement paid (revision 9)", () => {
       worker: WORKER,
       listing: LISTING,
     });
-    expect(fetched).toEqual(["tidied", "settled", "hired"]);
+    // What the first look read on this connection is not asked for again.
+    expect(fetched).toEqual(["hired"]);
   });
 });
 
@@ -629,8 +630,9 @@ describe("delivery recovery after payment", () => {
     expect(await readSettledDelivery(rpc, PAID_TASK, BUYER)).toEqual({
       worker: WORKER, proofHashHex: Buffer.from(proofHash).toString("hex"), resultData,
     });
-    rpc.getTransaction = () => ({ send: async () => paidAnswer(byProgram(completed()), "different") });
-    expect(await readSettledDelivery(rpc, PAID_TASK, BUYER)).toBeNull();
+    // Another connection: a transaction does not change on the same one.
+    const other: SettlementHistoryRpc = { ...rpc, getTransaction: () => ({ send: async () => paidAnswer(byProgram(completed()), "different") }) };
+    expect(await readSettledDelivery(other, PAID_TASK, BUYER)).toBeNull();
   });
 
   it("rejects another program, task, buyer, worker or failed transaction", async () => {
