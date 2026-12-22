@@ -192,6 +192,18 @@ it("a price that jumps between the quote and the signature does not pass a limit
   await expect(wallet.applyWork(id, next.id)).rejects.toMatchObject({ code: "APPROVAL_REQUIRED", message: expect.stringMatching(/pay is worth 0\.46 USDC/) });
 }, 40_000);
 
+it("a price that suddenly rises does not make a job pay what the limits ask for", async () => {
+  let dollars = 100;
+  const { world, wallet, id } = await start({ config: { prices: { solUsd: async () => dollars } } });
+  await wallet.setLimits(id, await limitsFor(world, { work: { perJobCents: 1_000, totalCents: 2_000, minPayCents: 100 } }));
+  // It pays 47 cents after the fee.
+  const { task } = await openJob(world, wallet, id, "SOL");
+  dollars = 1_000;
+  const card = await quote(wallet, id, task);
+  await expect(wallet.applyWork(id, card.id)).rejects.toMatchObject({ code: "APPROVAL_REQUIRED", message: expect.stringMatching(/pay is worth 0\.5\d USDC/) });
+  expect(journal(id).openClaim).toBeNull();
+}, 40_000);
+
 it("a claim that is signed when the time of the limits runs out is not sent, by the chain's clock", async () => {
   let late = false, sent = 0;
   const { world, wallet, id } = await start({ transport: base => ({ ...base,

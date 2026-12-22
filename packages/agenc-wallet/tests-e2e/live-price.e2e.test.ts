@@ -2,11 +2,16 @@
 // so it differs between the quote and the payment. A quote binds its lamport
 // price and its expiry. A dollar limit binds only when the buyer gave one, and
 // an agent's daily allowance counts the purchase at the higher of the two rates.
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { address } from "@solana/kit";
 import { afterEach, describe, expect, it } from "vitest";
 import { allowanceRate } from "../src/job-quote.js";
 import { microcents } from "../src/job-money.js";
+import type { PriceSource } from "../src/pricing.js";
+import type { WalletState } from "../src/store.js";
 import { SOL, startWorld, type World } from "./harness.js";
+import { limitsFor } from "./standing-world.js";
 
 let w: World | undefined;
 afterEach(async () => { await w?.wallet.close(); w = undefined; });
@@ -179,4 +184,83 @@ it("charges the allowance at the higher of the quoted and the current rate", () 
   expect(allowanceRate(101, 100)).toBe(101);
   expect(allowanceRate(100, null)).toBe(100);
   expect(allowanceRate(100, undefined)).toBe(100);
+});
+
+describe("a price that suddenly falls from 100 dollars to 1.05", () => {
+  const FALLEN = 1.05;
+  /** An agent with SOL of its own and a service that costs 4 SOL. */
+  async function dearService(solUsd: PriceSource["solUsd"], storefront?: () => Promise<number | null>) {
+    w = await startWorld({ mainLamports: 20n * SOL, config: { prices: { solUsd, ...(storefront && { storefront }) } } });
+    const agent = await w.wallet.createAgent("Buyer");
+    w.sandbox.fund(address(agent.address), 10n * SOL);
+    const dear = await w.sandbox.addService({ name: "Dear", category: "writing", summary: "Costly.", priceLamports: 4n * SOL, replyPrefix: "ok" });
+    const order = (request: string, quoteOnly = false) => w!.wallet.hire({ agentId: agent.id, listing: dear, request }, quoteOnly);
+    return { agent, order };
+  }
+  const daily = { askAboveCents: 500, refill: { enabled: true, topUpToCents: 0, perDayCents: 500 } };
+
+  it("does not let an agent spend more by itself, and the owner sees and confirms the current price", async () => {
+    let usd = 100;
+    const { agent, order } = await dearService(async () => usd);
+    const { wallet, sandbox, clock } = w!;
+    await wallet.setPolicy(agent.id, daily);
+    expect((await order("At 100 dollars.")).approval!.price.usdCents).toBe(40_000);
+    usd = FALLEN;
+    const { approval } = await order("Right after the fall.");
+    expect(approval!.price.usdCents).toBe(420);
+    expect(await decide(approval!.id)).toEqual({ status: expect.stringMatching(FUNDED), error: null });
+    // A day later nothing says otherwise any more: the price is taken for true.
+    clock.now += 25 * 3_600_000;
+    sandbox.advanceClock(25 * 3_600);
+    expect((await order("A day later.")).approval).toBeNull();
+  }, 60_000);
+
+  it("moves a top-up by a fifth at most", async () => {
+    let usd = 100;
+    const { order } = await dearService(async () => usd);
+    const { wallet } = w!;
+    await order("At 100 dollars.", true);
+    usd = FALLEN;
+    const empty = await wallet.createAgent("Empty");
+    await wallet.setPolicy(empty.id, { askAboveCents: 0, refill: { enabled: true, topUpToCents: 500, perDayCents: 1000 } });
+    await wallet.tick();
+    // Five dollars at 80 dollars per SOL.
+    expect(await w!.balance(empty.address)).toBe(62_500_000n);
+  }, 60_000);
+
+  it("does not carry an order past standing limits", async () => {
+    let usd = 100;
+    const { agent, order } = await dearService(async () => usd);
+    await w!.wallet.setLimits(agent.id, await limitsFor(w!, { work: null, buy: { perOrderCents: 500 } }));
+    await order("At 100 dollars.", true);
+    usd = FALLEN;
+    expect((await order("Right after the fall.")).approval).toMatchObject({ outsideLimits: "The price is worth 320.00 USDC. The limits allow 5.00 USDC per order." });
+  }, 60_000);
+
+  it("is compared with the storefront's price when it is the first one", async () => {
+    const { agent, order } = await dearService(async () => FALLEN, async () => 100);
+    await w!.wallet.setPolicy(agent.id, daily);
+    expect((await order("The first price ever.")).approval!.price.usdCents).toBe(420);
+  }, 60_000);
+
+  it.each([["there is no storefront", undefined], ["the storefront does not answer", async () => { throw new Error("No answer."); }]])("is taken when it is the first one and %s", async (_when, storefront) => {
+    const { agent, order } = await dearService(async () => FALLEN, storefront);
+    await w!.wallet.setPolicy(agent.id, daily);
+    expect((await order("The first price ever.")).approval).toBeNull();
+  }, 60_000);
+
+  it("is compared with the last price of an older version", async () => {
+    let usd = 100;
+    const { agent, order } = await dearService(async () => usd);
+    await w!.wallet.setPolicy(agent.id, daily);
+    await order("At 100 dollars.", true);
+    await w!.wallet.close();
+    const file = path.join(w!.dataDir, "state.json"), state = JSON.parse(readFileSync(file, "utf8")) as WalletState;
+    expect(state.lastSolUsd!.value).toBe(100);
+    delete state.solPrices;
+    writeFileSync(file, JSON.stringify(state));
+    usd = FALLEN;
+    w!.wallet = await w!.reopen();
+    expect((await order("Right after the update.")).approval).not.toBeNull();
+  }, 60_000);
 });

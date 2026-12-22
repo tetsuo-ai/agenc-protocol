@@ -16,6 +16,8 @@ export interface PriceSource {
    * capped or compared reads without it and gets the chain price.
    */
   solUsd(options?: { fresh?: boolean; display?: boolean }): Promise<number | null>;
+  /** The storefront's price alone, or null. Only the first price of a day is compared with it. Absent without a storefront. */
+  storefront?(): Promise<number | null>;
 }
 
 /** A constant price (sandbox play money, tests). */
@@ -119,6 +121,42 @@ export function pythPrice(
     },
   };
 }
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+/** The highest and the lowest price of one hour, dated by this computer's clock (`at`) and by the chain's (`chainAt`, 0: not known then). */
+export interface HourPrices { at: number; chainAt: number; high: number; low: number }
+
+/**
+ * The hours of the last day. One is forgotten only when both clocks say it is a day old, so neither a changed clock on this
+ * computer nor one odd answer about the chain's makes the wallet forget what a SOL was worth. A date ahead of its clock counts as
+ * now. `chainNow` is null while nobody has read the chain's clock: then this computer's decides.
+ */
+export function pricesOfDay(rows: readonly HourPrices[], now: number, chainNow: number | null): HourPrices[] {
+  return rows.map(row => ({ ...row, at: Math.min(row.at, now), chainAt: Math.min(row.chainAt, chainNow ?? row.chainAt) }))
+    .filter(row => now - row.at < DAY_MS || (chainNow !== null && chainNow - row.chainAt < DAY_MS));
+}
+
+/** The hours of the last day with this price in them, or null when that changes nothing worth storing. */
+export function addPrice(rows: readonly HourPrices[], price: number, now: number, chainNow: number | null): HourPrices[] | null {
+  const kept = pricesOfDay(rows, now, chainNow), last = kept.at(-1);
+  if (!last || (now - last.at >= HOUR_MS && (chainNow === null || chainNow - last.chainAt >= HOUR_MS)))
+    return [...kept, { at: now, chainAt: chainNow ?? 0, high: price, low: price }];
+  if (price > last.high * 1.002 || price < last.low * 0.998)
+    return [...kept.slice(0, -1), { ...last, high: Math.max(last.high, price), low: Math.min(last.low, price) }];
+  // Stored once with its new date, so that an hour from a clock that was ahead goes after a day too.
+  return rows.some(row => row.at > now + 60_000 || (chainNow !== null && row.chainAt > chainNow + 60_000)) ? kept : null;
+}
+
+/**
+ * What the wallet weighs SOL at when it decides by itself. SOL that leaves or is put at risk counts at no less than 80 % of the
+ * highest price of the last day, SOL that comes in at no more than 125 % of the lowest. Usual moves change nothing, a sudden wrong
+ * price moves a limit by a fifth at most, and after a true crash an agent asks more often for a day. What the owner sees and
+ * confirms keeps the current price.
+ */
+export const outgoingPrice = (price: number, rows: readonly HourPrices[]): number => Math.max(price, ...rows.map(row => row.high * 0.8));
+export const incomingPrice = (price: number, rows: readonly HourPrices[]): number => Math.min(price, ...rows.map(row => row.low * 1.25));
 
 const LAMPORTS_PER_SOL = 1_000_000_000;
 

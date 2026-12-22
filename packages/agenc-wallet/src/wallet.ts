@@ -239,7 +239,7 @@ import {
 } from "./market.js";
 import { busyServiceText, hireRefundAt } from "./hire-wait-words.js";
 import { listingIsFull } from "./listing-slot.js";
-import { centsToLamports, lamportsToCents, PRICE_CACHE_MS, type PriceSource } from "./pricing.js";
+import { addPrice, centsToLamports, incomingPrice, lamportsToCents, outgoingPrice, PRICE_CACHE_MS, pricesOfDay, type PriceSource } from "./pricing.js";
 import { createRecordKeeper, type RecordKeeper } from "./records.js";
 import {
   buildJobSpec,
@@ -1528,15 +1528,32 @@ export class AgencWallet {
     this.#currentSolUsd = value;
     if (value !== null) {
       this.#observedSolUsd = value;
+      // The first price of a day has only the storefront's to be compared with, where there is one.
+      const { prices: source } = this.#config;
+      const shown = source.storefront && !this.#dayPrices().length ? await listingRequest(() => source.storefront!()).catch(() => null) : null;
+      const known = this.#dayPrices(), times = this.#priceTimes();
+      const prices = addPrice(shown !== null && Number.isFinite(shown) && shown > 0 ? addPrice(known, shown, ...times) ?? known : known, value, ...times);
       const previous = this.#store.state.lastSolUsd;
-      if (previous === null || Math.abs(previous.value - value) / value > 0.002) {
-        this.#store.update((draft) => {
-          draft.lastSolUsd = { value, ts: this.#now() };
-        });
-      }
+      const moved = previous === null || Math.abs(previous.value - value) / value > 0.002;
+      if (moved || prices) this.#store.update((draft) => {
+        if (moved) draft.lastSolUsd = { value, ts: this.#now() };
+        if (prices) draft.solPrices = prices;
+      });
     }
     return value;
   }
+
+  /** The prices of the last day. An older version kept its last one only. */
+  #dayPrices() {
+    const { solPrices, lastSolUsd: last } = this.#store.state;
+    return pricesOfDay(solPrices ?? (last ? [{ at: last.ts, chainAt: 0, high: last.value, low: last.value }] : []), ...this.#priceTimes());
+  }
+  /** This computer's time and the chain's, null until that was read. */
+  #priceTimes() { return [this.#now(), this.#dayMs()] as const; }
+  /** What SOL that leaves without the owner is weighed at. */
+  #priceOut(rate: number): number { return outgoingPrice(rate, this.#dayPrices()); }
+  /** The same for SOL that comes in. */
+  #priceIn(rate: number): number { return incomingPrice(rate, this.#dayPrices()); }
 
   /** The rate used for DISPLAY: fresh when possible, else recent, else null. */
   async #displayRate(): Promise<number | null> {
@@ -2711,7 +2728,8 @@ export class AgencWallet {
       }
       let reservation: AllowanceCharge | undefined;
       if (funding !== undefined) {
-        const rate = await this.#freshRate().catch(() => null);
+        const current = await this.#freshRate().catch(() => null);
+        const rate = current === null || funding.approved ? current : this.#priceOut(current);
         if (!funding.approved) await this.#knowDay();
         const charge = lamports + fee;
         const dailyRoom = this.#dailyRoom(this.#agentRecord(agent.id), rate);
@@ -3643,8 +3661,9 @@ export class AgencWallet {
         approval.contestOverBudget = job.contestOverBudget;
       }
     }
-    const spend = payer === "agent" && rate !== null ? jobSpend(job, jobCosts(deposits).extra, rate, this.#paysHires(job.agentId)) : null;
-    const limits = spend && { order: orderFacts(job), rates: [rate!], now: chainNow * 1000 };
+    const weighed = rate === null ? null : this.#priceOut(rate);
+    const spend = payer === "agent" && weighed !== null ? jobSpend(job, jobCosts(deposits).extra, weighed, this.#paysHires(job.agentId)) : null;
+    const limits = spend && { order: orderFacts(job), rates: [weighed!], now: chainNow * 1000 };
     if (job.phase === "cleared" && spend) {
       await this.#checkRecords(job.agentId);
       await this.#knowDay();
@@ -4444,7 +4463,7 @@ export class AgencWallet {
       return true;
     }
     // The daily allowance is in dollars: count this purchase at the higher of the quote's rate and the current one.
-    const chargeRate = allowanceRate(rate, this.#store.state.approvals[job.approvalId ?? ""]?.quoteRate);
+    const chargeRate = allowanceRate(job.ownerApproved ? rate : this.#priceOut(rate), this.#store.state.approvals[job.approvalId ?? ""]?.quoteRate);
     const { charge, price } = jobSpend(job, jobCosts(deposits).extra, chargeRate, this.#paysHires(job.agentId));
     const limits = this.#agentRecord(job.agentId).standing && { order: orderFacts(job), rates: [rate, chargeRate],
       now: (await this.#readTrackingClock(true)).seconds * 1000 };
@@ -5617,9 +5636,9 @@ export class AgencWallet {
     return this.#lock(this.#payerLock(job), () => this.#spendingJob.run(job.id, async () => {
       await this.#reconcileReview(job.id);
       const rent = action === "cancel" ? await creatorRecordCost(this.#chain, this.#agentRecord(job.agentId).address as Address) : 0n;
-      const rate = (await this.#freshRate(true))!;
+      const price = await this.#freshRate(true);
       await this.#knowDay();
-      return withChildSettlement(this.#store, this.#chain, job, action, rent, () => this.#dayNow(), rate, dispatch);
+      return withChildSettlement(this.#store, this.#chain, job, action, rent, () => this.#dayNow(), (price && this.#priceOut(price))!, dispatch);
     }));
   }
 
@@ -8874,6 +8893,7 @@ export class AgencWallet {
       // day, so refuse before signing, as contest decisions do.
       if (agentId !== null && rate === null) throw new WalletError("NETWORK", "Dollar prices are unavailable. Try again in a minute.");
       if (agentId !== null && !gate && !ownerYes && !this.ownerGuard) await this.#knowDay();
+      const counted = rate === null || ownerYes ? rate : this.#priceOut(rate);
       const checkRoom = () => {
         const child = childForJob(this.#store.state, job);
         const held = child && agentId && childHolds(this.#agentRecord(agentId)).childHolds?.[job.id];
@@ -8903,7 +8923,7 @@ export class AgencWallet {
       this.#reviewSending.add(jobId);
       try {
         this.#store.update(state => {
-          (state.reviewIntents ??= {})[jobId] = { quoteId: quote.id, action, confirmed: false, payer: payer.address, agentId, rate,
+          (state.reviewIntents ??= {})[jobId] = { quoteId: quote.id, action, confirmed: false, payer: payer.address, agentId, rate: counted,
             ...(automaticChange && { automaticChange: { note: automaticChange.note, notice: automaticChange.notice,
               ...(quote.claimGeneration !== undefined && { claimGeneration: quote.claimGeneration }) } }),
             ...(action !== "dispute" && { intendedDelivery: { submissionCount: quote.submissionCount, deliveryHash: quote.deliveryHash } }),
@@ -8936,10 +8956,10 @@ export class AgencWallet {
                 (held.pending ??= {})[receipt.signature] = String(cost);
                 (child.reviewDebits ??= {})[receipt.signature] = cost.toString();
               }
-              if (agentId !== null && rate !== null) {
+              if (agentId !== null && counted !== null) {
                 this.#reserveCharge(state.agents[agentId]!, { id: "review:" + jobId + ":" + receipt.signature,
                   ts: this.#dayNow(), lamports: String(cost),
-                  usdCents: reviewChargeCents(cost, rate),
+                  usdCents: reviewChargeCents(cost, counted),
                 }, receipt.signature);
               }
             });
@@ -9447,7 +9467,8 @@ export class AgencWallet {
           throw new WalletError("PRICE_CHANGED", "Rating costs changed. Review a new quote.");
         if (!this.#store.operation(quote.id)) await this.#checkMoneyPending(buyer);
         const payer = await this.#payerSigner(job);
-        const rate = await this.#freshRate();
+        const current = await this.#freshRate();
+        const rate = current === null || (withApproval && isOwner) ? current : this.#priceOut(current);
         if (job.payer === "agent" && !(withApproval && isOwner)) await this.#knowDay();
         await this.#chain.assertSigningRevision?.();
         const op = await sendOperation({ chain: this.#chain, store: this.#store, signer: payer, id: quote.id,
@@ -10223,7 +10244,7 @@ export class AgencWallet {
       const tried = this.#chosenTries.get(`${agentId}\n${job.task}`);
       const quote: WorkerQuote = {
         id: newId("work"), agentId, action, job: view, ...quoteTransfers(job, action, rate, view.reward.mint ? (await ledger(job.task))[0] : undefined),
-        dailyRemaining: money(this.#workRoom(this.#agentRecord(agentId), rate), rate),
+        dailyRemaining: money(this.#workRoom(this.#agentRecord(agentId), rate), this.#priceOut(rate)),
         expiresAt: quotedAt + deadline - start,
         // The last try of this same step for this job did not go through (0.1.23).
         ...(tried?.action === action && { lastTry: tried.outcome }),
@@ -10548,7 +10569,7 @@ export class AgencWallet {
       if (action !== "claim") return null;
       const { standing } = this.#agentRecord(agentId);
       return standing?.limits.id !== from ? LIMITS_CHANGED : claimRefusal(standing, entry.claiming!, rates, now);
-    }, async () => action === "claim" ? this.#workRate(true) : entry.rate, { rates: [entry.rate], now: seconds * 1000 });
+    }, async () => action === "claim" ? this.#weighed(await this.#workRate(true)) : entry.rate, { rates: this.#weighed(entry.rate), now: seconds * 1000 });
     try {
       return await this.decideWork(id, true, gate);
     } catch (error) {
@@ -10577,8 +10598,11 @@ export class AgencWallet {
     return new StandingGate((rates, now) => {
       const { standing } = this.#agentRecord(job.agentId);
       return standing?.limits.id !== id ? LIMITS_CHANGED : orderRefusal(standing, order, rates, now, job.id);
-    }, () => this.#workRate(true), { rates: rate === null ? [] : [rate], now: this.#chainNowMs() });
+    }, async () => this.#weighed(await this.#workRate(true)), { rates: rate === null ? [] : this.#weighed(rate), now: this.#chainNowMs() });
   }
+
+  /** What standing limits weigh at this price: what leaves at the highest of the three, what comes in at the lowest. */
+  #weighed(rate: number): number[] { return [rate, this.#priceOut(rate), this.#priceIn(rate)]; }
 
   /** The agent pays for its own order. Refused before anything is read or signed when the limits do not cover it. */
   async #paymentGate(job: JobRecord): Promise<StandingGate> {
@@ -10836,6 +10860,7 @@ export class AgencWallet {
   #dailyRoom(agent: AgentRecord, rate: number | null, except?: string, reviewFor?: string): bigint {
     const rule = agent.policy.refill;
     if (rate === null || !rule.enabled || rule.perDayCents <= 0) return 0n;
+    rate = this.#priceOut(rate);
     const rateMicros = BigInt(Math.ceil(rate * 1_000_000));
     const remaining = remainingJobMicrocents(agent, this.#dayNow(), except, reviewFor, rate);
     return remaining <= 0n ? 0n : (remaining * 10_000_000n) / rateMicros;
@@ -10851,6 +10876,7 @@ export class AgencWallet {
   #workRoom(agent: AgentRecord, rate: number | null, except?: string, reviewFor?: string): bigint {
     const rule = agent.policy.refill;
     if (rate === null || !rule.enabled || rule.perDayCents <= 0) return 0n;
+    rate = this.#priceOut(rate);
     const rateMicros = BigInt(Math.ceil(rate * 1_000_000));
     const remaining = remainingJobMicrocents(agent, this.#dayNow(), except, reviewFor);
     return remaining <= 0n ? 0n : (remaining * 10_000_000n) / rateMicros;
@@ -11034,7 +11060,7 @@ export class AgencWallet {
       fromMain: sellerMoney(fromMain, rate),
       transferFee: sellerMoney(fee, rate),
       totalFromMain: sellerMoney(fromMain + fee, rate),
-      dailyRemaining: sellerMoney(room, rate),
+      dailyRemaining: sellerMoney(room, rate === null ? null : this.#priceOut(rate)),
       requiresApproval: fromMain + fee > room || waitsOut,
     };
   }
@@ -11374,7 +11400,7 @@ export class AgencWallet {
       const rate = await startupRead(() => this.#freshRate()).catch(() => null) ??
         (this.#earn.hasUnfinishedJob(agent.id) ? this.#store.state.lastSolUsd?.value ?? null : null);
       if (rate === null) throw new WalletError("NETWORK", "A current dollar price is needed before taking jobs.");
-      const minRewardLamports = centsToLamports(agent.earn.minPayCents, rate);
+      const minRewardLamports = centsToLamports(agent.earn.minPayCents, this.#priceIn(rate));
       const owed = this.#owed.get(agent.id);
       // A switch off or shutdown may have happened while startup was waiting.
       const current = this.#agentRecord(agent.id);
@@ -12612,7 +12638,7 @@ export class AgencWallet {
     const deposit = offer.mint ? BigInt(offer.depositUnits ?? "0") : values.claimDepositLamports(price);
     const rate = offer.mint ? 1 : this.#observedSolUsd ?? this.#store.state.lastSolUsd?.value ?? null;
     if (rate === null || claimRefusal(agent.standing, { kinds: ["service"], ...(offer.mint && { mint: offer.mint }), deposit, payout: price, fee, kept: 0n, finish: fee },
-      [rate], this.#chainNowMs()) !== null) return false;
+      offer.mint ? [rate] : this.#weighed(rate), this.#chainNowMs()) !== null) return false;
     const balance = offer.mint ? this.#balances?.usdc?.get(agent.id)?.units : this.#balances?.values.get(agent.id);
     return balance === undefined || balance >= deposit;
   }
@@ -13475,8 +13501,9 @@ export class AgencWallet {
       return rule.enabled && rule.topUpToCents > 0 && rule.perDayCents > 0 && !allowanceUnknown(agent, this.#dayNow());
     });
     if (agents.length === 0) return;
-    const rate = await this.#freshRate().catch(() => null);
-    if (rate === null) return;
+    const current = await this.#freshRate().catch(() => null);
+    if (current === null) return;
+    const rate = this.#priceOut(current);
     for (const entry of agents) {
       if (this.#chain.savingReserve || this.#chain.rpcPaused) return;
       const agent = this.#agentRecord(entry.id);

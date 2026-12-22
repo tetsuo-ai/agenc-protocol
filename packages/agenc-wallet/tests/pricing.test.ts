@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  addPrice,
   centsToLamports,
   decodePythPrice,
+  type HourPrices,
+  incomingPrice,
   lamportsToCents,
+  outgoingPrice,
+  pricesOfDay,
   pythPrice,
   PYTH_RECEIVER_PROGRAM,
   PYTH_SOL_USD_FEED_ID,
@@ -84,5 +89,61 @@ describe("the on-chain price", () => {
     expect(centsToLamports(20, 100)).toBe(2_000_000n);
     expect(centsToLamports(1, 71.64297517)).toBe(139_582n);
     expect(centsToLamports(-5, 100)).toBe(0n);
+  });
+});
+
+describe("the prices of the last day", () => {
+  const NOW = 1_800_000_000_000, HOUR = 3_600_000;
+  /** Both clocks, `hours` later. */
+  const at = (hours: number) => [NOW + hours * HOUR, NOW + hours * HOUR] as const;
+  /** One price an hour. */
+  const read = (...prices: number[]) => prices.reduce<HourPrices[]>((rows, price, hour) => addPrice(rows, price, ...at(hour)) ?? rows, []);
+
+  it("weigh what leaves at 80 % of the highest at least, and what comes in at 125 % of the lowest at most", () => {
+    const rows = read(100, 96, 104);
+    // Usual moves change nothing.
+    expect([outgoingPrice(90, rows), incomingPrice(110, rows)]).toEqual([90, 110]);
+    expect(outgoingPrice(1.05, rows)).toBeCloseTo(83.2, 6);
+    expect(incomingPrice(1.05, rows)).toBe(1.05);
+    expect(outgoingPrice(9_000, rows)).toBe(9_000);
+    expect(incomingPrice(9_000, rows)).toBe(120);
+    // Without any to compare with, the price is what it is.
+    expect([outgoingPrice(70, []), incomingPrice(70, [])]).toEqual([70, 70]);
+  });
+
+  it("are kept by the hour and forgotten after a day", () => {
+    const rows = read(...Array.from({ length: 30 }, (_, hour) => 100 + hour));
+    expect(rows.map(row => row.high)).toEqual(Array.from({ length: 24 }, (_, i) => 106 + i));
+    // Within the hour only a new highest or lowest is worth storing.
+    expect(addPrice(rows, 129.1, ...at(29.5))).toBeNull();
+    expect(addPrice(rows, 140, ...at(29.5))!.at(-1)).toMatchObject({ high: 140, low: 129 });
+    expect(addPrice(rows, 90, ...at(29.5))!.at(-1)).toMatchObject({ high: 129, low: 90 });
+    expect(pricesOfDay(rows, ...at(29 + 24))).toEqual([]);
+  });
+
+  it.each([["this computer's clock", 900, 0], ["the chain's clock", 0, 900]])("are not forgotten when only %s moves", (_which, computer, chain) => {
+    const clocks = [NOW + computer * HOUR, NOW + chain * HOUR] as const;
+    expect(pricesOfDay(read(100), ...clocks)).toHaveLength(1);
+    // Nor does it begin another hour.
+    expect(addPrice(read(100), 1.05, ...clocks)).toMatchObject([{ high: 100, low: 1.05 }]);
+  });
+
+  it("follow this computer's clock while nobody has read the chain's", () => {
+    const rows = addPrice([], 100, NOW, null)!;
+    expect(rows).toEqual([{ at: NOW, chainAt: 0, high: 100, low: 100 }]);
+    expect(addPrice(rows, 90, NOW + HOUR, null)).toHaveLength(2);
+    // Read meanwhile, the chain's clock has no say about a price from before.
+    expect(pricesOfDay(rows, NOW + 23 * HOUR, NOW)).toHaveLength(1);
+    expect(pricesOfDay(rows, NOW + 24 * HOUR, NOW)).toEqual([]);
+    // One it does know is weighed without it, and keeps its date.
+    expect(pricesOfDay(read(100), NOW + HOUR, null)).toEqual(read(100));
+  });
+
+  it("go after a day too when their clock was ahead", () => {
+    const rows = addPrice([{ at: NOW + 900 * HOUR, chainAt: NOW, high: 100, low: 100 }], 100, ...at(0.5))!;
+    expect(rows).toEqual([{ at: NOW + 0.5 * HOUR, chainAt: NOW, high: 100, low: 100 }]);
+    expect(addPrice(rows, 100, ...at(0.6))).toBeNull();
+    expect(pricesOfDay(rows, ...at(24))).toHaveLength(1);
+    expect(pricesOfDay(rows, ...at(24.5))).toEqual([]);
   });
 });

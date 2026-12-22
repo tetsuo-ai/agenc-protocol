@@ -240,6 +240,7 @@ export interface ScanProbe {
 export function sharedPrice(shared: SharedReads, chainPrice: import("./pricing.js").PriceSource): import("./pricing.js").PriceSource {
   return {
     ...(chainPrice.remainingMs ? { remainingMs: () => chainPrice.remainingMs!() } : {}),
+    storefront: () => shared.price(),
     async solUsd(options) {
       if (options?.display === true && options.fresh !== true) {
         const shown = await shared.price();

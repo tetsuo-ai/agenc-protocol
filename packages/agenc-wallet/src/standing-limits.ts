@@ -629,7 +629,8 @@ export class StandingGate {
   constructor(
     /** Why the journal as it stands refuses the step, or null. */
     private readonly refused: (rates: readonly number[], now: number) => string | null,
-    private readonly rate: () => Promise<number>,
+    /** The price now, or every price the step is weighed at. */
+    private readonly rate: () => Promise<number | readonly number[]>,
     start: { rates: readonly number[]; now: number },
   ) {
     this.rates = [...start.rates];
@@ -652,7 +653,7 @@ export class StandingGate {
   }
 
   async fresh(seconds: number): Promise<void> {
-    this.rates.push(await this.rate());
+    this.rates.push(...[await this.rate()].flat());
     this.at(seconds);
   }
 

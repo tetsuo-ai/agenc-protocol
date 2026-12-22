@@ -20,6 +20,7 @@ import type {
 } from "./client/types.js";
 import type { AllowanceCharge, PendingListingSend } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
+import type { HourPrices } from "./pricing.js";
 import { readPrivateFile, writePrivateFileAtomic } from "./vault.js";
 
 export const STATE_VERSION = 1;
@@ -596,6 +597,8 @@ export interface WalletState extends ChildHireState {
   activity: ActivityRecord[];
   /** Last known dollars-per-SOL, kept so an offline start can still estimate. */
   lastSolUsd: { value: number; ts: number } | null;
+  /** The prices the wallet read in the last day, by hour (pricing.ts). What it does by itself is weighed by them. */
+  solPrices?: HourPrices[];
   /** Main-balance lamports last seen, to notice money arriving. */
   lastMainLamports: string | null;
   /**
