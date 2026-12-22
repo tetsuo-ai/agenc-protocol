@@ -1564,8 +1564,8 @@ const RELEASE_DECISION_WINDOW_SECS = 600;
 
 /**
  * Revision 9: a claim given back within its first hour keeps its deposit.
- * When a job waits after the claim for what only others can bring (its job
- * spec, the buyer's private files), it keeps waiting while there is time, but
+ * When a job waits after the claim (for its job spec, the job room or the
+ * buyer's private files), it keeps waiting while there is time, but
  * its next try comes before the last ten minutes of that hour. In those
  * minutes, if `missing` is still not there, the claim is released and the
  * deposit comes back. Later than that the job waits as before (an expiry or a
@@ -1635,6 +1635,8 @@ async function releaseBeforeGraceEnds(
   }
 }
 
+/** The start of the reason of a job given back because the seller's job room did not become ready in time. */
+export const ROOM_NOT_READY = "the job room was not ready";
 /** The start of the reason of a job given back because its buyer never handed over the private files it names. */
 export const BUYER_FILES_MISSING = "the buyer's private files did not arrive";
 
@@ -2318,6 +2320,7 @@ async function runAndSaveResult(
         ctx.log({event:"task.execution-not-ready",task,reason:formatDiagnosticError(error)});
         if (evidenceState.openClaim?.revisionSubmissionCount && error instanceof Error && ["ExecutorBudgetError","ExecutorCapabilityError"].includes(error.name))
           (ctx.revisionRefusals ??= new Map()).set(task,revisionAdmission(ctx,evidenceState.openClaim,revisionHash));
+        await releaseBeforeGraceEnds(ctx, agent, task, decodedTask, ROOM_NOT_READY);
         return {status:"held",task};
       }
     }

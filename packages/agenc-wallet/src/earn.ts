@@ -56,6 +56,7 @@ import {
   ExecutorError,
   runUpkeep,
   BUYER_FILES_MISSING,
+  ROOM_NOT_READY,
   MISSING_PULL_REQUEST,
   OFFLINE_ROOM,
   SELLER_SETUP_FAILURE,
@@ -2123,6 +2124,7 @@ export function failureWords(reason: string): string {
   if (reason.startsWith(SELLER_SETUP_FAILURE)) return SELLER_SETUP_WORDS;
   if (reason.startsWith(MISSING_PULL_REQUEST)) return "its result has no link to the GitHub pull request the job asks for";
   if (reason.startsWith(BUYER_FILES_MISSING)) return "the buyer did not send the private files it needs";
+  if (reason.startsWith(ROOM_NOT_READY)) return "its job room was not ready";
   if (/timed out|timeout/i.test(reason)) return "it took longer than a job may take";
   if (/job spec/i.test(reason)) return "the job's description could not be read";
   if (/too large/i.test(reason)) return "the job is too large to run";
