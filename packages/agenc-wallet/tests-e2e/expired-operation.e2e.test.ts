@@ -5,9 +5,10 @@
 // ever settled as done, and nothing is paid twice.
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { generateKeyPairSigner, getSignatureFromTransaction } from "@solana/kit";
-import type { SignedTransaction } from "@tetsuo-ai/marketplace-sdk";
-import { afterEach, expect, it } from "vitest";
+import { generateKeyPairSigner, getSignatureFromTransaction, type Address } from "@solana/kit";
+import { AgencError, getServiceListingEncoder, type SignedTransaction } from "@tetsuo-ai/marketplace-sdk";
+import { afterEach, describe, expect, it } from "vitest";
+import { readListing } from "../src/market.js";
 import type { WalletState } from "../src/store.js";
 import { confirmPayout, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
 
@@ -317,4 +318,92 @@ it("reconciles an expired transfer quote without sending its still-valid bytes",
   await w.wallet.close();w.wallet=await w.reopen();
   expect((await w.wallet.confirmTransfer(q.id)).state).toBe("pending");
   expect(net.sends).toBe(1);
+});
+
+describe("an order the marketplace did not take", () => {
+  /** An agent whose daily amount covers one order with its deposits. `counted`: the cents its day holds. */
+  async function oneOrderADay(world: World) {
+    w = world;
+    const agent = await w.wallet.createAgent("Buyer");
+    w.sandbox.fund(agent.address as Address, SOL);
+    await w.wallet.setPolicy(agent.id, { askAboveCents: 210, refill: { ...REVIEW_ALLOWANCE, perDayCents: 210 } });
+    return {
+      order: (request: string) => w.wallet.hire({ agentId: agent.id, listing: w.listing, request }),
+      counted: () => ((JSON.parse(readFileSync(path.join(w.dataDir, "state.json"), "utf8")) as WalletState).agents[agent.id]!.jobSpends ?? [])
+        .map(row => Number(row.microcents) / 1_000_000),
+    };
+  }
+  /** The service gets new terms right before the order is signed. The chain then refuses it and keeps the fee: 0.05 cents. */
+  function changedTerms(chain?: NonNullable<Parameters<typeof startWorld>[0]>["chain"]) {
+    const terms = { change: false };
+    return { terms, start: () => startWorld({ ...(chain && { chain }), transport: base => ({ ...base, async getLatestBlockhash() {
+      if (terms.change) {
+        terms.change = false;
+        const { svm } = w.sandbox.market, raw = svm.getAccount(w.listing), row = (await readListing(w.sandbox.chain, w.listing))!;
+        if (raw.exists) svm.setAccount({ ...raw, data: Uint8Array.from(getServiceListingEncoder().encode({ ...row, version: row.version + 1n })) });
+      }
+      return base.getLatestBlockhash();
+    } }) }) };
+  }
+
+  it("leaves only the fee it paid in the agent's day", async () => {
+    const { terms, start } = changedTerms();
+    const { order, counted } = await oneOrderADay(await start());
+    terms.change = true;
+    const refused = await order("With terms that just changed.");
+    expect(refused.job).toMatchObject({ status: "failed", error: expect.stringMatching(/terms changed/) });
+    expect(counted()).toEqual([0.05]);
+    expect((await order("With the new terms.")).approval).toBeNull();
+    expect((await order("One more than the day allows.")).approval).not.toBeNull();
+  }, 60_000);
+
+  it("leaves nothing when it was refused before it was signed", async () => {
+    let refuse = false;
+    const { order, counted } = await oneOrderADay(await startWorld({ transport: base => ({ ...base, async getLatestBlockhash() {
+      if (!refuse) return base.getLatestBlockhash();
+      refuse = false;
+      throw new AgencError("Refused.", { code: 6_001, errorName: null, signature: null });
+    } }) }));
+    refuse = true;
+    expect((await order("Refused early.")).job.status).toBe("failed");
+    expect(counted()).toEqual([]);
+    expect((await order("The order of the day.")).approval).toBeNull();
+  }, 60_000);
+
+  it("stays counted in full until the network tells what it cost", async () => {
+    let silent = true;
+    const { terms, start } = changedTerms(base => ({ ...base, reviewDebit: async (...args) => silent ? null : base.reviewDebit!(...args) }));
+    const { order, counted } = await oneOrderADay(await start());
+    terms.change = true;
+    expect((await order("With terms that just changed.")).job.status).toBe("failed");
+    await w.wallet.tick();
+    expect(counted()).toEqual([expect.closeTo(204.3, 0)]);
+    expect((await order("While nobody knows.")).approval).not.toBeNull();
+    silent = false;
+    await w.wallet.close();
+    w.wallet = await w.reopen();
+    await w.wallet.tick();
+    expect(counted()).toEqual([0.05]);
+    expect((await order("Once it is known.")).approval).toBeNull();
+  }, 60_000);
+
+  it("leaves nothing once it is proven that it never landed, and everything until then", async () => {
+    const { net, start } = lossyWorld();
+    const { order, counted } = await oneOrderADay(await start());
+    net.drop = true;
+    const { job } = await order("Lost on its way.");
+    net.drop = false;
+    expect(job.status).toBe("starting");
+    net.rpcDown = true;
+    net.expire();
+    // The answer about its signature says expired. The proof cannot be had yet.
+    w.clock.now += 200_000;
+    await w.wallet.tick();
+    expect((await w.wallet.getJob(job.id, true)).status).toBe("failed");
+    expect(counted()).toEqual([expect.closeTo(204.3, 0)]);
+    net.rpcDown = false;
+    await w.wallet.tick();
+    expect(counted()).toEqual([]);
+    expect((await order("The order of the day.")).approval).toBeNull();
+  }, 60_000);
 });

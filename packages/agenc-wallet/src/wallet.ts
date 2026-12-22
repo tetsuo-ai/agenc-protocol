@@ -4632,6 +4632,8 @@ export class AgencWallet {
   #failJob(jobId: string, message: string, creation?: "unsent"): void {
     this.#patchJob(jobId, (job, draft) => {
       if (creation === "unsent") job.hireAttemptAt = null;
+      // Only an agent's day still asks what became of it (`#countFailedPurchase`).
+      if (job.payer !== "agent") delete job.hireTransaction;
       delete job.hireRetryAt;
       const agent = draft.agents[job.agentId];
       if (agent?.jobSpends && job.hireAttemptAt === null) agent.jobSpends = agent.jobSpends.filter(entry => entry.id !== jobId);
@@ -5021,6 +5023,7 @@ export class AgencWallet {
       entry.phase = "hired";
       delete entry.hireRetryAt;
       delete entry.hireLastValidBlockHeight;
+      delete entry.hireTransaction;
       entry.hiredAt ??= signature === undefined ? entry.hireAttemptAt ?? this.#now() : this.#now();
       if (signature !== undefined) entry.signatures.hire = signature;
     });
@@ -5116,6 +5119,7 @@ export class AgencWallet {
         const reason = hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined);
         this.#failJob(job.id, reason.code === "PRICE_CHANGED" || job.mint === USDC ? reason.message :
           "The marketplace refused the transaction. A network fee may apply. Review a new quote.");
+        await this.#countFailedPurchase(job.id);
         return;
       }
     }
@@ -5123,7 +5127,33 @@ export class AgencWallet {
       this.#failJob(job.id, job.mint || signature
         ? "The task could not be confirmed. Check its address and balances before retrying. A SOL fee may apply."
         : didNotReachMarketplace(what));
+      await this.#countFailedPurchase(job.id);
     }
+  }
+
+  /**
+   * A purchase that failed after it was signed keeps in the agent's day what it really paid: its network fee, or nothing when it
+   * can never land. Until the network tells which, the whole amount stays counted, and every pass asks again.
+   */
+  async #countFailedPurchase(jobId: string): Promise<void> {
+    const job = this.#jobRecord(jobId), signature = job.signatures.hire, lastValidBlockHeight = job.hireLastValidBlockHeight;
+    if (job.phase !== "failed" || job.payer !== "agent" || !signature || !lastValidBlockHeight) return;
+    const receipt = { signature, lastValidBlockHeight, ...(job.hireTransaction && { signedTransaction: job.hireTransaction }) };
+    try {
+      const outcome = await this.#chain.workOutcome?.(receipt);
+      const paid = outcome === "failed" ? (await this.#chain.reviewDebit?.(signature, this.#agentRecord(job.agentId).address as Address))?.fee
+        : outcome === "expired" && await this.#chain.sendNeverLands?.(receipt) === true ? 0n : undefined;
+      if (paid === undefined) return;
+      this.#patchJob(jobId, (entry, draft) => {
+        // Known now, so it is not asked again.
+        delete entry.hireLastValidBlockHeight;
+        delete entry.hireTransaction;
+        const agent = draft.agents[entry.agentId]!, spend = agent.jobSpends?.find(row => row.id === jobId);
+        const rate = draft.approvals[entry.approvalId ?? ""]?.quoteRate ?? draft.lastSolUsd?.value;
+        if (paid === 0n) agent.jobSpends = agent.jobSpends?.filter(row => row.id !== jobId) ?? [];
+        else if (spend && rate) spend.microcents = microcents(paid, rate).toString();
+      }, false);
+    } catch (error) { this.#log(`job ${jobId} cost: ${describeSendFailure(error)}`); }
   }
 
   /** Release the payer lock between tries. The five-second timer also checks this deadline. */
@@ -5185,6 +5215,7 @@ export class AgencWallet {
       if (!child && !job.terms?.contest) this.#patchJob(job.id, entry => {
         entry.signatures.hire = signature;
         entry.hireLastValidBlockHeight = tx.lifetimeConstraint.lastValidBlockHeight.toString();
+        entry.hireTransaction = getBase64EncodedWireTransaction(tx);
       }, false);
     } });
     try {
@@ -5225,7 +5256,9 @@ export class AgencWallet {
             entry.hireRetries = (entry.hireRetries ?? 0) + 1;
           });
         } else {
-          this.#failJob(job.id, hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined).message);
+          // An ordinary purchase that was not signed cost nothing, so nothing of it stays in the agent's day.
+          this.#failJob(job.id, hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined).message,
+            signed || child || job.terms?.contest ? undefined : "unsent");
         }
       }
       // Otherwise the outcome is unknown: the next pass reconciles it.
@@ -10624,6 +10657,7 @@ export class AgencWallet {
       job.hireAttemptAt = null;
       delete job.signatures.hire;
       delete job.hireLastValidBlockHeight;
+      delete job.hireTransaction;
       job.updatedAt = this.#now();
       agent.jobSpends = agent.jobSpends?.filter(entry => entry.id !== jobId) ?? [];
       if (signed) settleStep(agent, signed, "expired");
@@ -13292,6 +13326,7 @@ export class AgencWallet {
       if (agent.standing) await this.#settleSteps(agent.id).catch(error => this.#log(`limits: ${describeSendFailure(error)}`));
       if (agent.refills.some(entry => entry.work))
         await this.#reconcileWorkAllowance(agent.id).catch(error => this.#log(`worker allowance: ${describeSendFailure(error)}`));
+      for (const { id } of agent.jobSpends ?? []) if (this.#store.state.jobs[id]?.phase === "failed") await this.#countFailedPurchase(id);
       if (!sellerPaused && (!agent.earn.enabled || agent.earn.pendingEnable) && agent.earn.retiredAt == null) {
         await this.#lock(`earn-start:${agent.id}`, () => this.#startDrain(agent));
         if (agent.earn.enabled) continue;

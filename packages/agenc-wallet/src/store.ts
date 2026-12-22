@@ -338,6 +338,8 @@ export interface JobRecord {
   hireAttemptAt: number | null;
   /** While the funding signature can still land, keep checking its task. */
   hireLastValidBlockHeight?: string;
+  /** Its signed bytes, which the proof that it can never land needs. Gone once its outcome is known. */
+  hireTransaction?: string;
   /** Times the network was too busy to take the hire at all. It is sent again a few times. */
   hireRetries?: number;
   /** Earliest retry of a refused creation, only while no transaction is in flight. */
