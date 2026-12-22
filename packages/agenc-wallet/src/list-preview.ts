@@ -28,8 +28,17 @@ function previewArray<T>(values: T[], budget: number): T[] {
   return result;
 }
 
-/** List fields are previews. Exact evidence belongs to jobs.get/jobs.delivery. */
+/** List fields are previews. Exact evidence belongs to jobs.get/jobs.delivery. No job is too large for a row. */
 export function jobListPreview(job: JobView): JobView {
+  const row = shortened(job);
+  if (bytes(row) <= MAX_JOB_PREVIEW_BYTES) return row;
+  // Something in it has no bound of its own. The row gives up what a list can do without.
+  const bare = { ...job };
+  for (const field of ["terms", "parties", "missingFiles", "operatorPayment"] as const) delete bare[field];
+  return { ...shortened(bare), previewTruncated: true };
+}
+
+function shortened(job: JobView): JobView {
   let budget = 512;
   for (;;) {
     const text = (value: string): string => previewText(value, budget);
@@ -48,6 +57,8 @@ export function jobListPreview(job: JobView): JobView {
       title: text(job.title),
       request: text(job.request),
       acceptance: previewArray(job.acceptance.map(text), budget),
+      ...(job.terms?.inquiry && { terms: { ...job.terms, inquiry: { ...job.terms.inquiry, terms: previewArray(job.terms.inquiry.terms.map(text), budget) } } }),
+      ...(job.missingFiles && { missingFiles: previewArray(job.missingFiles, budget) }),
       statusText: text(job.statusText),
       ...(job.requiredFileNotice && { requiredFileNotice: text(job.requiredFileNotice) }),
       receiptUrl: link(job.receiptUrl),
@@ -58,10 +69,9 @@ export function jobListPreview(job: JobView): JobView {
     delete preview.contestReceipt;
     delete preview.contestClaims;
     preview.previewTruncated = JSON.stringify(preview) !== JSON.stringify(job);
-    if (bytes(preview) <= MAX_JOB_PREVIEW_BYTES) return preview;
     // IDs, addresses, enum values, hashes and numeric amounts are schema bounded.
     // Reduce every variable field together if the fixed fields need more room.
-    if (budget <= 8) throw new Error("Job identifiers exceed the list preview limit.");
+    if (bytes(preview) <= MAX_JOB_PREVIEW_BYTES || budget <= 8) return preview;
     budget = Math.max(8, Math.floor(budget / 2));
   }
 }

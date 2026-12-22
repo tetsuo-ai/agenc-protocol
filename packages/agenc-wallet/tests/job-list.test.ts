@@ -17,6 +17,7 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import type { JobView } from "../src/client/types.js";
 import type { Chain } from "../src/chain.js";
+import { MAX_JOB_PREVIEW_BYTES } from "../src/list-preview.js";
 import { fixedPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
 import { StateStore, type JobRecord } from "../src/store.js";
@@ -169,6 +170,31 @@ const open = (agentId: string): JobRecord[] => [
 ];
 
 describe("the job list a panel reads", () => {
+  it("shortens long agreed terms in its row, and the job itself keeps them whole", async () => {
+    const opened = await walletWith((agentId) => {
+      const agreed = (terms: string[]): NonNullable<JobRecord["terms"]> => ({ deadline: NOW / 1000 + 86_400, reviewWindowSecs: 86_400, eligibility: null, listingDurationSecs: 3_600,
+        inquiry: { listing: "7Z9CYgQ4ytmGHW9a8qr998CiS6DJn7wdeWcCNQFBAGid", version: "1", provider: "HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK",
+          buyer: "HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK", terms, agreementHash: "ab".repeat(32) } });
+      const phase = { phase: "needs_approval", chainStatus: null, reviewDeadlineAt: null } as const;
+      return [
+        job("job_plain", { agentId, createdAt: NOW - 1 }),
+        // The most a reply can carry: eight terms of 300 characters.
+        job("job_latin", { agentId, ...phase, createdAt: NOW - 2, terms: agreed(Array.from({ length: 8 }, (_, i) => `${i + 1}. `.padEnd(300, "Each part is delivered in its own file. "))) }),
+        job("job_chinese", { agentId, ...phase, createdAt: NOW - 3, terms: agreed(Array.from({ length: 8 }, (_, i) => `${i + 1}`.padEnd(300, "每个部分单独交付"))) }),
+        // A field without a bound of its own: its row is shown without it.
+        job("job_odd", { agentId, createdAt: NOW - 4, parties: { note: "x".repeat(9_000) } as unknown as NonNullable<JobRecord["parties"]> }),
+      ];
+    });
+    const rows = await opened.list();
+    expect(rows.map((row) => row.id)).toEqual(["job_plain", "job_latin", "job_chinese", "job_odd"]);
+    for (const row of rows) expect(Buffer.byteLength(JSON.stringify(row))).toBeLessThanOrEqual(MAX_JOB_PREVIEW_BYTES);
+    expect(rows.map((row) => row.previewTruncated)).toEqual([false, true, true, true]);
+    for (const row of rows.slice(1, 3)) expect(row.terms!.inquiry!.terms.length).toBeGreaterThan(0);
+    expect(rows[3]).toMatchObject({ title: "Haiku Writer", status: "delivered" });
+    const whole = await opened.wallet.getJob("job_latin", true);
+    expect(whole.terms!.inquiry!.terms.map((term) => term.length)).toEqual(Array(8).fill(300));
+  });
+
   it("names the cost of the first turn-down or cancel while the paying money has no record, read once per paying wallet", async () => {
     const opened = await walletWith(open);
     // The panel asks for its list twice at once on a refresh.
