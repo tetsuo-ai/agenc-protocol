@@ -678,6 +678,18 @@ describe("createSandboxClient devnet guard", () => {
     expect(fake.airdrops).toHaveLength(0);
   });
 
+  it("names a refused endpoint by scheme and host", async () => {
+    for (const [rpcUrl, shown] of [
+      ["https://user:INVENTED@mainnet.example.com:8443/v2/INVENTED?api-key=INVENTED", '"https://mainnet.example.com:8443"'],
+      ["file:///INVENTED", "(not a web address)"], ["INVENTED", "(not a web address)"],
+    ]) {
+      const error = (await createSandboxClient({ rpc: fakeSandboxRpc().rpc, rpcUrl: rpcUrl! }).catch((e: unknown) => e)) as SandboxClusterError;
+      expect(error).toBeInstanceOf(SandboxClusterError);
+      expect(error.message).toContain(`but rpcUrl ${shown} does not look like a devnet endpoint`);
+      expect(error.message).not.toContain("INVENTED");
+    }
+  });
+
   it("refuses an unparseable rpcUrl (fail closed)", async () => {
     const fake = fakeSandboxRpc();
     const failure = await createSandboxClient({

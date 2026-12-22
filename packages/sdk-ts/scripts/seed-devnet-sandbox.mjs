@@ -49,6 +49,7 @@ import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { rpcOrigin } from "../../../scripts/rpc-address.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_PATH = path.resolve(SCRIPT_DIR, "../src/sandbox/fixtures.json");
@@ -718,7 +719,7 @@ async function main() {
       })
     : null;
 
-  console.log(`seeding ${config.cluster} sandbox via ${config.rpc}`);
+  console.log(`seeding ${config.cluster} sandbox via ${rpcOrigin(config.rpc)}`);
   console.log(`authority: ${authority.address}`);
 
   // register_agent enforces stake_amount >= ProtocolConfig.min_agent_stake
@@ -733,7 +734,7 @@ async function main() {
   );
   if (!protocolConfig.exists) {
     throw new Error(
-      `ProtocolConfig ${protocolConfigPda} not found via ${config.rpc} — the ` +
+      `ProtocolConfig ${protocolConfigPda} not found via ${rpcOrigin(config.rpc)} — the ` +
         `program is not initialized on this cluster. Localnet: run ` +
         `\`node scripts/localnet-up.mjs --dev-ready\` at the repo root first; devnet: ` +
         `follow scripts/devnet-deploy.md.`,
@@ -756,7 +757,7 @@ async function main() {
   );
   if (!moderationConfig.exists) {
     throw new Error(
-      `ModerationConfig ${moderationConfigPda} not found via ${config.rpc} — ` +
+      `ModerationConfig ${moderationConfigPda} not found via ${rpcOrigin(config.rpc)} — ` +
         `the moderation gate is not configured on this cluster (localnet: ` +
         `re-run \`node scripts/localnet-up.mjs --dev-ready\`; devnet: follow ` +
         `scripts/devnet-deploy.md).`,

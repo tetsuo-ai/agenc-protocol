@@ -337,6 +337,10 @@ npm run devnet:marketplace:capture -- \
   --program-id <VALIDATION_PROGRAM_ID>
 ```
 
+A bundle names the RPC endpoint by scheme and host only. When `prepare` used an address with a
+path or a query, for example one with an API key, `capture` takes the full address from the config
+the bundle names, or from `SOLANA_RPC_URL`. Set that variable again before you capture.
+
 Use a validation build when you need short claim, dispute, and voting windows for the remaining
 Marketplace V2 red cases:
 

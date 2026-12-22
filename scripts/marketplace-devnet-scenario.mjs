@@ -16,6 +16,7 @@ import {
   parseProverHeadersJson,
   scenarioNeedsArbiters,
 } from "./marketplace-devnet-scenario-shared.mjs";
+import { rpcOrigin, withRpcOrigins } from "./rpc-address.mjs";
 import {
   DEFAULT_AGENT_ENDPOINT,
   ensureBalance,
@@ -1482,7 +1483,7 @@ async function writeScenarioArtifact(context, result) {
   const payload = {
     scenarioId: context.scenarioId,
     createdAt: new Date().toISOString(),
-    rpcUrl: context.rpcUrl,
+    rpcUrl: rpcOrigin(context.rpcUrl),
     idlPath: context.idlPath,
     configPath: context.configPath,
     programId: base58(context.programs.creator.programId),
@@ -1514,12 +1515,16 @@ async function writeScenarioArtifact(context, result) {
   return artifactPath;
 }
 
+function printConnection(context) {
+  console.log(`[config] scenario: ${context.scenarioId}`);
+  console.log(`[config] rpc: ${rpcOrigin(context.rpcUrl)}`);
+}
+
 async function main() {
   const parsedArgs = parseArgs(process.argv.slice(2));
   const context = await loadScenarioContext(parsedArgs);
 
-  console.log(`[config] scenario: ${context.scenarioId}`);
-  console.log(`[config] rpc: ${context.rpcUrl}`);
+  printConnection(context);
   console.log(`[config] idl path: ${context.idlPath}`);
   if (context.configPath) {
     console.log(`[config] runner config: ${context.configPath}`);
@@ -1572,7 +1577,7 @@ const executedAsScript =
 if (executedAsScript) {
   main().catch((error) => {
     const message = error instanceof Error ? error.stack ?? error.message : String(error);
-    console.error(`[failure] ${message}`);
+    console.error(`[failure] ${withRpcOrigins(message)}`);
     process.exitCode = 1;
   });
 }
@@ -1587,4 +1592,6 @@ export {
   mergeProverHeaders,
   parsePositiveTimeoutMs,
   parseProverHeadersJson,
+  printConnection,
+  writeScenarioArtifact,
 };

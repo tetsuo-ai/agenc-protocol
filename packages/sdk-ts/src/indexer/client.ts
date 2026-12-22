@@ -610,6 +610,8 @@ export function createIndexerClient(
   let end = href.length;
   while (end > 0 && href[end - 1] === "/") end--;
   const baseUrl = href.slice(0, end);
+  // Errors name the server only: a hosted path can hold the caller's key.
+  const server = parsedBaseUrl.origin;
   const timeoutMs = exactPositiveBound(
     options.timeoutMs ?? DEFAULT_INDEXER_TIMEOUT_MS,
     "timeoutMs",
@@ -773,7 +775,7 @@ export function createIndexerClient(
           throw timeoutFailure();
         }
         throw transportError(
-          `indexer at ${baseUrl} could not be reached (${method} ${path}: the fetch failed before an HTTP response)`,
+          `indexer at ${server} could not be reached (${method} ${path}: the fetch failed before an HTTP response)`,
           "NETWORK_ERROR",
           { cause },
         );
@@ -814,7 +816,7 @@ export function createIndexerClient(
         const envelope = envelopeError(parsed);
         throw new IndexerError(
           envelope?.message ??
-            `indexer at ${baseUrl} responded ${response.status} for ${method} ${path}` +
+            `indexer at ${server} responded ${response.status} for ${method} ${path}` +
               "",
           {
             status: response.status,
@@ -828,7 +830,7 @@ export function createIndexerClient(
         payload = JSON.parse(bodyText) as unknown;
       } catch (cause) {
         throw new IndexerError(
-          `indexer at ${baseUrl} returned ${response.status} for ${method} ` +
+          `indexer at ${server} returned ${response.status} for ${method} ` +
             `${path} but the body is not JSON`,
           { status: response.status, code: "INVALID_RESPONSE", cause },
         );
@@ -841,7 +843,7 @@ export function createIndexerClient(
         const envelope = envelopeError(payload);
         throw new IndexerError(
           envelope?.message ??
-            `indexer at ${baseUrl} returned ${response.status} for ${method} ` +
+            `indexer at ${server} returned ${response.status} for ${method} ` +
               `${path} without the expected { success: true } envelope`,
           {
             status: response.status,
@@ -869,7 +871,7 @@ export function createIndexerClient(
     const value = body[field];
     if (!Array.isArray(value)) {
       throw new IndexerError(
-        `indexer at ${baseUrl} returned a ${context} response without an ` +
+        `indexer at ${server} returned a ${context} response without an ` +
           `"${field}" array`,
         { status: 200, code: "INVALID_RESPONSE" },
       );

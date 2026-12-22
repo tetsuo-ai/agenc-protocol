@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isPlainRpcAddress, rpcOrigin, withRpcOrigins } from "./rpc-address.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const base58PublicKeyPattern = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -1069,7 +1070,7 @@ async function captureSnapshots(rpcUrl, commitment, snapshotTargets) {
 
   return {
     capturedAt: new Date().toISOString(),
-    rpcUrl,
+    rpcUrl: rpcOrigin(rpcUrl),
     commitment,
     slot: result.context.slot,
     accounts,
@@ -1163,7 +1164,7 @@ async function captureTransactions(rpcUrl, commitment, signatures) {
 
   return {
     capturedAt: new Date().toISOString(),
-    rpcUrl,
+    rpcUrl: rpcOrigin(rpcUrl),
     commitment,
     transactions,
   };
@@ -1508,7 +1509,8 @@ async function runPrepare(options) {
     title: harnessInput.scenarioPlan.title,
     createdAt: new Date().toISOString(),
     configPath: harnessInput.resolvedConfigPath,
-    rpcUrl: harnessInput.rpcUrl,
+    rpcUrl: rpcOrigin(harnessInput.rpcUrl),
+    rpcUrlIsComplete: isPlainRpcAddress(harnessInput.rpcUrl),
     commitment: harnessInput.commitment,
     idlPath: programCatalog.idlPath,
     programId: programCatalog.programId,
@@ -1535,6 +1537,22 @@ async function runPrepare(options) {
   );
 }
 
+// A bundle names its endpoint by scheme and host only. The full address comes
+// from where `prepare` took it: the environment, or the config the bundle names.
+async function captureRpcUrl(manifest) {
+  const config = await readJson(manifest.configPath).catch(() => null);
+  const origin = rpcOrigin(manifest.rpcUrl);
+  const configured = [process.env.SOLANA_RPC_URL, config?.rpcUrl].find(
+    (rpcUrl) => rpcUrl && rpcOrigin(rpcUrl) === origin,
+  );
+  if (!configured && manifest.rpcUrlIsComplete === false) {
+    throw new Error(
+      `The bundle was prepared with a longer RPC address at ${origin}. Set SOLANA_RPC_URL to it and run capture again.`,
+    );
+  }
+  return configured ?? manifest.rpcUrl;
+}
+
 async function runCapture(options) {
   if (!options.bundle) {
     throw new Error("capture requires --bundle");
@@ -1548,8 +1566,9 @@ async function runCapture(options) {
   const manifest = await readJson(manifestPath);
   const scenarioPlan = await readJson(scenarioPlanPath);
   const preState = await readJson(preStatePath);
+  const rpcUrl = await captureRpcUrl(manifest);
   const postState = await captureSnapshots(
-    manifest.rpcUrl,
+    rpcUrl,
     manifest.commitment,
     scenarioPlan.snapshotTargets,
   );
@@ -1558,6 +1577,13 @@ async function runCapture(options) {
   let orderingCheck = null;
   let eventSummary = null;
 
+  // Bundles prepared by an older version hold the full address.
+  manifest.rpcUrl = rpcOrigin(rpcUrl);
+  manifest.rpcUrlIsComplete = isPlainRpcAddress(rpcUrl);
+  if (preState.rpcUrl !== manifest.rpcUrl) {
+    preState.rpcUrl = manifest.rpcUrl;
+    await writeJson(preStatePath, preState);
+  }
   manifest.capturedAt = new Date().toISOString();
   manifest.phasesCaptured = Array.from(new Set([...(manifest.phasesCaptured ?? []), "post"]));
 
@@ -1565,7 +1591,7 @@ async function runCapture(options) {
   await writeJson(path.join(bundleDir, "balance-delta.json"), balanceDelta);
   if (options.signature && options.signature.length > 0) {
     transactions = await captureTransactions(
-      manifest.rpcUrl,
+      rpcUrl,
       manifest.commitment,
       options.signature,
     );
@@ -1695,7 +1721,7 @@ async function main() {
 
     throw new Error(`Unknown command "${command}"`);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(withRpcOrigins(error instanceof Error ? error.message : error));
     usage(1);
   }
 }

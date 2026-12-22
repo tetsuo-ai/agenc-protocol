@@ -327,7 +327,7 @@ Each scenario run must capture:
 
 Suggested bundle files:
 
-- `manifest.json`
+- `manifest.json` (names the RPC endpoint by scheme and host, like every file of the bundle)
 - `scenario-plan.json`
 - `remaining-accounts.json`
 - `pre-state.json`

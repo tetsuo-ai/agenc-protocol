@@ -317,10 +317,10 @@ function productionRpcError(rpcUrl: string): string | null {
   return null;
 }
 
+/** Scheme and host only: a provider's key can also sit in the path. */
 function safeRpcLabel(rpcUrl: string): string {
   try {
-    const url = new URL(rpcUrl);
-    return `${url.origin}${url.pathname}`;
+    return new URL(rpcUrl).origin;
   } catch {
     return "invalid endpoint";
   }
@@ -1585,7 +1585,8 @@ export async function gatherPromoteInputAsync(
       surfaceRevision,
     });
   } catch (error) {
-    evidence.error = `RPC verification failed: ${(error as Error).message}`;
+    const message = (error as Error).message.replaceAll(rpcUrl, safeRpcLabel(rpcUrl));
+    evidence.error = `RPC verification failed: ${message}`;
   }
   return { ...input, chainEvidence: evidence };
 }

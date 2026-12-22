@@ -170,8 +170,12 @@ const SANDBOX_LOCAL_HOSTNAMES: ReadonlySet<string> = new Set([
 /** Throw {@link SandboxClusterError} unless `rpcUrl` looks devnet/local. */
 function assertDevnetLikeRpcUrl(rpcUrl: string): void {
   let hostname: string | null;
+  // Named by scheme and host: the rest of an endpoint can hold a provider's key.
+  let shown = "(not a web address)";
   try {
-    hostname = new URL(rpcUrl).hostname.toLowerCase();
+    const url = new URL(rpcUrl);
+    hostname = url.hostname.toLowerCase();
+    if (url.origin !== "null") shown = JSON.stringify(url.origin);
   } catch {
     hostname = null; // unparseable — fail closed below
   }
@@ -182,7 +186,7 @@ function assertDevnetLikeRpcUrl(rpcUrl: string): void {
     return;
   }
   throw new SandboxClusterError(
-    `createSandboxClient is DEVNET ONLY, but rpcUrl ${JSON.stringify(rpcUrl)} ` +
+    `createSandboxClient is DEVNET ONLY, but rpcUrl ${shown} ` +
       `does not look like a devnet endpoint (the hostname must contain ` +
       `"devnet" or be localhost/127.0.0.1/::1). Refusing before any key ` +
       `generation or airdrop so a throwaway sandbox key never signs on a ` +

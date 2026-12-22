@@ -365,3 +365,23 @@ test("read-only entrypoint rejects the old apply/keypair and submit verbs before
   assert.ok(!renderOperatorCard().includes("@latest"));
   assert.match(renderOperatorCard(), /Preparation is read-only/);
 });
+test("the operator card and a failed run name an RPC endpoint by scheme and host", () => {
+  const run = (...args) => {
+    try {
+      return execFileSync(process.execPath, ["scripts/explorer-metadata.mjs", ...args], { encoding: "utf8", stdio: "pipe", timeout: 20000 });
+    } catch (error) {
+      return `${error.stdout}${error.stderr}`;
+    }
+  };
+  const card = run("print", "--rpc", "https://user:INVENTED@rpc.example.org/v2/INVENTED?api-key=INVENTED");
+  assert.match(card, /Set RPC_URL to the address at https:\/\/rpc\.example\.org first/);
+  assert.equal(card.split('--rpc "$RPC_URL"').length, 3);
+  assert.ok(!card.includes("INVENTED"));
+  const plain = run("print", "--rpc", "http://127.0.0.1:8899");
+  assert.equal(plain.split("--rpc 'http://127.0.0.1:8899'").length, 3);
+  assert.ok(!plain.includes("RPC_URL"));
+  // The connection refuses this address and repeats it in its error.
+  const failed = run("status", "--rpc", "http://127.0.0.1:1/v2/INVENTED?api-key=INVENTED");
+  assert.ok(failed.length > 0);
+  assert.ok(!failed.includes("INVENTED"), failed);
+});

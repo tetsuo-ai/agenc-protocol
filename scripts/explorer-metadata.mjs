@@ -31,6 +31,7 @@ import {
   readProgramUpgradeAuthoritySnapshot,
   UPGRADEABLE_LOADER_ID,
 } from "./program-upgrade-authority-policy.mjs";
+import { isPlainRpcAddress, rpcOrigin, withRpcOrigins } from "./rpc-address.mjs";
 const require = createRequire(
   new URL("../tests-integration/package.json", import.meta.url),
 );
@@ -621,14 +622,20 @@ export function validateVerifierExport(
 const shell = (x) => `'${String(x).replaceAll("'", "'\\''")}'`;
 export function renderOperatorCard({ rpc = DEFAULT_RPC } = {}) {
   const cli = "node node_modules/@solana-program/program-metadata/bin/cli.cjs";
+  // An address with a path, a query or a login can hold a provider's key. The
+  // commands take such a one from a variable.
+  const shown = isPlainRpcAddress(rpc) ? shell(rpc) : '"$RPC_URL"';
   return [
     `Explorer metadata for ${PROGRAM_ID}; deployed revision 8 at ${RELEASE_COMMIT}.`,
     "Preparation is read-only. Operator approvals, buffer funding/handoff, Squads execution and OtterSec submission are separate runbook gates.",
     "npm ci && npm ci --prefix tests-integration",
     "node scripts/explorer-metadata.mjs preflight --artifact <REBUILT_REV8_SO>",
     "After explicit authorization, use a disposable funded operator (never export its secret):",
-    `${cli} create-buffer ${SECURITY_JSON_REL} --compression none --format json --rpc ${shell(rpc)} --keypair <OPERATOR_KEYPAIR>`,
-    `${cli} set-buffer-authority <BUFFER> --new-authority ${UPGRADE_AUTHORITY_VAULT} --rpc ${shell(rpc)} --keypair <OPERATOR_KEYPAIR>`,
+    ...(isPlainRpcAddress(rpc)
+      ? []
+      : [`Set RPC_URL to the address at ${rpcOrigin(rpc)} first. It is not printed here.`]),
+    `${cli} create-buffer ${SECURITY_JSON_REL} --compression none --format json --rpc ${shown} --keypair <OPERATOR_KEYPAIR>`,
+    `${cli} set-buffer-authority <BUFFER> --new-authority ${UPGRADE_AUTHORITY_VAULT} --rpc ${shown} --keypair <OPERATOR_KEYPAIR>`,
     "Read and compare the exact buffer, then export unsigned proposal inputs:",
     "node scripts/explorer-metadata.mjs export-security --artifact <REBUILT_REV8_SO> --buffer <BUFFER> --rent-return <OPERATOR_PUBLIC_KEY>",
     "node scripts/explorer-metadata.mjs export-verify-pda --artifact <REBUILT_REV8_SO> --verifier <PINNED_SOLANA_VERIFY_0.5.2>",
@@ -795,6 +802,7 @@ export async function main(argv = process.argv.slice(2)) {
 }
 if (process.argv[1] === fileURLToPath(import.meta.url))
   main().catch((error) => {
-    console.error(error.message);
+    // A failed verifier call repeats its command line, with the RPC address.
+    console.error(withRpcOrigins(error.message));
     process.exitCode = 1;
   });

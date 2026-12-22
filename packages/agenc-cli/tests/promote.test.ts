@@ -1226,6 +1226,18 @@ describe("gatherPromoteInputAsync", () => {
     expect(statusOf(runPromoteChecks(input), "chain:surface")).toBe("pass");
   });
 
+  it("names an injected RPC endpoint by scheme and host, in the checklist and in its errors", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "agenc-promote-endpoint-"));
+    writeFileSync(path.join(dir, "agenc.config.json"), JSON.stringify({ ...defaultConfig("endpoint", "worker"), network: "mainnet-beta" }));
+    const rpcUrl = "https://rpc.example/v2/INVENTEDKEY123/?token=INVENTEDTOKEN456";
+    const input = await gatherPromoteInputAsync(dir, { rpcUrl,
+      fetchImpl: (async () => { throw new TypeError(`request to ${rpcUrl} failed`); }) as typeof fetch });
+    const report = JSON.stringify(runPromoteChecks(input));
+    expect(report).toContain("https://rpc.example");
+    expect(report).toContain("request to https://rpc.example failed");
+    expect(report).not.toMatch(/INVENTED/u);
+  });
+
   it("derives the signer address and rejects mismatched 64-byte key material", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "agenc-promote-wallet-"));
     const wallet = path.join(dir, "wallet.json");

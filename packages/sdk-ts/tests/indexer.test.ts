@@ -444,6 +444,25 @@ describe("createIndexerClient().listActiveListings — decode parity", () => {
 // Read endpoints
 // ---------------------------------------------------------------------------
 
+describe("createIndexerClient errors", () => {
+  it("name the server by scheme and host, whatever its path holds", async () => {
+    const answers: Array<() => Response> = [
+      () => { throw new TypeError("fetch failed"); },
+      () => new Response("", { status: 502 }),
+      () => new Response("no json", { status: 200 }),
+      () => new Response("{}", { status: 200 }),
+      () => new Response(JSON.stringify({ success: true, page: 1, pageSize: 1, total: 0 }), { status: 200 }),
+    ];
+    for (const answer of answers) {
+      const indexer = createIndexerClient({ baseUrl: "https://IDX.example.com/v2/INVENTEDKEY123/", fetchImpl: (async () => answer()) as typeof fetch });
+      const error = (await indexer.listings().catch((e: unknown) => e)) as Error;
+      expect(error.name).toBe("IndexerError");
+      expect(error.message).toContain("indexer at https://idx.example.com ");
+      expect(error.message).not.toContain("INVENTED");
+    }
+  });
+});
+
 describe("createIndexerClient reads", () => {
   it("listings() passes filters + paging through and returns the page", async () => {
     const { item } = asIndexerItem(addrFromByte(0x31), listingFixtureArgs());
