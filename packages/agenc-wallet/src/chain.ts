@@ -12,7 +12,6 @@ import { balanceChanges, transactionAccounts } from "./work-simulation.js";
 import {
   AccountRole,
   address,
-  createDefaultRpcTransport,
   createSolanaRpcFromTransport,
   getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction, getTransactionDecoder,
   type Address,
@@ -55,7 +54,7 @@ import { finalityReader } from "./finality.js";
 import type { FinalityRow } from "./client/owner-guard.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
 import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
-import { batchStatuses, marketplaceTransport } from "./rpc-transport.js";
+import { batchStatuses, httpTransport, marketplaceTransport } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
 import { abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
@@ -490,7 +489,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
   const http = options.transport ?? (AGENC_RPC_HOSTS.has(host)
-    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : createDefaultRpcTransport({ url: options.rpcUrl }));
+    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : httpTransport(options.rpcUrl));
   const baseRpc = limitedTransport(http, limit, unsent);
   // Background checks must not set the wait or error for a signed send.
   const confirmations = batchStatuses(baseRpc);
