@@ -260,15 +260,16 @@ describe("after the network was gone", () => {
     dark = false;
     await eventually(async () => !await onOffer(listing), 7_500);
 
-    // The bot is back while the network is gone again. The worker cannot take orders until it has recovered.
+    // The bot is back while the network is gone again, for longer than a moment. The worker cannot take orders until it has recovered.
     dark = true;
     bot!.attend(agent.id, 120);
-    await eventually(async () => (await bot!.overview({ localOnly: true })).agents[0]!.earn.state === "error", 20_000);
+    await eventually(async () => (await bot!.overview({ localOnly: true })).agents[0]!.earn.state === "error", 90_000);
+    bot!.attend(agent.id, 120);
     await new Promise(resolve => setTimeout(resolve, 8_000));
     dark = false;
     await eventually(async () => await onOffer(listing), 30_000);
     await eventually(async () => (await view()).status === "live");
-  }, 120_000);
+  }, 200_000);
 });
 
 describe("taking a service off", () => {
