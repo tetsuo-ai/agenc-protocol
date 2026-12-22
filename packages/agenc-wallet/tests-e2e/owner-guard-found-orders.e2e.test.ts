@@ -391,3 +391,37 @@ describe("an order found after a restore is handled like any other", () => {
     await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
   }, 60_000);
 });
+
+it("finds the first order of a new wallet when its folder is from before that order", async () => {
+  const traffic = new Traffic();
+  const it = guarded = await GuardedWorld.start({ chain: asLocalnet, transport: traffic.transport, ...(programPath && { programPath }) });
+  const { agent, bot } = await it.setUp(), { world } = it;
+  // Money came in. The wallet has signed nothing and looked at nothing yet.
+  world.sandbox.fund(agent.address as Address, SOL);
+  const older = mkdtempSync(path.join(tmpdir(), "guard-first-"));
+  cpSync(world.dataDir, older, { recursive: true, filter: (file) => !/lock/.test(path.basename(file)) });
+  world.clock.now += 600_000;
+  world.sandbox.advanceClock(600);
+  const { approval } = await post(agent.id)(bot) as unknown as { approval: { id: string } };
+  const { job: placed } = await it.run("approvals.decide", { approvalId: approval.id, approve: true });
+  expect(placed.status).toBe("waiting");
+  world.clock.now += 300_000;
+  world.sandbox.advanceClock(300);
+  await it.restart({ dataDir: older });
+  expect(await jobs()).toEqual([]);
+  const [row] = await found();
+  expect(row).toMatchObject({ role: "buying", task: placed.task, status: "waiting", agentId: agent.id });
+  expect(it.log.filter((line) => /records are older than the chain/.test(line))).toHaveLength(1);
+}, 60_000);
+
+it("takes nothing for an order of its own that somebody else paid into a new wallet", async () => {
+  const it = guarded = await GuardedWorld.start({ chain: asLocalnet, ...(programPath && { programPath }) });
+  const { agent } = await it.setUp();
+  it.world.sandbox.fund(agent.address as Address, SOL);
+  for (let pass = 0; pass < 3; pass += 1) await later(5);
+  await it.restart();
+  await later(5);
+  expect(await jobs()).toEqual([]);
+  expect((await overview()).restoredOrders).toBeUndefined();
+  expect(it.log.filter((line) => /records are older than the chain/.test(line))).toEqual([]);
+}, 60_000);

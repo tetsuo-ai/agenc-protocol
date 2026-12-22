@@ -2575,6 +2575,8 @@ export class AgencWallet {
         refills: [],
         jobSpends: [],
         earn: { enabled: false, minPayCents: 0, jobsDone: 0, lastError: null, offer: null },
+        // Nothing was ever signed with this key, so whatever the chain has from it later belongs into these records.
+        ...(this.ownerGuard && { signed: { since: 0, last: [] } }),
       };
     });
     this.#dropBalances();
