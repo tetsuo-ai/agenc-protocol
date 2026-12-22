@@ -2789,6 +2789,8 @@ it.skipIf(!programPath).each([
       const request = { task, recipient: provider, units: "950001" };
       await expect(wallet.quoteCredit(request)).rejects.toThrow(/frozen/);
       await fund(provider, 1_000_000n);
+      // The wallet closes the paid job by itself and brings its deposits back to this same balance. That comes first.
+      await eventually(async () => (await wallet.listActivity()).some(a => a.kind === "tidied" && a.jobId === job.id && a.text.startsWith("Collected")));
       const before = await chain.getBalance(wallet.mainAddress);
       const returned = await chain.getBalance(book) + await chain.getBalance(vault);
       const quote = await wallet.quoteCredit(request);

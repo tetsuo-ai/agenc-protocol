@@ -12,7 +12,8 @@ afterEach(async () => {
 describe.each([["behind the owner's lock", true], ["in a wallet without the lock", false]] as const)("a delivery the marketplace paid by itself, %s", (_where, locked) => {
   it("names the transaction in the outcome of its purchase, and keeps it", async () => {
     let looks = 0, there = false;
-    world = await startWorld({ config: { ownerGuard: locked }, chain: chain => ({ ...chain, findSettlementSignature: async (task: Address) => { looks++; return there ? chain.findSettlementSignature!(task) : null; } }) });
+    const look = locked ? "findEndSignature" : "findSettlementSignature";
+    world = await startWorld({ config: { ownerGuard: locked }, chain: chain => ({ ...chain, [look]: async (task: Address) => { looks++; return there ? chain[look]!(task) : null; } }) });
     const { wallet, sandbox, clock } = world;
     const agent = await wallet.createAgent("Buyer");
     await wallet.setPolicy(agent.id, { askAboveCents: 1_000, refill: { enabled: false, topUpToCents: 0, perDayCents: 1_000 } });
@@ -56,7 +57,7 @@ describe.each([["behind the owner's lock", true], ["in a wallet without the lock
 it("opens a bot's finished job at once on a slow network, and tells the transaction as a change of the job", async () => {
   let looks = 0, answer = () => {};
   const slow = new Promise<void>(resolve => { answer = resolve; });
-  world = await startWorld({ config: { ownerGuard: true }, chain: chain => ({ ...chain, findSettlementSignature: async (task: Address) => { looks++; await slow; return chain.findSettlementSignature!(task); } }) });
+  world = await startWorld({ config: { ownerGuard: true }, chain: chain => ({ ...chain, findEndSignature: async (task: Address) => { looks++; await slow; return chain.findEndSignature!(task); } }) });
   const { wallet, sandbox, clock } = world;
   const agent = await wallet.createAgent("Buyer");
   await wallet.setPolicy(agent.id, { askAboveCents: 1_000, refill: { enabled: false, topUpToCents: 0, perDayCents: 1_000 } });

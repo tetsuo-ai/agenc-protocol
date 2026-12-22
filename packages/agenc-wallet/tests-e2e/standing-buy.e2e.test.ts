@@ -174,9 +174,9 @@ it("an order given up counts again when it lands after all, sent by this wallet 
 describe("a folder that comes back some minutes older, without a restore", () => {
   const search = async (wallet: AgencWallet) => (await wallet.overview()).restoredOrders;
   /** The wallet as it was, and how often it sent something. `lost`: what it did after that moment is missing in the folder. */
-  async function older(lost: (wallet: AgencWallet, id: string) => Promise<unknown>, { ownerGuard = true, limits = true } = {}) {
+  async function older(lost: (wallet: AgencWallet, id: string) => Promise<unknown>, { ownerGuard = true, limits = true, ...options }: { ownerGuard?: boolean; limits?: boolean } & Pick<NonNullable<Parameters<typeof start>[0]>, "chain"> = {}) {
     const sent = { sent: 0 };
-    const { world, wallet, id } = await start({ ...counts(sent), config: { ownerGuard } });
+    const { world, wallet, id } = await start({ ...options, ...counts(sent), config: { ownerGuard } });
     // From its first pass on it remembers what it signs.
     await wallet.tick();
     world.sandbox.advanceClock(300);
@@ -227,6 +227,26 @@ describe("a folder that comes back some minutes older, without a restore", () =>
     expect(JSON.parse(readFileSync(path.join(dir, "state.json"), "utf8")).agents[id].signed.since).toBe(since);
   }, 60_000);
 
+  it("notices it also when the network refused the first look and the owner approved something since", async () => {
+    let refused = false;
+    const { world, wallet, id, sent } = await older((before, id) => order(before, id, "post", "SOL"), { chain: base => Object.assign(Object.create(base) as typeof base, {
+      recentSignatures: (...args: Parameters<NonNullable<typeof base.recentSignatures>>) => refused ? Promise.reject(new Error("429 Too Many Requests")) : base.recentSignatures!(...args) }) });
+    refused = true;
+    await wallet.tick();
+    expect(await wallet.limits(id)).toMatchObject({ state: "on" });
+    // Until it is known nothing goes out under the limits. The owner's yes needs no limits.
+    await expect(order(wallet, id, "post", "SOL")).rejects.toMatchObject({ code: "NETWORK" });
+    expect(sent.sent).toBe(0);
+    world.sandbox.advanceClock(900);
+    const { approval } = await wallet.post({ agentId: id, request: "Write a long text about salt.", reward: { usdCents: 900 }, askOwner: true });
+    expect((await wallet.decideApproval(approval!.id, true)).status).toBe("waiting");
+    // The newest step on the chain is one the records know now. The one they lack is older.
+    refused = false;
+    await wallet.tick();
+    expect(await wallet.limits(id)).toMatchObject({ state: "off", note: expect.any(String) });
+    expect(await search(wallet)).toMatchObject({ state: "looking" });
+  }, 60_000);
+
   it("finds the order the folder does not know, and pays it only with the owner's yes", async () => {
     const { world, wallet, id } = await older((before, id) => order(before, id, "post", "SOL"));
     const known = (await wallet.listJobs({ role: "buying" }, true)).map(job => job.id);
@@ -240,8 +260,12 @@ describe("a folder that comes back some minutes older, without a restore", () =>
   }, 60_000);
 
   it("goes on when nothing of its own is missing: only the owner's money came in meanwhile", async () => {
-    const { world, wallet, id, dir } = await older((before, id) => before.fundAgent(id, { usdCents: 100 }));
+    let asked = 0;
+    const { world, wallet, id, dir } = await older((before, id) => before.fundAgent(id, { usdCents: 100 }), { chain: base => Object.assign(Object.create(base) as typeof base, {
+      accountChange: (...args: Parameters<NonNullable<typeof base.accountChange>>) => { asked += 1; return base.accountChange!(...args); } }) });
+    asked = 0;
     await wallet.tick();
+    expect(asked).toBeGreaterThan(0);
     expect(await wallet.limits(id)).toMatchObject({ state: "on" });
     expect(await search(wallet)).toBeUndefined();
     expect((await order(wallet, id, "post", "SOL")).approval).toBeNull();
@@ -249,9 +273,11 @@ describe("a folder that comes back some minutes older, without a restore", () =>
     const outside = await wallet.post({ agentId: id, request: "Write a long text about salt.", reward: { usdCents: 900 } });
     await wallet.decideApproval(outside.approval!.id, true);
     await wallet.close();
+    asked = 0;
     live = await world.reopen({ dataDir: dir });
     await live.tick();
     expect(await live.limits(id)).toMatchObject({ state: "on" });
+    expect(asked).toBe(0);
   }, 60_000);
 
   it("changes nothing without the owner's lock", async () => {

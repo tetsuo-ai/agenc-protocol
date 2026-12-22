@@ -759,6 +759,11 @@ export interface ApprovalView {
   spendLimitExceeded?: true;
   /** Why the agent's standing limits do not cover this, in one sentence. Only for an agent that has some. */
   outsideLimits?: string;
+  /**
+   * What the paying agent's own balance lacks for this one quote, counted anew at each read: price, costs, the network's
+   * minimum and what its live service keeps aside. Behind the owner's lock only. Empty: enough is there. Absent: not known.
+   */
+  missing?: { sol?: Money; usdc?: Money };
   contestOverBudget?: boolean;
   contestOverage?: string;
   contestCosts?: { entryDeposit: Money; entryRent: Money; firstWorkerRecord: Money; registrationRent: Money; registrationStake: Money };

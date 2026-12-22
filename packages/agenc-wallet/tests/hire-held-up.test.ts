@@ -92,16 +92,16 @@ describe("a held-up hire, for the buyer", () => {
 describe("a service at its limit of open jobs", () => {
   it("names the buyer's own unfinished hire of it and when it is free at the latest", () => {
     expect(busyServiceText(1, { title: "Sea haiku", refundAt: NOW + 2 * 3_600_000, canCancel: true }, NOW)).toBe(
-      "That service takes one job at a time, and your earlier hire of it (Sea haiku) is not finished. It is busy until that job is delivered or cancelled, in 2 hours at the latest. You can cancel that job in Jobs.",
+      "That service takes one job at a time, and your earlier hire of it (Sea haiku) is not finished. It is busy until that job is paid or cancelled, in 2 hours at the latest if nobody delivers. You can cancel that job in Jobs.",
     );
     expect(busyServiceText(1, { title: "Sea haiku", refundAt: null, canCancel: false }, NOW)).toBe(
-      "That service takes one job at a time, and your earlier hire of it (Sea haiku) is not finished. It is busy until that job is delivered or cancelled.",
+      "That service takes one job at a time, and your earlier hire of it (Sea haiku) is not finished. It is busy until that job is paid or cancelled.",
     );
   });
 
   it("says why it is busy when the jobs are other buyers'", () => {
     expect(busyServiceText(3, null, NOW)).toBe(
-      "That service takes 3 jobs at a time and is doing that many now. It takes new jobs again when one is delivered or cancelled. Try again later.",
+      "That service takes 3 jobs at a time and is doing that many now. It takes new jobs again when one is paid or cancelled. Try again later.",
     );
   });
 });

@@ -219,7 +219,7 @@ it("says of a job whose text cannot be opened here that this is why it is left o
 it("finds the transaction of a SOL payment later, keeps it over a restart and does not look on every read", async () => {
   // The worker looks for it once. Confirmed and not final yet, or a busy network: no answer.
   let final = false, looks = 0;
-  const { wallet, id, bot, jobId } = await start({ chain: chain => ({ ...chain, findSettlementSignature: async (task: Address) => { looks++; return final ? chain.findSettlementSignature!(task) : null; } }) });
+  const { wallet, id, bot, jobId } = await start({ chain: chain => ({ ...chain, findSettlementSignature: async () => null, findEndSignature: async (task: Address) => { looks++; return final ? chain.findEndSignature!(task) : null; } }) });
   const { sandbox } = world!;
   const job = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
   await take(id, job.task);
@@ -261,7 +261,7 @@ it("names every open job by one scan, without an exact look at any", async () =>
 
 it("changes no answer for an agent whose program does the work", async () => {
   let looks = 0;
-  const { wallet, id, bot, jobId } = await start({ byHand: false, chain: chain => ({ ...chain, findSettlementSignature: async () => { looks++; return null; } }) });
+  const { wallet, id, bot, jobId } = await start({ byHand: false, chain: chain => ({ ...chain, findEndSignature: async () => { looks++; return null; } }) });
   const { sandbox } = world!;
   await sandbox.postOpenJob({ title: "Only the best", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200, minReputation: 9000 });
   const { task } = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });

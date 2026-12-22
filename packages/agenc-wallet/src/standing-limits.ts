@@ -93,8 +93,11 @@ export interface StandingRecord {
   spentLamports: string;
 }
 
-/** The newest transactions an agent's wallet signed, each written down before it left, and since when (the chain's clock, ms). */
-export interface SignedSteps { since: number; last: string[] }
+/**
+ * The newest transactions an agent's wallet signed, each written down before it left, and since when (the chain's clock, ms).
+ * `others`: those of the newest on the chain that somebody else paid for.
+ */
+export interface SignedSteps { since: number; last: string[]; others?: string[] }
 
 declare module "./store.js" {
   interface AgentRecord {
@@ -455,18 +458,25 @@ export function rememberSigned(agent: { signed?: SignedSteps }, signature: strin
  * Whether this wallet paid for a transaction that its records do not know. Every one it signs is written down before it
  * leaves, so the records are older than the chain then: the computer's folder came back some minutes older, or a copy of
  * this wallet runs elsewhere. Payments of others are looked at once and prove nothing. `records` is read after the network
- * has answered: a step this wallet signed meanwhile is in its records, and can be in the answer as well.
+ * has answered: a step this wallet signed meanwhile is in its records, and can be in the answer as well. `others` is for the
+ * next look: who paid for a transaction never changes.
  */
-export async function missedStep(records: () => SignedSteps, address: Address, chain: Pick<Chain, "recentSignatures" | "accountChange">): Promise<boolean> {
-  if (!chain.recentSignatures || !chain.accountChange) return false;
-  for (const { signature, at } of await chain.recentSignatures(address, COMPARED)) {
+export async function missedStep(records: () => SignedSteps, address: Address, chain: Pick<Chain, "recentSignatures" | "accountChange">): Promise<{ missed: boolean; others: string[] }> {
+  const others: string[] = [];
+  if (!chain.recentSignatures || !chain.accountChange) return { missed: false, others };
+  const later = (cause?: unknown): never => {
+    throw new WalletError("NETWORK", "The wallet's records could not be compared with the network yet. Try again in a moment.", { cause });
+  };
+  for (const { signature, at } of await chain.recentSignatures(address, COMPARED).catch(later)) {
     const signed = records();
     if (signed.last.includes(signature) || (at !== null && at < signed.since + LANDING_MS)) continue;
-    const change = await chain.accountChange(address, signature);
-    if (change === null) throw new WalletError("NETWORK", "The wallet's records could not be compared with the network yet. Try again in a moment.");
-    if (BigInt(change.payerFee) > 0n) return true;
+    if (!signed.others?.includes(signature)) {
+      const change = await chain.accountChange(address, signature).catch(later) ?? later();
+      if (BigInt(change.payerFee) > 0n) return { missed: true, others };
+    }
+    others.push(signature);
   }
-  return false;
+  return { missed: false, others };
 }
 
 // ---------------------------------------------------------------- what became of a step

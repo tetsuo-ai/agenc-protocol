@@ -56,7 +56,7 @@ it("says the provider gave a hire back, when the price comes back, and why the s
   );
   await expect(wallet.hire({ agentId: buyer.id, listing, request: "Another haiku" })).rejects.toMatchObject({
     code: "NOT_AVAILABLE",
-    message: expect.stringMatching(/^That service takes one job at a time, and your earlier hire of it \(Sea haiku\) is not finished\. It is busy until that job is delivered or cancelled, .+ at the latest\. You can cancel that job in Jobs\.$/),
+    message: expect.stringMatching(/^That service takes one job at a time, and your earlier hire of it \(Sea haiku\) is not finished\. It is busy until that job is paid or cancelled, .+ at the latest if nobody delivers\. You can cancel that job in Jobs\.$/),
   });
 }, 120_000);
 
@@ -96,7 +96,7 @@ it("says when the price of a given-up hire comes back, and why the service is bu
   await expect(wallet.hire({ agentId: buyer.id, listing, request: "Another haiku" })).rejects.toMatchObject({
     code: "NOT_AVAILABLE",
     message: expect.stringMatching(
-      /^That service takes one job at a time, and your earlier hire of it \(Sea haiku\) is not finished\. It is busy until that job is delivered or cancelled, (in .+|any moment now) at the latest\.( You can cancel that job in Jobs\.)?$/,
+      /^That service takes one job at a time, and your earlier hire of it \(Sea haiku\) is not finished\. It is busy until that job is paid or cancelled, (in .+|any moment now) at the latest if nobody delivers\.( You can cancel that job in Jobs\.)?$/,
     ),
   });
 }, 120_000);

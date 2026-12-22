@@ -365,11 +365,11 @@ export const SETTLEMENT_HISTORY_LIMIT = 20;
 export interface SettlementHistoryRpc {
   getSignaturesForAddress(
     address: Address,
-    config: { limit: number; commitment: "confirmed"; before?: Signature },
+    config: { limit: number; commitment: "confirmed" | "finalized"; before?: Signature },
   ): { send(): Promise<readonly { signature?: unknown; err?: unknown }[]> };
   getTransaction(
     signature: string,
-    config: { commitment: "confirmed"; encoding: "jsonParsed"; maxSupportedTransactionVersion: 0 },
+    config: { commitment: "confirmed" | "finalized"; encoding: "jsonParsed"; maxSupportedTransactionVersion: 0 },
   ): { send(): Promise<unknown> };
 }
 

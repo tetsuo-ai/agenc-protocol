@@ -96,6 +96,7 @@ import { prepareOutbox, publishingOutbox } from "./outbox.js";
 import { sendDisputeTurnDown, sendFrozenRuling } from "./market.js";
 import { fixedPrice, type PriceSource } from "./pricing.js";
 import { settledDeliveryFromLogs } from "./delivery-history.js";
+import { endedTask } from "./job-end.js";
 import { hiredListingFromLogs, settlementFactsFromLogs, settlementDetailsOf, type Settlement } from "./settlement.js";
 import {
   buildJobSpec,
@@ -425,6 +426,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   const submissions = new Map<Address, ReviewedDelivery>();
   const reviewEntries = new Map<Address, ReviewAnchor[]>();
   const settlementSignatures = new Map<Address, string>();
+  const endSignatures = new Map<Address, string>();
   const settledLogs = new Map<Address, readonly string[]>();
   // The log of the transaction that hired each job, which names its service.
   const hireLogs = new Map<Address, readonly string[]>();
@@ -600,6 +602,8 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
             accounts: accounts as Address[],
             data: Uint8Array.from(instruction.data ?? []),
           };
+          const ended = endedTask(sent);
+          if (ended) endSignatures.set(ended, result.signature);
           const details = settlementDetailsOf(sent);
           if (!details) {
             const exit = settlementDetailsOf(sent, true);
@@ -749,6 +753,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     },
     findSettlementWorker: async (task) => settlements.get(task)?.worker ?? null,
     findSettlementSignature: async (task) => (frozenReceipts.get(task)?.signature ?? settlementSignatures.get(task)) ?? null,
+    findEndSignature: async (task) => endSignatures.get(task) ?? null,
     reviewHistory: async (_task, claim) => ({ entries: reviewEntries.get(claim) ?? [], complete: true }),
     settledChildRound: async (_task, claim) => submissions.get(claim),
     findSettledDelivery: async (task, creator) => {

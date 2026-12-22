@@ -26,14 +26,18 @@ export async function stopSelling(): Promise<void> { for (const one of running.s
 
 const STATE = Array.from(getSetServiceListingStateDiscriminatorBytes());
 
-export async function sellingWorld({ work = { kinds: ["service"] }, offer: input = service("Tea Lines"), asked = async () => {} }:
-  { work?: Partial<WorkLimits> | "none" | "off"; offer?: SellerOfferInput; /** Goes on while the host's program is asked. */ asked?: () => Promise<void> } = {}) {
+export async function sellingWorld({ work = { kinds: ["service"] }, offer: input = service("Tea Lines"), asked = async () => {}, before = async () => {} }:
+  { work?: Partial<WorkLimits> | "none" | "off"; offer?: SellerOfferInput; /** Goes on while the host's program is asked. */ asked?: () => Promise<void>;
+    /** Before the service is offered, and with it the bot registered. */ before?: (world: GuardedWorld) => Promise<void> } = {}) {
   /** How often a service was put on or taken off offer. */
   let changes = 0;
   /** What the host's program says before a job is taken: whether a bot waits (Desktop, bot/work/hand.ts). */
   let waits = true;
+  /** The computer is gone: nothing it still sends arrives. */
+  let gone = false;
   const world = await GuardedWorld.start({
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (gone) throw new Error("This computer is gone.");
       const receipt = await base.sendAndConfirm(tx, guard);
       const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
       if ("instructions" in message && message.instructions.some(ix => STATE.every((byte, i) => ix.data?.[i] === byte))) changes++;
@@ -55,6 +59,7 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
     const quote = await world.owner.call("earn.quote", { agentId: agent.id, offer: terms, ...(offerId && { offerId }) });
     await world.run("earn.offer", { agentId: agent.id, offer: terms, fundingQuoteId: quote.quoteId, ...(offerId && { offerId }) });
   };
+  await before(world);
   await offer(input);
   const view = async (name = input.name) => (await world.owner.call("overview", { fresh: true })).agents[0]!.earn.offers.find(row => row.name === name)!;
   const live = async (name = input.name) => {
@@ -81,5 +86,7 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
   /** Time passes for everybody. */
   const later = (seconds: number) => { clock.now += seconds * 1000; sandbox.advanceClock(seconds); };
   const claim = (task: string) => bot.call("work.quote", { agentId: agent.id, task, action: "claim" });
-  return { world, agent, bot, buyer, listing, limit, offer, view, live, onOffer, order, status, later, claim, changes: () => changes, waits: (now: boolean) => { waits = now; } };
+  return { world, agent, bot, buyer, listing, limit, offer, view, live, onOffer, order, status, later, claim, changes: () => changes, waits: (now: boolean) => { waits = now; },
+    /** Without a word to anybody, so its services stay as they are. */
+    vanish: async () => { gone = true; await world.stop(); gone = false; } };
 }

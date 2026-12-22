@@ -58,6 +58,10 @@ full is free again. A deposit that is lost stays counted.
 Outside the limits nothing is signed. `work.apply` answers `APPROVAL_REQUIRED`, a purchase answers with its quote, and
 `outsideLimits` says in one sentence why. The owner can still say yes to exactly that quote.
 
+With `owner.guard` in the start-up line, also without limits, a waiting quote has `missing`: what the agent's own balance lacks for
+it at this moment, counted anew at each read. Empty means that enough is there. It is absent when the network did not answer. The
+terms of a delivery have the same for each decision.
+
 When limits end or are switched off (`limits.off`), nothing new is taken, ordered or paid alone. What is under way is finished: a
 job in hand is delivered or given back without limits. New limits start all counts at zero. A backup does not carry them.
 
