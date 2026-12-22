@@ -18,7 +18,7 @@ import { checkTokenDebit, tokenInput, tokenRentReader } from "./token-reward.js"
 //
 // Every step reads the chain first and sends at most one transaction per job,
 // signed by the worker's own wallet. Nothing here runs or delivers work.
-import { address, unwrapOption, type Address } from "@solana/kit";
+import { AccountRole, address, unwrapOption, type Address } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgencError,
@@ -385,7 +385,12 @@ export async function cleanupClaimInstruction(
   const accounts = { ...tokenInput(ctx, unwrapOption(data.rewardMint)), authority: ctx.signer, task, worker: agent.agentPda, treasury,
     rentRecipient: ctx.signer.address, creator: data.creator,
     ...(data.constraintHash.every(byte => byte === 0) && { taskValidationConfig: AGENC_COORDINATION_PROGRAM_ADDRESS }) };
-  if (terminal) return facade.reclaimTerminalClaim(accounts);
+  if (terminal) {
+    const reclaim = await facade.reclaimTerminalClaim(accounts);
+    // The program's own address stands for the review settings a task does not have, and no transaction can write to it.
+    return { ...reclaim, accounts: reclaim.accounts.map(account =>
+      account.address === AGENC_COORDINATION_PROGRAM_ADDRESS ? { ...account, role: AccountRole.READONLY } : account) };
+  }
   const parent = unwrapOption(data.dependsOn);
   const [workerCompletionBond] = await findWorkerCompletionBondPda({ task, workerAuthority: ctx.signer.address });
   return facade.expireClaim({ ...accounts, workerCompletionBond, ...(parent && { dependencyParent: parent }) });

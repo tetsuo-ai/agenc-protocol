@@ -4,7 +4,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { address, type Address, type Instruction, type TransactionSigner } from "@solana/kit";
+import { AccountRole, address, type Address, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   DependencyType,
@@ -222,6 +222,8 @@ describe("releasing a given-up job's claim", () => {
     expect([...instruction!.data!.slice(0, 8)]).toEqual([...RECLAIM_TERMINAL_CLAIM_DISCRIMINATOR]);
     // Revision 9: the task's creator, who gets a stranded deposit after expiry.
     expect(instruction!.accounts?.[9]?.address).toBe(CREATOR);
+    // This task has no review settings. The program's own address stands in their place, and no transaction can write to it.
+    expect(instruction!.accounts?.[4]).toEqual({ address: AGENC_COORDINATION_PROGRAM_ADDRESS, role: AccountRole.READONLY });
     expect(loadState(w.stateDir).failedJobs[0]?.claimReleased).toBe(true);
     expect(w.events.find((event) => event.event === "claim.released")).toMatchObject({ how: "reclaimed", signature: "reclaim-sig" });
   });
