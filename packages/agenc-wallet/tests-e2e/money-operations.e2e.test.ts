@@ -1,7 +1,9 @@
-import { generateKeyPairSigner, getBase64EncodedWireTransaction, type Address } from "@solana/kit";
-import { getTaskDecoder, getTaskEncoder } from "@tetsuo-ai/marketplace-sdk";
+import { generateKeyPairSigner, getBase64EncodedWireTransaction, getProgramDerivedAddress, type Address } from "@solana/kit";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS, getTaskDecoder, getTaskEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
+import { ata, USDC } from "../src/token.js";
 import { confirmPayout, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
+import { enableUsdc, setUsdc } from "./usdc-seed.js";
 
 let w: World;
 afterEach(async () => { await w?.wallet.close(); });
@@ -36,6 +38,23 @@ it.each(["before send", "after send"])("persists exact transfer bytes and recove
   expect(new Set(wires).size).toBe(1);
   expect(await w.balance(target)).toBe(SOL);
   expect(original - await w.balance(w.wallet.mainAddress)).toBe(BigInt(q.maximumDebit.lamports));
+});
+
+it("sends SOL to a wallet, also one that is new or belongs to several people, and not to what a program owns", async () => {
+  w = await startWorld();
+  const { wallet, sandbox } = w, [known, fresh] = [(await generateKeyPairSigner()).address, (await generateKeyPairSigner()).address];
+  await enableUsdc(sandbox);
+  await setUsdc(sandbox, known, 1n);
+  sandbox.fund(known, SOL);
+  // A shared wallet has an address without a key. Its SOL lies in an account of the System program, as everybody's.
+  const [shared] = await getProgramDerivedAddress({ programAddress: AGENC_COORDINATION_PROGRAM_ADDRESS, seeds: ["shared"] });
+  sandbox.fund(shared, SOL);
+  for (const amount of [{ lamports: String(SOL) }, "all"] as const) {
+    const quote = (to: string) => wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to, amount });
+    for (const to of [USDC, await ata(known), AGENC_COORDINATION_PROGRAM_ADDRESS])
+      await expect(quote(to), to).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Enter the recipient's Solana wallet address." });
+    for (const to of [known, fresh, shared]) expect(await quote(to)).toMatchObject({ recipient: to, asset: "SOL" });
+  }
 });
 
 it("rechecks all, keeps separate intentional partial transfers, and quotes the exact final credit", async () => {

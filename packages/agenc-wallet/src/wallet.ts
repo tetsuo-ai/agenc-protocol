@@ -123,7 +123,7 @@ function rpcBusy(error: unknown, includeRefusals = false): (Error & { retryAt?: 
 }
 import { deliveryFileType, deliveryFileProblem, type DeliveryFile } from "./client/delivery-files.js";
 import { exactAmount, formatMoney } from "./client/format.js";
-import { MAIN_REWARD_SHORT, USDC, pendingCredit, readToken, requireUsdc, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcText, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
+import { MAIN_REWARD_SHORT, USDC, pendingCredit, readToken, requireUsdc, requireWallet, rentReader, tokenLedger, ledger, allowlist, ata, checkedBatch, mintTerms, tokenAccount, tokenInput, tokenRent, tokenEntry, paymentAccounts, usdcText, usdcTransferAccounts, usdcTransferInstructions } from "./token.js";
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
@@ -2947,10 +2947,12 @@ export class AgencWallet {
     // Only the two SOL rows are needed. Main sponsors a return from any agent.
     const snapshot = all ? await this.#readBalancesNow("payment", from, to,
       payer === "main" ? this.#walletIds().map(wallet => wallet.address) : [from]) : null;
-    const [floor, balance, recipientBalance, rate] = await Promise.all([
+    const [floor, balance, recipient, rate] = await Promise.all([
       this.#floor(), snapshot?.sol ?? this.#chain.getBalance(from),
-      snapshot ? snapshot.recipient?.lamports ?? 0n : this.#chain.getBalance(to), this.#displayRate(),
+      snapshot ? snapshot.recipient : this.#chain.readRawAccounts([to]).then(rows => checkedBatch(rows, 1)[0] ?? null), this.#displayRate(),
     ]);
+    if (request.kind === "withdraw") requireWallet(recipient);
+    const recipientBalance = recipient?.lamports ?? 0n;
     const inHand = payer === "main" ? 0n : await this.#jobInHandNeeds(payer.id);
     let reserve = (all ? (await this.#keepOnAll(payer)) - maxFee : floor) + inHand;
     let reserveReason = all && inHand > 0n ? "so the job in hand can still be handed in or given back." : undefined;
