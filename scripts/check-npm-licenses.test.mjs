@@ -41,7 +41,7 @@ test("every npm lock is covered by the exact license policy", async () => {
   const result = evaluateNpmLicensePolicy(await repositoryInput());
   assert.equal(result.lockfiles, 6);
   assert.ok(result.checked > 1_000);
-  assert.equal(result.excepted, 19);
+  assert.equal(result.excepted, 18);
 });
 
 test("unknown licenses fail closed", async () => {
@@ -74,7 +74,7 @@ test("expired, stale, and changed evidence exceptions fail closed", async () => 
   const stale = await repositoryInput();
   stale.policy = structuredClone(stale.policy);
   stale.policy.exceptionGroups[0].entries[0].version = "0.0.1";
-  assert.throws(() => evaluateNpmLicensePolicy(stale), /only@0.0.2.*unapproved/);
+  assert.throws(() => evaluateNpmLicensePolicy(stale), /spawndamnit@3.0.1.*unapproved/);
 
   const digest = await repositoryInput();
   digest.licenseDigests.set("node_modules/spawndamnit/LICENSE", "00".repeat(32));
@@ -164,7 +164,7 @@ test("actual npm policy CLI rejects an expired on-disk exception", async (t) => 
   });
   const valid = run();
   assert.equal(valid.status, 0, valid.stderr);
-  assert.match(valid.stdout, /19 exact, owned exceptions/);
+  assert.match(valid.stdout, /18 exact, owned exceptions/);
   const entry = policy.exceptionGroups[0].entries[0];
   const reviewedLock = input.lockfiles.get(entry.lockfile);
   for (const field of ["integrity", "resolved"]) {

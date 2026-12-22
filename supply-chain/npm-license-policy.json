@@ -35,19 +35,8 @@
       "tracking": "SUPPLY-ASSURANCE-001",
       "reviewedOn": "2026-12-04",
       "expiresOn": "2027-01-03",
-      "reason": "only and spawndamnit are root development dependencies. eyes and text-encoding-utf-8 occur in the separate integration and deployment lock. The pinned upstream license for only and the bundled licenses for spawndamnit and eyes confirm MIT. The text-encoding-utf-8 archive carries the Unlicense. See supply-chain/reviews/2026-12-04-npm-licenses.json.",
+      "reason": "spawndamnit is a root development dependency. eyes and text-encoding-utf-8 occur in the separate integration and deployment lock. The bundled licenses for spawndamnit and eyes confirm MIT. The text-encoding-utf-8 archive carries the Unlicense. See supply-chain/reviews/2026-12-04-npm-licenses.json.",
       "entries": [
-        {
-          "lockfile": "package-lock.json",
-          "path": "node_modules/only",
-          "package": "only",
-          "version": "0.0.2",
-          "observedLicense": null,
-          "approvedLicense": "MIT",
-          "evidence": "https://github.com/tj/node-only/blob/623bfe27bde8aaca73cf3783f3f4da3ea928f592/LICENSE",
-          "integrity": "sha512-Fvw+Jemq5fjjyWz6CpKx6w9s7xxqo3+JCyM0WXWeCSOboZ8ABkyvP8ID4CZuChA/wxSx+XSJmdOm8rGVyJ1hdQ==",
-          "resolved": "https://registry.npmjs.org/only/-/only-0.0.2.tgz"
-        },
         {
           "lockfile": "package-lock.json",
           "path": "node_modules/spawndamnit",
