@@ -265,6 +265,43 @@
           "resolved": "https://registry.npmjs.org/@img/sharp-win32-x64/-/sharp-win32-x64-0.35.5.tgz"
         }
       ]
+    },
+    {
+      "id": "typedoc-minimatch-blueoak",
+      "owners": [
+        "@7etsuo",
+        "@signerless"
+      ],
+      "tracking": "SUPPLY-ASSURANCE-001",
+      "reviewedOn": "2026-12-22",
+      "expiresOn": "2027-01-21",
+      "reason": "TypeDoc, a root development dependency, loads minimatch 11 and its matcher package. Both archives carry the Blue Oak Model License 1.0.0, a permissive license that asks for its text or a link to it with every copy. Nothing published from this repository contains them. See supply-chain/reviews/2026-12-22-npm-minimatch.json.",
+      "entries": [
+        {
+          "lockfile": "package-lock.json",
+          "path": "node_modules/@isaacs/nonrecursive-glob-match",
+          "package": "@isaacs/nonrecursive-glob-match",
+          "version": "1.1.0",
+          "observedLicense": "BlueOak-1.0.0",
+          "approvedLicense": "BlueOak-1.0.0",
+          "licenseFile": "node_modules/@isaacs/nonrecursive-glob-match/LICENSE.md",
+          "licenseSha256": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004",
+          "integrity": "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==",
+          "resolved": "https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.0.tgz"
+        },
+        {
+          "lockfile": "package-lock.json",
+          "path": "node_modules/minimatch",
+          "package": "minimatch",
+          "version": "11.0.10",
+          "observedLicense": "BlueOak-1.0.0",
+          "approvedLicense": "BlueOak-1.0.0",
+          "licenseFile": "node_modules/minimatch/LICENSE.md",
+          "licenseSha256": "2c7c5d22ed5a8ee968c64757710979afcd77438c48b4a265b94e615babd8a901",
+          "integrity": "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==",
+          "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz"
+        }
+      ]
     }
   ]
 }

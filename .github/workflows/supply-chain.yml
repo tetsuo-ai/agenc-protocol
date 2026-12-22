@@ -159,6 +159,7 @@ jobs:
           scripts/root-manifest-policy.test.mjs
           scripts/release-sbom.test.mjs
           scripts/supply-chain-workflow.test.mjs
+          scripts/typedoc-minimatch.test.mjs
 
       - name: Enforce exact npm license policy
         run: node scripts/check-npm-licenses.mjs

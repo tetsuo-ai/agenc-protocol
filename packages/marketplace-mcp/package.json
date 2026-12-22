@@ -35,7 +35,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "examples:check": "tsc --noEmit -p tsconfig.examples.json",
-    "docs:api": "typedoc"
+    "docs:api": "node --import ../../scripts/typedoc-minimatch.mjs ../../node_modules/typedoc/bin/typedoc"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

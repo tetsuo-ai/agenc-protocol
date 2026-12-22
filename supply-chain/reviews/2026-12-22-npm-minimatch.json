@@ -1,0 +1,51 @@
+{
+  "closes": [
+    "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+    "https://github.com/advisories/GHSA-c859-jr93-m5j4"
+  ],
+  "previousReviews": [
+    "supply-chain/reviews/2026-12-04-npm-minimatch.json",
+    "supply-chain/reviews/2026-12-04-npm-minimatch-escape.json"
+  ],
+  "reviewedOn": "2026-12-22",
+  "owners": [
+    "@7etsuo",
+    "@signerless"
+  ],
+  "tracking": "SUPPLY-ASSURANCE-001",
+  "finding": "The root lock no longer contains an affected minimatch. An override installs 11.0.10 for TypeDoc, the only package that loads it. Both reviews are removed from supply-chain/npm-advisory-reviews.json.",
+  "assessment": [
+    "TypeDoc 0.28.13 asks for minimatch ^9.0.5 and the newest release, 0.28.20, for ^10.2.5. Both call Minimatch#matchOne, which minimatch 11 does not have. scripts/typedoc-minimatch.mjs adds it on top of match(path, partial). The three docs:api scripts load that file before TypeDoc.",
+    "The docs:api output is the same with minimatch 9.0.9 and 11.0.10: 18 files for marketplace-mcp, 13 for marketplace-tools and 3,795 for sdk-ts. The sdk-ts run used --treatWarningsAsErrors false, because that build already stops on 94 warnings with either version.",
+    "The lock takes minimatch 11.0.10, its matcher package 1.1.0, brace-expansion 5.0.13 and balanced-match 4.0.4. All four are development packages and more than three weeks old. npm ci on 2026-12-22 reported 0 vulnerabilities for the root lock, after 3 with 9.0.9."
+  ],
+  "license": {
+    "assessment": "minimatch 11 and its matcher package carry the Blue Oak Model License 1.0.0. It permits use, change and distribution and asks for the license text or a link to it with every copy. Only the root development install contains them. No published package bundles them. The exception group typedoc-minimatch-blueoak covers these two exact archives.",
+    "packages": [
+      {
+        "package": "@isaacs/nonrecursive-glob-match",
+        "version": "1.1.0",
+        "integrity": "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==",
+        "license": "BlueOak-1.0.0",
+        "licenseMember": "package/LICENSE.md",
+        "licenseSha256": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004"
+      },
+      {
+        "package": "minimatch",
+        "version": "11.0.10",
+        "integrity": "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==",
+        "license": "BlueOak-1.0.0",
+        "licenseMember": "package/LICENSE.md",
+        "licenseSha256": "2c7c5d22ed5a8ee968c64757710979afcd77438c48b4a265b94e615babd8a901"
+      }
+    ]
+  },
+  "rootLockSha256": "01260756494f04d045371de992264d2400209a2e24a53f9b8732c5d673bbf955",
+  "npmVersion": "11.18.0",
+  "verificationCommands": [
+    "node --test scripts/typedoc-minimatch.test.mjs scripts/root-manifest-policy.test.mjs",
+    "node scripts/check-npm-licenses.mjs",
+    "node scripts/audit-all-npm-locks.mjs --output npm-audit-evidence.json"
+  ],
+  "removalCondition": "Remove the adapter, the override and this record's license group when a TypeDoc release asks for a patched minimatch itself."
+}

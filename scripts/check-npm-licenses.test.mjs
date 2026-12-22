@@ -41,7 +41,7 @@ test("every npm lock is covered by the exact license policy", async () => {
   const result = evaluateNpmLicensePolicy(await repositoryInput());
   assert.equal(result.lockfiles, 6);
   assert.ok(result.checked > 1_000);
-  assert.equal(result.excepted, 18);
+  assert.equal(result.excepted, 20);
 });
 
 test("unknown licenses fail closed", async () => {
@@ -164,7 +164,7 @@ test("actual npm policy CLI rejects an expired on-disk exception", async (t) => 
   });
   const valid = run();
   assert.equal(valid.status, 0, valid.stderr);
-  assert.match(valid.stdout, /18 exact, owned exceptions/);
+  assert.match(valid.stdout, /20 exact, owned exceptions/);
   const entry = policy.exceptionGroups[0].entries[0];
   const reviewedLock = input.lockfiles.get(entry.lockfile);
   for (const field of ["integrity", "resolved"]) {

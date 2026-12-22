@@ -31,7 +31,7 @@
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "docs:api": "typedoc"
+    "docs:api": "node --import ../../scripts/typedoc-minimatch.mjs ../../node_modules/typedoc/bin/typedoc"
   },
   "dependencies": {
     "@tetsuo-ai/marketplace-sdk": "^0.14.0"

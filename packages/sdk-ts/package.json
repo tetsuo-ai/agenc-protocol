@@ -58,7 +58,7 @@
     "pretest": "node --test scripts/sync-testing-so.test.mjs && node scripts/sync-testing-so.mjs",
     "test": "vitest run",
     "test:structural": "vitest run tests/",
-    "docs:api": "typedoc",
+    "docs:api": "node --import ../../scripts/typedoc-minimatch.mjs ../../node_modules/typedoc/bin/typedoc",
     "test:e2e": "vitest run tests-e2e",
     "testing:sync-so": "node scripts/sync-testing-so.mjs",
     "prepack": "npm run build && npm run testing:sync-so",
