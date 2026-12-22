@@ -671,6 +671,11 @@ export interface JobView {
   usdcPayout?: import("./money-operations.js").UsdcMovement[];
   receiptUrl: string | null;
   error: string | null;
+  /**
+   * A delivered job of a bot that works by hand: the network could not be asked about it now, or it says that the job went on and
+   * how is still being read. So this is what was known before, and asking again in a moment tells more.
+   */
+  behind?: true;
 }
 
 /** A submitted contest entry, retained after its marketplace records close. */

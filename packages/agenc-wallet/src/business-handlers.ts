@@ -43,7 +43,7 @@ export function businessHandlers(wallet: AgencWallet): Handlers {
     },
     "work.quoteManual": async (p, s) => {
       owner(s);
-      return wallet.quoteManualWork(p.agentId);
+      return wallet.quoteManualWork(p.agentId, p.task);
     },
     "work.startManual": async (p, s) => {
       owner(s);

@@ -67,6 +67,23 @@ async function handIn(id: string, task: string, hash: string) {
 }
 const journal = (id: string) => loadState(path.join(world!.dataDir, "earn", id));
 
+it("says with the figures for a worker whether the one job it is set up for can still be taken", async () => {
+  const { wallet, id } = await start(), { task } = await post(), other = await wallet.createAgent("Not set up");
+  const owner = await connectWallet({ socketPath: server!.socketPath, token: "owner".repeat(10) });
+  try {
+    const figures = (task?: string) => owner.call("work.quoteManual", { agentId: other.id, ...(task && { task }) });
+    // Nothing reads a job for a worker that is not set up yet.
+    await expect(wallet.quoteWork(other.id, task!, "claim")).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    expect(await figures()).not.toHaveProperty("closed");
+    expect(await figures(task!)).not.toHaveProperty("closed");
+    await take(id, task!);
+    expect(await figures(task!)).toMatchObject({ quoteId: expect.any(String), closed: { task, code: "occupied", retryable: true } });
+    const nowhere = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+    expect((await figures(nowhere)).closed).toMatchObject({ task: nowhere, code: "missing" });
+    await expect(figures("no address")).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  } finally { owner.close(); }
+});
+
 it("holds the job, starts nothing for it, and hands in a text with the files it asks for", async () => {
   const { wallet, id, bot, started, jobId } = await start();
   const job = await post({ requiredFiles: ["open.csv", "notes.md"], allowTextOnly: true });

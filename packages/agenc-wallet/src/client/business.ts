@@ -113,9 +113,10 @@ export interface BusinessMethods {
     params: { agentId: string; task: string; text: string; claimId?: string; files?: { name: string; base64: string }[] };
     result: { hash: string };
   };
+  /** `task`: the one job the worker is set up for. `closed` says why nobody can take that one now. Without it the job is open, or that could not be read. */
   "work.quoteManual": {
-    params: { agentId: string };
-    result: import("./types.js").EarnFundingQuote;
+    params: { agentId: string; task?: string };
+    result: import("./types.js").EarnFundingQuote & { closed?: { task: string; code: string; message: string; retryable: boolean } };
   };
   "work.startManual": {
     params: { agentId: string; fundingQuoteId: string };

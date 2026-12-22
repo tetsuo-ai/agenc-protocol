@@ -55,6 +55,7 @@ import { readProtocolConfig } from "./market.js";
 import { reviewBlockhash } from "./review-blockhash.js";
 import { finalityReader } from "./finality.js";
 import type { FinalityRow } from "./client/owner-guard.js";
+import { remembering } from "./read-transactions.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
 import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
 import { batchStatuses, httpTransport, marketplaceTransport } from "./rpc-transport.js";
@@ -857,7 +858,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     gpa: rpc,
     contestHistory: (task, since, checkpoint) => network(() => readContestHistory(rpc, task, since, checkpoint)),
     escrowReceipt: (task, creator) => lookOn("escrow", task, look => readEscrowReceipt(rpc, task, creator, look), false),
-    findSettlementSignature: (task, worker) => findVerifiedSettlementSignature(rpc, task, undefined, worker, () => endedBy(task)),
+    findSettlementSignature: (task, worker) => findVerifiedSettlementSignature(remembering(rpc), task, undefined, worker, () => endedBy(task)),
     findEndSignature: (task) => lookOn("end", task, look => readEndSignature(rpc, task, undefined, look), false),
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),

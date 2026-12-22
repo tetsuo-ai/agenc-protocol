@@ -3,6 +3,7 @@
 import type { GetSignatureStatusesApi, GetTransactionApi, Rpc, Signature } from "@solana/kit";
 import type { FinalityRow } from "./client/owner-guard.js";
 import { WalletError } from "./errors.js";
+import { finalTransaction, type TransactionRpc } from "./read-transactions.js";
 
 const MOST_SIGNATURES = 64;
 const MOST_KEPT = 1_000;
@@ -14,6 +15,10 @@ export function finalityRequest(signatures: unknown): string[] {
   return signatures as string[];
 }
 
+/** What a transaction of the final state says. */
+const rowOf = (signature: string, tx: { slot: unknown; blockTime?: unknown; meta?: { err?: unknown } | null; transaction?: { signatures?: readonly unknown[] } }): FinalityRow =>
+  tx.meta?.err !== null ? { signature, state: "failed" } : { signature, state: "finalized", slot: Number(tx.slot), at: tx.blockTime == null ? null : Number(tx.blockTime) * 1000 };
+
 /** Reads finality from `rpc`. A final answer never changes, so it is asked for once. */
 export function finalityReader(rpc: Rpc<GetSignatureStatusesApi & GetTransactionApi>) {
   const kept = new Map<string, FinalityRow>();
@@ -23,8 +28,14 @@ export function finalityReader(rpc: Rpc<GetSignatureStatusesApi & GetTransaction
     return answer;
   };
   return async (signatures: readonly string[]): Promise<FinalityRow[]> => {
-    const open = [...new Set(signatures)].filter(signature => !kept.has(signature));
+    const wanted = [...new Set(signatures)].filter(signature => !kept.has(signature));
     const seen = new Map<string, FinalityRow>();
+    // Whoever looked for the end of a job may have read this very transaction from the final state already.
+    await Promise.all(wanted.map(async signature => {
+      const tx = await finalTransaction(rpc as unknown as TransactionRpc, signature) as Parameters<typeof rowOf>[1] | null;
+      if (tx?.meta && tx.transaction?.signatures?.[0] === signature) keep(rowOf(signature, tx));
+    }));
+    const open = wanted.filter(signature => !kept.has(signature));
     if (open.length > 0) {
       const { value } = await rpc.getSignatureStatuses(open as Signature[], { searchTransactionHistory: true }).send();
       if (value.length !== open.length) throw new WalletError("NETWORK", "The network's answer about these payments is incomplete. Try again.");
@@ -35,8 +46,7 @@ export function finalityReader(rpc: Rpc<GetSignatureStatusesApi & GetTransaction
         const tx = status.confirmationStatus !== "finalized" ? null : await rpc.getTransaction(signature as Signature,
           { commitment: "finalized", encoding: "json", maxSupportedTransactionVersion: 0 }).send();
         if (!tx?.meta) { seen.set(signature, { signature, state: "pending" }); return; }
-        seen.set(signature, keep(tx.meta.err !== null ? { signature, state: "failed" }
-          : { signature, state: "finalized", slot: Number(tx.slot), at: tx.blockTime == null ? null : Number(tx.blockTime) * 1000 }));
+        seen.set(signature, keep(rowOf(signature, tx)));
       }));
     }
     return signatures.map(signature => seen.get(signature) ?? kept.get(signature)!);

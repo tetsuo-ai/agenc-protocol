@@ -3,6 +3,7 @@ import type { Chain } from "./chain.js";
 import type { JobRecord, StateStore, WalletState } from "./store.js";
 import { instructionKind, sentKind } from "./sent-records.js";
 
+import { readTransaction, type TransactionRpc } from "./read-transactions.js";
 import { sentInstruction } from "./settlement.js";
 import { accountReceipts, usdcReceipts } from "./usdc-receipts.js";
 import { ASSOCIATED, ata, SPL, USDC } from "./token.js";
@@ -39,8 +40,10 @@ export function jobReceipts(store: StateStore, job: JobRecord, account: string):
   return [...rows.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 }
 
+const parsed = (rpc: Rpc<GetTransactionApi>, signature: Signature) =>
+  rpc.getTransaction(signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }).send();
 function transaction(rpc: Rpc<GetTransactionApi>, signature: Signature) {
-  return rpc.getTransaction(signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }).send();
+  return readTransaction(rpc as unknown as TransactionRpc, signature, "confirmed") as ReturnType<typeof parsed>;
 }
 // One cache per history pass. A transfer may be listed by two wallets and two ATAs.
 export type HistoryReads = Map<string, {

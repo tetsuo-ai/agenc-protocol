@@ -1005,6 +1005,13 @@ export interface JobOnChain {
   closed: boolean;
 }
 
+/** A delivered job by its account: it still waits for its buyer or for the end of its turn-down, or it went on. Null when the account does not say. */
+export async function deliveredStands(read: AccountSnapshotReader, task: Address): Promise<"waits" | "went on" | null> {
+  const seen = await facade.readTask(read, task);
+  if (seen.kind === "missing") return null;
+  return seen.kind === "task" && (seen.task.status === TaskStatus.PendingValidation || seen.task.status === TaskStatus.RejectFrozen) ? "waits" : "went on";
+}
+
 /** Undefined means the task could not be read, so keep any known turn-down. */
 export async function inspectTurnDown(
   chain: Chain, task: Address, provider: Address, read?: AccountSnapshotReader, clock?: () => Promise<number>,

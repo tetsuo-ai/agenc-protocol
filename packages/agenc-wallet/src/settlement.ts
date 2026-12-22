@@ -19,6 +19,7 @@ import {
 import { USDC_MINT } from "./client/format.js";
 import type { UsdcMovement } from "./client/money-operations.js";
 import { WalletError } from "./errors.js";
+import { newestRows, readTransaction } from "./read-transactions.js";
 
 /** One instruction of a transaction, as far as this file needs it. */
 export interface SentInstruction {
@@ -412,7 +413,9 @@ export async function lookThrough<T>(
   let reads = 0;
   let ended: number | null | undefined;
   for (let page = 0; page < HISTORY_PAGES; page += 1) {
-    const rows = await rpc.getSignaturesForAddress(task, { limit: HISTORY_ROWS, commitment, ...(look.before && { before: look.before }) }).send();
+    const { before } = look;
+    const list = () => rpc.getSignaturesForAddress(task, { limit: HISTORY_ROWS, commitment, ...(before && { before }) }).send();
+    const { rows, keep } = before ? { rows: await list(), keep() {} } : await newestRows(rpc, task, commitment, list);
     if (ended === undefined && rows.length > most) ended = await look.endedBy?.() ?? null;
     for (const { signature, err, blockTime } of rows) {
       if (typeof signature !== "string") continue;
@@ -420,10 +423,9 @@ export async function lookThrough<T>(
       if (err === null && !later && signature !== look.known) {
         if (reads === most) return null;
         reads += 1;
-        const found = await read(await rpc.getTransaction(signature, {
-          commitment, encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
-        }).send(), signature);
+        const found = await read(await readTransaction(rpc, signature, commitment), signature);
         if (found !== null) {
+          keep();
           delete look.before;
           return found;
         }

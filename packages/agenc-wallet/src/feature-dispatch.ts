@@ -84,7 +84,7 @@ export function featureRoutes(
       return featureCall(wallet, "writeWork", agent(s, p.agentId), p.task, p.text, s.role !== "owner", p.claimId, p.files);
     },
     "work.quoteManual": (p) =>
-      featureCall(wallet, "quoteManualWork", p.agentId),
+      featureCall(wallet, "quoteManualWork", p.agentId, p.task),
     "work.startManual": (p) =>
       featureCall(wallet, "startManualWork", p.agentId, p.fundingQuoteId),
     "business.status": () => featureCall(wallet, "businessStatus"),
