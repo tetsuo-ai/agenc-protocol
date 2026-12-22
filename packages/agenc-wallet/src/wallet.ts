@@ -1202,7 +1202,7 @@ export class AgencWallet {
   readonly #comparing = new Map<string, ComparedSoFar>();
   /** When a payment without a known transaction was looked for last, by job. */
   readonly #paymentLooks = new Map<string, number>();
-  readonly #deliveredLooks = new Map<string, number>();
+  readonly #deliveredLooks = new Map<string, { at: number; round: number; hash?: string }>();
   #workQuoteCheck: Promise<void> | null = null;
   /**
    * A chosen step whose signed attempt did not go through, by agent and job (0.1.23): the next quote for the same
@@ -8078,9 +8078,12 @@ export class AgencWallet {
    * changes, is it turned down. True when it was read.
    */
   async #lookAtDelivered(job: JobRecord): Promise<boolean> {
-    if (job.chainStatus !== "pending_validation" || !job.task || !this.#earn.executorFor(job.agentId)?.byHand ||
-        Math.abs(this.#now() - (this.#deliveredLooks.get(job.id) ?? 0)) < PAYMENT_LOOK_MS) return false;
-    this.#deliveredLooks.set(job.id, this.#now());
+    if (job.chainStatus !== "pending_validation" || !job.task || !this.#earn.executorFor(job.agentId)?.byHand) return false;
+    // The check that found a revision request was for the previous delivery.
+    const last = this.#deliveredLooks.get(job.id), at = this.#now(), round = job.workClaim?.round ?? 0;
+    const hash = job.deliveryPointer?.hash;
+    if (last && last.round === round && last.hash === hash && Math.abs(at - last.at) < PAYMENT_LOOK_MS) return false;
+    this.#deliveredLooks.set(job.id, { at, round, ...(hash && { hash }) });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<false>(resolve => { timer = setTimeout(resolve, DELIVERED_WAIT_MS, false); });
     const looks = [this.#earn.checkDeliveredNow(job.agentId, job.task), this.#watchFrozenWork(job.task as Address).then(() => true)];
