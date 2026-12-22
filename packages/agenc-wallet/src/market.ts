@@ -480,14 +480,16 @@ async function jobDeposits(
   // The marketplace keeps one record per paying wallet of how often it posts:
   // made, and kept, on that wallet's first job of either kind.
   const [rateLimit] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: payer });
+  let firstRecordRent = 0n;
   if ((await chain.readAccountInfo(rateLimit)) === null) {
     const once = await rent(getAuthorityRateLimitSize());
     total += once;
     kept += once;
+    firstRecordRent = once;
   }
   const cancellationRent = await creatorRecordCost(chain, payer, rent);
   const networkFees = jobNetworkFees(chain.transferFeeLamports);
-  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent };
+  return { total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, ...(firstRecordRent > 0n && { firstRecordRent }) };
 }
 
 /**
@@ -1270,7 +1272,7 @@ export async function sendDisputeTurnDown(
   providerAgent: Address,
   words: AmountWords = SOL_AMOUNT_WORDS,
   evidence?: { hash: Uint8Array; uri: string },
-): Promise<{ signature: string; bondLamports: bigint }> {
+): Promise<{ signature: string; bondLamports: bigint; depositLamports: bigint }> {
   await chain.assertSigningRevision?.();
   const account = await readTask(chain, task);
   if (account === null) throw new WalletError("NOT_FOUND", "That job no longer exists.");
@@ -1314,7 +1316,7 @@ export async function sendDisputeTurnDown(
       evidenceUri: evidence?.uri ?? "",
     }),
   ], { maxRetries: 0 });
-  return { signature: result.signature, bondLamports: turnDown.bondLamports };
+  return { signature: result.signature, bondLamports: turnDown.bondLamports, depositLamports: bondRent };
 }
 
 /**
@@ -1644,6 +1646,7 @@ export async function sendCreateListing(
   chain: Chain,
   provider: KeyPairSigner,
   offer: ListingOffer,
+  assertAuthorized?: () => void,
 ): Promise<string> {
   const result = await chain.clientFor(provider).createServiceListing({
     providerAgent: offer.providerAgent,
@@ -1661,7 +1664,7 @@ export async function sendCreateListing(
     maxOpenJobs: offer.terms.maxOpenJobs,
     operator: offer.terms.operator ? address(offer.terms.operator) : null,
     operatorFeeBps: offer.terms.operatorFeeBps,
-  });
+  },assertAuthorized ? {assertAuthorized} : undefined);
   return result.signature;
 }
 
@@ -1677,6 +1680,7 @@ export async function sendUpdateListing(
     spec: { hash: Uint8Array; uri: string } | null;
     deliverySecs?: number | undefined;
   },
+  assertAuthorized?: () => void,
 ): Promise<string> {
   return withListingOperation({ kind: "update", listings: [input.listing], lamports: "0" }, async () => {
     const result = await chain.clientFor(provider).send([
@@ -1695,7 +1699,7 @@ export async function sendUpdateListing(
         operator: input.terms.operator ? address(input.terms.operator) : SYSTEM_PROGRAM_ADDRESS,
         operatorFeeBps: input.terms.operatorFeeBps,
       }),
-    ]);
+    ],assertAuthorized ? {assertAuthorized} : undefined);
     return result.signature;
   });
 }
@@ -1708,8 +1712,9 @@ export async function sendListingState(
   chain: Chain,
   provider: KeyPairSigner,
   input: { listing: Address; providerAgent: Address; state: "Active" | "Paused" | "Retired" },
+  assertAuthorized?: () => void,
 ): Promise<string> {
-  const sent = await sendListingStates(chain, provider, input.providerAgent, [input.listing], input.state);
+  const sent = await sendListingStates(chain, provider, input.providerAgent, [input.listing], input.state,assertAuthorized);
   return sent.get(input.listing)!;
 }
 
@@ -1731,6 +1736,7 @@ export async function sendListingStates(
   providerAgent: Address,
   listings: readonly Address[],
   state: "Active" | "Paused" | "Retired",
+  assertAuthorized?: () => void,
 ): Promise<Map<Address, string>> {
   const sent = new Map<Address, string>();
   for (let start = 0; start < listings.length; start += LISTINGS_PER_TRANSACTION) {
@@ -1739,7 +1745,7 @@ export async function sendListingStates(
       batch.map((listing) => facade.setServiceListingState({ listing, authority: provider, providerAgent, state })),
     );
     const signature = await withListingOperation({ kind: "state", state, listings: batch, lamports: "0" },
-      async () => (await chain.clientFor(provider).send(instructions)).signature);
+      async () => (await chain.clientFor(provider).send(instructions,assertAuthorized ? {assertAuthorized} : undefined)).signature);
     for (const listing of batch) sent.set(listing, signature);
   }
   return sent;

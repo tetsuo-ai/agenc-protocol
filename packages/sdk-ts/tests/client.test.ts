@@ -126,6 +126,43 @@ describe("stabilizeTransactionSigner public identity contract", () => {
   });
 });
 
+it.each([1, 2])("checks admission at signing and transmission boundary %i", async boundary => {
+  const transport = fakeTransport();
+  const signer = await generateKeyPairSigner();
+  const client = createMarketplaceClient({ transport, signer });
+  let checks = 0;
+  await expect(client.send([DUMMY_IX], { assertAuthorized() {
+    if (++checks === boundary) throw new Error("The selected room changed.");
+  } })).rejects.toMatchObject({ signature: boundary === 1 ? null : expect.any(String) });
+  expect(transport.sendCalls()).toBe(0);
+});
+
+it("rechecks admission at the actual payer after an asynchronous modifying signer", async () => {
+  const payer = await generateKeyPairSigner();
+  const other = await generateKeyPairSigner();
+  let ready = true, payerCalls = 0;
+  const coSigner = {
+    address: other.address,
+    modifyAndSignTransactions: async (txs: Parameters<KeyPairSigner["signTransactions"]>[0]) => {
+      const signatures = await other.signTransactions(txs);
+      ready = false;
+      return txs.map((tx, i) => ({ ...tx, signatures: { ...tx.signatures, ...signatures[i] } }));
+    },
+  };
+  const guardedPayer = { address: payer.address, signTransactions: (...args: Parameters<KeyPairSigner["signTransactions"]>) => {
+    payerCalls++;
+    return payer.signTransactions(...args);
+  } };
+  const transport = fakeTransport();
+  const client = createMarketplaceClient({ signer: guardedPayer, transport });
+  const instruction = { ...DUMMY_IX, accounts: [{ role: AccountRole.READONLY_SIGNER, address: coSigner.address, signer: coSigner }] };
+  await expect(client.send([instruction], { assertAuthorized: () => {
+    if (!ready) throw new Error("Room changed.");
+  } })).rejects.toThrow();
+  expect(payerCalls).toBe(0);
+  expect(transport.sendCalls()).toBe(0);
+});
+
 /** Deterministic, valid base58 blockhash from a filled 32-byte seed. */
 function blockhashFromSeed(seed: number): Blockhash {
   return getBase58Decoder().decode(new Uint8Array(32).fill(seed)) as Blockhash;
@@ -2263,4 +2300,16 @@ describe("withReferrerDefault (P6.2 demand-side referral default)", () => {
     expect(client.defaultReferrer).toEqual({ address: REF, feeBps: 500 });
     expect(Object.isFrozen(client.defaultReferrer)).toBe(true);
   });
+});
+
+it("records the exact wire and lifetime before a queued dispatch can fail", async () => {
+  const transport = fakeTransport();
+  const client = createMarketplaceClient({ transport, signer: await generateKeyPairSigner() });
+  let saved: SignedTransaction | undefined;
+  await expect(client.send([DUMMY_IX], { onSigned(tx) { saved = tx; },
+    assertAuthorized(phase) { if (phase === "send") throw new Error("Stopped in queue"); },
+  })).rejects.toMatchObject({signature: expect.any(String)});
+  expect(saved?.lifetimeConstraint.blockhash).toBeTruthy();
+  expect(saved && getSignatureFromTransaction(saved)).toBeTruthy();
+  expect(transport.sendCalls()).toBe(0);
 });

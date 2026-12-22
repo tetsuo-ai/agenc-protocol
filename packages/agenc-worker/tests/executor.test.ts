@@ -3,7 +3,7 @@
 // interpretation (spawn shell:false). The stub executor is `node -e` printing
 // its own process.argv back as JSON, so the test observes precisely what the
 // OS handed the child.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -346,7 +346,7 @@ describe("runExecutor", () => {
     }
   });
 
-  it("kills a stopped program that does not end within the grace", async () => {
+  it.each([false, true])("kills a stopped program within its allowed time (deadline=%s)", async deadline => {
     const folder = mkdtempSync(path.join(tmpdir(), "agenc-executor-stubborn-"));
     const pidFile = path.join(folder, "pid");
     const controller = new AbortController();
@@ -363,13 +363,10 @@ describe("runExecutor", () => {
       }
       pid = Number(readFileSync(pidFile, "utf8"));
       const stoppedAt = Date.now();
-      controller.abort();
-      const outcome = await running.then(
-        () => "finished",
-        (error: unknown) => error,
-      );
-      expect((outcome as ExecutorError).detail.reason).toBe("aborted");
-      expect(Date.now() - stoppedAt).toBeLessThan(ABORT_GRACE_MS + 1_500);
+      controller.abort(deadline ? new DOMException("The claim expired.", "TimeoutError") : undefined);
+      const outcome = await running.catch((error: unknown) => error);
+      expect((outcome as ExecutorError).detail.reason).toBe(deadline ? "timeout" : "aborted");
+      expect(Date.now() - stoppedAt).toBeLessThan(deadline ? ABORT_GRACE_MS : ABORT_GRACE_MS + 1_500);
       expect(alive(pid)).toBe(false);
     } finally {
       if (pid > 0 && alive(pid)) process.kill(-pid, "SIGKILL");
@@ -394,4 +391,16 @@ describe("runExecutor", () => {
       }),
     ).rejects.toMatchObject({ detail: { reason: "timeout" } });
   });
+});
+
+it.skipIf(process.platform==="win32")("gives only the isolated job program a wallet-owned pipe",async()=>{
+  const dir=mkdtempSync(path.join(tmpdir(),"room-pipe-"));
+  const file=path.join(dir,"fixture.mjs");
+  try {
+    writeFileSync(file,'import {fstatSync} from "node:fs"; console.log(fstatSync(3).isSocket() && process.env.AGENC_JOB_WALLET_PID===String(process.ppid));');
+    const run=await runExecutor({argv:[process.execPath,file,"job","{prompt}"],prompt:"practice",timeoutMs:5000});
+    expect(run.stdout.toString().trim()).toBe("true");
+    const ready=await runExecutor({argv:[process.execPath,file,"self-test","admit","own","public"],timeoutMs:5000});
+    expect(ready.stdout.toString().trim()).toBe("true");
+  } finally {rmSync(dir,{recursive:true,force:true});}
 });

@@ -46,6 +46,7 @@ export async function waitForRoomAnswer(stateDir: string, task: Address, host: R
 }
 
 export interface RoomWork {
+  verifySavedOutput?(task:Address,claim:Address,hash:string):Promise<boolean>;
   questions?(binding: VerifiedRoomWork): Promise<RoomQuestionHost | undefined>;
   /** Refuse incompatible inputs, image, disclosure or output terms before claim. */
   admit(binding: VerifiedRoomWork): Promise<void>;
@@ -53,7 +54,7 @@ export interface RoomWork {
    * A parked turn reattaches only to the run that already owns its budget. */
   open(binding: VerifiedRoomWork): Promise<
     { state: "ordinary" } | { state: "waiting" } |
-    { state: "resume"; resume(): Promise<RoomTurnResult> } |
+    { state: "resume"; resume(deadlineMs?: number, signal?: AbortSignal, claimRound?: string): Promise<RoomTurnResult> } |
     { state: "ready"; execute(input: Parameters<Execute>[0]): Promise<RoomTurnResult> }
   >;
 }
