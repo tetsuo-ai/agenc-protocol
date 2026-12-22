@@ -756,6 +756,8 @@ export interface JobTerms {
 }
 
 export interface ApprovalView {
+  /** The agent's own limits cover this hire. It waits only because the agent named no price for it. */
+  unpriced?: true;
   spendLimitExceeded?: true;
   /** Why the agent's standing limits do not cover this, in one sentence. Only for an agent that has some. */
   outsideLimits?: string;

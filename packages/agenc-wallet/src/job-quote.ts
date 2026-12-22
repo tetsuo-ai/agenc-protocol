@@ -112,6 +112,7 @@ export function buildJobQuote(record: JobRecord, input: {
   const approval: ApprovalRecord = {
     id: approvalId,
     ...(job.mint && {mint: job.mint}),
+    ...(job.unpriced && { unpriced: true }),
     jobId: job.id,
     agentId: job.agentId,
     kind: job.kind ?? "hire",

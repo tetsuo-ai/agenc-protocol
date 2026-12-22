@@ -3419,7 +3419,8 @@ export class AgencWallet {
     const agentPays = covered || this.ownerGuard !== undefined;
     // Paid without a question only at a price the order names. Without one the person sees what the service costs now.
     const named = ceiling !== undefined || params.expectedPriceLamports !== undefined || params.seen !== undefined;
-    const autonomous = named && !briefReview(params) && !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
+    const alone = !briefReview(params) && !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
+    const autonomous = named && alone;
     if (payingCreator !== undefined && payingCreator !== (agentPays ? agent.address : this.mainAddress))
       throw new WalletError("PRICE_CHANGED", "The paying wallet changed while quoting. Request a new quote.");
     const taskId = values.randomId32();
@@ -3437,6 +3438,7 @@ export class AgencWallet {
       id: jobId,
       inputFingerprint: fingerprint,
       buyerMaxPriceCents: params.maxPriceCents ?? null,
+      ...(alone && !named && { unpriced: true as const }),
       ...(params.maxPriceCents !== undefined && { maxPriceCents: params.maxPriceCents }),
       terms: jobTerms,
       ...(listingRow?.details === "ready" && { fulfilment: fulfilment ?? {} }),
@@ -3620,7 +3622,7 @@ export class AgencWallet {
     }
     const standing = job.agentId === "" ? undefined : this.#agentRecord(job.agentId).standing;
     if (standing) approval.outsideLimits = (limits && orderRefusal(standing, limits.order, limits.rates, limits.now)) ??
-      await this.#missingMoney(job, deposits.total).catch(() => null) ?? "The owner decides about this purchase.";
+      await this.#missingMoney(job, deposits.total).catch(() => null) ?? (job.unpriced ? "No price was named for this service, so the owner decides." : "The owner decides about this purchase.");
     else if (job.mint && spend && overJobLimit(this.#agentRecord(job.agentId), job.id, spend.charge, spend.price, now))
       approval.spendLimitExceeded = true;
     if (panel) {

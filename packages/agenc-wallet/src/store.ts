@@ -264,6 +264,8 @@ export interface JobRecord {
   fundingUnknown?: true;
   /** Null when the buyer left the maximum to the quote. Older journals omit this field. */
   buyerMaxPriceCents?: number | null;
+  /** The agent's own limits cover this hire, but it named no price. */
+  unpriced?: true;
   maxPriceCents?: number;
   /** Costs and expiry of the exact quote authorized for this job. */
   ownerApproved?: boolean;
@@ -474,6 +476,7 @@ export interface JobRecord {
 }
 
 export interface ApprovalRecord {
+  unpriced?: true;
   spendLimitExceeded?: true;
   outsideLimits?: string;
   /** Absent on native and legacy records. Price and reward fields are in base units. */

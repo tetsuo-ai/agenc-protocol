@@ -54,7 +54,8 @@ describe("an order for a service", () => {
     const before = await world.balance(agent.address), main = await world.balance(wallet.mainAddress);
     const { job, approval } = await wallet.hire(order);
     expect(job.status).toBe("needs_approval");
-    expect(approval).toMatchObject({ price: { lamports: (90n * CENT).toString(), usdCents: 90 }, fromMain: { lamports: "0" } });
+    expect(approval).toMatchObject({ price: { lamports: (90n * CENT).toString(), usdCents: 90 }, fromMain: { lamports: "0" }, unpriced: true });
+    expect(await wallet.getApproval(approval!.id)).toMatchObject({ approval: { unpriced: true } });
     expect(await world.balance(agent.address)).toBe(before);
     expect((await wallet.decideApproval(approval!.id, true)).status).toBe("waiting");
     expect(before - await world.balance(agent.address)).toBeGreaterThan(90n * CENT);
@@ -91,6 +92,9 @@ describe("an order for a service", () => {
     const agent = await world.wallet.createAgent("Buyer");
     const { approval } = await world.wallet.hire({ agentId: agent.id, listing: world.listing, request: "A haiku.", maxPriceCents: 20 });
     expect(BigInt(approval!.fromMain.lamports)).toBeGreaterThan(20n * CENT);
+    // It would wait with a price as well, so the missing one is not named as the reason.
+    const unnamed = await world.wallet.hire({ agentId: agent.id, listing: world.listing, request: "Another haiku." });
+    expect([approval, unnamed.approval].map(view => view!.unpriced)).toEqual([undefined, undefined]);
   });
 
   it("answers a repeated call with the job it made, whatever a later look showed", async () => {
@@ -117,7 +121,7 @@ it.each(["SOL", "USDC"] as const)("under standing limits an order in %s goes out
   if (currency === "SOL") {
     const { job, approval } = await wallet.hire(order);
     expect(job.status).toBe("needs_approval");
-    expect(approval).toMatchObject({ outsideLimits: expect.stringContaining("owner decides") });
+    expect(approval).toMatchObject({ unpriced: true, outsideLimits: "No price was named for this service, so the owner decides." });
   } else await expect(wallet.hire(order)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   expect((await wallet.hire({ ...order, ...named })).approval).toBeNull();
 }, 40_000);

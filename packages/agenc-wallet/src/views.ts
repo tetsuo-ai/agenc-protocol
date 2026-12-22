@@ -554,6 +554,7 @@ export function approvalView(
   };
   const principal = (units: string | bigint) => approval.mint ? money(units, null, approval.mint) : quotedMoney(units);
   return {
+    ...(approval.unpriced && { unpriced: true }),
     ...(approval.spendLimitExceeded && { spendLimitExceeded: true }),
     ...(approval.outsideLimits !== undefined && { outsideLimits: approval.outsideLimits }),
     ...(approval.contestOverage && { contestOverage: approval.contestOverage }),
