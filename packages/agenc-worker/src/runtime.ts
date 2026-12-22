@@ -2419,6 +2419,7 @@ async function runAndSaveResult(
         envAllowlist: ctx.config.executorEnvAllowlist,
         unsafeInheritProcessContext: ctx.config.executorMode === "unsafe",
         signal: running,
+        onFolderLeft: (folder, error) => ctx.log({ event: "task.folder-left", task, folder, reason: formatDiagnosticError(error) }),
       });
       checkTime();
       if ("state" in result && result.state === "parked") return { status: "held", task };

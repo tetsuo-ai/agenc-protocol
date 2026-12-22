@@ -17,10 +17,13 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   accessSync,
+  chmodSync,
   writeFileSync,
   constants,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -254,8 +257,29 @@ export function preflightExecutor(options: {
       );
     }
   } finally {
-    rmSync(scratchDir, { recursive: true, force: true });
+    removeScratch(scratchDir);
   }
+}
+
+/**
+ * Remove a run's folder, also when its program left folders in it that nobody may write (a Go build does). Says why it
+ * could not, instead of throwing: a folder that stays behind is no reason to stop, and the run is over either way.
+ */
+function removeScratch(scratchDir: string): unknown {
+  const remove = (): unknown => {
+    try { rmSync(scratchDir, { recursive: true, force: true }); return null; } catch (error) { return error; }
+  };
+  if (remove() === null) return null;
+  const folders = [scratchDir];
+  for (let folder = folders.pop(); folder !== undefined; folder = folders.pop()) {
+    try {
+      // Never through a link: what it points to is not the run's.
+      if (!lstatSync(folder).isDirectory()) continue;
+      chmodSync(folder, 0o700);
+      for (const entry of readdirSync(folder, { withFileTypes: true })) if (entry.isDirectory()) folders.push(path.join(folder, entry.name));
+    } catch { /* It stays, and the second removal says so. */ }
+  }
+  return remove();
 }
 
 /**
@@ -266,6 +290,14 @@ export function preflightExecutor(options: {
  * host's own stop limit (Desktop waits 5 s for the wallet).
  */
 export const ABORT_GRACE_MS = 2_000;
+
+/**
+ * How long the output of a program that was killed or has failed is still
+ * read. What it wrote is there at once. A helper it started in a session of
+ * its own can hold the output open for as long as it likes, and nothing waits
+ * for that.
+ */
+export const OUTPUT_GRACE_MS = 1_000;
 
 function signalExecutor(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
   if (child.pid === undefined) return;
@@ -342,6 +374,8 @@ export async function runExecutor(options: {
    * stopping, and a program left running would outlive it.
    */
   signal?: AbortSignal;
+  /** Told when the run's folder could not be removed. */
+  onFolderLeft?: (folder: string, error: unknown) => void;
 }): Promise<ExecutorResult> {
   const { argv, prompt, timeoutMs, signal } = options;
   if (signal?.aborted) {
@@ -376,7 +410,7 @@ export async function runExecutor(options: {
         writeFileSync(path.join(directory, file.name), file.bytes, { mode: 0o400, flag: "wx" });
       }
     } catch (error) {
-      rmSync(scratchDir, { recursive: true, force: true });
+      removeScratch(scratchDir);
       throw error;
     }
   }
@@ -385,7 +419,8 @@ export async function runExecutor(options: {
     const cleanup = () => {
       if (cleaned || scratchDir === null) return;
       cleaned = true;
-      rmSync(scratchDir, { recursive: true, force: true });
+      const error = removeScratch(scratchDir);
+      if (error !== null) options.onFolderLeft?.(scratchDir, error);
     };
     const walletRoom = !unsafe && (argv[2] === "job" || argv[2] === "self-test") && process.platform !== "win32";
     const child = spawn(resolvedCommand, args, {
@@ -407,20 +442,26 @@ export async function runExecutor(options: {
     let stderrBytes = 0;
     let settled = false;
     let failure: ExecutorError | null = null;
+    let reading: ReturnType<typeof setTimeout> | null = null;
+    /** Kill what is left of it, and end the run soon also when something still holds its output open. */
+    const kill = (): void => {
+      killExecutor(child);
+      reading ??= setTimeout(() => finish(child.exitCode, child.signalCode), OUTPUT_GRACE_MS);
+    };
 
     const timer = setTimeout(() => {
       failure = new ExecutorError(
         `executor timed out after ${timeoutMs}ms`,
         { exitCode: null, signal: null, reason: "timeout" },
       );
-      killExecutor(child);
+      kill();
     }, timeoutMs);
     let grace: ReturnType<typeof setTimeout> | null = null;
     const onAbort = (): void => {
       if (signal?.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
         failure = new ExecutorError("The job deadline passed.", { exitCode: null, signal: null, reason: "timeout" });
         clearTimeout(timer);
-        killExecutor(child);
+        kill();
         return;
       }
       if (failure === null) {
@@ -435,7 +476,7 @@ export async function runExecutor(options: {
       // Asked to end first, so a program that cleans up after itself can;
       // whatever is left of its group is killed once the grace is over.
       signalExecutor(child, "SIGTERM");
-      grace = setTimeout(() => killExecutor(child), ABORT_GRACE_MS);
+      grace = setTimeout(kill, ABORT_GRACE_MS);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -448,7 +489,7 @@ export async function runExecutor(options: {
             { exitCode: null, signal: null, reason: "stdout-overflow" },
           );
         }
-        killExecutor(child);
+        kill();
         return;
       }
       chunks.push(chunk);
@@ -463,7 +504,7 @@ export async function runExecutor(options: {
             { exitCode: null, signal: null, reason: "stderr-overflow" },
           );
         }
-        killExecutor(child);
+        kill();
       }
       // Deliberately discard bytes: hostile prompts can emit terminal control
       // sequences and forge structured service logs. Exit status/reason remain
@@ -472,6 +513,7 @@ export async function runExecutor(options: {
 
     child.on("error", (error) => {
       clearTimeout(timer);
+      if (reading !== null) clearTimeout(reading);
       if (grace !== null) clearTimeout(grace);
       signal?.removeEventListener("abort", onAbort);
       if (settled) return;
@@ -487,12 +529,18 @@ export async function runExecutor(options: {
       );
     });
 
-    child.on("close", (exitCode, exitSignal) => {
+    // A program that failed has nothing more to say. One that ended well may have a helper that still writes its answer.
+    child.on("exit", (exitCode) => { if (exitCode !== 0 && grace === null) kill(); });
+
+    const finish = (exitCode: number | null, exitSignal: NodeJS.Signals | null): void => {
       clearTimeout(timer);
+      if (reading !== null) clearTimeout(reading);
       if (grace !== null) clearTimeout(grace);
       signal?.removeEventListener("abort", onAbort);
       if (settled) return;
       settled = true;
+      for (const stream of child.stdio) stream?.destroy();
+      child.unref();
       // The process leader has exited. Kill any ordinary background children
       // that remain in its dedicated group before deleting their scratch cwd.
       if (!unsafe) killExecutor(child);
@@ -524,6 +572,7 @@ export async function runExecutor(options: {
         return;
       }
       resolve({ stdout: Buffer.concat(chunks), exitCode: 0 });
-    });
+    };
+    child.on("close", finish);
   });
 }

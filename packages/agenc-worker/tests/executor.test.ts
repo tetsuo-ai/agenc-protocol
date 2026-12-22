@@ -3,7 +3,7 @@
 // interpretation (spawn shell:false). The stub executor is `node -e` printing
 // its own process.argv back as JSON, so the test observes precisely what the
 // OS handed the child.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   assertExecutorPromptFits,
   DEFAULT_MAX_EXECUTOR_PROMPT_BYTES,
   ExecutorError,
+  OUTPUT_GRACE_MS,
   preflightExecutor,
   runExecutor,
 } from "../src/executor.js";
@@ -53,6 +54,21 @@ const TIDY_JOB_SCRIPT =
 const STUBBORN_JOB_SCRIPT =
   'const fs=require("node:fs");process.on("SIGTERM",()=>{});' +
   'fs.writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},60000)';
+
+/** A job program that leaves folders behind which nobody may write, as the module folder of a Go build. */
+const READ_ONLY_FOLDERS_SCRIPT =
+  'const fs=require("node:fs");fs.mkdirSync("go/pkg/mod",{recursive:true});fs.writeFileSync("go/pkg/mod/a.txt","a");' +
+  'for(const d of ["go/pkg/mod","go/pkg","go"])fs.chmodSync(d,0o555);console.log(process.cwd())';
+
+/**
+ * Starts a helper in a session of its own that has this program's output, and notes the helper's pid. The helper runs
+ * for as long as it is told and then writes one line. The program itself goes on for a minute, or ends with a code.
+ */
+const HELPER_WITH_OUTPUT_SCRIPT =
+  'const fs=require("node:fs");const h=require("node:child_process").spawn(process.execPath,["-e",' +
+  '"setTimeout(()=>console.log(\\"from the helper\\"),Number(process.argv[1]))",process.argv[2]],{detached:true,stdio:["ignore","inherit","inherit"]});' +
+  'h.unref();fs.writeFileSync(process.argv[1],String(h.pid));' +
+  'if(process.argv[3]==="stay")setTimeout(()=>{},60000);else process.exitCode=Number(process.argv[3])';
 
 function alive(pid: number): boolean {
   try {
@@ -395,6 +411,56 @@ describe("runExecutor", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("removes a run's folder also when its program left folders nobody may write", async () => {
+    const left: string[] = [];
+    const run = await runExecutor({ argv: [process.execPath, "-e", READ_ONLY_FOLDERS_SCRIPT, "{prompt}"], prompt: "x", timeoutMs: 30_000,
+      onFolderLeft: folder => left.push(folder) });
+    const folder = run.stdout.toString().trim();
+    expect(path.basename(folder)).toMatch(/^agenc-worker-executor-/);
+    expect(existsSync(folder)).toBe(false);
+    expect(left).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["its time is over", "timeout", {}, "stay", 500],
+    ["it is stopped", "aborted", { stop: true }, "stay", ABORT_GRACE_MS],
+    ["it failed", "exit", {}, "3", 0],
+  ] as const)("ends when %s, also while a helper in its own session holds the output open", async (_name, reason, how, then, after) => {
+    const folder = mkdtempSync(path.join(tmpdir(), "agenc-executor-helper-"));
+    const pidFile = path.join(folder, "pid");
+    const controller = new AbortController();
+    const started = Date.now();
+    const running = runExecutor({ argv: [process.execPath, "-e", HELPER_WITH_OUTPUT_SCRIPT, pidFile, "20000", then, "{prompt}"], prompt: "x",
+      timeoutMs: reason === "timeout" ? 500 : 60_000, signal: controller.signal }).catch((error: unknown) => error);
+    try {
+      let from = started;
+      if ("stop" in how) {
+        for (let waited = 0; waited < 5_000 && !existsSync(pidFile); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+        from = Date.now();
+        controller.abort();
+      }
+      const outcome = await Promise.race([running, new Promise((resolve) => setTimeout(() => resolve("still running"), 8_000))]);
+      expect(outcome).toBeInstanceOf(ExecutorError);
+      expect((outcome as ExecutorError).detail).toMatchObject({ reason, exitCode: then === "3" ? 3 : null });
+      expect(Date.now() - from).toBeLessThan(after + OUTPUT_GRACE_MS + 1_500);
+    } finally {
+      const helper = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+      if (helper > 0 && alive(helper)) process.kill(helper, "SIGKILL");
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it.skipIf(process.platform === "win32")("still waits for what a helper writes when the program itself ended well", async () => {
+    const folder = mkdtempSync(path.join(tmpdir(), "agenc-executor-late-"));
+    try {
+      const run = await runExecutor({ argv: [process.execPath, "-e", HELPER_WITH_OUTPUT_SCRIPT, path.join(folder, "pid"), String(OUTPUT_GRACE_MS + 500), "0", "{prompt}"],
+        prompt: "x", timeoutMs: 30_000 });
+      expect(run.stdout.toString()).toBe("from the helper\n");
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   it("does not start a program once it is stopped", async () => {
     const controller = new AbortController();
     controller.abort();
@@ -411,6 +477,23 @@ describe("runExecutor", () => {
         timeoutMs: 250,
       }),
     ).rejects.toMatchObject({ detail: { reason: "timeout" } });
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("ends the run and names the folder when it cannot be removed", async () => {
+    const parent = mkdtempSync(path.join(tmpdir(), "agenc-executor-parent-"));
+    const before = process.env.TMPDIR;
+    const left: string[] = [];
+    try {
+      process.env.TMPDIR = parent;
+      const run = await runExecutor({ argv: [process.execPath, "-e", 'require("node:fs").chmodSync("..",0o555);console.log("done")', "{prompt}"],
+        prompt: "x", timeoutMs: 30_000, onFolderLeft: (folder, error) => left.push(folder, (error as NodeJS.ErrnoException).code ?? "") });
+      expect(run.stdout.toString()).toBe("done\n");
+      expect(left).toEqual([expect.stringMatching(/\/agenc-worker-executor-/), "EACCES"]);
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+      chmodSync(parent, 0o700);
+      rmSync(parent, { recursive: true, force: true });
+    }
   });
 });
 

@@ -67,6 +67,7 @@ export async function serveRoomExchange(session: JobExchangeSession, configuredD
       queue = queue.then(async () => {
         let message: { token?: string; id?: number; method?: string; params?: Record<string, unknown> };
         try { message = JSON.parse(line); } catch { conn.destroy(); return; }
+        if (typeof message !== "object" || message === null) { conn.destroy(); return; }
         if (!authed) {
           const given = Buffer.from(String(message.token ?? ""));
           if (given.length !== token.length || !timingSafeEqual(given, Buffer.from(token))) { conn.destroy(); return; }
@@ -94,7 +95,7 @@ export async function serveRoomExchange(session: JobExchangeSession, configuredD
         } catch (error) {
           reply({ ok: false, error: error instanceof Error ? error.message : "The private exchange refused this step." });
         }
-      });
+      }).catch(() => { conn.destroy(); });
     });
   });
   const remove = () => { rmSync(tokenFile, { force: true }); rmSync(socket, { force: true }); };

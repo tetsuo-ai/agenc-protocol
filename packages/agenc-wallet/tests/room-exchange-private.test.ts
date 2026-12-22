@@ -1,7 +1,7 @@
 // Where a private job's per-run exchange lives and how its token reaches the job room program.
 // Another program of the same user reads a program's arguments (ps) and the shared temp folder, so neither may
 // open the buyer's private files: the token is never in argv, and the socket sits in the wallet's private folder.
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -106,6 +106,25 @@ it("the room program refuses a link with a token in it, a token file others can 
     writeFileSync(path.join(sub, "t.key"), token, { mode: 0o600 });
     await expect(connectRoomExchange({ socket: path.join(sub, "x.sock"), tokenFile: path.join(sub, "t.key") })).rejects.toThrow(/not valid/);
     // The wallet's own link still works.
+    const room = await connectRoomExchange(link.address);
+    expect(JSON.stringify(await room.roomInputs())).toContain(Buffer.from(secret).toString("base64"));
+    room.close();
+  } finally { await link.close(); }
+});
+
+it("closes a connection that sends no object, before and after its token, and serves the next one", async () => {
+  const link = await serveRoomExchange(session as never, privateDir());
+  const token = readFileSync(link.address.tokenFile, "utf8");
+  const says = (...lines: string[]) => new Promise<string>((resolve, reject) => {
+    const socket = connect(link.address.socket, () => socket.write(lines.join("\n") + "\n"));
+    let answer = "";
+    socket.on("data", chunk => { answer += chunk; }).on("error", reject).on("close", () => resolve(answer));
+  });
+  try {
+    for (const line of ["null", "7", '"text"', "true"]) {
+      expect(await says(line)).toBe("");
+      expect(await says(JSON.stringify({ token }), line)).toBe("");
+    }
     const room = await connectRoomExchange(link.address);
     expect(JSON.stringify(await room.roomInputs())).toContain(Buffer.from(secret).toString("base64"));
     room.close();
