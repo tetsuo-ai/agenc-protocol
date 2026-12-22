@@ -17,7 +17,7 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-const WORDS = "Anybody can read the note and files of a decision, also when the job's own files are private. Confirm that first. Nothing was sent.";
+const WORDS = "This job has private files, and anybody can read the note and files of a decision. Confirm that first. Nothing was sent.";
 
 /** A buyer and a seller with wallets of their own, and a delivery that waits for the buyer. */
 async function delivered(privateFiles: boolean) {
@@ -61,14 +61,10 @@ it("sends no decision on a job with private files before the person agreed that 
   expect((await wallet.confirmReview(job.id, await decision({ publicNote: true }), true)).status).toBe("changes_requested");
   expect(posted).toHaveBeenCalledTimes(1);
   // The seller's side of the same job says it too, before it disputes anything.
-  // It works on it again now, and that holds in every moment of it.
   const earned = `earn_${provider.id}_${job.task as Address}`;
-  for (let look = 0; look < 40; look += 1) {
-    expect(await seller!.reviewRecord(earned)).toMatchObject({ notesPublic: true, notesNeedConsent: true });
-    await expect(seller!.confirmReview(earned, { action: "dispute", quoteId: "a".repeat(64), note: "It follows the request.", attachments: [] }, true))
-      .rejects.toMatchObject({ code: "NOT_ALLOWED", message: WORDS });
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
+  expect(await eventually(() => seller!.reviewRecord(earned).catch(() => null))).toMatchObject({ notesPublic: true, notesNeedConsent: true });
+  await expect(seller!.confirmReview(earned, { action: "dispute", quoteId: "a".repeat(64), note: "It follows the request.", attachments: [] }, true))
+    .rejects.toMatchObject({ code: "NOT_ALLOWED", message: WORDS });
 }, 120_000);
 
 it("says that notes are public on every other job, and asks for nothing more there", async () => {

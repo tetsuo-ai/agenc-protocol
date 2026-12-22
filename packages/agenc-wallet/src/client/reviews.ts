@@ -106,6 +106,6 @@ export interface ReviewRecord {
   draft: ReviewDraft | null;
   /** The note and files of a change request, a turn-down or a dispute are published: anybody can read them. Absent from wallets before 0.1.39. */
   notesPublic?: true;
-  /** The job has private files, or its text is not known just now: such a decision is sent only with `publicNote`. */
+  /** The job has private files, so such a decision is sent only with `publicNote`. */
   notesNeedConsent?: true;
 }
