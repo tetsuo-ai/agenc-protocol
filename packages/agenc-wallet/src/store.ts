@@ -106,6 +106,8 @@ export interface OfferRecord {
    * minutes after the listing was created or the check was first asked.
    */
   checkFastUntil?: number;
+  /** When a new listing took the place of one the marketplace showed as retired. That costs a new deposit, so it happens once a day. */
+  replacedAt?: number;
   /** Completed intent during an interrupted pass. Cleared after the full pass. */
   reconciledForLive?: boolean;
   /**

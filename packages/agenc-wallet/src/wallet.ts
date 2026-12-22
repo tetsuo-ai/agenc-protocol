@@ -529,6 +529,7 @@ function checkOfferDelivery(seconds: number | undefined): void {
   }
 }
 const RETIRED_OFFER = "This service was taken off for good. Offer a new one instead.";
+const RETIRED_AGAIN = "The marketplace says this service was taken off for good. Offer it again if you still want it.";
 /** Why a service is off offer while nobody is here to do its orders (`EarnOptions.attended`). */
 const UNATTENDED = "Your bot takes no orders for this service right now. It goes back on offer when it does.";
 /** The marketplace's safety check is asked at most this often per service. */
@@ -11365,8 +11366,8 @@ export class AgencWallet {
     if (agent.earn.retiredAt != null) return;
     const startupRead = <T>(read: () => Promise<T>) => this.#withListingTransport(agent.id, this.#listingAbort.signal, read);
     const registration = await startupRead(() => this.#earn.registration(agent.id)).catch(() => null);
-    if (this.#closed) return;
-    if (registration !== null && this.#noticeRetired(agent.id, registration.account)) return;
+    const retired = registration !== null && await startupRead(() => this.#noticeRetired(agent.id, registration)).catch(() => false);
+    if (this.#closed || retired) return;
     try {
       const signer = await this.#signer(agent.keyId);
       // A job in hand goes on without a price (`#finishRate`). What is new reads its own.
@@ -11949,12 +11950,18 @@ export class AgencWallet {
   /**
    * The marketplace says the agent is retired but this wallet's records do
    * not (a journal restored from before, or a retirement whose answer was
-   * lost): record it, and stop anything still running for it.
+   * lost): record it, and stop anything still running for it. Nothing brings
+   * the agent back afterwards, so the marketplace is asked twice.
    */
-  #noticeRetired(agentId: string, account: AgentRegistration): boolean {
+  async #noticeRetired(agentId: string, { address, account }: { address: Address; account: AgentRegistration }): Promise<boolean> {
     const agent = this.#store.state.agents[agentId];
     if (agent === undefined || !isRetiredAgent(account)) return false;
-    if (agent.earn.retiredAt == null) this.#markRetired(agentId, null, null);
+    if (agent.earn.retiredAt == null) {
+      const again = await readAgent(this.#chain, address);
+      if (again === null || !isRetiredAgent(again))
+        throw new WalletError("NETWORK", "The marketplace's answers about this agent differ. Market looks again.");
+      this.#markRetired(agentId, null, null);
+    }
     return true;
   }
 
@@ -12754,7 +12761,7 @@ export class AgencWallet {
       return settle(wantLive ? "getting_ready" : "paused");
     }
     // Retired there for good, whatever these records said.
-    if (this.#noticeRetired(agentId, registration)) return settle("paused");
+    if (await this.#noticeRetired(agentId, { address: providerAgent, account: registration })) return settle("paused");
     if (wantLive && offer.terms?.servicePin) {
       const required = BigInt(offer.terms.servicePin.capabilities);
       readServiceRehearsal(this.#earn.stateDir(agentId), offer.terms.servicePin);
@@ -12828,14 +12835,21 @@ export class AgencWallet {
       this.#earn.observeHires(agentId, listing, account);
     if (state !== LISTING_STATE_ACTIVE && state !== LISTING_STATE_PAUSED) {
       // Retired on the marketplace, which cannot be undone. An offer the
-      // person still wants starts over as a new listing.
+      // person still wants starts over as a new listing. That costs a new
+      // deposit: not on one answer, and not again within a day.
       if (!offer.wanted) return settle("paused");
+      const again = await readListing(this.#chain, listing);
+      if (again === null || [LISTING_STATE_ACTIVE, LISTING_STATE_PAUSED].includes(Number(again.state)))
+        throw new WalletError("NETWORK", "The marketplace's answers about this service differ. Market looks again.");
+      const at = this.#now();
+      if (offer.replacedAt !== undefined && Math.abs(at - offer.replacedAt) < DAY_SECS * 1000) return settle("problem", RETIRED_AGAIN);
       this.#patchOffer(agentId, offerId, (entry) => {
         entry.listingIdHex = values.bytesToHex(values.randomId32());
         entry.listing = null;
         entry.listed = false;
         entry.lastCheckAt = null;
         entry.signatures = {};
+        entry.replacedAt = at;
       });
       return true;
     }
