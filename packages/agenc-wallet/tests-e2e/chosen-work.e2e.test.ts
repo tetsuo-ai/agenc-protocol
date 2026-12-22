@@ -3,9 +3,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { address, getCompiledTransactionMessageDecoder } from "@solana/kit";
+import { address, getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
 import { ExecutorCapabilityError, ExecutorError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
-import { lighthouse, findAgentPda, findClaimPda, findTaskSubmissionPda, findWorkerStatsPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskMarkerEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
+import { facade, lighthouse, findAgentPda, findClaimPda, findTaskJobSpecPda, findTaskSubmissionPda, findWorkerStatsPda, getTaskJobSpecDecoder, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskMarkerEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
 import { CENT, eventually, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -812,6 +812,35 @@ it("admits a second contest entrant after submission and names the treasury and 
       .toMatchObject({ worker: bidder, claim, status: SubmissionStatus.Submitted });
   }
 });
+
+it("closes an entry of a contest that was decided early, so that the agent can take other work", async () => {
+  const { wallet, sandbox, id, task: other } = await setup();
+  const signers = vi.spyOn(sandbox.market, "fundedSigner");
+  const { task } = await sandbox.postOpenJob({ title: "Contest", instructions: "Enter", rewardLamports: 50n * CENT, deadlineSeconds: 30 * 86_400, settlement: "contest" });
+  const buyer = await signers.mock.results[0]!.value;
+  await eventually(async () => (await wallet.openWork(id)).jobs.some(job => job.task === task));
+  const entry = await wallet.quoteWork(id, task, "claim");
+  await assertBalances(entry);
+  await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
+  // Its result waits for the owner. Somebody else delivers, and the buyer takes that entry long before the deadline.
+  const rival = await sandbox.market.fundedSigner(), client = sandbox.chain.clientFor(rival), agentId = values.randomId32();
+  signers.mockRestore();
+  await client.registerAgent({ authority: rival, agentId, capabilities: 1n, endpoint: "https://rival.invalid", metadataUri: null, stakeAmount: 10_000_000n });
+  const [worker] = await findAgentPda({ agentId }), jobSpecHash = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount((await findTaskJobSpecPda({ task }))[0]))!).jobSpecHash;
+  await client.claimTaskWithJobSpec({ task, worker, authority: rival, jobSpecHash: Uint8Array.from(jobSpecHash) });
+  await client.submitTaskResult({ task, worker, claim: (await findClaimPda({ task, bidder: worker }))[0], authority: rival, proofHash: new Uint8Array(32).fill(3), resultData: new Uint8Array(64).fill(1) });
+  await sandbox.chain.clientFor(buyer).send([await facade.acceptTaskResult({ task, worker, creator: buyer, treasury: entry.job.treasury as Address, workerAuthority: rival.address })]);
+
+  const { held } = await eventually(async () => { const page = await wallet.openWork(id).catch(() => null); return page?.held?.cleanup && page; });
+  expect(held).toMatchObject({ task, contest: true, canSubmit: false, canRelease: true });
+  await expect(wallet.quoteWork(id, task, "submit")).rejects.toThrow();
+  const quote = await wallet.quoteWork(id, task, "release");
+  expect(quote.job.cleanupRecipient).toBe(entry.job.treasury);
+  expect(quote.flows).toEqual(expect.arrayContaining([expect.objectContaining({ to: entry.job.worker, amount: entry.job.rent })]));
+  await assertBalances(quote);
+  const free = await eventually(async () => { const page = await wallet.openWork(id).catch(() => null); return page && !page.held && page.jobs.length > 0 && page; });
+  expect(free.jobs.map(job => job.task)).toContain(other);
+}, 60_000);
 
 it("pages a stable set of eligible addresses and reads an exact brief without holding the signing lane", async () => {
   const directRead = new AsyncLocalStorage<boolean>();

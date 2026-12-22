@@ -557,9 +557,11 @@ export async function heldWork(context: WorkerContext, agent: WorkerAgent, propo
   const claim = getTaskClaimDecoder().decode(data);
   if (claim.worker !== agent.agentPda || claim.task !== task || claim.isCompleted) return null;
   const expiresAt = Number(claim.expiresAt);
-  const cleanup = expiresAt > 0 && now > expiresAt;
+  const expired = expiresAt > 0 && now > expiresAt;
   const live = read.task.status === TaskStatus.InProgress || read.task.status === TaskStatus.PendingValidation;
   const terminal = read.task.status === TaskStatus.Completed || read.task.status === TaskStatus.Cancelled;
+  // Nothing can be delivered on a job that has ended. Its claim can be closed at once, whatever time it had left.
+  const cleanup = expired || terminal;
   if (!live && !cleanup) return null;
   if (submitted?.length) {
     const prior = getTaskSubmissionDecoder().decode(submitted);
@@ -620,7 +622,7 @@ export async function heldWork(context: WorkerContext, agent: WorkerAgent, propo
     ? (release.changes.some(c => c.address === forfeiture && BigInt(c.delta) > 0n) ? forfeiture : terms.worker) : null;
   const mint = unwrapOption(read.task.rewardMint);
   if (mint && cleanup && release && terms.deposit !== "0") {
-    let forfeited = !read.task.reserved[13] && (terminal || !submitted?.length);
+    let forfeited = expired && !read.task.reserved[13] && (terminal || !submitted?.length);
     const parent = unwrapOption(read.task.dependsOn);
     if (forfeited && !terminal && parent) {
       const prior = await readTaskAccount(ctx, parent);

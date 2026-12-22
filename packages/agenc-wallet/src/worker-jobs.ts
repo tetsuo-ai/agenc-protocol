@@ -43,7 +43,8 @@ function releaseWindowView(job: HeldWork) {
 
 /** Read the chain clock again after quoting and immediately before broadcast. */
 export function releaseQuoteLifetime(job: WorkerJobView, now: number) {
-  if (job.cleanup && job.expiresAt !== null && Number.isSafeInteger(now) && now > job.expiresAt) return Infinity;
+  // A claim on a job that has ended is closed before its own end too. Its deposit can go another way from that second on.
+  if (job.cleanup && job.expiresAt !== null && Number.isSafeInteger(now)) return now > job.expiresAt ? Infinity : (job.expiresAt - now + 1) * 1000;
   if (!job.releaseWindow || job.releaseBy === null) throw new WalletError("NOT_ALLOWED", "This claim cannot be released.");
   const current = chosenReleaseWindow(job.releaseBy, now);
   if (current.phase !== job.releaseWindow.phase) throw new WalletError("NOT_ALLOWED", "The return window changed. Review a new release quote.");

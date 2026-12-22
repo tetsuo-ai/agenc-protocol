@@ -356,6 +356,34 @@ describe("a job whose work keeps failing", () => {
     ]);
   });
 
+  it.each([false, true])("is let go soon after the task was completed without it, chosen=%s", async (chosen) => {
+    // The chain clock of these tests stands at 1_800_000_000.
+    const completed = (completedAt: bigint) =>
+      taskData(TaskStatus.Completed, { deadline: 1_900_000_000n, completions: 1, completedAt });
+    const { stateDir, accounts, ctx, runs } = await heldJob({ task: completed(1_799_999_900n) });
+    const start = loadState(stateDir);
+    if (chosen) start.openClaim!.chosen = true;
+    saveState(stateDir, start);
+    // For a short while two reads of different moments can look like this.
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "execution-failed" });
+    expect(loadState(stateDir).openClaim).toMatchObject({ phase: "claimed" });
+
+    accounts.set(TASK, completed(1_799_999_000n));
+    const result = await resumeOpenClaim(ctx, agent);
+    const state = loadState(stateDir);
+    if (chosen) {
+      expect(result).toMatchObject({ status: "held" });
+      expect(state.openClaim).toMatchObject({ ownerDecision: true, lastFailure: "The job ended before this work was delivered." });
+    } else {
+      expect(result).toBeNull();
+      expect(state.openClaim).toBeNull();
+      expect(state.failedJobs).toEqual([expect.objectContaining({ cause: "cancelled", claimReleased: false,
+        reason: "the task ended before the work was delivered" })]);
+    }
+    expect(state.consecutiveFailures).toBe(0);
+    expect(runs()).toBe(0);
+  });
+
   it("is kept with why when the task ends before anything was delivered", async () => {
     const { stateDir, accounts, ctx } = await heldJob();
     const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });

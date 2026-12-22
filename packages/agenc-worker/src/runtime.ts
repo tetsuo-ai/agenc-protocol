@@ -3726,22 +3726,29 @@ export async function resumeOpenClaim(
         repeatDelivery(ctx, task, "the time for the buyer's changes is nearly over")) {
       return { status: "execution-failed", task, reason: "The last delivery is handed in again." };
     }
+    // The job was completed without this worker, as a contest whose winner is chosen: nothing it sends can land any more.
+    // Its claim is closed now and not at its end, so that the worker is free for other work. The time since then rules
+    // out two reads of different moments.
+    const ended = now !== null && submission === null && decodedTask.status === TaskStatus.Completed && decodedTask.completedAt > 0n &&
+      now - Number(decodedTask.completedAt) > TRANSACTION_RECONCILIATION_GRACE_MS / 1000;
     if (
       now !== null && (
+      ended ||
       (marker.phase !== "submitting" && deliverBy > 0 && now > deliverBy) ||
       (claimEnds > 0 && now > claimEnds))
     ) {
       if (marker.chosen) {
         if (!marker.ownerDecision) {
           const state = loadState(ctx.stateDir);
-          state.openClaim = { ...marker, ownerDecision: true, lastFailure: "The time to deliver ran out." };
+          state.openClaim = { ...marker, ownerDecision: true,
+            lastFailure: ended ? "The job ended before this work was delivered." : "The time to deliver ran out." };
           saveState(ctx.stateDir, state);
         }
         return { status: "held", task };
       }
       giveUpJob(ctx, loadState(ctx.stateDir), marker, {
-        cause: "expired",
-        reason: "the time to deliver ran out",
+        cause: ended ? "cancelled" : "expired",
+        reason: ended ? "the task ended before the work was delivered" : "the time to deliver ran out",
         rewardAmount: decodedTask.rewardAmount.toString(),
         claimReleased: false,
       });
