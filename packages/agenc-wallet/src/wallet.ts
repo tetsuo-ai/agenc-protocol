@@ -2823,8 +2823,8 @@ export class AgencWallet {
 
   async #transferTerms(request: TransferRequest, id: string, expiresAt: number): Promise<TransferQuote> {
     if (!["fund", "reclaim", "withdraw"].includes(request.kind)) throw new WalletError("BAD_REQUEST", "Unknown transfer.");
-    const agent = request.kind === "withdraw" ? null : this.#agentRecord(request.agentId ?? "");
-    const payer = request.kind === "reclaim" ? agent! : "main";
+    const agent = request.kind === "withdraw" && request.agentId === undefined ? null : this.#agentRecord(request.agentId ?? "");
+    const payer = request.kind === "fund" || !agent ? "main" : agent;
     const from = payer === "main" ? this.mainAddress : payer.address as Address;
     const to = request.kind === "fund" ? agent!.address as Address : request.kind === "reclaim" ? this.mainAddress : toAddress(request.to ?? "", "address");
     if (from === to || (request.kind === "withdraw" && this.#walletIds().some(wallet => wallet.address === to)))
@@ -2834,21 +2834,27 @@ export class AgencWallet {
     const maxTakeBackFee = maxFee + BASE_FEE_LAMPORTS;
     if (request.asset === "USDC") {
       const units = BigInt(request.amount.units);
-      const feePayer = this.mainAddress;
+      // What an agent sends out it pays for itself. Main sponsors only what comes back to it.
+      const feePayer = request.kind === "withdraw" ? from : this.mainAddress;
       const snapshot = await this.#readBalancesNow("payment", from, to);
       if (snapshot.usdc < units) {
-        if (payer !== "main") throw reclaimTooMuch(payer, "USDC");
+        if (payer !== "main") throw request.kind === "reclaim" ? reclaimTooMuch(payer, "USDC")
+          : new WalletError("NOT_ENOUGH_MONEY", `${payer.name} has less USDC than that.`);
         throw new WalletError("NOT_ENOUGH_MONEY", "There is not enough USDC in your main balance.");
       }
-      const [accounts, floor, keep, rate] = await Promise.all([
-        usdcTransferAccounts(this.#chain, to, snapshot), this.#floor(), this.#keepOnAll("main"), this.#displayRate(),
+      const own = payer !== "main" && feePayer === from ? payer : null;
+      const [accounts, floor, keep, inHand, rate] = await Promise.all([
+        usdcTransferAccounts(this.#chain, to, snapshot), this.#floor(), this.#keepOnAll(own ?? "main"),
+        own ? this.#jobInHandNeeds(own.id) : 0n, this.#displayRate(),
       ]);
       // On a return the agent authorizes its tokens, but the main wallet pays both signatures and any rent.
       const balance = from === feePayer ? snapshot.sol : snapshot.recipient?.lamports ?? 0n;
       const extraSignature = from === feePayer ? 0n : BASE_FEE_LAMPORTS;
       const reserve = keep - maxFee;
-      const available = balance - (reserve > floor ? reserve : floor);
+      const available = balance - (reserve > floor ? reserve : floor) - inHand;
       const requireSol = (fee: bigint) => {
+        if (own && available < fee + accounts.rent) throw new WalletError("NOT_ENOUGH_MONEY",
+          `${own.name} needs more SOL for the network fee${accounts.rent > 0n ? ", for the recipient's USDC account" : ""} and its reserve.`);
         if (available < fee) throw new WalletError("NOT_ENOUGH_MONEY", "Your main balance needs more SOL for the network fee and its reserve.");
         if (available < fee + accounts.rent) throw new WalletError("NOT_ENOUGH_MONEY", request.kind === "reclaim"
           ? "Your main balance needs more SOL for the network fee and the rent of its USDC account."
@@ -2880,6 +2886,11 @@ export class AgencWallet {
     const inHand = payer === "main" ? 0n : await this.#jobInHandNeeds(payer.id);
     let reserve = (all ? (await this.#keepOnAll(payer)) - maxFee : floor) + inHand;
     let reserveReason = all && inHand > 0n ? "so the job in hand can still be handed in or given back." : undefined;
+    if (payer !== "main" && request.kind === "withdraw" && snapshot && snapshot.usdc > 0n) {
+      // Nobody else pays for the way out of its USDC.
+      reserve = (reserve > floor ? reserve : floor) + maxFee + await this.#chain.getMinimumBalanceForRentExemption(165);
+      reserveReason ??= "so its USDC can still be sent.";
+    }
     if (payer === "main" && snapshot && (snapshot.usdc > 0n || snapshot.hasAgentUsdc)) {
       // Cover either next move without counting the floor or the job reserve twice.
       const rent = snapshot.usdc > 0n || snapshot.needsUsdcAccount
@@ -2909,7 +2920,8 @@ export class AgencWallet {
     if (credit <= 0n || credit + keep > balance) throw new WalletError("NOT_ENOUGH_MONEY",
       inHand > 0n ? `${agent!.name} has a job in hand and needs ${exactAmount(money(keep, rate))} to hand it in. ${balance > keep
         ? `At most ${exactAmount(money(balance - keep, rate))} can go now, the rest when the job is over.` : "Nothing can go before the job is over."}`
-        : request.kind === "reclaim" ? `${agent!.name} needs more SOL to give that much back.` : "There is not enough in your balance.");
+        : request.kind === "reclaim" ? `${agent!.name} needs more SOL to give that much back.`
+        : payer !== "main" ? `${payer.name} has less SOL than that, with the network fee and its reserve.` : "There is not enough in your balance.");
     if (credit + recipientBalance < floor) throw recipientMinimum();
     const remaining = money(balance - credit - fee, rate);
     return { asset: "SOL", kind: request.kind, id, network: this.#chain.network, payer: from, recipient: to,
@@ -3069,7 +3081,7 @@ export class AgencWallet {
     if (entry.request === null) return this.#confirmCredit(entry.quote, entry.chainExpires);
     const { quote, request } = entry;
     const agent = request.agentId ? this.#agentRecord(request.agentId) : null;
-    const key = quote.kind === "reclaim" ? agent!.keyId : MAIN_KEY;
+    const key = agent && quote.kind !== "fund" ? agent.keyId : MAIN_KEY;
     const sponsored = quote.kind === "reclaim" && quote.asset === "USDC";
     const confirm = async () => {
       const earlier = this.#store.operation(id);
@@ -3100,13 +3112,13 @@ export class AgencWallet {
           const kind = quote.kind === "fund" ? "allowance" : quote.kind === "reclaim" ? "returned" : "withdrawn";
           // rt14-a: a one-off move is not the daily allowance; say it as history says it.
           const text = quote.kind === "fund" ? `Moved money to ${agent!.name}.` : quote.kind === "reclaim" ?
-            `Took money back from ${agent!.name}.` : "Sent money out of your balance.";
+            `Took money back from ${agent!.name}.` : agent ? `Sent money out of ${agent.name}'s wallet.` : "Sent money out of your balance.";
           // What left your balance, its network fee included, as the card's maximum debit counts it. A take-back names what arrived.
           const moved = quote.kind === "reclaim" || quote.asset === "USDC" ? amount : amount + BigInt(quote.fee.lamports);
           this.#note(draft, { kind, text, ...(quote.asset === "USDC" && { mint: USDC }),
             lamports: moved, agentId: agent?.id ?? null, signature: result.receipt.signature });
           (draft.moneyOperations ??= {})[id] = { ...result, recorded: true };
-          if (draft.lastMainLamports !== null) {
+          if (draft.lastMainLamports !== null && (key === MAIN_KEY || quote.kind === "reclaim")) {
             if (quote.asset === "USDC") draft.lastMainLamports = quote.retainedSol.lamports;
             else draft.lastMainLamports = String(quote.kind === "reclaim"
               ? BigInt(draft.lastMainLamports) + amount : BigInt(quote.retained.lamports));
@@ -3118,7 +3130,7 @@ export class AgencWallet {
       }
       return (await this.operationOutcome(id))!;
     };
-    if (quote.kind !== "reclaim") return this.#lock(MAIN_KEY, confirm);
+    if (key === MAIN_KEY) return this.#lock(MAIN_KEY, confirm);
     // Take the agent lock before main, as for other agent actions that need main funding.
     return this.#lock(`wallet:${agent!.id}`, () => sponsored ? this.#lock(MAIN_KEY, confirm) : confirm());
   }

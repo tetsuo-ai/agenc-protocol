@@ -2,7 +2,8 @@ import type { Money } from "./types.js";
 
 type Destination =
   | { kind: "fund" | "reclaim"; agentId: string; to?: never }
-  | { kind: "withdraw"; to: string; agentId?: never };
+  /** With `agentId` it leaves that agent's own wallet, which then pays the network itself. Without one it leaves the main balance. */
+  | { kind: "withdraw"; to: string; agentId?: string };
 
 export type TransferRequest = Destination & (
   | { asset?: "SOL"; amount: { lamports: string } | { usdCents: number } | "all" }
@@ -16,11 +17,13 @@ export function isTransferRequest(value: unknown): value is TransferRequest {
   const { kind, amount } = input;
   // Clients before the currency selector could only request SOL.
   const asset = Object.hasOwn(input, "asset") ? input.asset : "SOL";
-  if (Object.keys(input).length !== (Object.hasOwn(input, "asset") ? 4 : 3)) return false;
+  const fromAgent = kind === "withdraw" && Object.hasOwn(input, "agentId");
+  if (Object.keys(input).length !== 3 + Number(Object.hasOwn(input, "asset")) + Number(fromAgent)) return false;
   if (kind === "withdraw") {
     if (typeof input.to !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(input.to)) return false;
-  } else if ((kind !== "fund" && kind !== "reclaim") ||
-      typeof input.agentId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.agentId)) return false;
+  } else if (kind !== "fund" && kind !== "reclaim") return false;
+  if ((kind !== "withdraw" || fromAgent) &&
+      (typeof input.agentId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.agentId))) return false;
   if (amount === "all") return asset === "SOL";
   if (!amount || typeof amount !== "object" || Array.isArray(amount) || Object.keys(amount).length !== 1) return false;
   if (asset === "USDC") return "units" in amount && typeof amount.units === "string" &&

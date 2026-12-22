@@ -802,6 +802,57 @@ for (const kind of ["fund", "reclaim", "withdraw"] as const) {
   });
 }
 
+/** An agent with USDC and SOL of its own, as one that is paid straight into its wallet has. */
+async function ownPurse(units: bigint, lamports: bigint) {
+  world = await startWorld();
+  const main = await seed();
+  const agent = await world.wallet.createAgent("Writer"), address = agent.address as Address;
+  await fund(address, units);
+  put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, lamports);
+  const rent = await world.sandbox.chain.getMinimumBalanceForRentExemption(165), floor = await world.sandbox.chain.getMinimumBalanceForRentExemption(0);
+  return { ...world, main, agent, address, rent, floor, fee: world.sandbox.chain.transferFeeLamports };
+}
+
+it.each([true, false])("sends USDC out of an agent's own wallet, which pays for it itself, with recipient ATA present=%s", async present => {
+  const { wallet, main, agent, address, rent, fee } = await ownPurse(10_000_000n, 20_000_000n);
+  if (present) await fund(outside, 7n);
+  const before = await world.balance(main), debit = fee + (present ? 0n : rent);
+  const q = await wallet.quoteTransfer({ ...withdrawal, agentId: agent.id });
+  expect(q).toMatchObject({ asset: "USDC", kind: "withdraw", payer: address, recipient: outside, feePayer: address, createRecipientAccount: !present,
+    credit: { units: "1000001" }, retained: { units: "8999999" }, fee: { lamports: String(fee) }, maximumDebit: { lamports: String(debit) },
+    retainedSol: { lamports: String(20_000_000n - debit) } });
+  const outcome = await wallet.confirmTransfer(q.id);
+  expect(outcome.state).toBe("confirmed");
+  expect((await wallet.confirmTransfer(q.id)).signature).toBe(outcome.signature);
+  expect([await balance(address), await balance(outside)]).toEqual([8_999_999n, present ? 1_000_008n : 1_000_001n]);
+  expect([await world.balance(address), await world.balance(main)]).toEqual([20_000_000n - debit, before]);
+  expect((await wallet.listActivity()).filter(row => row.signature === outcome.signature).map(row => row.text)).toEqual(["Sent money out of Writer's wallet."]);
+});
+
+it("keeps the way out for an agent's USDC when it sends all of its SOL", async () => {
+  const { wallet, main, agent, address, rent, floor, fee } = await ownPurse(5_000_000n, 20_000_000n);
+  const before = await world.balance(main);
+  const send = await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", agentId: agent.id, to: outside, amount: "all" });
+  expect(send).toMatchObject({ payer: address, retained: { lamports: String(floor + fee + rent) }, reserveNote: `Keeps ${exactAmount(send.retained)} so its USDC can still be sent.` });
+  expect((await wallet.confirmTransfer(send.id)).state).toBe("confirmed");
+  const move = await wallet.quoteTransfer({ ...withdrawal, agentId: agent.id, amount: { units: "5000000" } });
+  expect((await wallet.confirmTransfer(move.id)).state).toBe("confirmed");
+  expect([await world.balance(address), await balance(outside), await world.balance(main)]).toEqual([floor, 5_000_000n, before]);
+  const rest = await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", agentId: agent.id, to: outside, amount: "all" }).catch((error: Error) => error);
+  expect(rest).toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+});
+
+it("refuses to send out of an agent's wallet what it does not have, and to an address of this wallet", async () => {
+  const { wallet, main, agent } = await ownPurse(1_000_000n, 900_000n);
+  const from = { ...withdrawal, agentId: agent.id };
+  await expect(wallet.quoteTransfer(from)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY", message: "Writer has less USDC than that." });
+  await expect(wallet.quoteTransfer({ ...from, amount: { units: "1000000" } })).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY",
+    message: "Writer needs more SOL for the network fee, for the recipient's USDC account and its reserve." });
+  await expect(wallet.quoteTransfer({ ...from, to: main })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  await expect(wallet.quoteTransfer({ ...from, agentId: "nobody" })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(wallet.quoteTransfer({ ...from, agentId: "" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+});
+
 it("keeps enough for a new USDC account after sending all SOL, including for a legacy request", async () => {
   world = await startWorld();
   const { wallet, sandbox } = world;
