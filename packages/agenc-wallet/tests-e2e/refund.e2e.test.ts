@@ -7,17 +7,21 @@
 // the marketplace's reviewers; if nobody rules, the price comes back too.
 import type { Address } from "@solana/kit";
 import {
+  TaskStatus,
   findClaimPda,
   findTaskJobSpecPda,
   findTaskSubmissionPda,
   getAgentStatsDecoder,
+  getTaskDecoder,
+  getTaskEncoder,
   getTaskJobSpecDecoder,
   getTaskSubmissionDecoder,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
-import { providerRecordAddress } from "../src/market.js";
-import { confirmDecision, REVIEW_ALLOWANCE, CENT, CHECK_FEE, MARKER_SPACE, startWorld, type World } from "./harness.js";
+import type { Chain, RawAccount } from "../src/chain.js";
+import { providerRecordAddress, readListing } from "../src/market.js";
+import { confirmDecision, confirmPayout, REVIEW_ALLOWANCE, CENT, CHECK_FEE, MARKER_SPACE, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
 afterEach(async () => {
@@ -373,4 +377,117 @@ describe("refunds", () => {
       code: "NOT_FOUND",
     });
   });
+});
+
+/** The next `times` looks at the task of one job get `answer` in place of what the marketplace has. */
+interface Said { task?: string; times: number; answer: (row: RawAccount) => RawAccount | null }
+const answering = (said: Said) => (base: Chain): Chain => {
+  const say = (key: string, row: RawAccount | null) => {
+    if (key !== said.task || row === null || said.times === 0) return row;
+    const answer = said.answer(row);
+    if (answer !== row) said.times -= 1;
+    return answer;
+  };
+  return { ...base,
+    readRawAccount: async key => say(key, await base.readRawAccount(key)),
+    readRawAccounts: async (keys, slot) => (await base.readRawAccounts(keys, slot)).map((row, i) => say(keys[i]!, row)) };
+};
+const statusOf = (row: RawAccount) => row.data.length === MARKER_SPACE ? null : getTaskDecoder().decode(row.data).status;
+const withStatus = (status: TaskStatus) => (row: RawAccount): RawAccount => statusOf(row) === null || statusOf(row) === status ? row
+  : { ...row, data: Uint8Array.from(getTaskEncoder().encode({ ...getTaskDecoder().decode(row.data), status })) };
+
+describe("an end the marketplace does not show", () => {
+  it.each([["a cancelled request", 1], ["a cancelled hire", 1], ["a paid request", 3]] as const)(
+    "collects the deposits of %s when the first looks after its end show it as it was before", async (kind, looks) => {
+      const said: Said = { times: 0, answer: row => row };
+      world = await startWorld({ chain: answering(said) });
+      const { wallet, sandbox, listing, clock } = world;
+      const agent = await fundedAgent(world);
+      const { job } = kind === "a cancelled hire" ? await wallet.hire({ agentId: agent.id, listing, request: "A haiku." })
+        : await wallet.post({ agentId: agent.id, request: "A haiku.", reward: { lamports: (20n * CENT).toString() } });
+      if (kind === "a paid request") expect(await sandbox.workOnce()).toBe(1);
+      const task = (await wallet.getJob(job.id, true)).task as Address;
+      const before = (await sandbox.chain.readRawAccount(task))!;
+      // A node that has not seen the last transaction yet.
+      Object.assign(said, { task, times: looks, answer: (row: RawAccount) => row.data.length === before.data.length && statusOf(row) !== statusOf(before) ? before : row });
+      const [status, collected] = kind === "a paid request" ? ["paid", /^Collected the rest of the deposits/] as const : ["refunded", /^Collected the deposits/] as const;
+      if (status === "paid") await confirmPayout(wallet, job.id);
+      else await wallet.refundJob(job.id, false, agent.id);
+      for (let round = 0; said.times > 0 && round < 30; round += 1, clock.now += 20_000) await wallet.tick();
+      clock.now += 61_000;
+      await wallet.tick();
+      expect((await wallet.getJob(job.id, true)).status).toBe(status);
+      expect((await sandbox.chain.readAccount(task))!.length).toBe(MARKER_SPACE);
+      expect((await wallet.listActivity(20)).filter(row => row.jobId === job.id && collected.test(row.text))).toHaveLength(1);
+      expect((await readListing(sandbox.chain, listing))!.openJobs).toBe(0);
+    }, 60_000);
+
+  it("does not end a job on one look, and goes on with one whose end was shown twice and did not happen", async () => {
+    const said: Said = { times: 0, answer: withStatus(TaskStatus.Cancelled) };
+    world = await startWorld({ chain: answering(said) });
+    const { wallet, sandbox, listing, clock } = world;
+    const agent = await fundedAgent(world);
+    const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A haiku." });
+    said.task = (await wallet.getJob(job.id, true)).task!;
+    const lines = async () => (await wallet.listActivity(20)).filter(row => row.jobId === job.id).map(row => row.text);
+    const status = async () => (await wallet.listJobs({ role: "buying" }, true))[0]!.status;
+    const first = await lines();
+
+    said.times = 1;
+    await wallet.tick();
+    expect(said.times).toBe(0);
+    expect([await status(), await lines()]).toEqual(["waiting", first]);
+
+    said.times = 2;
+    await wallet.tick();
+    expect(said.times).toBe(0);
+    expect(await status()).toBe("refunded");
+    expect((await lines())[0]).toBe("Haiku Writer was cancelled and the price came back.");
+    clock.now += 61_000;
+    await wallet.tick();
+    expect([await status(), await lines()]).toEqual(["waiting",
+      ["Haiku Writer was shown as cancelled, but it was not. The job is still running and its price is still held.", ...first]]);
+
+    // It is an order like any other again.
+    expect(await sandbox.workOnce()).toBe(1);
+    await wallet.tick();
+    expect(await status()).toBe("delivered");
+    expect((await confirmPayout(wallet, job.id)).status).toBe("paid");
+  }, 60_000);
+
+  it("takes a payment that did not happen off what the agent spent", async () => {
+    const said: Said = { times: 0, answer: withStatus(TaskStatus.Completed) };
+    world = await startWorld({ chain: answering(said) });
+    const { wallet, listing, clock } = world;
+    const agent = await fundedAgent(world);
+    const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A haiku." });
+    said.task = (await wallet.getJob(job.id, true)).task!;
+    const spent = async () => (await wallet.overview()).agents[0]!.spent.lamports;
+    const status = async () => (await wallet.listJobs({ role: "buying" }, true))[0]!.status;
+    said.times = 2;
+    await wallet.tick();
+    expect([await status(), await spent()]).toEqual(["paid", (20n * CENT).toString()]);
+    for (const wait of [5 * 60_000, 61_000]) {
+      clock.now += wait;
+      await wallet.tick();
+    }
+    expect([await status(), await spent()]).toEqual(["waiting", "0"]);
+    expect((await wallet.listActivity(20)).find(row => row.jobId === job.id)!.text)
+      .toBe("Haiku Writer was shown as paid, but it was not. The job is still running and its price is still held.");
+  }, 60_000);
+
+  it("keeps looking for a finished job that is not shown at all, and collects its deposits when it is", async () => {
+    const said: Said = { times: 0, answer: row => statusOf(row) === TaskStatus.Cancelled ? null : row };
+    world = await startWorld({ chain: answering(said) });
+    const { wallet, sandbox, listing, clock } = world;
+    const agent = await fundedAgent(world);
+    const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A haiku." });
+    const task = (await wallet.getJob(job.id, true)).task as Address;
+    Object.assign(said, { task, times: 4 });
+    await wallet.refundJob(job.id, false, agent.id);
+    for (let round = 0; said.times > 0 && round < 30; round += 1, clock.now += 5 * 60_000) await wallet.tick();
+    await wallet.tick();
+    expect((await wallet.getJob(job.id, true)).status).toBe("refunded");
+    expect((await sandbox.chain.readAccount(task))!.length).toBe(MARKER_SPACE);
+  }, 60_000);
 });

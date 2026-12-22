@@ -1816,34 +1816,53 @@ async function buyerPaidModerationRecords(
   return records;
 }
 
+/** How a job ended: paid to the provider, or its price given back to the buyer. */
+export type JobEnd = "paid" | "refunded";
+
+/** The end the marketplace shows for a job, or null while it shows none. */
+export function shownEnd(status: ChainTaskStatus | null | undefined): JobEnd | null {
+  return status === "completed" ? "paid" : status === "cancelled" ? "refunded" : null;
+}
+
+/**
+ * The marketplace does not show a finished job where one was expected: it shows none at all (`shown` is null), one that
+ * waits for another settlement, or one that did not end as recorded (`shown` is what it says). A node that is a little
+ * behind answers like this for a moment, so nothing is final here: the caller looks again.
+ */
+export class EndNotShown extends WalletError {
+  constructor(readonly shown: ChainTaskStatus | null) {
+    super("NOT_AVAILABLE", "The marketplace does not show the end of this job yet. Try again in a moment.", { retryable: true });
+  }
+}
+
 /**
  * Tidy a finished job: release the provider's capacity slot and collect the
  * deposits that can come back. Revision 9: the job's record is compacted
  * into a small marker and the rest of its deposit comes back, with the
  * safety-check record the buyer paid for and any escrow left behind. Safe to
  * call again: on a marker it collects what is still left, and it returns null
- * when there is nothing left to collect.
+ * when there is nothing left to collect. Only the marker says so: anything
+ * else than a finished job throws {@link EndNotShown}. `end` is how the job
+ * ended by this wallet's records.
  */
 export async function sendTidy(
   chain: Chain,
   buyer: KeyPairSigner,
   task: Address,
   providerAgent: Address | null,
+  end?: JobEnd,
 ): Promise<string | null> {
-  const instruction = await prepareTidy(chain, buyer, task, providerAgent);
+  const instruction = await prepareTidy(chain, buyer, task, providerAgent, end);
   return instruction ? (await chain.clientFor(buyer).send([instruction])).signature : null;
 }
 
-export async function prepareTidy(chain: Chain, buyer: TransactionSigner, task: Address, providerAgent: Address | null) {
+export async function prepareTidy(chain: Chain, buyer: TransactionSigner, task: Address, providerAgent: Address | null, end?: JobEnd) {
   const read = await facade.readTask(snapshotReader(chain), task);
-  if (read.kind === "missing") return null;
-  if (read.kind === "task") {
-    const status = Number(read.task.status);
-    if (status !== TaskStatus.Completed && status !== TaskStatus.Cancelled) return null;
-    if (read.task.currentWorkers !== 0) return null;
-  } else if (read.marker.creator !== buyer.address) {
-    return null;
-  }
+  if (read.kind === "missing" || (read.kind === "closed" && read.marker.creator !== buyer.address)) throw new EndNotShown(null);
+  const status = read.kind === "closed" ? read.status : taskStatusName(read.task);
+  if (shownEnd(status) === null || (end && shownEnd(status) !== end)) throw new EndNotShown(status);
+  // Another worker's part of it is still to be settled.
+  if (read.kind === "task" && read.task.currentWorkers !== 0) throw new EndNotShown(null);
   const closed = read.kind === "closed";
 
   // A marker has no hire link or job-spec pointer left to close.

@@ -426,8 +426,8 @@ export function followOrder(agent: Standing | undefined, job: Pick<JobRecord, "i
     return;
   }
   // Given up, and its task stands on the marketplace after all: found late, or sent before this wallet's folder came back
-  // some minutes older. It counts again, whatever is left.
-  if (order.state === "gone") order.state = "open";
+  // some minutes older. It counts again, whatever is left. So does one whose recorded end did not happen.
+  if (order.state === "gone" || job.outcome === null) order.state = "open";
   // It stands there, so no later step of it is the one that makes it.
   if (["hired", "active", "done"].includes(job.phase)) order.creation ??= "found on the marketplace";
   if (job.outcome === "paid") order.state = "paid";

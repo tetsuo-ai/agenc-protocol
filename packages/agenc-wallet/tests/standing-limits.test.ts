@@ -355,6 +355,15 @@ describe("an order and its job", () => {
     expect(left(owner)).toMatchObject({ orders: 2, spendCents: 2500 });
     expect(paymentRefusal(owner.standing, "a", 1n, undefined, NOW)).toMatch(/not made/);
   });
+  it("counts again when a recorded end did not happen", () => {
+    for (const outcome of ["refunded", "paid"] as const) {
+      const owner = ordered();
+      followOrder(owner, job({ phase: "done", outcome }));
+      followOrder(owner, job());
+      expect(left(owner)).toMatchObject({ orders: 2, spendCents: 1500 });
+      expect(owner.standing.orders.a!.state).toBe("open");
+    }
+  });
   it("keeps the price of a paid one, and of one nobody knows about", () => {
     const owner = ordered();
     followOrder(owner, job({ phase: "done", outcome: "problem" }));

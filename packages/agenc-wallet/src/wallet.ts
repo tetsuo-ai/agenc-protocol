@@ -197,6 +197,8 @@ import {
   readAgent,
   readHireableListing,
   hireableListingTerms,
+  shownEnd,
+  EndNotShown,
   readListing,
   readProgramAccount,
   readTask,
@@ -260,6 +262,7 @@ import {
   StateStore,
   type ApprovalRecord,
   type AgentRecord,
+  type ChainTaskStatus,
   type JobRecord,
   type OfferRecord,
   type WalletState,
@@ -465,6 +468,10 @@ const MARKET_JOB_MS = 60_000;
 const IDLE_JOB_MS = 5 * 60_000;
 /** A saved refund time stays while the chain's clock gives one less than this away from it. */
 const REFUND_TIME_SLACK_MS = 60_000;
+/** An end this wallet booked is taken back when the marketplace still does not show it this long after it first did not. */
+const END_DOUBT_MS = 60_000;
+/** How the line about a refund in USDC starts when its transaction is not known. */
+const REFUND_RECORDED = "Refund recorded for ";
 const FROZEN_JOB_MS = 15 * 60_000;
 /** While someone looks, the cards waiting for the person are read from the chain at most this often. */
 const QUOTE_REFRESH_LOOKING_MS = 60_000;
@@ -5685,7 +5692,7 @@ export class AgencWallet {
       const refund = signature ? usdcRefundActivity(this.#store, draft, entry, this.mainAddress) : undefined;
       this.#note(draft, {
         kind: refund?.kind ?? (entry.mint ? "note" : "refunded"),
-        text: refund?.text ?? (entry.mint ? `Refund recorded for ${entry.title} to ${entry.payer === "agent" ? "the agent's balance" : "your main balance"}. Check USDC credits on Home.` : isRequest(entry)
+        text: refund?.text ?? (entry.mint ? `${REFUND_RECORDED}${entry.title} to ${entry.payer === "agent" ? "the agent's balance" : "your main balance"}. Check USDC credits on Home.` : isRequest(entry)
           ? `${entry.title} was cancelled and the reward came back.`
           : `${entry.title} was cancelled and the price came back.`),
         ...(entry.mint && {mint:entry.mint}),
@@ -5712,6 +5719,21 @@ export class AgencWallet {
     }
   }
 
+  /** Add what a job cost to what its buyer has spent in all, or take it off again (`#takeEndBack`). */
+  #countPaid(draft: WalletState, job: JobRecord, units: bigint): void {
+    const add = (spent: string | undefined): string => {
+      const total = BigInt(spent ?? "0") + units;
+      return (total > 0n ? total : 0n).toString();
+    };
+    const agent = draft.agents[job.agentId];
+    if (job.mint) {
+      if (agent) agent.usdcSpent = add(agent.usdcSpent);
+      else draft.mainUsdcSpent = add(draft.mainUsdcSpent);
+    } else if (agent !== undefined) agent.spentLamports = add(agent.spentLamports);
+    // A request the person posted from the main balance.
+    else if (job.agentId === "") draft.mainSpentLamports = add(draft.mainSpentLamports);
+  }
+
   #recordPaid(jobId: string, signature: string | null): void {
     this.#forgetWorker(jobId);
     this.#patchJob(jobId, (entry, draft) => {
@@ -5720,16 +5742,7 @@ export class AgencWallet {
       entry.chainStatus = "completed";
       entry.outcome = "paid";
       if (signature !== null) entry.signatures.accept = signature;
-      const agent = draft.agents[entry.agentId];
-      if (entry.mint) {
-        if (agent) agent.usdcSpent = String(BigInt(agent.usdcSpent ?? "0") + BigInt(entry.priceLamports));
-        else draft.mainUsdcSpent = String(BigInt(draft.mainUsdcSpent ?? "0") + BigInt(entry.priceLamports));
-      } else if (agent !== undefined) {
-        agent.spentLamports = (BigInt(agent.spentLamports) + BigInt(entry.priceLamports)).toString();
-      } else if (entry.agentId === "") {
-        // A request the person posted from the main balance.
-        draft.mainSpentLamports = (BigInt(draft.mainSpentLamports ?? "0") + BigInt(entry.priceLamports)).toString();
-      }
+      this.#countPaid(draft, entry, BigInt(entry.priceLamports));
       this.#note(draft, {
         kind: "paid",
         text: entry.mint ? `Total price for ${entry.title}.` : `Paid for ${entry.title}.`,
@@ -5744,6 +5757,42 @@ export class AgencWallet {
     this.#emit({ type: "activity" });
     this.#emit({ type: "overview" });
     this.#sellerSeesPaid(this.#store.state.jobs[jobId]?.task ?? null);
+  }
+
+  /** When the marketplace first showed a job without the end this wallet booked for it. */
+  readonly #endDoubtedAt = new Map<string, number>();
+
+  /**
+   * The marketplace shows a job without the end this wallet booked. A node that is a little behind does so for a moment.
+   * When it is still so a minute later, that end did not happen: the job goes on from what the marketplace shows, what
+   * was counted for the end is taken off, and its line in the activity gives way to one that says so. True then.
+   */
+  #takeEndBack(job: JobRecord, shown: ChainTaskStatus): boolean {
+    const now = this.#now(), since = this.#endDoubtedAt.get(job.id);
+    if (since === undefined || now < since) this.#endDoubtedAt.set(job.id, now);
+    if (since === undefined || now - since < END_DOUBT_MS) return false;
+    this.#endDoubtedAt.delete(job.id);
+    this.#patchJob(job.id, (entry, draft) => {
+      const paid = entry.outcome === "paid";
+      if (paid) this.#countPaid(draft, entry, -BigInt(entry.priceLamports));
+      entry.phase = "active";
+      entry.outcome = null;
+      entry.chainStatus = shown;
+      entry.error = null;
+      delete entry.finalDeliveryChecked;
+      delete entry.paidDeliveryRetry;
+      // It may have been booked before the job's text was published. `#stepTrack` goes back to that step.
+      if (entry.publicationVerified !== true && !entry.signatures.activate) entry.publicationVerified = false;
+      draft.activity = draft.activity.filter(row => row.jobId !== entry.id || !(row.kind === "paid" || row.kind === "refunded" ||
+        (row.kind === "note" && row.text.startsWith(REFUND_RECORDED))));
+      this.#note(draft, { kind: "note", agentId: entry.agentId === "" ? null : entry.agentId, jobId: entry.id,
+        text: `${entry.title} was shown as ${paid ? "paid" : "cancelled"}, but it was not.` + (shownEnd(shown) !== null ? ""
+          : ` The job is still running and its ${isRequest(entry) ? "reward" : "price"} is still held.`) });
+    });
+    this.#dropBalances();
+    this.#emit({ type: "activity" });
+    this.#emit({ type: "overview" });
+    return true;
   }
 
   /**
@@ -5800,6 +5849,8 @@ export class AgencWallet {
       return;
     }
     this.#absent.delete(job.id);
+    // An end that no transaction of this wallet caused is booked only when a second look says the same.
+    if (shownEnd(seen.status) !== null && (await inspectJob(this.#chain, task, null))?.status !== seen.status) return;
 
     if (job.terms?.contest) {
       await this.#trackContest(job, seen, protectFiles);
@@ -6900,6 +6951,12 @@ export class AgencWallet {
       job = this.#jobRecord(job.id);
     }
 
+    if (job.phase === "done" && seen) {
+      if (shownEnd(seen.status) === job.outcome) this.#endDoubtedAt.delete(job.id);
+      else if (!this.#takeEndBack(job, seen.status)) return;
+      job = this.#jobRecord(job.id);
+    }
+
     // Keep live entries usable during an RPC history outage. A terminal task
     // stays retryable until its historical submissions have been recovered.
     const historyPage = await this.#chain.contestHistory?.(task, job.contestCursor ?? null, job.contestCheckpoint).catch(error => {
@@ -6937,7 +6994,13 @@ export class AgencWallet {
     const outstanding = terminal ? claims.map(({ claim, workerAuthority }) => ({ claim, workerAuthority })) : [];
     const canCancel = !!seen && !terminal && !live.length && (status === "open" || (status === "in_progress" && clock > seen.deadline + NO_SHOW_GRACE_SECS));
     const address = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
-    const canClean = terminal && !claims.length && !!await prepareTidy(this.#chain, createNoopSigner(address), task, null);
+    // Null: nothing is left to collect. Undefined: other shares are open, or the marketplace does not show the end yet.
+    let notShown: EndNotShown | undefined;
+    const cleanup = terminal && !claims.length ? await prepareTidy(this.#chain, createNoopSigner(address), task, null).catch((error: unknown) => {
+      if (error instanceof EndNotShown) return void (notShown = error);
+      throw error;
+    }) : undefined;
+    const canClean = !!cleanup;
     const scanned = terminal && !!historyPage && !historyPage.checkpoint?.before && !historyPage.checkpoint?.rows.some(row => !row.events);
     if (job.contestScanned !== scanned || JSON.stringify(historyPage?.checkpoint) !== JSON.stringify(job.contestCheckpoint) || (historyPage?.cursor && job.contestCursor !== historyPage.cursor) || JSON.stringify(previous) !== JSON.stringify(all) ||
         job.contestReleaseOpen !== releaseOpen || job.chainStatus !== status || job.contestCleanup !== canClean ||
@@ -6951,7 +7014,7 @@ export class AgencWallet {
         record.contestCancel = canCancel;
         record.contestClaims = outstanding;
         record.contestCleanup = canClean;
-        if (terminal) record.tidied = !claims.length && !canClean;
+        if (terminal) record.tidied = cleanup === null;
         record.chainStatus = status;
         if (seen?.deadline) record.deadline = seen.deadline;
       });
@@ -6971,6 +7034,7 @@ export class AgencWallet {
     }
     if (job.phase !== "done" && status === "completed") this.#recordPaid(job.id, null);
     if (job.phase !== "done" && status === "cancelled") this.#recordRefund(job.id, null, null);
+    if (notShown) throw notShown;
   }
 
   #confirmContest(job: JobRecord, signature: string) {
@@ -7335,6 +7399,11 @@ export class AgencWallet {
           this.#log(`paid account lookup: ${describeError(error)}`);
           return null;
         });
+        if (seen && shownEnd(seen.status) !== "paid") {
+          if (this.#takeEndBack(job, seen.status)) return;
+          throw new EndNotShown(seen.status);
+        }
+        if (seen) this.#endDoubtedAt.delete(job.id);
         if (seen?.status === "completed" && seen.submission?.status === SubmissionStatus.Accepted) {
           this.#patchJob(job.id, (entry) => {
             entry.result = null;
@@ -7370,7 +7439,7 @@ export class AgencWallet {
     const tidy = async (): Promise<string | null> => {
       const confirmedTidy = childForJob(this.#store.state, job)?.purchaseSends?.find(a => a.step === "tidy" && a.outcome === "landed");
       const sent = confirmedTidy?.signature ?? await withPurchaseStep(this.#store, this.#chain, job, "tidy", purchaseStepFee(this.#chain, job.approvedCosts),
-        () => sendTidy(this.#chain, payer, job.task as Address, this.#provider(job)));
+        () => sendTidy(this.#chain, payer, job.task as Address, this.#provider(job), job.outcome === "problem" ? undefined : job.outcome ?? undefined));
       // What came back, for the activity line (rt10: "Collected the deposits" named no amount), read from
       // this tidy's own transaction: housekeeping tidies jobs of one payer in parallel, so the payer's
       // balance before and after can include another job's tidy or hold.
@@ -7394,8 +7463,14 @@ export class AgencWallet {
       return sent;
     };
     // Not alongside the check for money that arrived in the main balance.
-    const signature =
-      job.payer === "main" ? await this.#lock(MAIN_KEY, tidy) : await tidy();
+    const collect = () => job.payer === "main" ? this.#lock(MAIN_KEY, tidy) : tidy();
+    const signature = await collect().catch((error: unknown) => {
+      if (error instanceof EndNotShown && error.shown !== null && this.#takeEndBack(job, error.shown)) return undefined;
+      // Not yet: `#advance` tries again after a while.
+      throw error;
+    });
+    if (signature === undefined) return;
+    this.#endDoubtedAt.delete(job.id);
     this.#store.update((draft) => {
       const entry = draft.jobs[job.id];
       if (entry === undefined) return;
@@ -13561,7 +13636,8 @@ export class AgencWallet {
     for (const job of Object.values(state.jobs)) {
       if (this.#ownerAway(job)) continue;
       if (["cleared", "hiring", "hired"].includes(job.phase)) return true;
-      if (job.phase === "done" && !job.tidied && !this.#awaitsDeliveryLook(job)) return true;
+      // One whose clean-up has to wait keeps that wait, and no quick pace for the rest.
+      if (job.phase === "done" && !job.tidied && !this.#awaitsDeliveryLook(job) && (this.#failedRetryAt(job) ?? 0) <= this.#now()) return true;
     }
     return Object.values(state.agents).some((agent) =>
       this.#earn.state(agent.id).state === "working" || (agent.earn.pendingListingSends?.length ?? 0) > 0 ||
