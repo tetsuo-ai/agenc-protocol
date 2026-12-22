@@ -14,6 +14,9 @@ type Purpose = taskThread.ExchangePurpose;
 export const digest = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const fail = (): never => { throw new Error("The private job exchange could not verify this handoff."); };
 
+/** The other party signed something this job cannot use. It says nothing about the events after it, or about the network. */
+export class UnusableEvent extends Error { override name = "UnusableEvent"; }
+
 export async function confirmedParties(chain: Chain, task: Address, worker: Address, room: string): Promise<Parties> {
   const [claim] = await findClaimPda({ task, bidder: worker });
   const [job, agent, held, now] = await Promise.all([readTask(chain, task), readAgent(chain, worker),
@@ -187,15 +190,21 @@ export class JobExchange {
     if (![parties.buyer, parties.authority].includes(this.signer.address)) return fail();
     const peer = this.signer.address === parties.buyer ? parties.authority : parties.buyer;
     const key = this.journal.read<Awaited<ReturnType<typeof taskThread.createExchangeKey>>>("key/" + taskThread.exchangeContext(parties));
-    if (!key || (purpose === "inputs" && peer !== parties.buyer) || (purpose === "output" && peer !== parties.authority)) return fail();
-    const bytes = await taskThread.openPacket(packet, parties, peer, purpose, key.privateKey);
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (!key) return fail();
+    if ((purpose === "inputs" && peer !== parties.buyer) || (purpose === "output" && peer !== parties.authority))
+      throw new UnusableEvent("The private job exchange could not verify this handoff.");
+    try {
+      const bytes = await taskThread.openPacket(packet, parties, peer, purpose, key.privateKey);
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch (cause) { throw new UnusableEvent("The private job exchange could not read this event.", { cause }); }
   }
 
   async receiveBundle(packet: Packet, purpose: "inputs" | "output", commitment: string) {
     if (purpose === "inputs") await this.checkRequirement({ version: 1, required: true, commitment });
     const bundle = await this.receive<PrivateBundle>(packet, purpose);
-    if (bundleManifest(bundle) !== commitment) return fail();
+    let manifest: string | null = null;
+    try { manifest = bundleManifest(bundle); } catch { /* no bundle at all */ }
+    if (manifest !== commitment) throw new UnusableEvent("The private job exchange could not verify this handoff.");
     return bundle;
   }
 

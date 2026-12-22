@@ -128,7 +128,7 @@ function claimData(claimedAt = 1_700_000_000n): Uint8Array {
 let heldJobSpec: () => Promise<Uint8Array> = async () => new Uint8Array();
 
 /** A worker holding a claim on TASK, whose work exits with an error every time. */
-async function heldJob(options: { instructions?:string; task?: Uint8Array; inARow?: number } = {}) {
+async function heldJob(options: { instructions?:string; task?: Uint8Array; inARow?: number; acceptance?: string[] } = {}) {
   const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-retries-"));
   const state = emptyState();
   state.openClaim = {
@@ -140,7 +140,7 @@ async function heldJob(options: { instructions?:string; task?: Uint8Array; inARo
   state.consecutiveFailures = options.inARow ?? 0;
   saveState(stateDir, state);
 
-  const payload = { title: "Write a line", instructions: options.instructions ?? "Write one line." };
+  const payload = { title: "Write a line", instructions: options.instructions ?? "Write one line.", ...(options.acceptance && { acceptance: options.acceptance }) };
   const digest = await values.canonicalJobSpecHash(payload);
   const body = new TextEncoder().encode(
     JSON.stringify({
@@ -513,6 +513,58 @@ describe("a job with several places that another worker delivered on first", () 
       expect(runs()).toBe(0);
       expect(loadState(stateDir).openClaim).toMatchObject({ task: TASK, phase: "claimed" });
     }
+  });
+});
+
+describe("a job that waits for its buyer's private files", () => {
+  /** An automatic job with private files, claimed `minutes` ago, whose buyer handed nothing over. */
+  async function privateJob(minutes: number) {
+    const held = await heldJob({ acceptance: [`Private input handoff v1: ${"ab".repeat(32)}`] });
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const claimedAgo = (value: number) => held.accounts.set(claimPda, claimData(BigInt(1_800_000_000 - value * 60)));
+    claimedAgo(minutes);
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    held.ctx.client = { send } as unknown as MarketplaceClient;
+    const open = vi.fn(async () => ({ state: "waiting" as const }));
+    held.ctx.roomWork = { admit: async () => {}, open };
+    return { ...held, send, open, claimedAgo };
+  }
+
+  it("looks for them with every pass, and gives the claim back before its free first hour ends", async () => {
+    const { ctx, stateDir, send, open, runs, claimedAgo, events } = await privateJob(1);
+    for (const minutes of [1, 2, 30, 49]) {
+      claimedAgo(minutes);
+      expect(await resumeOpenClaim(ctx, agent)).toEqual({ status: "held", task: TASK });
+    }
+    expect(open).toHaveBeenCalledTimes(4);
+    expect(send).not.toHaveBeenCalled();
+    claimedAgo(52);
+    await resumeOpenClaim(ctx, agent);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0].some((ix) => [...(ix.data ?? []).slice(0, 8)].join() === [...RELEASE_CLAIM_DISCRIMINATOR].join())).toBe(true);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, consecutiveFailures: 0, failedJobs: [expect.objectContaining({ task: TASK, claimReleased: true,
+      reason: "the buyer's private files did not arrive, so the claim was given back within its first hour and the deposit came back" })] });
+    expect(events).toContainEqual({ event: "claim.released", task: TASK, how: "released", signature: "release-sig", depositBack: true });
+    expect(runs()).toBe(0);
+  });
+
+  it("waits on once the hour is over: giving it back would pay the deposit to the buyer", async () => {
+    const { ctx, stateDir, send } = await privateJob(59);
+    expect(await resumeOpenClaim(ctx, agent)).toEqual({ status: "held", task: TASK });
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir).openClaim).toMatchObject({ task: TASK, phase: "claimed" });
+  });
+
+  it("leaves a job a person chose to that person", async () => {
+    const { ctx, stateDir, send } = await privateJob(52);
+    const state = loadState(stateDir);
+    state.openClaim!.chosen = true;
+    saveState(stateDir, state);
+    ctx.withChosenRoom = (work) => work(new AbortController().signal);
+    ctx.checkChosenRoom = async () => {};
+    expect(await resumeOpenClaim(ctx, agent)).toEqual({ status: "held", task: TASK });
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir).openClaim).toMatchObject({ task: TASK, chosen: true });
   });
 });
 

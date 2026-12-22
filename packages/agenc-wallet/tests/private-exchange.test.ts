@@ -7,6 +7,7 @@ import { afterEach, expect, it } from "vitest";
 import { ExchangeJournal, JobExchange, stagePrivateInputs, digest, bundleManifest, openBuyerOutput, protectOutput, requireHandoff } from "../src/private-inputs.js";
 import { acceptImportReceipt, handoffView, importAndAcknowledge } from "../src/exchange-relay.js";
 import { JobConversation } from "../src/job-conversation.js";
+import { JobExchangeSession } from "../src/job-exchange-session.js";
 const roots: string[] = [];
 afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
@@ -94,6 +95,69 @@ it.each(["compact", "UUID"])("resumes each question once and advances past a sec
   expect((await buyerThread.view()).waiting?.question).toBe(next.id);
   const expired = new JobConversation(receive, deadline, () => deadline);
   await expect(expired.send({ ...question, id: taskThread.newExchangeId() }, bk)).rejects.toThrow(/deadline/);
+});
+
+/** Both sides of one exchange, over a relay that keeps the events in order. */
+async function sessions() {
+  const made = await setup();
+  const packets: taskThread.SignedPacket[] = [];
+  const relay = {
+    async put(_exchange: JobExchange, packet: taskThread.SignedPacket) {
+      if (!packets.some(other => other.signature === packet.signature)) packets.push(packet);
+      return packets.length;
+    },
+    async next(_exchange: JobExchange, after: number) { return packets[after] ? { packet: packets[after]!, cursor: after + 1 } : null; },
+  };
+  const session = (exchange: JobExchange) => new JobExchangeSession(exchange, relay as never, 2_000, made.requirement, () => 1_000);
+  return { ...made, packets, buyerSide: session(made.send), sellerSide: session(made.receive), session };
+}
+
+it("passes over an event the other side got wrong and still receives the files after it", async () => {
+  const { send, requirement, parts, wk, bk, buyer, packets, buyerSide, sellerSide } = await sessions();
+  await sellerSide.join();
+  await buyerSide.join();
+  // A reply to nothing, a message nobody can open, and files that are not the agreed ones.
+  packets.push(await send.prepare(parts, "message", { id: "c".repeat(32), kind: "reply", parent: "d".repeat(32), body: "An answer to nothing." }, wk, "lost reply"));
+  packets.push(await taskThread.signPacket({ ...parts, sender: buyer.address, purpose: "message", id: "e".repeat(32) }, JSON.stringify([bk.payload, "AA==", "AA==", "AA=="]), buyer));
+  packets.push(await send.prepare(parts, "inputs", { version: 1, salt: "f".repeat(64), text: "", files: [] }, wk, "other files"));
+  await buyerSide.refresh();
+  const preview = (await buyerSide.grantPreview())!;
+  await buyerSide.release(preview.parties, preview.keySignature);
+  await sellerSide.refresh();
+  expect(await sellerSide.status()).toMatchObject({ state: "waitingForRoom", cursor: packets.length, entries: [], waiting: null });
+  expect((await sellerSide.roomInputs()).bundle.files.map(file => file.name)).toEqual(["sales.csv"]);
+  expect((await sellerSide.conversation.view()).skipped).toBe(3);
+  // The files are the only thing that was taken over.
+  expect(requirement.commitment).toBe((await sellerSide.roomInputs()).requirement.commitment);
+});
+
+it("stays where it is when the network fails, and reads the same event again", async () => {
+  const { receive, packets, buyerSide, sellerSide, send, parts, wk } = await sessions();
+  await sellerSide.join();
+  await buyerSide.join();
+  const note = { id: taskThread.newExchangeId(), kind: "progress" as const, parent: null, body: "The files follow." };
+  packets.push(await send.prepare(parts, "message", note, wk, note.id));
+  await sellerSide.refresh();
+  const again = { ...note, id: taskThread.newExchangeId(), body: "They are ready." };
+  packets.push(await send.prepare(parts, "message", again, wk, again.id));
+  const live = receive.live;
+  let left = 3;
+  Object.assign(receive, { live: async () => { if (left-- <= 0) throw new Error("fetch failed"); return live(); } });
+  await expect(sellerSide.refresh()).rejects.toThrow("fetch failed");
+  Object.assign(receive, { live });
+  expect(await sellerSide.status()).toMatchObject({ cursor: packets.length - 1 });
+  expect(await sellerSide.refresh()).toMatchObject({ cursor: packets.length, entries: [{ message: note }, { message: again }] });
+  expect((await sellerSide.conversation.view()).skipped).toBeUndefined();
+});
+
+it("takes no receipt for files it never handed over, and goes on reading", async () => {
+  const { receive, requirement, parts, bk, packets, buyerSide, sellerSide } = await sessions();
+  await buyerSide.join();
+  await sellerSide.join();
+  packets.push(await receive.confirmImport(requirement, { room: parts.room, version: 1, manifest: requirement.commitment, commitment: requirement.commitment }, bk));
+  const note = { id: taskThread.newExchangeId(), kind: "progress" as const, parent: null, body: "Waiting for your files." };
+  packets.push(await receive.prepare(parts, "message", note, bk, note.id));
+  expect(await buyerSide.refresh()).toMatchObject({ receipt: null, cursor: packets.length, entries: [{ message: note }] });
 });
 
 it("refuses unsafe paths, modified bytes, unapproved recipients and substituted keys", async () => {

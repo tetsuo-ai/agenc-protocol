@@ -7,7 +7,7 @@ import { conversationPage, isShareMessage, JobConversation } from "./job-convers
 import { CHILD_SHARE_MESSAGE } from "./purchase-admission.js";
 import { verifyChildShare } from "./child-share.js";
 import type { ChildShareBinding } from "./client/child-hire.js";
-import { digest, JobExchange, protectOutput, type Packet, type PrivateBundle } from "./private-inputs.js";
+import { digest, JobExchange, protectOutput, UnusableEvent, type Packet, type PrivateBundle } from "./private-inputs.js";
 
 interface Mailbox {
   peerKey?: Packet;
@@ -15,6 +15,12 @@ interface Mailbox {
   receipt?: ExchangeReceipt;
   /** Supplier share approvals signed by this order's buyer, verified on arrival. */
   shares?: { binding: ChildShareBinding; proof: string }[];
+}
+
+/** True for an event the other party got wrong. Any other failure (the network, this computer) goes on to the caller. */
+function passUnusable(error: unknown): true {
+  if (!(error instanceof UnusableEvent)) throw error;
+  return true;
 }
 
 /** Scoped host controller used by the wallet broker and worker. The caller
@@ -42,13 +48,15 @@ export class JobExchangeSession {
   }
 
   /** Synchronize a bounded page. Apply each event durably before advancing
-   * the cursor. Replaying after a crash repeats only idempotent writes. */
+   * the cursor. Replaying after a crash repeats only idempotent writes. An
+   * event of the other party that this job cannot use is passed over. */
   async refresh() {
     for (let count = 0; count < 16; count++) {
       const thread = await this.conversation.view();
       const event = await this.relay.next(this.exchange, thread.cursor);
       if (!event) break;
       const { packet, cursor } = event;
+      let unusable = false;
       if (packet.header.sender !== this.exchange.signer.address) {
         const p = await this.exchange.live();
         const peer = this.exchange.signer.address === p.buyer ? p.authority : p.buyer;
@@ -56,8 +64,8 @@ export class JobExchangeSession {
         const { id, read } = await this.mailbox(p);
         if (packet.header.purpose === "key") this.exchange.journal.write(id, { ...read(), peerKey: packet });
         if (packet.header.purpose === "inputs" && this.required) {
-          await this.exchange.receiveBundle(packet, "inputs", this.required.commitment);
-          this.exchange.journal.write(id, { ...read(), inputs: packet });
+          unusable = await this.exchange.receiveBundle(packet, "inputs", this.required.commitment).then(() => false, passUnusable);
+          if (!unusable) this.exchange.journal.write(id, { ...read(), inputs: packet });
         }
         if (packet.header.purpose === "message" && packet.header.sender === p.buyer && this.exchange.signer.address === p.authority) {
           const message = await this.exchange.receive<JobMessage>(packet, "message").catch(() => null);
@@ -69,11 +77,12 @@ export class JobExchangeSession {
           }
         }
         if (packet.header.purpose === "receipt" && this.required) {
-          const receipt = await acceptImportReceipt(this.exchange, this.required, packet);
-          this.exchange.journal.write(id, { ...read(), receipt });
+          const receipt = await acceptImportReceipt(this.exchange, this.required, packet).catch(error => { passUnusable(error); return null; });
+          if (receipt) this.exchange.journal.write(id, { ...read(), receipt });
+          else unusable = true;
         }
       }
-      await this.conversation.ingest(cursor, packet);
+      await this.conversation.ingest(cursor, packet, unusable);
     }
     return this.status();
   }

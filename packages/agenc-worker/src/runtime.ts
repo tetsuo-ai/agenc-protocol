@@ -1508,27 +1508,31 @@ function noteJobWait(
 
 /** Seconds left for a release to land before the claim's release grace ends. */
 export const RELEASE_LANDING_MARGIN_SECS = 120;
-/** In the last this-many seconds of the release grace, an unfetchable spec releases the claim. */
+/** In the last this-many seconds of the release grace, a job that still waits for others releases the claim. */
 const RELEASE_DECISION_WINDOW_SECS = 600;
 
 /**
  * Revision 9: a claim given back within its first hour keeps its deposit.
- * When the job spec cannot be fetched after the claim, the job keeps waiting
- * while there is time, but its next try comes before the last ten minutes of
- * that hour. In those minutes, if the spec still cannot be fetched, the claim
- * is released and the deposit comes back. Later than that the job waits as
- * before (an expiry or a release would then send the deposit to the buyer).
- * Returns true when the claim was released and the job given up.
+ * When a job waits after the claim for what only others can bring (its job
+ * spec, the buyer's private files), it keeps waiting while there is time, but
+ * its next try comes before the last ten minutes of that hour. In those
+ * minutes, if `missing` is still not there, the claim is released and the
+ * deposit comes back. Later than that the job waits as before (an expiry or a
+ * release would then send the deposit to the buyer). A chosen job is its
+ * owner's to give back, and one that was delivered once is never given back
+ * for waiting. Returns true when the claim was released and the job given up.
  */
-async function releaseWithinGraceIfUnfetchable(
+async function releaseBeforeGraceEnds(
   ctx: WorkerContext,
   agent: WorkerAgent,
   task: Address,
   decodedTask: Task,
+  missing: string,
 ): Promise<boolean> {
   const marker = loadState(ctx.stateDir).openClaim;
   // noteJobWait may already have given the job up.
   if (marker === null || marker.task !== task) return false;
+  if (marker.chosen || marker.revisionSubmissionCount !== undefined || marker.submission !== undefined) return false;
   if (
     (decodedTask.status !== TaskStatus.InProgress && decodedTask.status !== TaskStatus.PendingValidation) ||
     decodedTask.taskType === TaskType.Competitive ||
@@ -1544,7 +1548,7 @@ async function releaseWithinGraceIfUnfetchable(
   if (left < RELEASE_LANDING_MARGIN_SECS) return false;
   if (left > RELEASE_DECISION_WINDOW_SECS) {
     const retryBy = Date.now() + (left - RELEASE_DECISION_WINDOW_SECS) * 1_000;
-    if (marker.retryAt === undefined || Date.parse(marker.retryAt) > retryBy) {
+    if (marker.retryAt !== undefined && Date.parse(marker.retryAt) > retryBy) {
       const state = loadState(ctx.stateDir);
       if (state.openClaim?.task === task) {
         state.openClaim = {
@@ -1557,13 +1561,13 @@ async function releaseWithinGraceIfUnfetchable(
     return false;
   }
   try {
+    if (await readSubmission(ctx, agent, task) !== null) return false;
     const signature = await sendReleaseClaim(ctx, agent, task, decodedTask,claim.claimedAt + BigInt(values.CLAIM_RELEASE_GRACE_SECS) + 1n);
     const state = loadState(ctx.stateDir);
     if (state.openClaim?.task === task) {
       giveUpJob(ctx, state, state.openClaim, {
         cause: "attempts",
-        reason:
-          "the job spec could not be fetched, so the claim was given back within its first hour and the deposit came back",
+        reason: `${missing}, so the claim was given back within its first hour and the deposit came back`,
         rewardAmount: decodedTask.rewardAmount.toString(),
         claimReleased: true,
       });
@@ -1579,6 +1583,9 @@ async function releaseWithinGraceIfUnfetchable(
     return false;
   }
 }
+
+/** The start of the reason of a job given back because its buyer never handed over the private files it names. */
+export const BUYER_FILES_MISSING = "the buyer's private files did not arrive";
 
 /**
  * The start of the reason a job is given up for when the seller's setup
@@ -2261,8 +2268,10 @@ async function runAndSaveResult(
     const questions = await ctx.roomWork?.questions?.(binding);
     if (questions && await waitForRoomAnswer(ctx.stateDir, task, questions)) return { status: "held", task };
     const turn = await ctx.roomWork?.open(binding);
-    if (turn?.state === "waiting" || (privateInputs && (!turn || turn.state === "ordinary")))
+    if (turn?.state === "waiting" || (privateInputs && (!turn || turn.state === "ordinary"))) {
+      await releaseBeforeGraceEnds(ctx, agent, task, decodedTask, BUYER_FILES_MISSING);
       return { status: "held", task };
+    }
     if (turn?.state === "resume") {
       // No new executor or model authorization. The host joins the original run.
       if (!evidenceState.openClaim?.modelBudget || evidenceState.openClaim.modelBudget.remainingCents !== 0)
@@ -3781,7 +3790,7 @@ export async function resumeOpenClaim(
       noteJobWait(ctx, task, "the job spec", reason, decodedTask.rewardAmount);
       // A delivery made before a change request already had its deposit back.
       if (!marker.chosen && !revisionRound) {
-        await releaseWithinGraceIfUnfetchable(ctx, agent, task, decodedTask);
+        await releaseBeforeGraceEnds(ctx, agent, task, decodedTask, "the job spec could not be fetched");
       }
     } else {
       noteJobFailure(ctx, task, `the job spec could not be checked: ${reason}`, {

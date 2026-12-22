@@ -1,7 +1,7 @@
 import type { KeyPairSigner } from "@solana/kit";
 import { taskThread } from "@tetsuo-ai/marketplace-sdk";
 import { type ExchangeReceipt, type PrivateRequirement } from "./client/job-exchange.js";
-import { type Packet, type PrivateBundle, bundleManifest, JobExchange } from "./private-inputs.js";
+import { type Packet, type PrivateBundle, bundleManifest, JobExchange, UnusableEvent } from "./private-inputs.js";
 
 /** Configured by the wallet host. A job or a peer cannot redirect private
  * data or credentials by supplying a URL. A read signature is short-lived. */
@@ -80,9 +80,11 @@ export async function importAndAcknowledge(exchange: JobExchange, requirement: P
 export async function acceptImportReceipt(exchange: JobExchange, requirement: PrivateRequirement, ack: Packet) {
   const p = await exchange.live();
   const receipt = await exchange.receive<ExchangeReceipt>(ack, "receipt");
-  if (p.buyer !== exchange.signer.address || receipt.commitment !== requirement.commitment || receipt.manifest !== requirement.commitment ||
-      receipt.version !== 1 || receipt.room !== p.room) throw new Error("The room receipt does not match this job.");
+  if (p.buyer !== exchange.signer.address || receipt?.commitment !== requirement.commitment || receipt.manifest !== requirement.commitment ||
+      receipt.version !== 1 || receipt.room !== p.room) throw new UnusableEvent("The room receipt does not match this job.");
   // Recheck that this particular claim and room received a grant from this buyer.
+  if (exchange.journal.read("grant/" + requirement.commitment + taskThread.exchangeContext(p)) === undefined)
+    throw new UnusableEvent("The room receipt names files that were not handed over.");
   await exchange.inputs(requirement);
   exchange.journal.write("receipt/" + taskThread.exchangeContext(p) + requirement.commitment, receipt);
   return receipt;

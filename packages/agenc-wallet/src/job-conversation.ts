@@ -1,6 +1,6 @@
 import { taskThread } from "@tetsuo-ai/marketplace-sdk";
 import { jobMessageIdPattern, type JobMessage } from "./client/job-exchange.js";
-import { JobExchange, digest, type Parties } from "./private-inputs.js";
+import { JobExchange, UnusableEvent, digest, type Parties } from "./private-inputs.js";
 import { CHILD_SHARE_MESSAGE, reservedPurchaseText } from "./purchase-admission.js";
 
 /** The buyer wallet's signed supplier share approval rides the order exchange as a progress message.
@@ -22,6 +22,8 @@ interface Thread {
   entries: ConversationEntry[];
   waiting: WaitingQuestion | null;
   outbox: taskThread.SignedPacket[];
+  /** Events of the other party that this job could not use and that were passed over. */
+  skipped?: number;
 }
 
 const messageId = new RegExp(jobMessageIdPattern);
@@ -84,15 +86,26 @@ export class JobConversation {
     return packet;
   }
 
-  async ingest(cursor: number, packet: taskThread.SignedPacket) {
+  /**
+   * `unusable`: the caller found that this event of the other party makes no sense for the job. Such an event, and a
+   * message that answers nothing, is counted and passed over, so the ones after it are still read.
+   */
+  async ingest(cursor: number, packet: taskThread.SignedPacket, unusable = false) {
     const p = await this.exchange.live();
     const own = packet.header.sender === this.exchange.signer.address;
-    const incoming = packet.header.purpose === "message" && !own ? await this.exchange.receive<JobMessage>(packet, "message") : null;
+    let incoming: JobMessage | null = null;
+    if (packet.header.purpose === "message" && !own) {
+      try { incoming = await this.exchange.receive<JobMessage>(packet, "message"); }
+      catch (error) { if (!(error instanceof UnusableEvent)) throw error; unusable = true; }
+    }
     await taskThread.verifyPacket(packet, p, packet.header.sender, packet.header.purpose);
     const thread = this.state(p);
     if (cursor <= thread.cursor) return;
     if (cursor !== thread.cursor + 1) throw new Error("Read the preceding job event first.");
-    if (incoming && !isShareMessage(incoming)) this.apply(thread, p, packet.header.sender, incoming);
+    if (incoming && !isShareMessage(incoming)) {
+      try { this.apply(thread, p, packet.header.sender, incoming); } catch { unusable = true; }
+    }
+    if (unusable) thread.skipped = (thread.skipped ?? 0) + 1;
     if (own) thread.outbox = thread.outbox.filter(it => it.signature !== packet.signature);
     thread.cursor = cursor;
     this.exchange.journal.write(threadId(p), thread);
