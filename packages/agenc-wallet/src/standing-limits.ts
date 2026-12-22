@@ -294,6 +294,13 @@ function tooMuchNetwork(record: StandingRecord, more: bigint): string | null {
     ? "The network cost left in the limits does not cover this." : null;
 }
 
+/** Why the agent may not put a service on offer for this network fee, or null. Limits that are over say nothing here. Taking one off always may. */
+export function offerFeeRefusal(record: StandingRecord | undefined, fee: bigint, now: number): string | null {
+  if (record === undefined || record.offAt !== undefined || now >= record.limits.until) return null;
+  return networkUsed(record) + fee <= BigInt(record.limits.networkLamports) ? null
+    : "The network cost left in the limits does not cover putting this on offer, so the owner decides.";
+}
+
 /** Why this claim is outside the limits, in one sentence, or null. `rates`: every price it was seen at. */
 export function claimRefusal(record: StandingRecord | undefined, claim: ClaimFacts, rates: readonly number[], now: number): string | null {
   const over = closed(record, now);

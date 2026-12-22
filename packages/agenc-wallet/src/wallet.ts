@@ -3,6 +3,7 @@ import { claimFacts, claimRefusal, countClaim, countFinish, countStep, depositRe
 import { STANDING_CAPABILITIES, type LimitsInput, type LimitsView } from "./client/limits.js";
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
 import type { SharedReads } from "./shared-reads.js";
+import { offerFeeRefusal } from "./standing-limits.js";
 import { feeQuote, operationFee, withFeeLimit } from "./priority-fee.js";
 import { checkingOffer, forWorkAction, WorkDisplays } from "./simulation-previews.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
@@ -12705,6 +12706,11 @@ export class AgencWallet {
     return balance === undefined || balance >= deposit;
   }
 
+  /** Under limits a service goes back on offer only while its fee, and the one for taking it off again, is left in them. */
+  #offerFeeShort(agentId: string): string | null {
+    return currentApproval() ? null : offerFeeRefusal(this.#agentRecord(agentId).standing, 2n * this.#chain.transferFeeLamports, this.#chainNowMs());
+  }
+
   #wantsLive(agent: AgentRecord, offer: OfferRecord): boolean {
     return offer.wanted && this.#offOfferReason(agent, offer) === null;
   }
@@ -12784,6 +12790,7 @@ export class AgencWallet {
       if (
         wantLive &&
         state === LISTING_STATE_PAUSED &&
+        this.#offerFeeShort(agentId) === null &&
         // Back exactly as it was: same price, same words, where they are.
         sameChainTerms(account, storedTerms(offer)) &&
         (account.priceMint.__option === "Some" ? account.priceMint.value : undefined) === offer.mint &&
@@ -13000,6 +13007,8 @@ export class AgencWallet {
       return true;
     }
     if (state === LISTING_STATE_PAUSED) {
+      const short = this.#offerFeeShort(agentId);
+      if (short !== null) return settle("problem", short);
       const admit = await this.#listingChecks(agentId,[offer]);
       const current = this.#agentRecord(agentId);
       const latest = agentOffers(current).find((item) => item.id === offerId);
