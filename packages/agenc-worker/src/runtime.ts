@@ -394,7 +394,8 @@ export type WorkerContext = {
   budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
   /** Jobs whose claim or delivery was not there at the last looks, and since when (see `jobIsOver`). */
   goneLooks?: Map<string, number>;
-  checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; listing?: Address; signal?: AbortSignal; creator?: Address;
+  /** `specHash`: the fingerprint of the job's text, as this worker verified it. */
+  checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; specHash?: string; listing?: Address; signal?: AbortSignal; creator?: Address;
     privateInputs?: boolean; listingMetadata?: Uint8Array | null; requiredCapabilities?: bigint;
     revision?: boolean; reviewAttachments?: number; extraRoomFeatures?: boolean;
     acceptance?: readonly string[]; promptBytes?: number; firstRoundCents?: number; laterRoundCents?: readonly number[]; loginThroughMs?: number; deadlineMs?: number; reviewFiles?: number; policyOnly?:boolean; preview?:boolean }) => Promise<void | (() => void)>;
@@ -2307,7 +2308,7 @@ async function runAndSaveResult(
           if (capacity) requireRoundCapacity(join(ctx.modelSpendDir!, ctx.signer.address + "-" + claimAddress), capacity);
         }
         const deadlineMs = cutoff;
-        const ready = await ctx.checkExecutionReady?.({task,creator:decodedTask.creator,privateInputs,claimCounts:()=>claimModelCounts(ledger,justReserved),
+        const ready = await ctx.checkExecutionReady?.({task,specHash:bytesToHex(new Uint8Array(verified.jobSpecHash)),creator:decodedTask.creator,privateInputs,claimCounts:()=>claimModelCounts(ledger,justReserved),
           requiredCapabilities:decodedTask.requiredCapabilities,acceptance:brief.acceptance,listingMetadata:serviceMetadata ?? null,
           ...(binding.listing && {listing:binding.listing}),reviewFiles:reviewInputs?.length ?? 0,
           revision:!!revisionHash,reviewAttachments,extraRoomFeatures:requiresExtraRoom(decodedTask,payload),
@@ -2853,7 +2854,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       if (decodedTask.deadline > 0n) expires=start+1000*(Number(decodedTask.deadline)-chainNow)-999;
     }
     const requirements = {
-      task, creator: decodedTask.creator, privateInputs, listingMetadata, requiredCapabilities: decodedTask.requiredCapabilities,
+      task, specHash: bytesToHex(new Uint8Array(verified.jobSpecHash)), creator: decodedTask.creator, privateInputs, listingMetadata, requiredCapabilities: decodedTask.requiredCapabilities,
       extraRoomFeatures:requiresExtraRoom(decodedTask,verifiedSpec),
       acceptance, ...(loginThroughMs !== undefined && {loginThroughMs}), promptBytes: Buffer.byteLength(JSON.stringify(prompt)),
       ...(deadlineMs !== undefined && {deadlineMs}),
@@ -3917,7 +3918,7 @@ export async function resumeOpenClaim(
         requireClaimExecutor(ledger,ctx.executorIdentity(),needsPrivateRoom(payload),ctx.executorProgram?.());
       }
       await ctx.checkTextRevision?.({previous:{proofHashHex:hashHex(submission!.account.proofHash),resultData:new Uint8Array(submission!.account.resultData)}});
-      await ctx.checkExecutionReady?.({task,creator:decodedTask.creator,revision:true,preview:true,policyOnly:true,
+      await ctx.checkExecutionReady?.({task,specHash:bytesToHex(new Uint8Array(verified.jobSpecHash)),creator:decodedTask.creator,revision:true,preview:true,policyOnly:true,
         ...(ledger && {claimCounts:()=>claimModelCounts(ledger!)}),
         ...(marker.listing && {listing:marker.listing as Address}),listingMetadata,requiredCapabilities:decodedTask.requiredCapabilities,
         privateInputs:needsPrivateRoom(payload),acceptance:parseJobBrief(payload).acceptance,

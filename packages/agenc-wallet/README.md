@@ -501,7 +501,10 @@ A job is words a stranger wrote, handed to the executor to act on. The wallet
 bounds the money; what the job can read on the computer is the executor's
 business. A host whose executor cannot yet keep a job away from the person's
 files sets `earn.ownJobsOnly` in the start-up line: the agent then takes jobs
-only from this wallet's own addresses, and nothing a stranger wrote is run.
+only from this wallet's own addresses, and nothing a stranger wrote is run. The
+network's word for who posted a job is not enough: the wallet's own records must
+know the job, with the very text the worker was given. In every mode the job's
+program is told `own` only for such a job.
 `overview.earning` says which applies: `off`, `own-jobs` or `open`.
 
 ### Work done by hand

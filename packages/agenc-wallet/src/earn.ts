@@ -238,7 +238,9 @@ export interface EarnOptions {
   /**
    * Take jobs only from this wallet's own addresses: its main balance and its
    * agents. For a host whose executor cannot yet keep a stranger's job away
-   * from the person's files. Nothing a stranger wrote is then ever run.
+   * from the person's files. Nothing a stranger wrote is then ever run: a job
+   * counts as this wallet's own only when its own records know it, with the
+   * very text the worker was given.
    */
   ownJobsOnly?: boolean;
   /** Job texts may come from AgenC's own hosts at an inner address, as `HostedServicesOptions.innerContentHosts` says. */
@@ -258,6 +260,9 @@ export interface EarnOptions {
   /** Jobs given up in a row before the agent takes no new one (worker default 3). */
   maxFailedJobsInARow?: number;
 }
+
+/** Why a job that names this wallet as its buyer is left alone in {@link EarnOptions.ownJobsOnly}. */
+const NOT_OUR_JOB = "This wallet's records do not know this job.";
 
 export interface EarnAgent {
   /** A recovery-only lane may finish chosen work while the owner still has Earns on. */
@@ -459,6 +464,7 @@ export class EarnHost {
   readonly #notify: (agentId: string, notice: EarnNotice) => void;
   readonly #serves: (agentId: string) => boolean;
   readonly #ownAddresses: () => Address[];
+  readonly #ownJobText: (task: Address) => string | null;
   readonly #privateProcessing: (agentId: string, task: Address) => Promise<string | null>;
   readonly #running = new Map<string, Running>();
   /** Agents whose owner hands in a delivery of their own: their room stops, and none starts until it is kept (0.1.37). */
@@ -486,6 +492,8 @@ export class EarnHost {
     serves?: (agentId: string) => boolean;
     /** Every address of this wallet, for {@link EarnOptions.ownJobsOnly}. */
     ownAddresses?: () => Address[];
+    /** The fingerprint of the text of a job this wallet posted, from its own records. Null for any other job. */
+    ownJobText?: (task: Address) => string | null;
     /** The processing the buyer approved in this job's verified private inputs, or null. */
     privateProcessing?: (agentId: string, task: Address) => Promise<string | null>;
   }) {
@@ -518,6 +526,7 @@ export class EarnHost {
     this.#notify = deps.notify;
     this.#serves = deps.serves ?? (() => false);
     this.#ownAddresses = deps.ownAddresses ?? (() => []);
+    this.#ownJobText = deps.ownJobText ?? (() => null);
     this.#privateProcessing = deps.privateProcessing ?? (async () => null);
   }
 
@@ -1359,6 +1368,8 @@ export class EarnHost {
           break;
         case "task.execution-not-ready":
           this.#log(`earn ${agent.agentId}: job room not ready: ${String(event.reason ?? "")}`);
+          // Nothing is wrong with the room: the job is somebody else's.
+          if (String(event.reason).includes(NOT_OUR_JOB)) break;
           setState("error", "The job room is not ready. No job was taken.");
           break;
         case "task.execution-failed":
@@ -1579,6 +1590,10 @@ export class EarnHost {
       }).modelBudgetCents;
     };
     const roomWork = executor.isolatedJobRoom && executor.mode === "sandboxed" ? this.#options.roomWork?.(agent.agentId) : undefined;
+    /** The network says who posted a job and what its text is. Own is only one this wallet's records know, with that text. */
+    const verified = new Map<Address, string>();
+    const isOwn = (creator: Address, task: Address): boolean =>
+      this.#ownAddresses().includes(creator) && verified.has(task) && this.#ownJobText(task) === verified.get(task);
     const ctx: WorkerContext = {
       ...this.#chainContext(agent, stateDir),
       chosenRoomCurrent:()=>this.chosenRoomFor(agent.agentId),
@@ -1663,7 +1678,7 @@ export class EarnHost {
       executorForTask: async (task, address, reservedCents, listing, metadata, request, acceptance, budgetTotalCents, claimExpires, claimRound, beforeLaunch, earlierDeadlineMs, resumeRound) => {
         // The room enforces the public job's agreed outputs on export. A private job's are in its staged bundle.
         const outputs = acceptance ? outputAgreementFromSpec({ acceptance: [...acceptance] }) : undefined;
-        const ownRequest = this.#ownAddresses().includes(task.creator);
+        const ownRequest = isOwn(task.creator, address);
         const room = executor.isolatedJobRoom === true && executor.mode === "sandboxed";
         if (!ownRequest && (listing || metadata || this.ownJobsOnly) && !room)
           throw new Error("This buyer's hire requires the isolated job room.");
@@ -1731,9 +1746,11 @@ export class EarnHost {
         executorTimeoutMs: executor.timeoutMs,
       },
       log,
-      checkExecutionReady: async ({ listing, signal, creator, listingMetadata, privateInputs, requiredCapabilities,
+      checkExecutionReady: async ({ task, specHash, listing, signal, creator, listingMetadata, privateInputs, requiredCapabilities,
         acceptance, promptBytes, firstRoundCents, laterRoundCents, loginThroughMs, claimCounts, deadlineMs, reviewFiles, reviewAttachments, revision, extraRoomFeatures, preview, policyOnly }) => {
         if (!listing && entry.awaitingListings) throw new Error("Services are still being reconciled.");
+        if (creator && specHash && this.#ownAddresses().includes(creator)) verified.set(task, specHash);
+        if (creator && this.ownJobsOnly && !isOwn(creator, task)) throw new ExecutorCapabilityError(NOT_OUR_JOB);
         const terms = listingMetadata ? termsFor(listingMetadata) : agent.specialistTerms?.(requiredCapabilities ?? 0n);
         let outputs;
         try { outputs = acceptance && outputAgreementFromSpec({acceptance:[...acceptance]}); }
@@ -1742,7 +1759,7 @@ export class EarnHost {
         if (creator && this.connectedAgent(agent.agentId) && firstRoundCents === undefined && !preview)
           throw Object.assign(new Error("The job needs a verified model allowance."),{name:"ExecutorBudgetError"});
         return checkReady(signal, creator ? {
-          ...(claimCounts && {claimCounts}), source:this.#ownAddresses().includes(creator) ? "own" : "external", privateInputs:!!privateInputs,
+          ...(claimCounts && {claimCounts}), source:isOwn(creator, task) ? "own" : "external", privateInputs:!!privateInputs,
           servicePin:!!terms?.servicePin,...(terms?.servicePin && {serviceDigest:terms.servicePin.digest,verifiedPin:terms.servicePin}),reviewFiles:Math.max(reviewFiles ?? 0,reviewAttachments ?? 0),requiredFiles:outputs?.requiredFiles ?? [],
           verifiedAgreement:!!outputs,revision:!!revision,extraRoomFeatures:!!extraRoomFeatures || !!listingTerms?.childHire || listingTerms?.fulfilment?.privateInputs === true || (requiredCapabilities ?? 1n)>1n,
           allowTextOnly:outputs?.allowTextOnly ?? true,fileTransport:!!fileLinkPrefix,promptBytes:promptBytes ?? 0,

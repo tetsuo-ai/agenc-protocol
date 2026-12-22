@@ -1283,6 +1283,7 @@ export class AgencWallet {
         return agent !== undefined && agentOffers(agent).some((offer) => offer.wanted && offer.listed);
       },
       ownAddresses: () => this.#walletIds().map((entry) => entry.address),
+      ownJobText: (task) => Object.values(this.#store.state.jobs).find(job => job.task === task)?.jobSpecHashHex || null,
       privateProcessing: (agentId, task) => this.#verifiedProcessing(agentId, task),
     });
   }
