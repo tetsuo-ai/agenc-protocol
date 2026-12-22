@@ -117,6 +117,9 @@ it("rechecks the specific listing's advertised terms through a Core to Claude sw
   } finally { await earn.stopAll(); }
 });
 
+/** A job of which nobody else takes a share. */
+const NO_SHARES = { operatorFeeBps: 0, referrerFeeBps: 0 };
+
 it("hands the executor only the remaining chain time on the host monotonic clock", async () => {
   const earn = host({executor:{...local,argv:[...local.argv,"{jobDeadline}"]}},1000);
   void earn.start({agentId:"seller",signer:{address:"fake"} as unknown as KeyPairSigner,minRewardLamports:0n,solUsd:async()=>100});
@@ -124,7 +127,7 @@ it("hands the executor only the remaining chain time on the host monotonic clock
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as { executorForTask(...args:unknown[]):Promise<string[]> };
     const start = (await import("@tetsuo-ai/agenc-worker")).monotonicMs();
-    const result = await ctx.executorForTask({creator:"buyer",deadline:0n,rewardAmount:100000000n,rewardMint:none()},"task",undefined,null,null,undefined,undefined,undefined,1030n);
+    const result = await ctx.executorForTask({creator:"buyer",deadline:0n,rewardAmount:100000000n,rewardMint:none(),...NO_SHARES},"task",undefined,null,null,undefined,undefined,undefined,1030n);
     const until = Number(result.at(-1)?.replace("boot:",""));
     expect(until-start).toBeGreaterThanOrEqual(29000);
     expect(until-start).toBeLessThanOrEqual(30100);
@@ -239,7 +242,7 @@ it("hands a local room the agreed outputs even without a reservation or a pinned
   await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
   earn.stopAll?.();
   const ctx = seen.contexts.at(-1) as { executorForTask: (...args: unknown[]) => Promise<string[]> };
-  const task = { creator: "Buyer1111111111111111111111111111111111111", deadline: 99n, rewardAmount: 100_000_000n, rewardMint: none(), requiredCapabilities: 1n };
+  const task = { creator: "Buyer1111111111111111111111111111111111111", deadline: 99n, rewardAmount: 100_000_000n, rewardMint: none(), requiredCapabilities: 1n, ...NO_SHARES };
   const address = "Task11111111111111111111111111111111111111";
   const argv = await ctx.executorForTask(task, address, undefined, null, null, "Make the table.",
     [outputAgreementCriterion({ requiredFiles: ["report.csv"], allowTextOnly: false })]);
@@ -256,7 +259,7 @@ it.each([[0n, 90n, "90"], [150n, 90n, "90"], [75n, 90n, "75"]])("binds executor 
   try {
     await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as { executorForTask(...args: unknown[]): Promise<string[]> };
-    const argv = await ctx.executorForTask({creator:"buyer", deadline, rewardAmount:100_000_000n,rewardMint:none()}, "task",
+    const argv = await ctx.executorForTask({creator:"buyer", deadline, rewardAmount:100_000_000n,rewardMint:none(), ...NO_SHARES}, "task",
       undefined, null, null, undefined, undefined, undefined, expiry);
     expect(argv.at(-1)).toBe(expected);
   } finally { await earn.stopAll(); }
