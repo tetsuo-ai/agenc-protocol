@@ -250,6 +250,22 @@ describe("selling money safety", () => {
     await expect(wallet.approveEarnFunding(old.quoteId)).rejects.toMatchObject({ code: "BAD_REQUEST" });
   });
 
+  it("funds an agent only for the services and settings the quote was made for", async () => {
+    world = await startWorld({ earn: EARN });
+    const { wallet } = world;
+    const a = await wallet.createAgent();
+    await wallet.setOffer(a.id, OFFER);
+    const main = await world.balance(wallet.mainAddress);
+    const stale = await wallet.quoteEarn(a.id);
+    expect(stale.requiresApproval).toBe(true);
+    await wallet.setOffer(a.id, { ...OFFER, price: { lamports: "500000000" } });
+    await expect(wallet.approveEarnFunding(stale.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    expect([await world.balance(wallet.mainAddress), await world.balance(a.address)]).toEqual([main, 0n]);
+    const fresh = await wallet.quoteEarn(a.id);
+    await wallet.approveEarnFunding(fresh.quoteId);
+    expect(main - await world.balance(wallet.mainAddress)).toBe(BigInt(fresh.totalFromMain.lamports));
+  });
+
   it("rejects SOL and dollar prices above the worker cap, including edits", async () => {
     world = await startWorld({ earn: EARN });
     const { wallet } = world;

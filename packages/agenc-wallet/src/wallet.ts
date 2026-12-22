@@ -11060,8 +11060,8 @@ export class AgencWallet {
     await this.#lock(`offer:${agent.id}`, () => this.#lock(`funding:${agent.id}`, async () => {
       this.#checkPendingFunding(agent.id);
       this.#refuseIfRetired(this.#agentRecord(agent.id));
-      if (confirm && (confirm.agentId !== agent.id || confirm.action !== entry.action ||
-        entry.before !== this.#sellerRevision(this.#agentRecord(agent.id)))) {
+      if ((confirm && (confirm.agentId !== agent.id || confirm.action !== entry.action)) ||
+        entry.before !== this.#sellerRevision(this.#agentRecord(agent.id))) {
         throw new WalletError("PRICE_CHANGED", "The service or earning settings changed. Review a new quote.");
       }
       const balance = await this.#chain.getBalance(agent.address as Address);
