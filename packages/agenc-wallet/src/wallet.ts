@@ -5010,6 +5010,8 @@ export class AgencWallet {
     else if (childForJob(this.#store.state, job)) {
       const marker = childForJob(this.#store.state, job)!.send;
       const outcome = marker && await this.#chain.workOutcome?.(marker);
+      // A connection that is behind has not seen a hire that landed. It waits until the chain proves that it never can.
+      if (marker && outcome === "expired" && await this.#chain.sendNeverLands?.(marker).catch(() => false) !== true) return true;
       if (marker && (outcome === "expired" || outcome === "failed")) {
         const agent = this.#agentRecord(job.agentId);
         const debit = outcome === "expired" ? 0n : (await this.#chain.reviewDebit?.(marker.signature, agent.address as Address))?.fee;

@@ -292,6 +292,84 @@ it("keeps an unknown signed hire reserved across a restart and daily rollover, t
   expect(sends).toBe(1);
 }, 90000);
 
+it("keeps a supplier hire and its charge while a connection that is behind reads its signature as expired", async () => {
+  let drop = false;
+  let behind = false;
+  let sends = 0;
+  let landed: (() => Promise<unknown>) | undefined;
+  const { grant, request, seller } = await parent({
+    world: {
+      transport: (base) => ({
+        ...base,
+        async sendAndConfirm(tx) {
+          if (!drop) return base.sendAndConfirm(tx);
+          drop = false;
+          behind = true;
+          sends++;
+          landed = () => base.sendAndConfirm(tx);
+          throw new Error("Connection closed with the purchase outcome unknown.");
+        },
+      }),
+      chain: (chain) => ({
+        ...chain,
+        workOutcome: async (r) => (behind ? "expired" : chain.workOutcome!(r)),
+        sendNeverLands: async (r) => !behind && chain.sendNeverLands!(r),
+      }),
+    },
+  });
+  const { StateStore } = await import("../src/store.js");
+  const { remainingJobMicrocents } = await import("../src/job-money.js");
+  const room = () =>
+    remainingJobMicrocents(StateStore.open(world.dataDir + "/state.json", world.clock.now).state.agents[seller.id]!, world.clock.now);
+  const { wallet } = world;
+  const ask = await wallet.childHires.request(grant, request);
+  const before = room();
+  drop = true;
+  expect((await wallet.childHires.decide(grant.parentTask, ask.quote.id, true)).phase).toBe("dispatching");
+  const held = room();
+  expect(held).toBeLessThan(before);
+  await wallet.getJob(ask.child.jobId, true);
+  expect(room()).toBe(held);
+  expect((await wallet.childHires.timeline(grant.parentTask)).phase).toBe("dispatching");
+  await landed!();
+  behind = false;
+  await wallet.getJob(ask.child.jobId, true);
+  expect((await wallet.childHires.timeline(grant.parentTask)).child.task).toBeTruthy();
+  expect(sends).toBe(1);
+}, 90000);
+
+it("gives a supplier hire's charge back once the chain proves that it can never land", async () => {
+  let drop = false;
+  const { grant, request, seller } = await parent({
+    world: {
+      transport: (base) => ({
+        ...base,
+        async sendAndConfirm(tx) {
+          if (!drop) return base.sendAndConfirm(tx);
+          drop = false;
+          throw new Error("Connection closed with the purchase outcome unknown.");
+        },
+      }),
+    },
+  });
+  const { StateStore } = await import("../src/store.js");
+  const { remainingJobMicrocents } = await import("../src/job-money.js");
+  const room = () =>
+    remainingJobMicrocents(StateStore.open(world.dataDir + "/state.json", world.clock.now).state.agents[seller.id]!, world.clock.now);
+  const { wallet } = world;
+  const ask = await wallet.childHires.request(grant, request);
+  const before = room();
+  drop = true;
+  expect((await wallet.childHires.decide(grant.parentTask, ask.quote.id, true)).phase).toBe("dispatching");
+  expect(room()).toBeLessThan(before);
+  world.sandbox.market.svm.expireBlockhash();
+  await wallet.getJob(ask.child.jobId, true);
+  const view = await wallet.childHires.timeline(grant.parentTask);
+  expect(view.phase).toBe("failed");
+  expect(view.child.action).toBe("The supplier hire did not land.");
+  expect(room()).toBe(before);
+}, 90000);
+
 it("recovers an awaiting-publication escrow after restart without a second hire", async () => {
   let offline = false;
   const { grant, request } = await parent({
