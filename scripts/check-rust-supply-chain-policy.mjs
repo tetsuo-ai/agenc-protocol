@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1040,7 +1040,8 @@ function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
+// Node resolves symlinks in the module URL. macOS often keeps /var in argv.
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === SCRIPT_PATH) {
   try {
     main();
   } catch (error) {
