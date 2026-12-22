@@ -95,6 +95,28 @@ it("three cards are one call per refresh, and the list reads at most once a minu
   expect(await count()).toEqual([]);
 }, 120_000);
 
+it("gives a fresh card after a sleep that only the wall clock noticed", async () => {
+  world = await startWorld({ config: { now: () => Date.now() },
+    earn: { executor, chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 3_600_000 } });
+  const { wallet, sandbox } = world;
+  const { id } = await wallet.createAgent("Worker");
+  wallet.chooseWork(id, true);
+  const job = await sandbox.postOpenJob({ title: "Job", instructions: "Write one line.", rewardLamports: 50n * CENT, deadlineSeconds: 86_400 });
+  await wallet.fundAgent(id, { usdCents: 2000 });
+  await wallet.setPolicy(id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(wallet, id, true);
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.jobs.length === 1);
+  const card = await wallet.quoteWork(id, job.task, "claim");
+  expect((await wallet.quoteWork(id, job.task, "claim")).id).toBe(card.id);
+  // The computer was frozen for three hours: the claim clock stood still, the time of day moved on.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 3 * 3_600_000);
+  const after = await wallet.quoteWork(id, job.task, "claim");
+  expect(after.id).not.toBe(card.id);
+  expect(after.expiresAt).toBeGreaterThan(Date.now());
+  expect(wallet.pendingWork().map(quote => quote.id)).toEqual([after.id]);
+}, 120_000);
+
 it("a decision on a card gone stale still reads first and refuses a job no longer claimable", async () => {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
   world = await startWorld({ chain: chain => chainThrough(chain, () => connection.base), config: { now: () => Date.now() },

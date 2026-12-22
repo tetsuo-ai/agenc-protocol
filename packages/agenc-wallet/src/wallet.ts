@@ -9612,7 +9612,9 @@ export class AgencWallet {
         if (pending.agentId === agentId && pending.action === action && pending.job.task === task &&
             pending.job.proposal === view.proposal) {
           if (pending.job.claimId === view.claimId && pending.job.jobsOnly === view.jobsOnly &&
-              this.#workQuotes.get(pending.id)?.generation === generation && this.#workQuotes.get(pending.id)?.terms === terms && pending.expiresAt <= quote.expiresAt && pending.charge.usdCents === quote.charge.usdCents &&
+              this.#workQuotes.get(pending.id)?.generation === generation && this.#workQuotes.get(pending.id)?.terms === terms && pending.expiresAt <= quote.expiresAt &&
+              // A computer that is put to sleep can stop the claim clock with it. The time shown on the card is over then.
+              pending.expiresAt > this.#now() && pending.charge.usdCents === quote.charge.usdCents &&
             pending.dailyRemaining.lamports === quote.dailyRemaining.lamports) return forAgent || action === "submit" ? { ...pending, reused: true } : pending;
           this.#workQuotes.delete(pending.id);
         }
