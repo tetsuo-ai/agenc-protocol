@@ -920,6 +920,13 @@ function creationFailure(error: unknown, signed?: string): "refused" | "failed" 
   return "unknown";
 }
 
+/** Whether the SDK vouches that nothing was sent. Every error of it about a transaction that may be out names the signature. */
+function nothingSent(error: unknown): boolean {
+  for (let link = error, depth = 0; link instanceof Error && depth < 16; link = link.cause, depth++)
+    if (link instanceof AgencError) return link.signature === null;
+  return false;
+}
+
 function didNotReachMarketplace(what: "order" | "request"): string {
   return `The ${what} did not reach the marketplace. Nothing was spent.`;
 }
@@ -2768,9 +2775,17 @@ export class AgencWallet {
         ...(reservation && { charge: reservation }),
         ...(funding?.decision && { decision: funding.decision }),
       };
+      // Nothing was sent, so nothing of it can land: the day has its amount back. Any other failure keeps it.
+      const failed = (error: unknown): never => {
+        if (reservation && !funding?.approved && nothingSent(error)) this.#store.update(draft => {
+          const entry = draft.agents[agent.id]!;
+          entry.refills = entry.refills.filter(row => row.signature !== undefined || row.id !== reservation.id);
+        });
+        throw error;
+      };
       let signature: string;
       if (transportSignal()) {
-        signature = await withListingOperation(operation, () => this.#send(MAIN_KEY, recipient, lamports, fee, !!funding?.decision, funding?.admitted));
+        signature = await withListingOperation(operation, () => this.#send(MAIN_KEY, recipient, lamports, fee, !!funding?.decision, funding?.admitted)).catch(failed);
       } else {
         const signer = await this.#vault.signer(MAIN_KEY);
         const receipt = await sendOperation({ chain: this.#chain, store: this.#store, signer, id,
@@ -2787,7 +2802,7 @@ export class AgencWallet {
             if (operation.charge) entry.refills = entry.refills.filter(row => row.id !== operation.charge!.id);
             if (operation.decision) recordSellerDecision(entry, operation.decision, false, signed.signature, operation.lamports);
           },
-          instructions: [transferInstruction(signer, recipient, lamports)] });
+          instructions: [transferInstruction(signer, recipient, lamports)] }).catch(failed);
         if (receipt.state !== "confirmed") throw new WalletError("NETWORK", `Funding ${id} is ${receipt.state}. Check signature ${receipt.receipt.signature}.`);
         signature = receipt.receipt.signature;
       }
@@ -13573,6 +13588,7 @@ export class AgencWallet {
         await this.#mainToAgent(agent, amount, `Topped up ${agent.name}.`, {});
       } catch (error) {
         if (!(error instanceof WalletError)) throw error;
+        this.#log(`top-up ${agent.id}: ${describeSendFailure(error)}`);
         continue;
       }
     }

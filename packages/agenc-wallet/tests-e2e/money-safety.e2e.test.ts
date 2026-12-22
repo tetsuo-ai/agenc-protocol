@@ -237,6 +237,31 @@ describe("selling money safety", () => {
     expect(await world.balance(a.address)).toBe(0n);
   });
 
+  it.each(["a top-up", "the funding of its work"] as const)("gives %s that failed before it was signed back to the day", async what => {
+    let fail = false;
+    const lines: string[] = [];
+    world = await startWorld({ earn: EARN, config: { log: line => { lines.push(line); } }, transport: base => ({ ...base, async getLatestBlockhash() {
+      if (!fail) return base.getLatestBlockhash();
+      fail = false;
+      throw new Error("No answer.");
+    } }) });
+    const { wallet } = world;
+    const a = await wallet.createAgent();
+    const cap = Math.ceil((await wallet.quoteEarn(a.id)).totalFromMain.usdCents!);
+    await wallet.setPolicy(a.id, { askAboveCents: cap, refill: { enabled: true, topUpToCents: what === "a top-up" ? cap : 1, perDayCents: cap } });
+    const move = () => what === "a top-up" ? wallet.tick() : wallet.setEarn(a.id, true).then(() => undefined, () => undefined);
+    fail = true;
+    await move();
+    expect(fail).toBe(false);
+    expect(await world.balance(a.address)).toBe(0n);
+    expect(charges(a.id)).toEqual([]);
+    if (what === "a top-up") expect(lines).toContainEqual(expect.stringContaining("top-up"));
+    // The same day, once the network answers again.
+    await move();
+    expect(await world.balance(a.address)).toBeGreaterThan(0n);
+    expect(charges(a.id)).toHaveLength(1);
+  });
+
   it("does not share one agent's allowance or quote with another and expires old quotes", async () => {
     world = await startWorld({ earn: EARN });
     const { wallet, clock } = world;
