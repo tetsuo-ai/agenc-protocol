@@ -3,7 +3,7 @@
 import type { Address } from "@solana/kit";
 import { findTaskPda, parseAgencCoordinationEvents, values } from "@tetsuo-ai/marketplace-sdk";
 import { decodeResultPointer, digestFromPointer } from "./services.js";
-import { settlementIn, type SettlementHistoryRpc } from "./settlement.js";
+import { lookThrough, settlementIn, type HistoryLook, type SettlementHistoryRpc } from "./settlement.js";
 
 export interface SettledDelivery {
   worker: Address;
@@ -35,12 +35,9 @@ export async function settledDeliveryFromLogs(
 
 /** Only successful, matching settlements and program-authenticated logs count. */
 export async function readSettledDelivery(
-  rpc: SettlementHistoryRpc, task: Address, creator: Address, knownSignature?: string,
+  rpc: SettlementHistoryRpc, task: Address, creator: Address, knownSignature?: string, look?: HistoryLook,
 ): Promise<SettledDelivery | null> {
-  const read = async (signature: string) => {
-    const transaction = await rpc.getTransaction(signature, {
-      commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
-    }).send();
+  const read = async (transaction: unknown, signature: string) => {
     // Frozen exits also name the worker on refunds. Require the completion in this transaction.
     const settlement = settlementIn(transaction, task, signature, true);
     if (settlement?.creator !== creator) return null;
@@ -49,14 +46,10 @@ export async function readSettledDelivery(
     return settledDeliveryFromLogs(logs, task, creator, settlement.worker);
   };
   if (knownSignature) {
-    const delivery = await read(knownSignature);
+    const delivery = await read(await rpc.getTransaction(knownSignature, {
+      commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
+    }).send(), knownSignature);
     if (delivery) return delivery;
   }
-  const history = await rpc.getSignaturesForAddress(task, { limit: 100, commitment: "confirmed" }).send();
-  for (const entry of history) {
-    if (typeof entry.signature !== "string" || entry.err !== null || entry.signature === knownSignature) continue;
-    const delivery = await read(entry.signature);
-    if (delivery) return delivery;
-  }
-  return null;
+  return lookThrough(rpc, task, 100, read, Object.assign(look ?? {}, { known: knownSignature }));
 }

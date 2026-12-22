@@ -2,7 +2,7 @@
 // very transaction is final, and a computer that sleeps is often the second to see it.
 import type { Address } from "@solana/kit";
 import { AgencCoordinationInstruction as Ix } from "@tetsuo-ai/marketplace-sdk";
-import { parsedMarketInstruction, sentInstruction, SETTLEMENT_HISTORY_LIMIT, type SentInstruction, type SettlementHistoryRpc } from "./settlement.js";
+import { lookThrough, parsedMarketInstruction, sentInstruction, SETTLEMENT_HISTORY_LIMIT, type HistoryLook, type SentInstruction, type SettlementHistoryRpc } from "./settlement.js";
 
 /**
  * The job `instruction` ended, or null. It paid the job, or gave its price back. Since revision 9 a turn-down ends when its
@@ -31,14 +31,11 @@ function instructionsOf(answer: unknown, signature: string): SentInstruction[] {
     .flatMap(raw => sentInstruction(raw) ?? []);
 }
 
-/** The final transaction that ended `task`, from its own recent history on the chain, newest first. Null when none of it did. Throws when that cannot be read. */
-export async function readEndSignature(rpc: SettlementHistoryRpc, task: Address, limit: number = SETTLEMENT_HISTORY_LIMIT): Promise<string | null> {
-  const commitment = "finalized";
-  const history = await rpc.getSignaturesForAddress(task, { limit, commitment }).send();
-  for (const { signature, err } of history) {
-    if (typeof signature !== "string" || err !== null) continue;
-    const answer = await rpc.getTransaction(signature, { commitment, encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }).send();
-    if (instructionsOf(answer, signature).some(instruction => endedTask(instruction) === task)) return signature;
-  }
-  return null;
+/**
+ * The final transaction that ended `task`, from its own history on the chain, newest first. Null when this look did not find it
+ * (`lookThrough`). Throws when that cannot be read.
+ */
+export async function readEndSignature(rpc: SettlementHistoryRpc, task: Address, limit: number = SETTLEMENT_HISTORY_LIMIT, look?: HistoryLook): Promise<string | null> {
+  return lookThrough(rpc, task, limit, (answer, signature) =>
+    instructionsOf(answer, signature).some(instruction => endedTask(instruction) === task) ? signature : null, look, "finalized");
 }

@@ -1,6 +1,6 @@
 import type { Address } from "@solana/kit";
 import { findTaskPda, parseAgencCoordinationEvents } from "@tetsuo-ai/marketplace-sdk";
-import type { SettlementHistoryRpc } from "./settlement.js";
+import { lookThrough, SETTLEMENT_HISTORY_LIMIT, type HistoryLook, type SettlementHistoryRpc } from "./settlement.js";
 import type { HistoryTransaction } from "./review-history.js";
 
 export type EscrowReceipt = { status: "paid" | "refunded"; signature: string };
@@ -30,21 +30,12 @@ export async function readEscrowReceipt(
   rpc: SettlementHistoryRpc,
   task: Address,
   creator?: Address,
+  look?: HistoryLook,
 ): Promise<EscrowReceipt | null> {
-  const rows = await rpc.getSignaturesForAddress(task, { commitment: "confirmed", limit: 20 }).send();
-  for (const row of rows) {
-    if (row.err !== null || typeof row.signature !== "string") continue;
-    const tx = (await rpc
-      .getTransaction(row.signature, {
-        encoding: "jsonParsed",
-        commitment: "confirmed",
-        maxSupportedTransactionVersion: 0,
-      })
-      .send()) as HistoryTransaction | null;
-    if (tx?.meta?.err !== null || tx.transaction?.signatures?.[0] !== row.signature || !tx.meta.logMessages)
-      continue;
+  return lookThrough(rpc, task, SETTLEMENT_HISTORY_LIMIT, async (transaction, signature) => {
+    const tx = transaction as HistoryTransaction | null;
+    if (tx?.meta?.err !== null || tx.transaction?.signatures?.[0] !== signature || !tx.meta.logMessages) return null;
     const status = await escrowEvent(tx.meta.logMessages, task, creator);
-    if (status) return { status, signature: row.signature };
-  }
-  return null;
+    return status && { status, signature };
+  }, look);
 }

@@ -52,7 +52,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain, RawAccount } from "./chain.js";
 import type { MarketServices } from "./services.js";
-import type { SettlementFacts } from "./settlement.js";
+import { HistoryGoesOn, type SettlementFacts } from "./settlement.js";
 import { USDC_MINT } from "./client/format.js";
 import { isFirstPartyJob, tally, type FirstParty, type PaidJob, type TrustRecord } from "./trust.js";
 
@@ -272,8 +272,10 @@ async function readSettledJobs(
       lookups += 1;
       try {
         worker = await find(task as Address);
-      } catch {
-        failed = true;
+      } catch (error) {
+        // A long history: the next read goes on with it. Until then these records lack a job.
+        if (error instanceof HistoryGoesOn) out.pending += 1;
+        else failed = true;
         for (const agent of agents) out.unread.add(agent);
         continue;
       }
@@ -464,8 +466,9 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
         factLookups++;
         try {
           paid = await chain.findSettlement(task as Address, record.buyer as Address, { listing: listing === null, includeFrozen: true });
-        } catch {
-          factsFailed = true;
+        } catch (error) {
+          if (error instanceof HistoryGoesOn) pending++;
+          else factsFailed = true;
           unread.add(provider);
           continue;
         }

@@ -25,7 +25,7 @@ import {
   type RecordRow,
   type RecordSource,
 } from "../src/records.js";
-import type { SettlementFacts } from "../src/settlement.js";
+import { HistoryGoesOn, type SettlementFacts } from "../src/settlement.js";
 import { NO_FIRST_PARTY, type FirstParty } from "../src/trust.js";
 import { USDC } from "../src/token.js";
 import { describeService } from "../src/client/discovery-tool.js";
@@ -289,6 +289,27 @@ describe("reading a service's record", () => {
     const paid_jobs = "3 jobs, 0.01 SOL + 2.000002 USDC paid by 1 buyer";
     expect(describeService(service)).toMatchObject({ paid_jobs, provider: { paid_jobs } });
   });
+  it("is not complete while the history of one of its jobs is still read in parts, and counts the job afterwards", async () => {
+    const [listed, found] = [at(22), at(23)];
+    const marker = Uint8Array.from(getTaskMarkerEncoder().encode({ creator: BUYER, status: TaskStatus.Completed,
+      flags: 0, closedAt: 1n, reserved: new Uint8Array(6) }));
+    const facts = { worker: PROVIDER, listing: LISTING, priceLamports: PRICE, feeLamports: PRICE / 20n };
+    const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [listed, marker], [found, taskData({})]],
+      finished: { [PROVIDER]: [listed] }, settled: { [found]: PROVIDER } });
+    const goesOn = { settlement: 2, worker: 1 };
+    const input = { ...source(), settledBy: new Map(), settledFacts: new Map() };
+    const worker = input.chain.findSettlementWorker!;
+    input.chain.findSettlementWorker = async task => { if (goesOn.worker-- > 0) throw new HistoryGoesOn(); return worker(task); };
+    input.chain.findSettlement = async () => { if (goesOn.settlement-- > 0) throw new HistoryGoesOn(); return facts; };
+    const states = [];
+    for (let i = 0; i < 4; i++) {
+      const record = await readMarketRecord(input, [ROW]);
+      states.push([record.unread.has(PROVIDER), record.pending > 0, record.providers.get(PROVIDER)?.jobs ?? 0]);
+    }
+    expect(states.at(-1)).toEqual([false, false, 2]);
+    expect(states[0]).toEqual([true, true, 0]);
+  });
+
   it("counts a job only when its own record says it was finished and paid in SOL", async () => {
     const [done, running, inToken, missing, foreign] = [at(20), at(21), at(22), at(23), at(24)];
     const { read } = await world({

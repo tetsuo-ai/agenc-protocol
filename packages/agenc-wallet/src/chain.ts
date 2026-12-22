@@ -25,6 +25,7 @@ import {
 import {
   createMarketplaceClient,
   createRpcTransport,
+  facade,
   type MarketplaceClient,
   type RewardLookupTable,
   type ProgramAccountsSource,
@@ -44,8 +45,10 @@ import { readSettledDelivery, type SettledDelivery } from "./delivery-history.js
 import { readEndSignature } from "./job-end.js";
 import { assertSigningRevision, revisionGatedClient } from "./revision.js";
 import {
+  HistoryGoesOn,
   readSettlementFacts,
   readSettlementWorker,
+  type HistoryLook,
   type SettlementFacts,
 } from "./settlement.js";
 import { readProtocolConfig } from "./market.js";
@@ -174,7 +177,7 @@ export interface Chain {
   reviewHistory?(task: Address, claim: Address, before?: string): Promise<ReviewHistory>;
   /** Delivery commitment from a settled task's authenticated transaction history. */
   settledChildRound?(task: Address, claim: Address, signature: string): Promise<import("./client/reviews.js").ReviewedDelivery | undefined>;
-  findSettledDelivery?(task: Address, creator: Address, knownSignature?: string): Promise<SettledDelivery | null>;
+  findSettledDelivery?(task: Address, creator: Address, knownSignature?: string, look?: HistoryLook): Promise<SettledDelivery | null>;
   /**
    * The agent the transaction that settled a finished task paid, read from
    * the task's history on the chain; null when none of it settles the task.
@@ -853,16 +856,37 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     },
     gpa: rpc,
     contestHistory: (task, since, checkpoint) => network(() => readContestHistory(rpc, task, since, checkpoint)),
-    escrowReceipt: (task, creator) => network(() => readEscrowReceipt(rpc, task, creator)),
+    escrowReceipt: (task, creator) => lookOn("escrow", task, look => readEscrowReceipt(rpc, task, creator, look), false),
     findSettlementSignature: (task, worker) => findVerifiedSettlementSignature(rpc, task, undefined, worker),
-    findEndSignature: (task) => network(() => readEndSignature(rpc, task)),
+    findEndSignature: (task) => lookOn("end", task, look => readEndSignature(rpc, task, undefined, look), false),
     reviewHistory: (task, claim, before) => network(() => readReviewHistory(rpc, task, claim, reviewTransactions, before,
       async () => (await readProtocolConfig(chain)).maxClaimDuration)),
     settledChildRound: (task, claim, signature) => network(() => deliveryBeforeDecision(rpc, task, claim, {signature})),
-    findSettledDelivery: (task, creator, signature) => network(() => readSettledDelivery(rpc, task, creator, signature)),
-    findSettlementWorker: (task) => network(() => readSettlementWorker(rpc, task)),
-    findSettlement: (task, creator, options) =>
-      network(() => readSettlementFacts(rpc, task, creator, options)),
+    findSettledDelivery: (task, creator, signature, look = {}) =>
+      network(() => readSettledDelivery(rpc, task, creator, signature, Object.assign(look, { endedBy: () => endedBy(task) }))),
+    findSettlementWorker: (task) => lookOn("worker", task, look => readSettlementWorker(rpc, task, undefined, look), true),
+    findSettlement: (task, creator, options) => lookOn(`settlement ${options?.listing} ${options?.includeFrozen}`, task,
+      look => readSettlementFacts(rpc, task, creator, options, look), true),
+  });
+  /** When a job had ended, by its own record on the chain. Null when that does not say, or cannot be read now. */
+  const endedBy = async (task: Address): Promise<number | null> => {
+    const read = await facade.readTask(account => chain.readRawAccount(account), task).catch(() => null);
+    const at = read?.kind === "closed" ? read.marker.closedAt : read?.kind === "task" ? read.task.completedAt : 0n;
+    return at > 0n ? Number(at) : null;
+  };
+  /** Where the next look at a job's history goes on, by what is looked for (`lookThrough`). */
+  const looks = new Map<string, HistoryLook>();
+  /** `say`: that the history goes on is said with an error. Without it null means "not found so far". */
+  const lookOn = <T>(what: string, task: Address, read: (look: HistoryLook) => Promise<T | null>, say: boolean): Promise<T | null> => network(async () => {
+    const key = `${what} ${task}`;
+    const look: HistoryLook = { ...looks.get(key), endedBy: () => endedBy(task) };
+    const found = await read(look);
+    looks.delete(key);
+    if (found !== null || !look.before) return found;
+    if (looks.size >= 1_000) looks.delete(looks.keys().next().value!);
+    looks.set(key, { before: look.before });
+    if (say) throw new HistoryGoesOn();
+    return null;
   });
   const previews = new SimulationPreviews(chain);
   return chain;

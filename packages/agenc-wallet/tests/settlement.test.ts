@@ -1,7 +1,7 @@
 // Reading which agent a finished job paid from the transaction that settled
 // it: only the program's own settlement of that very job counts, and only
 // when the transaction went through.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   fixEncoderSize,
   getAddressDecoder,
@@ -36,13 +36,16 @@ import {
   getExpireRejectFrozenInstructionDataEncoder,
   getResolveRejectFrozenInstructionDataEncoder,
 } from "@tetsuo-ai/marketplace-sdk";
+import { createRpcChain, type RpcChainOptions } from "../src/chain.js";
 import {
+  HistoryGoesOn,
   readSettlementFacts,
   readSettlementWorker,
   settlementFactsIn,
   settlementFactsFromLogs,
   settlementOf,
   settlementWorkerIn,
+  type HistoryLook,
   type SentInstruction,
   type SettlementHistoryRpc,
 } from "../src/settlement.js";
@@ -183,6 +186,76 @@ describe("a job's history", () => {
   it("names nobody when none of it settles the job", async () => {
     const { rpc } = history([{ signature: "tidied", transaction: answer([asSent(tidy())], { signature: "tidied" }) }]);
     expect(await readSettlementWorker(rpc, TASK)).toBeNull();
+  });
+
+  /** `foreign` transactions that only name the job, sent at `at`, on top of the one that settled it at 1000. */
+  function longHistory(foreign: number, at: number | null, settled = true) {
+    const calls = { lists: 0, transactions: 0 };
+    const rows = [...Array.from({ length: foreign }, (_, i) => ({ signature: `foreign${i}`, err: null, blockTime: at === null ? null : BigInt(at) })),
+      ...(settled ? [{ signature: "settled", err: null, blockTime: 1_000n }] : []), { signature: "claimed", err: null, blockTime: 900n }];
+    const rpc: SettlementHistoryRpc = {
+      getSignaturesForAddress: (_task, { limit, before }) => ({ send: async () => {
+        calls.lists++;
+        const start = before === undefined ? 0 : rows.findIndex((row) => row.signature === before) + 1;
+        return rows.slice(start, start + limit);
+      } }),
+      getTransaction: (signature) => ({ send: async () => {
+        calls.transactions++;
+        return answer(signature === "settled" ? [asSent(accept())] : [], { signature });
+      } }),
+    };
+    return { rpc, calls };
+  }
+
+  it("goes on where the last look stopped, a bounded part each time", async () => {
+    // Sent in the minute the job ended, so nothing tells them apart before they are read.
+    const { rpc, calls } = longHistory(130, 1_030);
+    const look = { endedBy: async () => 1_000 };
+    const seen = [];
+    for (let i = 0; i < 7; i++) {
+      calls.transactions = 0;
+      seen.push([await readSettlementWorker(rpc, TASK, 20, look), "before" in look, calls.transactions]);
+    }
+    expect(seen).toEqual([...Array(6).fill([null, true, 20]), [WORKER, false, 11]]);
+  });
+
+  it("passes over what came after the end of the job without reading it", async () => {
+    const { rpc, calls } = longHistory(450, 2_000);
+    const endedBy = vi.fn(async () => 1_000);
+    expect(await readSettlementWorker(rpc, TASK, 20, { endedBy })).toBe(WORKER);
+    expect(calls).toEqual({ lists: 5, transactions: 1 });
+    expect(endedBy).toHaveBeenCalledTimes(1);
+    // A short history costs no look at the job's own record.
+    expect(await readSettlementWorker(longHistory(5, 2_000).rpc, TASK, 20, { endedBy })).toBe(WORKER);
+    expect(endedBy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the place of each look for the connection, and says that it is not done yet", async () => {
+    const { rpc, calls } = longHistory(30, 1_030);
+    const transport = (async ({ payload }: { payload: { id: string; method: string; params: never[] } }) => ({ jsonrpc: "2.0", id: payload.id,
+      result: payload.method === "getSignaturesForAddress" ? await rpc.getSignaturesForAddress(...(payload.params as unknown as Parameters<typeof rpc.getSignaturesForAddress>)).send()
+        : payload.method === "getTransaction" ? await rpc.getTransaction(...(payload.params as unknown as Parameters<typeof rpc.getTransaction>)).send()
+          : { context: { slot: 1n }, value: null } })) as unknown as NonNullable<RpcChainOptions["transport"]>;
+    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.example", transport, minRequestGapMs: 0 });
+    await expect(chain.findSettlementWorker!(TASK)).rejects.toBeInstanceOf(HistoryGoesOn);
+    // Another question about the same job has a place of its own.
+    expect(await chain.findEndSignature!(TASK)).toBeNull();
+    expect(await chain.findSettlementWorker!(TASK)).toBe(WORKER);
+    expect(await chain.findEndSignature!(TASK)).toBe("settled");
+    expect(calls.transactions).toBe(62);
+  });
+
+  it("does not look for ever: at most a thousand rows and twenty transactions a time, and from the start again after the end", async () => {
+    const long = longHistory(2_500, 2_000);
+    const look: HistoryLook = { endedBy: async () => 1_000 };
+    expect(await readSettlementWorker(long.rpc, TASK, 20, look)).toBeNull();
+    expect(long.calls).toEqual({ lists: 10, transactions: 0 });
+    expect(look.before).toBe("foreign999");
+    const none = longHistory(25, null, false);
+    const other: HistoryLook = {};
+    expect([await readSettlementWorker(none.rpc, TASK, 20, other), other.before]).toEqual([null, "foreign19"]);
+    expect([await readSettlementWorker(none.rpc, TASK, 20, other), other.before]).toEqual([null, undefined]);
+    expect(none.calls.transactions).toBe(26);
   });
 });
 

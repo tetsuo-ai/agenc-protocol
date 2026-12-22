@@ -18,6 +18,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { USDC_MINT } from "./client/format.js";
 import type { UsdcMovement } from "./client/money-operations.js";
+import { WalletError } from "./errors.js";
 
 /** One instruction of a transaction, as far as this file needs it. */
 export interface SentInstruction {
@@ -358,7 +359,7 @@ function logsOf(value: unknown): string[] | null {
   return Array.isArray(logs) && logs.every((line) => typeof line === "string") ? (logs as string[]) : null;
 }
 
-/** How far back a job's history is read for the transaction that paid for it. */
+/** How many of a job's transactions one look for its end reads. */
 export const SETTLEMENT_HISTORY_LIMIT = 20;
 
 /** The parts of a JSON-RPC client the history read needs. */
@@ -366,11 +367,75 @@ export interface SettlementHistoryRpc {
   getSignaturesForAddress(
     address: Address,
     config: { limit: number; commitment: "confirmed" | "finalized"; before?: Signature },
-  ): { send(): Promise<readonly { signature?: unknown; err?: unknown }[]> };
+  ): { send(): Promise<readonly { signature?: unknown; err?: unknown; blockTime?: unknown }[]> };
   getTransaction(
     signature: string,
     config: { commitment: "confirmed" | "finalized"; encoding: "jsonParsed"; maxSupportedTransactionVersion: 0 },
   ): { send(): Promise<unknown> };
+}
+
+/** One look through a job's history. `before` is where it starts, and afterwards where the next one goes on. */
+export interface HistoryLook {
+  before?: Signature;
+  /** Unix seconds by which the job had ended, or null when that is not known. Asked for only when the history is long. */
+  endedBy?: () => Promise<number | null>;
+  /** A transaction that was read already. */
+  known?: string;
+}
+
+/** A job's history goes on where one look stopped: what it looked for is not known yet, which is not "never". */
+export class HistoryGoesOn extends WalletError {
+  constructor() {
+    super("NETWORK", "The history of this job is long and is read in parts. Try again in a moment.", { retryable: true });
+  }
+}
+
+const HISTORY_ROWS = 100;
+const HISTORY_PAGES = 10;
+/** A block's own time and the time a program writes are the same clock. This much is left for rounding. */
+const ENDED_MARGIN_SECS = 60;
+
+/**
+ * Look for one transaction of a job, newest first: the first of which `read` makes something. Anybody can name a job's
+ * address in a transaction, so what is looked for can lie deep. Rows from after the job's end are passed over unread, one
+ * look reads `most` transactions at most, and `look` keeps the place for the next one. Null when this look did not find
+ * it. The whole history is read when `look.before` is gone then.
+ */
+export async function lookThrough<T>(
+  rpc: SettlementHistoryRpc,
+  task: Address,
+  most: number,
+  read: (transaction: unknown, signature: string) => Promise<T | null> | T | null,
+  look: HistoryLook = {},
+  commitment: "confirmed" | "finalized" = "confirmed",
+): Promise<T | null> {
+  let reads = 0;
+  let ended: number | null | undefined;
+  for (let page = 0; page < HISTORY_PAGES; page += 1) {
+    const rows = await rpc.getSignaturesForAddress(task, { limit: HISTORY_ROWS, commitment, ...(look.before && { before: look.before }) }).send();
+    if (ended === undefined && rows.length > most) ended = await look.endedBy?.() ?? null;
+    for (const { signature, err, blockTime } of rows) {
+      if (typeof signature !== "string") continue;
+      const later = ended != null && blockTime != null && Number(blockTime) > ended + ENDED_MARGIN_SECS;
+      if (err === null && !later && signature !== look.known) {
+        if (reads === most) return null;
+        reads += 1;
+        const found = await read(await rpc.getTransaction(signature, {
+          commitment, encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
+        }).send(), signature);
+        if (found !== null) {
+          delete look.before;
+          return found;
+        }
+      }
+      look.before = signature as Signature;
+    }
+    if (rows.length < HISTORY_ROWS) {
+      delete look.before;
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -385,31 +450,21 @@ export async function readSettlementFacts(
   task: Address,
   creator: Address,
   options: { listing?: boolean; limit?: number; includeFrozen?: boolean } = {},
+  look?: HistoryLook,
 ): Promise<SettlementFacts | null> {
-  const limit = options.limit ?? SETTLEMENT_HISTORY_LIMIT;
-  const history = await rpc.getSignaturesForAddress(task, { limit, commitment: "confirmed" }).send();
   let facts: SettlementFacts | null = null;
-  for (const entry of history) {
-    if (typeof entry.signature !== "string" || entry.err !== null) continue;
-    const transaction = await rpc
-      .getTransaction(entry.signature, {
-        commitment: "confirmed",
-        encoding: "jsonParsed",
-        maxSupportedTransactionVersion: 0,
-      })
-      .send();
+  const whole = await lookThrough(rpc, task, options.limit ?? SETTLEMENT_HISTORY_LIMIT, async (transaction, signature) => {
     if (facts === null) {
-      facts = await settlementFactsIn(transaction, task, entry.signature, creator, options.includeFrozen);
+      facts = await settlementFactsIn(transaction, task, signature, creator, options.includeFrozen);
       // Newest first: what was read before the settlement came after it.
-      if (facts !== null && options.listing !== true) return facts;
-      continue;
+      return options.listing === true ? null : facts;
     }
     // The hire came before the settlement: its event names the service.
     const logs = logsOf(transaction);
     const listing = logs === null ? null : hiredListingFromLogs(logs, task, creator, facts.worker);
-    if (listing !== null) return { ...facts, listing };
-  }
-  return facts;
+    return listing === null ? null : { ...facts, listing };
+  }, look);
+  return whole ?? facts;
 }
 
 /**
@@ -421,19 +476,7 @@ export async function readSettlementWorker(
   rpc: SettlementHistoryRpc,
   task: Address,
   limit: number = SETTLEMENT_HISTORY_LIMIT,
+  look?: HistoryLook,
 ): Promise<Address | null> {
-  const history = await rpc.getSignaturesForAddress(task, { limit, commitment: "confirmed" }).send();
-  for (const entry of history) {
-    if (typeof entry.signature !== "string" || entry.err !== null) continue;
-    const transaction = await rpc
-      .getTransaction(entry.signature, {
-        commitment: "confirmed",
-        encoding: "jsonParsed",
-        maxSupportedTransactionVersion: 0,
-      })
-      .send();
-    const worker = settlementWorkerIn(transaction, task, entry.signature);
-    if (worker !== null) return worker;
-  }
-  return null;
+  return lookThrough(rpc, task, limit, (transaction, signature) => settlementWorkerIn(transaction, task, signature), look);
 }

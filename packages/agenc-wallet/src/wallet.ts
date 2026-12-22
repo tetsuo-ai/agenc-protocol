@@ -77,7 +77,7 @@ import { renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   getBase64EncodedWireTransaction, type Transaction,
-  getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner } from "@solana/kit";
+  getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner, type Signature } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda,
   AgencError, failedTokenPayment, TokenPaymentShortfall, type SendOptions,
@@ -98,6 +98,7 @@ import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
+import type { HistoryLook } from "./settlement.js";
 import { MAX_REVISION_ROUNDS, disputeReceiptMatches, type DisputeEvidence, prepareReviewFiles, publishCheckedFiles, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
 import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
@@ -7247,7 +7248,7 @@ export class AgencWallet {
     const retry = job.paidDeliveryRetry;
     if (!retry || at < retry.at || retry.nextAt < nextAt) {
       this.#store.update(state => {
-        state.jobs[job.id]!.paidDeliveryRetry = { tries: retry?.tries ?? 0, at, nextAt };
+        state.jobs[job.id]!.paidDeliveryRetry = { tries: 0, ...retry, at, nextAt };
       });
     }
     return true;
@@ -7260,7 +7261,9 @@ export class AgencWallet {
     if (creator === undefined || this.#chain.findSettledDelivery === undefined) return;
     const review = this.#store.state.reviewIntents?.[job.id];
     const signature = job.signatures.accept ?? job.signatures.settle ?? (review?.action === "approve" ? review.receipt?.signature : undefined);
-    const delivery = await this.#chain.findSettledDelivery(job.task as Address, creator as Address, signature).catch(error => {
+    const { before } = job.paidDeliveryRetry ?? {};
+    const look: HistoryLook = { ...(before !== undefined && { before: before as Signature }) };
+    const delivery = await this.#chain.findSettledDelivery(job.task as Address, creator as Address, signature, look).catch(error => {
       this.#log(`job ${job.id} paid delivery lookup: ${describeError(error)}`);
       return null;
     });
@@ -7271,7 +7274,7 @@ export class AgencWallet {
       const at = this.#now();
       const wait = Math.min(24 * 60, 5 * 2 ** Math.min(tries - 1, 9)) * 60_000;
       this.#store.update(state => {
-        state.jobs[job.id]!.paidDeliveryRetry = { tries, at, nextAt: at + wait };
+        state.jobs[job.id]!.paidDeliveryRetry = { tries, at, nextAt: at + wait, ...(look.before !== undefined && { before: look.before }) };
         if (tries === 3) this.#note(state, { kind: "note", jobId: job.id, agentId: job.agentId || null,
           text: `The wallet could not verify the delivery for ${job.title} from payment history. It will try again before collecting deposits.` });
       });

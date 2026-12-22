@@ -306,7 +306,28 @@ describe("delivery recovery", () => {
     mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
     f.chain.findSettledDelivery = vi.fn(async () => ({ worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) }));
     expect(await f.wallet.getJob("job_test", true)).toMatchObject({ status: "paid", result: { text: "Complete work.", uri: URI, verified: true } });
-    expect(f.chain.findSettledDelivery).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, undefined);
+    expect(f.chain.findSettledDelivery).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, undefined, {});
+  });
+
+  it("goes on in a long payment history where the last look stopped, also after a restart", async () => {
+    const f = await fixture();
+    mocks.inspect.mockResolvedValue({ ...chainJob("completed"), submission: null });
+    const started: (string | undefined)[] = [];
+    const lookup: NonNullable<Chain["findSettledDelivery"]> = async (_task, _creator, _signature, look) => {
+      started.push(look!.before);
+      if (started.length === 3) return { worker: TASK as never, proofHashHex: HASH, resultData: new TextEncoder().encode(URI) };
+      look!.before = `row${started.length}` as never;
+      return null;
+    };
+    f.chain.findSettledDelivery = lookup;
+    await f.wallet.tick();
+    f.clock.now += 5 * 60_000;
+    await f.wallet.tick();
+    const wallet = await f.reopen();
+    f.clock.now += 10 * 60_000;
+    await wallet.tick();
+    expect(started).toEqual([undefined, "row1", "row2"]);
+    expect(await wallet.getJob("job_test", true)).toMatchObject({ status: "paid", result: { verified: true } });
   });
 
   it("spaces paid history misses across passes and restarts, then recovers before cleanup", async () => {
@@ -321,7 +342,7 @@ describe("delivery recovery", () => {
     await f.wallet.tick();
     await f.wallet.tick();
     expect(lookup).toHaveBeenCalledTimes(1);
-    expect(lookup).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, "settled");
+    expect(lookup).toHaveBeenCalledWith(TASK, f.wallet.mainAddress, "settled", {});
     const wallet = await f.reopen();
     for (const [index, minutes] of [5, 10, 20].entries()) {
       f.clock.now += minutes * 60_000 - 1;
