@@ -933,8 +933,12 @@ async function drain(s, who, seen) {
   return quiet;
 }
 
-/** Without the buyer nobody can cancel an open task or close an ended one: only the buyer's own reward and rents wait. */
-const waitsForBuyer = (end) => (end === "Open" ? ["escrow", "ledger", "vault", "creator bond"] : ["escrow"]);
+/** Without the buyer nobody can cancel a task that has places left, or close an ended one: only the buyer's own reward and rents wait. */
+function waitsForBuyer({ w }) {
+  const end = status(w);
+  const idle = end === "Open" || (end === "InProgress" && Number(decode(w.svm, "Task", w.task).current_workers) === 0);
+  return idle ? ["escrow", "ledger", "vault", "creator bond"] : ["escrow"];
+}
 
 /** Ends a walk. `who` still acts: "all", only the "creator", or only the "workers". Outsiders always may, judges never do. */
 export async function finish(s, who, seen) {
@@ -942,7 +946,7 @@ export async function finish(s, who, seen) {
   const end = status(s.w);
   if (who !== "workers")
     assert.equal(end, "Closed", `the task closes, refused: ${[...quiet.refused.keys()].join("; ")}`);
-  const allowed = who === "workers" ? waitsForBuyer(end) : [];
+  const allowed = who === "workers" ? waitsForBuyer(s) : [];
   // The rent of a delivery that was sent back returns to its worker once the buyer closes the task.
   const left = leftovers(s).filter(
     (name) => !allowed.includes(name) && !(who === "workers" && name.startsWith("submission")),

@@ -21,8 +21,7 @@ for (const token of [false, true]) {
           await walk(s, 26, seen);
           await finish(s, who, seen);
         } catch (error) {
-          error.message = `seed ${seed}, ${who} at the end: ${error.message}\n${s.log.join(" ")}`;
-          throw error;
+          throw new Error(`seed ${seed}, ${who} at the end: ${error.message}\n${s.log.join(" ")}`, { cause: error });
         }
       }
     });
