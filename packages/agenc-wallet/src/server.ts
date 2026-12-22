@@ -1,4 +1,5 @@
 import { runMarketTool, MARKET_TOOLS } from "./client/tools.js";
+import { ShownServices } from "./client/discovery-tool.js";
 // The wallet behind a local socket: newline-delimited JSON over a Unix domain
 // socket (a named pipe on Windows). No TCP listener, ever.
 //
@@ -141,6 +142,13 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     if (!session.connection) throw new WalletError("NOT_ALLOWED", "This needs a paired installation.");
     return book().scope(session.connection.id);
   };
+  // What market_find showed through each paired connection. An order it makes is held to that.
+  const shown = new Map<string, ShownServices>();
+  const shownTo = (id: string): ShownServices => {
+    const known = shown.get(id) ?? new ShownServices();
+    shown.set(id, known);
+    return known;
+  };
   const owner = (session: Session): boolean => session.role === "owner";
   const scope = (session: Session): string | undefined => session.agentId ?? undefined;
   const purchaseTerms = (p:{privateCommitment?:string;childPolicyDigest?:string;listingAgreement?:unknown})=>{
@@ -167,7 +175,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     "connections.redeem": async p => book().redeem(p.ticket),
     "connections.check": async p => book().scope(p.id),
     "connections.list": async () => book().list(),
-    "connections.revoke": async p => book().revoke(p.id),
+    "connections.revoke": async p => { shown.delete(p.id); return book().revoke(p.id); },
     "connections.handoff": async p => {
       const job = await wallet.getJob(text(p.jobId, "job"), true);
       return book().grant(p.id, job.id, job.agentId, p.permissions);
@@ -217,6 +225,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       };
       return runMarketTool(client,grant.agentId,p.name,object(p.args),{
         ...(p.operationId ? { idempotencyKey: p.operationId } : {}), readOutcomeOnly: p.lookup === true, approvalWaitMs: 1, statusWaitMs: 1000,
+        shown: shownTo(grant.id),
       });
     },
     "connections.changes": async (p,s) => book().changes(installation(s).id, p.cursor),

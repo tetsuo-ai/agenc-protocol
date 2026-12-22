@@ -4,8 +4,11 @@ import type { HirePayoutQuote } from "./client/hire-quote.js";
 import { sellerProceeds } from "./seller-terms.js";
 import { money } from "./views.js";
 import { jobIdentity } from "./job-terms.js";
-import { FEE_HEADROOM_LAMPORTS } from "./market.js";
+import { values } from "@tetsuo-ai/marketplace-sdk";
+import { FEE_HEADROOM_LAMPORTS, type ListingTerms } from "./market.js";
 import { WalletError } from "./errors.js";
+import { formatMoney } from "./client/format.js";
+import type { SeenService } from "./client/protocol.js";
 import type { ServiceView } from "./client/types.js";
 import type { ApprovalRecord, JobRecord } from "./store.js";
 
@@ -19,6 +22,16 @@ export function checkPriceLimit(lamports: bigint, cap: number | undefined, rate:
   if (cap === undefined) return;
   if (rate === null) throw new WalletError("NETWORK", "Dollar prices are not available right now, so the price limit cannot be checked.");
   if (lamports > (mint ? ceilingLamports(cap, 1) / 1000n : ceilingLamports(cap, rate))) throw new WalletError("PRICE_CHANGED", "The service costs more than the price limit.");
+}
+
+/** Refuse a service that is not what the agent's last look at it showed. */
+export function checkSeen(seen: SeenService | undefined, terms: Pick<ListingTerms, "mint" | "priceLamports" | "specHash" | "deliverySecs">, rate: number | null): void {
+  if (seen === undefined) return;
+  const price = terms.priceLamports.toString();
+  if (seen.price !== price || seen.mint !== terms.mint)
+    throw new WalletError("PRICE_CHANGED", `This service costs ${formatMoney(money(price, rate, terms.mint))} now, not what it cost when you looked. Nothing was spent. Look it up again before you hire it.`);
+  if ((seen.specHash !== undefined && seen.specHash !== values.bytesToHex(terms.specHash)) || (seen.deliverySecs !== undefined && seen.deliverySecs !== terms.deliverySecs))
+    throw new WalletError("PRICE_CHANGED", "This service changed its description or its delivery time since you looked. Nothing was spent. Look it up again before you hire it.");
 }
 
 /** Recover the absent cap of a pre-upgrade chat hire when its stored inputs prove it. */

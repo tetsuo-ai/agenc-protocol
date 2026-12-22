@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { getCompiledTransactionMessageDecoder, isOffCurveAddress, type Address } from "@solana/kit";
-import { lighthouse } from "@tetsuo-ai/marketplace-sdk";
+import { getServiceListingDecoder, lighthouse } from "@tetsuo-ai/marketplace-sdk";
 import { expect } from "vitest";
 import { APPROVAL_FEE_LAMPORTS, approvalCost } from "../src/approval.js";
 import { transactionAccounts } from "../src/work-simulation.js";
@@ -70,7 +70,25 @@ export interface World {
   balance(account: string): Promise<bigint>;
 }
 
+/**
+ * An order is paid without a question only at a price it names (named-price.e2e.test.ts). The other tests order like an
+ * agent that looked the service up a moment ago: an order that names no price names the one the service has now.
+ */
+export function looksBeforeHiring(wallet: AgencWallet, sandbox: Sandbox): AgencWallet {
+  wallet.hire = (params, quoteOnly) => {
+    const named = [params.seen, params.maxPriceCents, params.displayedLimitCents, params.expectedPriceLamports].some(value => value !== undefined);
+    const account = named ? undefined : sandbox.market.svm.getAccount(params.listing as Address);
+    if (!account?.exists) return AgencWallet.prototype.hire.call(wallet, params, quoteOnly);
+    const { price, priceMint } = getServiceListingDecoder().decode(account.data);
+    const seen = { price: price.toString(), ...(priceMint.__option === "Some" && { mint: priceMint.value }) };
+    return AgencWallet.prototype.hire.call(wallet, { ...params, seen }, quoteOnly);
+  };
+  return wallet;
+}
+
 export async function startWorld(options: {
+  /** Orders reach the wallet as the test wrote them (`looksBeforeHiring`). */
+  ordersAsWritten?: boolean;
   mainLamports?: bigint;
   programPath?: string;
   transport?: StartSandboxOptions["transport"];
@@ -125,7 +143,11 @@ export async function startWorld(options: {
     ...(options.earn ? { earn: { ...(options.hostReady === false ? {} : { checkExecutionReady: async () => {} }), ...options.earn } } : {}),
     ...options.config,
   };
-  const wallet = await AgencWallet.open(config);
+  const open = async (more: Partial<WalletConfig> = {}) => {
+    const opened = await AgencWallet.open({ ...config, ...more });
+    return options.ordersAsWritten ? opened : looksBeforeHiring(opened, sandbox);
+  };
+  const wallet = await open();
   sandbox.fund(wallet.mainAddress, options.mainLamports ?? 5n * SOL);
   return {
     sandbox,
@@ -134,7 +156,7 @@ export async function startWorld(options: {
     secret,
     clock,
     listing,
-    reopen: (overrides = {}) => AgencWallet.open({ ...config, ...overrides }),
+    reopen: open,
     balance: (account) => sandbox.chain.getBalance(account as Address),
   };
 }

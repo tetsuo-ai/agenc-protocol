@@ -45,6 +45,17 @@ export interface SellerOfferInput {
 
 export type ServiceOfferInput = SellerOfferInput;
 
+/** A service as a look at it showed it: the terms an order for it is held to. */
+export interface SeenService {
+  /** In base units: lamports, or units of `mint`. */
+  price: string;
+  mint?: string;
+  /** The description, by its fingerprint. Left out when the look had none. */
+  specHash?: string;
+  /** Null for a service without a delivery period. */
+  deliverySecs?: number | null;
+}
+
 /** Automatic room-result reads wait out the wallet's RPC pause, including Retry-After. */
 interface WorkWatch { workWatch?: true; scopedWork?: true }
 
@@ -144,6 +155,11 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   "agents.retire": { params: { agentId: string }; result: AgentView };
 
   "market.find": { params: DiscoveryQuery; result: DiscoveryPage };
+  /**
+   * Hire a service as an agent. It is paid at once only inside the agent's own allowance and at a price the order names:
+   * `expectedPriceLamports`, a ceiling (`maxPriceCents`, `displayedLimitCents`) or `seen`. An order that names none waits
+   * for the person with the current price.
+   */
   "market.hire": {
     params: {
       childPolicyDigest?:string;
@@ -162,6 +178,8 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
       expectedSpecHash?: string;
       /** Existing panel guard when the explicit buyer ceiling is higher than the displayed-price limit. */
       displayedLimitCents?: number;
+      /** What the agent's last look at the service showed. Refuse if it changed since. A retry may carry a newer look. */
+      seen?: SeenService;
       /** Checks the delivery must pass, written for the provider to read. */
       acceptance?: string[];
       /** Exact delivery deadline, in Unix seconds. */

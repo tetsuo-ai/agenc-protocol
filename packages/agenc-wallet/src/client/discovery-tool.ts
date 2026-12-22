@@ -1,6 +1,7 @@
 import { availabilityView } from "./listing-exchange.js";
 import { exactAmount, formatMoney, formatDuration, toolAmounts, USDC_MINT } from "./format.js";
 import type { ListedSupplier } from "./purchase-input.js";
+import type { SeenService } from "./protocol.js";
 import type { ServiceView } from "./types.js";
 
 import type { MarketToolResult, MarketToolSpec } from "./tools.js";
@@ -40,6 +41,33 @@ export const discoveryTool: MarketToolSpec = {
     },
   },
 };
+
+/** The most services one conversation is remembered for. */
+const MOST_SHOWN = 1_000;
+
+/**
+ * What market_find showed in one conversation, each service as it was shown last. market_hire names it to the wallet, so
+ * an order goes out only at the price and the terms the agent saw.
+ */
+export class ShownServices {
+  readonly #services = new Map<string, SeenService>();
+
+  note(services: readonly ServiceView[]): void {
+    for (const { listing, price, specHashHex, deliverySecs } of services) {
+      this.#services.delete(listing);
+      this.#services.set(listing, { price: price.units ?? price.lamports, ...(price.mint != null && { mint: price.mint }),
+        ...(specHashHex && { specHash: specHashHex }), deliverySecs });
+    }
+    for (const listing of this.#services.keys()) {
+      if (this.#services.size <= MOST_SHOWN) break;
+      this.#services.delete(listing);
+    }
+  }
+
+  get(listing: string): SeenService | undefined {
+    return this.#services.get(listing);
+  }
+}
 
 export function describeService(service: ServiceView) {
   return {
@@ -151,7 +179,7 @@ function choice<T extends string>(value: unknown, choices: readonly T[], name: s
   return match;
 }
 
-export async function findServices(client: { call(method: "market.find", params: DiscoveryQuery, options?: { signal?: AbortSignal }): Promise<DiscoveryPage> }, args: Record<string, unknown>, callOptions?: { signal?: AbortSignal }): Promise<MarketToolResult & { pending: boolean; records_unavailable: boolean }> {
+export async function findServices(client: { call(method: "market.find", params: DiscoveryQuery, options?: { signal?: AbortSignal }): Promise<DiscoveryPage> }, args: Record<string, unknown>, callOptions?: { signal?: AbortSignal }, shown?: ShownServices): Promise<MarketToolResult & { pending: boolean; records_unavailable: boolean }> {
   const query = text(args.query, "query", 200, false);
   const maxPriceCents = dollarsToCents(args.max_price_usd, "max_price_usd", true);
   const limit =
@@ -197,6 +225,7 @@ export async function findServices(client: { call(method: "market.find", params:
   const answer = await client.call("market.find", params, callOptions);
   if (needsDiscovery(params) && answer.discovery !== DISCOVERY_CAPABILITY) throw new ToolInputError(DISCOVERY_UPDATE);
   const { services, total, networkFee, pending, recordsUnavailable } = answer;
+  shown?.note(services);
   const end = offset + services.length;
   const messages: string[] = [];
   if (services.length > 0) {

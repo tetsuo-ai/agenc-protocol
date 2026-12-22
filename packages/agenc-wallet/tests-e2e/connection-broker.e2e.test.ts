@@ -9,6 +9,7 @@ import {
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
+import { getServiceListingDecoder, getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { expect, it } from "vitest";
 import { connectWallet } from "../src/client/socket-client.js";
 import type { MethodResult } from "../src/client/protocol.js";
@@ -205,6 +206,47 @@ it("keeps project budgets, operations, subscriptions and handoffs scoped across 
       () => Date.now() + 91 * 86400_000,
     );
     expect(() => expired.scope(first.id)).toThrow();
+  } finally {
+    owner.close();
+    await server.close();
+    await world.wallet.close();
+  }
+}, 45_000);
+
+it("holds an order from a paired connection to what market_find showed that connection", async () => {
+  const world = await startWorld({ ordersAsWritten: true });
+  const options = {
+    wallet: world.wallet,
+    ownerToken: randomBytes(32).toString("hex"),
+    socketPath: join(world.dataDir, "sock", "wallet.sock"),
+    grantFile: join(world.dataDir, "connections.json"),
+    agentExists: (id: string) => world.wallet.hasAgent(id),
+  };
+  const server = await serveWallet(options);
+  const owner = await connectWallet({ socketPath: options.socketPath, token: options.ownerToken });
+  try {
+    const { id: agentId, address } = await owner.call("agents.create", { name: "Alpha" });
+    await owner.call("agents.setBudget", { agentId, perDayCents: 500 });
+    const pair = async (label: string) =>
+      client(await owner.call("connections.invite", { agentId, project: label, label, access: "trade" }));
+    const [looked, other] = [await pair("First terminal"), await pair("Second terminal")];
+    const find = () => looked("connections.tool", { name: "market_find", args: { query: world.listing } });
+    const hire = (connection: typeof looked) => connection("connections.tool", {
+      name: "market_hire", args: { service: world.listing, request: "Write a haiku." }, operationId: randomUUID() });
+    expect(await find()).toMatchObject({ ok: true, services: [{ price: "$0.20" }] });
+    const { svm } = world.sandbox.market;
+    const raw = svm.getAccount(world.listing);
+    if (!raw.exists) throw new Error("No listing");
+    const account = getServiceListingDecoder().decode(raw.data);
+    const bytes = getServiceListingEncoder().encode({ ...account, price: account.price * 2n, version: account.version + 1n });
+    svm.setAccount({ ...raw, data: Uint8Array.from(bytes), space: BigInt(bytes.length) });
+
+    const before = await world.balance(address);
+    expect(await hire(looked)).toMatchObject({ ok: false, message: expect.stringContaining("costs $0.40 now") });
+    expect(await hire(other)).toMatchObject({ ok: true, job: { status: "needs_approval", price: "$0.40" } });
+    expect(await world.balance(address)).toBe(before);
+    await find();
+    expect(await hire(looked)).toMatchObject({ ok: true, job: { status: "waiting", price: "$0.40" } });
   } finally {
     owner.close();
     await server.close();

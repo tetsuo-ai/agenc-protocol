@@ -26,6 +26,7 @@ export type {
   WalletOverview,
 } from "./types.js";
 export { ownerRun, type Finality, type FinalityRow, type GuardedMethod, type OwnerGuardMethods, type OwnerGuardState } from "./owner-guard.js";
+export { ShownServices } from "./discovery-tool.js";
 export {
   AGENT_METHODS,
   MAX_FRAME_BYTES,
@@ -36,6 +37,7 @@ export {
   type RpcHelloReply,
   type RpcRequest,
   type RpcResponse,
+  type SeenService,
   type WalletEvent,
   type WalletMethod,
   type WalletMethods,

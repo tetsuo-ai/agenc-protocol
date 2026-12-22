@@ -27,7 +27,10 @@ live; no mainnet hire has been made with this package yet.
   approves is then paid from the main balance, so a new agent is usable
   before it holds anything.
 - A hire **above the agent's limit**, or one its allowance cannot cover,
-  waits for a person. The quote fixes which balance pays. Approval checks that the quoted balance
+  waits for a person. So does one that names no price: the exact one, a
+  ceiling, or the price and terms the agent's last look showed (`seen`,
+  which the tools send by themselves after `market_find`). A service that
+  changed since that look is refused. The quote fixes which balance pays. Approval checks that the quoted balance
   still covers the cost.
 - A price is **held** until the delivery is approved. A job nobody starts is
   cancelled automatically and the price returns.

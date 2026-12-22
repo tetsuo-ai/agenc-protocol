@@ -70,7 +70,7 @@ import { sameFundingLamports, sameServiceAdmission } from "./seller-funding-matc
 import { readServiceRehearsal } from "./service-rehearsal.js";
 import { fractionalQuoteUsd } from "./job-money.js";
 import { findAgentStatsPda, getAgentStatsSize } from "@tetsuo-ai/marketplace-sdk";
-import type { SellerOfferInput } from "./client/protocol.js";
+import type { SeenService, SellerOfferInput } from "./client/protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
@@ -131,7 +131,7 @@ import type { ContestAction, ContestQuote } from "./client/types.js";
 import { ceilingLamports, jobNetworkFees, jobSpend, overJobLimit, purchaseStepFee, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
 import { allowanceUnknown, RESTORED_ALLOWANCE_TEXT } from "./job-money.js";
 import { jobIdentity, publishedAcceptance, resolveJobTerms, type TermsInput } from "./job-terms.js";
-import { legacyRefreshLimit, buildJobQuote, checkPriceLimit, jobCosts, buyerPriceLimit, allowanceRate } from "./job-quote.js";
+import { legacyRefreshLimit, buildJobQuote, checkPriceLimit, checkSeen, jobCosts, buyerPriceLimit, allowanceRate } from "./job-quote.js";
 import type { JobTerms, ServiceView } from "./client/types.js";
 import { WALLET_CAPABILITIES } from "./client/types.js";
 import type {
@@ -3316,6 +3316,7 @@ export class AgencWallet {
     expectedMint?: string | null;
     expectedSpecHash?: string;
     displayedLimitCents?: number;
+    seen?: SeenService;
     listingAgreement?: ListingAgreement;
     acceptance?: string[];
     idempotencyKey?: string;
@@ -3362,6 +3363,7 @@ export class AgencWallet {
     const ceiling = params.displayedLimitCents === undefined ? params.maxPriceCents
       : Math.min(params.maxPriceCents ?? Infinity, params.displayedLimitCents);
     checkPriceLimit(terms.priceLamports, ceiling, rate, terms.mint);
+    checkSeen(params.seen, terms, rate);
     if ((params.expectedMint ?? undefined) !== terms.mint || (terms.mint && (params.childPolicyDigest || params.expectedPriceLamports === undefined)))
       throw new WalletError("PRICE_CHANGED", "Review the service currency in Market before hiring.");
     if ((params.expectedPriceLamports !== undefined && params.expectedPriceLamports !== terms.priceLamports.toString()) ||
@@ -3414,7 +3416,9 @@ export class AgencWallet {
       (await this.#readBalancesNow("payment", agent.address as Address)).usdc >= terms.priceLamports;
     // Behind the owner's lock the agent pays for every order. With too little money the quote waits.
     const agentPays = covered || this.ownerGuard !== undefined;
-    const autonomous = !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
+    // Paid without a question only at a price the order names. Without one the person sees what the service costs now.
+    const named = ceiling !== undefined || params.expectedPriceLamports !== undefined || params.seen !== undefined;
+    const autonomous = named && !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
     if (payingCreator !== undefined && payingCreator !== (agentPays ? agent.address : this.mainAddress))
       throw new WalletError("PRICE_CHANGED", "The paying wallet changed while quoting. Request a new quote.");
     const taskId = values.randomId32();
