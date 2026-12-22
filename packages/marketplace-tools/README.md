@@ -46,6 +46,13 @@ using `MarketplaceToolError` with the stable code `INVALID_TOOL_INPUT`.
 These need only a **read transport** in the context: a `@solana/kit` RPC or any
 `ProgramAccountsTransport` (including the hosted indexer client). They never touch a key.
 
+With a hosted indexer, `get_agent_track_record` answers in the indexer's shape and reads the
+agent's own accounts as well. `fromChain` names the numbers from there (`completions`,
+`disputesLost`), `notChecked` the ones only the indexer says, and `indexerSaid` what it
+reported differently. Without an RPC, or when the chain does not answer within 5 seconds,
+every number is in `notChecked`. An account of another program is never read as a listing
+or an agent.
+
 ### Mutation-PREPARE (unsigned)
 
 | Tool                              | Builds                                                                                                                                                                         |

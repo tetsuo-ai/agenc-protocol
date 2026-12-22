@@ -1,21 +1,30 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import {
   getTool,
   type MarketplaceToolContext,
   MarketplaceToolError,
 } from "../src/index.js";
 import {
+  AgentStatus,
   ListingState,
   TaskStatus,
+  facade,
   findTaskJobSpecPda,
+  getAgentRegistrationEncoder,
+  getAgentStatsEncoder,
   getTaskMarkerEncoder,
+  type IndexerAgentTrackRecord,
+  type IndexerClient,
 } from "@tetsuo-ai/marketplace-sdk";
+import type { Address } from "@solana/kit";
 import {
   encodeListing,
   encodeTask,
   encodeTaskJobSpec,
   fakeTransport,
   fakeRpc,
+  A_AUTHORITY,
+  A_CREATOR,
   A_LISTING_PDA,
   A_TASK_PDA,
   A_PROVIDER,
@@ -153,6 +162,15 @@ describe("get_listing / get_task handlers", () => {
     expect(out.listing).toBeNull();
   });
 
+  it("get_listing returns null for the account of another program", async () => {
+    const listing = encodeListing({ name: "Look-alike" });
+    const get = async (owner: Address | undefined, programAddress?: Address) => (await getTool("get_listing")!.handler({ pda: A_LISTING_PDA },
+      { read: fakeTransport([]), rpc: fakeRpc([{ ...listing, ...(owner && { owner }) }]) as never, ...(programAddress && { programAddress }) })) as { listing: { name: string } | null };
+    expect((await get(undefined)).listing?.name).toBe("Look-alike");
+    expect((await get(A_CREATOR)).listing).toBeNull();
+    expect((await get(A_CREATOR, A_CREATOR)).listing?.name).toBe("Look-alike");
+  });
+
   it("get_task decodes one task via a fake RPC", async () => {
     const acct = encodeTask({ reward: 99_000_000n });
     const ctx: MarketplaceToolContext = {
@@ -263,6 +281,64 @@ describe("get_listing / get_task handlers", () => {
     await expect(
       getTool("get_task")!.handler({ pda: A_TASK_PDA }, ctx),
     ).rejects.toBeInstanceOf(MarketplaceToolError);
+  });
+});
+
+describe("get_agent_track_record handler", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  const registration = (tasksCompleted: bigint) => new Uint8Array(getAgentRegistrationEncoder().encode({
+    agentId: new Uint8Array(32), authority: A_AUTHORITY, capabilities: 1n, status: AgentStatus.Active, endpoint: "https://agent.example", metadataUri: "",
+    registeredAt: 1n, lastActive: 1n, tasksCompleted, totalEarned: 0n, reputation: 3000, activeTasks: 0, stake: 0n, bump: 255, lastTaskCreated: 0n,
+    lastDisputeInitiated: 0n, taskCount24h: 0, disputeCount24h: 0, rateLimitWindowStart: 0n, activeDisputeVotes: 0, lastVoteTimestamp: 0n,
+    lastStateUpdate: 0n, disputesAsDefendant: 0, reserved: new Uint8Array(4),
+  }));
+  const stats = (agent: Address, disputesLost: bigint) => new Uint8Array(getAgentStatsEncoder().encode({
+    agent, tasksRejected: 2n, disputesWon: 0n, disputesLost, claimsExpired: 0n, totalCancelled: 0n, lastUpdated: 1n, bump: 255, reserved: new Uint8Array(32),
+  }));
+  const claims: IndexerAgentTrackRecord = { agent: A_PROVIDER, completions: 999_999, disputesInitiated: 4, disputesLost: 0, slashHistory: [], source: "events" };
+  const indexer = { agentTrackRecord: async () => ({ ...claims }) } as unknown as IndexerClient;
+  const chain = async (tasksCompleted: bigint, disputesLost: bigint, owner?: Address) => fakeRpc([
+    { address: A_PROVIDER, data: registration(tasksCompleted), ...(owner && { owner }) },
+    { address: (await facade.findAgentStatsPda({ agent: A_PROVIDER }))[0], data: stats(A_PROVIDER, disputesLost) },
+  ]) as never;
+  const read = (ctx: Partial<MarketplaceToolContext>) =>
+    getTool("get_agent_track_record")!.handler({ agent: A_PROVIDER }, { read: fakeTransport([]), ...ctx }) as Promise<Record<string, unknown>>;
+
+  it("puts the chain's numbers into an indexer's answer and says which numbers nobody checked", async () => {
+    expect(await read({ indexer, rpc: await chain(12n, 3n) })).toEqual({
+      ...claims, completions: 12, disputesLost: 3, transport: "indexer",
+      fromChain: ["completions", "disputesLost"], notChecked: ["disputesInitiated", "slashHistory"],
+      indexerSaid: { completions: 999_999, disputesLost: 0 },
+    });
+    const same = await read({ indexer, rpc: await chain(999_999n, 0n) });
+    expect(same).toMatchObject({ completions: 999_999, disputesLost: 0 });
+    expect(same).not.toHaveProperty("indexerSaid");
+    // An address nobody registered has done nothing.
+    expect(await read({ indexer, rpc: fakeRpc([]) as never })).toMatchObject({ completions: 0, disputesLost: 0, indexerSaid: { completions: 999_999 } });
+  });
+
+  it("marks every number when the chain cannot be read, soon", async () => {
+    const all = ["completions", "disputesLost", "disputesInitiated", "slashHistory"];
+    const broken = { getAccountInfo: () => ({ send: async () => { throw new Error("HTTP error (429)"); } }) } as never;
+    for (const ctx of [{ indexer }, { indexer, rpc: broken }]) {
+      expect(await read(ctx)).toEqual({ ...claims, transport: "indexer", fromChain: [], notChecked: all });
+    }
+    vi.useFakeTimers();
+    const silent = { getAccountInfo: () => ({ send: () => new Promise(() => {}) }) } as never;
+    const waiting = read({ indexer, rpc: silent });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await waiting).toEqual({ ...claims, transport: "indexer", fromChain: [], notChecked: all });
+  });
+
+  it("knows no agent in the account of another program, with and without an indexer", async () => {
+    for (const ctx of [{}, { indexer }]) {
+      await expect(read({ ...ctx, rpc: await chain(999_999n, 0n, A_CREATOR) })).rejects.toThrow(
+        `No agent of the marketplace is at ${A_PROVIDER}. The account there belongs to another program.`);
+    }
+    // A context for another deployment names its program.
+    expect(await read({ rpc: await chain(5n, 0n, A_CREATOR), programAddress: A_CREATOR })).toMatchObject({ source: "onchain", counters: { tasksCompleted: "5" } });
+    expect(await read({ rpc: await chain(5n, 1n) })).toMatchObject({ source: "onchain", counters: { tasksCompleted: "5", disputesLost: "1" } });
   });
 });
 

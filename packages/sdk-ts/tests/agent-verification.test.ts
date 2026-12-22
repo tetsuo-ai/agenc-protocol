@@ -25,10 +25,12 @@ import {
   findAgentVerificationPda,
   findModerationConfigPda,
   type AgentVerificationArgs,
+  getAgentRegistrationEncoder,
 } from "../src/index.js";
 import {
   fetchAgentVerification,
   getAgentTrackRecord,
+  NotAnAgentError,
 } from "../src/facade/agents.js";
 import {
   recordAgentVerification,
@@ -185,6 +187,23 @@ describe("getAgentTrackRecord verified surfacing (P7.3(3))", () => {
     const record = await getAgentTrackRecord(rpc, AGENT);
     expect(record.verified).toBe(false);
     expect(record.verifiedDomain).toBeNull();
+  });
+});
+
+describe("getAgentTrackRecord account owner", () => {
+  const registration = (owner: string) => ({ getAccountInfo: (key: string) => ({ send: async () => ({ value: key !== AGENT ? null : {
+    data: [Buffer.from(getAgentRegistrationEncoder().encode({ agentId: new Uint8Array(32), authority: ATTESTOR, capabilities: 1n, status: 1, endpoint: "https://agent.example",
+      metadataUri: "", registeredAt: 1n, lastActive: 1n, tasksCompleted: 999_999n, totalEarned: 0n, reputation: 10_000, activeTasks: 0, stake: 0n, bump: 255, lastTaskCreated: 0n,
+      lastDisputeInitiated: 0n, taskCount24h: 0, disputeCount24h: 0, rateLimitWindowStart: 0n, activeDisputeVotes: 0, lastVoteTimestamp: 0n, lastStateUpdate: 0n,
+      disputesAsDefendant: 0, reserved: new Uint8Array(4) })).toString("base64"), "base64"], executable: false, lamports: 1n, owner, rentEpoch: 0n, space: 0n } }) }) }) as never;
+
+  it("reads a registration of the program and refuses the account of another one", async () => {
+    expect((await getAgentTrackRecord(registration(PROGRAM), AGENT)).counters.tasksCompleted).toBe(999_999n);
+    const refusal = await getAgentTrackRecord(registration(ATTESTOR), AGENT).catch((e: unknown) => e);
+    expect(refusal).toBeInstanceOf(NotAnAgentError);
+    expect(refusal).toMatchObject({ code: "NOT_AN_AGENT", agent: AGENT,
+      message: `No agent of the marketplace is at ${AGENT}. The account there belongs to another program.` });
+    expect((await getAgentTrackRecord(registration(ATTESTOR), AGENT, { programAddress: ATTESTOR })).counters.tasksCompleted).toBe(999_999n);
   });
 });
 

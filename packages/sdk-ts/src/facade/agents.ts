@@ -4,6 +4,7 @@
 // internals other than its public exports.
 import {
   AccountRole,
+  fetchEncodedAccount,
   some,
   none,
   type Address,
@@ -26,7 +27,7 @@ import {
   // generated/ — verified after `npm run sdk:generate`.
   findAgentStatsPda as findAgentStatsPdaGenerated,
   fetchMaybeAgentStats,
-  fetchMaybeAgentRegistration,
+  decodeAgentRegistration,
   // P7.3(3): on-chain agent verification (the AgentVerification PDA recorded by
   // a trusted attestor — the TRUST signal, distinct from the self-claimed
   // operatorDomain). The PDA is seeded `["agent_verification", agent]`.
@@ -39,6 +40,7 @@ import {
   type SuspendAgentAsyncInput,
   type UnsuspendAgentAsyncInput,
 } from "../generated/index.js";
+import { AGENC_COORDINATION_PROGRAM_ADDRESS } from "../generated/index.js";
 import { canonicalizeFacadeInputSignerFields } from "../client/signer-identity.js";
 import {
   appendMultisigSignerMetas,
@@ -374,7 +376,20 @@ export type GetAgentTrackRecordOptions = {
    * (`expiresAt`). Defaults to `Date.now()`; pass for deterministic tests.
    */
   nowSeconds?: bigint;
+  /** The program that owns agent registrations. Defaults to the canonical one. */
+  programAddress?: Address;
 };
+
+/** Thrown for an address whose account belongs to another program than the marketplace. */
+export class NotAnAgentError extends Error {
+  readonly code = "NOT_AN_AGENT";
+  constructor(readonly agent: Address) {
+    super(
+      `No agent of the marketplace is at ${agent}. The account there belongs to another program.`,
+    );
+    this.name = "NotAnAgentError";
+  }
+}
 
 /** Coerce a u64 `bigint` counter to a JS `number` ratio numerator/denominator safely. */
 function ratio(numerator: bigint, denominator: bigint): number | null {
@@ -386,7 +401,9 @@ function ratio(numerator: bigint, denominator: bigint): number | null {
  * Read an agent's full track record: success stats from `AgentRegistration` folded with
  * the P6.6 negative counters from the `AgentStats` PDA (and optional indexed slash
  * events). Tolerates a not-yet-created `AgentStats` (treats all negative counters as 0),
- * since the aggregate is created lazily on first negative outcome.
+ * since the aggregate is created lazily on first negative outcome. An address that
+ * holds no account reads as all zeros; one that another program owns throws
+ * {@link NotAnAgentError}, whatever its bytes say.
  *
  * @param rpc - a `@solana/kit` RPC (anything `fetchEncodedAccount` accepts).
  * @param agentPda - the agent's `AgentRegistration` PDA.
@@ -398,8 +415,8 @@ export async function getAgentTrackRecord(
 ): Promise<AgentTrackRecord> {
   const [agentStatsPda] = await findAgentStatsPda({ agent: agentPda });
 
-  const [maybeReg, maybeStats, verification] = await Promise.all([
-    fetchMaybeAgentRegistration(rpc, agentPda),
+  const [registration, maybeStats, verification] = await Promise.all([
+    fetchEncodedAccount(rpc, agentPda),
     fetchMaybeAgentStats(rpc, agentStatsPda),
     // P7.3(3): fold in the on-chain verification trust signal.
     fetchAgentVerification(
@@ -411,6 +428,14 @@ export async function getAgentTrackRecord(
     ),
   ]);
 
+  if (
+    registration.exists &&
+    registration.programAddress !==
+      (options.programAddress ?? AGENC_COORDINATION_PROGRAM_ADDRESS)
+  ) {
+    throw new NotAnAgentError(agentPda);
+  }
+  const maybeReg = decodeAgentRegistration(registration);
   const tasksCompleted = maybeReg.exists ? maybeReg.data.tasksCompleted : 0n;
 
   const stats: Pick<
