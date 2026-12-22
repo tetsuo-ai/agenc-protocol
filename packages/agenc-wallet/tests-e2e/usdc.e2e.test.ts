@@ -838,8 +838,9 @@ it("keeps the way out for an agent's USDC when it sends all of its SOL", async (
   const move = await wallet.quoteTransfer({ ...withdrawal, agentId: agent.id, amount: { units: "5000000" } });
   expect((await wallet.confirmTransfer(move.id)).state).toBe("confirmed");
   expect([await world.balance(address), await balance(outside), await world.balance(main)]).toEqual([floor, 5_000_000n, before]);
-  const rest = await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", agentId: agent.id, to: outside, amount: "all" }).catch((error: Error) => error);
-  expect(rest).toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  // Nothing is left to keep SOL for, so the rest can go as well.
+  expect(await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", agentId: agent.id, to: outside, amount: "all" })).toMatchObject({
+    credit: { lamports: String(floor - fee) }, retained: { lamports: "0" } });
 });
 
 it("refuses to send out of an agent's wallet what it does not have, and to an address of this wallet", async () => {
