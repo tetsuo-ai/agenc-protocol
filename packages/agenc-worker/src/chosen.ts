@@ -511,10 +511,13 @@ export async function heldWork(ctx: WorkerContext, agent: WorkerAgent, proposal 
   const enoughTime = now + RELEASE_LANDING_MARGIN_SECS < expiresAt;
   const claimGuards = heldClaimGuards(task, read.task, claimPda, claim.claimedAt);
   const guards = [...claimGuards, ...releaseGuards(terms.contest || cleanup ? null : window, releaseState, terms)];
+  // Both are built before either is simulated. A simulation that is refused at once (429) while the other instruction is
+  // still being built would have no listener, and an unhandled rejection ends the process.
+  const releasing = noPendingSend && cleanup && (live || terminal) ? await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal) :
+    idle && !terms.contest && enoughTime ? await releaseInstruction(ctx, agent, terms) : null;
+  const delivering = canDeliver && room ? await deliveryInstruction(ctx, agent, terms, read.task, execution!.resultHashHex) : null;
   const [release, submit] = await Promise.all([
-    noPendingSend && cleanup && (live || terminal) ? ctx.simulateWork(await cleanupClaimInstruction(ctx, agent, task, read.task, terms.treasury, terminal), guards) :
-      idle && !terms.contest && enoughTime ? ctx.simulateWork(await releaseInstruction(ctx, agent, terms), guards) : null,
-    canDeliver && room ? ctx.simulateWork(await deliveryInstruction(ctx, agent, terms, read.task, execution!.resultHashHex), claimGuards) : null,
+    releasing && ctx.simulateWork(releasing, guards), delivering && ctx.simulateWork(delivering, claimGuards),
   ]);
   // Expiry can return the deposit to the worker (for example after a dispute),
   // or pay the buyer or contest treasury. Use the simulated movement.

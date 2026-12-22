@@ -487,15 +487,17 @@ async function jobDeposits(
 ): Promise<JobDeposits> {
   const read = rentReader(chain);
   const minimum = async (size: number) => rent(size);
-  const allocation = async (key: Address, size: number) =>
-    facade.initializationRent(await read(key), size, minimum);
+  // An address that has to be derived is awaited in here. Between two reads of one Promise.all nobody would listen yet
+  // when the first of them fails, and a refused read (429) would end the whole process as an unhandled rejection.
+  const allocation = async (key: Address | Promise<readonly [Address, ...unknown[]]>, size: number) =>
+    facade.initializationRent(await read(typeof key === "string" ? key : (await key)[0]), size, minimum);
   const [taskRent, escrowRent, hireRent, validationRent, jobSpecRent, approvalRent, markerRent] =
     await Promise.all([
       tokenTask ? allocation(tokenTask, TASK_ACCOUNT_SPACE) : rent(TASK_ACCOUNT_SPACE),
-      tokenTask ? allocation((await findEscrowPda({task: tokenTask}))[0], getTaskEscrowSize()) : rent(getTaskEscrowSize()),
-      !hired ? 0n : tokenTask ? allocation((await findHireRecordPda({task: tokenTask}))[0], getHireRecordSize()) : rent(getHireRecordSize()),
-      tokenTask ? allocation((await findTaskValidationConfigPda({task: tokenTask}))[0], getTaskValidationConfigSize()) : rent(getTaskValidationConfigSize()),
-      tokenTask ? allocation((await findTaskJobSpecPda({task: tokenTask}))[0], TASK_JOB_SPEC_SPACE) : rent(TASK_JOB_SPEC_SPACE),
+      tokenTask ? allocation(findEscrowPda({task: tokenTask}), getTaskEscrowSize()) : rent(getTaskEscrowSize()),
+      !hired ? 0n : tokenTask ? allocation(findHireRecordPda({task: tokenTask}), getHireRecordSize()) : rent(getHireRecordSize()),
+      tokenTask ? allocation(findTaskValidationConfigPda({task: tokenTask}), getTaskValidationConfigSize()) : rent(getTaskValidationConfigSize()),
+      tokenTask ? allocation(findTaskJobSpecPda({task: tokenTask}), TASK_JOB_SPEC_SPACE) : rent(TASK_JOB_SPEC_SPACE),
       rent(getTaskModerationSize()),
       rent(getTaskMarkerSize()),
     ]);
