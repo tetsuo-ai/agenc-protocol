@@ -1777,16 +1777,14 @@ export class EarnHost {
       // every agent the wallet has by now.
       const own = this.ownJobsOnly ? this.#ownAddresses() : null;
       const { mintCaps: _initialLimits, ...baseConfig } = { ...ctx.config, ...limits };
-      const runCtx: WorkerContext = {
-        ...ctx,
-        ...(watchGpa && { watchGpa }),
-        config: {
-          ...baseConfig,
-          ...scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions),
-          creatorAllowlist: own,
-          allowAnyCreator: own === null,
-        },
-      };
+      const config: WorkerContext["config"] = { ...baseConfig, creatorAllowlist: own, allowAnyCreator: own === null };
+      // Read anew each time. A job chosen by hand brings the first USDC delivery of a run that started without one,
+      // and when its buyer lets the review time pass, this same run has to collect the pay.
+      Object.defineProperty(config, "mintCaps", { enumerable: true, get: () => {
+        const now: Partial<typeof limits> = scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions);
+        return now.mintCaps;
+      } });
+      const runCtx: WorkerContext = { ...ctx, ...(watchGpa && { watchGpa }), config };
       try {
         // `runUp` returns only when its signal aborts; anything else is a
         // failure worth surfacing and retrying after a pause.

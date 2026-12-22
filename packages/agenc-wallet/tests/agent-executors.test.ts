@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { getAddressDecoder, none, type KeyPairSigner } from "@solana/kit";
+import { emptyState, saveState } from "@tetsuo-ai/agenc-worker";
+import { money } from "@tetsuo-ai/marketplace-sdk";
 import { USDC } from "../src/token.js";
 import type { Chain } from "../src/chain.js";
 import type { MarketServices } from "../src/services.js";
@@ -280,6 +282,25 @@ it("keeps hand-picked jobs available to a named worker with its own ready sandbo
     expect(chosen?.[USDC]?.minRewardAmount).toBe("1");
     expect(ctx.config.mintCaps).toBeUndefined();
     await expect(ctx.withChosenRoom!(async stop => { await ctx.checkChosenRoom!(stop); return !stop.aborted; })).resolves.toBe(true);
+  } finally { await earn.stopAll(); }
+});
+
+it("can collect the pay of a USDC job that was delivered after the run began", async () => {
+  const earn = host({ executor: local });
+  void earn.start({agentId:"seller", signer:{address:"fake"} as unknown as KeyPairSigner, minRewardLamports:0n});
+  try {
+    await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
+    const ctx = seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
+    expect(ctx.config.mintCaps).toBeUndefined();
+    const state = emptyState();
+    state.submissions.push({ task: getAddressDecoder().decode(new Uint8Array(32).fill(1)), submissionSignature: null, resultUri: "agenc://artifact/sha256/" + "a".repeat(64),
+      resultHashHex: "a".repeat(64), rewardAmount: "1000000", rewardValue: money(1_000_000n, USDC, 6), submittedAt: new Date().toISOString(), settled: false });
+    saveState(ctx.stateDir, state);
+    // Nothing may be spent or taken with these limits. Collecting only needs them to be there.
+    expect(ctx.config.mintCaps?.[USDC]).toEqual({ minRewardAmount: "0", maxRewardAmount: "0", maxSinglePaymentAmount: "0" });
+    Object.assign(state.submissions[0]!, { settled: true, outcome: "accepted", earnedLamports: null, settlementSignature: null, settledAt: new Date().toISOString() });
+    saveState(ctx.stateDir, state);
+    expect(ctx.config.mintCaps).toBeUndefined();
   } finally { await earn.stopAll(); }
 });
 
