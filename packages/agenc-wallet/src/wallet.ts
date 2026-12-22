@@ -9667,6 +9667,19 @@ export class AgencWallet {
   }
 
   /**
+   * What a delivery must fit, by the text of a taken job as this wallet read and checked it when the job was opened. The
+   * text lies at an address its buyer chose, and that address may not answer any more. Null when nobody opened the job.
+   */
+  async #readTerms(agentId: string, task: Address): Promise<Awaited<ReturnType<typeof ownResultTerms>> | null> {
+    const kept = this.#store.state.workRecords?.[`earn_${agentId}_${task}`];
+    if (!kept?.request || !kept.acceptance) return null;
+    const current = await readTask(this.#chain, task);
+    if (!current || (current.status !== TaskStatus.InProgress && current.status !== TaskStatus.PendingValidation))
+      throw new WalletError("NOT_ALLOWED", "This job has ended.");
+    return { rewardAmount: current.rewardAmount.toString(), request: kept.request, acceptance: kept.acceptance };
+  }
+
+  /**
    * The owner's own delivery for a job this agent took, in place of its room's result (0.1.37). A room has no internet,
    * so a job that needs a pull request is done outside it. A room still at work is stopped. Nothing is sent or paid
    * here: `quoteWork` submit shows the text with its costs and waits for the owner's yes.
@@ -9690,7 +9703,8 @@ export class AgencWallet {
     try {
       if (release) await this.#earn.started(agentId);
       // Every other fault comes before the room stops: the network, the text itself, a full disk.
-      const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target)).catch(refused);
+      const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target))
+        .catch(async error => (error instanceof JobSpecError ? await this.#readTerms(agentId, target) : null) ?? refused(error));
       if (missingPullRequest(terms, text)) throw new WalletError("NOT_ALLOWED", "Include the required GitHub pull request URL before submitting this job.");
       const own = given.length ? ownDeliveryWithFiles(text, terms.acceptance, given, this.#services.fileLinkPrefix)
         : ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);

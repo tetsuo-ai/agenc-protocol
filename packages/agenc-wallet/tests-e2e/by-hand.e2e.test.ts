@@ -105,6 +105,26 @@ it("holds the job, starts nothing for it, and hands in a text with the files it 
   expect(existsSync(started)).toBe(false);
 }, 90_000);
 
+it("hands in a job by its text as it was read, when the text cannot be read any more", async () => {
+  let dark = false;
+  const { wallet, id, bot, jobId } = await start({ services: base => ({ ...base,
+    resolveAgencUri: async uri => { if (dark) throw new Error("503"); return base.resolveAgencUri!(uri); } }) });
+  const job = await post({ requiredFiles: ["open.csv"], allowTextOnly: true });
+  const task = job.task!;
+  await take(id, task);
+  const write = (over: object = {}) => bot.call("work.write", { agentId: id, task, text: "Three are open.", files: [file("open.csv", CSV)], ...over });
+  // Nobody has read it yet, so nobody knows what it asks for.
+  dark = true;
+  await expect(write()).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
+  dark = false;
+  expect((await bot.call("jobs.get", { jobId: jobId(task) })).job.request).toBe("List the open mail.");
+  dark = true;
+  // What it asks for still counts.
+  await expect(write({ files: [file("notes.md", "Sent.")] })).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "This job asks for open.csv. Hand it in with the others." });
+  await handIn(id, task, (await write()).hash);
+  expect(await wallet.getJob(job.id, true)).toMatchObject({ status: "delivered" });
+}, 90_000);
+
 it("waits again after the buyer asks for changes, and hands in the next round", async () => {
   const { id, bot, started, jobId } = await start();
   const { sandbox } = world!;
