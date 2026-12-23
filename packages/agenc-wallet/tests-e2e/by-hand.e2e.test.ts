@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadState } from "@tetsuo-ai/agenc-worker";
+import { getTaskDecoder, getTaskEncoder } from "@tetsuo-ai/marketplace-sdk";
 import type { Address } from "@solana/kit";
 import { afterEach, expect, it } from "vitest";
 import type { Chain, RawAccount } from "../src/chain.js";
@@ -82,6 +83,71 @@ it("says with the figures for a worker whether the one job it is set up for can 
     expect((await figures(nowhere)).closed).toMatchObject({ task: nowhere, code: "missing" });
     await expect(figures("no address")).rejects.toMatchObject({ code: "BAD_REQUEST" });
   } finally { owner.close(); }
+});
+
+/** A worker that is not set up yet, and a connection on which reads can fail: of one account, or of the clock once it was read so often, `kept` or `fresh`. */
+async function unset() {
+  const away: { account?: string | undefined; kept?: number | undefined; fresh?: number | undefined } = {}, fails = () => Promise.reject(new Error("fetch failed"));
+  const chain = (base: Chain): Chain => ({ ...base, readRawAccount: (account, ...rest) => account === away.account ? fails() : base.readRawAccount(account, ...rest),
+    clusterTime: options => { const which = options?.fresh ? "fresh" : "kept", left = away[which]; if (left === undefined) return base.clusterTime(options); away[which] = left - 1; return left > 0 ? base.clusterTime(options) : fails(); } });
+  const { wallet, id } = await start({ chain }), other = await wallet.createAgent("Not set up");
+  wallet.chooseWork(other.id, true);
+  await wallet.fundAgent(other.id, { usdCents: 2000 });
+  /** Whether it takes jobs, whether a start is still on its way, and its money. A pass of the wallet comes first. */
+  const stands = async () => {
+    await world!.wallet.tick();
+    const { earn } = (await world!.wallet.overview()).agents.find(agent => agent.id === other.id)!;
+    return { enabled: earn.enabled, pending: earn.switchPending === true, has: await world!.balance(other.address) };
+  };
+  const restart = async (between = () => {}) => { await server!.close(); await world!.wallet.close(); between(); world!.wallet = await world!.reopen(); };
+  return { id, other: other.id, away, stands, restart, figures: (task: string): Promise<{ quoteId: string; closed?: object }> => world!.wallet.quoteManualWork(other.id, task), begin: (quoteId: string) => world!.wallet.startManualWork(other.id, quoteId) };
+}
+
+it("never takes a job that could not be read for an open one", async () => {
+  const { away, figures } = await unset(), { task } = await post();
+  away.account = task!;
+  expect((await figures(task!)).closed).toMatchObject({ task, code: "unavailable", retryable: true });
+  // The figures themselves read the clock once before.
+  Object.assign(away, { account: undefined, kept: 1 });
+  expect((await figures(task!)).closed).toMatchObject({ task, code: "unavailable", retryable: true });
+  away.kept = undefined;
+  expect(await figures(task!)).not.toHaveProperty("closed");
+});
+
+it("starts nothing with a yes to figures for a job that is gone or cannot be read, also after a restart, and nothing by itself later", async () => {
+  const { id, away, stands, restart, figures, begin } = await unset(), { task } = await post(), before = await stands(), quote = await figures(task!);
+  expect(before).toMatchObject({ enabled: false, pending: false });
+  await take(id, task!);
+  await restart();
+  await expect(begin(quote.quoteId)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "This job was taken by someone else. Check again if a worker releases it." });
+  expect(await stands()).toEqual(before);
+
+  const next = (await post()).task!, open = await figures(next);
+  expect(open).not.toHaveProperty("closed");
+  away.account = next;
+  await expect(begin(open.quoteId)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("Try again.") });
+  away.account = undefined;
+  expect(await stands()).toEqual(before);
+  // The same yes to new figures is for a job that is there.
+  await begin((await figures(next)).quoteId);
+  expect(await stands()).toMatchObject({ enabled: true, pending: false });
+});
+
+it("looks at the job again before it goes on with a start that was cut off", async () => {
+  const { away, stands, restart, figures, begin } = await unset(), task = (await post()).task!, before = await stands(), { quoteId } = await figures(task), { svm } = world!.sandbox.market;
+  // The look goes through, and then the network is away.
+  away.fresh = 1;
+  await expect(begin(quoteId)).rejects.toThrow();
+  expect((await world!.wallet.overview({ localOnly: true })).agents.find(agent => agent.name === "Not set up")!.earn).toMatchObject({ enabled: false, switchPending: true });
+  await restart(() => {
+    const row = svm.getAccount(task as Address);
+    if (!row.exists) throw new Error("There is no job");
+    const data = Uint8Array.from(getTaskEncoder().encode({ ...getTaskDecoder().decode(row.data), currentWorkers: 1 }));
+    svm.setAccount({ ...row, data, space: BigInt(data.length) });
+    away.fresh = undefined;
+  });
+  await eventually(async () => !(await stands()).pending);
+  expect(await stands()).toEqual(before);
 });
 
 it("holds the job, starts nothing for it, and hands in a text with the files it asks for", async () => {

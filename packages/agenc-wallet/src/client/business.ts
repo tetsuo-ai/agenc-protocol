@@ -113,11 +113,12 @@ export interface BusinessMethods {
     params: { agentId: string; task: string; text: string; claimId?: string; files?: { name: string; base64: string }[] };
     result: { hash: string };
   };
-  /** `task`: the one job the worker is set up for. `closed` says why nobody can take that one now. Without it the job is open, or that could not be read. */
+  /** `task`: the one job the worker is set up for. `closed` says why nobody can take that one now, `unavailable` that it could not be read. Without it the job is open. */
   "work.quoteManual": {
     params: { agentId: string; task?: string };
     result: import("./types.js").EarnFundingQuote & { closed?: { task: string; code: string; message: string; retryable: boolean } };
   };
+  /** Figures that were asked for with a `task` are for that job: it is read once more, and nothing starts when it is not open. */
   "work.startManual": {
     params: { agentId: string; fundingQuoteId: string };
     result: import("./types.js").AgentView;

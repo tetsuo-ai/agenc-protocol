@@ -545,7 +545,8 @@ export interface WalletState extends ChildHireState {
   contestRegistrations?: Record<string, ContestRegistration>;
   actionInbox?: import("./action-inbox.js").SavedAction[];
   businessRecovery?: { restoredAt: number; requiresConsent: boolean; sellers?: string[] };
-  setupQuotes?: Record<string, { quote: import("./client/types.js").EarnFundingQuote; chainExpires?: number; action: string; before: string; offers: OfferRecord[] }>;
+  /** `task`: the one job a worker is set up for. It is looked at once more before the setup starts. */
+  setupQuotes?: Record<string, { quote: import("./client/types.js").EarnFundingQuote; chainExpires?: number; action: string; before: string; offers: OfferRecord[]; task?: string }>;
   version: number;
   createdAt: number;
   /**

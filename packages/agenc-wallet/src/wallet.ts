@@ -10104,18 +10104,19 @@ export class AgencWallet {
     });
   }
 
-  /** Why nobody can take this job now. Undefined: it is open, or that could not be read just now. */
-  async #closedWork(task: Address) {
+  /** Why nobody can take this job now. Undefined: it is open. What could not be read just now is `unavailable`, never open. */
+  async #closedWork(task: Address, clock = this.#chain.clusterTime()) {
     try {
-      const [read, now] = await Promise.all([facade.readTask(snapshotReader(this.#chain), task), this.#chain.clusterTime()]);
+      const [read, now] = await Promise.all([facade.readTask(snapshotReader(this.#chain), task), clock]);
       const state = read.kind === "task" ? directClaimState(read.task, BigInt(now)) : read.kind;
       return state === "available" ? undefined : workEligibility(task, state);
-    } catch { return undefined; }
+    } catch { return workEligibility(task, "unavailable"); }
   }
 
   /**
    * The room download or changing the local room mode can restart the service. `task`: the one job the worker is set up for.
-   * No lane reads a job before that, so whether it is still open comes with the figures.
+   * No lane reads a job before that, so whether it is still open comes with the figures. They keep it, and a yes to them, also
+   * one after a restart, is for this job only (`#startManual`).
    */
   async quoteManualWork(agentId: string, task?: string) {
     this.#checkBusinessConsent();
@@ -10125,7 +10126,7 @@ export class AgencWallet {
       const saved = draft.setupQuotes ??= {};
       for (const [key, old] of Object.entries(saved)) if (old.quote.expiresAt <= this.#now()) delete saved[key];
       if (Object.keys(saved).length >= 100) throw new WalletError("BUSY", "Too many worker setup requests are pending.");
-      saved[quote.quoteId] = { quote, chainExpires: entry.chainExpires, action: "start-manual", before: entry.before, offers: entry.offers };
+      saved[quote.quoteId] = { quote, chainExpires: entry.chainExpires, action: "start-manual", before: entry.before, offers: entry.offers, ...(target && { task: target }) };
     });
     this.#fundingQuotes.delete(quote.quoteId);
     // Read last, so that it is as new as it can be when the setup starts.
@@ -10145,8 +10146,12 @@ export class AgencWallet {
       return this.#setEarn(agentId,true,undefined,fundingQuoteId,true,currentRequest);
     if (!saved?.chainExpires || saved.action !== "start-manual" || saved.quote.agentId !== agentId)
       throw new WalletError("PRICE_CHANGED","Review a new funding quote for this worker.");
-    const started = monotonicMs();
-    const now = await this.#chain.clusterTime({ fresh: true });
+    const started = monotonicMs(), clock = this.#chain.clusterTime({ fresh: true });
+    // Set up for one job: nothing is paid when that one is gone, or cannot be read. The request ends here, so that nothing
+    // starts by itself later. Both reads go out together.
+    const closed = saved.task === undefined ? undefined : await this.#closedWork(workAddress(saved.task), clock);
+    if (closed) throw new WalletError("NOT_ALLOWED", closed.message);
+    const now = await clock;
     if (!Number.isSafeInteger(now) || now <= 0) throw new WalletError("NETWORK","The marketplace clock is unavailable.");
     const end = started + (saved.chainExpires - now) * 1000 - 999;
     const current = await checkBusinessRoom(this.#config.earn,agentId,()=>this.#earn.executorFor(agentId));
@@ -11824,6 +11829,7 @@ export class AgencWallet {
     const approval = id && earn.pendingEnable?.fundingQuoteId === id ? earn.pendingEnable.approval : saved ? {
       quote: saved.quote, action: saved.action, before: saved.before, offers: saved.offers,
       ...(saved.chainExpires !== undefined && { chainExpires: saved.chainExpires }),
+      ...("task" in saved && saved.task !== undefined && { task: saved.task }),
     } : undefined;
     if (approval && approval.quote.agentId !== agentId) throw new WalletError("NOT_ALLOWED", "This quote belongs to another agent.");
     if (id !== undefined) {
