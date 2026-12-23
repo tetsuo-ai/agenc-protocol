@@ -372,6 +372,10 @@ export interface JobRecord {
   autoRefundTimeoutAt?: number;
   /** A hire whose provider took it and gave it back (seen started, then open with nobody on it). */
   providerGaveBack?: boolean;
+  /** An open job with nobody on it: how often somebody took it and gave it back, by the claims its task counts. */
+  givenBack?: number;
+  /** The marketplace was read after this job's time was over, and it still stood there as before. */
+  timeOver?: boolean;
   outcome: "paid" | "refunded" | "problem" | null;
   changesRequested: boolean;
   /** Background evidence only. A payment must still verify the current submission afresh. */

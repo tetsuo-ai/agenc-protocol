@@ -568,6 +568,10 @@ export interface JobView {
    * read yet, so `title` names its address and `request` is empty. It is read again by itself.
    */
   foundAfterRestore?: { textKnown: boolean };
+  /** An open order that somebody took and gave back: how often. The price is still held. */
+  givenBack?: number;
+  /** The marketplace was read after the time of this order was over, and nobody came before: the price comes back, or goes out, by itself. */
+  timeOver?: true;
   /** No revision remains and the required file is still missing. */
   finalMissingFile?: true;
   /** Public files missing at the final review or automatic turn-down. */

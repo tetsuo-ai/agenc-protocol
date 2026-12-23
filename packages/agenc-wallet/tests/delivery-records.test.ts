@@ -268,6 +268,54 @@ describe("required file polling", () => {
   });
 });
 
+describe("an open order that was taken and given back between two looks", () => {
+  const open = (claims?: string): JobOnChain => ({ ...chainJob("open"), workers: 0, completions: 0, submission: null, ...(claims && { claimGeneration: claims }) });
+
+  it.each(["hire", "request"] as const)("says how often: a %s", async kind => {
+    const f = await fixture([job({ kind, chainStatus: "open", autoRefundAt: NOW + 3_600_000, ...(kind === "request" && { listing: "", providerAgent: "" }) })]);
+    const seen = async (claims?: string) => { mocks.inspect.mockResolvedValue(open(claims)); return f.wallet.getJob("job_test", true); };
+    for (const claims of [undefined, "0"]) expect(await seen(claims)).not.toHaveProperty("givenBack");
+    const back = await seen("1");
+    expect(back).toMatchObject({ status: "waiting", givenBack: 1 });
+    expect(back.statusText).toMatch(kind === "hire" ? /^The provider took this job and gave it back without doing it\. / : /^Waiting for someone to take it\./);
+    expect((await seen("3")).givenBack).toBe(3);
+    if (kind === "request") return;
+    // Somebody has it again: it is no open order now.
+    mocks.inspect.mockResolvedValue({ ...open("4"), status: "in_progress", workers: 1 });
+    expect(await f.wallet.getJob("job_test", true)).not.toHaveProperty("givenBack");
+    expect((await seen("4")).givenBack).toBe(4);
+  });
+});
+
+describe("an order whose time is over", () => {
+  const at = (minutes: number) => NOW / 1000 + minutes * 60, bare = { workers: 0, completions: 0, submission: null };
+  const cases: [string, JobOnChain, number][] = [
+    ["nobody took it", { ...chainJob("open"), ...bare, deadline: at(10) }, 10],
+    // Whoever has it gets two minutes more.
+    ["nobody delivered", { ...chainJob("in_progress"), ...bare, workers: 1, deadline: at(10) }, 12],
+    ["nobody decided", { ...chainJob(), submission: { ...chainJob().submission!, reviewDeadlineAt: at(10) } }, 10],
+  ];
+
+  it.each(cases)("is said once the marketplace was read after it: %s", async (_, seen, minutes) => {
+    const f = await fixture([job({ chainStatus: seen.status })]);
+    const look = async (minute: number) => { f.clock.now = NOW + minute * 60_000 - (minute < minutes ? 1_000 : 0); return f.wallet.getJob("job_test", true); };
+    mocks.inspect.mockResolvedValue(seen);
+    expect(await look(minutes - 1)).not.toHaveProperty("timeOver");
+    // Nobody knows what became of it while the marketplace does not answer.
+    mocks.inspect.mockRejectedValue(new Error("no answer"));
+    expect(await look(minutes)).not.toHaveProperty("timeOver");
+    f.clock.now += 3_600_000;
+    mocks.inspect.mockResolvedValue(seen);
+    // The look after one that failed only settles that.
+    await f.wallet.getJob("job_test", true);
+    expect((await f.wallet.getJob("job_test", true)).timeOver).toBe(true);
+    // It got more time, or somebody came after all.
+    mocks.inspect.mockResolvedValue({ ...chainJob(), submission: { ...chainJob().submission!, reviewDeadlineAt: at(1_000) } });
+    f.clock.now += 3_600_000;
+    expect(await f.wallet.getJob("job_test", true)).not.toHaveProperty("timeOver");
+  });
+});
+
 describe("delivery recovery", () => {
   it.each(["throw", "missing", "empty"])("retries a %s download and persists only the successful result", async (failure) => {
     const f = await fixture();

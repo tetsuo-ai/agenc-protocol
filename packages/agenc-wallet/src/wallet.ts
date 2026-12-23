@@ -6130,6 +6130,14 @@ export class AgencWallet {
     }
     const unclaimed = seen.status === "open" && seen.workers === 0 && seen.completions === 0;
     if (!!job.unclaimed !== unclaimed) this.#patchJob(job.id, entry => { entry.unclaimed = unclaimed; });
+    // The task counts its claims, so one that was taken and given back between two looks is noticed too.
+    const givenBack = unclaimed ? Number(seen.claimGeneration ?? 0) : 0;
+    if (givenBack > (job.givenBack ?? 0)) this.#patchJob(job.id, entry => { entry.givenBack = givenBack; });
+    // Its time is over and nobody came before: from here on it ends by itself.
+    const end = seen.status === "open" ? seen.deadline : seen.status === "in_progress" ? seen.deadline && seen.deadline + NO_SHOW_GRACE_SECS
+      : seen.status === "pending_validation" ? seen.submission?.reviewDeadlineAt ?? 0 : 0;
+    const timeOver = (seen.turnDown?.expiryDue ?? null) !== null || (end > 0 && this.#chainNowMs() >= end * 1000);
+    if (!!job.timeOver !== timeOver) this.#patchJob(job.id, entry => { entry.timeOver = timeOver; });
     // Older wallets could save an active job on the activation reply alone.
     // Verify on open without replaying publication or resetting its deadlines.
     if (observed && unclaimed && job.publicationVerified === undefined && job.payer && !this.#cancelPending(job)) {
@@ -6256,7 +6264,7 @@ export class AgencWallet {
     }
 
     if (!request && seen.status === "open" && seen.workers === 0 && !job.providerGaveBack && (
-      job.chainStatus === "in_progress" ||
+      job.chainStatus === "in_progress" || givenBack > 0 ||
       // A claim taken and given back between two looks: this wallet's own seller gave it up.
       this.#earn.gaveBack(Object.keys(this.#store.state.agents), task)
     )) {

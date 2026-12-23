@@ -436,6 +436,8 @@ export function jobView(
     statusText: waitingForOwner ? TURN_DOWN_NEEDS_OWNER : requiredFileNotice ?? statusText(job, status, price, context.now, context.usdPerSol),
     ...(requiredFileNotice && { requiredFileNotice }),
     ...(job.found && { foundAfterRestore: { textKnown: job.found.text === true } }),
+    ...(buying && status === "waiting" && job.givenBack && { givenBack: job.givenBack }),
+    ...(buying && job.outcome === null && job.timeOver && { timeOver: true as const }),
     ...(finalMissingFile && { finalMissingFile: true as const }),
     ...(finalMissingFile && job.requiredFileVerdict?.missing && { missingFiles: [...job.requiredFileVerdict.missing] }),
     ...(status === "delivered" && requiredFileNotice && job.requiredFileVerdict?.askAt !== undefined &&
