@@ -40,6 +40,37 @@ it("stays on offer when nobody is here, and its order waits until the bot looks"
   expect(await status(task)).toBe(TaskStatus.InProgress);
 }, 90_000);
 
+it("stays on offer also while its wallet service starts again, and nothing is sent for that", async () => {
+  const { world, agent, view, onOffer, changes, oneClock, vanish, waits } = await sellingWorld({ offer: TEA });
+  // Until it has read the marketplace's clock the wallet goes by its own, and limits end by it.
+  await oneClock();
+  await world.run("earn.keepOnOffer", { agentId: agent.id, offerId: (await view()).id, on: true });
+  waits(false);
+  const before = changes();
+  await vanish();
+  await world.restart();
+  // Its worker needs a moment before it can take an order. A buyer sees nothing of that.
+  for (let i = 0; i < 30; i++) {
+    await world.wallet.tick();
+    expect(await onOffer()).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  expect(await view()).toMatchObject({ status: "live", whileAsleep: true });
+  expect(changes()).toBe(before);
+}, 90_000);
+
+it("goes off at a start when the limits for its orders are over by then", async () => {
+  const { world, agent, view, onOffer, oneClock, vanish, waits, later } = await sellingWorld({ offer: TEA });
+  await oneClock();
+  await world.run("earn.keepOnOffer", { agentId: agent.id, offerId: (await view()).id, on: true });
+  waits(false);
+  await vanish();
+  later(32 * 24 * HOUR);
+  expect(await onOffer()).toBe(true);
+  await world.restart();
+  await eventually(async () => { await world.wallet.tick(); return !await onOffer(); }, 12_000);
+}, 90_000);
+
 it("still goes off when the limits or the deposit do not cover an order, and is back when they do", async () => {
   const { world, agent, bot, limit, view, onOffer, waits } = await sellingWorld({ offer: TEA });
   await world.run("earn.keepOnOffer", { agentId: agent.id, offerId: (await view()).id, on: true });

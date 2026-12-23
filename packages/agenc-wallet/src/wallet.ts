@@ -12886,9 +12886,11 @@ export class AgencWallet {
     if (!this.#attended(agent.id, offer.id) && !(offer.whileAsleep && this.#coversOrder(agent, offer))) return UNATTENDED;
     if (!this.#earn.canTakeJobs(agent.id)) {
       const state = this.#earn.state(agent.id).state;
-      return state === "starting" || state === "off"
-        ? "The agent is starting to take jobs. The service goes on offer when it is ready."
-        : "The agent is not looking for jobs. Switch taking jobs off and on again to restart it.";
+      if (state !== "starting" && state !== "off") return "The agent is not looking for jobs. Switch taking jobs off and on again to restart it.";
+      // One that is there during a sleep stays there during a start too: its order waits a moment longer. Taking it off and
+      // putting it back would be two transactions, right when somebody waits for an answer.
+      return offer.whileAsleep && offer.status === "live" && this.#coversOrder(agent, offer) ? null
+        : "The agent is starting to take jobs. The service goes on offer when it is ready.";
     }
     return null;
   }

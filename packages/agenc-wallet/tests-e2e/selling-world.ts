@@ -87,6 +87,8 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
   const later = (seconds: number) => { clock.now += seconds * 1000; sandbox.advanceClock(seconds); };
   const claim = (task: string) => bot.call("work.quote", { agentId: agent.id, task, action: "claim" });
   return { world, agent, bot, buyer, listing, limit, offer, view, live, onOffer, order, status, later, claim, changes: () => changes, waits: (now: boolean) => { waits = now; },
+    /** The marketplace's clock and this wallet's say the same from now on, as on any computer. At the beginning they are weeks apart, so limits have to be set again. */
+    oneClock: async () => { sandbox.advanceClock(Math.round(clock.now / 1000) - await sandbox.chain.clusterTime({ fresh: true })); await limit(typeof work === "string" ? { kinds: ["service"] } : work); },
     /** Without a word to anybody, so its services stay as they are. */
     vanish: async () => { gone = true; await world.stop(); gone = false; } };
 }
