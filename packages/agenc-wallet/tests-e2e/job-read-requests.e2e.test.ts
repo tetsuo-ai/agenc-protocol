@@ -71,8 +71,8 @@ async function posted(w: World, stage: Stage) {
   return { id: job.id, labels };
 }
 
-/** The refund quote on the card: what a first cancel would cost, asked at most once a minute. */
-const quote = (request: string) => /^getMinimumBalanceForRentExemption$|^getAccountInfo buyer-record$/.test(request);
+/** The costs on the card: what a first cancel would cost, asked at most once a minute, and the rule for deposits, asked once. */
+const quote = (request: string) => /^getMinimumBalanceForRentExemption$|^getAccountInfo buyer-record$|^getMultipleAccounts clock other$/.test(request);
 
 // 0.1.34 sent 3, 6, 6, 2 and 7 requests for each of these looks, and 2 of the 3 for an open job were the clock.
 it.each([

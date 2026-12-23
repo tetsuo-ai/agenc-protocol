@@ -15,7 +15,7 @@ import { isTransferRequest, type CreditQuote, type CreditRequest, type HistoryQu
 import { creditRequest, creditTerms, creditText, listCredits } from "./usdc-credits.js";
 import type { TransferReservation } from "./operation-receipts.js";
 import { contestStake } from "./contest-retirement.js";
-import { classifyChange, historyUnfinished, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type HistoryReads } from "./money-history.js";
+import { classifyChange, historyUnfinished, indexChange, indexAccountChanges, jobReceipts, usdcRefundActivity, type AccountChange, type HistoryReads } from "./money-history.js";
 import { catchUp, historyBehind } from "./history-live.js";
 import { canRetryOperation, operationId, operationFingerprint, reconcileOperation, sendOperation, operationMemo, type MoneyOperation, type TransferRequest, type TransferQuote, type RatingQuote } from "./operation-receipts.js";
 import type { ShownDelivery } from "./client/job-exchange.js";
@@ -97,7 +97,7 @@ import { childHireActions } from "./child-hire-store.js";
 import { workerMint, workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, workEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
-import { atOnce, RENT } from "./at-once.js";
+import { atOnce, freeTurn, inPassing, RENT } from "./at-once.js";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
@@ -181,8 +181,11 @@ import {
   candidateModerators,
   type ListingModerators,
   findTaskGate,
+  cancelAccounts,
+  deliveryAccounts,
   gateAccounts,
   orderAccounts,
+  turnDownAccounts,
   hireLanded,
   inspectJob,
   deliveredStands,
@@ -461,6 +464,8 @@ function isDrawing(text: string): boolean {
 
 /** Balances shown by an overview are kept this long; a wallet event or a fresh read drops them sooner. */
 const BALANCE_CACHE_MS = 120_000;
+/** An overview waits for a person's yes that is on its way at most this long. */
+const YES_FIRST_MS = 30_000;
 
 /** A pass with no open work reads the balances (and so notices a deposit) at most this often, unless something asked sooner. */
 const IDLE_BALANCE_PASS_MS = 30 * 60_000;
@@ -1092,7 +1097,8 @@ interface RequestTerms {
 
 type TrackingClock = { seconds: number; readAt: number };
 type ReviewIntent = NonNullable<WalletState["reviewIntents"]>[string];
-type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock> };
+/** `again`: a second look at the jobs of a pass, taken once for all that need it. */
+type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock>; again?: () => ReturnType<typeof observeJobs> };
 
 /** The accounts a pass or a look reads together for one job. */
 const jobAccounts = (job: JobRecord, provider: Address | null) => ({
@@ -2195,6 +2201,14 @@ export class AgencWallet {
     });
   }
 
+  #depositRule: Promise<Chain> | null = null;
+  /** The network's rule for deposits, read once, for the costs a page shows. A step that pays reads it again. */
+  #deposits(): Promise<Chain> {
+    const read = this.#depositRule ??= atOnce(this.#chain, [RENT]);
+    read.catch(() => { if (this.#depositRule === read) this.#depositRule = null; });
+    return read;
+  }
+
   #serviceCostLamports: ServiceCosts | null = null;
 
   /**
@@ -2207,10 +2221,10 @@ export class AgencWallet {
   async #serviceCosts(): Promise<ServiceCosts> {
     if (this.#serviceCostLamports === null) {
       if (this.#polls.held()) return { offer: null, words: null };
-      const read = await Promise.all([
-        this.#chain.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE),
-        approvalCost(this.#chain, "listing"),
-      ]).catch(() => null);
+      const read = await this.#deposits().then(rule => Promise.all([
+        rule.getMinimumBalanceForRentExemption(LISTING_ACCOUNT_SPACE),
+        approvalCost(rule, "listing"),
+      ])).catch(() => null);
       if (read === null) return { offer: null, words: null };
       const [rent, check] = read;
       const fee = this.#chain.transferFeeLamports;
@@ -2250,7 +2264,7 @@ export class AgencWallet {
   async #ratingCost(): Promise<bigint | null> {
     if (this.#ratingCostLamports === null) {
       if (this.#polls.held()) return null;
-      this.#ratingCostLamports = await ratingCost(this.#chain).catch(() => null);
+      this.#ratingCostLamports = await this.#deposits().then(ratingCost).catch(() => null);
     }
     return this.#ratingCostLamports;
   }
@@ -2272,7 +2286,8 @@ export class AgencWallet {
     // These are preview costs only. Every binding quote reads them afresh.
     const permanent = cached && !cached.firstRecordRent && cached.cancellationRent === 0n;
     if (!this.#polls.held() && !permanent && (cached === null || this.#now() - cached.at >= POST_COST_TTL_MS) && this.#postCostReading === null) {
-      this.#postCostReading = requestDeposits(this.#chain, this.mainAddress)
+      this.#postCostReading = orderAccounts(this.mainAddress, undefined, false).then(accounts => atOnce(this.#chain, accounts))
+        .then(look => requestDeposits(look, this.mainAddress))
         .then((deposits) => {
           this.#postCostCache = { at: this.#now(), ...deposits };
           this.#emit({ type: "overview" });
@@ -2327,6 +2342,16 @@ export class AgencWallet {
     const row = await readFor("display", () => read.call(this.#chain, owner as Address, signature));
     if (this.#closed || !row || row.failed || row.signature !== signature || row.account !== owner ||
         !row.usdcMovements?.some(leg => leg.task === job.task)) return;
+    this.#keepReceipt(row);
+  }
+
+  /**
+   * Record the history row of one of the wallet's own transactions, so "Read wallet history" matches Home at once, not after
+   * the next idle housekeeping pass up to five minutes later (rt10 A bug 1). Whatever else happened, and a row that could not
+   * be read now, is found by that pass.
+   */
+  #keepReceipt(row: AccountChange | null | undefined): void {
+    if (this.#closed || !row) return;
     const own = new Set<string>(this.#walletIds().map(a => a.address));
     let received = false;
     this.#store.update(draft => indexChange(this.#store, draft, row, this.mainAddress, own, undefined,
@@ -2347,7 +2372,8 @@ export class AgencWallet {
       ...(job.unclaimed && { refundFeeLamports: purchaseStepFee(this.#chain, job.approvedCosts) }),
       turnDownUnreadable: this.#autoTurnDownOn(),
     });
-    if (!this.#inChat && job.role === "buying" && job.outcome === "paid" && job.task && job.listing) {
+    // The marketplace takes no stars for a price in USDC, so nobody looks for them.
+    if (!this.#inChat && job.role === "buying" && job.outcome === "paid" && job.task && job.listing && !job.mint) {
       const buyer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
       const task = job.task as Address, listing = job.listing as Address;
       // Older journals could contain the score requested by a losing caller.
@@ -2396,8 +2422,9 @@ export class AgencWallet {
   /** Per paying wallet: the read of that cost under way, which all its jobs wait on. */
   readonly #recordCostReads = new Map<string, Promise<bigint | null>>();
 
-  /** After a turn-down or cancel the paying wallet has its record: read it again. */
-  #forgetRecordCost(job: JobRecord): void {
+  /** After a turn-down or cancel the paying wallet has its record: read it again. `costs`: what a record costs has changed, too. */
+  #forgetRecordCost(job: JobRecord, costs = false): void {
+    if (costs) this.#depositRule = null;
     const payer =
       job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
     if (payer === undefined) return;
@@ -2434,7 +2461,8 @@ export class AgencWallet {
     }
     const pending = this.#recordCostReads.get(key);
     if (pending !== undefined) return pending;
-    const read: Promise<bigint | null> = creatorRecordCost(this.#chain, payer, undefined, !!job.mint).then(
+    const rent = async (space: number) => (await this.#deposits()).getMinimumBalanceForRentExemption(space);
+    const read: Promise<bigint | null> = creatorRecordCost(this.#chain, payer, rent, !!job.mint).then(
       (lamports) => {
         // Not kept when a turn-down or cancel came in between.
         if (this.#recordCostReads.get(key) === read) {
@@ -2468,9 +2496,13 @@ export class AgencWallet {
       return this.#overviewView(state, balances, this.#orderedAgents(state).map(agent => this.#agentView(agent, balances)));
     }
 
+    // Read once a yes is through, the figures are the ones after it. In a chat somebody waits for this answer itself.
+    if (!this.#inChat) await this.#yesesFirst();
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
-    const [balances, rate] = await Promise.all([readFor("display", () => this.#readBalances(fresh ? "panel" : "cached")), this.#rateBeside()]);
+    // The balances wait in line like any other call, on a personal connection too: left out behind the wallet's own calls they
+    // read as a network that cannot be reached.
+    const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "panel" : "cached"), this.#rateBeside()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
@@ -3273,9 +3305,11 @@ export class AgencWallet {
       }
       return (await this.operationOutcome(id))!;
     };
-    if (key === MAIN_KEY) return this.#lock(MAIN_KEY, confirm);
-    // Take the agent lock before main, as for other agent actions that need main funding.
-    return this.#lock(`wallet:${agent!.id}`, () => sponsored ? this.#lock(MAIN_KEY, confirm) : confirm());
+    // The network's price is asked for once: the fee that is compared with the one shown is the fee that is paid.
+    const once = () => feeQuote.run({ prices: new Map() }, confirm);
+    return this.#first(() => key === MAIN_KEY ? this.#lock(MAIN_KEY, once)
+      // Take the agent lock before main, as for other agent actions that need main funding.
+      : this.#lock(`wallet:${agent!.id}`, () => sponsored ? this.#lock(MAIN_KEY, once) : once()));
   }
 
   async #checkTransferPending(quote: TransferQuote) {
@@ -3351,14 +3385,14 @@ export class AgencWallet {
    * The marketplace's fee rate, in basis points: its share of every price.
    * Null when it cannot be read.
    */
-  async #marketFeeBps(): Promise<number | null> {
+  async #marketFeeBps(chain = this.#chain): Promise<number | null> {
     const known = this.#feeRate;
     if (known !== null && this.#now() - known.at < (known.bps === null ? FEE_RATE_RETRY_MS : FEE_RATE_TTL_MS)) {
       return known.bps;
     }
     let bps: number | null = null;
     try {
-      const config = await readProtocolConfig(this.#chain);
+      const config = await readProtocolConfig(chain);
       bps = config.protocolFeeBps >= 0 && config.protocolFeeBps <= 10_000 ? config.protocolFeeBps : null;
     } catch {
       bps = null;
@@ -3515,8 +3549,12 @@ export class AgencWallet {
     if (agentOffers(agent).some((offer) => offer.listing === listing)) {
       throw new WalletError("NOT_ALLOWED", "An agent cannot hire its own service.");
     }
-    const terms = await readHireableListing(this.#chain, listing, (maxOpenJobs) => this.#busyServiceWords(listing, maxOpenJobs));
-    const rate = await this.#freshRate(true);
+    // Whoever asked waits for the card, so what it is made of comes in one look.
+    const address = agent.address as Address;
+    const [[protocol], accounts, tokens] = await Promise.all([findProtocolConfigPda(), orderAccounts(address, undefined, true),
+      agent.standing ? Promise.all([ata(address), allowlist().then(([entry]) => entry)]).then(keys => [...keys, USDC as Address]) : []]);
+    const [rate, look] = await Promise.all([this.#freshRate(true), atOnce(this.#chain, [listing, protocol, ...accounts, ...tokens])]);
+    const terms = await readHireableListing(look, listing, (maxOpenJobs) => this.#busyServiceWords(listing, maxOpenJobs));
     const ceiling = params.displayedLimitCents === undefined ? params.maxPriceCents
       : Math.min(params.maxPriceCents ?? Infinity, params.displayedLimitCents);
     checkPriceLimit(terms.priceLamports, ceiling, rate, terms.mint);
@@ -3530,7 +3568,7 @@ export class AgencWallet {
 
     const duration = terms.deliverySecs;
     if (duration === null) throw new WalletError("NOT_AVAILABLE", "The seller must set a delivery period before this service can be quoted.");
-    const jobTerms = resolveJobTerms(params, await this.#chain.clusterTime(), this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS, duration);
+    const jobTerms = resolveJobTerms(params, await look.clusterTime(), this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS, duration);
     const listingRow = quoteOnly || params.privateCommitment !== undefined || params.childPolicyDigest !== undefined
       ? (await this.#services.listServices({ listing }).catch(() => [])).find(row => row.listing === listing)
       : this.#discovery.currentCatalogRow(terms);
@@ -3539,16 +3577,16 @@ export class AgencWallet {
     const fulfilment = listingRow?.details === "ready" ? listingRow.fulfilment : undefined;
     if (terms.mint && fulfilment?.supplier) throw new WalletError("NOT_ALLOWED", "Supplier hires require a service priced in SOL.");
     if (rate !== null) serviceEconomics({ ...fulfilment, mint:terms.mint, priceLamports: terms.priceLamports, usdPerSol: rate,
-      marketFeeBps: await this.#marketFeeBps(), operatorFeeBps: terms.operatorFeeBps });
-    if (params.childPolicyDigest && fulfilment?.supplier?.payingSeller !== (await readListing(this.#chain, listing))?.authority)
+      marketFeeBps: await this.#marketFeeBps(look), operatorFeeBps: terms.operatorFeeBps });
+    if (params.childPolicyDigest && fulfilment?.supplier?.payingSeller !== (await readListing(look, listing))?.authority)
       throw new WalletError("PRICE_CHANGED", "The supplier funding authority changed. Refresh the listing.");
     const admission = await purchaseAdmission(params, this as Parameters<typeof purchaseAdmission>[1], fulfilment?.privateInputs === true, fulfilment?.supplier?.digest,
-      params.privateCommitment === undefined ? undefined : (await readListing(this.#chain, listing))?.authority ?? null);
+      params.privateCommitment === undefined ? undefined : (await readListing(look, listing))?.authority ?? null);
     const acceptance = purchaseCriteria(checks, admission);
     acceptance.push(...await this.#agreedOutputLine(params.outputs, admission));
     if (Object.keys(admission).length) jobTerms.admission = admission;
     const agreement = params.listingAgreement;
-    const agreed = agreement && await this.#agreedTerms(agreement, listing, agent.address);
+    const agreed = agreement && await this.#agreedTerms(agreement, listing, agent.address, look);
     if (agreed && agreed.version !== terms.version.toString())
       throw new WalletError("PRICE_CHANGED", "The listing changed. Request a fresh reply and quote.");
     // Bind the paying creator, who funds and reviews, next to the requester who agreed the terms.
@@ -3561,16 +3599,16 @@ export class AgencWallet {
     if (admission.privateInputs) spec.privateInputs = admission.privateInputs;
     if (agreed && payingCreator !== undefined) { spec.agreedTerms = { ...agreed, payingCreator }; jobTerms.inquiry = { ...agreed, payingCreator }; }
     const hash = await jobSpecHash(spec);
-    const deposits = await purchaseDeposits(this.#chain, agent.address as Address);
+    const deposits = await purchaseDeposits(look, address);
     const floor = await this.#floor();
     const need = (terms.mint ? 0n : terms.priceLamports) + deposits.total + floor + await this.#serviceHold(agent.address);
-    const agentBalance = await this.#chain.getBalance(agent.address as Address);
+    const agentBalance = await look.getBalance(address);
     const priceCents = terms.mint ? null : lamportsToCents(terms.priceLamports, rate);
     // Without a price the limit cannot be checked, so a person decides.
     // Standing limits decide with the exact costs, when the order is reserved (`#queueJob`).
     const withinLimit = agent.standing ? rate !== null : priceCents !== null && priceCents <= agent.policy.askAboveCents;
     const covered = !terms.mint ? agentBalance >= need : agent.standing !== undefined && !agreement &&
-      (await this.#readBalancesNow("payment", agent.address as Address)).usdc >= terms.priceLamports;
+      (await this.#readBalancesNow("payment", address, undefined, undefined, look)).usdc >= terms.priceLamports;
     // Behind the owner's lock the agent pays for every order. With too little money the quote waits.
     const agentPays = covered || this.ownerGuard !== undefined;
     // Paid without a question only at a price the order names. Without one the person sees what the service costs now.
@@ -3690,7 +3728,8 @@ export class AgencWallet {
     const task = job.mint ? await taskAddressFor(payer, values.hexToBytes(job.taskIdHex)) : undefined;
     const [[protocol], accounts] = await Promise.all([findProtocolConfigPda(), orderAccounts(payer, task, !isRequest(job))]);
     const service = isRequest(job) ? [] : [job.listing, ...(job.terms?.hire?.operator ? [job.terms.hire.operator] : [])] as Address[];
-    const [chain, rate] = await Promise.all([atOnce(this.#chain, [...accounts, protocol, ...service, ...more]), this.#freshRate(true)]);
+    // The price first: it asks for the clock as well, and both looks then share it.
+    const [rate, chain] = await Promise.all([this.#freshRate(true), atOnce(this.#chain, [...accounts, protocol, ...service, ...more])]);
     return { chain, rate };
   }
 
@@ -3727,10 +3766,13 @@ export class AgencWallet {
   }
 
   async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
-    const rent = service ? await readHireRent(this.#chain) : undefined;
+    const [protocol] = await findProtocolConfigPda();
     const funding = async (payer: "main" | "agent") => {
       const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
-      const deposits = await this.#jobDeposits(record, address, this.#chain, rent?.minimumBalance, this.ownerGuard !== undefined).catch(error => {
+      const task = record.mint ? await taskAddressFor(address, values.hexToBytes(record.taskIdHex)) : undefined;
+      const look = await atOnce(this.#chain, [protocol, ...await orderAccounts(address, task, !isRequest(record))]);
+      const rent = service ? await readHireRent(look) : undefined;
+      const deposits = await this.#jobDeposits(record, address, look, rent?.minimumBalance, this.ownerGuard !== undefined).catch(error => {
         // The exact USDC shortfall discloses the owner's balance to the requesting agent.
         if (payer !== preferred && error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")
           throw new WalletError(error.code, MAIN_REWARD_SHORT);
@@ -3744,18 +3786,15 @@ export class AgencWallet {
           deposits.short = true;
         }
       }
-      return { payer, deposits };
+      return { payer, deposits, look, rent };
     };
-    const [{ payer, deposits }, { protocolFeeBps }, chainNow] = await Promise.all([
-      funding(preferred).catch(error => {
-        // Only a new agent post can change payer. Reprice the whole job for main, including its own rent.
-        if (preferred !== "agent" || record.mint !== USDC || !isRequest(record) || replaces ||
-            !(error instanceof WalletError) || error.code !== "NOT_ENOUGH_MONEY") throw error;
-        return funding("main");
-      }),
-      readProtocolConfig(this.#chain),
-      this.#chain.clusterTime(),
-    ]);
+    const { payer, deposits, look, rent } = await funding(preferred).catch(error => {
+      // Only a new agent post can change payer. Reprice the whole job for main, including its own rent.
+      if (preferred !== "agent" || record.mint !== USDC || !isRequest(record) || replaces ||
+          !(error instanceof WalletError) || error.code !== "NOT_ENOUGH_MONEY") throw error;
+      return funding("main");
+    });
+    const { protocolFeeBps } = await readProtocolConfig(look), chainNow = await look.clusterTime();
     if (payer !== preferred || deposits.short) record.phase = "needs_approval";
     if (!record.terms || record.terms.deadline <= chainNow) {
       throw new WalletError("NOT_AVAILABLE", "The delivery deadline has passed. Choose a new deadline.");
@@ -3939,13 +3978,12 @@ export class AgencWallet {
       throw new WalletError("BAD_REQUEST", "Say what you need, in up to 4,000 characters.");
     }
     const acceptance = publishedAcceptance(params.acceptance);
-    const clock = await this.#chain.clusterTime();
+    const [clock, rate] = await Promise.all([this.#chain.clusterTime({ fresh: true }), this.#freshRate(true)]);
     const terms = resolveJobTerms(params, clock, this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS, null);
     if (typeof params.reward !== "object" || params.reward === null) {
       throw new WalletError("BAD_REQUEST", "Say what the request pays.");
     }
     if ("mint" in params.reward && terms.contest) throw new WalletError("NOT_ALLOWED", "USDC jobs are for one worker only. Use SOL for a contest.");
-    const rate = await this.#freshRate(true);
     if (terms.contest && rate === null) throw new WalletError("NETWORK", "Dollar prices are unavailable. Refresh the contest quote.");
     const rewardLamports = "mint" in params.reward ? tokenInput(params.reward) : "usdCents" in params.reward && rate !== null
       ? ceilingLamports(params.reward.usdCents, rate) : await this.#toLamports(params.reward, rate);
@@ -4286,12 +4324,32 @@ export class AgencWallet {
       );
   }
 
+  /** Yeses of the person that are on their way, and what waits for the last of them. */
+  #yeses = 0;
+  readonly #afterYeses = new Set<() => void>();
+
+  /** All reads share the connection's few turns. What only refreshes a view, or comes round by itself, lets a person's yes go first. */
+  async #first<T>(yes: () => Promise<T>): Promise<T> {
+    this.#yeses += 1;
+    try { return await yes(); }
+    finally { if ((this.#yeses -= 1) === 0) for (const go of [...this.#afterYeses]) go(); }
+  }
+
+  /** Until no yes is on its way, for half a minute at most: a transaction can take longer than that to be confirmed. */
+  #yesesFirst(): Promise<void> {
+    return this.#yeses === 0 ? Promise.resolve() : new Promise(resolve => {
+      const go = () => { clearTimeout(timer); this.#afterYeses.delete(go); resolve(); };
+      const timer = setTimeout(go, YES_FIRST_MS);
+      this.#afterYeses.add(go);
+    });
+  }
+
   /** A person answers an approval. Approving starts the purchase. */
   async decideApproval(approvalId: string, approve: boolean): Promise<JobView> {
     return this.#lock(`decision:${approvalId}`, () => {
       const quote = this.#panelQuotes.get(approvalId)?.approval ?? this.#store.state.approvals[approvalId];
       const decide = () => this.#decideJobQuote(approvalId, approve);
-      return approve && quote?.status === "pending" ? approvedSend(decide, () => quote.expiresAt - this.#now()) : decide();
+      return approve && quote?.status === "pending" ? this.#first(() => approvedSend(decide, () => quote.expiresAt - this.#now())) : decide();
     });
   }
 
@@ -4875,8 +4933,11 @@ export class AgencWallet {
     return this.#ownerPaid(job) && !ownerIsHere();
   }
 
-  /** Move one job as far as it can go right now. Safe to call at any time. */
-  #advance(jobId: string, fundContest = false, observed: boolean | "owner" = false, tracking?: JobTracking, protectFiles = false): Promise<void> {
+  /**
+   * Move one job as far as it can go right now. Safe to call at any time. With `later` a finished job that is ready to be
+   * tidied is only noted there: the caller tidies it behind what is more urgent.
+   */
+  #advance(jobId: string, fundContest = false, observed: boolean | "owner" = false, tracking?: JobTracking, protectFiles = false, later?: Set<string>): Promise<void> {
     return this.#lock(`job:${jobId}`, async () => {
       const away = this.#ownerAway(this.#store.state.jobs[jobId]);
       if (away) { observed ||= true; protectFiles = false; }
@@ -4936,7 +4997,7 @@ export class AgencWallet {
               if (this.#jobRecord(jobId).phase === "active") continue;
             }
             if (before.terms?.contest) await this.#refreshContest(before);
-            if (before.phase === "done") await this.#stepTidy(before, !!child || away, observed === "owner" && step === 0);
+            if (before.phase === "done") await this.#stepTidy(before, !!child || away, observed === "owner" && step === 0, later);
             return;
           }
           if (child && !fundContest && ["cleared", "hiring"].includes(before.phase)) {
@@ -4973,7 +5034,7 @@ export class AgencWallet {
             else await advanceFunding();
           }
           else if (before.phase === "active") await this.#stepTrack(before, !!observed, step === 0 ? tracking : undefined, protectFiles);
-          else if (before.phase === "done") await this.#spendingJob.run(jobId, () => this.#stepTidy(before));
+          else if (before.phase === "done") await this.#spendingJob.run(jobId, () => this.#stepTidy(before, false, false, later));
           else return;
         } catch (error) {
           // A retry can itself be refused while checking the task, balance or approval.
@@ -4997,7 +5058,7 @@ export class AgencWallet {
           return;
         }
         // Only a step of the pass itself (it protects the delivery) ends the retries: a read the app asked for does not.
-        if (protectFiles) {
+        if (protectFiles && !later?.has(jobId)) {
           const previous = this.#jobFailedAt.get(jobId);
           if (previous) this.#log(`job ${jobId} tracking resumed after ${previous.tries} failed attempt${previous.tries === 1 ? "" : "s"}`);
           this.#jobFailedAt.delete(jobId);
@@ -5815,10 +5876,10 @@ export class AgencWallet {
     }));
   }
 
-  async #sendRefund(job: JobRecord, payer: KeyPairSigner, provider: Address | null) {
+  async #sendRefund(job: JobRecord, payer: KeyPairSigner, provider: Address | null, look?: Chain) {
     try {
       return await this.#purchaseSend(job, "cancel", () => this.#settleChild(job, "cancel", () =>
-        sendCancel(this.#chain, payer, job.task as Address, provider, job.approvedCosts?.cancellationRent)));
+        sendCancel(this.#chain, payer, job.task as Address, provider, job.approvedCosts?.cancellationRent, look)));
     } catch (error) {
       const pending = this.#jobRecord(job.id).postingSend;
       if (pending?.step !== "cancel") throw error;
@@ -5860,7 +5921,7 @@ export class AgencWallet {
         !await this.#laterRentApproved(job, [getTaskModerationSize(), TASK_JOB_SPEC_SPACE])
         ? "The network's account deposits rose. Review the new refund cost before cancelling."
         : "Refund costs changed. Review the new cost before cancelling.";
-      this.#forgetRecordCost(job);
+      this.#forgetRecordCost(job, true);
       if (job.error !== message) this.#patchJob(job.id, entry => { entry.error = message; });
       return true;
     }
@@ -6055,7 +6116,7 @@ export class AgencWallet {
     }
     this.#absent.delete(job.id);
     // An end that no transaction of this wallet caused is booked only when a second look says the same.
-    if (shownEnd(seen.status) !== null && (await inspectJob(this.#chain, task, null))?.status !== seen.status) return;
+    if (shownEnd(seen.status) !== null && (await inspectJob(this.#chain, task, null, await tracking?.again?.()))?.status !== seen.status) return;
 
     if (job.terms?.contest) {
       await this.#trackContest(job, seen, protectFiles);
@@ -7457,7 +7518,9 @@ export class AgencWallet {
     const signature = job.signatures.accept ?? job.signatures.settle ?? (review?.action === "approve" ? review.receipt?.signature : undefined);
     const { before } = job.paidDeliveryRetry ?? {};
     const look: HistoryLook = { ...(before !== undefined && { before: before as Signature }) };
-    const delivery = await this.#chain.findSettledDelivery(job.task as Address, creator as Address, signature, look).catch(error => {
+    const find = () => this.#chain.findSettledDelivery!(job.task as Address, creator as Address, signature, look);
+    // A pass looks one job up after the other and lets a call of somebody who waits go first.
+    const delivery = await (ownerRetry ? find() : this.#lock("paid-deliveries", () => freeTurn(this.#chain, find))).catch(error => {
       this.#log(`job ${job.id} paid delivery lookup: ${describeError(error)}`);
       return null;
     });
@@ -7592,7 +7655,7 @@ export class AgencWallet {
   }
 
   /** done: collect what can come back and free the provider's slot. */
-  async #stepTidy(job: JobRecord, observed = false, ownerRetry = false): Promise<void> {
+  async #stepTidy(job: JobRecord, observed = false, ownerRetry = false, later?: Set<string>): Promise<void> {
     // Downloads still retry after payment, including records made by older builds.
     if (!job.terms?.contest && job.outcome === "paid" && (!job.finalDeliveryChecked || !job.result?.verified)) {
       const retry = job.paidDeliveryRetry;
@@ -7644,8 +7707,9 @@ export class AgencWallet {
       if (this.#now() - job.updatedAt < window &&
           (rating !== undefined && !rating.message || job.listing === null || this.#waitsForStars(job) || !(await listingIsFull(this.#chain, job.listing as Address)))) return;
     }
+    if (later) { later.add(job.id); return; }
     const payer = await this.#payerSigner(job);
-    let tidiedBack: bigint | null = null;
+    let tidiedBack: bigint | null = null, change: AccountChange | null | undefined;
     const tidy = async (): Promise<string | null> => {
       const confirmedTidy = childForJob(this.#store.state, job)?.purchaseSends?.find(a => a.step === "tidy" && a.outcome === "landed");
       const sent = confirmedTidy?.signature ?? await withPurchaseStep(this.#store, this.#chain, job, "tidy", purchaseStepFee(this.#chain, job.approvedCosts),
@@ -7653,10 +7717,10 @@ export class AgencWallet {
       // What came back, for the activity line (rt10: "Collected the deposits" named no amount), read from
       // this tidy's own transaction: housekeeping tidies jobs of one payer in parallel, so the payer's
       // balance before and after can include another job's tidy or hold.
-      if (!confirmedTidy && sent !== null) {
-        const change = await this.#chain.accountChange?.(payer.address, sent).catch(() => null);
+      if (sent !== null) {
+        change = await this.#chain.accountChange?.(payer.address, sent).catch(() => null);
         const delta = change && !change.failed ? BigInt(change.delta) : 0n;
-        if (delta > 0n) tidiedBack = delta;
+        if (!confirmedTidy && delta > 0n) tidiedBack = delta;
       }
       this.#store.update((draft) => {
         const entry = draft.jobs[job.id];
@@ -7697,7 +7761,7 @@ export class AgencWallet {
       }
     });
     this.#dropBalances();
-    if (signature !== null) await this.#historyAfterSend();
+    this.#keepReceipt(change);
     this.#emit({ type: "job", jobId: job.id });
     this.#emit({ type: "overview" });
   }
@@ -8204,7 +8268,10 @@ export class AgencWallet {
     }
     if (job.phase !== "needs_approval" && job.phase !== "declined" &&
         (job.phase !== "failed" || (job.task && job.hireAttemptAt !== null && !childForJob(this.#store.state, job)))) {
-      await this.#advance(jobId, false, isOwner && agentId === undefined ? "owner" : true);
+      // Nobody who opens a job waits for its tidying. What needs the owner's word is done while the owner is here.
+      const later = this.#ownerPaid(job) ? undefined : new Set<string>();
+      await this.#advance(jobId, false, isOwner && agentId === undefined ? "owner" : true, undefined, false, later);
+      if (later?.size) this.#backgroundWork(this.#advance(jobId));
     }
     // The job is shown with what is known. A bot tells its owner of such a payment once it is final, so its wallet goes on
     // looking behind the answer and tells it as a change of the job. In any other wallet a finished job opens without the network.
@@ -8693,12 +8760,12 @@ export class AgencWallet {
       if (job.phase !== "active" || job.chainStatus !== "pending_validation") {
         throw new WalletError("NOT_ALLOWED", "There is no delivery to approve yet.");
       }
-      const provider = this.#knownProvider(job);
-      const { quote } = await this.#quoteReview(job, provider, null);
+      const provider = this.#knownProvider(job), look = await this.#lookAtReview(job, provider);
+      const { quote } = await this.#quoteReview(job, provider, null, look);
       if (!quote?.canPay || quote.id !== quoteId) {
         throw new WalletError("NOT_ALLOWED", "The delivery or payment terms changed. Open the job and review it again.");
       }
-      const files = await this.#missingReviewFiles(job, provider, quote, undefined, isOwner ? "payment" : "review");
+      const files = await this.#missingReviewFiles(job, provider, quote, undefined, isOwner ? "payment" : "review", look);
       // Only a person who read it can take one text for the file the job names. An agent's payment stays strict.
       if (files && !(files.textAsFile && isOwner)) requireOutputFiles(files.missing,
         files.textAsFile ? "Its text may be that file. Only the owner can decide that and pay, in Market." : undefined);
@@ -8729,7 +8796,7 @@ export class AgencWallet {
       }, isOwner, undefined, undefined, gate).catch(cause => { throw gate?.refusal && !gate.passed ? gate.refusal : this.#reviewError(jobId, quote.id, "approve", cause); });
     });
     const decide = async () => { await this.#advance(jobId); await pay(); };
-    if (isOwner) await approvedSend(decide, () => this.#reviewTimeLeft(jobId));
+    if (isOwner) await this.#first(() => approvedSend(decide, () => this.#reviewTimeLeft(jobId)));
     else await decide();
     // A request was not hired from a service, so there is nothing to rate.
     if (rating !== undefined && !isRequest(this.#jobRecord(jobId))) {
@@ -8737,8 +8804,10 @@ export class AgencWallet {
         this.#store.update(s => { (s.requestedRatings ??= {})[jobId] = { quoteId: ratingQuoteId!, message: describeError(error) }; });
       });
     }
-    void this.#advance(jobId);
-    return this.#jobView(this.#jobRecord(jobId), isOwner);
+    const view = await this.#jobView(this.#jobRecord(jobId), isOwner);
+    // Tidied behind the answer, so that it takes no turn from it.
+    this.#backgroundWork(this.#advance(jobId));
+    return view;
   }
 
   /**
@@ -8804,6 +8873,12 @@ export class AgencWallet {
     });
   }
 
+  /** One look at everything a decision about a delivery goes by. */
+  async #lookAtReview(job: JobRecord, provider: Address): Promise<Chain> {
+    const payer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
+    return atOnce(this.#chain, await reviewAccounts(job.task as Address, provider, payer));
+  }
+
   /** The same for each decision on a delivery. Unlike an order, a decision may also take the last lamport. */
   async #missingForReview(job: JobRecord, quote: ReviewQuote, rate: number | null, chain: Chain): Promise<void> {
     if (!this.ownerGuard || job.role !== "buying" || job.payer !== "agent") return;
@@ -8821,7 +8896,7 @@ export class AgencWallet {
   }
 
   async #missingReviewFiles(job: JobRecord, provider: Address, quote: ReviewQuote, agentId?: string,
-    mode: "review" | "payment" | "change" = "review"): Promise<RequiredFileCheck | undefined> {
+    mode: "review" | "payment" | "change" = "review", look = this.#chain): Promise<RequiredFileCheck | undefined> {
     const payment = mode === "payment";
     const privateInputs = approvedPrivateInputs(job);
     if (privateInputs && agentId !== undefined && job.payer !== "agent") return;
@@ -8835,7 +8910,7 @@ export class AgencWallet {
         throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
       return { missing: required ? missingFiles(evidence.files, required) : [], textAsFile: false, display: evidence };
     }
-    const submission = await this.#quotedSubmission(job, provider, quote);
+    const submission = await this.#quotedSubmission(job, provider, quote, look);
     return checkPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required, {
       payment, ...(mode === "change" && { automatic: "change", cached: job.result }),
       verified: this.#publicRead(job, deliveryReviewKey(quote.deliveryHash, quote.submissionCount, quote.claimGeneration, quote.reviewEndsAt / 1000)),
@@ -8843,8 +8918,8 @@ export class AgencWallet {
   }
 
   /** The delivery a review quote is about, as the network holds it now. Refused when it changed since. */
-  async #quotedSubmission(job: JobRecord, provider: Address, quote: ReviewQuote) {
-    const submission = await readSubmission(this.#chain, job.task as Address, provider);
+  async #quotedSubmission(job: JobRecord, provider: Address, quote: ReviewQuote, look = this.#chain) {
+    const submission = await readSubmission(look, job.task as Address, provider);
     if (!submission || submission.account.submissionCount !== quote.submissionCount ||
         Buffer.from(submission.account.proofHash).toString("hex") !== quote.deliveryHash)
       throw new WalletError("PRICE_CHANGED", "The delivery changed. Open the job and review it again.");
@@ -8864,8 +8939,8 @@ export class AgencWallet {
     const termsBy = options.termsOnly ? Date.now() + (this.#config.reviewTermsMs ?? REVIEW_TERMS_MS) : null;
     const termsWait = () => termsBy === null ? undefined : Math.max(1_000, termsBy - Date.now());
     const payer = (job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address) as Address;
-    // In a chat somebody waits for these figures. All accounts behind them are known before, so they come with one request.
-    const accounts = options.termsOnly && this.#inChat && await reviewAccounts(task, provider, payer);
+    // Somebody waits for these figures. All accounts behind them are known before, so they come with one request.
+    const accounts = options.termsOnly && await reviewAccounts(task, provider, payer);
     const chain = accounts && await reviewRead(readFor("display", () => atOnce(this.#chain, accounts)), termsWait()) || this.#chain;
     const [terms, history] = await Promise.all([
       reviewRead(this.#quoteReview(job, provider, rate, chain), termsWait()),
@@ -8976,7 +9051,7 @@ export class AgencWallet {
   async #checkReview(job: JobRecord, review: ReviewConfirmation, action: ReviewAction) {
     const provider = await this.#reviewProvider(job);
     const { quote } = provider && job.task
-      ? await this.#quoteReview(job, provider, null)
+      ? await this.#quoteReview(job, provider, null, await this.#lookAtReview(job, provider))
       : { quote: null };
     if (!quote || !quote.actions.includes(action) || review.action !== action || quote.id !== review.quoteId) {
       throw new WalletError("NOT_ALLOWED", "The delivery, deadline or costs changed. Open the job and review it again.");
@@ -9096,13 +9171,14 @@ export class AgencWallet {
       const prior = this.#store.state.reviewIntents?.[jobId];
       if (prior?.confirmed && (prior.disputeHash || prior.quoteId === quote.id))
         throw new WalletError("NOT_ALLOWED", "This decision is already confirmed.");
-      await this.#chain.assertSigningRevision?.();
-      const balance = await this.#spendingJob.run(job.id, () => this.#chain.getBalance(payer.address));
       const tokenDispute = action === "dispute" && quote.bond.mint === USDC;
+      const now = await atOnce(this.#chain, [(await findProtocolConfigPda())[0], payer.address, ...(tokenDispute ? [await ata(payer.address)] : [])]);
+      await now.assertSigningRevision?.();
+      const balance = await this.#spendingJob.run(job.id, () => now.getBalance(payer.address));
       if (tokenDispute) {
         // Check the worker's own account before preparing evidence. The send
         // checks the live bond, rent and balances again against this quote.
-        const account = await this.#chain.readRawAccount(await ata(payer.address));
+        const account = await now.readRawAccount(await ata(payer.address));
         requireUsdc(readToken(account, payer.address), BigInt(quote.bond.units!), "bond");
       }
       if (balance < cost) {
@@ -9284,8 +9360,8 @@ export class AgencWallet {
       throw new WalletError("NOT_ALLOWED", "Anybody can read the note and files of a decision, also when the job's own files are private. Confirm that first. Nothing was sent.");
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
     try {
-      await approvedSend(() => this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner")),
-        () => review.action === "dispute" ? Infinity : this.#reviewTimeLeft(jobId));
+      await this.#first(() => approvedSend(() => this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner")),
+        () => review.action === "dispute" ? Infinity : this.#reviewTimeLeft(jobId)));
     } catch (error) {
       const intent = this.#store.state.reviewIntents?.[jobId];
       // Refresh spent balances even if the public store is down.
@@ -9309,9 +9385,12 @@ export class AgencWallet {
       const task = job.task as Address;
       const provider = (await this.#reviewProvider(job))!;
       await this.#withReviewPayment(job, quote, review.action, async payer => {
-        const submission = await readSubmission(this.#chain, task, provider);
-        if (!submission) throw this.#reviewRequired(true);
-        const parent = review.action === "dispute" ? Buffer.from(submission.account.rejectionHash).toString("hex") : job.changes.at(-1)?.hashHex ?? null;
+        let parent = job.changes.at(-1)?.hashHex ?? null;
+        if (review.action === "dispute") {
+          const submission = await readSubmission(this.#chain, task, provider);
+          if (!submission) throw this.#reviewRequired(true);
+          parent = Buffer.from(submission.account.rejectionHash).toString("hex");
+        }
         const reason = review.action === "dispute"
           ? await this.#stageDispute(job, payer, review, parent)
           : await this.#publishDecision(job, payer, review, parent);
@@ -9326,7 +9405,7 @@ export class AgencWallet {
             this.#workerRecords.delete(provider);
             const ownSeller = await this.#ownAgentNameAt(provider);
             this.#forgetRecordCost(job);
-            const frozen = await this.#readFreezeBack(task, provider);
+            const frozen = await this.#readFreezeBack(task, provider, job.mint);
             this.#patchJob(jobId, (entry, state) => {
               entry.chainStatus = "reject_frozen";
               entry.signatures.reject = signature;
@@ -9512,9 +9591,10 @@ export class AgencWallet {
    * since the freeze is confirmed but a node may lag. Null when it cannot be
    * read yet.
    */
-  async #readFreezeBack(task: Address, provider: Address): Promise<TurnDownOnChain | null> {
+  async #readFreezeBack(task: Address, provider: Address, mint?: string): Promise<TurnDownOnChain | null> {
+    const accounts = [...await deliveryAccounts(task, provider), provider, ...await turnDownAccounts(task, mint)];
     for (let attempt = 0; attempt < FREEZE_READ_BACK_TRIES; attempt += 1) {
-      const frozen = await readTurnDownOnChain(this.#chain, task, provider).catch(() => null);
+      const frozen = await atOnce(this.#chain, accounts).then(look => readTurnDownOnChain(look, task, provider)).catch(() => null);
       if (frozen !== null) return frozen;
       if (attempt + 1 < FREEZE_READ_BACK_TRIES) {
         await new Promise((resolve) => setTimeout(resolve, FREEZE_READ_BACK_GAP_MS));
@@ -9552,7 +9632,7 @@ export class AgencWallet {
     // Signal a queued cancellation to a publication waiting on moderation.
     // The job lock still serializes all reads, receipts and sends.
     const cancel = () => this.#cancelPurchase(jobId, isOwner);
-    return this.#lock(`cancel:${jobId}`, () => isOwner ? approvedSend(cancel) : cancel());
+    return this.#lock(`cancel:${jobId}`, () => isOwner ? this.#first(() => approvedSend(cancel)) : cancel());
   }
 
   async #cancelPurchase(jobId: string, isOwner: boolean): Promise<JobView> {
@@ -9576,23 +9656,23 @@ export class AgencWallet {
         );
       }
       if (job.chainStatus === "pending_validation") throw this.#reviewRequired(isOwner);
-      const seen = await this.#funding(job);
+      const provider = this.#provider(job), authority = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
+      const look = await atOnce(this.#chain, await cancelAccounts(authority, job.task as Address, provider));
+      const seen = await this.#funding(job, look);
       if (seen?.status === "cancelled") return this.#recordRefund(jobId, null, null);
       // A claimed job requires a known provider and a missed deadline.
-      const provider = this.#provider(job);
       const noShow = provider !== null && job.phase === "active" && job.chainStatus === "in_progress" &&
-        seen?.status === "in_progress" && seen.deadline > 0 && await this.#chain.clusterTime() > seen.deadline;
+        seen?.status === "in_progress" && seen.deadline > 0 && await look.clusterTime() > seen.deadline;
       if (!seen?.unclaimed && !noShow)
         throw new WalletError("NOT_ALLOWED", "Market could not verify that this job is still open and unclaimed.");
       const quoted = await this.#firstRecordCost(job);
-      const authority = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
-      if (quoted === null || await creatorRecordCost(this.#chain, authority, undefined, !!job.mint) > quoted) {
-        this.#forgetRecordCost(job);
+      if (quoted === null || await creatorRecordCost(look, authority, undefined, !!job.mint) > quoted) {
+        this.#forgetRecordCost(job, true);
         throw new WalletError("PRICE_CHANGED", "Review the current refund cost in Jobs before cancelling.");
       }
       const payer = await this.#payerSigner(job);
       try {
-        const signature = await this.#sendRefund(job, payer, provider);
+        const signature = await this.#sendRefund(job, payer, provider, look);
         this.#recordRefund(jobId, signature, null);
       } catch (error) {
         if (error instanceof WalletError) throw error;
@@ -9605,8 +9685,9 @@ export class AgencWallet {
         );
       }
     });
-    void this.#advance(jobId);
-    return this.#jobView(this.#jobRecord(jobId), isOwner);
+    const view = await this.#jobView(this.#jobRecord(jobId), isOwner);
+    this.#backgroundWork(this.#advance(jobId));
+    return view;
   }
 
   /** Leave 1 to 5 stars on a paid job. */
@@ -9697,6 +9778,7 @@ export class AgencWallet {
     // Behind the owner's lock every step of the owner carries their word, so no daily amount has to cover it.
     const approved = isOwner && (withApproval || this.#inChat);
     const quote = this.#ratingAuthorization(initial, score, quoteId, isOwner, agentId);
+    let sent: string | undefined;
     await this.#lock(`job:${jobId}`, () => this.#lock(this.#payerLock(initial), async () => {
       const job = this.#jobRecord(jobId);
       const task = toAddress(quote.task, "task"), listing = toAddress(quote.listing, "listing"), buyer = toAddress(quote.payer, "payer");
@@ -9727,6 +9809,7 @@ export class AgencWallet {
               throw new WalletError("NOT_ALLOWED", "The rating exceeds the agent's allowance.");
           } });
         if (op.state !== "confirmed") throw new WalletError("NETWORK", `Rating ${quote.id} is ${op.state}. Check its signature.`);
+        sent = op.receipt.signature;
         actual = await landedRating(this.#chain, task, buyer, listing);
         if (actual === null) throw new WalletError("NETWORK", "Waiting for the rating receipt.");
         this.#patchJob(jobId, (j, draft) => {
@@ -9749,7 +9832,7 @@ export class AgencWallet {
       this.#records.invalidate();
       this.#dropBalances();
     }));
-    await this.#historyAfterSend();
+    if (sent) this.#keepReceipt(await this.#chain.accountChange?.(quote.payer as Address, sent).catch(() => null));
     // Nothing else holds the place of the service any more.
     if (this.#inChat) this.#backgroundWork(this.#advance(jobId));
     return this.#jobView(this.#jobRecord(jobId), isOwner);
@@ -13627,16 +13710,17 @@ export class AgencWallet {
         if (this.#historySeen?.key !== this.#balanceKey(this.#jobBalances)) this.#balanceReadDue = true;
       },
     } : undefined;
-    const read = pollRead(() => observeJobs(this.#chain, [...tracked].map(job => jobAccounts(job, this.#provider(job))),
-      onClock, registrations, balances));
-    let clock: Promise<TrackingClock> | undefined;
+    const passing = inPassing(this.#chain);
+    const read = observeJobs(passing, [...tracked].map(job => jobAccounts(job, this.#provider(job))), onClock, registrations, balances);
+    let clock: Promise<TrackingClock> | undefined, second: ReturnType<typeof observeJobs> | undefined;
     const tracking: JobTracking = { read, clock: async () => {
       const estimate = this.#estimatedClock();
       if (estimate) return estimate;
-      return clock ??= pollRead(() => this.#readTrackingClock());
-    } };
+      return clock ??= this.#readTrackingClock(false, passing);
+    }, again: () => second ??= observeJobs(passing, [...tracked].map(job => ({ task: job.task as Address, provider: null }))) };
+    const later = new Set<string>();
     await Promise.all([...reviews, ...open.map(async job => {
-      if (!tracked.has(job)) return this.#advance(job.id, false, false, undefined, true);
+      if (!tracked.has(job)) return this.#advance(job.id, false, false, undefined, true, later);
       // The RPC can stall. Take the lock only after it answers and only if
       // no owner operation or other pass has taken this job in the meantime.
       const snapshot = await read.catch(() => undefined);
@@ -13646,8 +13730,10 @@ export class AgencWallet {
       if (this.#observing.get(key) !== pass) return;
       if (worker && raw !== undefined) this.#workerRecords.set(worker, { at: now, raw });
       this.#observing.delete(key);
-      if (!this.#closed) await this.#advance(job.id, false, false, tracking, true);
+      if (!this.#closed) await this.#advance(job.id, false, false, tracking, true, later);
     })]);
+    // Every job was looked at. Tidying holds a job for some requests, so it comes behind them, one job after the other.
+    for (const id of later) if (!this.#closed) await this.#advance(id, false, false, undefined, true);
     if (only) return;
 
     const settlingIn = periodic && this.#now() < this.#settledInAt;
@@ -13755,7 +13841,7 @@ export class AgencWallet {
     const last = this.#balancePass;
     if (quiet && !this.#balanceReadDue && last !== null && last.wallets === wallets && now >= last.at && now - last.at < IDLE_BALANCE_PASS_MS &&
         this.#balances?.offline === false) {
-      if (this.#historyUnfinished()) await this.#noticeDeposits("unfinished");
+      if (this.#historyUnfinished()) await pollRead(() => this.#noticeDeposits("unfinished"));
       return;
     }
     this.#balanceReadDue = false;
@@ -13767,7 +13853,8 @@ export class AgencWallet {
     const seen = this.#historySeen;
     const kept = !balances.offline && seen !== null && seen.key === key && now >= seen.at && now - seen.at < this.#polls.historyRecheckMs();
     if (kept && !this.#historyUnfinished()) return;
-    await this.#noticeDeposits(kept ? "unfinished" : "all");
+    // Nobody waits for it, and it can be long: every other call goes first.
+    await pollRead(() => this.#noticeDeposits(kept ? "unfinished" : "all"));
     // Retrying one address must not extend the check interval for the others.
     if (!kept) this.#historySeen = { key, at: now };
   }
@@ -13847,16 +13934,6 @@ export class AgencWallet {
     });
   }
 
-  /**
-   * Record the history rows of the wallet's own send that just landed (stars, a tidy), so
-   * "Read wallet history" matches Home at once, not after the next idle housekeeping pass
-   * up to five minutes later (rt10 A bug 1). A failed read waits for that pass.
-   */
-  async #historyAfterSend(): Promise<void> {
-    if (this.#closed) return;
-    await this.#noticeDeposits().catch((error) => this.#log(`history after send: ${describeError(error)}`));
-  }
-
   /** Apply each agent's top-up rule. */
   async #refill(): Promise<void> {
     // A top-up whose broadcast was lost holds the day's allowance. Settle it
@@ -13929,7 +14006,7 @@ export class AgencWallet {
     const due = (): boolean => {
       // The server named a long wait (its daily limit, 0.1.31): no full pass until it ends. A job that cannot wait gets a
       // pass of its own below, and the person's own calls still go.
-      if (this.#polls.held()) return false;
+      if (this.#polls.held() || this.#yeses > 0) return false;
       if (intervalMs !== undefined) return true;
       // Open work keeps its pace in a quiet time: RpcLimit protects the connection, and a deadline must not pass unwatched.
       if (this.#polls.backingOff() && !busy()) return false;

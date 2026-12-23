@@ -1,7 +1,7 @@
 // What one step needs of the chain comes from one look at it: a few requests instead of twenty, and the same moment for all of it.
 // For figures that are shown, and for the checks of a step. Right before a signature a step takes a new look.
 import { address, type Address } from "@solana/kit";
-import type { Chain, RawAccount } from "./chain.js";
+import { pollRead, type Chain, type RawAccount } from "./chain.js";
 import type { SpendingChain } from "./child-reservations.js";
 import { WalletError } from "./errors.js";
 import { assertSigningRevision } from "./revision.js";
@@ -20,7 +20,7 @@ function rentIn(row: RawAccount | null | undefined): ((space: number) => bigint)
 export async function atOnce(chain: Chain, accounts: readonly Address[]): Promise<Chain> {
   const keys = [...new Set(accounts)];
   // Asked for in the same moment: the connection sends such reads together, with the price if somebody asks for it now.
-  const [seconds, ...rows] = await Promise.all([chain.clusterTime({ fresh: true }), ...keys.map(key => chain.readRawAccount(key))]);
+  const [seconds, ...rows] = await Promise.all([chain.clusterTime({ fresh: true }), ...keys.map(async key => chain.readRawAccount(key))]);
   if (rows.some(row => row === undefined)) throw new WalletError("NETWORK", "The network returned an incomplete batch.");
   const seen = new Map<Address, RawAccount | null>(keys.map((key, i) => [key, rows[i]!])), rent = rentIn(seen.get(RENT));
   const read = async (key: Address) => seen.has(key) ? seen.get(key)! : chain.readRawAccount(key);
@@ -39,5 +39,31 @@ export async function atOnce(chain: Chain, accounts: readonly Address[]): Promis
     clusterTime: async () => seconds,
     ...(chain.assertSigningRevision && { assertSigningRevision: () => assertSigningRevision(read) }),
   };
-  return new Proxy(chain, { get: (target, name) => Object.hasOwn(own, name) ? own[name as keyof Chain] : Reflect.get(target, name) as unknown });
+  return withOwn(chain, own);
 }
+
+const withOwn = (chain: Chain, own: Partial<Chain>): Chain =>
+  new Proxy(chain, { get: (target, name) => Object.hasOwn(own, name) ? own[name as keyof Chain] : Reflect.get(target, name) as unknown });
+
+/** The wallet's own calls held every turn of the connection, so this one was not sent. The connection itself turned nothing away. */
+function leftOut(chain: Chain, error: unknown): boolean {
+  if (chain.rpcPaused) return false;
+  for (let cause = error, depth = 0; cause instanceof Error && depth < 6; cause = cause.cause, depth += 1) {
+    if (cause.name === "RpcBusyError") return true;
+  }
+  return false;
+}
+
+/**
+ * What the wallet reads by itself takes a turn that is free, so nobody waits because of it. While the wallet's other calls hold
+ * them all it waits in line with them: a check that is left out would leave every job of its batch unread.
+ */
+export const freeTurn = <T>(chain: Chain, read: () => Promise<T>): Promise<T> =>
+  pollRead(read).catch(error => { if (leftOut(chain, error)) return read(); throw error; });
+
+/** The same chain, for the checks of a pass: each of its reads waits like that. */
+export const inPassing = (chain: Chain): Chain => withOwn(chain, {
+  readRawAccount: key => freeTurn(chain, () => chain.readRawAccount(key)),
+  readRawAccounts: (keys, slot) => freeTurn(chain, () => chain.readRawAccounts(keys, slot)),
+  clusterTime: options => freeTurn(chain, () => chain.clusterTime(options)),
+});

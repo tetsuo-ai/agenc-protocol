@@ -556,7 +556,10 @@ export interface JobView {
    * Absent after a change request, whose claim was final long before.
    */
   claimSignature?: string;
-  /** A working job in hand: 0 for the first delivery, then the number of deliveries the buyer sent back for changes. */
+  /**
+   * A working job in hand: 0 for the first delivery, then the number of deliveries the buyer sent back for changes.
+   * A buying job: how often changes were asked for, once they were. Its next delivery is a new version.
+   */
   round?: number;
   /** Buyer notice about a required delivery file. */
   requiredFileNotice?: string;
@@ -649,6 +652,11 @@ export interface JobView {
   canRefund: boolean;
   /** Full unclaimed refund and maximum costs in their original currencies. */
   refundQuote?: string;
+  /**
+   * The figures of `refundQuote`: what comes back and to whom, what was put down for the job in the quote and comes back
+   * as far as it was used, and what does not come back, at most: the network fees, and once the marketplace record.
+   */
+  refund?: { back: Money; to: "main" | "agent"; deposits?: Money; fees: Money; record?: Money };
   /** Only true after reading back the expected on-chain job spec. */
   publicationVerified?: boolean;
   canRate: boolean;

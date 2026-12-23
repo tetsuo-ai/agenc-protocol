@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  address, compileTransaction, decompileTransactionMessage, getCompiledTransactionMessageDecoder, getTransactionDecoder, getTransactionEncoder,
+  address, compileTransaction, decompileTransactionMessage, generateKeyPairSigner, getCompiledTransactionMessageDecoder, getTransactionDecoder, getTransactionEncoder,
   lamports, partiallySignTransaction, type Address,
 } from "@solana/kit";
 import {
-  facade, findCreateTaskHumanlessAuthorityRateLimitPda, findCreatorStatsPda, findProtocolConfigPda, findTaskJobSpecPda,
-  findTaskModerationPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskJobSpecDecoder, values,
+  facade, findClaimPda, findCreateTaskHumanlessAuthorityRateLimitPda, findCreatorStatsPda, findProtocolConfigPda, findTaskJobSpecPda,
+  findTaskModerationPda, findTaskSubmissionPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskJobSpecDecoder, values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
@@ -22,6 +22,7 @@ import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pyth
 import type { MarketServices } from "../src/services.js";
 import { allowlist, ata, tokenFunds, USDC } from "../src/token.js";
 import { AgencWallet } from "../src/wallet.js";
+import { ownerShown } from "./harness.js";
 import { startupHire } from "./startup-hire.js";
 import { vmRpc } from "./startup-rpc.js";
 
@@ -148,6 +149,64 @@ it("a hire in SOL and a posted job ask as little", async () => {
   const posted = await yes(() => wallet.decideApproval(approval!.id, true));
   expect(posted.value.status).toBe("waiting");
   for (const [i, most] of [16, 8, 7, 2].entries()) expect(posted.counts[i]).toBeLessThanOrEqual(most);
+}, 90_000);
+
+it("shows what a hire or a posted job costs after few requests, too", async () => {
+  const { wallet, yes, hire } = await market();
+  // The first time in a run of the wallet two sizes of rent are asked for as well. It was 34.
+  const first = await yes(() => hire("USDC")), again = await yes(() => hire("USDC")), sol = await yes(() => hire("SOL"));
+  expect([first.counts[0]! <= 9, again.counts[0]! <= 4, sol.counts[0]! <= 5], `${first.counts} ${again.counts} ${sol.counts}`).toEqual([true, true, true]);
+  expect(again.value).toMatchObject({ price: { units: "2000000" }, total: first.value.total, fromMain: first.value.fromMain });
+  const post = await yes(() => wallet.quotePost({ request: "Write one line about salt.", reward: parseUsdc("1.00")! }));
+  expect(post.counts[0]).toBeLessThanOrEqual(3);
+}, 90_000);
+
+it.each([["pay", 13, 3], ["change", 11, 2], ["reject", 11, 4]] as const)("a decision about a delivery (%s) asks little, too, and looks at the delivery again before its signature", async (action, most, after) => {
+  const { wallet, providerAgent, yes, hire, deliver } = await market();
+  const job = await wallet.decideApproval((await hire("USDC")).id, true), task = job.task as Address;
+  await deliver(task);
+  expect((await wallet.getJob(job.id, true)).status).toBe("delivered");
+  // The figures under the delivery come with one request.
+  const { value: { quote }, counts: [asked] } = await yes(() => wallet.reviewRecord(job.id, undefined, { termsOnly: true }));
+  expect(asked).toBe(1);
+  const seen = await ownerShown(wallet, job.id, quote!), review = action === "pay" ? undefined : await wallet.draftReview(job.id, action, "The heading is missing.");
+  const { value, steps, counts } = await yes(() => review ? wallet.confirmReview(job.id, review, true) : wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, seen));
+  expect(value.status).toBe({ pay: "paid", change: "changes_requested", reject: "in_review" }[action]);
+  expect(counts).toHaveLength(2);
+  expect(counts[0], steps[0]!.map(entry => entry.method).join(" ")).toBeLessThanOrEqual(most);
+  expect(counts[1], steps[1]!.map(entry => entry.method).join(" ")).toBeLessThanOrEqual(after);
+  // After the last upload, and before the fee is asked for.
+  const [claim] = await findClaimPda({ task, bidder: providerAgent }), [submission] = await findTaskSubmissionPda({ claim }), [config] = await findProtocolConfigPda();
+  const before = steps[0]!.slice(0, steps[0]!.findIndex(({ method }) => method === "simulateTransaction")).slice(-3).flatMap(({ keys }) => keys);
+  expect(before).toEqual(expect.arrayContaining([task, submission, config]));
+}, 90_000);
+
+it("money sent out and a cancel ask little, too", async () => {
+  const { wallet, main, yes, hire } = await market(), { address: to } = await generateKeyPairSigner();
+  for (const amount of [{ asset: "USDC", amount: { units: "1000000" } }, { asset: "SOL", amount: { lamports: "20000000" } }] as const) {
+    const quote = await wallet.quoteTransfer({ kind: "withdraw", to, ...amount }), out = await yes(() => wallet.confirmTransfer(quote.id));
+    expect(out.value.state).toBe("confirmed");
+    for (const [i, most] of [amount.asset === "SOL" ? 8 : 7, 1].entries()) expect(out.counts[i]).toBeLessThanOrEqual(most);
+  }
+  const job = await wallet.decideApproval((await hire("USDC")).id, true);
+  await wallet.getJob(job.id, true);
+  const cancelled = await yes(() => wallet.refundJob(job.id, true));
+  expect(cancelled.value.status).toBe("refunded");
+  for (const [i, most] of [10, 2].entries()) expect(cancelled.counts[i]).toBeLessThanOrEqual(most);
+  // Everything that decides about the refund is read again after its fee was asked for.
+  expect(lastLook(cancelled.steps[0]!)).toEqual(expect.arrayContaining([main, RENT, (await findCreatorStatsPda({ authority: main }))[0], (await findProtocolConfigPda())[0]]));
+}, 90_000);
+
+it("goes before what only refreshes the window, which then shows what is left after it", async () => {
+  const { wallet, yes, hire, on } = await market(), approval = await hire("USDC"), alone = 34;
+  const seen: Promise<string | undefined>[] = [];
+  // Each time a transaction goes out the window asks for its figures again.
+  on(({ method }) => { if (method === "sendTransaction") seen.push(wallet.overview({ fresh: true }).then(({ main }) => main.usdcBalance?.units)); });
+  const { value, counts } = await yes(() => wallet.decideApproval(approval.id, true));
+  expect(value.status).toBe("waiting");
+  expect(counts.reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(alone);
+  expect(seen).toHaveLength(3);
+  expect(await Promise.all(seen)).toEqual(["8000000", "8000000", "8000000"]);
 }, 90_000);
 
 it.each(["money", "rent"])("signs nothing when the %s changed after the checks", async what => {

@@ -65,6 +65,29 @@ describe("a held-up hire, for the buyer", () => {
     expect(view.statusText).not.toMatch(/Waiting for the provider to start/);
     expect(view.canRefund).toBe(true);
     expect(view.refundQuote).toContain("0.002 SOL");
+    expect(view.refund).toMatchObject({ back: { lamports: "2000000" }, fees: { lamports: "10000" } });
+    expect(view.refund).not.toHaveProperty("record");
+  });
+
+  it("says a cancel in figures as in words: what comes back to whom, and what does not", () => {
+    const quoted = { ...context, firstRecordCostLamports: 1_300_000n, refundFeeLamports: 5_000n };
+    const open = hire({ autoRefundAt: NOW + 45 * 60_000, unclaimed: true });
+    for (const [payer, to, words] of [["main", "main", "your main balance"], ["agent", "agent", "the paying agent"]] as const) {
+      const view = jobView({ ...open, payer }, quoted);
+      expect(view.refund).toMatchObject({ back: { lamports: "2000000" }, to, fees: { lamports: "10000" }, record: { lamports: "1300000" } });
+      expect(view.refundQuote).toBe(`The full price of 0.002 SOL comes back to ${words}. What was put down for the job comes back when it is closed. ` +
+        "Cancelling and closing cost up to 0.000005 SOL each in network fees. The first cancel also starts a marketplace record for 0.0013 SOL, once. The fees and the record do not come back.");
+    }
+    // Taken by somebody: there is nothing to cancel, in words or in figures.
+    const taken = jobView({ ...open, unclaimed: false }, quoted);
+    expect([taken.canRefund, taken.refund, taken.refundQuote]).toEqual([false, undefined, undefined]);
+  });
+
+  it("says how often changes were asked for, so that a new version can be told from the first", () => {
+    const change = { note: "Shorter, please.", hashHex: "ee".repeat(32), ts: NOW };
+    expect(jobView(hire(), context)).not.toHaveProperty("round");
+    expect(jobView(hire({ changes: [change] }), context).round).toBe(1);
+    expect(jobView(hire({ changes: [change, change] }), context).round).toBe(2);
   });
 
   it("still says waiting to start for a hire nobody took", () => {

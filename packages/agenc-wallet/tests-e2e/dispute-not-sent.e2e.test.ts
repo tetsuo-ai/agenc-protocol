@@ -8,7 +8,7 @@ import { getTaskSubmissionDiscriminatorBytes, lighthouse, taskThread } from "@te
 import { afterEach, expect, it } from "vitest";
 import { toWalletErrorShape, WalletError } from "../src/errors.js";
 import type { WalletState } from "../src/store.js";
-import { confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { accountsThrough, confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
 let w: World | null = null;
 afterEach(async () => { await w?.wallet.close(); w = null; });
@@ -208,22 +208,25 @@ it.each(["reject", "change"] as const)("sends a %s that failed after its evidenc
 it("refuses a dispute that would now cost more than the person approved, and sends nothing", async () => {
   // Review of 0.1.24 (P2): the bond account's deposit was read again at send time and checked only against the
   // balance. It is now priced from the Rent the transaction asserts, and bounded by the approved total.
-  let raise = false;
+  let raise = false, looks = 0;
   w = await startWorld({
     earn: EARN,
-    chain: base => ({ ...base, async readRawAccount(account: Address) {
-      const raw = await base.readRawAccount(account);
-      if (!raise || account !== lighthouse.RENT || raw === null) return raw;
-      // The rent per byte doubles between the quote and the send.
+    chain: base => accountsThrough(base, (account, raw) => {
+      if (!raise || account !== lighthouse.RENT || raw === null || ++looks <= 2) return raw;
+      // The quote is checked before and after the evidence is prepared. The rent per byte doubles after that.
       const data = Buffer.from(raw.data);
       data.writeBigUInt64LE(data.readBigUInt64LE(0) * 2n, 0);
       return { ...raw, data: new Uint8Array(data) };
-    } }),
+    }),
   });
   const { seller, sellerJob } = await turnedDown();
   const draft = await w.wallet.draftReview(sellerJob.id, "dispute", "The brief asked for no rhyme.", [], seller.id);
   const before = await w.balance(seller.address);
+  // Raised from the start, the first check already finds other costs than the ones that were shown.
   raise = true;
+  looks = 2;
+  await expect(w.wallet.confirmReview(sellerJob.id, draft, true)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("costs changed") });
+  looks = 0;
   const failed = await w.wallet.confirmReview(sellerJob.id, draft, true).then(() => null, (cause: unknown) => cause as WalletError);
   expect(failed).toMatchObject({ code: "PRICE_CHANGED" });
   expect(failed!.message).toContain("This now costs more than you approved.");
@@ -246,11 +249,10 @@ it("reads the delivery for a turn-down before the decision's blockhash, never be
   const isSubmission = (data: Uint8Array) => getTaskSubmissionDiscriminatorBytes().every((byte, i) => data[i] === byte);
   w = await startWorld({
     earn: EARN,
-    chain: base => ({ ...base, async readAccountInfo(account: Address) {
-      const info = await base.readAccountInfo(account);
+    chain: base => accountsThrough(base, (_account, info) => {
       if (watching && info !== null && isSubmission(info.data)) events.push("delivery");
       return info;
-    } }),
+    }),
     transport: base => ({ ...base,
       async getLatestBlockhash() {
         if (watching) events.push("blockhash");

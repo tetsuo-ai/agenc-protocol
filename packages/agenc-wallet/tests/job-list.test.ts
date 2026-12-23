@@ -113,6 +113,8 @@ async function walletWith(jobs: (agentId: string) => JobRecord[]): Promise<Opene
       return accounts.get(account) ?? null;
     },
     getMinimumBalanceForRentExemption: async (space: number) => rent(space),
+    readRawAccount: async () => null,
+    clusterTime: async () => Math.floor(clock.now / 1000),
     getBalances: async (list: readonly Address[]) => list.map(() => 0n),
   } as unknown as Chain;
   const config: WalletConfig = {

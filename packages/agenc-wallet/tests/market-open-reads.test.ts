@@ -41,7 +41,7 @@ async function open(readRawAccounts?: Chain["readRawAccounts"]) {
   const chain = {
     clientFor: () => ({}), network: "sandbox", transferFeeLamports: 5000n,
     getMinimumBalanceForRentExemption: async () => 1000n, getBalances,
-    getBalance: async () => 1_000_000_000n, readAccount: async () => null, readAccountInfo: async () => null,
+    getBalance: async () => 1_000_000_000n, readAccount: async () => null, readAccountInfo: async () => null, readRawAccount: async () => null,
     clusterTime: async () => Math.floor(now / 1000),
   } as unknown as Chain;
   let next = 0;

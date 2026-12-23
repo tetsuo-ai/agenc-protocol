@@ -74,10 +74,12 @@ it("goes on with the delivered job after a restart without its selection when th
     } } });
     await setEarnWithApproval(wallet, agent.id, true, 1);
     await eventually(() => selected.delivered(), 20000);
-    await selected.requestChanges();
-    await wallet.close();
-    // The worker reads a returned delivery as a new round two minutes after it delivered.
+    // The marketplace shows a delivery a moment before the worker's journal does.
     const dir = path.join(world.dataDir, "earn", agent.id);
+    await eventually(async () => loadState(dir).submissions.length === 1);
+    await wallet.close();
+    // A worker that runs takes the changes up at once. One that starts reads them two minutes after it delivered.
+    await selected.requestChanges();
     const journal = loadState(dir);
     journal.submissions[0]!.submittedAt = new Date(Date.now() - 300_000).toISOString();
     saveState(dir, journal);

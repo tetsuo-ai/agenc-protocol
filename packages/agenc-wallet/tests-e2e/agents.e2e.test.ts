@@ -107,6 +107,7 @@ describe("a daily budget", () => {
 
     // ...and the next day it is back at the full amount.
     clock.now += DAY_MS;
+    sandbox.advanceClock(DAY_MS / 1000);
     await wallet.tick();
     expect((await wallet.overview()).agents[0]!.balance.usdCents).toBe(500);
   });

@@ -182,7 +182,8 @@ export function accountsThrough(base: Chain, seen: (key: Address, row: RawAccoun
   const read = async (key: Address) => seen(key, await base.readRawAccount(key));
   return { ...base, readRawAccount: read, readAccount: async key => (await read(key))?.data ?? null,
     readAccountInfo: async key => { const row = await read(key); return row && { ...row, executable: row.executable === true }; },
-    readRawAccounts: async (keys, slot) => Promise.all((await base.readRawAccounts(keys, slot)).map((row, i) => seen(keys[i]!, row))) };
+    readRawAccounts: async (keys, slot) => Promise.all((await base.readRawAccounts(keys, slot)).map((row, i) => seen(keys[i]!, row))),
+    getBalance: async key => (await read(key))?.lamports ?? 0n, getBalances: keys => Promise.all(keys.map(async key => (await read(key))?.lamports ?? 0n)) };
 }
 
 /** Poll `check` until it returns a value, or fail after `timeoutMs`. */

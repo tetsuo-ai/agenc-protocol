@@ -51,7 +51,13 @@ function meter() {
     if (previous !== undefined) longestGapSecs[label] = Math.max(longestGapSecs[label] ?? 0, (now - previous) / 1000);
     last[label] = now;
   };
-  const one = (address: string) => { increment(methods, "getAccountInfo"); account(singles, address); };
+  // Accounts that are asked for in one moment go out in one request, as the connection sends them.
+  let company = 0;
+  const one = (address: string) => {
+    if (company === 1) { increment(methods, "getAccountInfo", -1); increment(methods, "getMultipleAccounts"); }
+    if (company++ === 0) { increment(methods, "getAccountInfo"); queueMicrotask(() => { company = 0; }); }
+    account(singles, address);
+  };
   const batch = (keys: readonly Address[]) => {
     batchCount++;
     increment(methods, "getMultipleAccounts", Math.ceil(keys.length / 100));
@@ -61,6 +67,7 @@ function meter() {
     labels, transactions,
     start() { methods = {}; singles = {}; batched = {}; last = {}; longestGapSecs = {}; },
     counts() { return { methods, singles, batched, longestGapSecs }; },
+    transactionsRead: () => methods.getTransaction ?? 0,
     chain: (base: Chain): Chain => ({
       ...base,
       gpa: { getProgramAccounts(params: unknown) {
@@ -245,6 +252,8 @@ async function run(size: number) {
   expect(status).toEqual(size === 10
     ? { working: 1, waiting: 2, paid: 1, delivered: 1, in_review: 5 }
     : { working: 4, waiting: 9, paid: 1, delivered: 4, in_review: 5, changes_requested: 2 });
+  // What happened before the wallet was opened is read once, a page of each account at every pass. It is no part of a day.
+  for (let read = -1; read !== rpc.transactionsRead();) { read = rpc.transactionsRead(); await advance(w, 330); }
   for (const mode of size === 25 ? ["home"] : ["home", "job", "hidden"]) {
     const visible = mode !== "hidden";
     polls.set({ visible, looking: visible });

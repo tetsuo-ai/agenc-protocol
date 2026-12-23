@@ -318,7 +318,9 @@ for (const currency of ["SOL", "USDC"] as const) {
     expect(job).toMatchObject({ status: "starting", canRefund: true, firstRecordCost: { mint: null } });
     expect(job.refundQuote).toContain(currency === "USDC" ? "1.000001 USDC" : "0.003 SOL");
     expect(job.refundQuote).toContain("0.000005 SOL");
-    expect(job.refundQuote).toMatch(/\d+\.\d+ SOL in refundable rent/);
+    expect(job.refundQuote).toMatch(/The quote had \d+\.\d+ SOL for that/);
+    expect(job.refund).toMatchObject({ back: currency === "USDC" ? { units: "1000001" } : { lamports: "3000000" }, fees: { lamports: "10000" },
+      record: { lamports: job.firstRecordCost!.lamports } });
     expect(job.refundQuote).toContain(solText(BigInt(job.firstRecordCost!.lamports)));
     expect((await world.wallet.listJobs({ role: "buying" }, true))[0]?.canRefund).toBe(true);
     await expect(world.wallet.refundJob(job.id, true)).rejects.toThrow(/confirm/i);
@@ -2052,14 +2054,11 @@ it("charges one dollar per USDC and prices only the SOL costs at the SOL rate", 
 });
 
 it("quotes both costs from main on either agent shortfall and refuses USDC contests", async () => {
-  const batches: (readonly Address[])[] = [];
+  // The token accounts the wallet looked at, in order.
+  const looked: Address[] = [], tokens = new Set<Address>();
   const singles: Address[] = [];
   world = await startWorld({ chain: base => ({
-    ...base,
-    async readRawAccounts(keys, slot) {
-      if (keys.includes(USDC)) batches.push(keys);
-      return base.readRawAccounts(keys, slot);
-    },
+    ...accountsThrough(base, (key, row) => { if (tokens.has(key)) looked.push(key); return row; }),
     async getBalance(address) {
       singles.push(address);
       return base.getBalance(address);
@@ -2071,20 +2070,21 @@ it("quotes both costs from main on either agent shortfall and refuses USDC conte
   const post = { ...input, agentId: agent.id };
   await expect(wallet.post({ ...post, contestEntries: 2 })).rejects.toThrow(/one worker.*SOL/);
   const payer = agent.address as Address;
+  for (const one of [payer, owner]) tokens.add(await ata(one));
   const before = await world.balance(owner);
   await wallet.setPolicy(agent.id, { askAboveCents: 5000, refill: { enabled: true, topUpToCents: 0, perDayCents: 5000 } });
   for (const short of ["SOL", "USDC"]) {
     if (short === "USDC") world.sandbox.fund(payer, 1_000_000_000n);
     await fund(payer, short === "SOL" ? 1_000_001n : 1_000_000n);
-    batches.length = singles.length = 0;
+    looked.length = singles.length = 0;
     const { job, approval } = await wallet.post(post);
     expect(job).toMatchObject({ status: "needs_approval", approvalInMarket: true });
     expect(approval?.price).toMatchObject(input.reward);
     expect(approval?.fromMain).toEqual(approval?.total);
     expect(BigInt(approval!.fromMain.lamports)).toBeGreaterThan(0n);
     expect(approval?.spendLimitExceeded).toBeUndefined();
-    expect(batches).toEqual([[payer, await ata(payer), (await allowlist())[0], USDC],
-      [owner, await ata(owner), (await allowlist())[0], USDC]]);
+    // Once at the agent's, then once at the main balance.
+    expect(looked).toEqual([...tokens]);
     expect(singles).not.toContain(agent.address);
     await wallet.tick();
     expect((await wallet.decideApproval(approval!.id, false)).status).toBe("declined");
@@ -2130,7 +2130,7 @@ it.skipIf(!programPath)("binds an approved chat post and its refund to main even
   expect(posted).toMatchObject({ status: "waiting", approvalInMarket: true });
   expect((await readTask(sandbox.chain, posted.task as Address))!.creator).toBe(main);
   expect(await balance(main)).toBe(5_000_000n);
-  expect.soft(posted.refundQuote).toContain("5.00 USDC to your main balance");
+  expect.soft(posted.refundQuote).toContain("5.00 USDC comes back to your main balance");
   await expect(wallet.refundJob(job.id, false, buyer.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
   expect((await wallet.refundJob(job.id, true)).status).toBe("refunded");
   expect(await balance(main)).toBe(10_000_000n);
@@ -2143,7 +2143,7 @@ it.skipIf(!programPath)("binds an approved chat post and its refund to main even
   // A new request after the top-up uses the agent for both the payment and the refund.
   const own = await wallet.post({ ...post, idempotencyKey: "next-report" });
   expect(own.approval).toBeNull();
-  expect.soft(own.job.refundQuote).toContain("5.00 USDC to the paying agent");
+  expect.soft(own.job.refundQuote).toContain("5.00 USDC comes back to the paying agent");
   expect((await readTask(sandbox.chain, own.job.task as Address))!.creator).toBe(agent);
   expect(await balance(agent)).toBe(3_000_000n);
   expect((await wallet.refundJob(own.job.id, false, buyer.id)).status).toBe("refunded");
@@ -2867,8 +2867,7 @@ it("keeps dispute evidence private until the USDC bond and SOL rent have landed"
   const events: string[] = [];
   world = await startWorld({
     earn: { executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 }, pollIntervalMs: 150 },
-    chain: base => ({ ...base, getBalance: address =>
-      address === provider && sol !== null ? Promise.resolve(sol) : base.getBalance(address) }),
+    chain: base => accountsThrough(base, (key, row) => key === provider && sol !== null && row ? { ...row, lamports: sol } : row),
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
       if (!watching) return base.sendAndConfirm(tx, guard);
       sends++;

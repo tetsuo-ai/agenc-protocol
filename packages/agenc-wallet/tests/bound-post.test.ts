@@ -51,8 +51,8 @@ it.each(["worker", "treasury", "operator", "referrer"])("rejects a changed %s in
       treasury: change === "treasury" ? listing : treasury })],
   ]);
   const clientFor = vi.fn(() => { throw Error("Unexpected signing client"); });
-  const chain = { clientFor, readAccountInfo: async (account: typeof task) =>
-    ({ owner: AGENC_COORDINATION_PROGRAM_ADDRESS, executable: false, data: data.get(account) }) } as unknown as Chain;
+  const read = async (account: typeof task) => ({ owner: AGENC_COORDINATION_PROGRAM_ADDRESS, executable: false, lamports: 1n, data: data.get(account) ?? new Uint8Array() });
+  const chain = { clientFor, clusterTime: async () => 1, readAccountInfo: read, readRawAccount: read } as unknown as Chain;
   // No signer exists in this fixture. The guard must fail before one would be used.
   await expect(sendApproval(chain, undefined as never, task, provider, quote, boundPostPayees(binding, job, quote, host)))
     .rejects.toMatchObject({ code: "PRICE_CHANGED" });

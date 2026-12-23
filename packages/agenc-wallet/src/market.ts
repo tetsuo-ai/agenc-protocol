@@ -91,7 +91,7 @@ import {
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
 import { USDC, allowlist, tokenEntry, tokenFunds, requireUsdc, rentReader, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
-import { atOnce, RENT } from "./at-once.js";
+import { atOnce, inPassing, RENT } from "./at-once.js";
 import { feeQuote } from "./priority-fee.js";
 import type { Chain, RawAccount } from "./chain.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
@@ -1157,6 +1157,17 @@ export async function observeAccounts(chain: Chain, addresses: readonly Address[
 
 const CLOCK_SYSVAR_KEY = address("SysvarC1ock11111111111111111111111111111111");
 
+/** A job somebody works on: the job, what was handed in, and who holds it. */
+export async function deliveryAccounts(task: Address, provider: Address): Promise<[Address, Address, Address]> {
+  const [claim] = await findClaimPda({ task, bidder: provider });
+  return [task, (await findTaskSubmissionPda({ claim }))[0], claim];
+}
+
+/** What a turn-down of a job adds: its bond and, in USDC, the job's own book. */
+export async function turnDownAccounts(task: Address, mint?: string): Promise<Address[]> {
+  return [...(mint ? [(await ledger(task))[0], USDC as Address] : []), await facade.findRejectionDisputeBondPda(task)];
+}
+
 /**
  * The accounts of the jobs one pass tracks, in as few reads as the endpoint allows. With `onClock` the clock sysvar rides in
  * the first of those reads: the clock and the accounts come from one slot, and the pass needs no read of its own for the
@@ -1168,27 +1179,23 @@ export async function observeJobs(chain: Chain, jobs: ReadonlyArray<{
   balances?: { addresses: Address[]; accept: (values: bigint[], rows: (RawAccount | null)[]) => void }) {
   const groups = await Promise.all(jobs.map(async ({ task, provider, mint, frozen = true, checkRecord }) => {
     if (provider === null) return [task];
-    const [claim] = await findClaimPda({ task, bidder: provider });
-    const [submission] = await findTaskSubmissionPda({ claim });
-    const keys = [task, submission, claim];
-    if (!registrations?.has(provider)) keys.push(provider);
-    if (frozen && mint) keys.push((await ledger(task))[0], USDC);
-    if (frozen) keys.push(await facade.findRejectionDisputeBondPda(task));
+    const keys = [...await deliveryAccounts(task, provider), ...(registrations?.has(provider) ? [] : [provider])];
+    if (frozen) keys.push(...await turnDownAccounts(task, mint));
     if (checkRecord) keys.push(await providerRecordAddress(provider));
     return keys;
   })).catch(() => null);
   if (groups === null) return undefined;
-  // Whole jobs fill each call (at most 100 keys), so one job's accounts come from one slot.
+  // Whole jobs fill each call (at most 100 keys), so one job's accounts come from one slot. The clock has its place in the first
+  // one: every job of the pass needs it, and a call of its own could be left out or refused.
   const calls: Address[][] = [];
+  const withClock = onClock !== undefined && groups.length > 0;
   let used = new Set<Address>();
   for (const group of groups) {
-    const fresh = group.filter(key => !used.has(key));
-    if (used.size + fresh.length > 100 && used.size > 0) { calls.push([...used]); used = new Set(); }
+    const fresh = group.filter(key => !used.has(key)), room = withClock && calls.length === 0 ? 99 : 100;
+    if (used.size + fresh.length > room && used.size > 0) { calls.push([...used]); used = new Set(); }
     for (const key of group) used.add(key);
   }
   if (used.size > 0) calls.push([...used]);
-  // The endpoint takes at most 100 keys in one batch: a full first call keeps the clock for its own read.
-  const withClock = onClock !== undefined && calls.length > 0 && calls[0]!.length < 100;
   if (withClock) calls[0]!.push(CLOCK_SYSVAR_KEY);
   // Only piggyback balances if the entire set fits. Never split a job or
   // make an additional call for a panel read.
@@ -1349,15 +1356,15 @@ async function settlementPayees(
 
 async function sendBuyerDecision(
   chain: Chain, payer: KeyPairSigner, task: Address, provider: Address,
-  action: "approve" | "change" | "reject", ix: Instruction, expected: BoundDelivery, costGuards: readonly Instruction[] = [],
+  action: "approve" | "change" | "reject", ix: Instruction, expected: BoundDelivery, seen: Chain, costGuards: readonly Instruction[] = [],
 ) {
   const [claim] = await findClaimPda({ task, bidder: provider });
   const [submission] = await findTaskSubmissionPda({ claim });
-  // The delivery is read again here, after uploads and quotes, and before the decision's blockhash is read: no
+  // The delivery was read again for this (`seen`), after uploads and quotes, and before the decision's blockhash is read: no
   // longer in the signer (0.1.24), where these reads aged the blockhash (a turn-down on mainnet, 2026-12-03, never
   // landed). A scope's own last checks (an automatic change request's) run after these reads, then the blockhash.
   // The signed guards still refuse, on chain, a delivery that changes after this read.
-  const [current, account] = await Promise.all([readSubmission(chain, task, provider).then(found => found?.account), readTask(chain, task)]);
+  const [current, account] = await Promise.all([readSubmission(seen, task, provider).then(found => found?.account), readTask(seen, task)]);
   if (!account) throw new WalletError("NOT_FOUND", "That job no longer exists.");
   if (!current || claimGeneration(account) !== expected.claimGeneration || current.claim !== claim || current.worker !== provider || current.status !== SubmissionStatus.Submitted ||
       current.submissionCount !== expected.submissionCount || values.bytesToHex(Uint8Array.from(current.proofHash)) !== expected.deliveryHash) {
@@ -1378,9 +1385,10 @@ export async function sendApproval(
   expected: BoundDelivery & {treasury?: string},
   approvedPayees?: Pick<Payees, "workerAuthority" | "treasury">,
 ): Promise<string> {
-  const account = await readTask(chain, task);
+  const seen = await atOnce(chain, [...await deliveryAccounts(task, providerAgent), providerAgent, (await findProtocolConfigPda())[0]]);
+  const account = await readTask(seen, task);
   if (account === null) throw new WalletError("NOT_FOUND", "That job no longer exists.");
-  const payees = await settlementPayees(chain, account, providerAgent);
+  const payees = await settlementPayees(seen, account, providerAgent);
   if (expected.treasury && payees.treasury !== expected.treasury)
     throw new WalletError("PRICE_CHANGED", "The treasury changed. Review the current settlement quote.");
   if (approvedPayees && (payees.workerAuthority !== approvedPayees.workerAuthority || payees.treasury !== approvedPayees.treasury ||
@@ -1410,7 +1418,7 @@ export async function sendApproval(
     ...(payees.operator !== null ? { operator: payees.operator } : {}),
     ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
   });
-  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "approve", tokens ? prefix(ix,tokens.completion) : ix, expected);
+  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "approve", tokens ? prefix(ix,tokens.completion) : ix, expected, seen);
   return result.signature;
 }
 
@@ -1427,7 +1435,7 @@ export async function sendChangesRequest(
   const [claim] = await findClaimPda({ task, bidder: providerAgent });
   const ix = await facade.requestChanges({ task, claim, creator: buyer, changesHash });
   const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "change", ix, expected,
-    before === undefined ? [] : [lighthouse.assertClockBefore(before)]);
+    await atOnce(chain, await deliveryAccounts(task, providerAgent)), before === undefined ? [] : [lighthouse.assertClockBefore(before)]);
   return result.signature;
 }
 
@@ -1511,12 +1519,15 @@ export async function sendRejectAndFreeze(
   /** The record lamports the buyer approved. A higher current charge is refused. */
   approvedRecordLamports?: bigint,
 ): Promise<{ signature: string; recordLamports: bigint }> {
+  const pdas = await Promise.all([findProtocolConfigPda(), findCreatorStatsPda({ authority: buyer.address }), findWorkerStatsPda({ worker: providerAgent })]);
+  const [, submission] = await deliveryAccounts(task, providerAgent);
+  const seen = await atOnce(chain, [RENT, buyer.address, task, submission, ...pdas.map(([key]) => key)]);
   // The revision first, so a person on the wrong one is not asked for money.
-  await chain.assertSigningRevision?.();
-  const cost = await recordCostGuards(chain, { creator: buyer.address, workerAgent: providerAgent }, approvedRecordLamports);
-  await requireBalanceFor(chain, buyer.address, cost.lamports, "Turning this down", words, chain.transferFeeLamports);
+  await seen.assertSigningRevision?.();
+  const cost = await recordCostGuards(seen, { creator: buyer.address, workerAgent: providerAgent }, approvedRecordLamports);
+  await requireBalanceFor(seen, buyer.address, cost.lamports, "Turning this down", words, chain.transferFeeLamports);
   const ix = await facade.rejectAndFreeze({ task, worker: providerAgent, creator: buyer, rejectionHash });
-  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "reject", ix, expected, cost.guards);
+  const result = await sendBuyerDecision(chain, buyer, task, providerAgent, "reject", ix, expected, seen, cost.guards);
   return { signature: result.signature, recordLamports: cost.lamports };
 }
 
@@ -1782,9 +1793,10 @@ export async function sendCancel(
   task: Address,
   providerAgent: Address | null,
   approvedRent?: string,
+  /** The look the checks of this cancel were made in, a moment ago. */
+  before?: Chain,
 ): Promise<string> {
-  const [[record], [protocol]] = await Promise.all([findCreatorStatsPda({ authority: buyer.address }), findProtocolConfigPda()]);
-  const seen = await atOnce(chain, [RENT, buyer.address, record, protocol, task, ...(providerAgent === null ? [] : [providerAgent])]);
+  const seen = before ?? await atOnce(chain, await cancelAccounts(buyer.address, task, providerAgent)), [record] = await findCreatorStatsPda({ authority: buyer.address });
   await seen.assertSigningRevision?.();
   const { instruction, token } = await cancelInstruction(seen, buyer, task, providerAgent);
   // Both currencies pay record rent in SOL. Recheck rent and balance after
@@ -1798,6 +1810,12 @@ export async function sendCancel(
     return [most = most !== undefined && rent < most ? most : rent];
   } });
   return result.signature;
+}
+
+/** What a cancel goes by: the job, who works on it, the payer with its record, and the marketplace's settings. */
+export async function cancelAccounts(buyer: Address, task: Address, providerAgent: Address | null): Promise<Address[]> {
+  const [[record], [protocol]] = await Promise.all([findCreatorStatsPda({ authority: buyer }), findProtocolConfigPda()]);
+  return [RENT, buyer, record, protocol, task, ...(providerAgent === null ? [] : [providerAgent])];
 }
 
 async function cancelInstruction(chain: Chain, buyer: TransactionSigner, task: Address, providerAgent: Address | null) {
@@ -1910,8 +1928,16 @@ export async function sendTidy(
   providerAgent: Address | null,
   end?: JobEnd,
 ): Promise<string | null> {
-  const instruction = await prepareTidy(chain, buyer, task, providerAgent, end);
+  // One look, right before the transaction is built. It lets the calls of somebody who waits go first.
+  const instruction = await prepareTidy(await atOnce(inPassing(chain), await tidyAccounts(task, providerAgent)), buyer, task, providerAgent, end);
   return instruction ? (await chain.clientFor(buyer).send([instruction])).signature : null;
+}
+
+/** What tidying a finished job goes by: the job, its records, and what was handed in by whom. */
+async function tidyAccounts(task: Address, providerAgent: Address | null): Promise<Address[]> {
+  const pdas = await Promise.all([findHireRecordPda({ task }), findTaskJobSpecPda({ task }), findTaskValidationConfigPda({ task }), findTaskAttestorConfigPda({ task })]);
+  const [, submission] = providerAgent === null ? [] : await deliveryAccounts(task, providerAgent);
+  return [task, ...pdas.map(([key]) => key), ...(providerAgent !== null && submission ? [submission, providerAgent] : [])];
 }
 
 export async function prepareTidy(chain: Chain, buyer: TransactionSigner, task: Address, providerAgent: Address | null, end?: JobEnd) {

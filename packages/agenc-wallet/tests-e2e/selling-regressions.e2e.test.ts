@@ -120,8 +120,10 @@ it("authorizes at most one job price across failing attempts and a wallet restar
   await setEarnWithApproval(world.wallet, agent.id, true, 10);
   await world.sandbox.postOpenJob({ title: "Spend", instructions: "Run until model budget is exhausted", rewardLamports: 5000000n });
   await eventually(async () => existsSync(logFile) && readFileSync(logFile, "utf8") === "50\n");
-  await world.wallet.close();
   const stateDir = path.join(world.dataDir, "earn", agent.id);
+  // The program writes its line before it ends, and only its end counts as an attempt.
+  await eventually(async () => loadState(stateDir).openClaim?.failures === 1);
+  await world.wallet.close();
   expect(loadState(stateDir).openClaim?.modelBudget).toEqual({ totalCents: 50, remainingCents: 0 });
   world.wallet = await world.reopen({ earn });
   await eventually(async () => loadState(stateDir).failedJobs.length === 1);

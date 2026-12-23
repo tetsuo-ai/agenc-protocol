@@ -55,10 +55,13 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
   const limit = async (allowed: Partial<WorkLimits>) => world.run("limits.set", { agentId: agent.id, limits: await limitsFor(world.world, { work: allowed }) });
   if (work !== "none") await limit(work === "off" ? { kinds: ["service"] } : work);
   if (work === "off") await world.owner.call("limits.off", { agentId: agent.id });
-  /** A service offered or changed with the owner's yes. */
-  const offer = async (terms: SellerOfferInput, offerId?: string) => {
+  /** A service offered or changed with the owner's yes. Another one can go off offer by itself between the quote and the yes. Then the owner looks once more. */
+  const offer = async (terms: SellerOfferInput, offerId?: string, again = true): Promise<void> => {
     const quote = await world.owner.call("earn.quote", { agentId: agent.id, offer: terms, ...(offerId && { offerId }) });
-    await world.run("earn.offer", { agentId: agent.id, offer: terms, fundingQuoteId: quote.quoteId, ...(offerId && { offerId }) });
+    await world.run("earn.offer", { agentId: agent.id, offer: terms, fundingQuoteId: quote.quoteId, ...(offerId && { offerId }) }).catch((error: Error) => {
+      if (!again || !/Review a new quote\.$/.test(error.message)) throw error;
+      return offer(terms, offerId, false);
+    });
   };
   await before(world);
   await offer(input);

@@ -58,7 +58,8 @@ export async function readChangePage(rpc: Rpc<GetTransactionApi & GetSignaturesF
   const rows: AccountChange[] = [];
   for (const sig of list) {
     if (sig.signature === until) return { rows, end: true };
-    const change = await readAccountChange(rpc, owner, sig.signature, reads);
+    // What was read before a call that went wrong is kept. The next pass goes on from there.
+    const change = await readAccountChange(rpc, owner, sig.signature, reads).catch(error => { if (!rows.length) throw error; return null; });
     if (!change) return { rows, end: false, gap: `Receipt ${sig.signature} is unavailable.` };
     rows.push(change);
   }
@@ -167,6 +168,9 @@ export function classifyChange(state: WalletState, change: AccountChange, own: R
       effect === "approval" ? "job check" : effect === "rate" ? "rating" :
       // rt16-b 5: a turn-down read "Job update", the words of a hire's other job updates.
       effect === "reject" ? "turn-down" : "job update" };
+    // A contest takes many steps, and only the last ones are in its signatures.
+    const step = job.contestSettlements?.find(row => row.signature === change.signature)?.action;
+    if (step) return { ...change, jobId: job.id, kind: step === "reject" ? "turn-down" : step === "release" ? "settlement" : "job update" };
   }
   // What the wallet sent itself (rt11): a funding to an agent, a worker's claim, delivery or release.
   const sent = sentKind(state, change.signature);

@@ -51,6 +51,12 @@ it("names a dispute's bond and deposit, from the wallet's record or from the rec
   expect(row).toMatchObject({ kind: "dispute", jobId: "job-1" });
 });
 
+it("names every step of a contest, with the contest it belongs to", () => {
+  const steps = ["reject", "release", "reclaim"].map(action => ({ action, signature: `sig-${action}` }));
+  const state = { moneyOperations: {}, agents: {}, jobs: { j1: { id: "j1", signatures: {}, contestSettlements: steps } } } as unknown as WalletState;
+  expect(steps.map(({ signature }) => classifyChange(state, change(signature), new Set()))).toMatchObject(["turn-down", "settlement", "job update"].map(kind => ({ kind, jobId: "j1" })));
+});
+
 it("names a turn-down a turn-down, not a job update (rt16-b 5)", () => {
   const state = { moneyOperations: {}, agents: {}, jobs: { j1: { id: "j1", signatures: { reject: "sigReject", changes: "sigChanges" } } } } as unknown as WalletState;
   expect(classifyChange(state, change("sigReject"), new Set())).toMatchObject({ kind: "turn-down", jobId: "j1" });

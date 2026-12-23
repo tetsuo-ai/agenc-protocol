@@ -36,6 +36,27 @@ it("the clock sample is stamped when the first batch call answers, not when a sl
   expect(stamped).toBe(0);   // the first call answered at 0; the 8 s the second took are not in the sample
 });
 
+it("the clock has its place in the first call when the jobs would fill that call alone", async () => {
+  // Five accounts each: 20 jobs are 100 keys.
+  const jobs = await Promise.all(Array.from({ length: 30 }, async (_, i) => ({
+    task: (await findAgentPda({ agentId: new Uint8Array(32).fill(i + 1) }))[0],
+    provider: (await findAgentPda({ agentId: new Uint8Array(32).fill(i + 101) }))[0],
+  })));
+  const clock = "SysvarC1ock11111111111111111111111111111111", data = new Uint8Array(40), calls: Address[][] = [], single: Address[] = [];
+  new DataView(data.buffer).setBigInt64(32, 1_700_000_000n, true);
+  const chain = {
+    readRawAccounts: async (keys: Address[]) => { calls.push(keys); return keys.map(key => key === clock ? { data } : null); },
+    readRawAccount: async (key: Address) => { single.push(key); return null; },
+  };
+  let seconds = 0;
+  await observeJobs(chain as never, jobs, read => { seconds = read; });
+  expect(seconds).toBe(1_700_000_000);
+  expect(calls.map(keys => keys.length)).toEqual([96, 55]);
+  expect(calls[0]).toContain(clock);
+  expect(single).toEqual([]);
+  for (const { task, provider } of jobs) expect(calls.find(keys => keys.includes(task))).toContain(provider);
+});
+
 it("propagates a failed observation batch without retrying every task separately", async () => {
   const keys = await Promise.all([1, 2, 3].map(async n => (await findAgentPda({ agentId: new Uint8Array(32).fill(n) }))[0]));
   let single = 0;

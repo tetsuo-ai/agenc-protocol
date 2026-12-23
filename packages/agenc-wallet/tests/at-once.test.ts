@@ -1,8 +1,9 @@
 // What one step needs is asked for in one moment. What was not asked for with it is read as always, and nothing is made up.
 import { expect, it } from "vitest";
 import type { Address } from "@solana/kit";
-import { atOnce, RENT } from "../src/at-once.js";
-import type { Chain, RawAccount } from "../src/chain.js";
+import { atOnce, inPassing, RENT } from "../src/at-once.js";
+import { createRpcChain, type Chain, type RawAccount } from "../src/chain.js";
+import { RpcBusyError, RpcCallLog, type RpcLimit } from "../src/rpc-limit.js";
 
 const [A, B, C] = ["A", "B", "C"].map(letter => letter.repeat(43)) as [Address, Address, Address];
 const row = (lamports: bigint, data = new Uint8Array()): RawAccount => ({ data, owner: C, lamports });
@@ -63,4 +64,25 @@ it("leaves out what is held for other jobs, and checks the program's revision in
   await expect(one.assertSigningRevision!()).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
   expect(asked.slice(1).every(what => what.startsWith("raw "))).toBe(true);
   expect((await atOnce(network({}).chain, [A])).assertSigningRevision).toBeUndefined();
+});
+
+it("lets a check of a pass take a free turn, and wait in line when the wallet's other calls hold them all", async () => {
+  const waits: (string | undefined)[] = [];
+  let full = true, paused = false;
+  const limit = { pausedUntil: 0, calls: new RpcCallLog(), get paused() { return paused; }, run: async (call: () => Promise<unknown>, options?: { wait?: string }) => {
+    waits.push(options?.wait);
+    if (options?.wait === "poll" && (full || paused)) throw new RpcBusyError(Date.now() + 1_000, paused);
+    return call();
+  } } as unknown as RpcLimit;
+  const pass = inPassing(createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", limit,
+    transport: async ({ payload }) => ({ jsonrpc: "2.0", id: "1", result: { context: { slot: 1 }, value: (payload as { params: [string[]] }).params[0].map(() => null) } }) as never }));
+  expect(await pass.readRawAccounts([A, B])).toEqual([null, null]);
+  expect(waits.splice(0)).toEqual(["poll", "bounded"]);
+  full = false;
+  expect(await pass.readRawAccounts([A, B])).toEqual([null, null]);
+  expect(waits.splice(0)).toEqual(["poll"]);
+  // The connection itself turns calls away: a check does not insist.
+  paused = true;
+  await expect(pass.readRawAccounts([A, B])).rejects.toMatchObject({ code: "NETWORK" });
+  expect(waits).toEqual(["poll"]);
 });

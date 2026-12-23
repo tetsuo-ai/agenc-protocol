@@ -338,19 +338,23 @@ export function receiptUrlFor(job: JobRecord, network: string): string | null {
   return `https://agenc.ag/receipt/${signature}`;
 }
 
-function unclaimedRefund(job: JobRecord, record: bigint, fee: bigint): string {
+function unclaimedRefund(job: JobRecord, record: bigint, fee: bigint, usdPerSol: number | null): Required<Pick<JobView, "refundQuote" | "refund">> {
   const units = BigInt(job.priceLamports);
   const amount = job.mint === USDC_MINT ? usdcText(units) : solText(units);
   // The quote includes accounts that an unpublished job might never have opened.
   const quote = job.approvedCosts;
   const rent = quote?.networkFees
     ? BigInt(quote.total) - BigInt(quote.kept) - BigInt(quote.networkFees) - FEE_HEADROOM_LAMPORTS : 0n;
-  const deposits = rent > 0n ? ` The original quote included ${solText(rent)} in refundable rent.` : "";
-  const cost = record > 0n ? ` The one-time marketplace record costs ${solText(record)}.` : "";
-  const payer = job.mint !== USDC_MINT ? "the payer" : job.payer === "agent" ? "the paying agent" : "your main balance";
-  return `Cancelling refunds the full ${job.kind === "request" ? "reward" : "price"} of ${amount} to ${payer}.${deposits} ` +
-    `Cleanup returns the refundable SOL rent actually paid. Cancellation and cleanup each cost up to ${solText(fee)} in network fees.${cost} ` +
-    "Fees and permanent rent stay paid.";
+  const deposits = rent > 0n ? ` The quote had ${solText(rent)} for that.` : "";
+  const cost = record > 0n ? ` The first cancel also starts a marketplace record for ${solText(record)}, once.` : "";
+  const to = job.payer === "agent" ? "agent" : "main";
+  return {
+    refund: { back: money(units, usdPerSol, job.mint), to, ...(rent > 0n && { deposits: money(rent, usdPerSol) }),
+      fees: money(2n * fee, usdPerSol), ...(record > 0n && { record: money(record, usdPerSol) }) },
+    refundQuote: `The full ${job.kind === "request" ? "reward" : "price"} of ${amount} comes back to ${to === "agent" ? "the paying agent" : "your main balance"}. ` +
+      `What was put down for the job comes back when it is closed.${deposits} Cancelling and closing cost up to ${solText(fee)} each in network fees.${cost} ` +
+      `The fees${record > 0n ? " and the record" : ""} do not come back.`,
+  };
 }
 
 export function jobView(
@@ -390,8 +394,8 @@ export function jobView(
   const canCancel = buying && !job.terms?.contest && job.unclaimed && !job.postingSend && job.task && job.payer &&
     (context.isOwner || job.payer === "agent") && (status === "waiting" || (status === "starting" && job.phase === "hired")) &&
     (!job.mint || job.mint === USDC_MINT) && (!job.tokenReward || job.mint === USDC_MINT);
-  const refundQuote = canCancel && context.firstRecordCostLamports != null && context.refundFeeLamports !== undefined
-    ? unclaimedRefund(job, context.firstRecordCostLamports, context.refundFeeLamports) : undefined;
+  const unclaimed = canCancel && context.firstRecordCostLamports != null && context.refundFeeLamports !== undefined
+    ? unclaimedRefund(job, context.firstRecordCostLamports, context.refundFeeLamports, context.usdPerSol) : undefined;
   // Only a hired service can be rated: a rating is kept on its listing.
   const canRate = buying && kind === "hire" && status === "paid" && job.rating === null && !job.tidied && !job.mint;
   // Turning a delivery down is a person's call.
@@ -486,6 +490,7 @@ export function jobView(
       revision9TurnDown(job)!.rulingUntil === null &&
       revision9TurnDown(job)!.disputeOpen &&
       revision9TurnDown(job)!.providerSuspended !== true,
+    ...(buying && job.changes.length > 0 && { round: job.changes.length }),
     approvalInMarket: buying && job.payer !== "agent",
     canApprove: !job.terms?.contest && buying && status === "delivered" && (!job.tokenReward || job.mint === USDC_MINT),
     // Without a way to deliver the words, asking for changes would send a
@@ -494,10 +499,10 @@ export function jobView(
     canRefund:
       !job.postingSend && buying && (!job.terms?.contest || status === "needs_approval") &&
       (status === "needs_approval" ||
-        refundQuote !== undefined ||
+        unclaimed !== undefined ||
         // Turning down a delivery is a person's call, not an agent's.
         canTurnDown),
-    ...(refundQuote && { refundQuote }),
+    ...unclaimed,
     canRate,
     rating: job.rating,
     ratingCost:
