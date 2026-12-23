@@ -195,6 +195,15 @@ describe("the pace on AgenC's connection", () => {
     expect(limit.counts.heldBack).toBe(0);
   });
 
+  it("sends what somebody said yes to before everything that waits for room already", async () => {
+    const server = market(), { ask } = server.wallet();
+    server.count(300); server.count(35);
+    await server.until(ask(1));
+    const order: string[] = [], call = async (name: string, wait: "bounded" | "always" | "approved", after = 0) => { await server.sleep(after); await ask(1, { wait }); order.push(name); };
+    await server.until(Promise.all([call("a window", "bounded"), call("a deposit", "always"), call("a list", "bounded"), call("a yes", "approved", 100), call("its next step", "approved", 200)]));
+    expect(order).toEqual(["a yes", "its next step", "a window", "a deposit", "a list"]);
+  });
+
   it("sends nothing that waited for room into the pause after a refusal, except what somebody said yes to", async () => {
     const server = market(), { limit, ask, left } = server.wallet();
     server.count(300); server.count(35);

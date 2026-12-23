@@ -6,6 +6,7 @@
 import { SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError, getSignatureFromTransaction, type RpcTransport } from "@solana/kit";
 import type { Transport } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "../src/chain.js";
+import { RPC_UNITS } from "../src/rpc-limit.js";
 import { transportSignal } from "../src/transport-scope.js";
 
 export interface StandIn {
@@ -55,6 +56,25 @@ export function refusingConnection(options: { rate?: number; burst?: number; now
     },
   };
   return standIn;
+}
+
+/**
+ * AgenC's server as its own code counts: the units of the last 60 seconds for one address, and every answer says what is left.
+ * `take` counts one call, or throws the refusal.
+ */
+export function countedMinute(most = 360) {
+  const taken: number[] = [], minute = { refused: 0, take };
+  function take(method: string): Headers {
+    const at = performance.now(), units = RPC_UNITS[method] ?? 1;
+    while (taken.length > 0 && taken[0]! <= at - 60_000) taken.shift();
+    const fits = taken.length + units <= most;
+    if (fits) for (let i = 0; i < units; i++) taken.push(at);
+    const headers = new Headers({ "x-ratelimit-remaining": String(most - taken.length), "x-agenc-rpc-global-remaining": "1500", ...(!fits && { "retry-after": "15" }) });
+    if (fits) return headers;
+    minute.refused += 1;
+    throw Object.assign(new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode: 429, message: "Too Many Requests", headers } as never), { headers });
+  }
+  return minute;
 }
 
 let nextId = 0;

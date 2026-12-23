@@ -11,10 +11,11 @@ import { createRpcChain } from "../src/chain.js";
 import { readProtocolConfig } from "../src/market.js";
 import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pythPrice } from "../src/pricing.js";
 import { PollPolicy } from "../src/poll-policy.js";
-import { RpcBusyError, RpcLimit } from "../src/rpc-limit.js";
+import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { sha256Hex } from "../src/services.js";
-import { approvedPost, eventually, startWorld, type World } from "./harness.js";
+import { approvedPost, eventually, ownerShown, startWorld, type World } from "./harness.js";
 import { nodeHistory } from "./node-history.js";
+import { countedMinute } from "./rpc-standin.js";
 import { vmRpc } from "./startup-rpc.js";
 
 let world: World | undefined;
@@ -26,9 +27,9 @@ const JOBS = 26, ENDED = 4, TAKEN = 20, DELIVERED = 6;
 /**
  * Four agents and 26 posted jobs. While the wallet is closed the marketplace pays the last four. With `open` nobody had taken one
  * before, and meanwhile 20 are taken, each by a worker of its own, and 6 of them delivered. `full`: the wallet's own calls hold
- * every turn.
+ * every turn. `minute`: AgenC's connection at its own pace, where the first `delivered` jobs wait for the person's decision.
  */
-async function comingBack({ full = false, open = false } = {}) {
+async function comingBack({ full = false, open = false, delivered = 0, minute }: { full?: boolean; open?: boolean; delivered?: number; minute?: ReturnType<typeof countedMinute> } = {}) {
   world = await startWorld({ mainLamports: 50_000_000_000n });
   const { wallet, sandbox } = world, { svm } = sandbox.market, history = nodeHistory(svm);
   const body = Buffer.from("The report."), uploader = sandbox.services.resultUploader(sandbox.market.moderator.signer)!;
@@ -48,8 +49,8 @@ async function comingBack({ full = false, open = false } = {}) {
     tasks.push(task);
     if (open) { if (i < TAKEN) end.push(async () => { await take(); if (i < DELIVERED) await deliver(); }); continue; }
     await take();
+    if (ends || i < delivered) await deliver();
     if (!ends) continue;
-    await deliver();
     end.push(() => client.autoAcceptTaskResult({ task, worker, treasury, creator: wallet.mainAddress as Address, workerAuthority: authority.address, authority }));
   }
   for (let pass = 0; pass < 2; pass++) await wallet.tick();
@@ -72,15 +73,17 @@ async function comingBack({ full = false, open = false } = {}) {
   // A scan finds the accounts of every transaction there was.
   rpc.sends.push({ keys: history.accounts() } as never);
   // How each call waits for its turn, as the genuine limit is told.
-  const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1 }), run = limit.run.bind(limit);
+  const limit = new RpcLimit(minute ? rpcLimitFor("marketplace.agenc.tech") : { ratePerSecond: Infinity, burst: 1 }), run = limit.run.bind(limit);
   let wait: string | undefined;
   limit.run = (call, options) => full && ["poll", "display", "idle"].includes(options?.wait ?? "") ? Promise.reject(new RpcBusyError(Date.now() + 5_000, false))
     : run(() => { wait = options?.wait; return call(); }, options);
   const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", polls, limit, transport: async ({ payload }) => {
     const request = payload as Parameters<typeof rpc.respond>[0], keys = request.params?.[0];
     asked.push({ method: request.method, keys: Array.isArray(keys) ? keys as string[] : [String(keys)], wait });
+    const headers = minute?.take(request.method);
     // An answer takes a moment, as on every network.
     await new Promise(resolve => setTimeout(resolve, 20));
+    if (headers) limit.observeLeft(headers);
     const result = history(request) ?? (request.method === "getTransaction" ? null
       : request.method === "getEpochInfo" ? { blockHeight: 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
       : request.method === "isBlockhashValid" ? { context: context(), value: true } : rpc.respond(request));
@@ -89,7 +92,7 @@ async function comingBack({ full = false, open = false } = {}) {
   const again = world.wallet = await world.reopen({ chain, polls, prices: pythPrice(chain), now: () => Date.now(), log: line => log.push(line) });
   /** The window asks for its figures, its jobs and what happened. */
   const window = async () => (await Promise.all([again.overview({ fresh: true }), again.listJobs({ role: "buying" }, true), again.listJobs({ role: "working" }, true), again.listActivity(30)]))[0];
-  return { wallet: again, window, asked, log, tasks };
+  return { wallet: again, window, asked, log, tasks, balance: () => String(svm.getBalance(again.mainAddress as Address)) };
 }
 
 it("reads every job and the balances while the wallet's own calls hold every turn", async () => {
@@ -154,3 +157,25 @@ it("asks once who took the jobs that changed meanwhile, and for all of them toge
   // They take turns that nobody else wants. What the window needs waits in line.
   expect(new Set(own.map(({ wait }) => wait))).toEqual(new Set(["poll"]));
 }, 120_000);
+
+it("pays one delivery after the other in seconds on AgenC's connection, and the balance follows each payment", async () => {
+  const minute = countedMinute(), { wallet, window, asked, log, tasks, balance } = await comingBack({ delivered: 5, minute });
+  wallet.start();
+  expect((await window()).offline).toBe(false);
+  const waiting = (await wallet.listJobs({ role: "buying" }, true)).filter(job => tasks.indexOf(job.task!) < 5);
+  expect(waiting.map(job => job.status)).toEqual(Array(5).fill("delivered"));
+  const before = asked.length, begun = performance.now();
+  for (const { id } of waiting) {
+    // The card, its figures, the yes, and the window behind it.
+    await wallet.getJob(id, true);
+    const { quote } = await wallet.reviewRecord(id, undefined, { termsOnly: true });
+    expect((await wallet.approveJob(id, undefined, true, undefined, quote!.id, undefined, undefined, await ownerShown(wallet, id, quote!))).status).toBe("paid");
+    const view = await window();
+    expect([view.offline, !!view.rpcBusy, view.main.balance.lamports]).toEqual([false, false, balance()]);
+  }
+  // It was 15 to 29 seconds for each of them, with about as many calls.
+  expect(performance.now() - begun).toBeLessThan(5 * 8_000);
+  expect(asked.length - before).toBeLessThan(5 * 45);
+  expect(minute.refused).toBe(0);
+  expect(log.filter(line => line.includes("left out") || line.includes("429"))).toEqual([]);
+}, 180_000);

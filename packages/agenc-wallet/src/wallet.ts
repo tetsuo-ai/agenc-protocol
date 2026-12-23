@@ -7789,8 +7789,10 @@ export class AgencWallet {
       });
       return sent;
     };
+    // A wallet that closes leaves the deposits to its next start.
+    const unlessClosed = async () => this.#closed ? undefined : tidy();
     // Not alongside the check for money that arrived in the main balance.
-    const collect = () => job.payer === "main" ? this.#lock(MAIN_KEY, tidy) : tidy();
+    const collect = () => job.payer === "main" ? this.#lock(MAIN_KEY, unlessClosed) : unlessClosed();
     const signature = await collect().catch((error: unknown) => {
       if (error instanceof EndNotShown && error.shown !== null && this.#takeEndBack(job, error.shown)) return undefined;
       // Not yet: `#advance` tries again after a while.

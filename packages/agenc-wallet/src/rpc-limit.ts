@@ -187,8 +187,8 @@ export class RpcLimit {
   #recoverAt = Infinity;
   #sentBeforeSlowdown = 0;
   readonly #minute: ServerMinute | undefined;
-  /** The calls that wait for room in it, first come, first served. */
-  readonly #line: object[] = [];
+  /** The calls that wait for room in it: first what somebody said yes to, then first come, first served. */
+  readonly #line: { approved: boolean }[] = [];
   #underWay = 0;
   #checks = Number.NEGATIVE_INFINITY;
   #tolerance: number;
@@ -390,8 +390,8 @@ export class RpcLimit {
 
   /** Behind the calls that wait already, until the server's minute has room. False: a pause began meanwhile. */
   async #room(minute: ServerMinute, signal: AbortSignal | undefined, approved: boolean, remaining?: () => number): Promise<boolean> {
-    const me = {};
-    this.#line.push(me);
+    const me = { approved }, behind = approved ? this.#line.findIndex(other => !other.approved) : -1;
+    this.#line.splice(behind < 0 ? this.#line.length : behind, 0, me);
     try {
       for (;;) {
         signal?.throwIfAborted();
