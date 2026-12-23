@@ -393,7 +393,7 @@ export function jobView(
   const refundQuote = canCancel && context.firstRecordCostLamports != null && context.refundFeeLamports !== undefined
     ? unclaimedRefund(job, context.firstRecordCostLamports, context.refundFeeLamports) : undefined;
   // Only a hired service can be rated: a rating is kept on its listing.
-  const canRate = buying && kind === "hire" && status === "paid" && job.rating === null && !job.tidied;
+  const canRate = buying && kind === "hire" && status === "paid" && job.rating === null && !job.tidied && !job.mint;
   // Turning a delivery down is a person's call.
   const page = job.terms?.contest ? contestPage(job) : null;
   const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && (!job.tokenReward || job.mint === USDC_MINT);

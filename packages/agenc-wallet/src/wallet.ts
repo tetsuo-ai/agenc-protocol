@@ -473,6 +473,8 @@ const FRESH_REGISTRATION_MIN_MS = 30_000;
  * records looks at them itself.
  */
 const SETTLING_IN_MS = 15_000;
+/** So long the last place of a service waits for the stars that are named in a chat. The computer of a bot sleeps soon after its last answer, and only the buyer can give the place free. */
+const CHAT_STARS_MS = 45_000;
 /** Minimum gap for a job awaiting its first submission. */
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const MARKET_JOB_MS = 60_000;
@@ -1224,6 +1226,8 @@ export class AgencWallet {
   readonly #chosenTries = new Map<string, { action: WorkAction; outcome: "not_landed" | "failed" }>();
   /** Agents whose chosen step waits for the network: a timer looks at it again until it is known (0.1.23). */
   readonly #chosenStepTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Paid orders that wait for their stars, and when each is looked at again. */
+  readonly #starTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * An agent's waiting hires, found when stopping it for good was refused for
    * them, with what each pays: its loop takes them whatever its smallest pay
@@ -7560,7 +7564,7 @@ export class AgencWallet {
       // Stars paid with the approval are still being sent: wait for them.
       const rating = this.#store.state.requestedRatings?.[job.id];
       if (this.#now() - job.updatedAt < window &&
-          (rating !== undefined && !rating.message || job.listing === null || !(await listingIsFull(this.#chain, job.listing as Address)))) return;
+          (rating !== undefined && !rating.message || job.listing === null || this.#waitsForStars(job) || !(await listingIsFull(this.#chain, job.listing as Address)))) return;
     }
     const payer = await this.#payerSigner(job);
     let tidiedBack: bigint | null = null;
@@ -7618,6 +7622,21 @@ export class AgencWallet {
     if (signature !== null) await this.#historyAfterSend();
     this.#emit({ type: "job", jobId: job.id });
     this.#emit({ type: "overview" });
+  }
+
+  /** In a chat the stars come with the message after the payment. A paid order stays open for them for a moment, and as long as what they cost holds. */
+  #waitsForStars(job: JobRecord): boolean {
+    if (!this.#inChat || job.mint) return false;
+    const until = Math.max(job.updatedAt + CHAT_STARS_MS, ...Object.values(this.#store.state.ratingQuotes ?? {}).filter(quote => quote.jobId === job.id).map(quote => quote.expiresAt));
+    const left = until - this.#now();
+    if (left <= 0) return false;
+    if (!this.#closed && !this.#closing && !this.#starTimers.has(job.id)) {
+      // Not with the next pass: by then the computer can be asleep.
+      const timer = setTimeout(() => { this.#starTimers.delete(job.id); this.#backgroundWork(this.#advance(job.id)); }, left);
+      timer.unref?.();
+      this.#starTimers.set(job.id, timer);
+    }
+    return true;
   }
 
   // --------------------------------------------------------------- jobs
@@ -9555,6 +9574,8 @@ export class AgencWallet {
     const job = this.#ownedJob(jobId, agentId);
     if (!isOwner && (!agentId || job.payer !== "agent")) throw this.#reviewRequired(false);
     if (!Number.isInteger(score) || score < 1 || score > 5) throw new WalletError("BAD_REQUEST", "Choose 1 to 5 stars.");
+    // Its program counts them only where its own fee was paid in SOL, so it takes none for a price in USDC.
+    if (!isRequest(job) && job.mint) throw new WalletError("NOT_ALLOWED", "The marketplace takes stars only for a service that is paid in SOL.");
     if (isRequest(job) || !job.task || !job.listing || job.tidied || (job.outcome !== "paid" && job.chainStatus !== "pending_validation"))
       throw new WalletError("NOT_ALLOWED", "This hire is unavailable for rating.");
     const payer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
@@ -9596,6 +9617,8 @@ export class AgencWallet {
     const initial = this.#ownedJob(jobId, agentId);
     if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
     if (isRequest(initial)) throw new WalletError("NOT_ALLOWED", "Only a hired service can receive listing stars.");
+    // Behind the owner's lock every step of the owner carries their word, so no daily amount has to cover it.
+    const approved = isOwner && (withApproval || this.#inChat);
     const quote = this.#ratingAuthorization(initial, score, quoteId, isOwner, agentId);
     await this.#lock(`job:${jobId}`, () => this.#lock(this.#payerLock(initial), async () => {
       const job = this.#jobRecord(jobId);
@@ -9609,9 +9632,11 @@ export class AgencWallet {
           throw new WalletError("PRICE_CHANGED", "Rating costs changed. Review a new quote.");
         if (!this.#store.operation(quote.id)) await this.#checkMoneyPending(buyer);
         const payer = await this.#payerSigner(job);
-        const current = await this.#freshRate();
-        const rate = current === null || (withApproval && isOwner) ? current : this.#priceOut(current);
-        if (job.payer === "agent" && !(withApproval && isOwner)) await this.#knowDay();
+        // As for a decision on a delivery: with the owner's word it does not wait for a price, the last one seen will do.
+        const last = this.#inChat ? this.#store.state.lastSolUsd?.value ?? null : null;
+        const current = await this.#freshRate().catch(error => { if (last === null) throw error; return last; }) ?? last;
+        const rate = current === null || approved ? current : this.#priceOut(current);
+        if (job.payer === "agent" && !approved) await this.#knowDay();
         await this.#chain.assertSigningRevision?.();
         const op = await sendOperation({ chain: this.#chain, store: this.#store, signer: payer, id: quote.id,
           checkExpiry: () => this.#checkQuoteExpiry(quote.expiresAt),
@@ -9620,7 +9645,7 @@ export class AgencWallet {
           ...(job.payer === "agent" && rate !== null && { allowance: { agentId: job.agentId, usdPerSol: rate } }),
           reserve: (draft, _receipt, fee) => {
             const debit = BigInt(quote.rent.lamports) + fee;
-            if (job.payer === "agent" && (rate === null || (!(withApproval && isOwner) && debit > this.#workRoom(draft.agents[job.agentId]!, rate)) ||
+            if (job.payer === "agent" && (rate === null || (!approved && debit > this.#workRoom(draft.agents[job.agentId]!, rate)) ||
               !reserveJobSpend(draft.agents[job.agentId]!, quote.id, microcents(debit, rate), microcents(debit, rate), this.#dayNow(), isOwner)))
               throw new WalletError("NOT_ALLOWED", "The rating exceeds the agent's allowance.");
           } });
@@ -9648,6 +9673,8 @@ export class AgencWallet {
       this.#dropBalances();
     }));
     await this.#historyAfterSend();
+    // Nothing else holds the place of the service any more.
+    if (this.#inChat) this.#backgroundWork(this.#advance(jobId));
     return this.#jobView(this.#jobRecord(jobId), isOwner);
   }
 
@@ -14150,6 +14177,8 @@ export class AgencWallet {
     this.#unwatchPolls = null;
     for (const timer of this.#chosenStepTimers.values()) clearTimeout(timer);
     this.#chosenStepTimers.clear();
+    for (const timer of this.#starTimers.values()) clearTimeout(timer);
+    this.#starTimers.clear();
     if (this.#checkTimer !== null) clearInterval(this.#checkTimer);
     this.#checkTimer = null;
     if (this.#attendanceTimer !== null) clearInterval(this.#attendanceTimer);
