@@ -833,15 +833,24 @@ export class EarnHost {
    * Failures are logged; the chain stays the judge of what is still open.
    */
   async tidyUp(agent: EarnAgent): Promise<void> {
-    if (this.#running.has(agent.agentId)) return;
+    await this.#onItsOwn(agent, runUpkeep);
+  }
+
+  /** The same without the upkeep: what became of its deliveries. It reads and sends nothing. True when it was read. */
+  readDeliveries(agent: EarnAgent): Promise<boolean> {
+    return this.#onItsOwn(agent);
+  }
+
+  async #onItsOwn(agent: EarnAgent, upkeep?: typeof runUpkeep): Promise<boolean> {
+    if (this.#running.has(agent.agentId)) return false;
     const stateDir = this.stateDir(agent.agentId);
     let agentIdHex: string | null;
     try {
       agentIdHex = loadState(stateDir).agentIdHex;
     } catch {
-      return;
+      return false;
     }
-    if (agentIdHex === null) return;
+    if (agentIdHex === null) return false;
     const agentId = hexToBytes(agentIdHex);
     const [agentPda] = await findAgentPda({ agentId });
     const worker: WorkerAgent = { agentId, agentPda, registered: true, justRegistered: false };
@@ -853,10 +862,14 @@ export class EarnHost {
         log: (event) => this.#workerEvent(agent.agentId, event),
       };
       await checkSettlements(ctx, worker);
-      await runUpkeep(ctx, worker);
-      await checkSettlements(ctx, worker);
+      if (upkeep) {
+        await upkeep(ctx, worker);
+        await checkSettlements(ctx, worker);
+      }
+      return true;
     } catch (error) {
       this.#log(`earn ${agent.agentId}: tidying up: ${describeError(error)}`);
+      return false;
     } finally {
       release();
     }

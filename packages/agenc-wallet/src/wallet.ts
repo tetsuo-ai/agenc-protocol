@@ -8144,7 +8144,7 @@ export class AgencWallet {
 
   async #readDelivered(agentId: string, task: Address): Promise<boolean> {
     const waits = () => !this.#closed && this.#earn.jobs(agentId).some(entry => entry.task === task && entry.state === "delivered");
-    const read = await this.#earn.checkDeliveredNow(agentId, task).catch(() => false);
+    const read = await this.#deliveredNow(agentId, task).catch(() => false);
     // One that was paid or sent back is not turned down. Only a job that still waits is looked at once more.
     if (!waits()) return true;
     const stands = await this.#lock("frozen-work", () => this.#scanFrozenWork(task));
@@ -8152,6 +8152,17 @@ export class AgencWallet {
     for (const end = Date.now() + SETTLED_WAIT_MS; !read && stands === "went on" && waits() && Date.now() < end;)
       await new Promise(resolve => setTimeout(resolve, 100));
     return stands === "waits" || !waits() || (read && stands !== null);
+  }
+
+  /**
+   * Before the owner of a restored wallet has confirmed this device no worker runs, so nobody notes what became of a job
+   * after the backup was made. A look needs no such word: it is read the same way, and nothing is sent for it.
+   */
+  async #deliveredNow(agentId: string, task: string): Promise<boolean> {
+    if (!this.#store.state.businessRecovery?.requiresConsent) return this.#earn.checkDeliveredNow(agentId, task);
+    // Queued with a start, so that the start never finds the journal taken.
+    return this.#lock(`earn-start:${agentId}`, async () =>
+      this.#earn.readDeliveries({ agentId, signer: await this.#signer(this.#agentRecord(agentId).keyId), minRewardLamports: 0n }));
   }
 
   /**

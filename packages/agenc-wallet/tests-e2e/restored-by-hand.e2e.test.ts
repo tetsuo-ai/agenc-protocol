@@ -28,13 +28,15 @@ const READS = ["readAccount", "readRawAccount", "readRawAccounts", "readAccountI
 /**
  * `net.away`: every call is turned away, as by a connection with too many callers. `net.silent`: no call gets an answer.
  * `net.last`: the next send lands, and nothing is heard after it. `net.outcome`: what the network says of every signature.
+ * `net.sends`: how many went out.
  */
 async function start({ byHand = true }: { byHand?: boolean } = {}) {
-  const net: { away: boolean; silent: boolean; last: boolean; outcome?: "pending" | "landed" } = { away: false, silent: false, last: false }, log: string[] = [];
+  const net: { away: boolean; silent: boolean; last: boolean; sends: number; outcome?: "pending" | "landed" } = { away: false, silent: false, last: false, sends: 0 }, log: string[] = [];
   const turned = (): Promise<never> | null => net.silent ? new Promise(() => {}) : net.away ? Promise.reject(new RpcBusyError(Date.now() + 60_000)) : null;
   const made = await workingWorld({
     earn: { executor: executor(byHand), pollIntervalMs: 100 },
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      net.sends++;
       const sent = await base.sendAndConfirm(tx, guard);
       if (net.last) { net.away = true; throw new Error("fetch failed"); }
       return sent;
@@ -126,6 +128,32 @@ describe("a restored wallet whose old job is over", () => {
       expect(journal()).toMatchObject({ openClaim: null, submissions: [{ task, outcome: "accepted" }, {}] });
       expect((await again.getJob(`earn_${id}_${task}`, true)).status).toBe("paid");
     }
+  }, 90_000);
+});
+
+describe("a restored wallet that waits for its owner's word", () => {
+  it("reads what became of its deliveries, sends nothing, and starts as it should after the word", async () => {
+    const { wallet, id, net, keep } = await start();
+    const paid = await openJob(world!, wallet, id, "SOL");
+    await take(wallet, id, paid.task);
+    await handIn(wallet, id, paid.task);
+    const waiting = await openJob(world!, wallet, id, "SOL");
+    await take(wallet, id, waiting.task);
+    await handIn(wallet, id, waiting.task);
+    const back = await keep();
+    expect((await confirmPayout(wallet, paid.jobId)).status).toBe("paid");
+    const { wallet: again, restoredAt } = await back(), before = net.sends;
+    const mine = async (task: string) => (await again.getJob(`earn_${id}_${task}`, true)).status;
+    // No answer changes nothing, and the next look finds it.
+    net.away = true;
+    expect(await mine(paid.task)).toBe("delivered");
+    net.away = false;
+    world!.clock.now += 61_000;
+    expect([await mine(paid.task), await mine(waiting.task)]).toEqual(["paid", "delivered"]);
+    expect(await again.businessStatus()).toMatchObject({ requiresConsent: true });
+    expect(net.sends).toBe(before);
+    await again.confirmRestoredDevice(restoredAt);
+    await worksOn(again, id);
   }, 90_000);
 });
 
