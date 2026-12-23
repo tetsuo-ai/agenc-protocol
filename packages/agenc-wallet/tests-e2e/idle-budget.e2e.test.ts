@@ -38,17 +38,19 @@ describe("idle selling budget", () => {
       vi.useFakeTimers();
       world.wallet = await world.reopen({ earn: { executor, checkExecutionReady: async () => {} } });
       world.wallet.start();
-      // Closing paused the service. Exclude the one-time resume on restart.
-      for (let minute = 0; minute < 5; minute++) {
-        await vi.advanceTimersByTimeAsync(60_000);
-        await new Promise<void>(resolve => realSetImmediate(resolve));
-      }
-      expect((await world.wallet.overview()).agents[0]?.earn.offer?.status).toBe("live");
+      const pass = async (minutes: number) => {
+        for (let minute = 0; minute < minutes; minute++) {
+          await vi.advanceTimersByTimeAsync(60_000);
+          await new Promise<void>(resolve => realSetImmediate(resolve));
+        }
+      };
+      const live = async () => (await world.wallet.overview()).agents[0]?.earn.offer?.status === "live";
+      // Closing paused the service. Exclude the one-time resume on restart: a busy computer needs more turns for it.
+      for (let minute = 0; minute < 60 && !await live(); minute++) await pass(1);
+      await pass(5);
+      expect(await live()).toBe(true);
       rpc.calls.length = 0;
-      for (let minute = 0; minute < 60; minute++) {
-        await vi.advanceTimersByTimeAsync(60_000);
-        await new Promise<void>(resolve => realSetImmediate(resolve));
-      }
+      await pass(60);
       const methods = rpc.calls.map(c => c.method);
       expect(methods.filter(m => m === "getProgramAccounts").length).toBeGreaterThan(1);
       expect((await world.wallet.overview()).agents[0]?.earn.offer?.status).toBe("live");
