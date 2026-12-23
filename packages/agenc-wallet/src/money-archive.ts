@@ -102,6 +102,11 @@ export class MoneyArchive {
     return !!this.#db.prepare("SELECT 1 FROM history WHERE account=? AND signature=?").get(account, signature);
   }
 
+  /** The rows in which the marketplace kept something for this account, or paid it out later. */
+  credits(account: string): HistoryRow[] {
+    return this.#db.prepare("SELECT body FROM history WHERE account=? AND instr(body, '\"usdcCredits\"') > 0").all(account).map(row => JSON.parse(String(row.body)));
+  }
+
   change(account: string, signature: string): HistoryRow | undefined {
     const row = this.#db.prepare("SELECT body FROM history WHERE account=? AND signature=?").get(account, signature);
     return row && JSON.parse(String(row.body));

@@ -2091,6 +2091,20 @@ export class AgencWallet {
     };
   }
 
+  /** In a chat nobody looks for it, so it stands with the wallet: what was credited and not collected since, by task. */
+  #owedTo(agent: AgentRecord): Pick<AgentView, "usdcOwed"> {
+    if (!this.#inChat) return {};
+    const rows = new Map([...this.#store.archive.credits(agent.address), ...Object.values(this.#store.state.moneyRows ?? {}).filter(row => row.account === agent.address)].map(row => [row.signature, row]));
+    const owed = new Map<string, bigint>();
+    for (const { kind, task, amount } of [...rows.values()].flatMap(row => row.usdcCredits ?? []))
+      owed.set(task, (owed.get(task) ?? 0n) + (kind === "credited" ? 1n : -1n) * BigInt(amount.units!));
+    const usdcOwed = [...owed].filter(([, units]) => units > 0n).map(([task, units]) => {
+      const entry = this.#earn.jobs(agent.id).find(job => job.task === task);
+      return { task, credit: money(units, null, USDC), title: Object.values(this.#store.state.jobs).find(job => job.task === task)?.title ?? (entry ? this.#earnedJobName(agent, entry) ?? "" : "") };
+    });
+    return usdcOwed.length ? { usdcOwed } : {};
+  }
+
   #agentView(
     agent: AgentRecord,
     balances: BalanceSnapshot,
@@ -2118,6 +2132,7 @@ export class AgencWallet {
       balance: money(balance ?? 0n, rate),
       usdcBalance: this.#tokenBalance(balances, agent.id),
       ...(balances.usdc?.get(agent.id)?.frozen && { usdcFrozen: true }),
+      ...this.#owedTo(agent),
       usdcHeld: money(this.#heldBy(agent.id,USDC),null,USDC),
       usdcSpent: money(agent.usdcSpent ?? "0",null,USDC),
       usdcEarned: money(agent.usdcEarned ?? "0",null,USDC),
@@ -2878,11 +2893,17 @@ export class AgencWallet {
   async #creditTerms(request: CreditRequest, id: string, expiresAt: number) {
     const target = creditRequest(request, new Set(this.#walletIds().map(w => w.address)));
     await this.#chain.assertSigningRevision?.();
-    await this.#checkMoneyPending(this.mainAddress);
-    if (target.recipient !== this.mainAddress) await this.#checkMoneyPending(target.recipient);
-    const [floor, keep] = await Promise.all([this.#floor(), this.#keepOnAll("main")]);
+    const own = this.#paysCredit(target.recipient), payer = own === "main" ? this.mainAddress : own.address as Address;
+    await this.#checkMoneyPending(payer);
+    if (target.recipient !== payer) await this.#checkMoneyPending(target.recipient);
+    const [floor, keep, inHand] = await Promise.all([this.#floor(), this.#keepOnAll(own), own === "main" ? 0n : this.#jobInHandNeeds(own.id)]);
     const reserve = keep - this.#chain.transferFeeLamports;
-    return creditTerms(this.#chain, this.mainAddress, target, id, expiresAt, reserve > floor ? reserve : floor);
+    return creditTerms(this.#chain, payer, target, id, expiresAt, (reserve > floor ? reserve : floor) + inHand);
+  }
+
+  /** The main balance pays the network for what an agent gets. Behind the owner's lock it has nothing, and the agent's own wallet pays. */
+  #paysCredit(recipient: string): "main" | AgentRecord {
+    return this.ownerGuard !== undefined && Object.values(this.#store.state.agents).find(agent => agent.address === recipient) || "main";
   }
 
   async quoteCredit(request: CreditRequest): Promise<CreditQuote> {
@@ -2903,12 +2924,14 @@ export class AgencWallet {
       if (agent) this.#checkPendingFunding(agent.id);
       const request = { task, recipient, units: quote.credit.units! };
       const fresh = await this.#creditTerms(request, id, expiresAt);
-      const fingerprint = operationFingerprint([quote]);
-      if (fingerprint !== operationFingerprint([fresh.quote]))
+      const own = this.#paysCredit(recipient);
+      // A bot's wallet is never still: deposits of its orders come back into it by themselves. What stays there is no term of this step.
+      const terms = (from: CreditQuote) => operationFingerprint([own === "main" ? from : { ...from, retainedSol: null }]), fingerprint = terms(quote);
+      if (fingerprint !== terms(fresh.quote))
         throw new WalletError("PRICE_CHANGED", "The collection terms changed. Review a new quote.");
       const checkExpiry = await this.#quoteGuard(expiresAt, chainExpires);
       checkExpiry();
-      const signer = await this.#vault.signer(MAIN_KEY);
+      const signer = await this.#vault.signer(own === "main" ? MAIN_KEY : own.keyId);
       const workId = agent && `earn_${agent.id}_${task}`;
       const jobId = Object.values(this.#store.state.jobs).find(job => job.task === task &&
         (job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address) === recipient)?.id

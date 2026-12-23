@@ -219,6 +219,8 @@ export interface AgentView {
   usdcHeld?: Money;
   usdcSpent?: Money;
   usdcEarned?: Money;
+  /** Only behind the owner's lock: USDC that belongs to this wallet and that its account did not take, by the marketplace's own receipts. `wallet.creditQuote` brings it in. */
+  usdcOwed?: { task: string; credit: Money; title: string }[];
   /**
    * False when the agent's balance has never been read: the network could
    * not be reached and no earlier figure is kept, so `balance` says 0
