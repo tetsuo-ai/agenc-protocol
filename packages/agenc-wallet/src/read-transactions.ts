@@ -15,8 +15,9 @@ const CONFIRMED_MS = 60_000;
 const ROWS_MS = 10_000;
 const MOST = 40;
 
+interface Kept { level: Level; at: number; value: Promise<unknown>; /** It has come and it is there. */ there?: true }
 interface Memory {
-  transactions: Map<string, { level: Level; at: number; value: Promise<unknown> }>;
+  transactions: Map<string, Kept>;
   rows: Map<string, { level: Level; at: number; rows: readonly HistoryRowRead[] }>;
   /** Lists on their way. Two readers of one job share an answer that has not come yet. */
   reading: Map<string, Promise<readonly HistoryRowRead[]>>;
@@ -39,12 +40,13 @@ function keep<T>(map: Map<string, T>, key: string, value: T): void {
 /** A transaction in its parsed form, or null when the network does not have it. Nobody changes what this answers with. */
 export function readTransaction(rpc: TransactionRpc, signature: string, level: Level): Promise<unknown> {
   const { transactions } = memoryOf(rpc), kept = transactions.get(signature);
-  if (kept && serves(kept.level, level) && (kept.level === "finalized" || within(kept.at, CONFIRMED_MS))) return kept.value;
+  // One that is on its way from the final state is no answer for less yet: it can be confirmed and not final.
+  if (kept && (kept.level === level || (kept.there && serves(kept.level, level))) && (kept.level === "finalized" || within(kept.at, CONFIRMED_MS))) return kept.value;
   const value = rpc.getTransaction(signature, { commitment: level, encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }).send();
-  const entry = { level, at: Date.now(), value };
+  const entry: Kept = { level, at: Date.now(), value };
   keep(transactions, signature, entry);
   const forget = (): void => { if (transactions.get(signature) === entry) transactions.delete(signature); };
-  value.then(answer => { if (answer == null) forget(); }, forget);
+  value.then(answer => { if (answer == null) forget(); else entry.there = true; }, forget);
   return value;
 }
 

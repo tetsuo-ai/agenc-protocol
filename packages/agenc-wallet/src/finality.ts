@@ -28,14 +28,17 @@ export function finalityReader(rpc: Rpc<GetSignatureStatusesApi & GetTransaction
     return answer;
   };
   return async (signatures: readonly string[]): Promise<FinalityRow[]> => {
-    const wanted = [...new Set(signatures)].filter(signature => !kept.has(signature));
+    const wanted = [...new Set(signatures)];
+    // This answer has its own rows: a new one can take the place of an old one in the memory.
     const seen = new Map<string, FinalityRow>();
-    // Whoever looked for the end of a job may have read this very transaction from the final state already.
     await Promise.all(wanted.map(async signature => {
+      const known = kept.get(signature);
+      if (known) { seen.set(signature, known); return; }
+      // Whoever looked for the end of a job may have read this very transaction from the final state already.
       const tx = await finalTransaction(rpc as unknown as TransactionRpc, signature) as Parameters<typeof rowOf>[1] | null;
-      if (tx?.meta && tx.transaction?.signatures?.[0] === signature) keep(rowOf(signature, tx));
+      if (tx?.meta && tx.transaction?.signatures?.[0] === signature) seen.set(signature, keep(rowOf(signature, tx)));
     }));
-    const open = wanted.filter(signature => !kept.has(signature));
+    const open = wanted.filter(signature => !seen.has(signature));
     if (open.length > 0) {
       const { value } = await rpc.getSignatureStatuses(open as Signature[], { searchTransactionHistory: true }).send();
       if (value.length !== open.length) throw new WalletError("NETWORK", "The network's answer about these payments is incomplete. Try again.");
@@ -49,6 +52,6 @@ export function finalityReader(rpc: Rpc<GetSignatureStatusesApi & GetTransaction
         seen.set(signature, keep(rowOf(signature, tx)));
       }));
     }
-    return signatures.map(signature => seen.get(signature) ?? kept.get(signature)!);
+    return signatures.map(signature => seen.get(signature)!);
   };
 }

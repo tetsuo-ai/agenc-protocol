@@ -10,12 +10,12 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 /** A network that answers with this transaction, or as `answers` says. */
-function network(answers: { transaction?: () => Promise<unknown> } = {}) {
+function network(answers: { transaction?: (commitment: string) => Promise<unknown> } = {}) {
   const asked: string[] = [];
   const landed = { slot: 700, blockTime: 1_800_000_000, meta: { err: null }, transaction: { signatures: [S] } };
   const send = <T>(what: string, value: () => Promise<T>) => ({ send: () => { asked.push(what); return value(); } });
   const rpc = {
-    getTransaction: (_signature: string, { commitment = "finalized" }: { commitment?: string }) => send(commitment, answers.transaction ?? (async () => landed)),
+    getTransaction: (_signature: string, { commitment = "finalized" }: { commitment?: string }) => send(commitment, async () => answers.transaction ? answers.transaction(commitment) : landed),
     getSignaturesForAddress: (_task: string, { commitment }: { commitment: string }) => send(`list ${commitment}`, async () => [{ signature: S, err: null, blockTime: 1 }]),
     getSignatureStatuses: () => send("status", async () => ({ value: [{ confirmationStatus: "finalized", err: null, slot: 700 }] })),
   };
@@ -57,6 +57,32 @@ it("never takes a confirmed transaction for a final one, and a final one for bot
   expect(await readTransaction(other.rpc, S, "confirmed")).toEqual(landed);
   expect(await other.finality([S])).toEqual(final);
   expect(other.asked).toEqual(["finalized"]);
+});
+
+it("gives a confirmed transaction to whoever asks for one, also while the final one is on its way", async () => {
+  const there = { meta: { err: null } };
+  let says!: (final: null) => void;
+  const notFinal = new Promise<null>(resolve => { says = resolve; });
+  const { rpc, asked } = network({ transaction: async commitment => commitment === "finalized" ? notFinal : there });
+  const both = Promise.all([readTransaction(rpc, S, "finalized"), readTransaction(rpc, S, "confirmed")]);
+  says(null);
+  expect(await both).toEqual([null, there]);
+  expect(await readTransaction(rpc, S, "confirmed")).toEqual(there);
+  expect(asked).toEqual(["finalized", "confirmed"]);
+});
+
+it("answers for every payment it is asked about, also when a new one takes the place of an old one", async () => {
+  const name = (i: number) => String(i).padStart(88, "x");
+  const rpc = {
+    getTransaction: (signature: string) => ({ send: async () => ({ slot: 1, blockTime: null, meta: { err: null }, transaction: { signatures: [signature] } }) }),
+    getSignatureStatuses: (signatures: string[]) => ({ send: async () => ({ value: signatures.map(() => ({ confirmationStatus: "finalized", err: null, slot: 1 })) }) }),
+  };
+  const finality = finalityReader(rpc as never), rows = async (...of: number[]) => (await finality(of.map(name))).map(row => [row?.signature, row?.state]);
+  for (let from = 0; from < 1_000; from += 100) await finality(Array.from({ length: 100 }, (_, i) => name(from + i)));
+  // One that the network has to be asked about, then one that somebody read before.
+  expect(await rows(0, 1_000)).toEqual([0, 1_000].map(i => [name(i), "finalized"]));
+  await readTransaction(rpc as never, name(1_001), "finalized");
+  expect(await rows(1, 1_001)).toEqual([1, 1_001].map(i => [name(i), "finalized"]));
 });
 
 it("keeps no read that failed, and none that found nothing", async () => {

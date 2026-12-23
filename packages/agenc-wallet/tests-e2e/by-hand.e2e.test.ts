@@ -4,8 +4,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { loadState } from "@tetsuo-ai/agenc-worker";
-import { getTaskDecoder, getTaskEncoder } from "@tetsuo-ai/marketplace-sdk";
+import { hexToBytes, loadState } from "@tetsuo-ai/agenc-worker";
+import { findAgentPda, getTaskDecoder, getTaskEncoder } from "@tetsuo-ai/marketplace-sdk";
 import type { Address } from "@solana/kit";
 import { afterEach, expect, it } from "vitest";
 import type { Chain, RawAccount } from "../src/chain.js";
@@ -312,6 +312,44 @@ it("says that it is behind while it still reads how a delivered job went on, and
   expect(await ask()).toEqual(["paid", undefined]);
 }, 60_000);
 
+it("says that it is behind when the worker read the job a moment too early, and looks again for the next question", async () => {
+  let old = 0, down = false;
+  const seen = new Map<Address, RawAccount | null>(), reach = () => { if (down) throw new Error("fetch failed"); };
+  const { id, bot, jobId } = await start({ pollIntervalMs: 3_600_000, chain: chain => ({ ...chain,
+    // The worker reads its jobs in one request. `old` times more it gets the answer it got before.
+    readRawAccounts: async (keys: readonly Address[]) => {
+      reach();
+      if (old > 0 && keys.every(key => seen.has(key))) { old--; return keys.map(key => seen.get(key)!); }
+      const rows = await chain.readRawAccounts(keys);
+      keys.forEach((key, i) => seen.set(key, rows[i]!));
+      return rows;
+    },
+    readAccount: async key => { reach(); return chain.readAccount(key); },
+    // The wallet looks at the one job behind the worker, and by then the network answers again.
+    readRawAccount: async key => { down = false; return chain.readRawAccount(key); } }) });
+  const { clock, sandbox } = world!;
+  const job = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await take(id, job.task);
+  await handIn(id, job.task, (await bot.call("work.write", { agentId: id, task: job.task, text: "Harbor" })).hash);
+  const ask = async () => { const { job: row } = await bot.call("jobs.get", { jobId: jobId(job.task) }); return [row.status, row.behind]; };
+  expect(await ask()).toEqual(["delivered", undefined]);
+  await job.approve();
+  clock.now += 10_000;
+  old = 100;
+  expect(await ask()).toEqual(["delivered", true]);
+  // In the same second. The worker's first look is too early once more, and its second one is not.
+  old = 1;
+  expect(await ask()).toEqual(["paid", undefined]);
+
+  // The same when nobody answered the worker's first look.
+  const other = await sandbox.postOpenJob({ title: "Name a boat", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await take(id, other.task);
+  await handIn(id, other.task, (await bot.call("work.write", { agentId: id, task: other.task, text: "Gull" })).hash);
+  await other.approve();
+  down = true;
+  expect((await bot.call("jobs.get", { jobId: jobId(other.task) })).job).toMatchObject({ status: "paid" });
+}, 60_000);
+
 it("does not call a job delivered that was paid while its wallet was closed, without saying that it is behind", async () => {
   const { id, bot, jobId } = await start({ pollIntervalMs: 3_600_000 }), { sandbox } = world!;
   const job = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
@@ -322,11 +360,16 @@ it("does not call a job delivered that was paid while its wallet was closed, wit
   server = undefined;
   await world!.wallet.close();
   await job.approve();
-  const wallet = world!.wallet = await world!.reopen();
-  // The very first question, while the worker only starts.
-  const { status, behind } = await wallet.getJob(jobId(job.task), false, id);
-  expect([status, behind], "the first answer").not.toEqual(["delivered", undefined]);
-  await eventually(async () => (await wallet.getJob(jobId(job.task), false, id)).status === "paid");
+  let go!: () => void;
+  const started = new Promise<void>(resolve => { go = resolve; });
+  // The worker reads its registration before anything else, and the network takes its time for that.
+  const [registration] = await findAgentPda({ agentId: hexToBytes(journal(id).agentIdHex!) });
+  const wallet = world!.wallet = await world!.reopen({ chain: { ...sandbox.chain, readAccount: async key => { if (key === registration) await started; return sandbox.chain.readAccount(key); } } });
+  const ask = async () => { const { status, behind } = await wallet.getJob(jobId(job.task), false, id); return [status, behind]; };
+  expect(await ask()).toEqual(["delivered", true]);
+  go();
+  // The next question waits for what the worker reads now, and asks for nothing itself.
+  expect(await ask()).toEqual(["paid", undefined]);
 }, 60_000);
 
 it("asks whether the bot is there when a job is taken, not when jobs are looked at", async () => {

@@ -466,8 +466,6 @@ const REGISTRATION_CACHE_MS = 10 * 60_000;
 const CLOCK_OFFSET_MS = 10 * 60_000;
 /** A fresh overview keeps a registration read less than this long ago (focus flicker was 4 reads each time). */
 const FRESH_REGISTRATION_MIN_MS = 30_000;
-/** Behind the owner's lock only a page about the end of the work shows it, and a step of its own reads it anew. */
-const REGISTRATION_IN_CHAT_MS = 60 * 60_000;
 /**
  * Behind the owner's lock the first message starts everything, and it waits for its answer. For this long after a start the
  * passes nobody asked for leave the history of the money and the look at older records for later. A step that needs the
@@ -781,8 +779,6 @@ const PAYMENT_LOOK_MS = 10_000;
 const DELIVERED_WAIT_MS = 4_000;
 /** So long a job that went on is waited for by the look itself, behind the answer. */
 const SETTLED_WAIT_MS = 60_000;
-/** What was read so short a time ago is what somebody who asks in a chat wants to know, too. */
-const AT_HAND_MS = 3_000;
 
 export interface WalletConfig {
   parentExecutions?: PaidExecutions;
@@ -1709,8 +1705,6 @@ export class AgencWallet {
   /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
   #readBalances(mode: BalanceRead): Promise<BalanceSnapshot> {
     const force = mode !== "cached";
-    if (mode === "panel" && this.#inChat && this.#balances?.usdc && !this.#balances.offline && this.#now() - this.#balances.at >= 0 && this.#now() - this.#balances.at < AT_HAND_MS)
-      return Promise.resolve(this.#balances);
     if (!force && this.#balances !== null &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
       return Promise.resolve(this.#balances);
@@ -2196,8 +2190,7 @@ export class AgencWallet {
   /** The agent's record on the marketplace, or null when it never registered (or cannot be read). */
   async #registrationFacts(agent: AgentRecord): Promise<RegistrationFacts | null> {
     const kept = this.#registrations.get(agent.id);
-    const keepMs = this.#inChat ? REGISTRATION_IN_CHAT_MS : REGISTRATION_CACHE_MS;
-    if (kept !== undefined && (this.#polls.held() || (this.#now() - kept.at >= 0 && this.#now() - kept.at < keepMs))) return kept.facts;
+    if (kept !== undefined && (this.#polls.held() || (this.#now() - kept.at >= 0 && this.#now() - kept.at < REGISTRATION_CACHE_MS))) return kept.facts;
     if (this.#polls.held()) return null;
     const found = await this.#earn.registration(agent.id).catch(() => undefined);
     // A read that failed is not kept. An agent that is not on the marketplace is kept as such until a pass starts,
@@ -2439,7 +2432,7 @@ export class AgencWallet {
     }
 
     const fresh = options.fresh === true;
-    if (fresh && !this.#inChat) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
+    if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     const [balances, rate] = await Promise.all([readFor("display", () => this.#readBalances(fresh ? "panel" : "cached")), this.#rateBeside()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
@@ -5948,8 +5941,6 @@ export class AgencWallet {
    * open card read the job again (0.1.34: 651 requests in ten minutes).
    */
   #lookAt(job: JobRecord, provider: Address | null): JobTracking {
-    const pass = this.#passAtHand;
-    if (this.#inChat && pass?.jobs.has(job.id) && this.#now() - pass.at >= 0 && this.#now() - pass.at < AT_HAND_MS) return pass.tracking;
     let clock = this.#estimatedClock();
     const onClock = clock ? undefined : (seconds: number) => {
       clock = this.#lastChainClock = { seconds, readAt: this.#now() };
@@ -8134,8 +8125,10 @@ export class AgencWallet {
     const at = this.#now(), round = job.workClaim?.round ?? 0, hash = job.deliveryPointer?.hash;
     let look = this.#deliveredLooks.get(job.id);
     if (!look || look.round !== round || look.hash !== hash || Math.abs(at - look.at) >= PAYMENT_LOOK_MS) {
-      look = { at, round, ...(hash && { hash }), known: this.#readDelivered(job.agentId, job.task as Address).catch(() => false) };
-      this.#deliveredLooks.set(job.id, look);
+      const known = this.#readDelivered(job.agentId, job.task as Address).catch(() => false);
+      this.#deliveredLooks.set(job.id, look = { at, round, ...(hash && { hash }), known });
+      // One that could not say it is no answer for whoever asks next.
+      void known.then(told => { if (!told && this.#deliveredLooks.get(job.id)?.known === known) this.#deliveredLooks.delete(job.id); });
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<false>(resolve => { timer = setTimeout(resolve, DELIVERED_WAIT_MS, false); });
@@ -8144,14 +8137,17 @@ export class AgencWallet {
 
   async #readDelivered(agentId: string, task: Address): Promise<boolean> {
     const waits = () => !this.#closed && this.#earn.jobs(agentId).some(entry => entry.task === task && entry.state === "delivered");
-    const read = await this.#deliveredNow(agentId, task).catch(() => false);
+    // False: nobody is there yet that could look. A read that failed was a look.
+    const look = () => this.#deliveredNow(agentId, task).catch(() => true);
+    await look();
     // One that was paid or sent back is not turned down. Only a job that still waits is looked at once more.
     if (!waits()) return true;
     const stands = await this.#lock("frozen-work", () => this.#scanFrozenWork(task));
-    // The worker's books say how a job went on. When it only starts now it looks at every delivered one first, so that is waited for.
-    for (const end = Date.now() + SETTLED_WAIT_MS; !read && stands === "went on" && waits() && Date.now() < end;)
-      await new Promise(resolve => setTimeout(resolve, 100));
-    return stands === "waits" || !waits() || (read && stands !== null);
+    if (stands !== "went on") return stands === "waits";
+    // The worker's books say how it went on, and it looks once more for that: this can have happened right behind its last look.
+    // One that only starts now is waited for. It looks at every delivered job first.
+    for (const end = Date.now() + SETTLED_WAIT_MS; !await look() && waits() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 100));
+    return !waits();
   }
 
   /**
@@ -11647,7 +11643,7 @@ export class AgencWallet {
 
   #onEarnNotice(agentId: string, notice: EarnNotice): void {
     // The worker registers before it starts to watch, and says so: what an overview kept about its record ends.
-    // One that is there stays right for a chat. Only "none yet" is over with that.
+    // In a chat one that is there stays: a start changes nothing on it. Only "none yet" is over with that.
     if (notice.type === "state") { if (!this.#inChat || !this.#registrations.get(agentId)?.facts) this.#registrations.delete(agentId); this.#balanceReadDue = true; }
     if (notice.type === "attempt-ended") {
       // A chosen step that did not go through: its next quote says so, and the job is read again (0.1.23).
@@ -11737,7 +11733,8 @@ export class AgencWallet {
           });
         }
       });
-      this.#dropBalances();
+      // What is shown of a registration is its deposit and what stands in its way, and pay without a dispute changes neither.
+      this.#dropBalances({ keepRegistrations: this.#inChat && notice.type === "paid" && this.#registrations.get(agentId)?.facts?.disputes === 0 });
       this.#emit({ type: "activity" });
       // Hosts tell the person about a job that was paid, or that failed.
       this.#emit({ type: "job", jobId });
@@ -13286,8 +13283,6 @@ export class AgencWallet {
     return last === null || last.readAt > now ? now : last.seconds * 1000 + (now - last.readAt);
   }
 
-  /** The jobs of the last pass as it read them. A look that comes right behind it needs no read of its own. */
-  #passAtHand: { at: number; jobs: ReadonlySet<string>; tracking: JobTracking } | null = null;
   #tickOnly = false;
   /**
    * A full pass asked during a pass follows it at once. `periodic` is false when anyone asked it explicitly.
@@ -13449,7 +13444,6 @@ export class AgencWallet {
       if (estimate) return estimate;
       return clock ??= pollRead(() => this.#readTrackingClock());
     } };
-    if (this.#inChat) void read.then(() => { this.#passAtHand = { at: this.#now(), jobs: new Set([...tracked].map(job => job.id)), tracking }; }, () => {});
     await Promise.all([...reviews, ...open.map(async job => {
       if (!tracked.has(job)) return this.#advance(job.id, false, false, undefined, true);
       // The RPC can stall. Take the lock only after it answers and only if
