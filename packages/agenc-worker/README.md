@@ -351,7 +351,9 @@ Notes:
   runs, because one such answer decides nothing. `up`/`once`
   take an exclusive active lock, so the same state directory cannot be driven
   by two worker processes concurrently. Linux locks include boot ID and process
-  start time to survive PID reuse. On platforms where that identity is not
+  start time to survive PID reuse, and locks on a Mac the start of the process.
+  So a lock that a power loss left behind is taken over at the next start, also
+  when another program has its number by then. Where that identity is not
   available, legacy/live PID ownership is treated conservatively and the lock
   is not guessed stale. The default namespace is a non-secret hash of the
   canonical RPC URL and wallet path, preventing two wallets or clusters from

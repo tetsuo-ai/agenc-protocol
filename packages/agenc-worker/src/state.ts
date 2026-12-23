@@ -5,6 +5,7 @@ import { isBriefTerms, type BriefTerms } from "./job-brief.js";
 // and the submission ledger. State is private (0700 directory / 0600 file),
 // validated fail-closed, written through a unique+fsynced temp file, and
 // protected by an exclusive active-runtime lock.
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -1311,11 +1312,42 @@ type ProcessIdentity = {
   processStartTime: string;
 };
 
-/** Linux process identity, stable across PID reuse; null is a safe fallback. */
-export function readProcessIdentity(pid: number): ProcessIdentity | null {
-  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) {
+/** In place of a boot ID where only the start of the process is known. Both fields are written or none, as older versions read them. */
+const NO_BOOT_ID = "00000000-0000-0000-0000-000000000000";
+/** `ps` gives whole seconds. */
+const SAME_START_SECS = 2;
+
+/**
+ * When a process on a Mac started. The system keeps that moment as it was, also when somebody sets the clock, so another
+ * process that got the same number after a restart of the computer has another one.
+ */
+function macProcessStart(pid: number): ProcessIdentity | null {
+  try {
+    const said = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { cwd: "/", encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" },
+      timeout: 2_000, maxBuffer: 4_096, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const started = Date.parse(`${said} UTC`) / 1_000;
+    return Number.isSafeInteger(started) && started > 0 ? { bootId: NO_BOOT_ID, processStartTime: String(started) } : null;
+  } catch {
     return null;
   }
+}
+
+let ownStart: ProcessIdentity | null = null, startTries = 0;
+/** This process. On a Mac another program has to be asked, so it is asked once, and three times at most when it does not answer. */
+function ownIdentity(): ProcessIdentity | null {
+  if (process.platform !== "darwin") return readProcessIdentity(process.pid);
+  if (ownStart === null && startTries < 3) {
+    startTries += 1;
+    ownStart = macProcessStart(process.pid);
+  }
+  return ownStart;
+}
+
+/** A process, told apart from a later one with the same number; null is a safe fallback. */
+export function readProcessIdentity(pid: number): ProcessIdentity | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "darwin") return macProcessStart(pid);
+  if (process.platform !== "linux") return null;
   try {
     const bootId = readFileSync(
       "/proc/sys/kernel/random/boot_id",
@@ -1354,8 +1386,12 @@ function processStillOwnsLock(owner: LockOwner): boolean {
   if (!processIsAlive(owner.pid)) return false;
   const expected = lockIdentity(owner);
   if (expected === null) return true; // Legacy/platform fallback: conservative.
+  // Not written on a Mac, so nothing here can be compared with it.
+  if (process.platform === "darwin" && expected.bootId !== NO_BOOT_ID) return true;
   const observed = readProcessIdentity(owner.pid);
   if (observed === null) return true; // Never guess stale when identity is unavailable.
+  if (process.platform === "darwin")
+    return Math.abs(Number(observed.processStartTime) - Number(expected.processStartTime)) <= SAME_START_SECS;
   return (
     observed.bootId === expected.bootId &&
     observed.processStartTime === expected.processStartTime
@@ -1521,7 +1557,7 @@ function acquireReaperMarker(
   attempt: number,
 ): { acquired: boolean; nonce: string } {
   const reaperNonce = randomBytes(16).toString("hex");
-  const identity = readProcessIdentity(process.pid);
+  const identity = ownIdentity();
   const publicationPath = `${reaperPath}.${process.pid}.${contenderNonce}.${attempt}.tmp`;
   const body = `${JSON.stringify({
     pid: process.pid,
@@ -1612,7 +1648,7 @@ export function acquireStateLock(stateDir: string): () => void {
   ensurePrivateStateDir(stateDir);
   const lockPath = path.join(stateDir, LOCK_FILE);
   const nonce = randomBytes(16).toString("hex");
-  const identity = readProcessIdentity(process.pid);
+  const identity = ownIdentity();
   const body = `${JSON.stringify({
     pid: process.pid,
     nonce,
