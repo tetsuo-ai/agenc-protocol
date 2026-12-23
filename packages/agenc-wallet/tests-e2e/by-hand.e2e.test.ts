@@ -275,6 +275,60 @@ it("hears what the buyer did when the bot asks about the job, and believes no re
   expect(await ask()).toEqual(["in_review", undefined]);
 }, 60_000);
 
+it("looks at a delivery that was sent again at once, however short ago it looked at the one before", async () => {
+  const { id, bot, jobId } = await start({ pollIntervalMs: 3_600_000 }), { clock, sandbox } = world!;
+  const job = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await take(id, job.task);
+  const handInText = async (text: string) => handIn(id, job.task, (await bot.call("work.write", { agentId: id, task: job.task, text })).hash);
+  const ask = async () => { const { job: row } = await bot.call("jobs.get", { jobId: jobId(job.task) }); return [row.status, row.round]; };
+  await handInText("Harbor");
+  await job.requestChanges();
+  expect(await ask()).toEqual(["working", 1]);
+  await handInText("Quiet Harbor");
+  await job.approve();
+  // Two seconds after the look that found the wish for changes.
+  clock.now += 2_000;
+  expect((await ask())[0]).toBe("paid");
+}, 60_000);
+
+it("says that it is behind while it still reads how a delivered job went on, and only then", async () => {
+  let known!: () => void, slow = false;
+  const reading = new Promise<void>(resolve => { known = resolve; });
+  // The buyer's answer is on the chain, and the network takes long to say in which transaction.
+  const { id, bot, jobId } = await start({ pollIntervalMs: 3_600_000, chain: chain => ({ ...chain, findSettlementSignature: async (task, worker) => { if (slow) await reading; return chain.findSettlementSignature!(task, worker); } }) });
+  const { clock, sandbox } = world!;
+  const job = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await take(id, job.task);
+  await handIn(id, job.task, (await bot.call("work.write", { agentId: id, task: job.task, text: "Harbor" })).hash);
+  const ask = async () => { const { job: row } = await bot.call("jobs.get", { jobId: jobId(job.task) }); return [row.status, row.behind]; };
+  // Still with its buyer, and the network says so.
+  expect(await ask()).toEqual(["delivered", undefined]);
+  await job.approve();
+  slow = true;
+  clock.now += 10_000;
+  expect(await ask()).toEqual(["delivered", true]);
+  known();
+  await eventually(async () => (await ask())[0] === "paid");
+  expect(await ask()).toEqual(["paid", undefined]);
+}, 60_000);
+
+it("does not call a job delivered that was paid while its wallet was closed, without saying that it is behind", async () => {
+  const { id, bot, jobId } = await start({ pollIntervalMs: 3_600_000 }), { sandbox } = world!;
+  const job = await sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await take(id, job.task);
+  await handIn(id, job.task, (await bot.call("work.write", { agentId: id, task: job.task, text: "Harbor" })).hash);
+  bot.close();
+  await server!.close();
+  server = undefined;
+  await world!.wallet.close();
+  await job.approve();
+  const wallet = world!.wallet = await world!.reopen();
+  // The very first question, while the worker only starts.
+  const { status, behind } = await wallet.getJob(jobId(job.task), false, id);
+  expect([status, behind], "the first answer").not.toEqual(["delivered", undefined]);
+  await eventually(async () => (await wallet.getJob(jobId(job.task), false, id)).status === "paid");
+}, 60_000);
+
 it("asks whether the bot is there when a job is taken, not when jobs are looked at", async () => {
   const { wallet, id, bot, there } = await start({ asks: true });
   const { task } = await world!.sandbox.postOpenJob({ title: "Name a cafe", instructions: "One name.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
