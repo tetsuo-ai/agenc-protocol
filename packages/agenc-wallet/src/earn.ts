@@ -737,10 +737,11 @@ export class EarnHost {
 
   /**
    * Whether the marketplace counts more jobs in this worker's hands than its journal knows. Then the folder came back older
-   * than those jobs, and a recovery run takes them over.
+   * than those jobs, and a recovery run takes them over. `seen` gets the record that was read for it.
    */
-  async holdsForgottenJobs(agentId: string): Promise<boolean> {
-    const active = (await this.registration(agentId))?.account.activeTasks ?? 0;
+  async holdsForgottenJobs(agentId: string, seen: (account: AgentRegistration) => void): Promise<boolean> {
+    const account = (await this.registration(agentId))?.account, active = account?.activeTasks ?? 0;
+    if (account) seen(account);
     const { openClaim, submissions, failedJobs } = loadState(this.stateDir(agentId));
     return active > (openClaim ? 1 : 0) + submissions.filter(row => !row.settled).length + failedJobs.filter(job => !job.claimReleased).length;
   }

@@ -1525,7 +1525,9 @@ export class AgencWallet {
     if (!this.#earn.hasUnfinishedJob(agent.id)) {
       // Its folder can have come back older than a job it holds. Without an answer soon the next pass asks again.
       if (this.#jobsCompared.has(agent.id) || this.#polls.held()) return;
-      const more = await reviewRead(this.#earn.holdsForgottenJobs(agent.id));
+      // The window shows the same record, so it is not read for that once more.
+      const more = await reviewRead(this.#earn.holdsForgottenJobs(agent.id, account =>
+        this.#registrations.set(agent.id, { at: this.#now(), facts: registrationFacts(account) })));
       if (more !== null) this.#jobsCompared.add(agent.id);
       if (!more) return;
     }
