@@ -6382,9 +6382,10 @@ export class AgencWallet {
           }
           return;
         } catch (error) {
-          // The provider's own wallet may have settled it first; the next
-          // look shows the job completed or cancelled either way.
+          // The provider's own wallet may have settled it first. One look
+          // right away says so. `settleAttemptAt` keeps it from trying again.
           this.#log(`job ${job.id} settle after review: ${describeError(error)}`);
+          return this.#stepTrack(this.#jobRecord(job.id));
         }
       }
     }

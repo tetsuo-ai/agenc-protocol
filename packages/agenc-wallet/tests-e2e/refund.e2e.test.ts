@@ -20,7 +20,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Chain, RawAccount } from "../src/chain.js";
-import { providerRecordAddress, readListing } from "../src/market.js";
+import { providerRecordAddress, readListing, sendFrozenExpiry } from "../src/market.js";
 import { confirmDecision, confirmPayout, REVIEW_ALLOWANCE, CENT, CHECK_FEE, MARKER_SPACE, startWorld, type World } from "./harness.js";
 
 let world: World | null = null;
@@ -323,6 +323,41 @@ describe("refunds", () => {
     const settled = await wallet.getJob(job.id, true);
     expect(settled.status).toBe("refunded");
     expect(settled.statusText).toMatch(/disputed your turn-down and nobody ruled in time, so the price came back/);
+    expect((await wallet.overview()).agents[0]!.spent.lamports).toBe("0");
+  });
+
+  it("says at once that the price is back when somebody else ended the hold a moment earlier", async () => {
+    let faster: (() => Promise<unknown>) | undefined;
+    const through = <T extends object>(inner: T, name: string, around: (own: (...args: never[]) => unknown) => unknown): T =>
+      new Proxy(inner, { get(target, key) {
+        const own = Reflect.get(target, key, target) as unknown;
+        if (typeof own !== "function") return own;
+        return key === name ? around(own.bind(target)) : own.bind(target);
+      } });
+    world = await startWorld({ chain: chain => through(chain, "clientFor", client => (...signer: never[]) =>
+      through(client(...signer) as object, "send", send => async (...sent: never[]) => {
+        const first = faster;
+        faster = undefined;
+        await first?.();
+        return send(...sent);
+      })) });
+    const { wallet, sandbox, listing, clock } = world;
+    const agent = await fundedAgent(world);
+    const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A haiku." });
+    await sandbox.workOnce();
+    await wallet.getJob(job.id, true);
+    await confirmDecision(wallet, job.id, "reject");
+    await wallet.tick();
+    const held = await wallet.getJob(job.id, true);
+    expect((await wallet.overview()).agents[0]!.held.lamports).toBe(job.price.lamports);
+
+    sandbox.advanceClock(73 * 3600);
+    clock.now += 73 * 3600_000;
+    faster = () => sendFrozenExpiry(sandbox.chain, sandbox.market.moderator.signer, held.task as Address, held.provider as Address);
+    for (let look = 0; look < 3 && faster !== undefined; look += 1) await wallet.tick();
+    expect(faster).toBeUndefined();
+    expect((await wallet.overview()).agents[0]!.held.lamports).toBe("0");
+    expect((await wallet.getJob(job.id, true)).status).toBe("refunded");
     expect((await wallet.overview()).agents[0]!.spent.lamports).toBe("0");
   });
 
