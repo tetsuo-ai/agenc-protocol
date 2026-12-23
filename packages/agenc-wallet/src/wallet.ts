@@ -11716,9 +11716,10 @@ export class AgencWallet {
           else agent.earnedLamports = (BigInt(agent.earnedLamports) + notice.earnedLamports).toString();
           agent.earn.jobsDone += 1;
           // A collected credit already has an activity line. The earnings
-          // counters above count only the verified seller share of it.
+          // counters above count only the verified seller share of it. The bond of a
+          // dispute that was won comes back in the same transaction as the pay, and its line does not name the pay.
           if (mint === USDC && notice.signature && draft.activity.some(a =>
-            a.signature === notice.signature && a.agentId === agentId && a.mint === USDC && a.kind === "note")) return;
+            a.signature === notice.signature && a.agentId === agentId && a.mint === USDC && a.kind === "note" && /^(?:Collected a USDC credit|Credit collected)/.test(a.text))) return;
           this.#note(draft, {
             kind: "earned",
             text: name === null ? `${agent.name} was paid for a job.` : `${agent.name} was paid for ${name}.`,
