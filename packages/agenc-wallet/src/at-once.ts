@@ -42,6 +42,12 @@ export async function atOnce(chain: Chain, accounts: readonly Address[]): Promis
   return withOwn(chain, own);
 }
 
+/** The same chain for a job that nobody has made yet. Its accounts have addresses from a random number of a moment ago, so nothing is there. */
+export function beforeItIsMade(chain: Chain, accounts: readonly Address[]): Chain {
+  const none = new Set(accounts);
+  return withOwn(chain, { readRawAccount: async key => none.has(key) ? null : chain.readRawAccount(key) });
+}
+
 const withOwn = (chain: Chain, own: Partial<Chain>): Chain =>
   new Proxy(chain, { get: (target, name) => Object.hasOwn(own, name) ? own[name as keyof Chain] : Reflect.get(target, name) as unknown });
 

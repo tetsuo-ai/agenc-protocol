@@ -1,7 +1,7 @@
 // Cost the same wallet timers and panel reads as Desktop, using only the local program.
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
-import { facade, findAgentPda, findClaimPda, findTaskJobSpecPda, findTaskSubmissionPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
+import { facade, findAgentPda, findClaimPda, findCreateTaskHumanlessAuthorityRateLimitPda, findTaskJobSpecPda, findTaskSubmissionPda, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Chain, RawAccount } from "../src/chain.js";
@@ -473,7 +473,8 @@ it("a daily hold stops optional Home reads, including prices and posting costs",
 it("reuses permanent posting records between overviews while direct quotes still read them", async () => {
   const rpc = meter();
   world = await startWorld({ chain: rpc.chain });
-  const w = world;
+  const w = world, [record] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: w.wallet.mainAddress as Address });
+  rpc.labels.set(record, "record");
   await post(w, "frozen", "frozen", rpc.labels);
   await w.wallet.overview();
   await settle(150);
@@ -482,8 +483,9 @@ it("reuses permanent posting records between overviews while direct quotes still
   await w.wallet.overview();
   await settle(150);
   expect.soft(rpc.counts().methods.getAccountInfo ?? 0).toBe(0);
+  expect.soft(rpc.counts().singles.record ?? 0).toBe(0);
   await w.wallet.quotePost({ request: "Write another report.", reward: { usdCents: 50 } });
-  expect(rpc.counts().methods.getAccountInfo).toBeGreaterThan(0);
+  expect(rpc.counts().singles.record).toBeGreaterThan(0);
 }, 60_000);
 
 it("refunds a frozen job just after its dispute window without a panel refresh, then retires it", async () => {

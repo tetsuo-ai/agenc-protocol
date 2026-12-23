@@ -69,8 +69,8 @@ async function market() {
         : request.method === "isBlockhashValid" ? { context: context(), value: true } : rpc.respond(request);
       return { jsonrpc: "2.0", id: request.id, result } as never;
     } });
-  const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-"));
-  const wallet = await AgencWallet.open({ dataDir, unlockSecret: randomBytes(32), chain, prices: pythPrice(chain), services: { ...sandbox.services,
+  const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-")), clock = { ahead: 0 };
+  const wallet = await AgencWallet.open({ dataDir, unlockSecret: randomBytes(32), chain, prices: pythPrice(chain), now: () => Date.now() + clock.ahead, services: { ...sandbox.services,
     trustedModerators: async () => [moderator.address],
     listServices: async filters => services.filter(service => !filters?.listing || service.listing === filters.listing),
     async publishJobSpec(input) { asked.push({ method: "publish", keys: [] }); return sandbox.services.publishJobSpec(input); },
@@ -105,7 +105,7 @@ async function market() {
     await uploadResult({ uploaderUrl: uploader.url, body, fetchImpl: uploader.fetch! });
     await fixture.submit(chain, task, Uint8Array.from(spec.jobSpecHash), createHash("sha256").update(body).digest());
   });
-  return { ...fixture, wallet, main, agentId, asked, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
+  return { ...fixture, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
 /** Every account the wallet read right before a transaction's blockhash, with nothing else in between. */
@@ -224,3 +224,48 @@ it.each(["money", "rent"])("signs nothing when the %s changed after the checks",
   expect(sent()).toBe(0);
   expect(await balance(main)).toBe(what === "money" ? 1_000_000n : 10_000_000n);
 }, 90_000);
+
+it("the prices of a list share one look at the network, and take one more after the first post", async () => {
+  const { wallet, asked, clock } = await market();
+  const row = (i: number) => ({ request: `Request number ${i}.`, reward: i % 2 ? parseUsdc("1")! : { usdCents: 50 }, reviewWindowSecs: 86_400 });
+  /** As the app asks for them: one after the other, each with a key of its own. */
+  const prices = async (from: number, pass: string) => {
+    asked.length = 0;
+    const quotes = [];
+    for (let i = from; i < 12; i++) quotes.push((await wallet.quotePost({ ...row(i), idempotencyKey: `${pass}-${i}` })).approval!);
+    // It was 5 for each price, and 3 in USDC.
+    expect(asked.length, asked.map(entry => entry.method).join(" ")).toBeLessThanOrEqual(4);
+    return quotes;
+  };
+  const first = await prices(0, "before"), record = BigInt(first[0]!.firstRecordRent!.lamports);
+  expect(record).toBeGreaterThan(0n);
+  // The same key gives the same price, without a look.
+  asked.length = 0;
+  expect((await wallet.quotePost({ ...row(3), idempotencyKey: "before-3" })).approval!.id).toBe(first[3]!.id);
+  expect(asked).toEqual([]);
+  // Ten seconds later a price goes by a new look.
+  clock.ahead = 10_000;
+  await wallet.quotePost(row(0));
+  expect(asked.length).toBeGreaterThan(0);
+  expect((await wallet.decideApproval(first[0]!.id, true)).status).toBe("waiting");
+  // The first request made the person's record on the marketplace. The others cost exactly that much less.
+  const second = await prices(1, "after");
+  for (const [i, quote] of second.entries()) {
+    expect(quote.firstRecordRent).toBeUndefined();
+    expect(BigInt(quote.total!.lamports)).toBe(BigInt(first[i + 1]!.total!.lamports) - record);
+    expect(quote.price).toEqual(first[i + 1]!.price);
+  }
+  for (const quote of second.slice(0, 2)) expect((await wallet.decideApproval(quote.id, true)).status).toBe("waiting");
+});
+
+it("a price never misses money that came in since the last one", async () => {
+  const { wallet, main, sandbox, setBalance } = await market();
+  const price = (request: string, reward: Parameters<typeof wallet.quotePost>[0]["reward"]) => wallet.quotePost({ request, reward, reviewWindowSecs: 86_400 });
+  await price("A small one.", { usdCents: 50 });
+  // 100 dollars at 100 dollars for a SOL, and 5 SOL are there.
+  sandbox.fund(main, 200_000_000_000n);
+  expect((await price("A dear one.", { usdCents: 100_000 })).approval).not.toBeNull();
+  await setBalance(main, 50_000_000n);
+  expect((await price("One in USDC.", parseUsdc("40")!)).approval).not.toBeNull();
+  await expect(price("Too dear.", parseUsdc("60")!)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+});

@@ -97,7 +97,7 @@ import { childHireActions } from "./child-hire-store.js";
 import { workerMint, workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, workEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
-import { atOnce, freeTurn, gathering, inPassing, RENT } from "./at-once.js";
+import { atOnce, beforeItIsMade, freeTurn, gathering, inPassing, RENT } from "./at-once.js";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
@@ -304,6 +304,8 @@ const AGENT_SHORT = "The agent's balance is too low for this.";
 type Spendable = { sol: bigint; usdc: bigint };
 /** What the checks of an order go by: one look at the chain, and the price of SOL in the same moment. */
 type OrderLook = { chain: Chain; rate: number | null };
+/** What the price of a request goes by, with the accounts that were read. */
+type PriceLook = OrderLook & { accounts: readonly Address[] };
 /** What is missing for an order, to the last unit. Zero or less: enough is there. */
 const lacking = (job: JobRecord, deposits: bigint, has: Spendable): Spendable => ({
   sol: (job.mint ? 0n : BigInt(job.priceLamports)) + deposits - has.sol, usdc: job.mint ? BigInt(job.priceLamports) - has.usdc : 0n });
@@ -788,6 +790,8 @@ function registrationFacts(account: AgentRegistration): RegistrationFacts {
   };
 }
 
+/** The prices of a list are asked for right after each other. For so long they share one look, unless this wallet's money moves. */
+const PRICE_LOOK_MS = 10_000;
 /** How often a payment or refund without a known transaction is looked for again. Two such looks cost little, one a second would not. */
 const PAYMENT_LOOK_MS = 10_000;
 /** A look at one delivered job waits behind the worker's other steps, but the bot that asked waits no longer than this. */
@@ -1173,6 +1177,7 @@ export class AgencWallet {
   readonly #log: (line: string) => void;
   #balances: BalanceSnapshot | null = null;
   #balanceRevision = 0;
+  #priceLook: { at: number; revision: number; look: Promise<PriceLook> } | undefined;
   /**
    * Deliveries of this wallet's agents that a buyer turned down, by task:
    * when their review time ends, and when collecting was last tried. Review
@@ -3740,6 +3745,21 @@ export class AgencWallet {
     return { chain, rate };
   }
 
+  /** What a price of a request from the main balance goes by: the balance, the marketplace's settings and the price of SOL. A yes reads it all afresh. */
+  #lookAtPrice(): Promise<PriceLook> {
+    const kept = this.#priceLook, now = this.#now();
+    if (kept && kept.revision === this.#balanceRevision && Math.abs(now - kept.at) < PRICE_LOOK_MS) return kept.look;
+    const look = (async () => {
+      const payer = this.mainAddress as Address, [[protocol], [entry], token, order] = await Promise.all([findProtocolConfigPda(), allowlist(), ata(payer), orderAccounts(payer, undefined, false)]);
+      const accounts = [...order, protocol, entry, USDC, token];
+      const [rate, chain] = await Promise.all([this.#freshRate(true), atOnce(this.#chain, accounts)]);
+      return { rate, chain, accounts };
+    })();
+    this.#priceLook = { at: now, revision: this.#balanceRevision, look };
+    look.catch(() => { if (this.#priceLook?.look === look) this.#priceLook = undefined; });
+    return look;
+  }
+
   /** What the agent's own balance lacks for an order that waits although the limits cover it, or null when nothing is missing. */
   async #missingMoney(job: JobRecord, deposits: bigint): Promise<string | null> {
     if (job.payer !== "agent") return null;
@@ -3772,12 +3792,13 @@ export class AgencWallet {
     return { ...view, missing: { ...(sol > 0n && { sol: money(sol, rate) }), ...(usdc > 0n && { usdc: money(usdc, null, USDC) }) } };
   }
 
-  async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string) {
+  async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string, price?: PriceLook) {
     const [protocol] = await findProtocolConfigPda();
     const funding = async (payer: "main" | "agent") => {
       const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
       const task = record.mint ? await taskAddressFor(address, values.hexToBytes(record.taskIdHex)) : undefined;
-      const look = await atOnce(this.#chain, [protocol, ...await orderAccounts(address, task, !isRequest(record))]);
+      const accounts = [protocol, ...await orderAccounts(address, task, !isRequest(record))];
+      const look = await atOnce(price ? beforeItIsMade(price.chain, accounts.filter(key => !price.accounts.includes(key))) : this.#chain, accounts);
       const rent = service ? await readHireRent(look) : undefined;
       const deposits = await this.#jobDeposits(record, address, look, rent?.minimumBalance, this.ownerGuard !== undefined).catch(error => {
         // The exact USDC shortfall discloses the owner's balance to the requesting agent.
@@ -3978,14 +3999,15 @@ export class AgencWallet {
     reward: PriceInput;
     deadlineDays?: number;
     acceptance?: string[];
-  }): Promise<RequestTerms> {
+  }, look?: () => Promise<PriceLook>): Promise<RequestTerms> {
     // As the marketplace will publish it, before anything is checked or quoted: the card shows what is published.
     const request = typeof params.request === "string" ? normalizeJobSpecText(params.request) : "";
     if (request.length === 0 || request.length > 4_000) {
       throw new WalletError("BAD_REQUEST", "Say what you need, in up to 4,000 characters.");
     }
     const acceptance = publishedAcceptance(params.acceptance);
-    const [clock, rate] = await Promise.all([this.#chain.clusterTime({ fresh: true }), this.#freshRate(true)]);
+    const price = await look?.();
+    const [clock, rate] = price ? [await price.chain.clusterTime(), price.rate] : await Promise.all([this.#chain.clusterTime({ fresh: true }), this.#freshRate(true)]);
     const terms = resolveJobTerms(params, clock, this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS, null);
     if (typeof params.reward !== "object" || params.reward === null) {
       throw new WalletError("BAD_REQUEST", "Say what the request pays.");
@@ -4151,22 +4173,37 @@ export class AgencWallet {
     const key = params.idempotencyKey?.trim() || null;
     const again = await this.#sameCall("", key, "request", fingerprint, () => jobIdentity(params, quoteOnly, "raw"));
     if (again !== null) return again;
-    const terms = await this.#requestTerms(params);
+    const kept = this.#priceLook;
+    try { return await this.#priceRequest(params, quoteOnly, key, fingerprint); }
+    catch (error) {
+      const older = kept !== undefined && this.#priceLook === kept;
+      this.#priceLook = undefined;
+      // Money can have come in since the look of an earlier price.
+      if (older && error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY") return this.#priceRequest(params, quoteOnly, key, fingerprint);
+      throw error;
+    }
+  }
+
+  async #priceRequest(params: Parameters<AgencWallet["postFromBalance"]>[0], quoteOnly: boolean, key: string | null, fingerprint: string) {
+    let look: PriceLook | undefined;
+    const terms = await this.#requestTerms(params, async () => look = await this.#lookAtPrice());
     const admission = await purchaseAdmission(params, this as Parameters<typeof purchaseAdmission>[1], true, undefined);
     terms.acceptance = purchaseCriteria(terms.acceptance, admission);
     terms.acceptance.push(...await this.#agreedOutputLine(params.outputs, admission));
     if (Object.keys(admission).length) terms.terms.admission = admission;
+    // A contest has costs of its own. They are read for it alone.
+    const price = terms.terms.contest ? undefined : look, chain = price?.chain ?? this.#chain;
     // Said at once here; checked again just before anything is sent.
     if (terms.terms.contest && !quoteOnly) throw new WalletError("NOT_ALLOWED", "Review the contest quote before posting.");
     if (terms.mint) {
       const record = await this.#requestRecord("", key, terms, "needs_approval", "main");
       record.inputFingerprint = fingerprint;
-      return this.#queueJob(record, "main", null, terms.rate, true);
+      return this.#queueJob(record, "main", null, terms.rate, true, undefined, price);
     }
-    const deposits = await (terms.terms.contest ? contestPostCosts(this.#chain, this.mainAddress, "") : requestDeposits(this.#chain, this.mainAddress));
+    const deposits = await (terms.terms.contest ? contestPostCosts(chain, this.mainAddress, "") : requestDeposits(chain, this.mainAddress));
     const floor = await this.#floor();
     const need = terms.rewardLamports + deposits.total + floor;
-    const balance = await this.#chain.getBalance(this.mainAddress);
+    const balance = await chain.getBalance(this.mainAddress);
     if (balance < need) {
       const rate = await this.#displayRate();
       throw new WalletError(
@@ -4177,7 +4214,7 @@ export class AgencWallet {
     const record = await this.#requestRecord("", key, terms, "needs_approval", "main");
     record.inputFingerprint = fingerprint;
     if ("usdCents" in params.reward) record.maxPriceCents = params.reward.usdCents;
-    return this.#queueJob(record, "main", null, terms.rate, true);
+    return this.#queueJob(record, "main", null, terms.rate, true, undefined, price);
   }
 
   /**
