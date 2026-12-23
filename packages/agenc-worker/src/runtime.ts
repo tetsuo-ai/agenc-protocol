@@ -4882,9 +4882,11 @@ async function runUpLocked(
       }
     }
   } finally {
-    stopped.abort();
     ctx.onWorkerReady?.(null);
     clearInterval(settleTimer);
+    // The watch also ends by itself, when a read gets no answer in time. Only a stop cuts off a step that is under way.
+    if (!signal?.aborted) await chain;
+    stopped.abort();
     await watch.stop();
     await chain;
   }

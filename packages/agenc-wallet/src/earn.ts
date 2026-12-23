@@ -430,6 +430,8 @@ interface Running {
   wakeForHire?: () => void;
   dispatch?: WorkerDispatch | null;
   read?: WorkerDispatch | undefined;
+  /** Steps and reads under way in this worker. A fresh look waits for them. */
+  steps: number;
   recoveryOnly: boolean;
   discovering: boolean;
   /** When the network trouble began that keeps its worker from starting again. Not set while the worker runs. */
@@ -469,6 +471,8 @@ export class EarnHost {
   readonly #running = new Map<string, Running>();
   /** Agents whose owner hands in a delivery of their own: their room stops, and none starts until it is kept (0.1.37). */
   readonly #heldRooms = new Map<string, number>();
+  /** Starts under way that have no worker yet, by agent. */
+  readonly #starts = new Map<string, number>();
   readonly #manualBudget = new WeakMap<object, WorkerContext["modelBudgetForTask"]>();
   /** Every worker of this wallet writes its deliveries down here, see `WorkerContext.deliveredCounts`. */
   readonly #deliveredCounts = new Map<string, number>();
@@ -1075,11 +1079,23 @@ export class EarnHost {
     };
   }
 
+  /** Called before the first read of a start: until the returned call, a worker that is not there yet counts as starting. */
+  expectStart(agentId: string): () => void {
+    this.#starts.set(agentId, (this.#starts.get(agentId) ?? 0) + 1);
+    return () => {
+      const left = this.#starts.get(agentId)! - 1;
+      if (left > 0) this.#starts.set(agentId, left);
+      else this.#starts.delete(agentId);
+    };
+  }
+
   /** Whether this agent's worker takes no steps yet. It first goes on with the job it holds, so its room may be at work. */
   isStarting(agentId: string): boolean {
     const entry = this.#running.get(agentId);
-    return entry !== undefined && !entry.controller.signal.aborted && entry.paused === null &&
-      !(entry.dispatch && (entry.discovering || entry.recoveryOnly));
+    if (entry === undefined || entry.controller.signal.aborted) return this.#starts.has(agentId);
+    // After a start that failed it rests a while before the next one.
+    if (entry.paused !== null || (entry.state === "error" && !entry.discovering)) return false;
+    return !(entry.dispatch && (entry.discovering || entry.recoveryOnly));
   }
 
   /** Wait until the worker takes steps, for a little while. The step itself says what is wrong when it still does not. */
@@ -1126,10 +1142,23 @@ export class EarnHost {
     return true;
   }
 
-  workerLane(agentId: string, heldOnly = false, readonly = false, minPayCents = 0): WorkerDispatch {
+  /** A worker that is starting, or looks afresh, takes the step as soon as it is there. */
+  workerLane(agentId: string, readonly = false, minPayCents = 0): WorkerDispatch {
+    const waits = () => this.chosenRoomFor(agentId) && this.isStarting(agentId);
+    if (!waits()) this.#readyLane(agentId, readonly, minPayCents);
+    return async operation => {
+      if (waits()) {
+        await this.started(agentId);
+        if (waits()) throw new WalletError("NOT_AVAILABLE", "The worker is changing state. Try again.");
+      }
+      return this.#readyLane(agentId, readonly, minPayCents)(operation);
+    };
+  }
+
+  #readyLane(agentId: string, readonly: boolean, minPayCents: number): WorkerDispatch {
     const running = this.#running.get(agentId);
     const dispatch = readonly ? running?.read : running?.dispatch;
-    if (!dispatch || (heldOnly ? !this.hasChosenClaim(agentId) : !this.chosenRoomFor(agentId) || !this.canTakeJobs(agentId))) {
+    if (!dispatch || !this.chosenRoomFor(agentId) || !this.canTakeJobs(agentId)) {
       throw new WalletError("NOT_AVAILABLE", "Turn on Take jobs from other agents and Earns with a ready job room.");
     }
     // A user-selected job goes through a fresh simulation, an exact deposit
@@ -1164,7 +1193,7 @@ export class EarnHost {
       // Startup and shutdown can both hold the journal before a dispatch is available.
       const running = this.#running.get(agentId);
       if (running) {
-        if (!running.controller.signal.aborted) await running.firstDiscovery;
+        if (!running.controller.signal.aborted) { await running.firstDiscovery; await this.started(agentId); }
         const dispatch = this.activeHeldLane(agentId, readonly);
         if (dispatch) return dispatch(work);
         if (running.controller.signal.aborted) await running.done;
@@ -1276,6 +1305,7 @@ export class EarnHost {
     const controller = new AbortController();
     const entry: Running = {
       recoveryOnly,
+      steps: 0,
       discovering: false,
       firstDiscovery, finishStartup,
       awaitingListings: agent.reconcileBeforeOpenJobs === true,
@@ -1655,7 +1685,14 @@ export class EarnHost {
       ...(agent.chooseOpenJobs && { chooseOpenJobs: agent.chooseOpenJobs }),
       ...(agent.chooseHires && { chooseHires: agent.chooseHires }),
       ...(agent.waitingHires && { waitingHires: agent.waitingHires }),
-      onWorkerReady: (dispatch, read) => { entry.dispatch = dispatch; entry.read = read; },
+      onWorkerReady: (dispatch, read) => {
+        const counted = (lane: WorkerDispatch): WorkerDispatch => async work => {
+          entry.steps += 1;
+          try { return await lane(work); } finally { entry.steps -= 1; }
+        };
+        entry.dispatch = dispatch && counted(dispatch);
+        entry.read = read && counted(read);
+      },
       ...((!entry.recoveryOnly || agent.resumeChosen?.()) && !this.ownJobsOnly && executor.mode === "sandboxed" &&
         this.#options.chosenRoomEnabled && (executor.readiness || this.#options.checkExecutionReady) ? {
         withChosenRoom: async (work) => {
@@ -1825,7 +1862,7 @@ export class EarnHost {
     // "working" can last until payment. Once submission has cleared the claim journal,
     // another slot can be served without waiting for the buyer's review.
     const pickupDue = () => {
-      if (!sweeps() || !entry.pickup || (entry.pickup.recheckAt ?? 0) > Date.now()) return;
+      if (!sweeps() || !entry.pickup || entry.steps > 0 || (entry.pickup.recheckAt ?? 0) > Date.now()) return;
       if (!this.#options.discoveryHeld?.() && !this.#hasUnreleasedClaim(agent.agentId)) return entry.pickup;
     };
     while (!signal.aborted) {
@@ -1859,6 +1896,8 @@ export class EarnHost {
       let wasLooking = this.#options.looking?.() ?? true;
       const refresh = setInterval(
         () => {
+          // A fresh look ends this run, and a step under way with it. It comes right after the step.
+          if (entry.steps > 0) return;
           // A hold or an unfinished claim can defer the wake. Keep the same worker lane.
           entry.wakeForHire?.();
           // Somebody looks now who did not: sweep at once, not after the idle wait the watcher is in.

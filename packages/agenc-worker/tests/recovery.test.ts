@@ -3616,6 +3616,29 @@ describe("upkeep that cannot read the chain", () => {
     await result;
   });
 
+  it("finishes a step that is under way when the watch for jobs ends by itself", async () => {
+    const { ctx } = await workerWithUpkeepDown();
+    // The list of open jobs never answers. After thirty seconds the watch gives up, and this run is over.
+    ctx.watchGpa = { getProgramAccounts: () => new Promise(() => {}) } as unknown as NonNullable<typeof ctx.watchGpa>;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let go!: () => void;
+      const given = new Promise<void>(resolve => { go = resolve; });
+      let step: Promise<string> | undefined;
+      ctx.onWorkerReady = lane => {
+        if (lane) step ??= lane(async (_ctx, _agent, signal) => { await given; signal.throwIfAborted(); return "done"; });
+      };
+      let over = false;
+      const running = runUp(ctx).finally(() => { over = true; });
+      await vi.waitFor(() => expect(step).toBeDefined());
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(over).toBe(false);
+      go();
+      await expect(step).resolves.toBe("done");
+      await running;
+    } finally { vi.useRealTimers(); }
+  });
+
   it("goes on after this computer's clock was set back by a day", async () => {
     const { ctx, events } = await workerWithUpkeepDown();
     ctx.config.pollIntervalMs = 20;

@@ -9754,7 +9754,7 @@ export class AgencWallet {
     }
     if (!this.#agentRecord(agentId).earn.enabled || this.#closed || this.#closing)
       throw new WalletError("NOT_ALLOWED", "Turn on Earns for this agent to choose work.");
-    return this.#earn.workerLane(agentId, false, readonly, agent.earn.minPayCents);
+    return this.#earn.workerLane(agentId, readonly, agent.earn.minPayCents);
   }
 
   /** Only a failed service check that still blocks open jobs belongs on the picker. */
@@ -11576,7 +11576,8 @@ export class AgencWallet {
   }
 
   #startEarning(agent: AgentRecord, pass: "requested" | "background" = "requested"): Promise<void> {
-    return this.#lock(`earn-start:${agent.id}`, () => this.#startEarningLocked(agent, pass));
+    const done = this.#earn.expectStart(agent.id);
+    return this.#lock(`earn-start:${agent.id}`, () => this.#startEarningLocked(agent, pass)).finally(done);
   }
 
   async #startEarningLocked(agent: AgentRecord, pass: "requested" | "background"): Promise<void> {

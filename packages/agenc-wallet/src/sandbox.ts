@@ -651,12 +651,16 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
 
   const decorated = options.transport?.(transport) ?? transport;
   const inFlight = new Set<string>();
+  /** Signed, and stopped by the last check before the chain got them. */
+  const neverSent = new Set<string>();
   const sending = operationTransport(scopedSendTransport({
     ...decorated,
     async sendAndConfirm(tx, beforeSend) {
       const signature = getSignatureFromTransaction(tx);
       inFlight.add(signature);
-      try { beforeSend?.(); return await decorated.sendAndConfirm(tx, beforeSend); }
+      neverSent.delete(signature);
+      const check = beforeSend && (() => { try { beforeSend(); } catch (error) { neverSent.add(signature); throw error; } });
+      try { check?.(); return await decorated.sendAndConfirm(tx, check); }
       finally { inFlight.delete(signature); }
     },
   }));
@@ -688,7 +692,9 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     listingSendOutcome: async ({ signature }) => landedListingSends.has(signature) ? "landed" : "failed",
     // The local chain refuses a saved transaction for good once its blockhash is replaced.
     sendNeverLands: async ({ signature, signedTransaction }) => {
-      if (!signedTransaction || landedListingSends.has(signature) || failedReviewSends.has(signature) || inFlight.has(signature)) return false;
+      if (landedListingSends.has(signature) || failedReviewSends.has(signature) || inFlight.has(signature)) return false;
+      if (neverSent.has(signature)) return true;
+      if (!signedTransaction) return false;
       const saved = getTransactionDecoder().decode(Buffer.from(signedTransaction, "base64"));
       return getSignatureFromTransaction(saved) === signature &&
         getCompiledTransactionMessageDecoder().decode(saved.messageBytes).lifetimeToken !== svm.latestBlockhash();
