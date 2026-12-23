@@ -39,6 +39,7 @@ import {
   findTaskSubmissionPda,
   findTaskValidationConfigPda,
   findWorkerCompletionBondPda,
+  findWorkerStatsPda,
   getAgentRegistrationDecoder,
   getAgentRegistrationDiscriminatorBytes,
   getAgentStatsDiscriminatorBytes,
@@ -89,7 +90,9 @@ import {
   type TaskSubmission,
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
-import { USDC, tokenEntry, requireUsdc, rentReader, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
+import { USDC, allowlist, tokenEntry, tokenFunds, requireUsdc, rentReader, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
+import { atOnce, RENT } from "./at-once.js";
+import { feeQuote } from "./priority-fee.js";
 import type { Chain, RawAccount } from "./chain.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
 import { WalletError } from "./errors.js";
@@ -334,17 +337,6 @@ export async function candidateModerators(
 }
 
 /**
- * The approvers whose records this wallet's gated steps can use: the
- * marketplace's own authority, then the ones its services name.
- */
-export async function acceptedApprovers(
-  chain: Chain,
-  services: MarketServices,
-): Promise<Address[]> {
-  return (await candidateModerators(chain, services)).candidates;
-}
-
-/**
  * Find an attestation for `(listing, specHash)` signed by someone this wallet
  * accepts, mirroring the checks the hire instruction makes. Returns null when
  * there is none.
@@ -405,8 +397,9 @@ export async function findTaskGate(
   chain: Chain,
   services: MarketServices,
   input: { task: Address; creator: Address; jobSpecHash: Uint8Array },
+  moderators?: ListingModerators,
 ): Promise<GateAccounts | null> {
-  const { root, candidates } = await candidateModerators(chain, services);
+  const { root, candidates } = moderators ?? await candidateModerators(chain, services);
   const nowSecs = await chain.clusterTime({ fresh: true });
   for (const moderator of candidates) {
     const isAuthority = moderator === root.authority;
@@ -447,6 +440,39 @@ export async function findTaskGate(
     }
   }
   return null;
+}
+
+/**
+ * Where these approvers keep their approval of a service or a job, and the settings that name the first of them: what the
+ * two gates above read, for a look that takes it with the rest (at-once.ts). An approver missing here is read by the gate.
+ */
+export async function gateAccounts(words: { listing: Address; hash: Uint8Array } | { task: Address; hash: Uint8Array }, approvers: readonly Address[]): Promise<Address[]> {
+  const jobSpecHash = words.hash;
+  const pdas = await Promise.all([findModerationConfigPda(),
+    ...approvers.flatMap((moderator, i) => [
+      "task" in words ? findTaskModerationPda({ task: words.task, jobSpecHash, moderator }) : findListingModerationPda({ listing: words.listing, jobSpecHash, moderator }),
+      // The first one is the marketplace's own approver. The others stand on its list.
+      ...(i > 0 ? [findModerationAttestorPda({ attestor: moderator })] : []),
+    ]),
+    // The gate asks here, too, before it goes on to the second one. The words of a new job are not approved yet.
+    ...("task" in words ? [facade.findLegacyTaskModerationPda({ task: words.task, jobSpecHash })]
+      : approvers.length > 1 ? [facade.findLegacyListingModerationPda({ listing: words.listing, jobSpecHash })] : []),
+  ]);
+  return pdas.map(([key]) => key);
+}
+
+/**
+ * What an order costs its payer is read from these: the payer's balances and records and, in USDC, the entry of the token and
+ * the accounts the order will make. For a look that takes them together (at-once.ts).
+ */
+export async function orderAccounts(payer: Address, tokenTask: Address | undefined, hired: boolean): Promise<Address[]> {
+  const pdas = await Promise.all([findCreateTaskHumanlessAuthorityRateLimitPda({ creator: payer }), findCreatorStatsPda({ authority: payer }),
+    ...(tokenTask ? [allowlist(), findTaskValidationConfigPda({ task: tokenTask }), findTaskJobSpecPda({ task: tokenTask })] : []),
+    ...(tokenTask && hired ? [findHireRecordPda({ task: tokenTask })] : [])]);
+  const keys = [RENT, payer, ...pdas.map(([key]) => key)];
+  if (!tokenTask) return keys;
+  const { book, escrow, vault } = await tokenFunds(tokenTask);
+  return [...keys, tokenTask, USDC, await ata(payer), book, escrow, vault];
 }
 
 /**
@@ -650,24 +676,33 @@ function gateArgs(gate: GateAccounts): { moderator: Address; moderatorIsAttestor
     : { moderator: gate.moderator };
 }
 
-/** Only the allocations in this instruction leave the payer now. Later work keeps its separate reserve. */
+/**
+ * Only the allocations in this instruction leave the payer now. Later work keeps its separate reserve. What they cost is read
+ * before the fee is asked for and again right before the signature, each time in one look at `accounts`. A step that has just
+ * read them for its own checks gives that look as `seen`.
+ */
 async function tokenSend(
-  chain: Chain, signer: KeyPairSigner, instructions: Instruction[], rent: () => Promise<bigint[]>,
+  chain: Chain, signer: KeyPairSigner, instructions: Instruction[],
+  costs: { accounts: readonly Address[]; rent(look: Chain): Promise<bigint[]>; seen?: Chain | undefined },
   options?: Pick<SendOptions, "assertAuthorized" | "maxRetries" | "onSigned">,
 ) {
-  const quoted = await rent();
+  const look = () => atOnce(chain, [RENT, signer.address, ...costs.accounts]);
+  const first = costs.seen ?? await look(), quoted = await costs.rent(first);
   const total = quoted.reduce((sum, amount) => sum + amount, 0n);
-  const checkBalance = async (fee: bigint) => {
-    if (await chain.getBalance(signer.address) < total + fee)
+  const checkBalance = async (now: Chain, fee: bigint) => {
+    if (await now.getBalance(signer.address) < total + fee)
       throw new WalletError("NOT_ENOUGH_MONEY", "Add SOL for account rent and network fees.");
   };
-  await checkBalance(chain.quoteFee ? BASE_FEE_LAMPORTS : chain.transferFeeLamports);
-  const fee = await chain.quoteFee?.(signer.address, instructions) ?? chain.transferFeeLamports;
-  const current = await rent();
-  if (fee <= 0n || current.length !== quoted.length || current.some((value, i) => value !== quoted[i]))
-    throw new WalletError("PRICE_CHANGED", "The account rent or fee changed. Review a new quote.");
-  await checkBalance(fee);
-  return chain.clientFor(signer, { expectedFee: fee }).send(instructions, options);
+  await checkBalance(first, chain.quoteFee ? BASE_FEE_LAMPORTS : chain.transferFeeLamports);
+  // The quoted fee is the fee that is paid: its price and size are asked for once and hold for this transaction.
+  return feeQuote.run({ prices: new Map(), workSizes: new Map(), checked: new Set(), ...feeQuote.getStore() }, async () => {
+    const fee = await chain.quoteFee?.(signer.address, instructions) ?? chain.transferFeeLamports;
+    const now = await look(), current = await costs.rent(now);
+    if (fee <= 0n || current.length !== quoted.length || current.some((value, i) => value !== quoted[i]))
+      throw new WalletError("PRICE_CHANGED", "The account rent or fee changed. Review a new quote.");
+    await checkBalance(now, fee);
+    return chain.clientFor(signer, { expectedFee: fee }).send(instructions, options);
+  });
 }
 
 async function tokenCreationRent(chain: Chain, owner: Address, task: Address, amount: bigint, hired: boolean) {
@@ -683,6 +718,12 @@ async function tokenRecordRents(chain: Chain, creator: Address, workerAgent: Add
   const records = await facade.missingRecordCost(rentReader(chain), n => chain.getMinimumBalanceForRentExemption(n),
     { creator, workerAgent, verifyRecords: true });
   return [records.creatorRecord!.lamports, records.workerRecord!.lamports];
+}
+
+/** The records of both sides of a job, as a settlement pays for them. */
+async function recordRents(creator: Address, workerAgent: Address) {
+  const pdas = await Promise.all([findCreatorStatsPda({ authority: creator }), findWorkerStatsPda({ worker: workerAgent })]);
+  return { accounts: pdas.map(([key]) => key), rent: (look: Chain) => tokenRecordRents(look, creator, workerAgent) };
 }
 
 export interface HireIntent {
@@ -706,6 +747,8 @@ export async function sendHire(
   protocolFeeBps: number,
   rentTerms: string,
   options?: Pick<SendOptions, "onSigned" | "assertAuthorized">,
+  /** The look the checks of this hire were made in, a moment ago. */
+  seen?: Chain,
 ): Promise<string> {
   const guards = await hireCostAssertions(protocolFeeBps, rentTerms);
   const ix = await facade.hireFromListingHumanless({
@@ -724,8 +767,8 @@ export async function sendHire(
   const hire = intent.mint ? await ingress(ix,buyer.address,await taskAddressFor(buyer.address,intent.taskId)) : ix;
   if (intent.mint) {
     const task = await taskAddressFor(buyer.address, intent.taskId);
-    return (await tokenSend(chain, buyer, [...guards, hire],
-      () => tokenCreationRent(chain, buyer.address, task, intent.priceLamports, true), options)).signature;
+    return (await tokenSend(chain, buyer, [...guards, hire], { accounts: await orderAccounts(buyer.address, task, true), seen,
+      rent: look => tokenCreationRent(look, buyer.address, task, intent.priceLamports, true) }, options)).signature;
   }
   return (await chain.clientFor(buyer).send([...guards, hire], options)).signature;
 }
@@ -794,6 +837,8 @@ export async function sendRequest(
   creator: KeyPairSigner,
   intent: RequestIntent,
   options?: Pick<SendOptions, "onSigned" | "assertAuthorized">,
+  /** The look the checks of this request were made in, a moment ago. */
+  seen?: Chain,
 ): Promise<string> {
   const client = chain.clientFor(creator);
   const ix = await facade.createTaskHumanless({
@@ -809,8 +854,8 @@ export async function sendRequest(
   const create = intent.mint ? await ingress(ix, creator.address, await taskAddressFor(creator.address, intent.taskId), 7) : ix;
   if (intent.mint) {
     const task = await taskAddressFor(creator.address, intent.taskId);
-    return (await tokenSend(chain, creator, [create],
-      () => tokenCreationRent(chain, creator.address, task, intent.rewardLamports, false), options)).signature;
+    return (await tokenSend(chain, creator, [create], { accounts: await orderAccounts(creator.address, task, false), seen,
+      rent: look => tokenCreationRent(look, creator.address, task, intent.rewardLamports, false) }, options)).signature;
   }
   const result = await client.send([create], options);
   return result.signature;
@@ -913,6 +958,8 @@ export async function sendActivation(
   gate: GateAccounts,
   /** Approved Rent bytes (hex) of a hire. The job spec's deposit is checked against them, also at landing. */
   approvedRentTerms?: string,
+  /** The look that found the approval, a moment ago. */
+  seen = chain,
 ): Promise<string> {
   const client = chain.clientFor(buyer);
   const spec = {
@@ -924,7 +971,7 @@ export async function sendActivation(
     ...(gate.record !== undefined ? { taskModeration: gate.record } : {}),
   };
   if (approvedRentTerms === undefined) return (await client.setTaskJobSpec(spec)).signature;
-  const current = await laterRentWithinApproval(chain, approvedRentTerms, [TASK_JOB_SPEC_SPACE]);
+  const current = await laterRentWithinApproval(seen, approvedRentTerms, [TASK_JOB_SPEC_SPACE]);
   if (current === null) throw new LaterRentRose();
   const guard = lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(current, "hex"));
   return (await client.send([guard, await facade.setTaskJobSpec(spec)])).signature;
@@ -1515,7 +1562,7 @@ export async function sendFrozenExpiry(
       ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
     });
   const result = tokens
-    ? await tokenSend(chain, sender, [prefix(ix,tokens.frozen,19)], () => tokenRecordRents(chain, account.creator, providerAgent))
+    ? await tokenSend(chain, sender, [prefix(ix,tokens.frozen,19)], await recordRents(account.creator, providerAgent))
     : await client.send([ix]);
   return { signature: result.signature, paidProvider: turnDown.expiryDue === "pays_provider" };
 }
@@ -1653,14 +1700,16 @@ export async function sendDisputeTurnDown(
       evidenceUri: evidence?.uri ?? "",
     });
   const result = mint ? await tokenSend(chain, provider,
-    [...cost.guards, prefix(ix,await workerMetas("dispute",task,provider.address))], async () => {
-      const current = await tokenLedger(chain,task,account.creator);
-      const rent = await disputeDeposit(chain,task,true);
-      if (current.bond !== turnDown.bondLamports || rent !== bondRent)
-        throw new WalletError("PRICE_CHANGED", "Review the updated USDC bond and SOL rent.");
-      requireUsdc(readToken(await chain.readRawAccount(await ata(provider.address)),provider.address), current.bond, "bond");
-      return [rent];
-    }, {maxRetries:0}) : await client.send([...cost.guards, ix], { maxRetries: 0 });
+    [...cost.guards, prefix(ix,await workerMetas("dispute",task,provider.address))], {
+      accounts: [(await ledger(task))[0], await facade.findRejectionDisputeBondPda(task), await ata(provider.address)],
+      async rent(look) {
+        const current = await tokenLedger(look,task,account.creator);
+        const rent = await disputeDeposit(look,task,true);
+        if (current.bond !== turnDown.bondLamports || rent !== bondRent)
+          throw new WalletError("PRICE_CHANGED", "Review the updated USDC bond and SOL rent.");
+        requireUsdc(readToken(await look.readRawAccount(await ata(provider.address)),provider.address), current.bond, "bond");
+        return [rent];
+      } }, {maxRetries:0}) : await client.send([...cost.guards, ix], { maxRetries: 0 });
   return { signature: result.signature, bondLamports: turnDown.bondLamports, depositLamports: bondRent };
 }
 
@@ -1713,7 +1762,7 @@ export async function sendFrozenRuling(
       ...(payees.referrer !== null ? { referrer: payees.referrer } : {}),
     });
   const result = tokens
-    ? await tokenSend(chain, reviewer, [prefix(ix,tokens.frozen,19)], () => tokenRecordRents(chain, account.creator, providerAgent))
+    ? await tokenSend(chain, reviewer, [prefix(ix,tokens.frozen,19)], await recordRents(account.creator, providerAgent))
     : await client.send([ix]);
   return result.signature;
 }
@@ -1734,18 +1783,20 @@ export async function sendCancel(
   providerAgent: Address | null,
   approvedRent?: string,
 ): Promise<string> {
-  await chain.assertSigningRevision?.();
-  const { instruction, token } = await cancelInstruction(chain, buyer, task, providerAgent);
+  const [[record], [protocol]] = await Promise.all([findCreatorStatsPda({ authority: buyer.address }), findProtocolConfigPda()]);
+  const seen = await atOnce(chain, [RENT, buyer.address, record, protocol, task, ...(providerAgent === null ? [] : [providerAgent])]);
+  await seen.assertSigningRevision?.();
+  const { instruction, token } = await cancelInstruction(seen, buyer, task, providerAgent);
   // Both currencies pay record rent in SOL. Recheck rent and balance after
   // quoting the fee, and bind that fee to the signed transaction.
   let most: bigint | undefined;
-  const result = await tokenSend(chain, buyer, [instruction], async () => {
-    const rent = await creatorRecordCost(chain, buyer.address, undefined, token);
+  const result = await tokenSend(chain, buyer, [instruction], { seen, accounts: [record], async rent(look) {
+    const rent = await creatorRecordCost(look, buyer.address, undefined, token);
     if (approvedRent !== undefined && rent > BigInt(approvedRent))
       throw new WalletError("PRICE_CHANGED", "Refund costs changed. Review the new cost before cancelling.");
     // Another cancel of this wallet can have made the record meanwhile. This one only costs less then.
     return [most = most !== undefined && rent < most ? most : rent];
-  });
+  } });
   return result.signature;
 }
 
@@ -2056,15 +2107,15 @@ export async function sendCreateListing(
     });
     const instructions = [nativeSupport ? ix : await ingress(ix, provider.address)];
     const [listing] = await facade.findListingPda({ providerAgent: offer.providerAgent, listingId: offer.listingId });
-    const listingRent = () => rentReader(chain)(listing).then(row =>
-      facade.initializationRent(row, LISTING_ACCOUNT_SPACE, size => chain.getMinimumBalanceForRentExemption(size)));
-    return (await tokenSend(chain, provider, instructions, async () => {
-      const fresh = await tokenEntry(chain, provider.address, offer.priceLamports, true);
+    const listingRent = (look: Chain) => rentReader(look)(listing).then(row =>
+      facade.initializationRent(row, LISTING_ACCOUNT_SPACE, size => look.getMinimumBalanceForRentExemption(size)));
+    return (await tokenSend(chain, provider, instructions, { accounts: [listing, USDC, (await allowlist())[0], await ata(provider.address)], async rent(look) {
+      const fresh = await tokenEntry(look, provider.address, offer.priceLamports, true);
       if (fresh.rent !== entry.rent || fresh.missing !== entry.missing ||
           (offer.approvedAtaRent !== undefined && entry.rent > offer.approvedAtaRent))
         throw new WalletError("PRICE_CHANGED", "The service account rent changed. Review a new quote.");
-      return [await listingRent(), fresh.rent];
-    }, options)).signature;
+      return [await listingRent(look), fresh.rent];
+    } }, options)).signature;
   }
   const result = await chain.clientFor(provider).createServiceListing(input,options);
   return result.signature;

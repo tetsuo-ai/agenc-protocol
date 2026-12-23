@@ -23,6 +23,7 @@ import { MAX_LIMITS_MS, WORK_KINDS, type BotLimits, type LimitsEnd, type LimitsI
 import { WalletError } from "./errors.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { decimal } from "./price-ceiling.js";
+import { passesOn } from "./transport-scope.js";
 import { workerMint } from "./worker-jobs.js";
 
 /** A claim made under the limits. */
@@ -747,10 +748,10 @@ export function watchedChain(chain: Chain, signed: (payer: Address, transaction:
     signed(getCompiledTransactionMessageDecoder().decode(transaction.messageBytes).staticAccounts[0]!, transaction);
     return chain.sendSigned(transaction);
   };
-  const clusterTime: Chain["clusterTime"] = async options => {
+  const clusterTime: Chain["clusterTime"] = passesOn(async options => {
     const seconds = await chain.clusterTime(options);
     clock?.(seconds);
     return seconds;
-  };
+  }, chain.clusterTime);
   return Object.create(chain, { clientFor: { value: clientFor }, sendSigned: { value: sendSigned }, clusterTime: { value: clusterTime } }) as Chain;
 }

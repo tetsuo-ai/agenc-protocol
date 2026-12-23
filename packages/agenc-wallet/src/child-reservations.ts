@@ -78,17 +78,20 @@ export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () 
   };
 }
 
+/** `spendable`: what of the lamports in an account is free, for a balance that was read with other accounts. */
+export type SpendingChain = Chain & { spendable(payer: Address, lamports: bigint): bigint };
+
 export function spendingChain(
   chain: Chain,
   store: StateStore,
   ownJob: () => string | undefined,
   lock: <T>(payer: Address, run: () => Promise<T>) => Promise<T>,
-): Chain {
-  const balance = async (payer: Address) => {
-    const raw = await chain.getBalance(payer);
+): SpendingChain {
+  const spendable = (payer: Address, lamports: bigint) => {
     const held = reservedForPayer(store, payer, ownJob());
-    return raw > held ? raw - held : 0n;
+    return lamports > held ? lamports - held : 0n;
   };
+  const balance = async (payer: Address) => spendable(payer, await chain.getBalance(payer));
   const clientFor: Chain["clientFor"] = (signer, options) => {
     const client = chain.clientFor(signer, options);
     return new Proxy({} as typeof client, {
@@ -114,7 +117,8 @@ export function spendingChain(
   // Preserve inherited adapters and dynamic receipt readers on injected chains.
   return Object.create(chain, {
     getBalance: { value: balance },
+    spendable: { value: spendable },
     clientFor: { value: clientFor },
     sendSigned: { value: sendSigned },
-  }) as Chain;
+  }) as SpendingChain;
 }

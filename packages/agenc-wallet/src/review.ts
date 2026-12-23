@@ -1,3 +1,4 @@
+import { RENT } from "./at-once.js";
 import { createHash } from "node:crypto";
 import { getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type KeyPairSigner } from "@solana/kit";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, getDisputeRejectionDiscriminatorBytes, getDisputeRejectionInstructionDataDecoder,
@@ -142,7 +143,7 @@ export function resubmissionDeadline(taskDeadline: bigint, claimExpiry: bigint):
 export async function reviewAccounts(task: Address, provider: Address, buyer: Address): Promise<Address[]> {
   const [claim] = await findClaimPda({ task, bidder: provider });
   const pdas = await Promise.all([findTaskSubmissionPda({ claim }), findTaskValidationConfigPda({ task }), findCreatorStatsPda({ authority: buyer }), findWorkerStatsPda({ worker: provider }), ledger(task)]);
-  return [task, claim, ...pdas.map(([key]) => key), await facade.findRejectionDisputeBondPda(task), buyer];
+  return [RENT, task, claim, ...pdas.map(([key]) => key), await facade.findRejectionDisputeBondPda(task), buyer];
 }
 
 export async function quoteReview(chain: Chain, jobId: string, task: Address, provider: Address, buying: boolean, rate: number | null, funding?: { treasury?: string; payer: string; dailyLimitCents: number | null }) {

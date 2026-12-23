@@ -248,7 +248,7 @@ export async function previewBudget(
   if (packet && (typeof value.unitsConsumed !== "bigint" || value.unitsConsumed <= 0n ||
       value.unitsConsumed * BigInt(100 + COMPUTE_MARGIN_PERCENT) > BigInt(budget.computeUnitLimit) * 100n))
     throw new WalletError("NOT_AVAILABLE", "The compute margin changed. Review a new quote.");
-  if (key && balances) {
+  if (key) {
     const used = value.unitsConsumed;
     const sameSize = typeof used === "bigint" && used > 0n && used <= BigInt(MAX_UNITS) && limitFor(used) === budget.computeUnitLimit;
     if (reused && !sameSize)

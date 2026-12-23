@@ -141,6 +141,12 @@ export function usesScopedRequests<T extends object>(adapter: T): T {
   return adapter;
 }
 
+/** A method that only passes a request on waits as long as the one it asks, and its reads go out with their company. */
+export function passesOn<T extends (...args: never[]) => unknown>(method: T, asks: unknown): T {
+  if (typeof asks === "function" && requestAwareMethods.has(asks)) requestAwareMethods.add(method);
+  return method;
+}
+
 export function scopeAdapterRequests<T extends object>(adapter: T, methods: readonly (keyof T)[]): T {
   const requests = new Set<PropertyKey>(methods);
   return new Proxy({} as T, {

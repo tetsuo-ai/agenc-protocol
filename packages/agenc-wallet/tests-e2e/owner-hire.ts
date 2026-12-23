@@ -140,8 +140,8 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     const jobSpec = getTaskJobSpecDecoder().decode((await chain.readAccount(pointer))!);
     expect(await balance(payer)).toBe(8_000_000n);
     expect(rpc.sends).toHaveLength(3);
-    // Buyer has six probes, three sends and three confirmations. The fixture moderator adds one probe.
-    expect(rpc.reserveUnits - beforeHire).toBe(30 + 3);
+    // Buyer has five probes, three sends and three confirmations. The fixture moderator adds one probe.
+    expect(rpc.reserveUnits - beforeHire).toBe(27 + 3);
     expect(state().jobs[job.id]).toMatchObject({
       task, payer: "main", mint: USDC, ownerApproved: true, phase: "active",
       signatures: { hire: rpc.sends[0]!.signature, approval: rpc.sends[1]!.signature, activate: rpc.sends[2]!.signature },

@@ -312,16 +312,13 @@ it("switched off, or over, between the reservation and the signature goes back t
 }, 60_000);
 
 it.each(["before the blockhash", "after the signature"])("a price that jumps %s does not carry an order past a limit", async when => {
-  let dollars = 100, armed = false;
+  let looks = 0, armed = false;
   const sent = { sent: 0 };
-  const { world, wallet, id } = await start({ config: { prices: { solUsd: async () => dollars } },
+  // The first look at the price reserves the order, the next one comes right before it is signed.
+  const { world, wallet, id } = await start({ config: { prices: { solUsd: async () => armed && when === "before the blockhash" && ++looks > 1 ? 101 : 100 } },
     transport: base => ({ ...counts(sent).transport(base), async getLatestBlockhash() {
       if (armed && when === "after the signature") world!.sandbox.advanceClock(3 * 3600);
       return base.getLatestBlockhash();
-    } }),
-    chain: base => ({ ...base, async getBalance(key) {
-      if (armed && when === "before the blockhash") dollars = 101;
-      return base.getBalance(key);
     } }) });
   await wallet.setLimits(id, await limitsFor(world, { until: await chainMs(world) + 3_600_000, buy: { perOrderCents: 20 } }));
   // The jump comes in the last reads, after the order was reserved.

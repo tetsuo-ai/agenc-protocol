@@ -9,7 +9,7 @@ import { getServiceListingDecoder, lighthouse } from "@tetsuo-ai/marketplace-sdk
 import { expect } from "vitest";
 import { APPROVAL_FEE_LAMPORTS, approvalCost } from "../src/approval.js";
 import { transactionAccounts } from "../src/work-simulation.js";
-import type { Chain } from "../src/chain.js";
+import type { Chain, RawAccount } from "../src/chain.js";
 import type { EarnOptions } from "../src/earn.js";
 import { startSandbox, type HouseService, type Sandbox, type StartSandboxOptions } from "../src/sandbox.js";
 import type { MarketServices } from "../src/services.js";
@@ -176,6 +176,14 @@ export const CHECK_FEE = APPROVAL_FEE_LAMPORTS;
 
 /** Size of the marker a tidied job's record is compacted into (revision 9). */
 export const MARKER_SPACE = 56;
+
+/** The same chain, but every account passes `seen` on its way to the wallet, whichever way the wallet asks for it. */
+export function accountsThrough(base: Chain, seen: (key: Address, row: RawAccount | null) => RawAccount | null | Promise<RawAccount | null>): Chain {
+  const read = async (key: Address) => seen(key, await base.readRawAccount(key));
+  return { ...base, readRawAccount: read, readAccount: async key => (await read(key))?.data ?? null,
+    readAccountInfo: async key => { const row = await read(key); return row && { ...row, executable: row.executable === true }; },
+    readRawAccounts: async (keys, slot) => Promise.all((await base.readRawAccounts(keys, slot)).map((row, i) => seen(keys[i]!, row))) };
+}
 
 /** Poll `check` until it returns a value, or fail after `timeoutMs`. */
 export async function eventually<T>(

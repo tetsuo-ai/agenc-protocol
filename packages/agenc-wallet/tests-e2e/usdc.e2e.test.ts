@@ -59,7 +59,7 @@ import { money as walletMoney } from "../src/views.js";
 import { createHostedServices } from "../src/services.js";
 import { reviewRpc } from "./review-rpc.js";
 import { claimTrace } from "./claim-trace.js";
-import { approvedPost, confirmDecision, confirmPayout, eventually, startWorld, type World } from "./harness.js";
+import { accountsThrough, approvedPost, confirmDecision, confirmPayout, eventually, startWorld, type World } from "./harness.js";
 
 const programPath = process.env.AGENC_USDC_PROGRAM;
 const input = { request: "Write a short report on salt water.", reward: parseUsdc("1.000001")! };
@@ -197,10 +197,7 @@ for (const currency of ["SOL", "USDC"] as const) {
     const prefix = Buffer.from(getTaskModerationDiscriminatorBytes());
     world = await startWorld({
       services: base => ({ ...base, async attestTask(args) { payments++; return base.attestTask(args); } }),
-      chain: base => ({ ...base, async readAccountInfo(key) {
-        const row = await base.readAccountInfo(key);
-        return row && Buffer.from(row.data).subarray(0, 8).equals(prefix) ? null : row;
-      } }),
+      chain: base => accountsThrough(base, (_key, row) => row && Buffer.from(row.data).subarray(0, 8).equals(prefix) ? null : row),
     });
     // Speed up the twenty one-second waits for the moderation account.
     const sleep = globalThis.setTimeout;
@@ -250,15 +247,14 @@ for (const currency of ["SOL", "USDC"] as const) {
     let reply: "missing" | "wrong" | "correct" = "missing";
     let pins = 0;
     world = await startWorld({
-      chain: base => ({ ...base, async readAccountInfo(key) {
-        const row = await base.readAccountInfo(key);
+      chain: base => accountsThrough(base, (_key, row) => {
         if (!row || !Buffer.from(row.data).subarray(0, 8).equals(Uint8Array.from(getTaskJobSpecDiscriminatorBytes()))) return row;
         if (reply === "missing") return null;
         if (reply === "correct") return row;
         const data = Uint8Array.from(row.data);
         data[72] = data[72]! ^ 1; // First byte of the spec hash.
         return { ...row, data };
-      } }),
+      }),
       transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
         if (containsInstruction(tx.messageBytes, getSetTaskJobSpecDiscriminatorBytes())) pins++;
         return base.sendAndConfirm(tx, guard);
@@ -381,12 +377,9 @@ for (const currency of ["SOL", "USDC"] as const) {
   });
 
   it(`funded ${currency} post requires a new quote when the cancellation record costs more`, async () => {
-    let extraRent = 0n, cancels = 0;
+    let cancels = 0;
     world = await startWorld({
       services: base => ({ ...base, async attestTask() { throw new Error("Offline"); } }),
-      chain: base => ({ ...base, async getMinimumBalanceForRentExemption(size) {
-        return await base.getMinimumBalanceForRentExemption(size) + (size === getCreatorStatsSize() ? extraRent : 0n);
-      } }),
       transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
         if (containsInstruction(tx.messageBytes, getCancelTaskDiscriminatorBytes())) cancels++;
         return base.sendAndConfirm(tx, guard);
@@ -396,7 +389,12 @@ for (const currency of ["SOL", "USDC"] as const) {
     const job = await approvedPost(world.wallet, { request: input.request,
       reward: currency === "USDC" ? parseUsdc("1")! : { usdCents: 30 } });
     expect(job.refundQuote).toContain(currency === "USDC" ? "1.00 USDC" : "0.003 SOL");
-    extraRent = 1000n;
+    const { svm } = world.sandbox.market, rent = svm.getRent(), record = () => world.sandbox.chain.getMinimumBalanceForRentExemption(getCreatorStatsSize());
+    const before = await record();
+    rent.lamportsPerByteYear += 2n;
+    svm.setRent(rent);
+    const extraRent = await record() - before;
+    expect(extraRent).toBeGreaterThan(0n);
     await expect(world.wallet.refundJob(job.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
     expect(cancels).toBe(0);
     const next = await world.wallet.getJob(job.id, true);
@@ -1489,17 +1487,15 @@ it.each(["missing", "frozen", "disabled", "short", "rpc"])(
           return base.sendAndConfirm(tx, guard);
         },
       }),
-      chain: (chain) => ({
-        ...chain,
-        async readRawAccounts(keys, slot) {
-          if (approved && keys.includes(USDC)) {
-            if (problem === "short") return [null];
-            if (problem === "rpc") throw new Error("fixture unavailable");
-            if (problem === "missing") return keys.map(() => null);
-          }
-          return chain.readRawAccounts(keys, slot);
-        },
-      }),
+      chain: (chain) => {
+        const seen = accountsThrough(chain, (key, row) => {
+          if (approved && problem === "rpc" && key === USDC) throw new Error("fixture unavailable");
+          // One answer lacks a row, the other says that nothing is there.
+          if (approved && problem === "short" && key === USDC) return undefined as never;
+          return approved && problem === "missing" ? null : row;
+        });
+        return { ...seen, readRawAccounts: async (keys, slot) => approved && problem === "short" && keys.includes(USDC) ? [null] : seen.readRawAccounts(keys, slot) };
+      },
     });
     const owner = await seed();
     const { approval } = await world.wallet.quotePost(input);
@@ -2158,19 +2154,13 @@ it.skipIf(!programPath)("binds an approved chat post and its refund to main even
 it.each(["SOL", "USDC"])("rechecks main %s under the payer lock after approving a chat post", async asset => {
   let main: Address | undefined;
   let reads = 0;
-  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
-    const rows = await base.readRawAccounts(keys, slot);
-    if (main && keys[0] === main && keys.includes(USDC) && ++reads === 2) {
-      rows[asset === "SOL" ? 0 : 1] = null;
-    }
-    return rows;
-  } }) });
+  world = await startWorld({ chain: base => accountsThrough(base, (key, row) => key === main && ++reads === 2 ? null : row) });
   const owner = await seed();
   const { wallet } = world;
   const buyer = await wallet.createAgent("Buyer");
   const { approval } = await wallet.post({ ...input, agentId: buyer.id });
   const before = await world.balance(owner);
-  main = owner;
+  main = asset === "SOL" ? owner : await ata(owner);
   const refused = await wallet.decideApproval(approval!.id, true);
   expect(reads).toBeGreaterThanOrEqual(2);
   expect(refused.status).toBe("failed");
@@ -4018,11 +4008,7 @@ it.skipIf(!programPath)("rechecks admission after SDK simulation and journals a 
 
 it("does not leave a second approval on a refused panel post after a SOL withdrawal", async () => {
   let short = false;
-  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
-    const rows = await base.readRawAccounts(keys, slot);
-    if (short && keys[0] === world.wallet.mainAddress && keys.includes(USDC)) rows[0] = null;
-    return rows;
-  } }) });
+  world = await startWorld({ chain: base => accountsThrough(base, (key, row) => short && key === world.wallet.mainAddress ? null : row) });
   const owner = await seed();
   const { wallet } = world;
   const { approval } = await wallet.quotePost(input);
@@ -4036,13 +4022,15 @@ it("does not leave a second approval on a refused panel post after a SOL withdra
 });
 
 it("keeps a short main balance private after approval loses the USDC before funding", async () => {
-  let main: Address | undefined;
+  let main: Address | undefined, tokens: Address | undefined;
   let reads = 0;
-  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
-    if (main && keys[0] === main && keys.includes(USDC) && ++reads === 2) await fund(main, 400_013n);
-    return base.readRawAccounts(keys, slot);
-  } }) });
+  world = await startWorld({ chain: base => accountsThrough(base, async (key, row) => {
+    if (!main || key !== tokens || ++reads !== 2) return row;
+    await fund(main, 400_013n);
+    return base.readRawAccount(key);
+  }) });
   const owner = await seed();
+  tokens = await ata(owner);
   const { wallet } = world;
   const buyer = await wallet.createAgent("Buyer");
   const post = { ...input, agentId: buyer.id, idempotencyKey: "chat-short" };
@@ -4093,10 +4081,10 @@ it("does not report an idle pending quote while the decision still runs", async 
   let entered!: () => void, release!: () => void;
   const reading = new Promise<void>(resolve => { entered = resolve; });
   const done = new Promise<void>(resolve => { release = resolve; });
-  world = await startWorld({ chain: base => ({ ...base, async readRawAccounts(keys, slot) {
-    if (block && keys.includes(USDC)) { entered(); await done; }
-    return base.readRawAccounts(keys, slot);
-  } }) });
+  world = await startWorld({ chain: base => accountsThrough(base, async (key, row) => {
+    if (block && key === USDC) { entered(); await done; }
+    return row;
+  }) });
   const main = await seed();
   const { wallet } = world;
   const { approval } = await wallet.quotePost(input);
