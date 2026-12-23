@@ -314,6 +314,20 @@ describe("an order whose time is over", () => {
     f.clock.now += 3_600_000;
     expect(await f.wallet.getJob("job_test", true)).not.toHaveProperty("timeOver");
   });
+
+  it.each(cases.flatMap(([, seen, minutes]) => (["open", "in_progress", "pending_validation"] as const).filter(before => before !== seen.status).map(before => [before, seen.status, seen, minutes] as const)))(
+    "is never said of a state from before: %s, and by now %s", async (before, status, seen, minutes) => {
+      const f = await fixture([job({ chainStatus: before, reviewDeadlineAt: null })]), rows: string[] = [];
+      // Somebody reads the list at every change.
+      const stop = f.wallet.on(() => void f.wallet.listJobs({ role: "buying" }, true).then(([row]) => { if (row?.timeOver) rows.push(row.status); }));
+      mocks.inspect.mockResolvedValue(seen);
+      f.clock.now = NOW + minutes * 60_000;
+      const words = { open: "waiting", in_progress: "working", pending_validation: "delivered" }[status as "open"];
+      for (let i = 0; i < 2; i++) await f.wallet.getJob("job_test", true);
+      stop();
+      expect([...new Set(rows)]).toEqual([words]);
+      expect(await f.wallet.getJob("job_test", true)).toMatchObject({ status: words, timeOver: true });
+    });
 });
 
 describe("delivery recovery", () => {

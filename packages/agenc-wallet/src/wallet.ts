@@ -6181,7 +6181,11 @@ export class AgencWallet {
     const end = seen.status === "open" ? seen.deadline : seen.status === "in_progress" ? seen.deadline && seen.deadline + NO_SHOW_GRACE_SECS
       : seen.status === "pending_validation" ? seen.submission?.reviewDeadlineAt ?? 0 : 0;
     const timeOver = (seen.turnDown?.expiryDue ?? null) !== null || (end > 0 && this.#chainNowMs() >= end * 1000);
-    if (!!job.timeOver !== timeOver) this.#patchJob(job.id, entry => { entry.timeOver = timeOver; });
+    // It is said at once, before the money moves, and only together with the state it is about. Of a delivery and of a
+    // turn-down the list needs more than the state, so there it comes with the rest of this look.
+    const plain = seen.status === "open" || seen.status === "in_progress";
+    if (!!job.timeOver !== timeOver && (!timeOver || plain || job.chainStatus === seen.status))
+      this.#patchJob(job.id, entry => { entry.timeOver = timeOver; if (plain) entry.chainStatus = seen!.status; });
     // Older wallets could save an active job on the activation reply alone.
     // Verify on open without replaying publication or resetting its deadlines.
     if (observed && unclaimed && job.publicationVerified === undefined && job.payer && !this.#cancelPending(job)) {
@@ -6453,7 +6457,7 @@ export class AgencWallet {
     } else this.#reviewEnded.delete(job.id);
     const turnDown = turnDownRecord(seen.turnDown);
     const changed =
-      job.chainStatus !== seen.status ||
+      job.chainStatus !== seen.status || !!job.timeOver !== timeOver ||
       (seen.mint && job.mint !== seen.mint) || (seen.tokenReward !== undefined && Boolean(job.tokenReward) !== seen.tokenReward) ||
       job.deadline !== seen.deadline ||
       job.autoRefundAt !== autoRefundAt ||
@@ -6464,6 +6468,7 @@ export class AgencWallet {
     if (!changed) return;
     this.#patchJob(job.id, (entry) => {
       entry.chainStatus = seen.status;
+      entry.timeOver = timeOver;
       if (seen.tokenReward !== undefined) entry.tokenReward = seen.tokenReward;
       if (seen.mint) entry.mint = seen.mint;
       entry.deadline = seen.deadline;
