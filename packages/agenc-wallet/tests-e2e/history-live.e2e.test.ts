@@ -66,3 +66,22 @@ it("says it is still catching up while a move of money this app made is not in i
   expect(caught.rows.some(r => r.signature === sent.signature)).toBe(true);
   expect(caught.catchingUp).toBe(false);
 });
+
+it("answers from its own notes alone when it is asked to, and reads nothing for it", async () => {
+  let reads = 0;
+  w = await startWorld({ chain: base => ({ ...base, accountChanges: async (...args) => { reads += 1; return base.accountChanges!(...args); } }) });
+  const history = moneyHandlers(w.wallet)["wallet.moneyHistory"];
+  const agent = await w.wallet.createAgent("Helper");
+  const { rows } = await history({}, owner);
+  const q = await w.wallet.quoteTransfer({ kind: "fund", asset: "SOL", agentId: agent.id, amount: { lamports: String(SOL / 10n) } });
+  const { signature } = await w.wallet.confirmTransfer(q.id);
+  reads = 0;
+  // It says itself that something is not in there yet.
+  expect(await history({ kept: true }, owner)).toMatchObject({ rows, catchingUp: true });
+  expect(reads).toBe(0);
+  expect((await history({}, owner)).rows.filter(row => row.signature === signature)).toHaveLength(2);
+  expect(reads).toBeGreaterThan(0);
+  reads = 0;
+  expect((await history({ kept: true, account: agent.address }, owner)).rows.map(row => row.signature)).toContain(signature);
+  expect(reads).toBe(0);
+});

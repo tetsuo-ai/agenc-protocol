@@ -8025,8 +8025,8 @@ export class AgencWallet {
     const shown = records.slice(cursor + 1, cursor + 1 + limit);
     await readFor("display", () => Promise.all(shown.filter((job) => job.role === "working").map((job) => this.#workDelivery(job))));
     // The seller's list shows the buyer's stars as its job view does (rt8-a): kept on the work
-    // record, read from the chain only until no more can come.
-    await Promise.all(shown.filter((job) => job.role === "working" && job.outcome === "paid" && job.task && job.listing &&
+    // record, read from the chain only until no more can come. In a chat nobody sees them in a list.
+    await Promise.all(shown.filter((job) => !this.#inChat && job.role === "working" && job.outcome === "paid" && job.task && job.listing &&
       !this.#store.state.workRecords?.[job.id]?.servedRatingFinal).map(async (job) => {
       const read = await readFor("display", () => servedHireRatingRead(this.#chain, job.task as Address, job.listing as Address)).catch(() => null);
       if (read === null) return;
@@ -13598,7 +13598,7 @@ export class AgencWallet {
    * still missing, say so instead of showing a history that disagrees with Home.
    */
   async readMoneyHistory(input: HistoryQuery = {}) {
-    const caught = input.before ? true : await catchUp(() => this.#noticeDeposits("requested"));
+    const caught = input.before || input.kept === true ? true : await catchUp(() => this.#noticeDeposits("requested"));
     const page = this.moneyHistory(input);
     const accounts = this.#walletIds().map(account => String(account.address));
     return { ...page, catchingUp: !caught || this.#tokenCheckDue || historyBehind(this.#store.state, this.#store.archive, accounts, this.#now()) };

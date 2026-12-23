@@ -83,7 +83,7 @@ export interface AccountChange {
   step?: "registration" | "job claim" | "job delivery" | "job release" | "dispute";
 }
 export interface HistoryCursor { account: string; signature: string }
-export interface HistoryQuery { account?: string; jobId?: string; before?: HistoryCursor; limit?: number }
+export interface HistoryQuery { account?: string; jobId?: string; before?: HistoryCursor; limit?: number; /** Only what is noted here already. Nothing is asked of the network first. */ kept?: true }
 
 export interface HistoryRow extends AccountChange {
   kind: "deposit" | "fee" | "refund" | "rent" | "transfer" | "settlement" | "job funding" | "job check" | "job update" | "rating" | "stake return" | "service setup" | "other"
