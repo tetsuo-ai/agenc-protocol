@@ -836,7 +836,10 @@ export class EarnHost {
     await this.#onItsOwn(agent, runUpkeep);
   }
 
-  /** The same without the upkeep: what became of its deliveries. It reads and sends nothing. True when it was read. */
+  /**
+   * The same without the upkeep: what became of its deliveries. It reads and sends nothing. True when it was read, false when
+   * a worker runs, which looks itself, or nothing was ever done here. A read that failed is thrown: it was a look, too.
+   */
   readDeliveries(agent: EarnAgent): Promise<boolean> {
     return this.#onItsOwn(agent);
   }
@@ -868,6 +871,7 @@ export class EarnHost {
       }
       return true;
     } catch (error) {
+      if (!upkeep) throw error;
       this.#log(`earn ${agent.agentId}: tidying up: ${describeError(error)}`);
       return false;
     } finally {

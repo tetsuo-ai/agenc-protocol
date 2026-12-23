@@ -28,10 +28,10 @@ const READS = ["readAccount", "readRawAccount", "readRawAccounts", "readAccountI
 /**
  * `net.away`: every call is turned away, as by a connection with too many callers. `net.silent`: no call gets an answer.
  * `net.last`: the next send lands, and nothing is heard after it. `net.outcome`: what the network says of every signature.
- * `net.sends`: how many went out.
+ * `net.sends`: how many went out. `net.but`: every read but this one fails, and `net.failed` has their names.
  */
 async function start({ byHand = true }: { byHand?: boolean } = {}) {
-  const net: { away: boolean; silent: boolean; last: boolean; sends: number; outcome?: "pending" | "landed" } = { away: false, silent: false, last: false, sends: 0 }, log: string[] = [];
+  const net: { away: boolean; silent: boolean; last: boolean; sends: number; outcome?: "pending" | "landed"; but?: string | undefined; failed: string[] } = { away: false, silent: false, last: false, sends: 0, failed: [] }, log: string[] = [];
   const turned = (): Promise<never> | null => net.silent ? new Promise(() => {}) : net.away ? Promise.reject(new RpcBusyError(Date.now() + 60_000)) : null;
   const made = await workingWorld({
     earn: { executor: executor(byHand), pollIntervalMs: 100 },
@@ -44,7 +44,11 @@ async function start({ byHand = true }: { byHand?: boolean } = {}) {
     chain: base => {
       const reads = Object.fromEntries(READS.flatMap(name => {
         const read = base[name] as ((...args: unknown[]) => Promise<unknown>) | undefined;
-        return read ? [[name, (...args: unknown[]) => turned() ?? read(...args)]] : [];
+        return read ? [[name, (...args: unknown[]) => {
+          if (net.but === undefined || net.but === name) return turned() ?? read(...args);
+          net.failed.push(name);
+          return Promise.reject(new Error("fetch failed"));
+        }]] : [];
       })) as Partial<Chain>;
       const gpa = base.gpa as unknown as { getProgramAccounts(query: unknown): Promise<unknown> };
       return { ...base, network: "localnet", ...reads,
@@ -154,6 +158,21 @@ describe("a restored wallet that waits for its owner's word", () => {
     expect(net.sends).toBe(before);
     await again.confirmRestoredDevice(restoredAt);
     await worksOn(again, id);
+  }, 90_000);
+
+  it("looks twice at most when the job went on and its look gets no answer", async () => {
+    const { wallet, id, net, keep } = await start(), { task, jobId } = await openJob(world!, wallet, id, "SOL");
+    await take(wallet, id, task);
+    await handIn(wallet, id, task);
+    const back = await keep();
+    expect((await confirmPayout(wallet, jobId)).status).toBe("paid");
+    const { wallet: again } = await back(), mine = () => again.getJob(`earn_${id}_${task}`, true);
+    // The account of the job says that it does not wait any more, and what became of it cannot be read.
+    net.but = "readRawAccount";
+    expect(await mine()).toMatchObject({ status: "delivered", behind: true });
+    expect(net.failed.filter(name => name === "readRawAccounts")).toHaveLength(2);
+    net.but = undefined;
+    expect(await mine()).toMatchObject({ status: "paid" });
   }, 90_000);
 });
 
