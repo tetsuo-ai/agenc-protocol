@@ -4,7 +4,7 @@ import { confirmPayout, REVIEW_ALLOWANCE, setEarnWithApproval, setOfferWithAppro
 // The service is only on the marketplace while someone is there to do it.
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { Address } from "@solana/kit";
+import { generateKeyPairSigner, type Address } from "@solana/kit";
 import { getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentView } from "../src/client/types.js";
@@ -577,7 +577,8 @@ describe("offering a service", () => {
     const worker = await wallet.createAgent("Worker");
     await setEarnWithApproval(wallet, worker.id, true, 10);
     // Everything else leaves the wallet before the service is offered.
-    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: world.listing, amount: "all" })).id);
+    const elsewhere = (await generateKeyPairSigner()).address;
+    await wallet.confirmTransfer((await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: elsewhere, amount: "all" })).id);
     const quote = await wallet.quoteEarn(worker.id, LINE_WRITER);
     await expect(wallet.approveEarnFunding(quote.quoteId)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
     await wallet.setOffer(worker.id, LINE_WRITER);
