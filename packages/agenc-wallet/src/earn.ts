@@ -271,6 +271,8 @@ export interface EarnAgent {
   /** Orders for its own services wait to be picked too, and these are the ones waiting. */
   chooseHires?: () => boolean;
   waitingHires?: (worker: Address) => Promise<readonly { task: Address; listing: Address }[]>;
+  /** Whether it registered before, as far as its own records and transactions say (`WorkerContext.registeredBefore`). */
+  registeredBefore?: () => Promise<boolean>;
   chooseOpenJobs?: () => boolean;
   admitsListing?: (listing: Address, chosen: boolean) => boolean;
   capabilities?: bigint;
@@ -668,13 +670,13 @@ export class EarnHost {
   }
 
   /** Before the first step of a bot that works by hand is quoted: a registration that its wallet has already, and the records do not know, costs nothing again. */
-  async knowRegistration(agentId: string, authority: Address): Promise<void> {
+  async knowRegistration(agentId: string, authority: Address, registeredBefore: () => Promise<boolean>): Promise<void> {
     const dir = this.stateDir(agentId);
     // A loop that runs looks for it itself, and its journal is its own.
     const unknown = () => !this.#running.has(agentId) && loadState(dir).agentIdHex === null;
     if (!this.executorFor(agentId)?.byHand || !unknown()) return;
     // Without an answer nothing is quoted: a second registration would be paid for.
-    const found = await findOwnRegistration(this.#chain.gpa, authority).catch((error: unknown) => {
+    const found = await findOwnRegistration(this.#chain.gpa, authority, registeredBefore).catch((error: unknown) => {
       throw new WalletError("NETWORK", "The marketplace could not be read. Try again in a moment.", { cause: error });
     });
     if (found !== null && unknown()) saveState(dir, { ...loadState(dir), agentIdHex: bytesToHex(found) });
@@ -1697,6 +1699,7 @@ export class EarnHost {
       ...(agent.chooseOpenJobs && { chooseOpenJobs: agent.chooseOpenJobs }),
       ...(agent.chooseHires && { chooseHires: agent.chooseHires }),
       ...(agent.waitingHires && { waitingHires: agent.waitingHires }),
+      ...(agent.registeredBefore && { registeredBefore: agent.registeredBefore }),
       onWorkerReady: (dispatch, read) => {
         const counted = (lane: WorkerDispatch): WorkerDispatch => async work => {
           entry.steps += 1;

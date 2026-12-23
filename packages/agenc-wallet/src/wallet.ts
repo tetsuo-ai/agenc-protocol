@@ -106,7 +106,7 @@ import { unreadableDeliveryWords } from "./client/types.js";
 import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
-import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
+import { SYSTEM_PROGRAM_ADDRESS, historyNotOffered, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
 import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
 import { approvedSend, currentApproval, sendDeadlines } from "./approved-send.js";
 
@@ -381,6 +381,9 @@ const CHOSEN_STEP_PENDING: Record<ChosenStep, string> = {
   release: "The release was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can give the job back again.",
   cleanup: "The cleanup was sent, but the network has not confirmed it yet. Market checks again by itself. If it did not go through, you can close the expired claim again.",
 };
+/** How many rows of its history a wallet reads at once when it asks itself whether it registered before, and how many receipts in one look. */
+const REGISTRATION_ROWS = 100;
+const REGISTRATION_RECEIPTS = 25;
 /** A pending chosen step is looked at again this often at first, while its blockhash runs out (about 150 blocks). */
 const CHOSEN_STEP_CHECK_MS = 15_000;
 const CHOSEN_STEP_QUICK_CHECKS = 8;
@@ -1241,6 +1244,8 @@ export class AgencWallet {
   #currentSolUsd: number | null = null;
   #feeRate: { at: number; bps: number | null } | null = null;
   readonly #polls: PollPolicy;
+  /** By agent, transactions of its wallet that registered nothing (`#registeredBefore`). */
+  readonly #otherSteps = new Map<string, Set<string | undefined>>();
   /** Agents that take no jobs now, and whose journal was compared with the marketplace once since this start. */
   readonly #jobsCompared = new Set<string>();
 
@@ -3655,8 +3660,9 @@ export class AgencWallet {
       }
       return costs;
     }
-    const registrationId = payer !== this.mainAddress && job.agentId !== ""
-      ? this.#earn.contestRegistrationId(job.agentId, job.taskIdHex) : job.taskIdHex;
+    const posts = payer !== this.mainAddress && job.agentId !== "";
+    if (posts) await this.#earn.knowRegistration(job.agentId, payer, () => this.#registeredBefore(job.agentId));
+    const registrationId = posts ? this.#earn.contestRegistrationId(job.agentId, job.taskIdHex) : job.taskIdHex;
     const costs = await contestPostCosts(this.#chain, payer, registrationId);
     if (job.contestRegistration && JSON.stringify(job.contestRegistration) !== JSON.stringify(costs.registration)) {
       throw new WalletError("PRICE_CHANGED", "The creator registration changed. Request a new quote.");
@@ -11387,7 +11393,7 @@ export class AgencWallet {
     }
     const admission = price !== null && quotedTerms ? await this.#serviceAdmission(agentId, price, quotedTerms, quotedSpec,mint) : undefined;
     const chainExpires = await this.#chain.clusterTime() + 300;
-    await this.#earn.knowRegistration(agentId, agent.address as Address);
+    await this.#earn.knowRegistration(agentId, agent.address as Address, () => this.#registeredBefore(agentId));
     const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id);
     if (admission) quote.serviceAdmission = admission;
     quote.confirmAction = true;
@@ -11625,6 +11631,42 @@ export class AgencWallet {
     });
   }
 
+  /**
+   * Whether this agent registered as a worker before, as far as its own records and its own transactions say. Asked when the
+   * marketplace shows no registration of it: that answer can be wrong for minutes, and a second registration would be paid
+   * for. Throws when its transactions cannot be read, or are too many for one look. The next look goes on from there. On a
+   * connection that never shows what an address did, only the records count.
+   */
+  async #registeredBefore(agentId: string): Promise<boolean> {
+    const agent = this.#agentRecord(agentId), address = agent.address as Address;
+    const { jobs, sentRecords = {}, workRecords = {} } = this.#store.state;
+    if (agent.earn.jobsDone > 0 || agentOffers(agent).some(offer => offer.listing) || Object.keys(workRecords).some(id => id.startsWith(`earn_${agentId}_`)) ||
+        Object.values(sentRecords).some(row => row.agentId === agentId && row.kind !== "funding")) return true;
+    if (!this.#chain.recentSignatures || !this.#chain.accountChange) return false;
+    const unread = (cause?: unknown) => new WalletError("NETWORK", "The marketplace could not be read. Try again in a moment.", { cause });
+    const others = this.#otherSteps.get(agentId) ?? new Set(Object.values(jobs).flatMap(job => Object.values(job.signatures)));
+    this.#otherSteps.set(agentId, others);
+    // A transfer of its own to this agent that landed lately is in its history. An answer without it is behind as well.
+    const now = this.#now(), funded = Object.entries(sentRecords).filter(([, row]) => row.agentId === agentId && row.kind === "funding" && now - row.at < DAY_SECS * 1000)
+      .sort(([, a], [, b]) => b.at - a.at)[0]?.[0];
+    let receipts = 0;
+    for (let before: string | undefined;;) {
+      const rows = await this.#chain.recentSignatures(address, REGISTRATION_ROWS, before).catch(error => { if (historyNotOffered(error)) return null; throw unread(error); });
+      if (rows === null) return false;
+      if (before === undefined && funded && rows.length < REGISTRATION_ROWS && !rows.some(row => row.signature === funded)) throw unread();
+      for (const { signature } of rows) {
+        if (others.has(signature) || Object.hasOwn(sentRecords, signature)) continue;
+        if ((receipts += 1) > REGISTRATION_RECEIPTS) throw unread();
+        const change = await this.#chain.accountChange(address, signature).catch(error => { throw unread(error); });
+        if (change === null) throw unread();
+        if (change.step === "registration") return true;
+        others.add(signature);
+      }
+      if (rows.length < REGISTRATION_ROWS) return false;
+      before = rows.at(-1)!.signature;
+    }
+  }
+
   /** Starts under way that nobody asked for. */
   readonly #ownStarts = new Map<string, Promise<void>>();
 
@@ -11686,6 +11728,7 @@ export class AgencWallet {
         chooseOpenJobs: () => this.#picksOpenJobs(this.#agentRecord(agent.id)),
         chooseHires: () => this.#picksEverything(this.#agentRecord(agent.id)),
         waitingHires: async worker => agentOffers(this.#agentRecord(agent.id)).some(offer => offer.listed) ? waitingHires(this.#chain, worker) : [],
+        registeredBefore: () => this.#registeredBefore(agent.id),
         capabilities: this.#enabledServiceMask(current),
         currentCapabilities: async () => {
           const local = this.#enabledServiceMask(this.#agentRecord(agent.id));
@@ -12490,7 +12533,7 @@ export class AgencWallet {
     // Until then the old computer may still do their orders.
     if (this.#store.state.businessRecovery?.requiresConsent) return false;
     const agent = this.#agentRecord(agentId);
-    await this.#earn.knowRegistration(agentId, agent.address as Address);
+    await this.#earn.knowRegistration(agentId, agent.address as Address, () => this.#registeredBefore(agentId));
     const provider = await this.#earn.marketplaceAgent(agentId);
     if (provider === null) return true;
     const onOffer = (await listingsOf(this.#chain, provider)).filter(({ listing }) => Number(listing.state) === LISTING_STATE_ACTIVE);

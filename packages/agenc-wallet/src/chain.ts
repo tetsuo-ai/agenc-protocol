@@ -14,6 +14,9 @@ import {
   address,
   createSolanaRpcFromTransport,
   getCompiledTransactionMessageDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction, getTransactionDecoder,
+  isSolanaError,
+  SOLANA_ERROR__JSON_RPC__METHOD_NOT_FOUND,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE,
   type Address,
   type Blockhash,
   type Instruction,
@@ -276,6 +279,16 @@ export function isNetworkTrouble(error: unknown): boolean {
       return true;
     }
     current = current.cause;
+  }
+  return false;
+}
+
+/** The connection does not offer what an address did at all, as some nodes do not. Every other fault can pass. */
+export function historyNotOffered(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current instanceof Error && depth < 6; depth += 1, current = current.cause) {
+    if (isSolanaError(current, SOLANA_ERROR__JSON_RPC__METHOD_NOT_FOUND) ||
+        isSolanaError(current, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE)) return true;
+    if ([400, 401, 403, 404, 405, 501].includes(refusedStatus(current)?.status ?? 0)) return true;
   }
   return false;
 }

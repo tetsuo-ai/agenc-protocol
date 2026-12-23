@@ -72,7 +72,7 @@ import {
 import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
-import { findOwnRegistration } from "./own-registration.js";
+import { findOwnRegistration, RegistrationNotShown } from "./own-registration.js";
 import { isMarketplaceRecord, rewardAfterShares, SHARE_TO_RECORD, sharePayees, type PayShares } from "./pay-shares.js";
 import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
 import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } from "./config.js";
@@ -256,6 +256,11 @@ export type WorkerContext = {
   checkChosenRoom?: (signal?: AbortSignal) => Promise<void>;
   /** The owner's bot does the work: a job is held for the result it hands in, and no program is started for it. */
   byHand?: boolean;
+  /**
+   * Whether this wallet registered a worker before, as far as its own records and transactions say. With it, a worker whose
+   * journal has no registration looks for one on the marketplace, and an answer that shows none is not enough to pay for one.
+   */
+  registeredBefore?: () => Promise<boolean>;
   /** With `byHand`: whether the marketplace said since the start which jobs this worker holds. No new one is taken before that. */
   claimsKnown?: () => boolean;
   /** Signing + sending (the hot wallet is this client's signer/fee payer). */
@@ -809,8 +814,11 @@ export function buildPrompt(
 export async function ensureRegistered(
   ctx: WorkerContext,
 ): Promise<WorkerAgent> {
-  // By hand the journal can be older than the registration. A new one is made only when the marketplace knows of none.
-  const own = ctx.byHand && loadState(ctx.stateDir).agentIdHex === null ? await findOwnRegistration(ctx.gpa, ctx.signer.address) : null;
+  let asked: Promise<boolean> | undefined;
+  const registeredBefore = () => asked ??= ctx.registeredBefore?.() ?? Promise.resolve(false);
+  // The journal can be older than the registration. A new one is made only when the marketplace and the wallet know of none.
+  const own = (ctx.byHand || ctx.registeredBefore) && loadState(ctx.stateDir).agentIdHex === null
+    ? await findOwnRegistration(ctx.gpa, ctx.signer.address, registeredBefore) : null;
   const state = loadState(ctx.stateDir);
   let agentId: Uint8Array;
   if (state.agentIdHex !== null) {
@@ -848,6 +856,7 @@ export async function ensureRegistered(
     ctx.log({ event: "agent.would-register", agentPda, dryRun: true });
     return { agentId, agentPda, registered: false, justRegistered: false };
   }
+  if (await registeredBefore()) throw new RegistrationNotShown();
 
   // The stake is NOT optional: register_agent enforces
   // `stake_amount >= ProtocolConfig.minAgentStake` (InsufficientStake), so the
