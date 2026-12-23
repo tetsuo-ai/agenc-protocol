@@ -559,7 +559,7 @@ const OFFER_CHECKS_PER_DAY = 12;
 const OFFER_CHECK_LAMPORTS_PER_DAY = 40_000_000n;
 /** The same words are paid for again after APPROVAL_SETTLE_MS, then after twice that, and so on up to this. */
 const OFFER_CHECK_LONGEST_WAIT_MS = 60 * 60_000;
-const OFFER_CHECKS_SPENT = "The wallet paid for this service's safety check several times today. It tries again tomorrow.";
+const OFFER_CHECKS_SPENT = "This service's safety check was paid for several times today. Market tries again tomorrow.";
 /**
  * For this long after a listing is created or its check is first asked, the check's result
  * is also read between housekeeping passes: it usually passes within seconds, and a
@@ -1451,7 +1451,7 @@ export class AgencWallet {
 
   /** Run `work` alone for `key`; later callers queue behind it. */
   #lock<T>(key: string, work: () => Promise<T>): Promise<T> {
-    if (this.#closed && !this.#closing) return Promise.reject(new WalletError("NOT_AVAILABLE", "This wallet is closed."));
+    if (this.#closed && !this.#closing) return Promise.reject(new WalletError("NOT_AVAILABLE", "Market has stopped."));
     this.#observing.delete(key);
     const previous = this.#locks.get(key) ?? Promise.resolve();
     const run = previous.then(work, work);
@@ -1790,7 +1790,7 @@ export class AgencWallet {
       let rows: (RawAccount | null)[] | null = null;
       let amounts: bigint[];
       if (bump === undefined) {
-        if (from) throw new WalletError("NETWORK", "The wallet balances could not be verified.");
+        if (from) throw new WalletError("NETWORK", "Your balances could not be verified.");
         amounts = await this.#chain.getBalances(keys);
       } else {
         rows = await this.#chain.readRawAccounts(keys);
@@ -1832,7 +1832,7 @@ export class AgencWallet {
       this.#log(`balances unavailable: ${describeError(error)}`);
       if (from) {
         if (revision === this.#balanceRevision) this.#offlineBalances(!!busy);
-        throw new WalletError("NETWORK", "The wallet balances could not be verified. Try again.", { cause: error });
+        throw new WalletError("NETWORK", "Your balances could not be verified. Try again.", { cause: error });
       }
       // Don't let a late failure overwrite a newer successful read.
       if (revision !== this.#balanceRevision && this.#balances?.at) {
@@ -2787,7 +2787,7 @@ export class AgencWallet {
         const rate = await this.#displayRate();
         throw new WalletError(
           "BAD_REQUEST",
-          `The smallest amount an agent's wallet can hold is ${formatMoney(money(floor, rate))}.`,
+          `An agent's own money cannot be less than ${formatMoney(money(floor, rate))}.`,
         );
       }
       const id = funding?.decision?.quoteId ?? (funding ? newId("refill") : operationId());
@@ -3049,8 +3049,8 @@ export class AgencWallet {
     // The spending balance already excludes SOL held for other jobs.
     if (!all && payer !== "main" && amount > balance && inHand === 0n) throw reclaimTooMuch(payer, "SOL");
     const recipientMinimum = () => new WalletError("BAD_REQUEST", request.kind === "fund"
-      ? `The smallest amount an agent's wallet can hold is ${formatMoney(money(floor, rate))}.`
-      : "That is too little to open a new wallet at that address. Send a larger amount.");
+      ? `An agent's own money cannot be less than ${formatMoney(money(floor, rate))}.`
+      : "That is too little for the first payment to that address. Send a larger amount.");
     if (!all && amount > 0n && amount + recipientBalance < floor) throw recipientMinimum();
     const fee = this.#chain.quoteFee && amount > 0n && amount + retained + BASE_FEE_LAMPORTS <= balance
       ? await this.#chain.quoteFee(from, [transferInstruction(createNoopSigner(from), to, amount), operationMemo(id)])
@@ -3575,7 +3575,7 @@ export class AgencWallet {
     const alone = !briefReview(params) && !agreement && !jobTerms.admission && !quoteOnly && params.askOwner !== true && withinLimit && covered && terms.operatorFeeBps === 0;
     const autonomous = named && alone;
     if (payingCreator !== undefined && payingCreator !== (agentPays ? agent.address : this.mainAddress))
-      throw new WalletError("PRICE_CHANGED", "The paying wallet changed while quoting. Request a new quote.");
+      throw new WalletError("PRICE_CHANGED", "Who pays for this has changed. Request a new quote.");
     const taskId = values.randomId32();
     await checkHireOperator(terms.operator, terms.operatorFeeBps, agentPays ? agent.address as Address : this.mainAddress, taskId, this.#ownerOf);
 
@@ -4489,7 +4489,7 @@ export class AgencWallet {
       const payingCreator = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address;
       if (job.terms?.inquiry?.agreementHash !== agreed.agreementHash || job.terms.inquiry.payingCreator !== payingCreator ||
           !job.request.endsWith(agreedTermsBlock(agreed, payingCreator)))
-        throw new WalletError("PRICE_CHANGED", "The agreed terms or paying wallet changed. Request a new quote.");
+        throw new WalletError("PRICE_CHANGED", "The agreed terms or who pays has changed. Request a new quote.");
     }
     const admission = job.terms?.admission;
     if (admission) await purchaseAdmission({ ...(admission.privateInputs && { privateCommitment: admission.privateInputs.commitment }),
@@ -6454,7 +6454,7 @@ export class AgencWallet {
       return;
     }
     const retry = async (error?: unknown) => {
-      if (!this.#fileChecksPaused(deadline)) await warn("The wallet will try again. Review the delivery in Market.", null);
+      if (!this.#fileChecksPaused(deadline)) await warn("Market will try again. Review the delivery in Jobs.", null);
       this.#waitForFileCheck(job, error ?? new Error("The required files could not be verified."), !!error, error ? 10_000 : 30_000);
       return "unavailable" as const;
     };
@@ -6505,12 +6505,12 @@ export class AgencWallet {
     if (this.#fileChecksPaused(deadline)) return "unavailable";
     const remaining = () => this.#chain.clusterTime({ fresh: true }).then(now => deadline - now);
     // Review notes are hosted publicly. Keep filenames from private job terms in the wallet.
-    if (privateInputs) return finish("The wallet cannot publish a change request for private files. Review the delivery in Market.");
+    if (privateInputs) return finish("Market cannot publish a change request for private files. Review the delivery in Jobs.");
     // A third delivery takes no change request (MAX_REVISION_ROUNDS), and with no note host none can be sent: say so
     // without a quote. A quote gives the same answer at every pass and check until the review ends, at several reads each
     // (0.1.30 read one such job's task, claim and validation terms every 10 s).
     if (submission.submissionCount >= MAX_REVISION_ROUNDS || !this.#services.postChangeRequest) {
-      await finish(`The wallet cannot ask for changes on this delivery. ${textAsFile ? "Its text may be that file. Read" : "Review"} it in Market.`);
+      await finish(`Market cannot ask for changes on this delivery. ${textAsFile ? "Its text may be that file. Read" : "Review"} it in Jobs.`);
       if (submission.submissionCount >= MAX_REVISION_ROUNDS) return "final";
       return;
     }
@@ -6520,8 +6520,8 @@ export class AgencWallet {
       if (left <= REQUIRED_FILE_LANDING_MARGIN_SECS) return finish(TOO_LATE_TO_ASK);
       const askAt = waiting?.askAt ?? textAsFileAskAt(deadline, this.#reviewWindowSecs(job));
       if (deadline - left < askAt)
-        return finish("The text of the delivery may be that file. Read it in Market, then pay or ask for changes. " +
-          `Without an answer, the wallet asks for changes from ${requiredFileDeadline.format(askAt * 1000)}.`, askAt);
+        return finish("The text of the delivery may be that file. Read it in Jobs, then pay or ask for changes. " +
+          `Without an answer, Market asks for changes from ${requiredFileDeadline.format(askAt * 1000)}.`, askAt);
     }
     const quote = await reviewRead(currentQuote());
     if (!quote) return retry(quoteError ?? new Error("The review quote is unavailable."));
@@ -6529,12 +6529,12 @@ export class AgencWallet {
         quote.reviewEndsAt !== deadline * 1000 || (seen.claimGeneration !== undefined && quote.claimGeneration !== seen.claimGeneration))
       return retry(new Error("The submission changed during the check."));
     if (!quote.actions.includes("change"))
-      return finish("The wallet cannot ask for changes on this delivery. Review it in Market.");
+      return finish("Market cannot ask for changes on this delivery. Review it in Jobs.");
     if (await remaining() <= REQUIRED_FILE_LANDING_MARGIN_SECS) return finish(TOO_LATE_TO_ASK);
     const prior = this.#store.state.reviewIntents?.[job.id];
     if (prior?.automaticChange?.attempted && prior.automaticChange.claimGeneration === quote.claimGeneration &&
         prior.intendedDelivery?.submissionCount === quote.submissionCount && prior.intendedDelivery.deliveryHash === quote.deliveryHash)
-      return finish("The wallet is checking its change request. Review it in Market.");
+      return finish("Market is checking the change request it sent. Review the delivery in Jobs.");
     const names = missing.join(", ");
     const note = missingFileNote(names);
     const notice = names === ANY_FILE ? "Asked for changes. This job asks for a file. The delivery has none."
@@ -6579,13 +6579,13 @@ export class AgencWallet {
       }
       if (error instanceof ReviewFundingShortfall) {
         await warn(this.ownerGuard ? "The wallet asks for changes as soon as the agent's wallet has a little more SOL for the network fee."
-          : "The wallet will retry the change request. Check the balance and daily allowance.", missing);
+          : "Market will retry the change request. Check the balance and the daily allowance.", missing);
         this.#waitForFileCheck(job, error, false, 30_000);
         return "unavailable";
       }
       if (isNetworkTrouble(error) || (error instanceof WalletError && error.code === "NETWORK")) return retry(error);
       this.#log(`job ${job.id} automatic change request: ${describeSendFailure(error)}`);
-      return finish("The wallet could not confirm a change request. Review it in Market.");
+      return finish("Market could not confirm a change request. Review the delivery in Jobs.");
     } finally {
       landing.close();
     }
@@ -6822,7 +6822,7 @@ export class AgencWallet {
     }
     this.#patchJob(job.id, (entry, state) => {
       if (entry.deliveryRead) entry.deliveryRead.decision = { at: this.#now(), outcome: "turned_down", why: final.missing ? note : gate.why };
-      this.#note(state, { kind: "note", text: final.missing ? `${note} The wallet turned down the delivery.` : "This delivery could not be read, so it was turned down by itself before it was paid.", agentId: entry.agentId || null, jobId: job.id });
+      this.#note(state, { kind: "note", text: final.missing ? `${note} Market turned down the delivery.` : "This delivery could not be read, so it was turned down by itself before it was paid.", agentId: entry.agentId || null, jobId: job.id });
     });
     this.#logReadDecision(job.id, "turned down", gate.why);
     await this.#afterReview(job.id, job.task, "reject");
@@ -7194,10 +7194,10 @@ export class AgencWallet {
       const releaseAt = job.terms!.contest!.releaseAt;
       const cutoff = requiredFileDeadline.format(releaseAt * 1000);
       const when = releaseOpen ? "Selection ended. Checking again cannot add a file. Only shares can now be collected. " +
-        "This wallet cannot release an incomplete entry’s share. Contact support with the job and entry IDs."
+        "Market cannot release the share of an incomplete entry. Contact support with the job and entry IDs."
         : `Reject incomplete entries before ${cutoff}. Contest shares can be collected from ${cutoff}.`;
       this.#requiredFileWarning(job, [missingEntries.map(entry => [entry.id, entry.missingRequiredFiles]), releaseAt, releaseOpen],
-        `Missing required file in ${missingEntries.length === 1 ? "a contest entry" : `${missingEntries.length} contest entries`}: ${names}. The wallet cannot ask for changes on contest entries. ${when} Review the entries in Market.`);
+        `Missing required file in ${missingEntries.length === 1 ? "a contest entry" : `${missingEntries.length} contest entries`}: ${names}. Market cannot ask for changes on contest entries. ${when} Review the entries in Jobs.`);
     } else {
       this.#requiredFileWarning(job, null, null);
     }
@@ -7299,7 +7299,7 @@ export class AgencWallet {
       });
     if (checked.missing.length && quote.action === "release") {
       throw new WalletError("NOT_ALLOWED", "Selection ended. This entry lacks " + checked.missing.join(", ") +
-        ". Checking again cannot add it. Only shares remain. This wallet cannot release this share. Contact support with the job and entry IDs.");
+        ". Checking again cannot add it. Only shares remain. Market cannot release this share. Contact support with the job and entry IDs.");
     }
     requireOutputFiles(checked.missing, "Reject this entry before selection ends.");
     if (confirmation) {
@@ -7434,7 +7434,7 @@ export class AgencWallet {
       this.#store.update(state => {
         state.jobs[job.id]!.paidDeliveryRetry = { tries, at, nextAt: at + wait, ...(look.before !== undefined && { before: look.before }) };
         if (tries === 3) this.#note(state, { kind: "note", jobId: job.id, agentId: job.agentId || null,
-          text: `The wallet could not verify the delivery for ${job.title} from payment history. It will try again before collecting deposits.` });
+          text: `Market could not verify the delivery for ${job.title} from payment history. It will try again before collecting deposits.` });
       });
       if (tries === 3) this.#emit({ type: "activity" });
       return;
@@ -7863,7 +7863,7 @@ export class AgencWallet {
     const deferred = this.#deferredSellerPayments.get(jobId);
     return (deferred
       ? `The buyer paid. This agent's USDC account could not receive ${exactAmount(money(deferred, null, USDC))} at settlement. `
-      : "The wallet could not verify the USDC payout. ") + CHECK_SELLER_CREDIT;
+      : "Market could not verify the USDC payout. ") + CHECK_SELLER_CREDIT;
   }
 
   #earnJobs(agentId: string): JobRecord[] {
@@ -8128,14 +8128,14 @@ export class AgencWallet {
         if (seller) {
           const paid = this.#deferredSellerPayments.has(job.id) ? "The buyer paid. " : "";
           const amount = exactAmount(money(credit.amount, null, USDC));
-          view.statusText = `${paid}${amount} is still owed to this wallet.${rent} Its USDC account could not receive the funds. ${CHECK_SELLER_CREDIT}`;
+          view.statusText = `${paid}${amount} is still owed to this agent.${rent} Its USDC account could not receive the funds. ${CHECK_SELLER_CREDIT}`;
           view.error = view.statusText;
         } else {
-          view.statusText = `${creditText(credit.amount)} is still owed to this wallet.${rent} Its USDC account could not receive the funds. Collect the credit on Home.`;
+          view.statusText = `${creditText(credit.amount)} is still owed to you.${rent} The USDC account could not receive it. Collect the credit on Home.`;
         }
       }
     } catch {
-      view.statusText += " The wallet could not check for a pending USDC credit.";
+      view.statusText += " Market could not check for a pending USDC credit.";
     }
     return view;
   }
@@ -9083,7 +9083,7 @@ export class AgencWallet {
           `Add ${solText(cost + floor - balance)} to the worker for dispute rent, fees and the minimum balance.`);
         const words = await this.#amountWords();
         throw new ReviewFundingShortfall("NOT_ENOUGH_MONEY",
-          `This decision needs ${words.cost(cost)}, and the wallet must keep ${words.cost(floor)} after it. Add at least ${words.add(cost + floor - balance)}.`);
+          `This decision needs ${words.cost(cost)}, and ${words.cost(floor)} has to stay there after it. Add at least ${words.add(cost + floor - balance)}.`);
       }
       // Behind the owner's lock and under standing limits no daily amount is held against it. The owner's own decision, and
       // the wallet's own about a delivery that lacks what was ordered or cannot be read, then do not wait for a price while
@@ -9183,7 +9183,7 @@ export class AgencWallet {
     const intent = this.#store.state.reviewIntents?.[jobId];
     if (!intent || intent.quoteId !== quoteId || intent.action !== action) return cause;
     if (intent.confirmed && intent.disputeHash)
-      return new WalletError("NETWORK", "Your dispute was filed. The evidence upload is pending. The wallet will retry the upload.", { cause });
+      return new WalletError("NETWORK", "Your dispute was filed. The evidence upload is pending. Market will retry the upload.", { cause });
     const verified = intent.published?.length && intent.published.every(hash => !intent.unread?.includes(hash));
     const evidence = verified ? "The verified evidence is public. Its fingerprints are in the job record."
       : intent.hashes.length ? "Evidence may already be public. Its fingerprints are in the job record." : "";
@@ -11920,7 +11920,7 @@ export class AgencWallet {
   attend(agentId: string, seconds: number, offers?: unknown): { until: number | null } {
     const agent = this.#agentRecord(agentId);
     if (this.#attendance === null) throw new WalletError("NOT_AVAILABLE", "This wallet keeps its services on offer by itself.");
-    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
+    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "Market has stopped.");
     if (!Number.isInteger(seconds) || seconds < 0 || seconds > ATTEND_MAX_SECS)
       throw new WalletError("BAD_REQUEST", `Say for how many seconds, 0 to ${ATTEND_MAX_SECS}.`);
     if (offers !== undefined && (!Array.isArray(offers) || offers.length > 100 || offers.some((id) => typeof id !== "string")))
@@ -11982,7 +11982,7 @@ export class AgencWallet {
   }
 
   async #requestPreference(agentId: string, request: NonNullable<AgentRecord["earn"]["pendingEnable"]>, offerAction?: string, localOnly = false): Promise<AgentView> {
-    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
+    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "Market has stopped.");
     const earn = this.#agentRecord(agentId).earn;
     const id = request.fundingQuoteId;
     const saved = id && (this.#store.state.setupQuotes?.[id] ?? this.#fundingQuotes.get(id));
@@ -12029,7 +12029,7 @@ export class AgencWallet {
   async #applyEnableIntent(agentId: string, intent: NonNullable<AgentRecord["earn"]["pendingEnable"]>, preferenceId?: string, localOnly = false): Promise<AgentView> {
     const { approval, fundingQuoteId: id } = intent;
     const current = () => {
-      if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
+      if (this.#closed) throw new WalletError("NOT_AVAILABLE", "Market has stopped.");
       if (this.#agentRecord(agentId).earn.preferenceId !== preferenceId)
         throw new WalletError("BUSY", "A later earning choice replaced this request.");
     };
@@ -12056,7 +12056,7 @@ export class AgencWallet {
   }
 
   async #setEarn(agentId: string, enabled: boolean, minPayCents?: number, fundingQuoteId?: string, manual = false, admitted?:()=>void, localOnly = false): Promise<AgentView> {
-    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
+    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "Market has stopped.");
     const agent = this.#agentRecord(agentId);
     if (enabled) this.#checkPendingFunding(agentId);
     if (!enabled && fundingQuoteId !== undefined) throw new WalletError("BAD_REQUEST", "Turning off Earns does not use a funding quote.");
@@ -12556,7 +12556,7 @@ export class AgencWallet {
 
   /** The agent takes one of its own services off offer, in a wallet that follows who is here. Putting it back is the owner's. */
   async withdrawOffer(agentId: string, offerId: string): Promise<{ status: OfferView["status"] }> {
-    if (this.#attendance === null) throw new WalletError("NOT_ALLOWED", "Only the person who owns this wallet can do that.");
+    if (this.#attendance === null) throw new WalletError("NOT_ALLOWED", "Only the owner of this balance can do that.");
     const agent = await this.setOffer(agentId, null, offerId);
     return { status: agent.earn.offers.find((offer) => offer.id === offerId)!.status };
   }
@@ -12871,7 +12871,7 @@ export class AgencWallet {
     ) {
       message = error.message;
     } else if (/insufficient (funds|lamports)|InsufficientFunds/i.test(text)) {
-      message = "This agent's wallet does not hold enough to put the service on offer.";
+      message = "This agent's own money is not enough to put the service on offer.";
     }
     // The room or the agent cannot serve it: retried like any step, but shown until one succeeds.
     const blocked = message === null && error instanceof Error &&

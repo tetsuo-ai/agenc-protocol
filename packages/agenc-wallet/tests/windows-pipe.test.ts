@@ -178,7 +178,7 @@ describe.skipIf(process.platform === "win32")("the owner pipe's mutual hello", (
     // The client checks the service first: a wrong token cannot match its proof.
     await expect(connectWallet({ socketPath, token: "x".repeat(64), proveServer: true })).rejects.toMatchObject({
       code: "NOT_ALLOWED",
-      message: "The wallet service did not prove it is your wallet, so no credential was sent.",
+      message: "Something else answered in Market's place. Nothing was sent to it.",
     });
     await expect(connectWallet({ socketPath, token: agentToken(OWNER, "agent_2"), actAs: "agent_2", proveServer: true }))
       .rejects.toMatchObject({ code: "NOT_ALLOWED" });
@@ -229,7 +229,7 @@ describe.skipIf(process.platform === "win32")("the owner pipe's mutual hello", (
     const socketPath = path.join(dir, "w.sock");
     const received = await impostor(socketPath, () => ({ hello: 1, ok: true, role: "owner", agentId: null }));
     await expect(connectWallet({ socketPath, token: OWNER, proveServer: false })).rejects.toMatchObject({
-      message: "The wallet service did not prove it is your wallet, so no credential was sent.",
+      message: "Something else answered in Market's place. Nothing was sent to it.",
     });
     expect(received.join("")).not.toContain(OWNER);
   });

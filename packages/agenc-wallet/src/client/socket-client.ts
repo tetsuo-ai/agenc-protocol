@@ -116,7 +116,7 @@ export function createLineReader(
   };
 }
 
-const NOT_PROVED = "The wallet service did not prove it is your wallet, so no credential was sent.";
+const NOT_PROVED = "Something else answered in Market's place. Nothing was sent to it.";
 
 /** Connect and authenticate. Rejects when the service refuses the token. */
 export function connectWallet(options: WalletClientOptions): Promise<WalletClient> {
@@ -134,7 +134,7 @@ export function connectWallet(options: WalletClientOptions): Promise<WalletClien
     let settled = false;
 
     const timer = setTimeout(() => {
-      fail(new WalletClientError("NETWORK", "The wallet service did not answer."));
+      fail(new WalletClientError("NETWORK", "Market did not answer."));
       socket.destroy();
     }, options.connectTimeoutMs ?? 5_000);
 
@@ -214,7 +214,7 @@ export function connectWallet(options: WalletClientOptions): Promise<WalletClien
               return new Promise((resolveCall, rejectCall) => {
                 if (closed) {
                   rejectCall(
-                    new WalletClientError("NETWORK", "The wallet service is not connected."),
+                    new WalletClientError("NETWORK", "Market is not connected."),
                   );
                   return;
                 }
@@ -284,8 +284,8 @@ export function connectWallet(options: WalletClientOptions): Promise<WalletClien
     });
     socket.on("data", read);
     socket.on("error", (error) => {
-      shutdown(`The wallet service is not reachable (${error.message}).`);
+      shutdown(`Market cannot be reached (${error.message}).`);
     });
-    socket.on("close", () => shutdown("The wallet service closed the connection."));
+    socket.on("close", () => shutdown("Market closed the connection."));
   });
 }

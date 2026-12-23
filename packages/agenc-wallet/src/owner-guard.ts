@@ -278,7 +278,7 @@ type Caller = { role: "owner" | "agent"; gone?: AbortSignal };
 /** The lock's own methods. `call` runs another method of the same table for the same caller. */
 export function ownerRoutes<C extends Caller>(guard: OwnerGuard, call: (method: GuardedMethod, params: Params, caller: C) => Promise<unknown>) {
   const own = (caller: C) => {
-    if (caller.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the person who owns this wallet can do that.");
+    if (caller.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner of this balance can do that.");
   };
   return {
     "owner.state": async (_params: Params, caller: C) => { own(caller); return guard.state(); },
@@ -308,7 +308,7 @@ export function ownerRoutes<C extends Caller>(guard: OwnerGuard, call: (method: 
         const method = params.method;
         // Known before the passphrase is looked at: a slip in the request is not a wrong passphrase.
         if (typeof method !== "string" || !Object.hasOwn(OWNER_RULES, method) || method.startsWith("owner."))
-          throw new WalletError("BAD_REQUEST", "The wallet does not know that request.");
+          throw new WalletError("BAD_REQUEST", "Market does not know that request.");
         const input = params.params ?? {};
         if (typeof input !== "object" || Array.isArray(input)) throw new WalletError("BAD_REQUEST", "That request is not valid.");
         return await guard.run(secret, caller.gone, () => call(method as GuardedMethod, input as Params, caller));

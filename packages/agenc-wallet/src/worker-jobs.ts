@@ -150,7 +150,7 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
     }
   }
   if ([...changes].some(([account, amount]) => account !== "Network" && amount !== 0n))
-    throw new WalletError("NOT_AVAILABLE", "The wallet could not account for every transfer.");
+    throw new WalletError("NOT_AVAILABLE", "Market could not account for every payment of this step.");
   const charge = flows.filter(row => !row.amount.mint && row.from === job.worker).reduce((sum, row) => sum + BigInt(row.amount.lamports), 0n);
   return { flows, balances: sim.changes.map(row => ({ account: row.address, net: money(row.delta, rate) })), charge: money(charge, rate) };
 }

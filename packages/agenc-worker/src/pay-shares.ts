@@ -12,7 +12,7 @@ const NOBODY = "11111111111111111111111111111111";
 export type PayShares = Pick<Task, "operator" | "operatorFeeBps" | "referrer" | "referrerFeeBps">;
 
 /** Why a job or an order is left alone whose pay goes partly to a record of the marketplace. */
-export const SHARE_TO_RECORD = "Part of this job's pay goes to a record of the marketplace instead of a wallet. An agent leaves such a job alone.";
+export const SHARE_TO_RECORD = "Part of this job's pay goes to a record of the marketplace instead of to somebody. An agent leaves such a job alone.";
 
 /** Who takes a share of this job's pay. */
 export function sharePayees(terms: PayShares): Address[] {

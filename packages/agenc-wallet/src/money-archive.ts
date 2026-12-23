@@ -22,12 +22,12 @@ export class MoneyArchive {
   constructor(file: string, expectedId?: string) {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     if (!existsSync(file)) {
-      if (expectedId) throw new WalletError("INTERNAL", "The wallet receipt archive is missing.");
+      if (expectedId) throw new WalletError("INTERNAL", "The archive of your receipts is missing.");
       closeSync(openSync(file, "wx", 0o600));
     }
     const stat = lstatSync(file);
     if (!stat.isFile() || (process.platform !== "win32" && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.())))
-      throw new WalletError("INTERNAL", "The receipt archive must be a private wallet file.");
+      throw new WalletError("INTERNAL", "The archive of your receipts must be a file that only you can open.");
     this.#db = new DatabaseSync(file);
     this.#db.exec(`PRAGMA trusted_schema=OFF;
       PRAGMA journal_mode=DELETE;
@@ -49,7 +49,7 @@ export class MoneyArchive {
     const saved = this.#db.prepare("SELECT id FROM identity").get();
     if (expectedId && saved?.id !== expectedId) {
       this.#db.close();
-      throw new WalletError("INTERNAL", "The receipt archive does not match this wallet.");
+      throw new WalletError("INTERNAL", "The archive of receipts belongs to another balance.");
     }
     this.id = saved ? String(saved.id) : randomUUID();
     if (!saved) this.#db.prepare("INSERT INTO identity VALUES (?)").run(this.id);

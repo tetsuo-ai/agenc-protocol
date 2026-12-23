@@ -96,7 +96,7 @@ describe("the owner's lock", () => {
     const it = await start({ config: { ownerGuard: false } });
     for (const method of ["owner.state", "owner.enroll", "owner.check", "owner.change", "owner.run", "chain.finality"] as const)
       await expect(it.owner.call(method, { secret: SECRET } as never), method)
-        .rejects.toMatchObject({ code: "BAD_REQUEST", message: "The wallet does not know that request." });
+        .rejects.toMatchObject({ code: "BAD_REQUEST", message: "Market does not know that request." });
     const { capabilities } = await it.owner.call("overview", {});
     expect(capabilities).not.toContain("owner-guard-v1");
     expect(capabilities).not.toContain("finality-v1");

@@ -40,7 +40,7 @@ export interface DiscoveryPage {
   discovery?: typeof DISCOVERY_CAPABILITY;
 }
 
-export const DISCOVERY_UPDATE = "This search needs the updated Market wallet. Try again once the updated wallet is running.";
+export const DISCOVERY_UPDATE = "This search needs a Market update. Try again once Market has updated.";
 export function needsDiscovery(params: DiscoveryQuery): boolean {
   return Object.entries(params).some(([key, value]) => value !== undefined && !["query", "limit"].includes(key))
     || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(params.query?.trim() ?? "");

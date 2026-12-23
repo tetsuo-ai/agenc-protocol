@@ -209,7 +209,7 @@ export function childPayout(
   const bound = (quote.terms as (JobTerms & { hire?: ChildPayout }) | undefined)?.hire;
   if (bound) return bound;
   if (!practice || !quote.marketFee)
-    refuseChild("Update the wallet to review the supplier's exact listing split.");
+    refuseChild("Update Market to see how the supplier's price is split.");
   const proceeds = sellerProceeds(terms.priceLamports, terms.operatorFeeBps, quote.marketFee.bps, rate);
   return {
     listingVersion: terms.version.toString(),

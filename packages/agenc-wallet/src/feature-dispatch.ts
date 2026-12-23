@@ -35,7 +35,7 @@ export async function featureCall<T>(
   if (typeof method !== "function")
     throw new WalletError(
       "NOT_AVAILABLE",
-      "This wallet needs the updated Market feature.",
+      "This needs a Market update.",
     );
   return (await Reflect.apply(method, provider, args)) as T;
 }
@@ -53,7 +53,7 @@ export function featureRoutes(
     featureCall<T>(Reflect.get(wallet, "childHires"), method, ...args);
   const agent = (s: Caller, requested?: string) => {
     const id = s.role === "owner" ? requested : s.agentId;
-    if (!id) throw new WalletError("NOT_ALLOWED", "Choose a wallet agent.");
+    if (!id) throw new WalletError("NOT_ALLOWED", "Choose one of your agents.");
     return id;
   };
   // Owner routes are excluded from AGENT_METHODS and from the paired broker's allowlist.

@@ -256,7 +256,7 @@ export function scopedSendTransport(base: Transport): Transport {
     }),
     async sendAndConfirm(transaction, beforeSend) {
       if (!allowsWirePriorityFee(transaction))
-        throw new WalletError("NOT_ALLOWED", "The signed transaction exceeds the wallet fee policy.");
+        throw new WalletError("NOT_ALLOWED", "The network fee of this step is higher than Market allows.");
       const context = scope.getStore();
       const admission = context?.admission;
       // Looked at as each copy is handed to the connection; a scope's last moment only for the first one.

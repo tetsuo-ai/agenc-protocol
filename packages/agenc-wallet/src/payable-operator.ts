@@ -52,7 +52,7 @@ type OwnerOf = (account: Address) => Promise<string | null>;
 export async function checkOfferOperator(operator: string | null, bps: number, ownerOf: OwnerOf): Promise<void> {
   checkOperator(operator, bps);
   if (bps && await ownerOf(operator as Address) === AGENC_COORDINATION_PROGRAM_ADDRESS)
-    throw new WalletError("BAD_REQUEST", "This address cannot receive an operator payment. Enter the address of a wallet.");
+    throw new WalletError("BAD_REQUEST", "This address cannot receive an operator payment. Enter the operator's own address.");
 }
 
 export async function checkHireOperator(operator: string | null, bps: number, payer: Address, taskId: Uint8Array, ownerOf?: OwnerOf): Promise<void> {
@@ -63,5 +63,5 @@ export async function checkHireOperator(operator: string | null, bps: number, pa
   if (operator === payer || operator === task || operator === escrow)
     throw new WalletError("NOT_ALLOWED", "The operator conflicts with the paying address or a payment account for this hire.");
   if (await isMarketplaceRecord([operator as Address], task, { creator: payer }, ownerOf))
-    throw new WalletError("NOT_ALLOWED", "Part of this service's price goes to a record of the marketplace instead of a wallet, so it is not hired.");
+    throw new WalletError("NOT_ALLOWED", "Part of this service's price goes to a record of the marketplace instead of to somebody, so it is not hired.");
 }

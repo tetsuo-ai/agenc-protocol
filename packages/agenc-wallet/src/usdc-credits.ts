@@ -57,7 +57,7 @@ export function creditRequest(input: CreditRequest, own: ReadonlySet<Address>) {
       typeof input.task !== "string" || !isAddress(input.task) ||
       typeof input.recipient !== "string" || !isAddress(input.recipient) || !own.has(input.recipient) ||
       typeof input.units !== "string" || !/^[1-9][0-9]{0,19}$/.test(input.units) || BigInt(input.units) > 0xffff_ffff_ffff_ffffn)
-    throw new WalletError("BAD_REQUEST", "Choose a USDC credit for one of your wallets.");
+    throw new WalletError("BAD_REQUEST", "Choose a USDC credit of your balance or of one of your agents.");
   return { task: input.task, recipient: input.recipient, units: input.units };
 }
 
@@ -81,7 +81,7 @@ export async function creditTerms(
     throw new WalletError("NOT_AVAILABLE", "Restore the original owner of this USDC account before collecting.");
   const source = rows[3];
   if (source && (source.executable || source.owner !== SYSTEM_PROGRAM_ADDRESS || source.data.length !== 0))
-    throw new WalletError("NOT_AVAILABLE", "The wallet could not verify your main balance.");
+    throw new WalletError("NOT_AVAILABLE", "Market could not verify your main balance.");
   const { rent, createRecipientAccount } = await usdcTransferAccounts(chain, recipient, {
     mint: rows[1]!, recipientAta: account, recipient: rows.at(-1)!,
   });

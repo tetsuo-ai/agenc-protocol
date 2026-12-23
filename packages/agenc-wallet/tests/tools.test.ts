@@ -564,7 +564,7 @@ describe("a service as an agent reads it", () => {
     const old = wallet({ "market.find": { services: [SERVICE], total: 1, networkFee: usd(22) } });
     for (const args of [{ provider: SERVICE.provider, min_paid_jobs: 1000 }, { query: SERVICE.provider }]) {
       const result = await runMarketTool(old.client, "agent_1", "market_find", args);
-      expect(result).toEqual({ ok: false, message: expect.stringContaining("updated Market wallet") });
+      expect(result).toEqual({ ok: false, message: expect.stringContaining("needs a Market update") });
     }
   });
 
@@ -735,7 +735,7 @@ it.each(["market_hire", "market_post"] as const)("refuses an unnamed file requir
 
 it.each([true, false])("reports the planned change request and keeps the separate review deadline (checked %s)", async checked => {
   const due = 86_400_000;
-  const statusText = checked ? "Without an answer, the wallet asks for changes in 8 hours." : "Delivered. It is paid in 24 hours.";
+  const statusText = checked ? "Without an answer, Market asks for changes in 8 hours." : "Delivered. It is paid in 24 hours.";
   const { client } = wallet({ "jobs.get": { job: { ...job({ status: "delivered", task: "task", autoApproveAt: due, statusText }),
     ...(checked && { fileChangeAt: due / 3, requiredFileNotice: statusText }) } }, "jobs.reviewRecord": { quote: { fileChangeAt: due / 3, actions: ["change"] } } });
   const result = await runMarketTool(client, "agent_1", "market_status", { job_id: "job_1" }, { now: () => 0 });

@@ -127,13 +127,13 @@ export function paymentAccounts(
 /** What a program owns, such as a mint or a token account, is no wallet. Its holder may never get SOL back from there. */
 export function requireWallet(recipient: RawAccount | null): void {
   if (recipient && (recipient.owner !== SYSTEM_PROGRAM_ADDRESS || recipient.executable || recipient.data.length !== 0))
-    throw new WalletError("BAD_REQUEST", "Enter the recipient's Solana wallet address.");
+    throw new WalletError("BAD_REQUEST", "Enter the recipient's Solana address.");
 }
 
 /** Owner transfers need no marketplace listing or minimum reward. */
 export async function usdcTransferAccounts(chain: Chain, to: Address, accounts: Pick<ReturnType<typeof paymentAccounts>, "mint" | "recipient" | "recipientAta">) {
   const { mint, recipient, recipientAta } = accounts;
-  if (isOffCurveAddress(to)) throw new WalletError("BAD_REQUEST", "Enter the recipient's Solana wallet address.");
+  if (isOffCurveAddress(to)) throw new WalletError("BAD_REQUEST", "Enter the recipient's Solana address.");
   requireWallet(recipient);
   verifyUsdcMint(mint);
   if (recipientAta?.data.length) {

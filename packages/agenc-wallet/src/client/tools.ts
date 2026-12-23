@@ -283,7 +283,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
   const unchecked = job.role === "working" && job.price.mint === USDC_MINT && job.status === "problem" &&
     job.statusText === "The wallet could not verify the USDC payout. Open this job again to check.";
   const status = unchecked
-    ? "The wallet could not verify the USDC payout. Ask the owner to open Market, go to Home and choose Check USDC credits."
+    ? "Market could not verify the USDC payout. Ask the owner to open Market, go to Home and choose Check USDC credits."
     : job.statusText;
   const quote = terms?.quote;
   const fileChangeAt = job.fileChangeAt ?? quote?.fileChangeAt;
@@ -303,7 +303,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       : { role: "buyer", ...(job.kind === "request" ? { posted_request: jobTitle(job.title) } : { service: jobTitle(job.title) }) }),
     status: job.status,
     status_text: fileChangeAt !== undefined && !job.requiredFileNotice
-      ? "A required file is missing. The wallet will ask for changes unless the owner decides first." : status,
+      ? "A required file is missing. Market will ask for changes unless the owner decides first." : status,
     ...(job.refundQuote && { refund_quote: job.refundQuote }),
     price: formatMoney(job.price),
     currency: job.price.mint == null ? "SOL" : job.price.mint === USDC_MINT && job.price.decimals === 6 ? "USDC" : "unsupported",
@@ -335,7 +335,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       ? { review_closes_at: new Date(job.autoApproveAt).toISOString(),
           ...(!asking && { pays_itself: formatWait(job.autoApproveAt, now) }),
           ...(fileChangeAt !== undefined && {
-            asks_changes_itself: `Without an answer, the wallet asks for changes from ${new Date(fileChangeAt).toISOString()}.`,
+            asks_changes_itself: `Without an answer, Market asks for changes from ${new Date(fileChangeAt).toISOString()}.`,
           }) }
       : {}),
     ...(job.result
@@ -362,8 +362,8 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     ...(job.role === "buying" && job.status === "delivered" && job.deliveryRead?.state === "unreadable" && job.autoApproveAt !== null && {
       delivery_warning: job.finalMissingFile ? job.requiredFileNotice : unreadableDeliveryWords(job.autoApproveAt),
       ...(job.deliveryRead.autoTurnDown && { turns_down_itself: job.finalMissingFile
-        ? `Missing required file: ${job.missingFiles?.join(", ") || "at least one file"}. Keep the app open. The wallet can turn this delivery down if the file stays missing.`
-        : "The wallet can turn this delivery down shortly before it would be paid if it still cannot be read. Keep the app open." }),
+        ? `Missing required file: ${job.missingFiles?.join(", ") || "at least one file"}. Keep the app open. Market can turn this delivery down if the file stays missing.`
+        : "Market can turn this delivery down shortly before it would be paid if it still cannot be read. Keep the app open." }),
       // A short review time: the turn-down cannot open first, so the change request comes (the delivery is not paid).
       ...(job.deliveryRead.asksChanges && { asks_changes_itself: "Desktop asks for changes before the time is up if this delivery still cannot be read." }),
     }),

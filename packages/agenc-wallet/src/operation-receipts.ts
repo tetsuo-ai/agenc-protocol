@@ -174,7 +174,7 @@ export async function sendOperation(options: {
       if (error instanceof WalletError) throw error;
       const cause = (error as Error)?.cause;
       if (cause instanceof WalletError) throw cause;
-      throw new WalletError("NETWORK", "The wallet could not confirm the operation.", { cause: error });
+      throw new WalletError("NETWORK", "Market could not confirm this step.", { cause: error });
     }
     // With maxRetries zero the SDK attaches the local signature to every
     // ambiguous transport error. Only its proven pre-broadcast refusal is unsigned.

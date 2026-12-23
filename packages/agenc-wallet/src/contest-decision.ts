@@ -135,7 +135,7 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     } else if (!terminal || !selected) return contestUnavailable("This claim is not ready to recover.");
     for (const c of input.action === "cancel" ? claims : [selected!]) {
       const agent = getAgentRegistrationDecoder().decode(bytes(c.workerAgent));
-      if (agent.authority !== c.workerAuthority) return contestUnavailable("The worker wallet changed.");
+      if (agent.authority !== c.workerAuthority) return contestUnavailable("The worker's address changed.");
       const rent = await chain.getMinimumBalanceForRentExemption(bytes(c.claim).length);
       const claimBalance = balance(c.claim);
       const forfeited = claimBalance >= rent + deposit ? deposit : 0n;

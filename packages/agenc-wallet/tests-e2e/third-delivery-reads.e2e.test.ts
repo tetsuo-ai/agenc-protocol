@@ -103,8 +103,8 @@ it.each([[true, false], [false, false], [true, true]] as const)(
   const watched = await wallet.getJob(job.id, true);
   expect(watched.status).toBe("delivered");
   expect(watched.canApprove).toBe(true);
-  expect(watched.requiredFileNotice).toMatch(/Missing required file: welcome\.txt\. The wallet cannot ask for changes on this delivery\./);
-  if (!late) expect(watched.requiredFileNotice).toContain("Its text may be that file. Read it in Market. Payment may be collected from");
+  expect(watched.requiredFileNotice).toMatch(/Missing required file: welcome\.txt\. Market cannot ask for changes on this delivery\./);
+  if (!late) expect(watched.requiredFileNotice).toContain("Its text may be that file. Read it in Jobs. Payment may be collected from");
   // Nothing was sent: no third change request, no payment.
   expect(await world.balance(wallet.mainAddress)).toBe(buyerBefore);
   expect(await world.balance(authority.address)).toBe(workerBefore);

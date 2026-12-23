@@ -240,7 +240,7 @@ export function hireableListingTerms(listing: Address, account: ServiceListing |
     throw new WalletError("NOT_AVAILABLE", "That service is not taking jobs right now.");
   }
   if (account.priceMint.__option === "Some" && account.priceMint.value !== USDC) {
-    throw new WalletError("NOT_AVAILABLE", "That service is priced in a token this wallet does not pay with yet.");
+    throw new WalletError("NOT_AVAILABLE", "That service is priced in a currency that Market does not pay with yet.");
   }
   if (account.maxOpenJobs > 0 && account.openJobs >= account.maxOpenJobs) {
     throw new WalletError("NOT_AVAILABLE", busyWords?.(account.maxOpenJobs) ?? "That service is busy right now. Try again later.");
@@ -743,17 +743,17 @@ export async function hireLanded(
   const account = await readTask(chain, task);
   if (account === null) return false;
   if (taskMint(account) !== intent.mint || account.creator !== buyer || account.rewardAmount !== intent.priceLamports) {
-    throw new WalletError("INTERNAL", "A job on the marketplace does not match the wallet's records.");
+    throw new WalletError("INTERNAL", "A job on the marketplace does not match Market's records.");
   }
   const hire = await readHireRecord(chain, task);
   if (hire !== null && hire.listing !== intent.listing) {
-    throw new WalletError("INTERNAL", "A job on the marketplace does not match the wallet's records.");
+    throw new WalletError("INTERNAL", "A job on the marketplace does not match Market's records.");
   }
   // A hired task carries its job-spec commitment in the second half of the
   // 64-byte description field.
   const description = new Uint8Array(account.description);
   if (description.length === 64 && !bytesEqual(description.subarray(32), intent.jobSpecHash)) {
-    throw new WalletError("INTERNAL", "A job on the marketplace does not match the wallet's records.");
+    throw new WalletError("INTERNAL", "A job on the marketplace does not match Market's records.");
   }
   return true;
 }
@@ -830,7 +830,7 @@ export async function requestLanded(
   const account = await readTask(chain, task);
   if (account === null) return false;
   const mismatch = (): never => {
-    throw new WalletError("INTERNAL", "A job on the marketplace does not match the wallet's records.");
+    throw new WalletError("INTERNAL", "A job on the marketplace does not match Market's records.");
   };
   if (taskMint(account) !== intent.mint || account.creator !== creator || account.rewardAmount !== intent.rewardLamports ||
       account.minReputation !== intent.minReputation || account.requiredCapabilities !== intent.requiredCapabilities ||
@@ -872,7 +872,7 @@ export async function inspectFunding(chain: Chain, task: Address, creator: Addre
   job: Pick<import("./store.js").JobRecord, "kind" | "mint" | "priceLamports" | "jobSpecHashHex">) {
   const found = await facade.readTask(snapshotReader(chain), task);
   if (found.kind === "missing") return null;
-  const mismatch = () => new WalletError("NOT_ALLOWED", "The funded job does not match the wallet's records.");
+  const mismatch = () => new WalletError("NOT_ALLOWED", "The funded job does not match Market's records.");
   if (found.kind === "closed") {
     if (found.marker.creator !== creator) throw mismatch();
     return { status: found.status, unclaimed: false, deadline: 0 };
@@ -1240,7 +1240,7 @@ export async function inspectJob(
   const account = taskRead.task;
   const status = STATUS_NAMES[Number(account.status)];
   if (status === undefined) {
-    throw new WalletError("INTERNAL", "The marketplace reported a job state this wallet does not know.");
+    throw new WalletError("INTERNAL", "The marketplace reported a job state that Market does not know.");
   }
   const submission = providerAgent === null ? null : await readSubmission(chain, task, providerAgent, read);
   const turnDown =

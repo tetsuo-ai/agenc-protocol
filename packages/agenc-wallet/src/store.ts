@@ -935,7 +935,7 @@ export class StateStore {
    * copy; if it throws or the write fails, memory keeps the previous state.
    */
   update<T>(mutator: (draft: WalletState) => T): T {
-    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "This wallet is closed.");
+    if (this.#closed) throw new WalletError("NOT_AVAILABLE", "Market has stopped.");
     this.checkpoint();
     const draft = structuredClone(this.#state);
     const result = mutator(draft);
@@ -946,7 +946,7 @@ export class StateStore {
       this.#save();
     } catch (error) {
       this.#state = previous;
-      throw new WalletError("INTERNAL", "The wallet could not save its records.", { cause: error });
+      throw new WalletError("INTERNAL", "Market could not save its records.", { cause: error });
     }
     return result;
   }
@@ -959,7 +959,7 @@ export class StateStore {
       serialized = JSON.stringify(this.#state);
     }
     if (Buffer.byteLength(serialized) > MAX_STATE_BYTES) {
-      throw new WalletError("INTERNAL", "The wallet's records exceed the storage limit.");
+      throw new WalletError("INTERNAL", "Market's records are over the storage limit.");
     }
     writePrivateFileAtomic(this.#file, serialized);
   }

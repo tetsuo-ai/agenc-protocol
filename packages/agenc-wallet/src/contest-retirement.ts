@@ -16,7 +16,7 @@ export async function contestStake(chain: Chain, store: StateStore, authority: A
     throw new WalletError("NOT_FOUND", "No main-funded contest registration was found.");
   const [registration] = await findAgentPda({ agentId: values.hexToBytes(reg.agentId) });
   const [agent, raw, listings] = await Promise.all([readAgent(chain, registration), chain.readRawAccount(registration), listingsOf(chain, registration)]);
-  if (!agent || !raw || agent.authority !== authority) throw new WalletError("NOT_ALLOWED", "The wallet does not own this registration.");
+  if (!agent || !raw || agent.authority !== authority) throw new WalletError("NOT_ALLOWED", "This registration is not one of yours.");
   const related = Object.values(state.jobs).filter(j => j.contestRegistration?.agentId === reg.agentId);
   const sharedJobs = [...new Set([...store.archive.contestJobs(reg.agentId), ...related.map(j => j.id), ...Object.keys(state.contestRegistrations ?? {})
     .filter(id => state.contestRegistrations![id]!.agentId === reg.agentId)])].sort();

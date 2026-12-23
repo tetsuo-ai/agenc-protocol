@@ -219,7 +219,7 @@ function statusText(
   if (job.mint === USDC_MINT && job.role === "buying" && job.kind === "request" && status === "paid")
     return `Done. The total reward was ${amount}.`;
   if (job.role === "buying" && status === "delivered" && job.tokenReward && job.mint !== USDC_MINT) {
-    return "Delivered. This wallet cannot pay token rewards.";
+    return "Delivered. Market cannot pay a reward in this currency.";
   }
   if (
     job.role === "buying" &&

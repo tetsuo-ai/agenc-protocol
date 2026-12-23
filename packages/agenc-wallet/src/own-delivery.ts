@@ -34,7 +34,7 @@ export function ownDelivery(text: string, acceptance: readonly string[], linkPre
   if (name === undefined) return { body: content };
   if (required.length > 1 || deliveryFileProblem(name, content) !== null)
     throw new WalletError("NOT_ALLOWED", `This job asks for ${required.join(", ")}. Only its job room can deliver that.`);
-  if (linkPrefix === null) throw new WalletError("NOT_AVAILABLE", "This wallet cannot send files with a delivery.");
+  if (linkPrefix === null) throw new WalletError("NOT_AVAILABLE", "Market cannot send files with a delivery here.");
   const file: DeliveryFile = { name, type: deliveryFileType(name)!, bytes: content.length, sha256: sha256Hex(content) };
   // withFiles trims the end of its first argument. Append just the list to the exact text.
   return { body: Buffer.from(text + withFiles("", [file], linkPrefix)), file: { ...file, content } };
@@ -68,7 +68,7 @@ export function ownDeliveryWithFiles(text: string, acceptance: readonly string[]
   });
   const missing = (outputAgreementFromSpec({ acceptance: [...acceptance] })?.requiredFiles ?? []).filter(name => !files.some(file => file.name === name));
   if (missing.length > 0) throw new WalletError("NOT_ALLOWED", `This job asks for ${missing.join(", ")}. Hand it in with the others.`);
-  if (linkPrefix === null) throw new WalletError("NOT_AVAILABLE", "This wallet cannot send files with a delivery.");
+  if (linkPrefix === null) throw new WalletError("NOT_AVAILABLE", "Market cannot send files with a delivery here.");
   return { body: Buffer.from(text + withFiles("", files, linkPrefix)), files };
 }
 

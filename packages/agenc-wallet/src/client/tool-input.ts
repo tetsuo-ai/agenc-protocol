@@ -26,6 +26,6 @@ export function dollarsToCents(value: unknown, field: string, fractionalCents = 
   }
   if (!fractionalCents) return Math.round(value * 100);
   const cap = discoveryPriceCents(String(value));
-  if (cap === null) throw new ToolInputError(`${field} has more precision than the wallet can accept.`);
+  if (cap === null) throw new ToolInputError(`${field} has more decimals than Market can take.`);
   return cap;
 }

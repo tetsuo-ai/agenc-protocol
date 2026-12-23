@@ -31,7 +31,7 @@ export function toWalletErrorShape(error: unknown): WalletErrorShape {
   }
   return {
     code: "INTERNAL",
-    message: "Something went wrong inside the wallet. Nothing was changed by this request.",
+    message: "Something went wrong inside Market. Nothing was changed by this request.",
   };
 }
 

@@ -263,7 +263,7 @@ export interface EarnOptions {
 }
 
 /** Why a job that names this wallet as its buyer is left alone in {@link EarnOptions.ownJobsOnly}. */
-const NOT_OUR_JOB = "This wallet's records do not know this job.";
+const NOT_OUR_JOB = "Market has no record of this job.";
 
 export interface EarnAgent {
   /** A recovery-only lane may finish chosen work while the owner still has Earns on. */
@@ -2242,7 +2242,7 @@ export function pausedText(reason: string): string {
 function earnFailureText(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (/insufficient|fund|balance|lamports/i.test(message)) {
-    return "This agent's wallet does not hold enough to register and take a job.";
+    return "This agent's own money is not enough to register and take a job.";
   }
   if (/executor|spawn|ENOENT|not found/i.test(message)) {
     return "The program that does the work could not be started on this computer.";

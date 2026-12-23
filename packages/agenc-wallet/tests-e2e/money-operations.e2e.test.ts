@@ -52,7 +52,7 @@ it("sends SOL to a wallet, also one that is new or belongs to several people, an
   for (const amount of [{ lamports: String(SOL) }, "all"] as const) {
     const quote = (to: string) => wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to, amount });
     for (const to of [USDC, await ata(known), AGENC_COORDINATION_PROGRAM_ADDRESS])
-      await expect(quote(to), to).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Enter the recipient's Solana wallet address." });
+      await expect(quote(to), to).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Enter the recipient's Solana address." });
     for (const to of [known, fresh, shared]) expect(await quote(to)).toMatchObject({ recipient: to, asset: "SOL" });
   }
 });

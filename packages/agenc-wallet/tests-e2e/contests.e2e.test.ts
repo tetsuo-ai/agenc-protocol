@@ -280,7 +280,7 @@ it.each([false, true])("retries a missing file change after the buyer restores t
   svm.setAccount({ ...svm.getAccount(wallet.mainAddress), lamports: floor } as never);
   await wallet.tick();
   expect(await world.balance(wallet.mainAddress)).toBe(floor);
-  expect(lines.some(line => /NOT_ENOUGH_MONEY|wallet must keep/.test(line))).toBe(true);
+  expect(lines.some(line => /NOT_ENOUGH_MONEY|has to stay there/.test(line))).toBe(true);
   expect(await wallet.getJob(job.id, true)).toMatchObject({
     status: "delivered", requiredFileNotice: expect.stringContaining("report.txt"),
   });

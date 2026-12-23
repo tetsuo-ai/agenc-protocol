@@ -66,7 +66,7 @@ it.each(["over", "cap", "unpriced"] as const)("recovers the shipped %s worker re
   const retry = () => sendClaimOperation(ctx, worker, task, "release", "release", replace);
   if (label === "over") {
     // Even a direct resend through the transport checks the fee.
-    await expect(retry()).rejects.toThrow(/fee policy/);
+    await expect(retry()).rejects.toThrow(/fee of this step is higher than Market allows/);
     ctx.operationLifetime!.allowsSavedMessage = allowsWirePriorityFee;
     lifetime.blockhashValid = async () => false;
     await expect(retry()).rejects.toThrow(/fee policy/);

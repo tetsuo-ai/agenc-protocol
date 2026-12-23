@@ -114,7 +114,7 @@ export function remainingJobMicrocents(agent: AgentRecord, now: number, except?:
 
 /** How long after a restore an agent cannot spend on its own: the length of the allowance day. */
 export const RESTORE_HOLD_MS = 86_400_000;
-export const RESTORED_ALLOWANCE_TEXT = "This wallet was restored from a backup, so what this agent spent since the backup is not known. " +
+export const RESTORED_ALLOWANCE_TEXT = "Market was restored from a backup, so what this agent spent since the backup is not known. " +
   "For 24 hours after the restore it cannot spend on its own. You can approve each payment in Market.";
 
 /**

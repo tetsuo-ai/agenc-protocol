@@ -74,7 +74,7 @@ describe("a delivery with a picture", () => {
     const waiting = await wallet.getJob(job.id, true);
     expect(waiting).toMatchObject({ status: "delivered", canApprove: true });
     expect(waiting.result?.files).toEqual([]);
-    expect(waiting.requiredFileNotice).toMatch(/^Missing required file: result\.md\. The text of the delivery may be that file\. Read it in Market, then pay or ask for changes\. Without an answer, the wallet asks for changes from .+\. Payment may be collected from .+\.$/);
+    expect(waiting.requiredFileNotice).toMatch(/^Missing required file: result\.md\. The text of the delivery may be that file\. Read it in Jobs, then pay or ask for changes\. Without an answer, Market asks for changes from .+\. Payment may be collected from .+\.$/);
 
     const terms = async (agentId?: string) => (await wallet.reviewRecord(job.id, agentId, { termsOnly: true })).quote!;
     expect(await terms(agent.id)).toMatchObject({ missingRequiredFiles: ["result.md"], textAsFile: true, canPay: false });

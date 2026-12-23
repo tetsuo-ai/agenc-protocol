@@ -153,22 +153,22 @@ function carriedFiles(dataDir: string): Record<string, string> {
     }
     const record = relative === ARCHIVE_FILE || relative === "state.json";
     if (!info.isFile()) {
-      if (record) throw new WalletError("INTERNAL", `The wallet records exceed the ${BACKUP_LIMIT_TEXT} backup limit.`);
+      if (record) throw new WalletError("INTERNAL", `Market's records are over the limit of ${BACKUP_LIMIT_TEXT} for one backup.`);
       return;
     }
     if (record) {
-      if (info.size > MAX_BACKUP_BYTES) throw new WalletError("INTERNAL", `The wallet records exceed the ${BACKUP_LIMIT_TEXT} backup limit.`);
+      if (info.size > MAX_BACKUP_BYTES) throw new WalletError("INTERNAL", `Market's records are over the limit of ${BACKUP_LIMIT_TEXT} for one backup.`);
     } else if (relative.startsWith("job-exchange/")) {
       if (!isExchangeRecord(relative)) return;
     } else if (info.size > MAX_BACKUP_BYTES || (info.size > MAX_CARRIED_FILE_BYTES && !relative.endsWith("state.json"))) {
-      throw new WalletError("BAD_REQUEST", `A wallet file exceeds the ${BACKUP_LIMIT_TEXT} backup size limit.`);
+      throw new WalletError("BAD_REQUEST", `One of Market's files is over the limit of ${BACKUP_LIMIT_TEXT} for one backup.`);
     }
     total += info.size;
     // Allow for two base64 encodings, JSON, and the vault keys before allocating.
-    if (total > MAX_BACKUP_BYTES / 2) throw new WalletError("NOT_AVAILABLE", `This wallet is too large for one backup. The limit is ${BACKUP_LIMIT_TEXT}.`);
+    if (total > MAX_BACKUP_BYTES / 2) throw new WalletError("NOT_AVAILABLE", `There is too much here for one backup. The limit is ${BACKUP_LIMIT_TEXT}.`);
     count += 1;
     if (count > MAX_CARRIED_FILES) {
-      throw new WalletError("INTERNAL", "This wallet has too many files to back up in one go.");
+      throw new WalletError("INTERNAL", "There are too many files here for one backup.");
     }
     files[relative] = readFileSync(absolute).toString("base64");
   };
@@ -179,7 +179,7 @@ function carriedFiles(dataDir: string): Record<string, string> {
   }
   take(ARCHIVE_FILE);
   if (files["state.json"] && !files[ARCHIVE_FILE] && JSON.parse(Buffer.from(files["state.json"], "base64").toString()).moneyArchiveId)
-    throw new WalletError("INTERNAL", "The wallet receipt archive is missing.");
+    throw new WalletError("INTERNAL", "The archive of your receipts is missing.");
   take("earn");
   take("job-exchange");
   return files;
@@ -203,7 +203,7 @@ export async function createBackup(input: {
     throw new WalletError("NOT_AVAILABLE", "Practice money is not real, so there is nothing to back up.");
   }
   if (!input.vault.has(MAIN_KEY)) {
-    throw new WalletError("NOT_FOUND", "This wallet has no keys to back up yet.");
+    throw new WalletError("NOT_FOUND", "There is nothing to back up yet.");
   }
   const header: BackupHeader = {
     format: BACKUP_FORMAT,
@@ -246,7 +246,7 @@ export async function createBackup(input: {
         sealed: sealed.toString("base64"),
       };
       const text = `${JSON.stringify(file)}\n`;
-      if (Buffer.byteLength(text) > MAX_BACKUP_BYTES) throw new WalletError("NOT_AVAILABLE", `This wallet is too large for one backup. The limit is ${BACKUP_LIMIT_TEXT}.`);
+      if (Buffer.byteLength(text) > MAX_BACKUP_BYTES) throw new WalletError("NOT_AVAILABLE", `There is too much here for one backup. The limit is ${BACKUP_LIMIT_TEXT}.`);
       return { text, header };
     } finally {
       key.fill(0);
@@ -486,7 +486,7 @@ export async function restoreBackup(input: {
     throw new WalletError("INTERNAL", "The wallet needs an absolute folder to keep its files in.");
   }
   if (input.ownerSecret === undefined && lockedFolder(input.dataDir))
-    throw new WalletError("NOT_ALLOWED", "The wallet here is locked with its owner's passphrase. Restore in AgenC Market for Grok Bot.");
+    throw new WalletError("NOT_ALLOWED", "The money here is locked with its owner's passphrase. Restore in AgenC Market for Grok Bot.");
   const { header, content } = openBackup(input.text, input.password);
   assertSameMoney(header, input.network);
   const ids = Object.keys(content.keys);
@@ -528,7 +528,7 @@ export async function restoreBackup(input: {
     writes.push({ file: path.join(input.dataDir, safe), bytes });
   }
 
-  if (!Object.hasOwn(content.files, "state.json")) throw new WalletError("BAD_REQUEST", "The backup is missing its wallet records.");
+  if (!Object.hasOwn(content.files, "state.json")) throw new WalletError("BAD_REQUEST", "This backup is not complete: its records are missing.");
   if (content.business) writes.push({file: path.join(input.dataDir, BUSINESS_FILE), bytes: Buffer.from(JSON.stringify(content.business))});
   mkdirSync(input.dataDir, { recursive: true, mode: 0o700 });
   const release = acquireServiceLock(input.dataDir);

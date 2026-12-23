@@ -137,7 +137,7 @@ function text(value: unknown, what: string): string {
 
 function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options: ServeWalletOptions): Handlers {
   const book = () => {
-    if (!grants) throw new WalletError("NOT_AVAILABLE", "Pairing is unavailable on this wallet.");
+    if (!grants) throw new WalletError("NOT_AVAILABLE", "Pairing is not available here.");
     return grants;
   };
   const installation = (session: Session) => {
@@ -170,7 +170,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     ...lock,
     ...featureRoutes(wallet, rooms),
     "connections.invite": async p => {
-      if (!wallet.hasAgent(p.agentId)) throw new WalletError("NOT_FOUND", "Choose an existing wallet agent.");
+      if (!wallet.hasAgent(p.agentId)) throw new WalletError("NOT_FOUND", "Choose one of your agents.");
       return book().invite(p);
     },
     "connections.attach": async (_,s) => book().attach(installation(s).id),
@@ -491,7 +491,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
   await prepareSocketPath(options.socketPath);
 
   function authenticate(hello: RpcHello): Session | string {
-    if (typeof hello.token !== "string") return "The wallet did not accept that credential.";
+    if (typeof hello.token !== "string") return "Market did not accept that credential.";
     if (sameSecret(hello.token, options.ownerToken)) {
       if (hello.actAs === undefined) return { role: "owner", agentId: null };
       if (typeof hello.actAs !== "string" || !options.agentExists(hello.actAs)) {
@@ -505,7 +505,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
         return { role: "agent", agentId: hello.actAs };
       }
     }
-    return "The wallet did not accept that credential.";
+    return "Market did not accept that credential.";
   }
 
   /** The proofs this service gives for a proof hello: its owner credential's, and the named agent's. */
@@ -528,7 +528,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
         sameProof(proof, helloProof(agentToken(options.ownerToken, context.actAs), "client", context))) {
       return { role: "agent", agentId: context.actAs };
     }
-    return "The wallet did not accept that credential.";
+    return "Market did not accept that credential.";
   }
 
   const accept = (socket: Socket, paired: boolean) => {
@@ -640,7 +640,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
           respond({
             id: request.id,
             ok: false,
-            error: { code: "BAD_REQUEST", message: "The wallet does not know that request." },
+            error: { code: "BAD_REQUEST", message: "Market does not know that request." },
           });
           return;
         }
@@ -656,7 +656,7 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               code: "NOT_ALLOWED",
               message: ["jobs.askChanges", "jobs.dispute", "jobs.confirmReview"].includes(request.method)
                 ? "Review the current delivery and confirm this decision in Market."
-                : "Only the person who owns this wallet can do that.",
+                : "Only the owner of this balance can do that.",
             },
           });
           return;

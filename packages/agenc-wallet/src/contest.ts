@@ -45,7 +45,7 @@ export async function contestRegistration(chain: Chain, payer: Address, newId: s
   if (registrations.some(item => {
     const agent = getAgentRegistrationDecoder().decode(item.data);
     return agent.status !== AgentStatus.Inactive || Buffer.from(agent.reserved).toString("ascii") !== "RETD";
-  })) throw new WalletError("NOT_AVAILABLE", "The paying wallet needs an active creator registration.");
+  })) throw new WalletError("NOT_AVAILABLE", "The registration for posting contests is not active.");
   return { agentId: newId, rent: (await chain.getMinimumBalanceForRentExemption(566)).toString(), stake: config.minAgentStake.toString() };
 }
 

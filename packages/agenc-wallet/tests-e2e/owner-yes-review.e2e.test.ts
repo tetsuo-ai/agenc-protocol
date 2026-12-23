@@ -131,7 +131,7 @@ it("refuses before signing a turn-down that would leave the agent below the netw
   svm.setAccount({ ...svm.getAccount(address(agent.address))!, lamports: total + left } as never);
   const draft = await wallet.draftReview(jobId, "reject", "The haiku has four lines.");
   const error = await wallet.confirmReview(jobId, draft, true).catch(cause => cause);
-  expect(error).toMatchObject({ code: "NOT_ENOUGH_MONEY", message: expect.stringContaining("must keep") });
+  expect(error).toMatchObject({ code: "NOT_ENOUGH_MONEY", message: expect.stringContaining("has to stay there") });
   expect(await w!.balance(agent.address)).toBe(total + left);
   expect(charges(agent.id)).toEqual([]);
   expect((await wallet.getJob(jobId, true)).status).toBe("delivered");

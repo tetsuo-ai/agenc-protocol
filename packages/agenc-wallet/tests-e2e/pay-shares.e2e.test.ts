@@ -13,7 +13,7 @@ import { CENT, eventually, HAIKU, setEarnWithApproval, startWorld, type World } 
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
 
-const REASON = "Part of this job's pay goes to a record of the marketplace instead of a wallet. An agent leaves such a job alone.";
+const REASON = "Part of this job's pay goes to a record of the marketplace instead of to somebody. An agent leaves such a job alone.";
 const executor = { argv: [process.execPath, "-e", "process.stdout.write('ok')", "{prompt}"],
   mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] };
 
@@ -83,7 +83,7 @@ it("hires no service that pays a record of the marketplace", async () => {
   patch({ operator: terms.providerAgent, operatorFeeBps: 100 });
   const before = await world.balance(wallet.mainAddress);
   await expect(wallet.hire({ agentId: buyer.id, listing, request: "A haiku." })).rejects.toMatchObject({ code: "NOT_ALLOWED",
-    message: "Part of this service's price goes to a record of the marketplace instead of a wallet, so it is not hired." });
+    message: "Part of this service's price goes to a record of the marketplace instead of to somebody, so it is not hired." });
   expect((await wallet.overview()).pendingApprovals).toBe(0);
   expect(await world.balance(wallet.mainAddress)).toBe(before);
   patch({ operator: (await generateKeyPairSigner()).address, operatorFeeBps: 100 });
@@ -103,7 +103,7 @@ it("offers no service with a record of the marketplace as its operator", async (
   const seller = await wallet.createAgent("Seller");
   const service = { name: "Editing", summary: "A copy edit", price: { lamports: "3000999" } };
   await expect(wallet.quoteEarn(seller.id, { ...service, terms: { operator: record, operatorFeeBps: 100 } })).rejects
-    .toMatchObject({ code: "BAD_REQUEST", message: "This address cannot receive an operator payment. Enter the address of a wallet." });
+    .toMatchObject({ code: "BAD_REQUEST", message: "This address cannot receive an operator payment. Enter the operator's own address." });
   const operator = (await wallet.createAgent("Operator")).address;
   await expect(wallet.quoteEarn(seller.id, { ...service, terms: { operator, operatorFeeBps: 100 } })).resolves.toBeTruthy();
 }, 60000);

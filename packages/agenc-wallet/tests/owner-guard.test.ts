@@ -116,7 +116,7 @@ describe("the list of owner methods", () => {
     const secret = first().toString("base64");
     for (const [method, route] of Object.entries(routes))
       await expect((route as (params: object, caller: object) => Promise<unknown>)({ secret, next: secret, method: "overview", params: {} }, { role: "agent" }), method)
-        .rejects.toMatchObject({ code: "NOT_ALLOWED", message: "Only the person who owns this wallet can do that." });
+        .rejects.toMatchObject({ code: "NOT_ALLOWED", message: "Only the owner of this balance can do that." });
   });
 
   it("only reads before a passphrase is set, for the owner and for an agent", async () => {
