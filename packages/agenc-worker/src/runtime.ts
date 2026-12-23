@@ -69,7 +69,7 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound } from "./revision-budget.js";
+import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration } from "./own-registration.js";
@@ -419,6 +419,8 @@ export type WorkerAgent = {
   /** False only in dry-run when the agent is not registered yet. */
   registered: boolean;
   justRegistered: boolean;
+  /** How many jobs its registration counted in its hands when it was read. */
+  activeTasks?: number;
 };
 
 const LAMPORTS_PER_SOL = 1_000_000_000n;
@@ -840,7 +842,7 @@ export async function ensureRegistered(
       });
     }
     ctx.config.capabilities = effectiveCapabilities(ctx.config.capabilities, registration.capabilities);
-    return { agentId, agentPda, registered: true, justRegistered: false };
+    return { agentId, agentPda, registered: true, justRegistered: false, activeTasks: registration.activeTasks };
   }
   if (ctx.dryRun) {
     ctx.log({ event: "agent.would-register", agentPda, dryRun: true });
@@ -1645,6 +1647,8 @@ async function releaseBeforeGraceEnds(
 
 /** The start of the reason of a job given back because the seller's job room did not become ready in time. */
 export const ROOM_NOT_READY = "the job room was not ready";
+/** How often a running worker compares the jobs it holds on the marketplace with its journal. */
+const FORGOTTEN_CLAIMS_EVERY_MS = 60 * 60_000;
 /** The start of the reason of a job given back because its buyer never handed over the private files it names. */
 export const BUYER_FILES_MISSING = "the buyer's private files did not arrive";
 
@@ -3692,8 +3696,8 @@ export async function resumeOpenClaim(
         // delivered: its claim ran out and the task reopened, or the task
         // was cancelled. Keep it, with why, instead of dropping it.
         const reopened = decodedTask?.status === TaskStatus.Open;
-        if (ctx.byHand && !reopened && decodedTask?.status !== TaskStatus.Cancelled) {
-          // By hand the folder can have come back older than the chain: the work was handed in and paid, and its accounts
+        if (!reopened && decodedTask?.status !== TaskStatus.Cancelled) {
+          // The folder can have come back older than the chain: the work was handed in and paid, and its accounts
           // are closed. The finalized transaction that settled this task with this worker says so.
           const paid = await ctx.findSettlementSignature?.(task, agent.agentPda).catch(() => undefined);
           if (paid === undefined && ctx.findSettlementSignature) return { status: "held", task };
@@ -3918,6 +3922,13 @@ export async function resumeOpenClaim(
     return { status: "execution-failed", task, reason };
   }
   clearFetchWaits(ctx, task);
+  try {
+    await budgetTakenOverClaim(ctx, agent, task, decodedTask, listingMetadata, parseJobBrief(JSON.parse(new TextDecoder().decode(verified.content))).acceptance);
+  } catch (error) {
+    ctx.log({ event: "task.execution-not-ready", task, reason: formatDiagnosticError(error) });
+    await releaseBeforeGraceEnds(ctx, agent, task, decodedTask, ROOM_NOT_READY);
+    return { status: "held", task };
+  }
   if (changesRequest) {
     const payload = JSON.parse(Buffer.from(verified.content).toString("utf8"));
     try {
@@ -3988,6 +3999,29 @@ export async function resumeOpenClaim(
     });
   }
   return executeAndSubmit(ctx, agent, task, decodedTask, prompt, verified, revisionRound ? reviewInputs : undefined, listingMetadata, revisionRound ? bytesToHex(new Uint8Array(submission!.account.rejectionHash)) : undefined, changesRequest?.attachments.length);
+}
+
+/**
+ * A claim that was taken over from the marketplace gets the model budget that a new claim of this job would get, or the one
+ * it was admitted with when its ledger is still there. Once: after that the journal and the ledger know it.
+ */
+async function budgetTakenOverClaim(ctx: WorkerContext, agent: WorkerAgent, task: Address, decodedTask: Task,
+  listingMetadata: Uint8Array | null, acceptance: string[]): Promise<void> {
+  const state = loadState(ctx.stateDir), marker = state.openClaim;
+  if (!ctx.modelBudgetForTask || !ctx.modelSpendDir || marker?.task !== task || marker.modelBudget !== undefined) return;
+  const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
+  const ledger = join(ctx.modelSpendDir, ctx.signer.address + "-" + claim), unspent = unspentClaim(ledger);
+  if (unspent === null) return;
+  const total = unspent.budget ?? await ctx.modelBudgetForTask(decodedTask, task, listingMetadata);
+  if (!Number.isSafeInteger(total) || total <= 0) throw Object.assign(new Error("This job has no valid model budget."), { name: "ExecutorBudgetError" });
+  const executor = ctx.executorIdentity?.();
+  if (executor && unspent.budget === undefined) pinClaim(ledger, executor, total, ctx.executorProgram?.());
+  const correct = !!(marker.chosen && ctx.reviewRoom && ctx.chosenCorrectionFits?.(acceptance) !== false);
+  const budget = claimBudget(total, ctx.reserveRevisionBudget === true && decodedTask.taskType === TaskType.Exclusive, correct);
+  const round = marker.revisionSubmissionCount ?? 0;
+  // A round for the buyer's changes has only what was set aside for it.
+  marker.modelBudget = round === 0 ? budget : budget.revisionRound === 0 && round <= 2 ? budgetForRevision(budget, round)! : { totalCents: total, remainingCents: 0 };
+  saveState(ctx.stateDir, state);
 }
 
 /** One observed settlement (or terminal outcome) for a tracked submission. */
@@ -4584,37 +4618,51 @@ export type TickResult = {
 };
 
 /**
- * A job this worker holds on the marketplace and its journal does not know: the folder came back some minutes older than
- * the chain (a new computer with an earlier copy), or the journal was lost. Nobody would hand it in or give it back, and
- * its deposit would go to the buyer. It is taken over as the job in hand, and one that was handed in already is booked by
- * `resumeOpenClaim` like every delivery found on the chain. Only for work by hand, where somebody can go on with it.
+ * The jobs this worker holds on the marketplace and its journal does not know: the folder came back some minutes older than
+ * the chain (a new computer with an earlier copy, or one that was set back to an earlier state), or the journal was lost.
+ * Nobody would hand them in or give them back, nobody would collect the pay of a delivered one, and a deposit would go to
+ * the buyer. Each is taken over as the job in hand, and `resumeOpenClaim` goes on from what the chain says: one that was
+ * handed in already is booked like every delivery found there, and any other is done as this worker does its jobs. Nothing is
+ * claimed or handed in a second time. `active`: how many jobs the registration counted just now, when that is known.
+ * `waits`: one is left until the job in hand is done.
  */
-export async function takeOverForgottenClaims(ctx: WorkerContext, agent: WorkerAgent): Promise<void> {
-  const registration = await ctx.readAccount(agent.agentPda);
-  // Most starts end here, for one request.
-  if (!registration?.length || getAgentRegistrationDecoder().decode(registration).activeTasks === 0) return;
+export async function takeOverForgottenClaims(ctx: WorkerContext, agent: WorkerAgent, active?: number): Promise<{ waits: boolean; outcome: ProcessOutcome | null }> {
+  let outcome: ProcessOutcome | null = null;
+  if (active === undefined) {
+    const registration = await ctx.readAccount(agent.agentPda);
+    active = registration?.length ? getAgentRegistrationDecoder().decode(registration).activeTasks : 0;
+  }
+  // Most looks end here, for one request at most.
+  if (active === 0) return { waits: false, outcome };
   const claims = await listClaimsForWorker(ctx.gpa, agent.agentPda);
   claims.sort((a, b) => Number(a.account.claimedAt - b.account.claimedAt));
-  for (const { account: claim } of claims) {
+  for (const { address, account: claim } of claims) {
     const { task } = claim;
     const knows = ({ openClaim, submissions, failedJobs }: WorkerState) => openClaim?.task === task || [...submissions, ...failedJobs].some(row => row.task === task);
     if (knows(loadState(ctx.stateDir))) continue;
     const data = await readTask(ctx, task);
-    if (data === null || data.taskType === TaskType.Competitive) continue;
+    if (data === null) continue;
     const [spec, hire] = await Promise.all([
       fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount, ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) }).catch(() => null),
-      hireBindingForClaim(ctx, task, agent.agentPda).catch(() => null)]);
+      // Whether it is an order has to be known only where the owner chooses one kind of job and not the other.
+      hireBindingForClaim(ctx, task, agent.agentPda).catch(error => {
+        if (ctx.byHand || waitsForChoice(ctx, true) === waitsForChoice(ctx, false)) return null;
+        throw error;
+      })]);
     const title = spec === null ? undefined : jobTitle(spec.content);
     const labels = { ...(title !== undefined && { title }), ...(hire?.listing && { listing: hire.listing as string }) };
     const state = loadState(ctx.stateDir);
-    // One job in hand at a time. The journal's own comes first, and the next start finds this one again.
-    if (state.openClaim !== null) { ctx.log({ event: "task.forgotten-claim-waits", task }); return; }
-    state.openClaim = { task, claimedAt: new Date(Number(claim.claimedAt) * 1000).toISOString(), phase: "claimed", chosen: true,
+    // One job in hand at a time. The journal's own comes first, and a later look finds this one again.
+    if (state.openClaim !== null) { ctx.log({ event: "task.forgotten-claim-waits", task }); return { waits: true, outcome }; }
+    if (!ctx.byHand && ctx.modelBudgetForTask && ctx.modelSpendDir) enrollClaimBudget(ctx.modelSpendDir, ctx.signer.address, address);
+    state.openClaim = { task, claimedAt: new Date(Number(claim.claimedAt) * 1000).toISOString(), phase: "claimed",
+      ...((ctx.byHand || waitsForChoice(ctx, hire?.isHire === true)) && { chosen: true }),
       ...(unwrapOption(data.rewardMint) === USDC_MINT && { rewardValue: money(data.rewardAmount, USDC_MINT, 6) }), ...labels };
     saveState(ctx.stateDir, state);
     ctx.log({ event: "task.claimed", task, signature: null, parentTask: null, recovered: true, ...labels });
-    await resumeOpenClaim(ctx, agent);
+    outcome = await resumeOpenClaim(ctx, agent);
   }
+  return { waits: false, outcome };
 }
 
 /**
@@ -4632,6 +4680,11 @@ export async function runTickOnce(ctx: WorkerContext): Promise<TickResult> {
     releaseLock();
   }
 }
+
+const unreadClaims = (ctx: WorkerContext) => (error: unknown) => {
+  ctx.log({ event: "task.forgotten-claims-unread", reason: formatDiagnosticError(error) });
+  return null;
+};
 
 async function runTickOnceLocked(ctx: WorkerContext): Promise<TickResult> {
   // Fail before registration, discovery, or any transaction when the operator
@@ -4651,6 +4704,9 @@ async function runTickOnceLocked(ctx: WorkerContext): Promise<TickResult> {
   await runUpkeep(ctx, agent);
   let outcome: ProcessOutcome | null = await resumeOpenClaim(ctx, agent);
   let candidateCount = 0;
+  if (outcome === null && agent.registered && !ctx.dryRun) {
+    outcome = await takeOverForgottenClaims(ctx, agent, agent.activeTasks).then(found => found.outcome, unreadClaims(ctx));
+  }
   if (outcome === null) {
     const state = loadState(ctx.stateDir);
     const candidates = await listClaimCandidates(ctx, state);
@@ -4734,14 +4790,18 @@ async function runUpLocked(
   let lastUpkeepAt = monotonicMs();
   await runUpkeep(ctx, agent, upkeepMemory);
   await resumeOpenClaim(ctx, agent);
-  let claimsKnown = ctx.byHand !== true;
-  ctx.claimsKnown = () => claimsKnown;
+  let looked = false, lookAgainAt = 0;
+  ctx.claimsKnown = () => looked || !ctx.byHand;
+  // Again from time to time: the folder can go back under a worker that runs, and a second job waits until the first is done.
   const findForgottenClaims = async (): Promise<void> => {
-    if (claimsKnown) return;
-    await takeOverForgottenClaims(ctx, agent);
-    claimsKnown = true;
+    if (ctx.dryRun || (looked && (monotonicMs() < lookAgainAt || ctx.discoveryHeld?.()))) return;
+    // Nothing can be taken over beside a job in hand. By hand the first look still says what this worker holds.
+    if ((looked || !ctx.byHand) && loadState(ctx.stateDir).openClaim !== null) return;
+    const { waits } = await takeOverForgottenClaims(ctx, agent, looked ? undefined : agent.activeTasks);
+    looked = true;
+    lookAgainAt = waits ? 0 : monotonicMs() + FORGOTTEN_CLAIMS_EVERY_MS;
   };
-  await findForgottenClaims().catch(error => ctx.log({ event: "task.forgotten-claims-unread", reason: formatDiagnosticError(error) }));
+  await findForgottenClaims().catch(unreadClaims(ctx));
 
   // Serialize every state-touching step through one chain: candidate
   // processing and timer-driven settlement checks never interleave. Steps

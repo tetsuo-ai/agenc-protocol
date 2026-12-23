@@ -361,6 +361,11 @@ Notes:
   is retained (up to the fail-closed 10,000-record ceiling); the hot file keeps
   the newest 1,000 settled records and rejects files above 16 MiB. On-chain
   settlement history remains the canonical long-term receipt.
+  A folder that came back older than the marketplace, from a backup or a
+  snapshot, does not lose its jobs: at each start, and once an hour while `up`
+  runs, the worker asks which jobs it holds there and takes over one it does
+  not know here. One that was handed in is booked and collected. Any other is
+  done from the start and handed in once.
 
 ## Programmatic use
 

@@ -1241,6 +1241,8 @@ export class AgencWallet {
   #currentSolUsd: number | null = null;
   #feeRate: { at: number; bps: number | null } | null = null;
   readonly #polls: PollPolicy;
+  /** Agents that take no jobs now, and whose journal was compared with the marketplace once since this start. */
+  readonly #jobsCompared = new Set<string>();
 
   private constructor(
     config: WalletConfig,
@@ -1500,7 +1502,14 @@ export class AgencWallet {
   }
 
   async #startDrain(agent: AgentRecord): Promise<void> {
-    if (this.#closed || agent.earn.retiredAt != null || !this.#earn.hasUnfinishedJob(agent.id)) return;
+    if (this.#closed || agent.earn.retiredAt != null) return;
+    if (!this.#earn.hasUnfinishedJob(agent.id)) {
+      // Its folder can have come back older than a job it holds. Without an answer soon the next pass asks again.
+      if (this.#jobsCompared.has(agent.id) || this.#polls.held()) return;
+      const more = await reviewRead(this.#earn.holdsForgottenJobs(agent.id));
+      if (more !== null) this.#jobsCompared.add(agent.id);
+      if (!more) return;
+    }
     const signer = await this.#signer(agent.keyId);
     const earn = this.#agentRecord(agent.id).earn;
     if (this.#closed || (earn.enabled && !earn.pendingEnable)) return;
@@ -11769,6 +11778,15 @@ export class AgencWallet {
     if (notice.type === "state" && this.#earn.state(agentId).state === "working") {
       const marker = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
       if (marker) this.#backgroundWork(this.#sellerParties(agentId, marker.task, true).then(() => {}));
+    }
+    if (notice.type === "job-changed" && notice.found) {
+      const entry = this.#earn.jobs(agentId).find((job) => job.task === notice.task), jobId = `earn_${agentId}_${notice.task}`;
+      this.#store.update((draft) => {
+        const agent = draft.agents[agentId];
+        if (agent) this.#note(draft, { kind: "note", agentId, jobId,
+          text: `${entry?.title ? `The job "${this.#earnedJobName(agent, entry)}"` : "A job"} was missing here. It was found on the marketplace.` });
+      });
+      this.#emit({ type: "activity" });
     }
     if (notice.type === "repeated") {
       const entry = this.#earn.jobs(agentId).find((job) => job.task === notice.task), jobId = `earn_${agentId}_${notice.task}`;

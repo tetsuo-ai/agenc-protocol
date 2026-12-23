@@ -3,7 +3,7 @@ import { findWorkerStatsPda, signerChecksBeforeBlockhash, toAgencError, type Blo
 import { mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { address, type Address, type TransactionSigner } from "@solana/kit";
+import { address, getAddressEncoder, type Address, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgentStatus,
@@ -17,6 +17,7 @@ import {
   findTaskSubmissionPda,
   getTaskClaimDecoder,
   getTaskClaimEncoder,
+  getAgentRegistrationDecoder,
   getAgentRegistrationEncoder,
   getHireRecordEncoder,
   getServiceListingEncoder,
@@ -61,7 +62,7 @@ import {
 import { ONE_TRY_OVER } from "../src/one-job.js";
 import { jobAccounts, rewardAfterShares, SHARE_TO_RECORD } from "../src/pay-shares.js";
 import { resultDataFromHashHex, sha256Hex } from "../src/result.js";
-import { bytesToHex, emptyState, loadState, observeWorkerSaves, readJobEvidence, saveState } from "../src/state.js";
+import { bytesToHex, emptyState, hexToBytes, loadState, observeWorkerSaves, readJobEvidence, saveState } from "../src/state.js";
 
 const TASK = address("F1qYyDAYYS1sLxq5nDprfNknnwGPo7ssyKvhScv6f8Uc");
 const CREATOR = address("7Y9dRMi8ZtyDjLdSpzUCsxDgHooZTfp3RyYs2eZWmL39");
@@ -3597,6 +3598,23 @@ describe("upkeep that cannot read the chain", () => {
     expect(events.find((event) => event.event === "upkeep.failed")).toMatchObject({
       reason: expect.stringMatching(/rpc answered 503/),
     });
+  });
+
+  it("does a job that the marketplace says it holds and its journal does not know, once", async () => {
+    const { stateDir, ctx, events, submitTaskResult } = await workerWithUpkeepDown();
+    const { agentIdHex } = loadState(stateDir), [agentPda] = await findAgentPda({ agentId: hexToBytes(agentIdHex!) });
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: agentPda });
+    saveState(stateDir, { ...emptyState(), agentIdHex });
+    const read = ctx.readAccount, holds = getAgentRegistrationDecoder().decode((await read(agentPda))!);
+    ctx.readAccount = async account => account === agentPda ? new Uint8Array(getAgentRegistrationEncoder().encode({ ...holds, activeTasks: 1 })) : read(account);
+    const worker = Buffer.from(getAddressEncoder().encode(agentPda));
+    ctx.gpa = { getProgramAccounts: async ({ filters }: { filters: { memcmp?: { bytes: Uint8Array } }[] }) =>
+      filters.some(({ memcmp }) => memcmp && worker.equals(Buffer.from(memcmp.bytes))) ? [{ address: claimPda, data: claimData(claimPda, agentPda) }] : [] } as unknown as typeof ctx.gpa;
+    expect((await runTickOnce(ctx)).outcome).toMatchObject({ status: "submitted", task: TASK });
+    expect(events.find(({ event }) => event === "task.claimed")).toMatchObject({ task: TASK, recovered: true });
+    expect((await runTickOnce(ctx)).outcome).toBeNull();
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, submissions: [{ task: TASK }] });
   });
 
   it("keeps the wallet guard on the continuous worker lane", async () => {

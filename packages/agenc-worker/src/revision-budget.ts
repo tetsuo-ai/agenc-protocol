@@ -84,6 +84,18 @@ export function requireClaimExecutor(dir: string, executor: string, legacyPrivat
   throw Object.assign(new Error("The executor that took this claim is unavailable."),{name:"ExecutorCapabilityError"});
 }
 
+/**
+ * What the ledger says of a claim whose journal knows no budget. `{}`: it was only enrolled, so it was taken over from the
+ * marketplace and nothing ran for it. With `budget`: it was admitted with that much, and no round of it began. Null for every
+ * other claim: nobody knows what it spent.
+ */
+export function unspentClaim(dir: string): { budget?: number } | null {
+  if (!existsSync(join(dir, "format")) || readdirSync(dir).some(name => /^(?:-1|\d|\.agent-active)/.test(name))) return null;
+  if (!existsSync(join(dir, "admission"))) return existsSync(join(dir, "signature-attempt")) ? null : {};
+  const { budget } = JSON.parse(readFileSync(join(dir, "admission"), "utf8")) as { budget?: unknown };
+  return typeof budget === "number" && Number.isSafeInteger(budget) && budget > 0 ? { budget } : null;
+}
+
 // Each numbered round has its own measured counters in the durable claim directory.
 export function claimModelCounts(dir: string, justReserved?: number): { tokens: number; calls: number } {
   let tokens = 0, calls = 0;

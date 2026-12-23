@@ -50,6 +50,7 @@ import {
   readMinAgentStake,
   registrationFundingRequirement,
   resumeOpenClaim,
+  takeOverForgottenClaims,
   rewardAfterShares,
   runUp,
   runExecutor,
@@ -347,7 +348,8 @@ export interface EarnedJob {
 
 export type EarnNotice =
   | { type: "state" }
-  | { type: "job-changed"; task: string; submitted?: boolean }
+  /** `found`: the journal did not know this job. It was found on the marketplace. */
+  | { type: "job-changed"; task: string; submitted?: boolean; found?: boolean }
   | { type: "claim-ended"; task: string; reason: "released" | "expired" | "closed" }
   | { type: "paid"; task: string; mint?: string | undefined; earnedLamports: bigint; signature: string | null }
   | { type: "failed"; task: string; failure: EarnFailure }
@@ -729,6 +731,16 @@ export class EarnHost {
   /** Include a claim awaiting upload/submission recovery, even after its loop ends. */
   hasUnfinishedJob(agentId: string): boolean {
     return this.#running.get(agentId)?.state === "working" || this.#hasUnreleasedClaim(agentId);
+  }
+
+  /**
+   * Whether the marketplace counts more jobs in this worker's hands than its journal knows. Then the folder came back older
+   * than those jobs, and a recovery run takes them over.
+   */
+  async holdsForgottenJobs(agentId: string): Promise<boolean> {
+    const active = (await this.registration(agentId))?.account.activeTasks ?? 0;
+    const { openClaim, submissions, failedJobs } = loadState(this.stateDir(agentId));
+    return active > (openClaim ? 1 : 0) + submissions.filter(row => !row.settled).length + failedJobs.filter(job => !job.claimReleased).length;
   }
 
   #hasUnreleasedClaim(agentId: string): boolean {
@@ -1992,11 +2004,13 @@ export class EarnHost {
       entry.dispatch = work => serial(() => { signal.throwIfAborted(); return work(ctx, worker, signal); });
       entry.finishStartup();
       const upkeepMemory: UpkeepMemory = new Map();
+      let unknown = true;
       while (!signal.aborted) {
         try {
           await serial(async () => {
             await checkSettlements(ctx, worker);
             await resumeOpenClaim(ctx, worker);
+            if (unknown && loadState(ctx.stateDir).openClaim === null) unknown = (await takeOverForgottenClaims(ctx, worker)).waits;
             await runUpkeep(ctx, worker, upkeepMemory);
             await checkSettlements(ctx, worker);
           });
@@ -2004,7 +2018,7 @@ export class EarnHost {
           this.#log(`earn ${agent.agentId}: recovering: ${describeError(error)}`);
         }
         const state = loadState(ctx.stateDir);
-        if (state.openClaim === null && state.failedJobs.every((job) => job.claimReleased)) return;
+        if (!unknown && state.openClaim === null && state.failedJobs.every((job) => job.claimReleased)) return;
         await delay(ctx.config.pollIntervalMs, undefined, { signal }).catch(() => undefined);
       }
       entry.dispatch = null;
@@ -2124,7 +2138,8 @@ export class EarnHost {
       case "task.claimed":
       case "task.submitted":
       case "task.submission-recovered":
-        if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task, submitted: event.event !== "task.claimed" });
+        if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task, submitted: event.event !== "task.claimed",
+          found: event.event === "task.claimed" && event.recovered === true });
         break;
       case "settlement.auto-accepted":
         if (typeof event.task === "string") this.#notify(agentId, { type: "job-changed", task: event.task });

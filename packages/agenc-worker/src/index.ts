@@ -111,6 +111,7 @@ export {
   SELLER_SETUP_FAILURE,
   SELLER_SETUP_KEPT,
   resumeOpenClaim,
+  takeOverForgottenClaims,
   settleChosenSend,
   pendingChosenSend,
   runTickOnce,

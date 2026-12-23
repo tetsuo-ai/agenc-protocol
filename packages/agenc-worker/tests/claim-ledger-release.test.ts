@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claimSignatureJournal } from "../src/claim-admission.js";
-import { enrollClaimBudget, spendClaimRound } from "../src/revision-budget.js";
+import { enrollClaimBudget, pinClaim, spendClaimRound, unspentClaim } from "../src/revision-budget.js";
 const dirs: string[] = [];
 const root = () => { const dir=mkdtempSync(join(tmpdir(),"claim-upgrade-")); dirs.push(dir); return dir; };
 afterEach(()=>{for(const dir of dirs.splice(0)) rmSync(dir,{recursive:true,force:true});});
@@ -79,4 +79,24 @@ it("lets a claim that can never land be signed again, and only one that ran noth
   expect(other.exists()).toBe(true);
   // Nothing reserved at all: nothing to clear.
   expect(claimSignatureJournal(dir, "seller", "task3", "claim3").clearNeverLanded("Sig5555")).toBe(false);
+});
+
+it("knows a claim that spent nothing from every other one", () => {
+  const all = root(), dir = join(all, "seller-claim"), enroll = () => enrollClaimBudget(all, "seller" as never, "claim" as never);
+  expect(unspentClaim(dir)).toBeNull();
+  // Taken over from the marketplace: enrolled, and nothing else.
+  enroll();
+  expect(unspentClaim(dir)).toEqual({});
+  // Admitted with a budget, and no round of it began.
+  pinClaim(dir, "core", 40);
+  expect(unspentClaim(dir)).toEqual({ budget: 40 });
+  spendClaimRound(all, "seller" as never, "claim" as never, 0, 24);
+  expect(unspentClaim(dir)).toBeNull();
+  // Signed for here, but no budget is known: a claim from before budgets, or one for work by hand.
+  rmSync(dir, { recursive: true });
+  enroll();
+  writeFileSync(join(dir, "signature-attempt"), "");
+  expect(unspentClaim(dir)).toBeNull();
+  pinClaim(dir, "by-hand");
+  expect(unspentClaim(dir)).toBeNull();
 });
