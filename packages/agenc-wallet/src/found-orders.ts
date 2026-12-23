@@ -10,12 +10,13 @@
 // A service that went on offer in between is the other way round: it stays on offer for everybody, nobody does its orders,
 // and only this wallet can take it off. So one that is in no record is taken off offer.
 import { getAddressEncoder, type Address } from "@solana/kit";
-import { fetchAndVerifyJobSpec, parseJobBrief } from "@tetsuo-ai/agenc-worker";
-import { getTaskDecoder, getTaskDiscriminatorBytes, resolveProgramAccountsTransport, TASK_CREATOR_OFFSET, TaskType, values, type Task } from "@tetsuo-ai/marketplace-sdk";
+import { fetchAndVerifyJobSpec, findOwnRegistration, parseJobBrief } from "@tetsuo-ai/agenc-worker";
+import { facade, findTaskValidationConfigPda, getTaskDecoder, getTaskDiscriminatorBytes, getTaskValidationConfigDecoder, resolveProgramAccountsTransport, TASK_CREATOR_OFFSET, TaskType, values, type Task } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { jobTitle, UNTITLED_JOB } from "./client/job-title.js";
 import type { WalletOverview } from "./client/types.js";
-import { describeError } from "./errors.js";
+import { isContest } from "./contest.js";
+import { describeError, WalletError } from "./errors.js";
 import { readHireRecord, taskStatusName } from "./market.js";
 import type { MarketServices } from "./services.js";
 import type { JobRecord, StateStore, WalletState } from "./store.js";
@@ -55,8 +56,8 @@ async function ordersOf(chain: Chain, creator: Address): Promise<{ address: Addr
     { memcmp: { offset: TASK_CREATOR_OFFSET, bytes: Uint8Array.from(getAddressEncoder().encode(creator)) } },
   ] });
   return rows.map(({ address, data }) => ({ address, task: getTaskDecoder().decode(data) }))
-    // Contests have a place of their own in the records.
-    .filter(({ task }) => task.creator === creator && task.taskType !== TaskType.Competitive);
+    // The wallet posts no race.
+    .filter(({ task }) => task.creator === creator && (task.taskType !== TaskType.Competitive || isContest(task)));
 }
 
 const hex = (bytes: ArrayLike<number>) => values.bytesToHex(Uint8Array.from(bytes));
@@ -65,6 +66,25 @@ const recordOf = (state: Readonly<WalletState>, address: Address, task: Task): J
   const id = hex(task.taskId);
   return Object.values(state.jobs).find((job) => job.task === address || job.taskIdHex === id);
 };
+
+/** Without its text nobody can say whether a delivery is what was ordered. */
+export function requireOrderText(job: JobRecord): void {
+  if (job.found && !job.found.text)
+    throw new WalletError("NOT_AVAILABLE", "The text of this order could not be read yet. AgenC goes on trying. Look again in a few minutes.", { retryable: true });
+}
+
+/** What only the record of a contest has: its rules, and for the main balance the registration that holds a deposit of its own. */
+async function contestFromChain(chain: Chain, address: Address, task: Task, agentId: string): Promise<Pick<JobRecord, "terms" | "contestRegistration">> {
+  const [review, registration] = await Promise.all([findTaskValidationConfigPda({ task: address }).then(([config]) => chain.readAccount(config)),
+    agentId === "" ? findOwnRegistration(chain.gpa, task.creator) : null]);
+  const deadline = Number(task.deadline);
+  return {
+    terms: { deadline, reviewWindowSecs: review?.length ? Number(getTaskValidationConfigDecoder().decode(review).reviewWindowSecs) : 1, listingDurationSecs: null,
+      eligibility: { minReputation: task.minReputation, requiredCapabilities: String(task.requiredCapabilities) },
+      contest: { maxEntries: task.maxWorkers, entryDepositLamports: String(facade.CONTEST_ENTRY_DEPOSIT_LAMPORTS), releaseAt: deadline + Number(facade.CONTEST_SELECTION_WINDOW_SECS) } },
+    ...(registration && { contestRegistration: { agentId: hex(registration), rent: "0", stake: "0" } }),
+  };
+}
 
 /** The record of an order, from the chain alone. What only the lost computer knew stays empty. */
 async function orderFromChain(chain: Chain, address: Address, task: Task, agentId: string, now: number): Promise<JobRecord> {
@@ -81,6 +101,7 @@ async function orderFromChain(chain: Chain, address: Address, task: Task, agentI
     title: `Order ${address.slice(0, 4)}...${address.slice(-4)}`, request: "", acceptance: [],
     ...(mint && { mint }), priceLamports: String(task.rewardAmount),
     ...(hire === null && { requestDeadline: Number(task.deadline) }),
+    ...(isContest(task) && await contestFromChain(chain, address, task, agentId)),
     expectedVersion: "0", listingSpecHashHex: "",
     taskIdHex: hex(task.taskId), task: address,
     // The task commits to its text: a request in the first half of this field, a hire in the second.

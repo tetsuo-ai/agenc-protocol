@@ -5,8 +5,8 @@ import {
   getAgentRegistrationDecoder, getAgentRegistrationDiscriminatorBytes,
   getTaskAttestorConfigSize, getAgentStatsSize, getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, getTaskClaimSize,
   getTaskSubmissionDecoder, getTaskSubmissionSize,
-  getTaskSubmissionDiscriminatorBytes, resolveProgramAccountsTransport, SubmissionStatus, values,
-  lighthouse, type SendOptions,
+  getTaskSubmissionDiscriminatorBytes, resolveProgramAccountsTransport, SubmissionStatus, TaskType, values,
+  lighthouse, type SendOptions, type Task,
 } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import type { ContestEntry } from "./client/types.js";
@@ -23,6 +23,10 @@ function accounts(chain: Chain, discriminator: ArrayLike<number>, offset: number
     { memcmp: { offset, bytes: Uint8Array.from(getAddressEncoder().encode(key)) } },
   ] });
 }
+
+/** A contest as this wallet posts it: its owner looks at the entries and chooses. A race pays the first delivery without a look at it. */
+export const isContest = (task: Task): boolean => task.taskType === TaskType.Competitive && !!task.reserved[0] &&
+  Buffer.from(task.constraintHash).toString("ascii") === "agenc-manual-validation-v2-seed!";
 
 /** A registered creator is required by create_task. Quote a first registration and land it atomically with funding. */
 export async function contestRegistration(chain: Chain, payer: Address, newId: string): Promise<ContestRegistration> {

@@ -180,10 +180,10 @@ export class Life {
 }
 
 /** Somebody from outside takes the order. `deliver` records a fingerprint, and uploads the words where asked to. */
-export async function outsideWorker(world: World, task: Address) {
+export async function outsideWorker(world: World, task: Address, number = 91) {
   const { sandbox } = world;
   const worker = await sandbox.market.fundedSigner();
-  const agentId = new Uint8Array(32).fill(91);
+  const agentId = new Uint8Array(32).fill(number);
   const { minAgentStake } = await readProtocolConfig(sandbox.chain);
   const client = sandbox.chain.clientFor(worker);
   await client.send([await facade.registerAgent({ authority: worker, agentId, capabilities: 1n, endpoint: "https://outside.test", metadataUri: null, stakeAmount: minAgentStake })]);

@@ -1,7 +1,7 @@
 // The payer lock encloses reconciliation, authorization, pre-broadcast journal and dispatch.
 import { address } from "@solana/kit";
 import type { Chain } from "./chain.js";
-import { finishChildReserve } from "./child-publication.js";
+import { childSendOutcome, finishChildReserve } from "./child-publication.js";
 import { APPROVAL_FEE_LAMPORTS } from "./approval.js";
 import { childForJob, childHolds, type ChildHireRecord } from "./child-hire-store.js";
 import { WalletError } from "./errors.js";
@@ -30,7 +30,7 @@ export async function reconcileChildSettlement(store: StateStore, chain: Chain, 
   const child = childForJob(store.state, job);
   const pending = child?.settlementAttempts?.find((a) => !a.outcome);
   if (!child || !pending) return;
-  const outcome = await chain.reviewSendOutcome?.(pending);
+  const outcome = await childSendOutcome(chain, pending);
   const paid =
     outcome && outcome !== "expired" && outcome !== "pending"
       ? await chain.reviewDebit?.(pending.signature, address(child.view.payer))

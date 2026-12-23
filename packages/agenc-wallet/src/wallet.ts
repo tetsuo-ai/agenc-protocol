@@ -289,7 +289,7 @@ import { finalityRequest } from "./finality.js";
 import type { FinalityRow } from "./client/owner-guard.js";
 import { ownerIsHere } from "./owner-seal.js";
 import { checkRecoveryCode, refuseUnfinishedRestore, withoutPermissions } from "./owner-restore.js";
-import { FoundOrders, searchOrders } from "./found-orders.js";
+import { FoundOrders, requireOrderText, searchOrders } from "./found-orders.js";
 import { activityView, amountWords, approvalView, jobStatus, jobView, money } from "./views.js";
 
 const MAIN_KEY = "main";
@@ -4907,7 +4907,7 @@ export class AgencWallet {
               await this.#stepHire(before, true);
               if (this.#jobRecord(jobId).phase === "hired") continue;
             }
-            if (before.phase === "hired" && !before.terms?.contest) {
+            if (before.phase === "hired") {
               await this.#stepPost(before, true);
               if (this.#jobRecord(jobId).phase === "active") continue;
             }
@@ -4923,6 +4923,9 @@ export class AgencWallet {
             return;
           }
           if (before.terms?.contest && (before.phase === "done" || (!fundContest && before.phase === "hired"))) {
+            // One that is out already goes on. One that is not waits for its owner: nothing is published here.
+            if (before.phase === "hired") await this.#stepPost(before, true);
+            if (this.#jobRecord(jobId).phase !== before.phase) continue;
             await this.#refreshContest(before);
             if (protectFiles) this.#jobFailedAt.delete(jobId);
             return;
@@ -7286,6 +7289,7 @@ export class AgencWallet {
 
   async #requireContestFiles(job: JobRecord, quote: ContestQuote, confirmation?: { shown: ShownDelivery | undefined }) {
     if (quote.action !== "winner" && quote.action !== "release") return;
+    requireOrderText(job);
     const required = requiredDeliveryFiles(publishedOutputs(job.jobSpec));
     const entry = job.contestEntries?.find(entry => entry.id === quote.entryId && entry.hash === quote.proof);
     if (!entry) return contestUnavailable("The entry changed. Refresh the contest.");
@@ -8640,9 +8644,7 @@ export class AgencWallet {
     // Paid already: an answer that was lost is given again, as for everybody.
     if (limited && initial.outcome !== "paid") await this.#paymentGate(initial);
     else if (!isOwner && await this.#heldByRestore(initial.agentId)) throw new WalletError("NOT_ALLOWED", RESTORED_ALLOWANCE_TEXT);
-    // Without its text nobody can say whether this is what was ordered.
-    if (initial.found && !initial.found.text && initial.outcome !== "paid")
-      throw new WalletError("NOT_AVAILABLE", "The text of this order could not be read yet. AgenC goes on trying. Look again in a few minutes.", { retryable: true });
+    if (initial.outcome !== "paid") requireOrderText(initial);
     if (!quoteId) throw new WalletError(isOwner ? "APPROVAL_REQUIRED" : "NOT_ALLOWED",
       isOwner ? "Review the current delivery and confirm payment in Market." : "Read the current delivery in chat before approving payment.");
     if (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5)) {

@@ -10,7 +10,7 @@ import {
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
 import { SYSTEM_PROGRAM_ADDRESS, type Chain } from "./chain.js";
-import { contestClaims, contestUnavailable } from "./contest.js";
+import { contestClaims, contestUnavailable, isContest } from "./contest.js";
 import { submissionId } from "./contest-history.js";
 import { prepareTidy, readProtocolConfig } from "./market.js";
 import { fractionalQuoteUsd } from "./job-money.js";
@@ -87,7 +87,7 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
   }
   const marker = Buffer.from(bytes(task).subarray(0, 8)).equals(Buffer.from(getTaskMarkerDiscriminatorBytes()));
   const account = marker ? null : getTaskDecoder().decode(bytes(task));
-  if ((!account && input.action !== "cleanup") || (account && (account.taskType !== 2 || !account.reserved[0] || Buffer.from(account.constraintHash).toString("ascii") !== "agenc-manual-validation-v2-seed!" || account.creator !== creator.address || account.operatorFeeBps || account.referrerFeeBps))) {
+  if ((!account && input.action !== "cleanup") || (account && (!isContest(account) || account.creator !== creator.address || account.operatorFeeBps || account.referrerFeeBps))) {
     return contestUnavailable("This contest cannot be settled here.");
   }
   const [escrowKey] = await findEscrowPda({ task });

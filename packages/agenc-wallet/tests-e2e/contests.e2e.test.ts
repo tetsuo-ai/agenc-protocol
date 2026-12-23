@@ -1175,7 +1175,8 @@ it("reconciles funding on read and refunds an interrupted publication on a fresh
   const count = dispatches;
   world.wallet = await world.reopen();
   await world.wallet.tick();
-  await world.wallet.getJob(job.id, true);
+  // It was published already, so it goes on as it is. Nothing is sent for that.
+  expect((await world.wallet.getJob(job.id, true)).status).toBe("waiting");
   expect(dispatches).toBe(count);
   const quote = (await world.wallet.refundJob(job.id, true)).contestQuote!;
   expect((await world.wallet.decideContest(job.id, quote.id, true)).status).toBe("refunded");

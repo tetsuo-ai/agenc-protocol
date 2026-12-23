@@ -43,6 +43,16 @@ export function finishChildReserve(state: WalletState, job: JobRecord) {
   }
 }
 
+/**
+ * What became of one send of a supplier hire. An answer without it after its last block can come from a server that is behind, so
+ * it is over only with the proof that it can never land. Records from before the signed bytes were kept have nothing to prove it with.
+ */
+export async function childSendOutcome(chain: Chain, send: PendingListingSend) {
+  const outcome = await chain.reviewSendOutcome?.(send);
+  if (outcome !== "expired" || !send.signedTransaction || !chain.sendNeverLands) return outcome;
+  return await chain.sendNeverLands(send).catch(() => false) ? outcome : "pending";
+}
+
 /** Publication and cleanup each have one fee in the original purchase quote.
  * A lost acknowledgement can be recovered, and verified expiry releases that fee. */
 export async function reconcilePurchaseSends(store: StateStore, chain: Chain, job: JobRecord) {
@@ -50,7 +60,7 @@ export async function reconcilePurchaseSends(store: StateStore, chain: Chain, jo
   if (!child) return;
   for (const entry of child.purchaseSends ?? []) {
     if (entry.outcome) continue;
-    const outcome = await chain.reviewSendOutcome?.(entry);
+    const outcome = await childSendOutcome(chain, entry);
     if (!outcome || outcome === "pending") continue;
     const charge =
       outcome === "expired"

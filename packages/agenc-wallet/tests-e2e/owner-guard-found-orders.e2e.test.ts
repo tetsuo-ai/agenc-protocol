@@ -6,7 +6,7 @@ import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Address } from "@solana/kit";
-import { findTaskJobSpecPda } from "@tetsuo-ai/marketplace-sdk";
+import { findTaskJobSpecPda, getTaskDecoder, getTaskEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { restoreBackup } from "../src/backup.js";
 import type { Chain } from "../src/chain.js";
@@ -58,6 +58,8 @@ async function backedUp(usdc = false) {
   return { it, agent, bot, traffic, order, lost, file };
 }
 const post = (agentId: string, more = {}) => (bot: WalletClient) => bot.call("market.post", { agentId, request: POEM, reward: { usdCents: 30 }, ...more });
+/** Up to three may enter, and the owner chooses. */
+const CONTEST = { contestEntries: 3, reviewWindowSecs: 60 };
 const jobs = async () => (await guarded!.owner.call("jobs.list", {})).jobs;
 const overview = async () => guarded!.owner.call("overview", { localOnly: true });
 /** Both clocks go on, and the wallet looks. */
@@ -75,6 +77,7 @@ const found = (count = 1) => eventually(async () => {
 describe("an order from after the backup", () => {
   const ORDERS = [
     { name: "a post in SOL", usdc: false, ask: (id: string) => post(id), price: (30n * CENT).toString(), status: "waiting" },
+    { name: "a contest in SOL", usdc: false, ask: (id: string) => post(id, CONTEST), price: (30n * CENT).toString(), status: "waiting" },
     { name: "a hire in SOL", usdc: false, ask: (id: string) => (bot: WalletClient) => bot.call("market.hire", { agentId: id, listing: guarded!.world.listing, request: POEM }), price: (20n * CENT).toString(), status: "waiting" },
     { name: "a post in USDC", usdc: true, ask: (id: string) => post(id, { reward: parseUsdc("1.000001")! }), price: "1000001", status: "waiting" },
     { name: "a hire in USDC", usdc: true, ask: (id: string) => (bot: WalletClient) => bot.call("market.hire", { agentId: id, listing: guarded!.world.listing, request: POEM, expectedMint: USDC_MINT, expectedPriceLamports: "1000001" }), price: "1000001", status: "waiting" },
@@ -253,13 +256,13 @@ describe("an order from after the backup", () => {
     expect(rows.find(({ task }) => task === mine.task)).toMatchObject({ request: "", foundAfterRestore: { textKnown: false } });
   }, 60_000);
 
-  it("is no contest: those have records and rules of their own", async () => {
+  it("is no race, where the first delivery is paid without a look at it: this wallet posts none", async () => {
     const { it, agent, order, lost } = await backedUp();
-    const deadline = await it.world.sandbox.chain.clusterTime() + 900;
-    const contest = await order(() => it.wallet.post({ agentId: agent.id, request: "Enter a poem about rain.", acceptance: ["Use three lines."], reward: { lamports: "90000001" }, contestEntries: 3, reviewWindowSecs: 60, deadline }) as never);
-    const plain = await order(post(agent.id));
-    expect(contest.task).not.toBeNull();
-    await lost();
+    const [other, plain] = [await order(post(agent.id, CONTEST)), await order(post(agent.id))];
+    const { gpa } = it.world.sandbox.chain;
+    await lost({ chain: Object.create(asLocalnet(it.world.sandbox.chain), { gpa: { value: { getProgramAccounts: async (query: never) =>
+      (await (gpa as { getProgramAccounts(q: never): Promise<{ address: string; data: Uint8Array }[]> }).getProgramAccounts(query)).map((row) =>
+        row.address === other.task ? { ...row, data: Uint8Array.from(getTaskEncoder().encode({ ...getTaskDecoder().decode(row.data), constraintHash: new Uint8Array(32) })) } : row) } } }) as Chain });
     expect((await found())[0]).toMatchObject({ task: plain.task });
     await later(4);
     await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
@@ -389,6 +392,119 @@ describe("an order found after a restore is handled like any other", () => {
     for (let pass = 0; pass < 3; pass += 1) await later(30);
     expect(traffic.sent.filter(({ kind }) => kind !== null)).toEqual([]);
     await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
+  }, 60_000);
+});
+
+describe("a contest found after a restore is its owner's to decide, like one in the records", () => {
+  const job = async (jobId: string) => (await guarded!.owner.call("jobs.get", { jobId })).job;
+  const entries = (jobId: string, count: number) => eventually(async () => {
+    await guarded!.wallet.tick();
+    const { contestEntries: rows } = await job(jobId);
+    return rows?.length === count && rows.every((entry) => entry.text !== null) ? rows : null;
+  });
+  const quote = async (jobId: string, input: { action: "winner" | "reject" | "cancel" | "cleanup"; entryId?: string; reason?: string }) =>
+    (await guarded!.owner.call("jobs.quoteContest", { jobId, entryId: "", ...input })).job.contestQuote!;
+  /** Refused without the passphrase, done with it. */
+  const decide = async (jobId: string, input: Parameters<typeof quote>[1]) => {
+    const wanted = await quote(jobId, input);
+    const yes = { jobId, quoteId: wanted.id, approve: true, ...(input.action === "winner" && { shown: await ownerShown(guarded!.wallet, jobId, wanted) }) };
+    await expect(guarded!.owner.call("jobs.decideContest", yes)).rejects.toMatchObject(NEEDS_OWNER);
+    return (await guarded!.run("jobs.decideContest", yes, OTHER_SECRET)).job;
+  };
+
+  it("shows the entries of a contest, pays the one the owner chooses, once, and gives the deposits back", async () => {
+    const { it, agent, order, lost } = await backedUp();
+    const placed = await order(post(agent.id, CONTEST));
+    const [good, short] = [await outsideWorker(it.world, placed.task as Address), await outsideWorker(it.world, placed.task as Address, 92)];
+    await good.deliver("The coast is long and the wind is warm.", true);
+    await short.deliver("No.", true);
+    const again = await lost();
+    const [row] = await found();
+    expect(row).toMatchObject({ task: placed.task, terms: placed.terms, status: "delivered" });
+    const both = await entries(row!.id, 2);
+    expect(both.map(({ text }) => text).sort()).toEqual(["No.", "The coast is long and the wind is warm."]);
+    const [chosen, other] = ["The coast is long and the wind is warm.", "No."].map((text) => both.find((entry) => entry.text === text)!);
+    await decide(row!.id, { action: "reject", entryId: other!.id, reason: "It is no poem." });
+    const before = await it.world.balance(good.address);
+    expect((await decide(row!.id, { action: "winner", entryId: chosen!.id })).status).toBe("paid");
+    const won = await it.world.balance(good.address);
+    expect(won - before).toBeGreaterThan(25n * CENT);
+    await again();
+    for (let pass = 0; pass < 3; pass += 1) await later(5);
+    expect((await job(row!.id)).status).toBe("paid");
+    // The same backup once more, when the contest is over: it stays so, and what it still holds can be collected.
+    await lost();
+    const over = await eventually(async () => { await it.wallet.tick(); return (await jobs()).find((entry) => entry.status === "paid") ?? null; });
+    expect(over).toMatchObject({ task: placed.task, terms: { contest: placed.terms!.contest } });
+    const own = await it.world.balance(agent.address);
+    await decide(over.id, { action: "cleanup" });
+    expect(await it.world.balance(agent.address)).toBeGreaterThan(own);
+    expect(await it.world.balance(good.address)).toBe(won);
+  }, 90_000);
+
+  it.each(["unknown to an older folder", "known to an older folder as a quote", "known to a backup as a quote"])("gives the prize back when nobody entered: %s", async (what) => {
+    const { it, agent, bot } = await backedUp();
+    const asked = what.startsWith("unknown") ? null : await post(agent.id, CONTEST)(bot);
+    const older = { dataDir: mkdtempSync(path.join(tmpdir(), "guard-older-")), ...(what.includes("backup") && { unlockSecret: randomBytes(32) }) };
+    const backup = path.join(mkdtempSync(path.join(tmpdir(), "guard-found-")), "quote.agencbackup");
+    if (older.unlockSecret) await it.run("backup.export", { password: CODE, file: backup });
+    else cpSync(it.world.dataDir, older.dataDir, { recursive: true });
+    const { approval } = asked ?? await post(agent.id, CONTEST)(bot);
+    const placed = (await it.run("approvals.decide", { approvalId: approval!.id, approve: true })).job;
+    await it.stop();
+    if (older.unlockSecret) await restoreForOwner({ dataDir: older.dataDir, unlockSecret: older.unlockSecret, ownerSecret: Buffer.from(SECRET, "base64"),
+      text: readFileSync(backup, "utf8"), password: CODE, network: "localnet", now: it.world.clock.now });
+    else {
+      const file = path.join(older.dataDir, "state.json"), records = JSON.parse(readFileSync(file, "utf8")) as WalletState;
+      searchOrders(records, it.world.clock.now);
+      writeFileSync(file, JSON.stringify(records), { mode: 0o600 });
+    }
+    await it.restart(older);
+    const row = await eventually(async () => { await it.wallet.tick(); return (await jobs()).find((entry) => entry.status === "waiting" && entry.foundAfterRestore?.textKnown !== false) ?? null; });
+    expect(row).toMatchObject({ task: placed.task, title: placed.title, request: POEM, terms: placed.terms, error: null, ...(asked && { id: asked.job.id }) });
+    await later(4);
+    await eventually(async () => (await overview()).restoredOrders?.state === "done" || null);
+    expect(await jobs()).toHaveLength(1);
+    const before = await it.world.balance(agent.address);
+    const wanted = await quote(row.id, { action: "cancel" });
+    expect((await it.run("jobs.decideContest", { jobId: row.id, quoteId: wanted.id, approve: true })).job.status).toBe("refunded");
+    expect(await it.world.balance(agent.address) - before).toBeGreaterThan(25n * CENT);
+  }, 60_000);
+
+  it("pays no entry while the text of the contest cannot be read", async () => {
+    const { it, agent, order, lost } = await backedUp();
+    const placed = await order(post(agent.id, CONTEST));
+    await (await outsideWorker(it.world, placed.task as Address)).deliver("The coast is long and the wind is warm.", true);
+    let down = true;
+    await lost({ services: Object.create(it.world.sandbox.services, { resolveAgencUri: { value: async (uri: string) => {
+      if (down) throw new Error("the store is down");
+      return it.world.sandbox.services.resolveAgencUri!(uri);
+    } } }) });
+    const row = await eventually(async () => { await it.wallet.tick(); return (await jobs())[0] ?? null; });
+    expect(row).toMatchObject({ foundAfterRestore: { textKnown: false }, terms: { ...placed.terms, eligibility: { minReputation: 0 } } });
+    const [entry] = await entries(row.id, 1);
+    await expect(quote(row.id, { action: "winner", entryId: entry!.id })).rejects.toMatchObject({ code: "NOT_AVAILABLE", message: expect.stringMatching(/^The text of this order could not be read yet\./) });
+    down = false;
+    await later(11);
+    await found();
+    expect((await decide(row.id, { action: "winner", entryId: entry!.id })).status).toBe("paid");
+  }, 60_000);
+
+  it("knows the registration that holds a deposit, for one that the main balance posted before the owner's lock was on", async () => {
+    const it = guarded = await GuardedWorld.start({ chain: asLocalnet, config: { ownerGuard: false } });
+    const { world } = it, older = mkdtempSync(path.join(tmpdir(), "guard-older-"));
+    cpSync(world.dataDir, older, { recursive: true });
+    const { approval } = await it.wallet.quotePost({ request: POEM, reward: { usdCents: 30 }, ...CONTEST });
+    const placed = await it.wallet.decideApproval(approval!.id, true);
+    const [before] = it.wallet.contestRegistrations();
+    await it.stop();
+    const file = path.join(older, "state.json"), records = JSON.parse(readFileSync(file, "utf8")) as WalletState;
+    searchOrders(records, world.clock.now);
+    writeFileSync(file, JSON.stringify(records), { mode: 0o600 });
+    await it.restart({ dataDir: older, ownerGuard: true });
+    const [row] = await found();
+    expect(row).toMatchObject({ task: placed.task, terms: placed.terms, status: "waiting" });
+    expect(it.wallet.contestRegistrations()).toEqual([{ agentId: before!.agentId, jobId: row!.id }]);
   }, 60_000);
 });
 
