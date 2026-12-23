@@ -43,6 +43,24 @@ describe("asking for changes", () => {
     expect(again.canApprove).toBe(false);
   });
 
+  it("shows a bot's order as it is right after the yes, never as the last pass of its wallet read it", async () => {
+    // A pass of the service reads the order, and by its clock no time goes by after that. The look behind the yes reads it anew.
+    world = await startWorld({ config: { ownerGuard: true } });
+    const { wallet, sandbox, listing } = world, agent = await wallet.createAgent("Bot");
+    await wallet.setPolicy(agent.id, { askAboveCents: 100, refill: REVIEW_ALLOWANCE });
+    await wallet.fundAgent(agent.id, { usdCents: 600 });
+    const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A haiku." }), stands = async () => (await wallet.getJob(job.id, false, agent.id)).status;
+    await sandbox.workOnce();
+    expect(await stands()).toBe("delivered");
+    await wallet.ownerGuard!.enroll(new Uint8Array(32).fill(7));
+    // Its first pass comes at once, the next one in a minute.
+    wallet.start(60_000);
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    expect(await stands()).toBe("delivered");
+    await confirmDecision(wallet, job.id, "change", "Make it about the sea.");
+    expect(await stands()).toBe("changes_requested");
+  });
+
   it("is not offered where the note could never reach the provider", async () => {
     // A network with no message host: the note's fingerprint could be
     // recorded, but nobody could read the words.
