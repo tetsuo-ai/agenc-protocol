@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type KeyPairSigner } from "@solana/kit";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, getDisputeRejectionDiscriminatorBytes, getDisputeRejectionInstructionDataDecoder,
-  facade, findClaimPda, findTaskValidationConfigPda, getTaskClaimDecoder,
+  facade, findClaimPda, findCreatorStatsPda, findTaskSubmissionPda, findTaskValidationConfigPda, findWorkerStatsPda, getTaskClaimDecoder,
   getTaskClaimDiscriminatorBytes, getTaskValidationConfigDecoder, getTaskValidationConfigDiscriminatorBytes,
   SubmissionStatus, TaskType, ValidationMode, TaskStatus, taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import type { PendingListingSend } from "./transport-scope.js";
@@ -12,7 +12,7 @@ import { WalletError } from "./errors.js";
 import { disputeDeposit, readProgramAccount, readSubmission, readTask, readTurnDownOnChain, snapshotReader } from "./market.js";
 import { publishReviewBytes, type MarketServices, type PublishOptions } from "./services.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { USDC, tokenLedger, rentReader } from "./token.js";
+import { USDC, ledger, tokenLedger, rentReader } from "./token.js";
 import { money } from "./views.js";
 
 import { MAX_REVISION_ROUNDS } from "./delivery-readability.js";
@@ -136,6 +136,13 @@ export function reviewChargeCents(cost: bigint, usdPerSol: number): number {
 export function resubmissionDeadline(taskDeadline: bigint, claimExpiry: bigint): number | null {
   const limits = [Number(taskDeadline), Number(claimExpiry)].filter(seconds => seconds > 0);
   return limits.length ? Math.min(...limits) : null;
+}
+
+/** The accounts `quoteReview` reads for a job of this buyer, and the buyer itself. One that is missing here is read by itself. */
+export async function reviewAccounts(task: Address, provider: Address, buyer: Address): Promise<Address[]> {
+  const [claim] = await findClaimPda({ task, bidder: provider });
+  const pdas = await Promise.all([findTaskSubmissionPda({ claim }), findTaskValidationConfigPda({ task }), findCreatorStatsPda({ authority: buyer }), findWorkerStatsPda({ worker: provider }), ledger(task)]);
+  return [task, claim, ...pdas.map(([key]) => key), await facade.findRejectionDisputeBondPda(task), buyer];
 }
 
 export async function quoteReview(chain: Chain, jobId: string, task: Address, provider: Address, buying: boolean, rate: number | null, funding?: { treasury?: string; payer: string; dailyLimitCents: number | null }) {

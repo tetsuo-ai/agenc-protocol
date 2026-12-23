@@ -97,10 +97,11 @@ import { childHireActions } from "./child-hire-store.js";
 import { workerMint, workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, workEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
+import { atOnce } from "./at-once.js";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
-import { MAX_REVISION_ROUNDS, disputeReceiptMatches, type DisputeEvidence, prepareReviewFiles, publishCheckedFiles, publishReviewFiles, reviewChargeCents, quoteReview, reviewRead, reviewAttachments, reviewNote } from "./review.js";
+import { MAX_REVISION_ROUNDS, disputeReceiptMatches, type DisputeEvidence, prepareReviewFiles, publishCheckedFiles, publishReviewFiles, reviewChargeCents, quoteReview, reviewAccounts, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
 import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
@@ -8699,9 +8700,9 @@ export class AgencWallet {
       : "This hire was paid from the main balance, so only the owner can cancel it, in Market.");
   }
 
-  async #quoteReview(job: JobRecord, provider: Address, rate: number | null) {
+  async #quoteReview(job: JobRecord, provider: Address, rate: number | null, chain = this.#chain) {
     const agent = job.payer === "main" ? null : this.#agentRecord(job.agentId);
-    return quoteReview(this.#chain, job.id, job.task as Address, provider, job.role === "buying", rate, {
+    return quoteReview(chain, job.id, job.task as Address, provider, job.role === "buying", rate, {
       ...(childForJob(this.#store.state, job) && {treasury: (await readProtocolConfig(this.#chain)).treasury}),
       payer: agent?.address ?? this.mainAddress,
       dailyLimitCents: agent ? (agent.policy.refill.enabled ? agent.policy.refill.perDayCents : 0) : null,
@@ -8709,10 +8710,10 @@ export class AgencWallet {
   }
 
   /** The same for each decision on a delivery. Unlike an order, a decision may also take the last lamport. */
-  async #missingForReview(job: JobRecord, quote: ReviewQuote, rate: number | null): Promise<void> {
+  async #missingForReview(job: JobRecord, quote: ReviewQuote, rate: number | null, chain: Chain): Promise<void> {
     if (!this.ownerGuard || job.role !== "buying" || job.payer !== "agent") return;
     const has = await reviewRead(Promise.all([
-      this.#spendingJob.run(job.id, () => this.#chain.getBalance(this.#agentRecord(job.agentId).address as Address)), this.#floor()]));
+      this.#spendingJob.run(job.id, () => chain.getBalance(this.#agentRecord(job.agentId).address as Address)), chain.getMinimumBalanceForRentExemption(0)]));
     if (has === null) return;
     const [balance, floor] = has;
     const lacks = (cost: Money) => BigInt(cost.lamports) === balance ? 0n : BigInt(cost.lamports) + floor - balance;
@@ -8767,13 +8768,16 @@ export class AgencWallet {
     // the record with its history keeps the short bounds, so a slow read never holds the history up.
     const termsBy = options.termsOnly ? Date.now() + (this.#config.reviewTermsMs ?? REVIEW_TERMS_MS) : null;
     const termsWait = () => termsBy === null ? undefined : Math.max(1_000, termsBy - Date.now());
+    const payer = (job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address) as Address;
+    // In a chat somebody waits for these figures. All accounts behind them are known before, so they come with one request.
+    const chain = options.termsOnly && this.#inChat && await reviewRead(atOnce(this.#chain, await reviewAccounts(task, provider, payer)), termsWait()) || this.#chain;
     const [terms, history] = await Promise.all([
-      reviewRead(this.#quoteReview(job, provider, rate), termsWait()),
+      reviewRead(this.#quoteReview(job, provider, rate, chain), termsWait()),
       options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), REVIEW_HISTORY_MS),
     ]);
     const quote = terms?.quote ?? null;
     if (quote?.canPay) quote.claim = claim;
-    if (quote) await this.#missingForReview(job, quote, rate);
+    if (quote) await this.#missingForReview(job, quote, rate, chain);
     const files = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId,
       job.result?.files?.length ? "payment" : "review"), termsWait()) : undefined;
     if (quote && files !== undefined) {

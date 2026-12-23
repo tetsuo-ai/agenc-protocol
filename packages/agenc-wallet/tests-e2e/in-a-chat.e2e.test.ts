@@ -102,3 +102,26 @@ it.each([[0, 0], [1, 1]])("does not read the registration again for pay, as long
   await now();
   expect(reads() - known).toBe(more);
 }, 60_000);
+
+it("reads the figures for a decision about a delivery with one request, and they are the ones it decides by", async () => {
+  const asked: string[] = [];
+  const world = guarded = await GuardedWorld.start({ chain: base => new Proxy(base, { get: (target, name) => {
+    const value = Reflect.get(target, name) as unknown;
+    return typeof value === "function" && /^read|^getBalance|^getMinimum|^clusterTime/.test(String(name)) ? (...args: unknown[]) => { asked.push(String(name)); return (value as (...all: unknown[]) => unknown).apply(target, args); } : value;
+  } }) });
+  const { agent, bot } = await world.setUp();
+  world.world.sandbox.fund(agent.address as Address, SOL);
+  const { job, approval } = await bot.call("market.post", { agentId: agent.id, request: "Write two lines about the moon.", reward: { usdCents: 45 } });
+  const { task } = (await world.run("approvals.decide", { approvalId: approval!.id, approve: true })).job;
+  await (await outsideWorker(world.world, task as Address)).deliver("Two lines.");
+  await eventually(async () => { await world.wallet.tick(); return (await bot.call("jobs.get", { jobId: job.id })).job.status === "delivered" || null; });
+  // The whole record reads one account after another, as every other wallet does.
+  const { quote: whole } = await world.owner.call("jobs.reviewRecord", { jobId: job.id });
+  asked.length = 0;
+  const { quote } = await world.owner.call("jobs.reviewRecord", { jobId: job.id, termsOnly: true });
+  expect(asked).toEqual(["readRawAccounts"]);
+  expect(quote).toEqual(whole);
+  expect(quote!.actions).toEqual(["reject", "change"]);
+  await world.run("jobs.confirmReview", { jobId: job.id, review: { action: "reject", quoteId: quote!.id, note: "Please name the moon.", attachments: [] } });
+  expect((await bot.call("jobs.get", { jobId: job.id })).job.status).toBe("in_review");
+}, 60_000);
