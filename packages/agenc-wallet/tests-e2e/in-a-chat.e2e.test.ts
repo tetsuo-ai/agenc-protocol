@@ -6,9 +6,10 @@ import { hexToBytes, loadState } from "@tetsuo-ai/agenc-worker";
 import path from "node:path";
 import { CENT, eventually, SOL } from "./harness.js";
 import { GuardedWorld, outsideWorker } from "./guarded-world.js";
+import { sellingWorld, stopSelling } from "./selling-world.js";
 
 let guarded: GuardedWorld | undefined;
-afterEach(async () => { await guarded?.stop(); guarded = undefined; });
+afterEach(async () => { await guarded?.stop(); guarded = undefined; await stopSelling(); });
 
 /** A bot that works by hand. Its worker looks at nothing by itself. */
 async function start() {
@@ -78,6 +79,20 @@ it("reads its registration once for a start and the first answer behind it", asy
   await eventually(async () => (await world.owner.call("overview", { localOnly: true })).agents[0]!.earn.state === "watching" || null);
   await now();
   expect(reads() - known).toBe(1);
+}, 60_000);
+
+it("reads the balances and the registration for the balance of a bot that sells, and not what a service would cost", async () => {
+  const asked: string[] = [];
+  const { world } = await sellingWorld({ pollIntervalMs: 3_600_000, chain: base => new Proxy(base, { get: (target, name) => {
+    const value = Reflect.get(target, name) as unknown;
+    return typeof value === "function" && /^read|^getBalance/.test(String(name)) ? (...args: unknown[]) => { asked.push(String(name)); return (value as (...all: unknown[]) => unknown).apply(target, args); } : value;
+  } }) });
+  // Whatever its worker still did is over.
+  await new Promise(resolve => setTimeout(resolve, 1_500));
+  world.world.clock.now += 11 * 60_000;
+  asked.length = 0;
+  expect((await world.owner.call("overview", { fresh: true })).agents[0]).toMatchObject({ balanceKnown: true, earn: { offers: [{ name: "Tea Lines" }] } });
+  expect(asked).toEqual(["readRawAccounts", "readAccountInfo"]);
 }, 60_000);
 
 it.each([[0, 0], [1, 1]])("does not read the registration again for pay, as long as no dispute can have ended with it (%i open: %i)", async (disputesAsDefendant, more) => {

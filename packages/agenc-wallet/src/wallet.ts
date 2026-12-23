@@ -2444,7 +2444,7 @@ export class AgencWallet {
     const state = this.#store.state;
     const ordered = this.#orderedAgents(state);
     const facts = await readFor("display", () => Promise.all(ordered.map((agent) => this.#registrationFacts(agent))));
-    const [costs] = await Promise.all([this.#inChat ? { offer: null, words: null } : this.#serviceCosts(), !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
+    const [costs] = await Promise.all([this.#inChat ? { offer: null, words: null } : this.#serviceCosts(), !this.#inChat && !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
     const agents = ordered.map((agent, index) => this.#agentView(agent, balances, { rate, facts: facts[index] ?? null, costs }));
     return this.#overviewView(state, balances, agents, {
       rate, postCost: this.#inChat ? null : this.#postCost(rate), sendPause: this.#chain.sendPause,
@@ -9800,18 +9800,36 @@ export class AgencWallet {
     return this.#earn.executorFor(agentId)?.byHand === true;
   }
 
-  async openWorkFacts(agentId: string): Promise<MethodResult<"work.list">> {
+  async openWorkFacts(agentId: string, orders = false): Promise<MethodResult<"work.list">> {
+    const unreached = (error: unknown): never => {
+      // A busy connection refuses a scan before anything else, and the scan is the one read that does not say so in its error.
+      if (!(error instanceof WalletError) && isNetworkTrouble(error)) throw new WalletError("NETWORK", "The network could not be reached. Try again in a moment.", { cause: error });
+      throw error;
+    };
+    if (orders) return this.#openOrders(agentId).catch(unreached);
     const dispatch = this.#workLane(agentId, "claim", true);
     const rate = await this.#workRate();
     // The scan goes by the same sample of the clock, which is kept for a moment.
-    const [{ seconds: now }, rows] = await dispatch((ctx, agent) => readFor("display", async () => [await this.#readTrackingClock(), await openWorkFacts(ctx, agent)] as const))
-      .catch((error: unknown) => {
-        // A busy connection refuses a scan before anything else, and the scan is the one read that does not say so in its error.
-        if (!(error instanceof WalletError) && isNetworkTrouble(error)) throw new WalletError("NETWORK", "The network could not be reached. Try again in a moment.", { cause: error });
-        throw error;
-      });
+    const [{ seconds: now }, rows] = await dispatch((ctx, agent) => readFor("display", async () => [await this.#readTrackingClock(), await openWorkFacts(ctx, agent)] as const)).catch(unreached);
     return { jobs: [], next: null, held: null, now, open: rows.flatMap(({ units, mint, ...row }) =>
       mint === null || mint === USDC ? [{ ...row, reward: money(units, rate, mint) }] : []) };
+  }
+
+  /**
+   * The orders for this agent's own services that wait to be picked, and no other job: one scan in place of four. A bot asks for
+   * them after every sleep, and every few seconds while it waits. Whom they are for stands in the agent's books, so nothing here
+   * waits for its worker.
+   */
+  async #openOrders(agentId: string): Promise<MethodResult<"work.list">> {
+    const agent = this.#agentRecord(agentId);
+    if (this.#closed || this.#closing || agent.earn.retiredAt != null) throw new WalletError("NOT_AVAILABLE", "This worker is unavailable.");
+    // Where the worker takes its orders itself there is none to pick.
+    const provider = this.#picksEverything(agent) && agentOffers(agent).some(offer => offer.listed) ? await this.#earn.marketplaceAgent(agentId) : null;
+    // An order has hours, so the clock as it was read last will do. The claim reads it anew.
+    const waiting = provider === null ? [] : await readFor("display", () => waitingHires(this.#chain, provider, async () => Math.floor(this.#chainNowMs() / 1000)));
+    const rate = waiting.length ? await this.#rateBeside() : null;
+    return { jobs: [], next: null, held: null, open: waiting.flatMap(({ task, rewardLamports, mint, deadline }) =>
+      mint === null || mint === USDC ? [{ task, reward: money(rewardLamports, rate, mint), deadline, contest: false, own: true }] : []) };
   }
 
   async openWork(agentId: string, offset = 0, task?: string, resultWatch = false, forAgent = false): Promise<MethodResult<"work.list">> {
@@ -11575,9 +11593,24 @@ export class AgencWallet {
     });
   }
 
+  /** Starts under way that nobody asked for. */
+  readonly #ownStarts = new Map<string, Promise<void>>();
+
+  /**
+   * An opening wallet starts its workers, and its first pass finds them still off. That is the same start: a second one behind the
+   * first would read the registration, the price and every service once more, right when somebody waits for an answer. Only when
+   * the first one came to nothing it is tried again at once.
+   */
   #startEarning(agent: AgentRecord, pass: "requested" | "background" = "requested"): Promise<void> {
+    const own = pass === "background", underWay = own ? this.#ownStarts.get(agent.id) : undefined;
+    if (underWay) return underWay.then(() => this.#earn.state(agent.id).state === "off" ? this.#startEarning(agent, pass) : undefined);
     const done = this.#earn.expectStart(agent.id);
-    return this.#lock(`earn-start:${agent.id}`, () => this.#startEarningLocked(agent, pass)).finally(done);
+    const start = this.#lock(`earn-start:${agent.id}`, () => this.#startEarningLocked(agent, pass)).finally(() => {
+      done();
+      if (this.#ownStarts.get(agent.id) === start) this.#ownStarts.delete(agent.id);
+    });
+    if (own) this.#ownStarts.set(agent.id, start);
+    return start;
   }
 
   async #startEarningLocked(agent: AgentRecord, pass: "requested" | "background"): Promise<void> {

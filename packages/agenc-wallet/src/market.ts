@@ -2208,7 +2208,8 @@ const HIRE_DESIGNATED_PROVIDER_OFFSET = 8 + 32 + 32 + 32 + 2 + 1;
 export async function waitingHires(
   chain: Chain,
   providerAgent: Address,
-): Promise<Array<{ task: Address; rewardLamports: bigint; listing: Address }>> {
+  clock: () => Promise<number> = () => chain.clusterTime(),
+): Promise<Array<{ task: Address; rewardLamports: bigint; mint: Address | null; deadline: number; listing: Address }>> {
   const found = await resolveProgramAccountsTransport(chain.gpa).getProgramAccounts({
     filters: [
       { memcmp: { offset: 0, bytes: Uint8Array.from(getHireRecordDiscriminatorBytes()) } },
@@ -2220,21 +2221,25 @@ export async function waitingHires(
       },
     ],
   });
-  const waiting: Array<{ task: Address; rewardLamports: bigint; listing: Address }> = [];
-  let now: number | null = null;
-  for (const entry of found) {
-    let hire: HireRecord;
+  const hires = found.flatMap((entry): HireRecord[] => {
     try {
-      hire = getHireRecordDecoder().decode(entry.data);
+      const hire = getHireRecordDecoder().decode(entry.data);
+      return hire.designatedProvider === providerAgent ? [hire] : [];
     } catch {
-      continue;
+      return [];
     }
-    if (hire.designatedProvider !== providerAgent) continue;
-    const task = await readTask(chain, hire.task);
+  });
+  // A hire keeps its record until its job is closed, so a busy provider has several of them: their jobs come together.
+  const read = await observeAccounts(chain, hires.map((hire) => hire.task));
+  const waiting: Awaited<ReturnType<typeof waitingHires>> = [];
+  let now: number | null = null;
+  for (const hire of hires) {
+    const task = await readTask(chain, hire.task, read);
     if (task === null || Number(task.status) !== TaskStatus.Open) continue;
-    now ??= await chain.clusterTime();
+    now ??= await clock();
     if (task.deadline > 0n && Number(task.deadline) <= now) continue;
-    waiting.push({ task: hire.task, rewardLamports: task.rewardAmount, listing: hire.listing });
+    waiting.push({ task: hire.task, rewardLamports: task.rewardAmount, mint: task.rewardMint.__option === "Some" ? task.rewardMint.value : null,
+      deadline: Number(task.deadline), listing: hire.listing });
   }
   return waiting;
 }

@@ -71,6 +71,32 @@ it("goes off at a start when the limits for its orders are over by then", async 
   await eventually(async () => { await world.wallet.tick(); return !await onOffer(); }, 12_000);
 }, 90_000);
 
+it("is not gone through a second time when the first housekeeping comes in the middle of a start", async () => {
+  let slow: Promise<void> | null = null, answers = () => {}, priced = 0;
+  const { world, agent, view, changes, oneClock, vanish, waits } = await sellingWorld({ offer: TEA, pollIntervalMs: 3_600_000, chain: base => new Proxy(base, { get: (target, name) => {
+    const value = Reflect.get(target, name) as unknown;
+    return typeof value === "function" && /^readAccount/.test(String(name)) ? async (...args: unknown[]) => { await slow; return (value as (...all: unknown[]) => unknown).apply(target, args); } : value;
+  } }) }), { prices } = world.world.sandbox;
+  await oneClock();
+  const before = changes();
+  await world.run("earn.keepOnOffer", { agentId: agent.id, offerId: (await view()).id, on: true });
+  waits(false);
+  await vanish();
+  // A start reads the registration first, and then the price. The registration takes its time.
+  slow = new Promise(resolve => { answers = resolve; });
+  try {
+    await world.restart({ prices: { ...prices, solUsd: options => { priced++; return prices.solUsd(options); } } });
+    const pass = world.wallet.tick();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(priced).toBe(0);
+    answers();
+    await pass;
+  } finally { answers(); }
+  expect(priced).toBe(1);
+  await eventually(async () => (await view()).status === "live");
+  expect(changes()).toBe(before);
+}, 90_000);
+
 it("still goes off when the limits or the deposit do not cover an order, and is back when they do", async () => {
   const { world, agent, bot, limit, view, onOffer, waits } = await sellingWorld({ offer: TEA });
   await world.run("earn.keepOnOffer", { agentId: agent.id, offerId: (await view()).id, on: true });

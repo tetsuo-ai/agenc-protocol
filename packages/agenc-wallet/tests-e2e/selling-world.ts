@@ -9,6 +9,7 @@ import { getSetServiceListingStateDiscriminatorBytes, ListingState } from "@tets
 import { getCompiledTransactionMessageDecoder } from "@solana/kit";
 import type { WorkLimits } from "../src/client/limits.js";
 import type { SellerOfferInput } from "../src/client/protocol.js";
+import type { Chain } from "../src/chain.js";
 import { readListing, readTask } from "../src/market.js";
 import { USDC } from "../src/token.js";
 import { AgencWallet } from "../src/wallet.js";
@@ -26,16 +27,16 @@ export async function stopSelling(): Promise<void> { for (const one of running.s
 
 const STATE = Array.from(getSetServiceListingStateDiscriminatorBytes());
 
-export async function sellingWorld({ work = { kinds: ["service"] }, offer: input = service("Tea Lines"), asked = async () => {}, before = async () => {} }:
+export async function sellingWorld({ work = { kinds: ["service"] }, offer: input = service("Tea Lines"), asked = async () => {}, before = async () => {}, chain, pollIntervalMs = 100 }:
   { work?: Partial<WorkLimits> | "none" | "off"; offer?: SellerOfferInput; /** Goes on while the host's program is asked. */ asked?: () => Promise<void>;
-    /** Before the service is offered, and with it the bot registered. */ before?: (world: GuardedWorld) => Promise<void> } = {}) {
+    /** Before the service is offered, and with it the bot registered. */ before?: (world: GuardedWorld) => Promise<void>; /** The connection of this wallet. */ chain?: (base: Chain) => Chain; /** How often its worker looks for work by itself. */ pollIntervalMs?: number } = {}) {
   /** How often a service was put on or taken off offer. */
   let changes = 0;
   /** What the host's program says before a job is taken: whether a bot waits (Desktop, bot/work/hand.ts). */
   let waits = true;
   /** The computer is gone: nothing it still sends arrives. */
   let gone = false;
-  const world = await GuardedWorld.start({
+  const world = await GuardedWorld.start({ ...(chain && { chain }),
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
       if (gone) throw new Error("This computer is gone.");
       const receipt = await base.sendAndConfirm(tx, guard);
@@ -43,7 +44,7 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
       if ("instructions" in message && message.instructions.some(ix => STATE.every((byte, i) => ix.data?.[i] === byte))) changes++;
       return receipt;
     } }),
-    earn: { attended: true, checkExecutionReady: async ({ signal }) => { await asked(); signal?.throwIfAborted(); if (!waits) throw new Error("No bot waits."); }, chosenRoomEnabled: () => true, pollIntervalMs: 100, executor: {
+    earn: { attended: true, checkExecutionReady: async ({ signal }) => { await asked(); signal?.throwIfAborted(); if (!waits) throw new Error("No bot waits."); }, chosenRoomEnabled: () => true, pollIntervalMs, executor: {
       argv: [process.execPath, "-e", "process.exit(3)", "{prompt}"], mode: "sandboxed", isolatedJobRoom: true, jobRoom: true, byHand: true, envAllowlist: [], timeoutMs: 20_000 } } });
   running.push(world);
   await world.openUsdc();

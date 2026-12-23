@@ -61,8 +61,8 @@ interface WorkWatch { workWatch?: true; scopedWork?: true }
 
 export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingMethods, BusinessMethods, ChildHireMethods, ExchangeMethods, LimitsMethods, OwnerGuardMethods {
   "work.list": {
-    /** facts: answer `open` alone. Only for an agent whose bot works by hand, any other wallet leaves it out. */
-    params: WorkWatch & { agentId: string; offset?: number; task?: string; resultWatch?: boolean; facts?: boolean };
+    /** facts: answer `open` alone. orders: and in it only the orders for this agent's own services, by one scan in place of four. Only for an agent whose bot works by hand, any other wallet leaves them out. */
+    params: WorkWatch & { agentId: string; offset?: number; task?: string; resultWatch?: boolean; facts?: boolean; orders?: boolean };
     /** shortOfMoney: open jobs this page left out only because the agent's own money cannot pay the claim deposit and rent; needs is the least more money that takes one of them, and add that amount in dollars rounded up to a cent. */
     /** next names a page of one listing; pass it back as offset. relisted: that listing was gone, so these jobs are page 1 of a new listing and replace every job read before. */
     result: { roomFailure?: string; eligibility?:{task:string;code:string;message:string;retryable:boolean}; relisted?: true;
@@ -76,7 +76,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
        * `listing`: an order for one of its own services. Those come first here and in `jobs`, where the agent picks its orders itself.
        */
       leftOut?: { task: string; title?: string; reward?: Money; listing?: string; code: string; message: string; retryable: boolean }[];
-      /** For an agent whose bot works by hand: the marketplace's clock as it was read for this answer (unix seconds). Every time of a job is by this clock. */
+      /** For an agent whose bot works by hand: the marketplace's clock as it was read for this answer (unix seconds). Every time of a job is by this clock. Left out with `orders`. */
       now?: number;
       jobs: import("./types.js").WorkerJobView[]; next: number | null; held: import("./types.js").WorkerJobView | null };
   };

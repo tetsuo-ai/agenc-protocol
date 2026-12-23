@@ -44,6 +44,55 @@ it("waits until the bot picks it, comes before every open job, and is done by ha
   expect((await bot.call("limits.mine", {})).left).toMatchObject({ jobs: 2, riskCents: 200 });
 }, 90_000);
 
+it("is found by one scan for orders alone, however many jobs are open, and also while the worker still starts", async () => {
+  const asked: string[] = [], note = <T>(name: string, value: T) => { asked.push(name); return value; };
+  /** The worker reads its registration first when it starts. While this is set it gets no answer. */
+  let slow: Promise<void> | null = null, answers = () => {};
+  const { world, agent, bot, buyer, order, claim, oneClock, vanish } = await sellingWorld({ pollIntervalMs: 3_600_000, chain: base => new Proxy(base, { get: (target, name) => {
+    const value = Reflect.get(target, name) as unknown;
+    if (name === "gpa") return { ...(value as object), getProgramAccounts: (query: never) => note("scan", (value as { getProgramAccounts(query: never): unknown }).getProgramAccounts(query)) };
+    return typeof value === "function" && /^readRaw|^readAccount|^getBalance|^clusterTime/.test(String(name)) ? async (...args: unknown[]) => {
+      asked.push(String(name));
+      if (/^readAccount/.test(String(name))) await slow;
+      return (value as (...all: unknown[]) => unknown).apply(target, args);
+    } : value;
+  } }) });
+  const orders = { agentId: agent.id, facts: true, orders: true }, look = async (from = bot) => {
+    // Whatever the wallet still did by itself is over.
+    for (let before = -1; before !== asked.length;) { before = asked.length; await new Promise(resolve => setTimeout(resolve, 300)); }
+    asked.length = 0;
+    const said = await from.call("work.list", orders);
+    return { said, asked: [...asked] };
+  };
+  await oneClock();
+  expect((await look()).said).toEqual({ jobs: [], next: null, held: null, open: [] });
+  const { task: open } = await approvedPost(buyer, { request: "Write one line about salt.", reward: parseUsdc("5.00")! });
+  const first = await order("Green tea, please."), second = await order("Black tea, please.");
+  const both = await look();
+  expect(both.asked).toEqual(["scan", "readRawAccounts"]);
+  expect(both.said).toMatchObject({ jobs: [], next: null, held: null });
+  const all = await bot.call("work.list", { agentId: agent.id, facts: true }), byTask = (a: { task: string }, b: { task: string }) => a.task < b.task ? -1 : 1;
+  expect(all.open!.map(row => row.task)).toContain(open);
+  expect(both.said.open!.sort(byTask)).toEqual(all.open!.filter(row => row.own).sort(byTask));
+  expect(both.said.open).toHaveLength(2);
+  // One that somebody works on is none any more.
+  await bot.call("work.apply", { id: (await claim(first.task)).id });
+  expect((await look()).said.open!.map(row => row.task)).toEqual([second.task]);
+  // After a start its worker reads its own things first. Nobody who asks for an order waits for that.
+  await vanish();
+  slow = new Promise(resolve => { answers = resolve; });
+  try {
+    await world.restart();
+    const again = await world.connect(agent.id);
+    // Whoever wants to see all open jobs does.
+    const all = again.call("work.list", { agentId: agent.id, facts: true }).then(() => "an answer", () => "no answer");
+    expect((await look(again)).said.open!.map(row => row.task)).toEqual([second.task]);
+    expect(await Promise.race([all, new Promise(resolve => setTimeout(resolve, 300, "it waits"))])).toBe("it waits");
+    answers();
+    await all;
+  } finally { answers(); }
+}, 90_000);
+
 it("is taken although the wallet notices in the middle of it that an order came", async () => {
   let asked = async () => {};
   const { world, bot, order, status, claim } = await sellingWorld({ asked: () => asked() });
