@@ -97,7 +97,7 @@ import { childHireActions } from "./child-hire-store.js";
 import { workerMint, workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, workEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
-import { atOnce, freeTurn, inPassing, RENT } from "./at-once.js";
+import { atOnce, freeTurn, gathering, inPassing, RENT } from "./at-once.js";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
@@ -214,6 +214,7 @@ import {
   prepareTidy, requestDeposits,
   requestLanded,
   requestWorker,
+  requestWorkers,
   sendActivation,
   LaterRentRose,
   TASK_JOB_SPEC_SPACE,
@@ -1097,8 +1098,12 @@ interface RequestTerms {
 
 type TrackingClock = { seconds: number; readAt: number };
 type ReviewIntent = NonNullable<WalletState["reviewIntents"]>[string];
-/** `again`: a second look at the jobs of a pass, taken once for all that need it. */
-type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock>; again?: () => ReturnType<typeof observeJobs> };
+/**
+ * `again`: a second look at the jobs of a pass, taken once for all that need it. `chain`: gathers what the jobs ask for besides.
+ * `worker`: who took a request.
+ */
+type JobTracking = { read: ReturnType<typeof observeJobs>; clock: () => Promise<TrackingClock>; again?: () => ReturnType<typeof observeJobs>;
+  chain?: Chain; worker?: (task: Address) => Promise<Address | null> };
 
 /** The accounts a pass or a look reads together for one job. */
 const jobAccounts = (job: JobRecord, provider: Address | null) => ({
@@ -2500,14 +2505,14 @@ export class AgencWallet {
     if (!this.#inChat) await this.#yesesFirst();
     const fresh = options.fresh === true;
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
-    // The balances wait in line like any other call, on a personal connection too: left out behind the wallet's own calls they
-    // read as a network that cannot be reached.
+    // Somebody waits for this, so its calls wait in line and take no free turn, on a personal connection either. The wallet's own
+    // checks let them go first. Balances that are left out read as a network that cannot be reached.
     const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "panel" : "cached"), this.#rateBeside()]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
     const ordered = this.#orderedAgents(state);
-    const facts = await readFor("display", () => Promise.all(ordered.map((agent) => this.#registrationFacts(agent))));
+    const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
     const [costs] = await Promise.all([this.#inChat ? { offer: null, words: null } : this.#serviceCosts(), !this.#inChat && !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
     const agents = ordered.map((agent, index) => this.#agentView(agent, balances, { rate, facts: facts[index] ?? null, costs }));
     return this.#overviewView(state, balances, agents, {
@@ -6162,7 +6167,7 @@ export class AgencWallet {
         seen.workers > 0 &&
         (provider === null || (seen.submission === null && !(await this.#holdsClaim(task, provider, read))))
       ) {
-        const worker = await requestWorker(this.#chain, task);
+        const worker = await (tracking?.worker?.(task) ?? requestWorker(this.#chain, task));
         if (worker !== null && worker !== provider) {
           provider = worker;
           knownRecorded = undefined;
@@ -6171,7 +6176,7 @@ export class AgencWallet {
             delete entry.parties;
             delete entry.providerRecorded;
           });
-          read = shared && await observeJobs(this.#chain, [jobAccounts(job, provider)]);
+          read = shared && await observeJobs(tracking?.chain ?? this.#chain, [jobAccounts(job, provider)]);
           seen = (await inspectJob(this.#chain, task, provider, read, sharedClock)) ?? seen;
         }
       }
@@ -8195,7 +8200,7 @@ export class AgencWallet {
     };
     // A panel reads its jobs here only: each says what a first turn-down or
     // cancel costs, as one job's own view does.
-    const recordCosts = this.#inChat ? [] : await readFor("display", () => Promise.all(shown.map((job) => this.#firstRecordCost(job))));
+    const recordCosts = this.#inChat ? [] : await Promise.all(shown.map((job) => this.#firstRecordCost(job)));
     return shown.map((job, index) => {
       const view = jobListPreview(jobView(job, { ...context, firstRecordCostLamports: recordCosts[index] ?? null,
         ...(job.unclaimed && { refundFeeLamports: purchaseStepFee(this.#chain, job.approvedCosts) }) }));
@@ -13720,12 +13725,22 @@ export class AgencWallet {
     } : undefined;
     const passing = inPassing(this.#chain);
     const read = observeJobs(passing, [...tracked].map(job => jobAccounts(job, this.#provider(job))), onClock, registrations, balances);
-    let clock: Promise<TrackingClock> | undefined, second: ReturnType<typeof observeJobs> | undefined;
+    let clock: Promise<TrackingClock> | undefined, second: ReturnType<typeof observeJobs> | undefined, workers: Promise<ReturnType<typeof requestWorkers>> | undefined;
+    /** The requests that somebody took since the last look. */
+    const taken = async (): Promise<Address[]> => {
+      const reader = await read, found: Address[] = [];
+      for (const job of tracked) {
+        const row = isRequest(job) && this.#provider(job) === null && facade.decodeTaskAccount(await reader?.(job.task as Address).catch(() => null) ?? null);
+        if (row && row.kind === "task" && row.task.currentWorkers > 0) found.push(job.task as Address);
+      }
+      return found;
+    };
     const tracking: JobTracking = { read, clock: async () => {
       const estimate = this.#estimatedClock();
       if (estimate) return estimate;
       return clock ??= this.#readTrackingClock(false, passing);
-    }, again: () => second ??= observeJobs(passing, [...tracked].map(job => ({ task: job.task as Address, provider: null }))) };
+    }, again: () => second ??= observeJobs(passing, [...tracked].map(job => ({ task: job.task as Address, provider: null }))),
+      chain: gathering(this.#chain), worker: async task => (await (workers ??= taken().then(tasks => requestWorkers(passing, tasks))))(task) };
     const later = new Set<string>();
     await Promise.all([...reviews, ...open.map(async job => {
       if (!tracked.has(job)) return this.#advance(job.id, false, false, undefined, true, later);

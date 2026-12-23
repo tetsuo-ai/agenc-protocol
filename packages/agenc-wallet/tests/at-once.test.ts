@@ -1,7 +1,7 @@
 // What one step needs is asked for in one moment. What was not asked for with it is read as always, and nothing is made up.
 import { expect, it } from "vitest";
 import type { Address } from "@solana/kit";
-import { atOnce, inPassing, RENT } from "../src/at-once.js";
+import { atOnce, gathering, inPassing, RENT } from "../src/at-once.js";
 import { createRpcChain, type Chain, type RawAccount } from "../src/chain.js";
 import { RpcBusyError, RpcCallLog, type RpcLimit } from "../src/rpc-limit.js";
 
@@ -85,4 +85,36 @@ it("lets a check of a pass take a free turn, and wait in line when the wallet's 
   paused = true;
   await expect(pass.readRawAccounts([A, B])).rejects.toMatchObject({ code: "NETWORK" });
   expect(waits).toEqual(["poll"]);
+});
+
+it("gathers what many jobs ask for while one request is under way, and keeps together what one of them asks for at once", async () => {
+  const key = (n: number) => String(n).padStart(43, "K") as Address, asked: (readonly Address[])[] = [];
+  let answer: (() => void) | undefined, wrong = false;
+  const base = { readRawAccounts: async (keys: readonly Address[]) => {
+    asked.push(keys);
+    await new Promise<void>(resolve => { answer = resolve; });
+    if (wrong) throw new Error("The network is away.");
+    return keys.map(at => row(BigInt(at.replace(/^K+/, ""))));
+  }, readRawAccount: async (at: Address) => (await base.readRawAccounts([at]))[0]! };
+  const chain = gathering(base as unknown as Chain), next = async () => { while (!answer) await new Promise(resolve => setImmediate(resolve)); const go = answer; answer = undefined; go(); };
+  const lamports = async (keys: Address[]) => (await chain.readRawAccounts(keys)).map(one => Number(one!.lamports));
+  // The first one goes at once. Thirty jobs with four accounts each ask while it is under way.
+  const first = lamports([key(1), key(2)]);
+  while (!answer) await new Promise(resolve => setImmediate(resolve));
+  const jobs = Array.from({ length: 30 }, (_, i) => lamports([1, 2, 3, 4].map(n => key(10 * i + n))));
+  await next();
+  expect(await first).toEqual([1, 2]);
+  await next(); await next();
+  expect(await Promise.all(jobs)).toEqual(Array.from({ length: 30 }, (_, i) => [1, 2, 3, 4].map(n => 10 * i + n)));
+  expect(asked.map(keys => keys.length)).toEqual([2, 100, 20]);
+  for (let i = 0; i < 30; i++) expect(asked.slice(1).filter(keys => keys.includes(key(10 * i + 1)))).toEqual([expect.arrayContaining([2, 3, 4].map(n => key(10 * i + n)))]);
+  // One that goes wrong is told to everybody who was in it, and the next ones are read again.
+  wrong = true;
+  const lost = [lamports([key(1)]), chain.readRawAccount(key(2))].map(one => expect(one).rejects.toThrow("away"));
+  await next();
+  await Promise.all(lost);
+  wrong = false;
+  const again = chain.readRawAccount(key(7));
+  await next();
+  expect((await again)!.lamports).toBe(7n);
 });

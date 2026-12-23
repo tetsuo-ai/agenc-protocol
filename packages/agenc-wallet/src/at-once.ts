@@ -67,3 +67,41 @@ export const inPassing = (chain: Chain): Chain => withOwn(chain, {
   readRawAccounts: (keys, slot) => freeTurn(chain, () => chain.readRawAccounts(keys, slot)),
   clusterTime: options => freeTurn(chain, () => chain.clusterTime(options)),
 });
+
+/**
+ * The same chain for the many jobs of a pass. One request is under way at a time, and what the jobs ask for meanwhile goes out
+ * together in the next one: 100 accounts at most, and what one of them asks for at once stays together.
+ */
+export function gathering(chain: Chain): Chain {
+  type Ask = { keys: readonly Address[]; done(rows: (RawAccount | null)[]): void; failed(error: unknown): void };
+  const asks: Ask[] = [];
+  let running = false;
+  const run = async () => {
+    running = true;
+    // Whoever asks in the same moment goes along.
+    await undefined;
+    while (asks.length > 0) {
+      const batch: Ask[] = [], together = new Set<Address>();
+      while (asks.length > 0 && (batch.length === 0 || new Set([...together, ...asks[0]!.keys]).size <= 100)) {
+        batch.push(asks.shift()!);
+        for (const key of batch.at(-1)!.keys) together.add(key);
+      }
+      const keys = [...together];
+      try {
+        const rows = await freeTurn(chain, async () => keys.length === 1 ? [await chain.readRawAccount(keys[0]!)] : chain.readRawAccounts(keys));
+        if (rows.length !== keys.length || rows.some(row => row === undefined)) throw new WalletError("NETWORK", "The network returned an incomplete batch.");
+        const seen = new Map(keys.map((key, i) => [key, rows[i]!]));
+        for (const ask of batch) ask.done(ask.keys.map(key => seen.get(key)!));
+      } catch (error) { for (const ask of batch) ask.failed(error); }
+    }
+    running = false;
+  };
+  const read = (keys: readonly Address[]) => new Promise<(RawAccount | null)[]>((done, failed) => {
+    asks.push({ keys, done, failed });
+    if (!running) void run();
+  });
+  return withOwn(chain, {
+    readRawAccount: async key => (await read([key]))[0]!,
+    readRawAccounts: (keys, slot) => slot === undefined && keys.length <= 100 ? read(keys) : chain.readRawAccounts(keys, slot),
+  });
+}

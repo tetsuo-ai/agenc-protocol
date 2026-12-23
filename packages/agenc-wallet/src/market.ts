@@ -14,7 +14,7 @@ import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 import { claimGeneration, decisionAssertions, hireCostAssertions, laterRentWithinApproval, readHireRent, recordCostGuards, type BoundDelivery } from "./money-assertions.js";
 import { reviewMemo } from "./review-memo.js";
 import { withListingOperation } from "./transport-scope.js";
-import { address, createNoopSigner, getAddressEncoder, type Address, type KeyPairSigner, type Instruction, type TransactionSigner } from "@solana/kit";
+import { address, createNoopSigner, getAddressDecoder, getAddressEncoder, type Address, type Base64EncodedBytes, type GetProgramAccountsApi, type KeyPairSigner, type Instruction, type Rpc, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   AgentStatus,
@@ -91,7 +91,7 @@ import {
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
 import { USDC, allowlist, tokenEntry, tokenFunds, requireUsdc, rentReader, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
-import { atOnce, inPassing, RENT } from "./at-once.js";
+import { atOnce, freeTurn, inPassing, RENT } from "./at-once.js";
 import { feeQuote } from "./priority-fee.js";
 import type { Chain, RawAccount } from "./chain.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
@@ -910,6 +910,40 @@ export async function requestWorker(chain: Chain, task: Address): Promise<Addres
     }
   }
   return null;
+}
+
+/** A pass that finds more requests taken than this reads all claims at once. */
+const SCANS_ONE_BY_ONE = 2;
+
+/**
+ * Who took each of these requests. A scan is the dearest call there is, so one scan of all claims answers for many of them, and
+ * only whose a claim is and for which job travels. Where a connection has no such scan they are asked for one after the other.
+ */
+export function requestWorkers(chain: Chain, tasks: readonly Address[]): (task: Address) => Promise<Address | null> {
+  const source = chain.gpa as unknown as Partial<Rpc<GetProgramAccountsApi>> & { getAccountInfo?: unknown };
+  const claims = async () => {
+    const rows = await freeTurn(chain, () => source.getProgramAccounts!(AGENC_COORDINATION_PROGRAM_ADDRESS, {
+      commitment: "confirmed", encoding: "base64", dataSlice: { offset: TASK_CLAIM_TASK_OFFSET, length: 64 },
+      filters: [{ memcmp: { offset: 0n, encoding: "base64", bytes: Buffer.from(getTaskClaimDiscriminatorBytes()).toString("base64") as Base64EncodedBytes } }],
+    }).send());
+    const wanted = new Set<string>(tasks), found = new Map<Address, Address>();
+    for (const { pubkey, account } of rows) {
+      const bytes = Buffer.from(account.data[0], "base64"), [task, worker] = [bytes.subarray(0, 32), bytes.subarray(32, 64)].map(key => getAddressDecoder().decode(key)) as [Address, Address];
+      // The claim's address proves which worker it belongs to.
+      if (wanted.has(task) && (await findClaimPda({ task, bidder: worker }))[0] === pubkey) found.set(task, worker);
+    }
+    return found;
+  };
+  const all = tasks.length > SCANS_ONE_BY_ONE && typeof source.getAccountInfo === "function" ? claims() : null;
+  all?.catch(() => undefined);
+  let before: Promise<unknown> = Promise.resolve();
+  return async task => {
+    const found = await all?.catch(error => { if (chain.rpcPaused) throw error; return null; });
+    if (found && tasks.includes(task)) return found.get(task) ?? null;
+    const own = before.then(() => freeTurn(chain, () => requestWorker(chain, task)));
+    before = own.catch(() => undefined);
+    return own;
+  };
 }
 
 /** Only the funded task we created can authorize publication or an unclaimed refund. */

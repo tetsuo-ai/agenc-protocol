@@ -4,7 +4,7 @@ import { getBase58Decoder, getCompiledTransactionMessageDecoder, getSignatureFro
 import type { LiteSVM } from "litesvm";
 import { transactionAccounts } from "../src/work-simulation.js";
 
-/** Keeps every transaction from now on, with its accounts, balances and log. `undefined`: the request asks for something else. */
+/** Keeps every transaction from now on, with its accounts, balances and log. `undefined`: the request asks for something else. `accounts`: all it saw. */
 export function nodeHistory(svm: LiteSVM) {
   const kept = new Map<string, { blockTime: number; transaction: object; meta: object }>(), byKey = new Map<string, string[]>();
   const execute = svm.sendTransaction.bind(svm);
@@ -27,11 +27,11 @@ export function nodeHistory(svm: LiteSVM) {
         logMessages: outcome.logs(), preTokenBalances: [], postTokenBalances: [] } });
     return outcome;
   };
-  return ({ method, params }: { method: string; params: unknown[] }) => {
+  return Object.assign(({ method, params }: { method: string; params: unknown[] }) => {
     if (method === "getTransaction") return kept.get(String(params[0])) ?? null;
     if (method !== "getSignaturesForAddress") return undefined;
     const { before, limit = 1_000 } = (params[1] ?? {}) as { before?: string; limit?: number }, all = byKey.get(String(params[0])) ?? [];
     const from = before === undefined ? 0 : all.indexOf(before) + 1;
     return all.slice(from, from + Number(limit)).map(signature => ({ signature, err: null, slot: 1, blockTime: kept.get(signature)!.blockTime, confirmationStatus: "finalized" }));
-  };
+  }, { accounts: () => [...byKey.keys()] });
 }
