@@ -116,19 +116,19 @@ it("lets an approved send finish at the connection's pace during an unrelated ba
   expect(rpc.elapsed()).toBeLessThan(5_000);
 });
 
-it("charges approved turns at the startup pace even across the end of a pause", async () => {
+it("charges approved turns at the pace after a refusal even across the end of a pause", async () => {
   let now = 0;
   const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), now: () => now,
     sleep: async ms => { now += ms; } });
   const startTime = async () => now;
   await expect(limit.run(async () => { throw refusal(); })).rejects.toBeInstanceOf(SolanaError);
-  now = limit.pausedUntil - 1_500;
-  expect(await limit.run(startTime, { wait: "approved" })).toBe(13_500);
-  expect(await limit.run(startTime, { wait: "approved" })).toBeCloseTo(14_500);
+  now = limit.pausedUntil - 300;
+  expect(await limit.run(startTime, { wait: "approved" })).toBe(14_700);
+  expect(await limit.run(startTime, { wait: "approved" })).toBeCloseTo(14_950);
   now = limit.pausedUntil;
   // A background check pays for its turn at the same pace.
-  expect(await limit.run(startTime, { wait: "poll" })).toBeCloseTo(15_500);
-  expect(await limit.run(startTime)).toBeCloseTo(16_500);
+  expect(await limit.run(startTime, { wait: "poll" })).toBeCloseTo(15_200);
+  expect(await limit.run(startTime)).toBeCloseTo(15_450);
 });
 
 it.each([true, false])("isolates an approved account read from a concurrent settlement (approved first %s)", async first => {

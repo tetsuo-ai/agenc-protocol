@@ -528,8 +528,8 @@ const RECORD_WAIT_MS = 4_000;
 /**
  * How long a terms read (`jobs.reviewRecord` with `termsOnly`) waits for a decision's costs: the quote
  * and, for a payment, the check of its required files. A quote is about 13 Solana calls, and AgenC's
- * connection takes about 1.5 a second (`rpc-limit.ts`), so its old 3 s never finished on mainnet and
- * no turn-down, change request, dispute or payment could be confirmed from Market (0.1.22 K).
+ * connection can be down to 1.5 a second (`server-minute.ts`), so its old 3 s never finished on mainnet
+ * and no turn-down, change request, dispute or payment could be confirmed from Market (0.1.22 K).
  */
 const REVIEW_TERMS_MS = 40_000;
 /** The record's history read: room for the pages and receipts of readReviewHistory (review-history.ts) plus the queue. */

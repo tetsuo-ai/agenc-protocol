@@ -173,7 +173,7 @@ describe("a paced endpoint", () => {
     }
   });
 
-  it("keeps the normal pace after a daily refusal and slows only personal connections", async () => {
+  it("keeps the normal pace after a daily refusal and on a public connection", async () => {
     for (const host of ["rpc.example", "marketplace.agenc.tech", "api.mainnet-beta.solana.com"]) {
       let now = 86_400_000 - 20_000;
       const limit = new RpcLimit({ ...rpcLimitFor(host), now: () => now, sleep: async ms => { now += ms; } });
@@ -186,7 +186,7 @@ describe("a paced endpoint", () => {
       now = limit.pausedUntil;
       const start = await limit.run(async () => now);
       const next = await limit.run(async () => now);
-      expect(next - start).toBeCloseTo(host === "rpc.example" ? 1000 / 6 : host === "marketplace.agenc.tech" ? 1000 : 280);
+      expect(next - start).toBeCloseTo(host === "rpc.example" ? 1000 / 6 : host === "marketplace.agenc.tech" ? 1000 / 4 : 280);
     }
   });
 
@@ -225,41 +225,12 @@ describe("a paced endpoint", () => {
     expect(starts.map((entry) => entry.at)).toEqual([0, 0, 0]);
   });
 
-  it("spreads two cold starts on one IP, then returns to the ordinary pace", async () => {
-    const { starts, base, options, call, run } = setup();
-    const boot = (offset: number) => {
-      const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
-      return Promise.all(Array.from({ length: 180 }, (_, id) => call(transport, id + offset)));
-    };
-    await run(Promise.all([boot(0), boot(180)]));
-    const first = starts.filter(s => s.at < 60_000);
-    expect(first.filter(s => s.at === 0).length).toBeLessThanOrEqual(16);
-    expect(first.filter(s => Number(s.id) < 180).length).toBeLessThanOrEqual(68);
-    expect(first.length).toBeLessThanOrEqual(136);
-    expect(starts.filter(s => s.at < 120_000).length).toBeLessThanOrEqual(310);
-    for (const { at } of first)
-      expect(first.filter(s => s.at <= at).length).toBeLessThanOrEqual(30 + 2 * at / 1000);
-    expect(starts).toHaveLength(360);
-    const times = starts.filter(s => Number(s.id) < 180).map(s => s.at);
-    expect(times.at(-1)! - times.at(-2)!).toBeCloseTo(1000 / 1.5, 0);
-    for (const at of times)
-      expect(times.filter(t => t > at - 60_000 && t <= at).length).toBeLessThanOrEqual(98);
-  });
-
   it("is the pace a connection gets from its host", () => {
-    expect(rpcLimitFor("marketplace.agenc.tech")).toMatchObject({ ratePerSecond: 1.5, burst: 8 });
+    // What AgenC's server says is left sets the pace below this (server-minute.test.ts).
+    expect(rpcLimitFor("marketplace.agenc.tech")).toMatchObject({ ratePerSecond: 8, burst: 8, adaptive: true, counted: true });
     expect(rpcLimitFor("api.mainnet-beta.solana.com").ratePerSecond).toBeCloseTo(1000 / 280);
     expect(rpcLimitFor("rpc.example")).toMatchObject({ ratePerSecond: 6, burst: 2 });
     expect(rpcLimitFor("marketplace.agenc.tech", 0).ratePerSecond).toBe(Infinity);
-  });
-
-  it("counts startup from the first request even after a long unlock", async () => {
-    const { starts, base, options, call, run, stall } = setup();
-    const transport = limitedTransport(base, limited(options, rpcLimitFor("marketplace.agenc.tech")));
-    stall(90_000);
-    await run(Promise.all(Array.from({ length: 10 }, (_, id) => call(transport, id))));
-    expect(starts.filter(s => s.at === 90_000)).toHaveLength(5);
-    expect(starts[9]!.at - starts[8]!.at).toBeCloseTo(1000);
   });
 });
 
@@ -505,8 +476,9 @@ describe("an endpoint that is too busy", () => {
     expect(later.map((answer) => answer.result)).toEqual([5, 6, 7]);
     const times = starts.filter((entry) => (entry.id as number) >= 5).map((entry) => entry.at);
     expect(times[0]).toBeGreaterThanOrEqual(15_000);
-    expect(times[1]! - times[0]!).toBeCloseTo(1000, 0);
-    expect(times[2]! - times[1]!).toBeCloseTo(1000, 0);
+    // Half of AgenC's 8 a second.
+    expect(times[1]! - times[0]!).toBeCloseTo(250, 0);
+    expect(times[2]! - times[1]!).toBeCloseTo(250, 0);
   });
 
   it("refuses at once, unsent, a read while a pause has more than 10 s to go; a send waits", async () => {

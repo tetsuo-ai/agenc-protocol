@@ -7,9 +7,10 @@ export { httpTransport, parseRpcJson };
 
 type Request = Parameters<RpcTransport>[0];
 
-/** The included connection: its answers also say how much of the daily allowance is left and how often to poll. */
+/** The included connection: its answers also say what is left of the minute and of the daily allowance, and how often to poll. */
 export function marketplaceTransport(url: string, limit: RpcLimit, polls?: { observeRpcHeaders?(headers: Headers): void }): RpcTransport {
   return httpTransport(url, headers => {
+    limit.observeLeft(headers);
     limit.observeReserve(headers);
     polls?.observeRpcHeaders?.(headers);
   });

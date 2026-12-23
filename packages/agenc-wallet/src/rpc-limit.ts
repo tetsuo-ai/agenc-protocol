@@ -1,20 +1,21 @@
-// Every call takes a turn from the same bucket. AgenC's connection allows
-// at most 1.5 calls a second with a burst of 8. Startup is slower.
+// Every call takes a turn from the same bucket. On AgenC's connection what
+// the server says is left of its minute sets the pace (server-minute.ts).
 // A 429 or 503 pauses background work for 15 seconds by default. Repeated
 // refusals double the pause up to two minutes. An approved send can use
 // its own bounded wait during the pause. Each retry still takes a turn.
 import { setTimeout as delay } from "node:timers/promises";
 import { isSolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR } from "@solana/kit";
+import { ServerMinute } from "./server-minute.js";
 
 export interface RpcLimitOptions {
   /** Calls a second over time. `Infinity`: no pace, only the pause after refusals. */
   ratePerSecond: number;
   /** Calls that may start at once after a quiet time. */
   burst: number;
-  /** Personal connections slow down on refusals and regain one call/s per quiet minute. */
+  /** Half as many calls after a refusal, a third at least. A sixth of all comes back with each quiet minute. */
   adaptive?: boolean;
-  /** Share the IP with another starting wallet. Refill at most once a second during this time. */
-  startupMs?: number;
+  /** AgenC's server counts a minute and says what is left ({@link RpcLimit.observeLeft}). The wallet's own checks stay at 1.5 calls a second. */
+  counted?: boolean;
   /** The first pause after a refusal. Default 15 s. */
   pauseMs?: number;
   /** The longest pause. Default 2 minutes. */
@@ -168,6 +169,11 @@ export const POLL_PATIENCE_MS = 5_000;
 // threshold for optional work is independent of the daily read allowance.
 export const RESERVE_FLOOR = 60;
 const DAY_MS = 86_400_000;
+/** The wallet's own checks on a counted connection: one each 667 ms, 8 at once. */
+const CHECK_MS = 1000 / 1.5;
+const CHECKS_AT_ONCE = 8;
+/** A call that waits for room in the server's minute looks again this often: an answer may have said more. */
+const LOOK_AGAIN_MS = 100;
 
 /** A moment in this computer's own time, with its time zone. */
 const localMoment = (at: number): string => new Date(at).toLocaleString(undefined, {
@@ -180,8 +186,11 @@ export class RpcLimit {
   #rate: number;
   #recoverAt = Infinity;
   #sentBeforeSlowdown = 0;
-  readonly #startupMs: number;
-  #startupUntil?: number;
+  readonly #minute: ServerMinute | undefined;
+  /** The calls that wait for room in it, first come, first served. */
+  readonly #line: object[] = [];
+  #underWay = 0;
+  #checks = Number.NEGATIVE_INFINITY;
   #tolerance: number;
   readonly #extraTurns: number;
   readonly #pauseMs: number;
@@ -208,14 +217,14 @@ export class RpcLimit {
   constructor(options: RpcLimitOptions) {
     this.#interval = Number.isFinite(options.ratePerSecond) && options.ratePerSecond > 0 ? 1000 / options.ratePerSecond : 0;
     this.#rate = options.ratePerSecond;
-    this.#adaptiveMax = options.adaptive && this.#interval && this.#rate > 2 ? this.#rate : 0;
+    this.#adaptiveMax = options.adaptive && this.#interval ? this.#rate : 0;
+    this.#minute = options.counted ? new ServerMinute() : undefined;
     this.#extraTurns = Math.max(0, Math.floor(options.burst) - 1);
     this.#tolerance = this.#interval * this.#extraTurns;
     this.#pauseMs = options.pauseMs ?? DEFAULT_PAUSE_MS;
     this.#maxPauseMs = Math.max(this.#pauseMs, options.maxPauseMs ?? DEFAULT_MAX_PAUSE_MS);
     this.#maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
     this.#now = options.now ?? Date.now;
-    this.#startupMs = options.startupMs ?? 0;
     this.#sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }));
     this.#nextPauseMs = this.#pauseMs;
     this.#onRefusal = options.onRefusal;
@@ -233,6 +242,13 @@ export class RpcLimit {
 
   get paused(): boolean {
     return this.#now() < this.#pausedUntil;
+  }
+
+  /** AgenC's server says what is left of its minute: for this computer and its address, and for everybody together. */
+  observeLeft(headers: Headers): void {
+    const left = Math.min(Number(headers.get("x-ratelimit-remaining") ?? NaN), Number(headers.get("x-agenc-rpc-global-remaining") ?? Infinity));
+    // The call that is being answered is in the server's count.
+    if (left >= 0) this.#minute?.heard(left, Math.max(0, this.#underWay - 1), this.#now());
   }
 
   /** Only the included connection reports a reserve. Never infer it from read units. */
@@ -297,10 +313,11 @@ export class RpcLimit {
     if (options.wait === "idle") this.#idleTurn();
     else if (options.wait === "poll") await this.#pollTurn(options.signal);
     // On a personal connection, queued display reads must not reserve a payment's next turn.
-    else if (options.wait === "display" && this.#adaptiveMax) await this.#pollTurn(options.signal, true);
+    else if (options.wait === "display" && this.#adaptiveMax && !this.#minute) await this.#pollTurn(options.signal, true);
     else await this.#turn(options.signal, options.wait === "display" ? "bounded" : options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
+    this.#underWay += 1;
     try {
       const value = await call();
       if (sequence > this.#sentBeforePause) this.#nextPauseMs = this.#pauseMs;
@@ -316,7 +333,7 @@ export class RpcLimit {
           this.#recover(now);
           // Several calls already in flight can meet the same full bucket.
           if (sequence > this.#sentBeforeSlowdown) {
-            this.#setRate(Math.max(2, this.#rate / 2));
+            this.#setRate(Math.max(this.#adaptiveMax / 3, this.#rate / 2));
             this.#sentBeforeSlowdown = this.counts.sent;
           }
           this.#recoverAt = now + 60_000;
@@ -329,6 +346,8 @@ export class RpcLimit {
         this.#onAnswer?.(sentAt);
       }
       throw error;
+    } finally {
+      this.#underWay -= 1;
     }
   }
 
@@ -345,7 +364,7 @@ export class RpcLimit {
   #recover(now: number): void {
     if (now < this.#recoverAt) return;
     const steps = 1 + Math.floor((now - this.#recoverAt) / 60_000);
-    this.#setRate(Math.min(this.#adaptiveMax, this.#rate + steps));
+    this.#setRate(Math.min(this.#adaptiveMax, this.#rate + steps * this.#adaptiveMax / 6));
     this.#recoverAt = this.#rate === this.#adaptiveMax ? Infinity : this.#recoverAt + steps * 60_000;
   }
 
@@ -363,18 +382,38 @@ export class RpcLimit {
     this.#departures = Math.max(this.#departures, now + this.#tolerance);
   }
 
-  // Keep the same time allowance for a burst. At the slower startup pace
-  // this admits five simultaneous starts per install, eight thereafter.
-  #spacing(at: number) {
-    if (!this.#startupMs) return this.#interval;
-    this.#startupUntil ??= at + this.#startupMs;
-    return at < this.#startupUntil ? Math.max(this.#interval, 1000) : this.#interval;
+  /** When a call that reserves nothing finds a free turn. */
+  #freeAt(now: number): number {
+    const room = this.#line.length > 0 ? now + LOOK_AGAIN_MS : this.#minute?.next(now) ?? now;
+    return Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil, room);
+  }
+
+  /** Behind the calls that wait already, until the server's minute has room. False: a pause began meanwhile. */
+  async #room(minute: ServerMinute, signal: AbortSignal | undefined, approved: boolean, remaining?: () => number): Promise<boolean> {
+    const me = {};
+    this.#line.push(me);
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const now = this.#now(), left = remaining?.() ?? Infinity;
+        if (left <= 0) throw new RpcBusyError(this.#pausedUntil);
+        if (!approved && now < this.#pausedUntil) return false;
+        const at = this.#line[0] === me ? minute.next(now) : Infinity;
+        if (at <= now) {
+          minute.sent(now);
+          return true;
+        }
+        await this.#sleep(Math.min(at - now, LOOK_AGAIN_MS, left), signal);
+      }
+    } finally {
+      this.#line.splice(this.#line.indexOf(me), 1);
+    }
   }
 
   /** Take a turn only if one is free right now; otherwise give up at once, unsent, and reserve nothing. */
   #idleTurn(): void {
     const now = this.#now();
-    const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
+    const start = this.#freeAt(now);
     if (start > now) {
       this.counts.heldBack += 1;
       throw new RpcBusyError(start, now < this.#pausedUntil);
@@ -393,12 +432,13 @@ export class RpcLimit {
       signal?.throwIfAborted();
       const now = this.#now();
       const refused = now < this.#pausedUntil;
-      const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
+      const start = Math.max(this.#freeAt(now), this.#checks - (CHECKS_AT_ONCE - 1) * CHECK_MS);
       if ((!display && refused) || start > until) {
         this.counts.heldBack += 1;
         throw new RpcBusyError(start, refused);
       }
       if (start <= now) {
+        if (this.#minute) this.#checks = Math.max(this.#checks, now) + CHECK_MS;
         this.#takeFree(now);
         return;
       }
@@ -407,8 +447,9 @@ export class RpcLimit {
   }
 
   #takeFree(now: number): void {
-    this.#tat = Math.max(this.#tat, now) + this.#spacing(now);
-    this.#departures = Math.max(this.#departures, now) + this.#spacing(now);
+    this.#minute?.sent(now);
+    this.#tat = Math.max(this.#tat, now) + this.#interval;
+    this.#departures = Math.max(this.#departures, now) + this.#interval;
   }
 
   /** Reserve the next turn (first come, first served) and wait for it. */
@@ -429,8 +470,9 @@ export class RpcLimit {
           await this.#sleep(Math.min(gap, left), signal);
           continue;
         }
-        this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#spacing(now);
+        this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#interval;
         this.#tat = Math.max(this.#tat, this.#departures);
+        if (this.#minute) await this.#room(this.#minute, signal, true, remaining);
         return;
       }
       const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
@@ -442,7 +484,7 @@ export class RpcLimit {
         await this.#sleep(left, signal);
         continue;
       }
-      this.#tat = Math.max(this.#tat, start) + this.#spacing(start);
+      this.#tat = Math.max(this.#tat, start) + this.#interval;
       if (start > now) await this.#sleep(start - now, signal);
       // A pause may have begun while this call waited: wait it out with a new turn.
       const after = this.#now();
@@ -451,8 +493,9 @@ export class RpcLimit {
       // Timers round down fractional milliseconds. A later wake-up that
       // exhausted the burst needs a new turn, even with an old reservation.
       if (after + 1 < this.#departures - this.#tolerance) continue;
-      this.#departures = Math.max(this.#departures, after) + this.#spacing(after);
+      this.#departures = Math.max(this.#departures, after) + this.#interval;
       this.#tat = Math.max(this.#tat, this.#departures);
+      if (this.#minute && !await this.#room(this.#minute, signal, wait === "approved", remaining)) continue;
       return;
     }
   }
@@ -463,14 +506,14 @@ export function rpcLimitFor(host: string, minRequestGapMs?: number): RpcLimitOpt
   if (minRequestGapMs !== undefined) {
     return minRequestGapMs > 0 ? { ratePerSecond: 1000 / minRequestGapMs, burst: 1 } : { ratePerSecond: Infinity, burst: 1 };
   }
-  if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 1.5, burst: 8, startupMs: 60_000 };
+  if (AGENC_RPC_HOSTS.has(host)) return { ratePerSecond: 8, burst: 8, adaptive: true, counted: true };
   // 40 calls of one kind per 10 s per address: one call every 280 ms keeps under it.
   if (PUBLIC_RPC_HOSTS.has(host)) return { ratePerSecond: 1000 / 280, burst: 1 };
   // Leave room for jitter and other callers on a 10/s plan.
   return { ratePerSecond: 6, burst: 2, adaptive: true };
 }
 
-/** The marketplace's connection: 2 calls a second, a burst of 30, then 429. */
+/** The marketplace's connection: 360 units ({@link RPC_UNITS}) in 60 seconds for one computer and for one address, then 429. */
 export const AGENC_RPC_HOSTS = new Set(["marketplace.agenc.tech"]);
 
 /** The free public endpoints. They answer anyone, and turn away anyone who asks too fast. */

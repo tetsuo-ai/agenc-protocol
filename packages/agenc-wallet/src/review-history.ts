@@ -188,8 +188,8 @@ export function deliveryNotice(entry: ReviewAnchor): string | undefined {
   return `The buyer reviewed delivery ${intended.submissionCount}. The ${decision} was confirmed. Its affected delivery could not be verified.`;
 }
 
-// These bounds include the wait for a turn on the connection (1.5 calls a second on AgenC's, shared with every other
-// read). 0.1.29 candidate 787a4ebb: with three job cards open the first page and the receipt of a fresh claim waited
+// These bounds include the wait for a turn on the connection (as few as 1.5 calls a second on AgenC's, shared with every
+// other read). 0.1.29 candidate 787a4ebb: with three job cards open the first page and the receipt of a fresh claim waited
 // behind other reads, ran past 1 s and 0.8 s, and the card said "Some review history is unavailable" on every retry.
 // A bound that is too short only turns a slow read into a missing one, so these leave room for the queue.
 export const HISTORY_PAGE_MS = 4000;
