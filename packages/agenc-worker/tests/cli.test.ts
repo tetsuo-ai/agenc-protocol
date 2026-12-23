@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -220,5 +220,50 @@ describe("the command line worker", { timeout: 60_000 }, () => {
     expect(loadState(dir)).toMatchObject({ pause: null, consecutiveFailures: 0 });
     expect(await run("resume")).toMatchObject({ code: 0, out: "The worker was not paused.\n" });
     expect((await run("status")).out).not.toContain("paused");
+  });
+});
+
+describe("a node whose answers have no end", { timeout: 60_000 }, () => {
+  /** Starts an answer to every request and goes on as `more` says. The worker's own time limits are a thousand times shorter here. */
+  async function runAgainst(more: (response: ServerResponse) => void) {
+    const configPath = path.join((await world()).dir, "config.json"), sent = { bytes: 0 };
+    const server = createServer((request, response) => {
+      request.resume();
+      response.writeHead(200, { "content-type": "application/json" });
+      response.on("error", () => {});
+      const write = response.write.bind(response) as (chunk: Buffer) => boolean;
+      response.write = ((chunk: Buffer) => { sent.bytes += chunk.length; return write(chunk); }) as typeof response.write;
+      more(response);
+    });
+    servers.push(server);
+    const port = await new Promise<number>(resolve => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")) as object, rpcUrl: `http://127.0.0.1:${port}/` }));
+    const quick = "data:text/javascript,const real=AbortSignal.timeout.bind(AbortSignal);AbortSignal.timeout=ms=>real(ms/1000)";
+    const child = spawn(process.execPath, ["--import", "tsx", "--import", quick, "src/cli.ts", "once", "--config", configPath], { cwd: PACKAGE, stdio: ["ignore", "ignore", "pipe"] });
+    let said = "";
+    child.stderr.on("data", part => { said += String(part); });
+    const stuck = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    const code = await new Promise<number | null>(resolve => child.on("exit", resolve));
+    clearTimeout(stuck);
+    server.closeAllConnections();
+    return { code, said, mib: sent.bytes / (1 << 20) };
+  }
+
+  it("reads no more than the largest answer it asks for", async () => {
+    const blanks = Buffer.alloc(1 << 20, 0x20);
+    const { code, said, mib } = await runAgainst(response => {
+      const go = () => { while (!response.destroyed && response.write(blanks)); };
+      response.on("drain", go);
+      go();
+    });
+    expect(said).toContain("the answer is larger than 8388608 bytes");
+    expect(code).toBe(1);
+    expect(mib).toBeLessThan(64);
+  });
+
+  it("waits a minute at most for the whole of one", async () => {
+    const { code, said } = await runAgainst(response => { response.write(Buffer.from('{"jsonrpc":"2.0",')); });
+    expect(said).toContain("no whole answer in 60 seconds");
+    expect(code).toBe(1);
   });
 });

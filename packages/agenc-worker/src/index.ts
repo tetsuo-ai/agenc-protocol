@@ -205,3 +205,4 @@ export { readReviewEnvelope } from "./review-artifact.js";
 export { correctChosenWork } from "./chosen-correction.js";
 export { isOwnResult, previousOwnText, reconcileOwnResult, keepOwnResult, ownResultTerms, OwnResultRefused, type OwnResultTerms } from "./chosen-own.js";
 export { stageChildResult, parkChildRun, enqueueChildResume, takeChildResume } from "./child-result.js";
+export { httpTransport, parseRpcJson } from "./rpc-transport.js";

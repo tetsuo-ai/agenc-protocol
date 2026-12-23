@@ -23,8 +23,8 @@ import { monotonicMs } from "./boot-clock.js";
 import { claimChainTime } from "./upkeep.js";
 import {
   createKeyPairSignerFromBytes,
-  createSolanaRpc, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder,
-  type Address, type Signature,
+  createSolanaRpcFromTransport, getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder,
+  type Address, type Rpc, type Signature, type SolanaRpcApi,
 } from "@solana/kit";
 import {
   createMarketplaceClient,
@@ -44,6 +44,7 @@ import {
 import { createPublicUriFetcher } from "./job-spec.js";
 import { createSolanaAccountReaders } from "./account-reader.js";
 import { formatDiagnosticError } from "./redact.js";
+import { httpTransport } from "./rpc-transport.js";
 import { savedSendHooks } from "./send-expiry.js";
 import { findVerifiedSettlementSignature } from "./settlement.js";
 import { loadState } from "./state.js";
@@ -220,9 +221,9 @@ async function loadSigner(walletPath: string) {
 async function buildContext(
   config: WorkerConfig,
   dryRun: boolean,
-): Promise<{ ctx: WorkerContext; rpc: ReturnType<typeof createSolanaRpc> }> {
+): Promise<{ ctx: WorkerContext; rpc: Rpc<SolanaRpcApi> }> {
   const signer = await loadSigner(config.walletPath);
-  const rpc = createSolanaRpc(config.rpcUrl);
+  const rpc: Rpc<SolanaRpcApi> = createSolanaRpcFromTransport(httpTransport(config.rpcUrl));
   const transport = createRpcTransport({ rpc });
   // A saved send can be older than the statuses a node keeps at hand.
   transport.getSignatureStatus = async (signature) => {
