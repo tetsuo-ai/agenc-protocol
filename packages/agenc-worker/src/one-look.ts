@@ -16,12 +16,13 @@ export type Seen = Map<Address, { at: number; row: Promise<AccountSnapshot | nul
  *
  * Nothing is ever signed on what a look kept: right before its signature a step reads everything it depends on in a look of
  * its own. The clock is never kept. After `end` every read goes to the network again. `earlier` is what the quote of this
- * very step read a moment ago, `only` the accounts that may be taken from it. Only for work done by hand: the worker of a
- * program reads as it always did.
+ * very step read a moment ago, `only` the accounts that may be taken from it. `ahead` reads what the look will ask for,
+ * side by side: a connection that joins such reads sends one request for all of them, where they came one after another.
+ * Only for work done by hand: the worker of a program reads as it always did.
  */
-export function oneLook(ctx: WorkerContext, earlier?: Seen, only?: readonly Address[]): { ctx: WorkerContext; seen: Seen; end(): void } {
+export function oneLook(ctx: WorkerContext, earlier?: Seen, only?: readonly Address[]): { ctx: WorkerContext; seen: Seen; ahead(accounts: readonly Address[]): void; end(): void } {
   const { readAccountInfo: info, getBalance: balance } = ctx, seen: Seen = new Map();
-  if (!ctx.byHand || !info) return { ctx, seen, end() {} };
+  if (!ctx.byHand || !info) return { ctx, seen, ahead() {}, end() {} };
   let open = true;
   const known = (account: Address) => {
     const before = !only || only.includes(account) ? earlier?.get(account) : undefined;
@@ -38,7 +39,7 @@ export function oneLook(ctx: WorkerContext, earlier?: Seen, only?: readonly Addr
     return row;
   };
   return {
-    seen, end() { open = false; },
+    seen, ahead(accounts) { for (const account of accounts) void readAccountInfo(account); }, end() { open = false; },
     ctx: { ...ctx, readAccountInfo, readAccount: async account => (await readAccountInfo(account))?.data ?? null,
       // An account that was read says its balance too. The payer's own is always asked for.
       ...(balance && { getBalance: async (account: Address) => {

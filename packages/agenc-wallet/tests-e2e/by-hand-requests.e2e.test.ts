@@ -55,8 +55,12 @@ it("costs little for the claim and for the delivery, and looks at everything aga
   const quote = await step(() => wallet.quoteWork(id, task, "claim", undefined, true));
   const claim = await step(() => wallet.applyWork(id, quote.value.id));
   expect(claim.value).toEqual({ approved: true });
-  // 58 and 38 as measured, 100 and 66 before anything was shared. A pass of the worker beside the step adds a few.
-  expect(quote.asked.length + claim.asked.length).toBeLessThanOrEqual(66);
+  // 43 and 38 as measured, 100 and 66 before anything was shared. A pass of the worker beside the step adds a few.
+  expect(quote.asked.length + claim.asked.length).toBeLessThanOrEqual(50);
+  // Others want the same job, so what counts is the way until the claim is sent: what a look will ask for goes out as one request.
+  const sentAt = claim.asked.findIndex(row => row.method === "sendTransaction");
+  expect(sentAt).toBeGreaterThan(0);
+  expect(quote.asked.length + sentAt).toBeLessThanOrEqual(40);
   await eventually(async () => (await wallet.openWork(id)).held?.task === task);
   const { hash } = await wallet.writeWork(id, task, "Salt is a mineral.", true);
   const ready = await step(() => wallet.quoteWork(id, task, "submit", hash, true));

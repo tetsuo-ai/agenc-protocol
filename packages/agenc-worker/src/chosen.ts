@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { requireClaimExecutor } from "./revision-budget.js";
 import {
-  lighthouse, facade, findClaimPda, findWorkerStatsPda, findEscrowPda, findProtocolConfigPda, findTaskSubmissionPda,
+  lighthouse, facade, findClaimPda, findHireRecordPda, findTaskJobSpecPda, findWorkerStatsPda, findEscrowPda, findProtocolConfigPda, findTaskSubmissionPda,
   findTaskValidationConfigPda, getAgentRegistrationDecoder, getProtocolConfigDecoder,
   getTaskClaimDecoder, getTaskEncoder, getTaskSubmissionDecoder, getTaskValidationConfigDecoder,
   directClaimState, listDirectClaimableTasks, SubmissionStatus, TaskStatus, TaskType, ValidationMode, values, type Task,
@@ -95,6 +95,12 @@ async function termAccounts(agent: WorkerAgent, task: Address): Promise<Address[
   const own = await Promise.all([findTaskValidationConfigPda({ task }), findProtocolConfigPda(), facade.findTokenLedgerPda(task),
     findTaskSubmissionPda({ claim }), findWorkerStatsPda({ worker: agent.agentPda })]);
   return [task, agent.agentPda, claim, USDC_MINT as Address, ...own.map(([account]) => account)];
+}
+
+/** What a look at one job reads besides: its text, whether it is an order, and the money for its deposit. */
+async function jobAccounts(ctx: WorkerContext, task: Address): Promise<Address[]> {
+  const [[spec], [hire], money] = await Promise.all([findTaskJobSpecPda({ task }), findHireRecordPda({ task }), facade.rewardAta(ctx.signer.address, USDC_MINT as Address)]);
+  return [spec, hire, money];
 }
 
 async function openTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, facts: VerifiedCandidate, reservedCents?: number) {
@@ -242,7 +248,7 @@ function seenOf(task: Address): SeenWork {
 export type LeftOutWork = ReturnType<typeof workEligibility> & SeenWork;
 
 async function inspect(context: WorkerContext, agent: WorkerAgent, task: Address, exact = false) {
-  const { ctx } = oneLook(context), seen = seenOf(task);
+  const { ctx, ahead } = oneLook(context), seen = seenOf(task);
   const refused = (code: keyof typeof eligibilityReasons, reason?: string) => ({ job: null, eligibility: workEligibility(task, code, reason), seen });
   // The room's own words when it refused this job (its tools, model budget or image).
   const roomRefusal = () => {
@@ -257,6 +263,7 @@ async function inspect(context: WorkerContext, agent: WorkerAgent, task: Address
     if (ctx.claimsKnown?.() === false) return refused("unavailable");
     const refusal = roomRefusal();
     if (refusal) return refusal;
+    if (exact) ahead([...await termAccounts(agent, task), ...await jobAccounts(ctx, task)]);
     const read = await readTaskAccount(ctx, task);
     if (read.kind !== "task") return refused(read.kind);
     seen.reward = { units: read.task.rewardAmount.toString(), mint: unwrapOption(read.task.rewardMint) };
@@ -429,7 +436,8 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
 export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal, task: Address,
   authorize: (job: OpenWork, readCurrent: () => Promise<OpenWork | null>) => Promise<void | (() => void)>,
   reachedTransport?: () => boolean, budgetLimit?: number, quoted?: Seen) {
-  const first = oneLook(ctx, quoted, await termAccounts(agent, task));
+  const terms = await termAccounts(agent, task), more = await jobAccounts(ctx, task), first = oneLook(ctx, quoted, terms);
+  first.ahead([...terms, ...more]);
   const read = await readTaskAccount(first.ctx, task);
   if (read.kind !== "task") throw notTakeable(read.kind);
   if (!ctx.withChosenRoom) throw new Error("This job is unavailable.");
@@ -442,7 +450,8 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
       // From here on nothing is taken from this look: the last check before the signature reads all of it again.
       look.end();
       return authorize(job, async () => {
-        const { ctx: now } = oneLook(ctx);
+        const { ctx: now, ahead } = oneLook(ctx);
+        ahead([...terms, ...more]);
         const current = await readTaskAccount(now, task);
         if (current.kind !== "task") return null;
         return openTerms(now, agent, task, { ...facts, task: current.task }, budget);
