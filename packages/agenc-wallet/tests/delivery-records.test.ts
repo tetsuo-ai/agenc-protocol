@@ -728,7 +728,7 @@ describe("bounded evidence and offline upgrades", () => {
     old.close();
     const current = StateStore.open(file);
     current.update((draft) => { draft.lastMainLamports = "123"; });
-    expect(() => old.update((draft) => { draft.lastMainLamports = "0"; })).toThrow("closed");
+    expect(() => old.update((draft) => { draft.lastMainLamports = "0"; })).toThrow("Market has stopped.");
     expect(StateStore.open(file).state.lastMainLamports).toBe("123");
   });
 
