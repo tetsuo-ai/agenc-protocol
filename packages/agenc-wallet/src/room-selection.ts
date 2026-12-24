@@ -374,7 +374,6 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
     const heldGeneration = JSON.stringify([
       epoch,
       keysEpoch,
-      entitled, retryAt,
       managed,
       refusals,
       typeof version === "string" && /^[a-f0-9]{64}$/.test(version) ? version : slot.id,
@@ -387,7 +386,8 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
       ...(agent === "pi" ? [profile] : []),
     ]);
     // A new job is taken on the very login that was checked, except where the check itself renews it.
-    const generation = JSON.stringify([heldGeneration, model?.entry ?? null, ...(planVersion || (needsExpiry && identity) ? [] : [slot.id])]);
+    // Whether the account has the chosen model says nothing about the one of a job in hand.
+    const generation = JSON.stringify([heldGeneration, entitled, retryAt, model?.entry ?? null, ...(planVersion || (needsExpiry && identity) ? [] : [slot.id])]);
     const refused = refusals.includes(".paid-agent-denied.unidentified") || refusals.includes(".paid-agent-refused." + version) || (typeof tag === "string" && /^[a-f0-9]{64}$/.test(tag) &&
       (refusals.includes(".paid-agent-denied." + tag) || refusals.some(n => n.startsWith(".paid-agent-claim." + tag + "."))));
     return { agent, ready:ready && !refused && !file(join(dirname(room.setting),".paid-agent-clearing")).regular, coreCommand, generation, heldGeneration,

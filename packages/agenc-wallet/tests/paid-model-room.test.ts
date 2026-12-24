@@ -62,7 +62,7 @@ async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000, ch
   const earn = new EarnHost({ dataDir: file("data"), chain: { clusterTime: async () => chainNow, clientFor: () => ({}), network: "sandbox" } as unknown as Chain,
     services: { resultUploader: () => ({ url: "agenc://local", fetch: vi.fn() }), fileLinkPrefix: "agenc://file/" } as unknown as MarketServices, log: vi.fn(), notify: vi.fn(),
     options: { executor: { argv: [process.execPath, file("base"), "job", "room:{agent}", "{prompt}"], mode: "sandboxed", envAllowlist: [], timeoutMs: 15 * MIN, isolatedJobRoom: true, jobRoom: true, reserveRevisionBudget: true, ...executor },
-      roomWork: () => ({}) as never, checkExecutionReady, liveRoomState: select, defaultExecutorGeneration: () => select().generation } });
+      roomWork: () => ({}) as never, checkExecutionReady, chosenRoomEnabled: () => true, liveRoomState: select, defaultExecutorGeneration: () => select().generation } });
   hosts.push(earn);
   void earn.start({ agentId: "seller", signer: { address: "fixture" } as unknown as KeyPairSigner, minRewardLamports: 0n, solUsd: async () => 100 });
   await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
@@ -249,6 +249,25 @@ describe("a job in hand", () => {
     writeFileSync(file("models"), "{");
     await expect(ctx.checkExecutionReady!(changes)).resolves.toBeTypeOf("function");
     await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: 99_999 })).rejects.toThrow(CHOOSE_MODEL_AGAIN);
+  });
+
+  it.each(["grok", "pi-openai"])("goes on when the seller chooses another model and the host takes its note about the last one away, for %s", async agent => {
+    choose(agent);
+    // Until when the host waits after the account did not have the chosen model. This one is long over, and the host leaves it.
+    const note = file(".paid-agent-entitlement." + agent + "." + "a".repeat(64));
+    writeFileSync(note, String(Date.now() - 60 * MIN));
+    const { ctx, select } = await seller(), entry = host.agents[agent]!, ledger = claim(ctx.claimModel!()), need = cents(entry);
+    expect(select().ready).toBe(true);
+    const guard = await ctx.checkExecutionReady!({ ...facts, ledger, firstRoundCents: need }) as () => void, next = ctx.admissionGeneration!();
+    // A job that a person picked is under way.
+    const running = ctx.withChosenRoom!(async signal => { await new Promise(resolve => setTimeout(resolve, 200)); return signal.aborted ? "stopped" : "done"; });
+    // Settings saves the choice, then removes the note (`savePaidModelChoice`, `unparkPaidEntitlement`).
+    change(agent, { ...entry, ms: 60 * MIN });
+    rmSync(note);
+    expect(await running).toBe("done");
+    expect(guard).not.toThrow();
+    // The next job is another matter.
+    expect(ctx.admissionGeneration!()).not.toBe(next);
   });
 
   it("goes by today's model when it is from before claims named one, and not at all when nobody can read its own", async () => {
