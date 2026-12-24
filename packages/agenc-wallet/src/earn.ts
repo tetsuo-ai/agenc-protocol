@@ -60,6 +60,7 @@ import {
   MISSING_PULL_REQUEST,
   OFFLINE_ROOM,
   SELLER_SETUP_FAILURE,
+  ORDER_INPUT_MISSING,
   type ExecutorMode,
   type UpkeepMemory,
   type WorkerAgent,
@@ -2234,6 +2235,7 @@ export const SELLER_SETUP_WORDS = "the AI model for paid jobs could not run it";
  */
 export function failureWords(reason: string): string {
   if (reason.startsWith(SELLER_SETUP_FAILURE)) return SELLER_SETUP_WORDS;
+  if (reason.startsWith(ORDER_INPUT_MISSING)) return "something that the order names could not be read";
   if (reason.startsWith(MISSING_PULL_REQUEST)) return "its result has no link to the GitHub pull request the job asks for";
   if (reason.startsWith(BUYER_FILES_MISSING)) return "the buyer did not send the private files it needs";
   if (reason.startsWith(ROOM_NOT_READY)) return "its job room was not ready";

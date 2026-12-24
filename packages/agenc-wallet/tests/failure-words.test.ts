@@ -1,4 +1,4 @@
-import { BUYER_FILES_MISSING, ROOM_NOT_READY, MISSING_PULL_REQUEST, SELLER_SETUP_FAILURE } from "@tetsuo-ai/agenc-worker";
+import { BUYER_FILES_MISSING, ROOM_NOT_READY, MISSING_PULL_REQUEST, ORDER_INPUT_MISSING, SELLER_SETUP_FAILURE } from "@tetsuo-ai/agenc-worker";
 import { expect, it } from "vitest";
 import { failureWords, SELLER_SETUP_WORDS } from "../src/earn.js";
 
@@ -15,4 +15,5 @@ it("says what a claim was given back for: the buyer's private files, or the job 
   const back = ", so the claim was given back within its first hour and the deposit came back";
   expect(failureWords(BUYER_FILES_MISSING + back)).toBe("the buyer did not send the private files it needs");
   expect(failureWords(ROOM_NOT_READY + back)).toBe("its job room was not ready");
+  expect(failureWords(ORDER_INPUT_MISSING + "; the claim was given back and the deposit came back")).toBe("something that the order names could not be read");
 });

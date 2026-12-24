@@ -81,6 +81,7 @@ import {
   ExecutorError,
   MODEL_ALLOWANCE_EXHAUSTED_EXIT,
   SELLER_SETUP_EXIT,
+  ORDER_INPUT_EXIT,
   preflightExecutor,
   runExecutor,
 } from "./executor.js";
@@ -1671,6 +1672,8 @@ export const BUYER_FILES_MISSING = "the buyer's private files did not arrive";
  * cannot run it (`SELLER_SETUP_EXIT`). The wallet words such a job from it.
  */
 export const SELLER_SETUP_FAILURE = "the seller's AI model could not run this job, so it was not tried again";
+/** The start of the reason of a job whose program could not get what the order names (`ORDER_INPUT_EXIT`). The wallet words it too. */
+export const ORDER_INPUT_MISSING = "something that the order names could not be read, so the job was not started";
 /** The start of the reason of a job whose result lacks the pull request it asks for. Its program did run. */
 export const MISSING_PULL_REQUEST = "The required GitHub pull request is missing. No delivery was submitted";
 
@@ -1700,20 +1703,24 @@ export const SELLER_SETUP_KEPT = {
  * up, and a chosen one stays held for its owner, with why: giving it back
  * then pays the deposit to the buyer, so that is the owner's decision.
  * Contest and bid claims cannot be given back early.
+ *
+ * A result without its pull request and an order whose own input is missing
+ * go the same way, each with its own `failure`. For the last one no work ran,
+ * so it does not count towards the pause after several failed jobs.
  */
 async function giveUpForSellerSetup(
   ctx: WorkerContext,
   agent: WorkerAgent,
   task: Address,
   decodedTask: Task,
-  missingPR = false,
+  failure = SELLER_SETUP_FAILURE,
 ): Promise<void> {
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker === null || marker.task !== task) return;
-  const failure = missingPR ? MISSING_PULL_REQUEST : SELLER_SETUP_FAILURE;
+  const missingPR = failure === MISSING_PULL_REQUEST;
   if (repeatDelivery(ctx, task, failure)) return;
   // An automatic job that cannot be safely returned now waits for its owner.
-  const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ranWork: true, failures: (marker.failures ?? 0) + 1 };
+  const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ...(failure !== ORDER_INPUT_MISSING && { ranWork: true as const }), failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
   let released = false;
   /** Why a chosen claim was not given back, for its owner's record. */
@@ -2480,9 +2487,9 @@ async function runAndSaveResult(
       return { status: "execution-failed", task, reason };
     }
     ctx.log({ event: "task.execution-failed", task, reason });
-    if (error instanceof ExecutorError && error.detail.reason === "exit" && error.detail.exitCode === SELLER_SETUP_EXIT) {
-      // No later try can work until the seller fixes its setup: stop now, without spending again.
-      await giveUpForSellerSetup(ctx, agent, task, decodedTask);
+    if (error instanceof ExecutorError && error.detail.reason === "exit" && (error.detail.exitCode === SELLER_SETUP_EXIT || error.detail.exitCode === ORDER_INPUT_EXIT)) {
+      // No later try can work until the seller fixes its setup, or the buyer its order: stop now, without spending again.
+      await giveUpForSellerSetup(ctx, agent, task, decodedTask, error.detail.exitCode === ORDER_INPUT_EXIT ? ORDER_INPUT_MISSING : SELLER_SETUP_FAILURE);
       return { status: "execution-failed", task, reason };
     }
     const noCallFits = error instanceof ExecutorError && error.detail.reason === "exit" &&
@@ -2498,7 +2505,7 @@ async function runAndSaveResult(
   } finally { clearInterval(watch); }
 
   if (missingPullRequest(brief, stdout.toString("utf8"))) {
-    await giveUpForSellerSetup(ctx, agent, task, decodedTask, true);
+    await giveUpForSellerSetup(ctx, agent, task, decodedTask, MISSING_PULL_REQUEST);
     return { status:"execution-failed", task, reason: MISSING_PULL_REQUEST + "." };
   }
   const resultBytes = new Uint8Array(stdout);

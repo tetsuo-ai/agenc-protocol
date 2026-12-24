@@ -58,6 +58,13 @@ const BASE_ENV_ALLOWLIST = ["LANG", "LC_ALL", "LC_CTYPE", "TZ"] as const;
  * worker gives such a job up at once and gives the claim back where it can.
  */
 export const SELLER_SETUP_EXIT = 78;
+/**
+ * The executor's exit when it cannot get something that the order itself names
+ * (sysexits' EX_NOINPUT), such as code at an address that nobody can read. The
+ * worker gives the job up at once and the claim back in the same way. It says
+ * nothing about the worker, so it is no failed job of its own.
+ */
+export const ORDER_INPUT_EXIT = 66;
 /** The Core room proved its last attempt was unsent and saved a lower output ceiling. */
 export const MODEL_ADMISSION_RETRY_EXIT = 79;
 /** Core could not admit even the smallest output ceiling, or the allocation is empty. */

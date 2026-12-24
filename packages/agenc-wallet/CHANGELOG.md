@@ -22,6 +22,9 @@ and this package follows [Semantic Versioning](https://semver.org/).
   an entry that can be read no job is taken. `{jobSeconds}` in the executor's command is the time of that model.
 - Capability `room-model-admission-v1` replaces `room-acp-admission-v2`, and the room's check gets the same word for
   every connected agent.
+- A job program that exits 66 could not get something that the order names (`ORDER_INPUT_EXIT` in agenc-worker). The
+  claim is given back as after 78, the job's reason says so, and it does not count towards the pause after several failed
+  jobs in a row.
 - The address kept for a decision's published note (the evidence address of a dispute) is now the https address of the
   store when there is one, so a reviewer can open it.
 

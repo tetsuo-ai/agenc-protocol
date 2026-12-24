@@ -109,6 +109,7 @@ export {
   ROOM_NOT_READY,
   MISSING_PULL_REQUEST,
   SELLER_SETUP_FAILURE,
+  ORDER_INPUT_MISSING,
   SELLER_SETUP_KEPT,
   resumeOpenClaim,
   takeOverForgottenClaims,

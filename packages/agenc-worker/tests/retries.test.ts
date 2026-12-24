@@ -39,8 +39,8 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
-import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, SELLER_SETUP_EXIT } from "../src/executor.js";
-import { RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
+import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, ORDER_INPUT_EXIT, SELLER_SETUP_EXIT } from "../src/executor.js";
+import { ORDER_INPUT_MISSING, RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
 import { browseOpenWork } from "../src/chosen.js";
 import { enrollClaimBudget, pinClaim, spendClaimRound } from "../src/revision-budget.js";
@@ -527,6 +527,26 @@ describe("a chosen job the seller's AI model cannot run", () => {
     expect(send).not.toHaveBeenCalled();
     expect(loadState(stateDir).openClaim).toMatchObject({ ownerDecision: true,
       lastFailure: `${SELLER_SETUP_FAILURE}; a contest or bid claim cannot be given back early` });
+  });
+});
+
+/** An order can name something that nobody can read, such as code that is not public. The worker is not to blame for it. */
+describe("a job that was given back because of its order, and one because of the seller's setup", () => {
+  it.each([
+    ["does not count among the worker's failed jobs", ORDER_INPUT_EXIT, ORDER_INPUT_MISSING, { consecutiveFailures: 2, pause: null }],
+    ["counts, and the third in a row stops the worker", SELLER_SETUP_EXIT, SELLER_SETUP_FAILURE, { consecutiveFailures: 3, pause: { reason: expect.stringContaining(SELLER_SETUP_FAILURE) } }],
+  ])("%s", async (_what, exit, failure, counted) => {
+    const { stateDir, accounts, ctx, runs } = await heldJob({ inARow: 2 });
+    const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claimPda, claimData(BigInt(1_800_000_000 - 600)));
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    ctx.client = { send } as unknown as MarketplaceClient;
+    ctx.config.executor = [process.execPath, "-e", `process.exit(${exit})`, "{prompt}"];
+    for (let poll = 0; poll < 3; poll += 1) await resumeOpenClaim(ctx, agent);
+    expect(runs()).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, ...counted,
+      failedJobs: [{ task: TASK, cause: "attempts", attempts: 1, claimReleased: true, reason: `${failure}; the claim was given back and the deposit came back` }] });
   });
 });
 
