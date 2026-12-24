@@ -171,7 +171,7 @@ it.each(["the room cannot work for the new budget", "an approved amount changed 
   if (why.startsWith("the room")) {
     room.check = cents => {
       price.usd = 144;
-      if (cents < 51) throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
+      if (cents < 51) throw new ExecutorBudgetError("This job pays too little for the model chosen for paid jobs.");
     };
   } else {
     // The second price read after the room's check is the one for the yes. The first try has its amounts by then.

@@ -14,6 +14,9 @@ import { earnOptions } from "../src/earn-bootstrap.js";
 import { withAgentExecutors } from "../src/agent-executors.js";
 import { paidModel, PLAN, SMALL, TINY, WHOLE } from "./paid-model.js";
 
+/** Desktop knows this sentence too (`PAYS_TOO_LITTLE` in its paidAgent.ts). */
+const PAYS_TOO_LITTLE = "This job pays too little for the model chosen for paid jobs.";
+
 const seen = vi.hoisted(() => ({ runs: [] as { agent: string; argv: string[] }[], contexts: [] as unknown[] }));
 vi.mock("@tetsuo-ai/agenc-worker", async (importOriginal) => ({
   ...await importOriginal<typeof import("@tetsuo-ai/agenc-worker")>(),
@@ -376,7 +379,7 @@ it("takes a model minimum only from the host room readiness report", async () =>
     await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
     const paid = {task:"test" as never,creator:"buyer" as never,promptBytes:36};
-    await expect(ctx.checkExecutionReady!({...paid, firstRoundCents:77})).rejects.toThrow("allowance");
+    await expect(ctx.checkExecutionReady!({...paid, firstRoundCents:77})).rejects.toThrow(PAYS_TOO_LITTLE);
     await expect(ctx.checkExecutionReady!({...paid, firstRoundCents:78})).resolves.toBeTypeOf("function");
     // The amount is for taking a job. A round for changes to one in hand has a part of the pay and is made with that.
     await expect(ctx.checkExecutionReady!({...paid, ledger:path.join(folder,"claim"), firstRoundCents:15})).resolves.toBeTypeOf("function");
@@ -396,9 +399,9 @@ it.each(["codex-api","codex-plan"] as const)("applies verified job requirements 
     const {acceptance: _agreement, ...withoutAgreement} = paid;
     await expect(ctx.checkExecutionReady!({...withoutAgreement, firstRoundCents:200})).rejects.toThrow(/tools/);
     await expect(ctx.checkExecutionReady!({...paid, extraRoomFeatures:true, firstRoundCents:200})).rejects.toThrow(/tools/);
-    await expect(ctx.checkExecutionReady!(paid)).rejects.toThrow(/allowance/);
+    await expect(ctx.checkExecutionReady!(paid)).rejects.toThrow(PAYS_TOO_LITTLE);
     if (agent === "codex-api") {
-      await expect(ctx.checkExecutionReady!({...paid, promptBytes:11_000})).rejects.toThrow(/allowance/);
+      await expect(ctx.checkExecutionReady!({...paid, promptBytes:11_000})).rejects.toThrow(PAYS_TOO_LITTLE);
       await expect(ctx.checkExecutionReady!({...paid, promptBytes:7_600})).resolves.toBeTypeOf("function");
       const acceptance=[outputAgreementCriterion({allowTextOnly:false,requiredFiles:["answer.txt"]})];
       await expect(ctx.checkExecutionReady!({...paid, acceptance, promptBytes:7_600})).rejects.toMatchObject({name:"ExecutorBudgetError"});
@@ -420,8 +423,8 @@ it.each(["acp", "pi"] as const)("refuses an unfundable first %s call before the 
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
     const ctx = seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
     const facts = {task:"task" as never,creator:"buyer" as never,promptBytes:40, acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})]};
-    if (agent === "pi") await expect(ctx.checkExecutionReady!({...facts,creator:"buyer" as never})).rejects.toThrow(/allowance/);
-    await expect(ctx.checkExecutionReady!({...facts,firstRoundCents:599})).rejects.toThrow(/allowance/);
+    if (agent === "pi") await expect(ctx.checkExecutionReady!({...facts,creator:"buyer" as never})).rejects.toThrow("The job needs a verified model allowance.");
+    await expect(ctx.checkExecutionReady!({...facts,firstRoundCents:599})).rejects.toThrow(PAYS_TOO_LITTLE);
     await ctx.checkExecutionReady!({...facts,firstRoundCents:600});
     expect(earn.supportsPrivateInputs("seller")).toBe(false);
   } finally { await earn.stopAll(); }
@@ -487,10 +490,10 @@ it("pins the actual Codex executor and prices mandatory tool and final turns bef
     const job={acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})],creator:"buyer" as never,task:"task" as never,firstRoundCents:5,promptBytes:20};
     const acceptance=[outputAgreementCriterion({allowTextOnly:false,requiredFiles:["answer.txt"]})];
     await expect(ctx.checkExecutionReady!({...job,acceptance})).rejects.toMatchObject({name:"ExecutorBudgetError"});
-    await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:8})).rejects.toThrow(/allowance/);
+    await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:8})).rejects.toThrow(PAYS_TOO_LITTLE);
     expect(check).not.toHaveBeenCalled();
     await expect(ctx.checkExecutionReady!({...job,acceptance,firstRoundCents:9})).resolves.toBeTypeOf("function");
-    await expect(ctx.checkExecutionReady!({...job,firstRoundCents:4})).rejects.toThrow(/allowance/);
+    await expect(ctx.checkExecutionReady!({...job,firstRoundCents:4})).rejects.toThrow(PAYS_TOO_LITTLE);
     await expect(ctx.checkExecutionReady!(job)).resolves.toBeTypeOf("function");
     expect(ctx.executorIdentity!()).toBe("codex-plan");
     // The money ends a claim long before its calls and tokens do. Those only stop a loop.
@@ -545,8 +548,8 @@ it("prices the ACP command, answer and each promised revision before approval",a
     const ctx=seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
     const facts={task:"job" as never,creator:"buyer" as never,promptBytes:60,acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})]};
     const files={...facts,acceptance:["Agreed outputs v1: at least one file; required files: note.txt"]};
-    await expect.soft(ctx.checkExecutionReady!({...files,firstRoundCents:600})).rejects.toThrow(/allowance/);
-    await expect.soft(ctx.checkExecutionReady!({...facts,firstRoundCents:600,laterRoundCents:[200,200]})).rejects.toThrow(/allowance/);
+    await expect.soft(ctx.checkExecutionReady!({...files,firstRoundCents:600})).rejects.toThrow(PAYS_TOO_LITTLE);
+    await expect.soft(ctx.checkExecutionReady!({...facts,firstRoundCents:600,laterRoundCents:[200,200]})).rejects.toThrow(PAYS_TOO_LITTLE);
     await expect(ctx.checkExecutionReady!({...files,firstRoundCents:1200,laterRoundCents:[1200,1200]})).resolves.toBeTypeOf("function");
     expect(ctx.executorIdentity?.()).toBe("acp:grok:"+"a".repeat(64));
     await expect(ctx.checkExecutionReady!({...facts,acceptance:[],firstRoundCents:600})).rejects.toThrow();
@@ -596,7 +599,7 @@ it("refuses a Pi job whose later revision rounds cannot be afforded", async () =
     ctx.log({event:"watch.started"});
     const facts={task:"job" as never,creator:"buyer" as never,acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})],promptBytes:30,firstRoundCents:6};
     await expect(ctx.checkExecutionReady!({...facts,laterRoundCents:[6,6]})).resolves.toBeTypeOf("function");
-    await expect(ctx.checkExecutionReady!({...facts,laterRoundCents:[6,3]})).rejects.toThrow(/allowance/);
+    await expect(ctx.checkExecutionReady!({...facts,laterRoundCents:[6,3]})).rejects.toThrow(PAYS_TOO_LITTLE);
     await expect(earn.checkListingReady("seller",undefined,{modelCapCents:10})).rejects.toThrow();
   } finally {await earn.stopAll();}
 });
