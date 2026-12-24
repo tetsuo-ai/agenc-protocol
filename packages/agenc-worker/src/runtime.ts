@@ -69,7 +69,7 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, pinClaimModel, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
+import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, noteRoundNotStarted, pinClaim, pinClaimModel, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration, RegistrationNotShown } from "./own-registration.js";
@@ -2489,6 +2489,7 @@ async function runAndSaveResult(
     ctx.log({ event: "task.execution-failed", task, reason });
     if (error instanceof ExecutorError && error.detail.reason === "exit" && (error.detail.exitCode === SELLER_SETUP_EXIT || error.detail.exitCode === ORDER_INPUT_EXIT)) {
       // No later try can work until the seller fixes its setup, or the buyer its order: stop now, without spending again.
+      if (error.detail.exitCode === ORDER_INPUT_EXIT && activeModelRound) noteRoundNotStarted(activeModelRound.directory, activeModelRound.round);
       await giveUpForSellerSetup(ctx, agent, task, decodedTask, error.detail.exitCode === ORDER_INPUT_EXIT ? ORDER_INPUT_MISSING : SELLER_SETUP_FAILURE);
       return { status: "execution-failed", task, reason };
     }

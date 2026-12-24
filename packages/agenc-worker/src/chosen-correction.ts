@@ -1,4 +1,4 @@
-import { assertExecutorPromptFits } from "./executor.js";
+import { assertExecutorPromptFits, ExecutorError, ORDER_INPUT_EXIT } from "./executor.js";
 import { createHash } from "node:crypto";
 import type { Address } from "@solana/kit";
 import { jobTimeout, type WorkerAgent, type WorkerContext } from "./runtime.js";
@@ -7,7 +7,7 @@ import { heldWork } from "./chosen.js";
 import { loadState, saveState } from "./state.js";
 import { readTaskAccount } from "./upkeep.js";
 import { join } from "node:path";
-import { requireClaimExecutor, spendClaimRound } from "./revision-budget.js";
+import { requireClaimExecutor, spendClaimRound, noteRoundNotStarted } from "./revision-budget.js";
 import { deadlineFromChain, monotonicMs } from "./claim-admission.js";
 import { correctionCutoff, correctionRunSeconds } from "./chosen-release.js";
 
@@ -89,6 +89,9 @@ async function runCorrection(ctx: WorkerContext, agent: WorkerAgent, signal: Abo
         envAllowlist:ctx.config.executorEnvAllowlist,prompt});
       running.throwIfAborted();
       checkTime();
+    } catch (error) {
+      if (error instanceof ExecutorError && error.detail.exitCode === ORDER_INPUT_EXIT) noteRoundNotStarted(ledger, -1);
+      throw error;
     } finally { clearInterval(watch); }
     if (admit) admit();
     await ctx.checkTextRevision?.({output:result.stdout});

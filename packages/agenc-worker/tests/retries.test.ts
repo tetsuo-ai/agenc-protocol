@@ -581,6 +581,36 @@ it.each([["the order's input cannot be read", ORDER_INPUT_EXIT, ORDER_INPUT_MISS
     lastFailure: expect.stringContaining(failure) } });
 });
 
+/** A round whose program could not get the order's input asked no model anything. The money of the next round is set aside for it. */
+it("leaves the next round of changes open after one whose order's input could not be read", async () => {
+  const { stateDir, accounts, ctx, runs } = await heldJob(), spend = mkdtempSync(path.join(tmpdir(), "agenc-worker-model-spend-"));
+  const state = loadState(stateDir);
+  state.openClaim = { ...state.openClaim!, revisionSubmissionCount: 1, modelBudget: { totalCents: 100, remainingCents: 20, revisionRound: 1 } };
+  saveState(stateDir, state);
+  const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+  const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
+  const ledger = path.join(spend, WALLET + "-" + claimPda), room = { calls: 1, tokens: 1 };
+  enrollClaimBudget(spend, WALLET, claimPda);
+  pinClaim(ledger, "acp:grok:standin", 100);
+  // The first round, as the host writes it down.
+  spendClaimRound(spend, WALLET, claimPda, 0, 60, room);
+  writeFileSync(path.join(ledger, "0.counts"), JSON.stringify({ tokens: 9, calls: 1 }));
+  const note: taskThread.TaskThreadEnvelope = { v: 1, taskPda: TASK, parentHash: null, role: "buyer", body: "Shorter, please.", attachments: [], ts: 1_799_999_500 };
+  accounts.set(submissionPda, new Uint8Array(getTaskSubmissionEncoder().encode({ task: TASK, claim: claimPda, worker: WORKER, status: SubmissionStatus.Rejected,
+    proofHash: new Uint8Array(32).fill(3), resultData: new Uint8Array(64), submissionCount: 1, submittedAt: 1_799_999_450n, reviewDeadlineAt: 1_800_003_000n,
+    acceptedAt: 0n, rejectedAt: 1_799_999_500n, rejectionHash: (await taskThread.envelopeHash(note)).bytes, bump: 249, reserved: new Uint8Array(5) })));
+  Object.assign(ctx, { modelSpendDir: spend, executorIdentity: () => "acp:grok:standin", roundCapacity: () => room, modelBudgetForTask: async () => 100, reserveAtLaunch: true,
+    executorForTask: async (...args: Parameters<NonNullable<WorkerContext["executorForTask"]>>) => { args[10]?.(); return [process.execPath, "-e", `process.exit(${ORDER_INPUT_EXIT})`, "{prompt}"]; },
+    reviewRoom: { fileProblem: () => null, execute: runExecutor },
+    taskThreadTransport: { baseUrl: "https://threads.example", get: async () => ({ messages: [note] }), post: async () => { throw new Error("not used"); } } });
+  await resumeOpenClaim(ctx, agent);
+  expect(runs()).toBe(1);
+  // The buyer gets the delivery again, and may ask once more.
+  expect(loadState(stateDir).openClaim).toMatchObject({ phase: "submitting", revisionSubmissionCount: 1 });
+  expect(readFileSync(path.join(ledger, "1"), "utf8")).toBe("20");
+  expect(spendClaimRound(spend, WALLET, claimPda, 2, 20, room)).toBe(path.join(ledger, "2"));
+});
+
 /** The review sentinel every job with a review carries. */
 const REVIEWED = new TextEncoder().encode("agenc-manual-validation-v2-seed!");
 

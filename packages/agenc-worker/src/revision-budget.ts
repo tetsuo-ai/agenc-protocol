@@ -160,6 +160,12 @@ export function resumableClaimRound(dir: string, round: number): number | null {
   } catch { return null; }
 }
 
+/** The program of this round ended before its room began (`ORDER_INPUT_EXIT`), so it asked no model. The claim's other rounds need these counts. */
+export function noteRoundNotStarted(dir: string, round: number): void {
+  try { writeFileSync(join(dir, round + ".counts"), JSON.stringify({ tokens: 0, calls: 0 }), { flag: "wx", mode: 0o600, flush: true }); syncDirectory(dir); }
+  catch { /* The room's own counts stand, or its use stays unknown. */ }
+}
+
 export interface RoundCapacity { calls: number; tokens: number; }
 
 export function requireRoundCapacity(dir: string, needed: RoundCapacity) {
