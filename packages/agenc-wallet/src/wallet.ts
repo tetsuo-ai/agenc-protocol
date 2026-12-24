@@ -97,9 +97,9 @@ import { childHireActions } from "./child-hire-store.js";
 import { workerMint, workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, workEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
-import { atOnce, beforeItIsMade, freeTurn, gathering, inPassing, RENT } from "./at-once.js";
+import { atOnce, beforeItIsMade, freeTurn, gathering, inPassing, lookForWindow, RENT } from "./at-once.js";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
-import { deliveryNotice } from "./review-history.js";
+import { deliveryNotice, type ReviewHistory } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
 import { MAX_REVISION_ROUNDS, disputeReceiptMatches, type DisputeEvidence, prepareReviewFiles, publishCheckedFiles, publishReviewFiles, reviewChargeCents, quoteReview, reviewAccounts, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
@@ -1126,6 +1126,8 @@ export class AgencWallet {
   readonly #config: WalletConfig;
   #observedSolUsd: number | null = null;
   readonly #chain: Chain;
+  /** The accounts of the deliveries a window shows, read together. */
+  readonly #lookForWindow: (accounts: readonly Address[]) => Promise<Chain>;
   readonly #services: MarketServices;
   readonly #vault: KeyVault;
   /** Present while the owner's lock is on. */
@@ -1280,6 +1282,7 @@ export class AgencWallet {
     this.#chain = scopedChainReads(watchedChain(spendingChain(config.chain, store, () => this.#spendingJob.getStore(),
       (payer, run) => this.#lock("debit:" + payer, run)), (payer, tx, lastValid) => this.#countSigned(payer, tx, lastValid),
       seconds => this.#heardChainClock(seconds)));
+    this.#lookForWindow = lookForWindow(this.#chain);
     this.#services = scopeAdapterRequests(config.services, ["trustedModerators", "publishListing", "attestListing"]);
     this.#vault = vault;
     this.ownerGuard = config.ownerGuard ? new OwnerGuard({ vault, dataDir: config.dataDir, ...(config.now && { now: config.now }),
@@ -8933,10 +8936,11 @@ export class AgencWallet {
     });
   }
 
-  /** One look at everything a decision about a delivery goes by. */
-  async #lookAtReview(job: JobRecord, provider: Address): Promise<Chain> {
+  /** One look at everything a decision about a delivery goes by. What is only shown shares it with the other deliveries in the window. */
+  async #lookAtReview(job: JobRecord, provider: Address, forWindow = false): Promise<Chain> {
     const payer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
-    return atOnce(this.#chain, await reviewAccounts(job.task as Address, provider, payer));
+    const accounts = await reviewAccounts(job.task as Address, provider, payer);
+    return forWindow ? this.#lookForWindow(accounts) : atOnce(this.#chain, accounts);
   }
 
   /** The same for each decision on a delivery. Unlike an order, a decision may also take the last lamport. */
@@ -8998,19 +9002,21 @@ export class AgencWallet {
     // the record with its history keeps the short bounds, so a slow read never holds the history up.
     const termsBy = options.termsOnly ? Date.now() + (this.#config.reviewTermsMs ?? REVIEW_TERMS_MS) : null;
     const termsWait = () => termsBy === null ? undefined : Math.max(1_000, termsBy - Date.now());
-    const payer = (job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address) as Address;
-    // Somebody waits for these figures. All accounts behind them are known before, so they come with one request.
-    const accounts = options.termsOnly && await reviewAccounts(task, provider, payer);
-    const chain = accounts && await reviewRead(readFor("display", () => atOnce(this.#chain, accounts)), termsWait()) || this.#chain;
-    const [terms, history] = await Promise.all([
-      reviewRead(this.#quoteReview(job, provider, rate, chain), termsWait()),
-      options.termsOnly || !this.#chain.reviewHistory ? null : reviewRead(this.#chain.reviewHistory(task, claim, options.before), REVIEW_HISTORY_MS),
-    ]);
+    // An agent, and a person in a chat, waits for this answer. A window shows many deliveries, and nobody waits for one of them.
+    const forWindow = agentId === undefined && !this.#inChat;
+    const look = await reviewRead(this.#lookAtReview(job, provider, forWindow), termsWait());
+    const terms = look && await reviewRead(this.#quoteReview(job, provider, rate, look), termsWait());
     const quote = terms?.quote ?? null;
+    // While the first delivery waits for a decision there was none before it. A claim that was given back and taken again starts at
+    // the first one, too, but with the decisions of the time before.
+    const undecided = quote?.submissionCount === 1 && quote.claimGeneration === "1";
+    const decisions = async () => undecided ? { entries: [], complete: true } : this.#chain.reviewHistory!(task, claim, options.before);
+    const history: ReviewHistory | null = options.termsOnly || !this.#chain.reviewHistory ? null
+      : await reviewRead(forWindow ? readFor("display", decisions) : decisions(), REVIEW_HISTORY_MS);
     if (quote?.canPay) quote.claim = claim;
-    if (quote) await this.#missingForReview(job, quote, rate, chain);
-    const files = quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId,
-      job.result?.files?.length ? "payment" : "review"), termsWait()) : undefined;
+    if (look && quote) await this.#missingForReview(job, quote, rate, look);
+    const files = look && quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId,
+      job.result?.files?.length ? "payment" : "review", look), termsWait()) : undefined;
     if (quote && files !== undefined) {
       // A timeout or an inconclusive read leaves the terms intact, but cannot authorize payment.
       // A plain text in place of the one file can be paid by the person who read it, never by an agent.

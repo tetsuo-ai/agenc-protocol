@@ -1,7 +1,7 @@
 // What one step needs is asked for in one moment. What was not asked for with it is read as always, and nothing is made up.
 import { expect, it } from "vitest";
 import type { Address } from "@solana/kit";
-import { atOnce, gathering, inPassing, RENT } from "../src/at-once.js";
+import { atOnce, gathering, inPassing, lookForWindow, RENT } from "../src/at-once.js";
 import { createRpcChain, type Chain, type RawAccount } from "../src/chain.js";
 import { RpcBusyError, RpcCallLog, type RpcLimit } from "../src/rpc-limit.js";
 
@@ -117,4 +117,35 @@ it("gathers what many jobs ask for while one request is under way, and keeps tog
   const again = chain.readRawAccount(key(7));
   await next();
   expect((await again)!.lamports).toBe(7n);
+});
+
+it("takes one look for everything a window asks for while another look is under way", async () => {
+  const key = (n: number) => String(n).padStart(43, "K") as Address, asked: { keys: string[]; wait: string | undefined }[] = [];
+  let away = false, full = false;
+  const limit = { pausedUntil: 0, paused: false, calls: new RpcCallLog(), run: async (call: () => Promise<unknown>, options?: { wait?: string }) => {
+    // On a personal connection this is said when no turn was free for a while.
+    if (full && options?.wait === "display") throw new RpcBusyError(Date.now() + 1_000, false);
+    asked.push({ keys: [], wait: options?.wait });
+    return call();
+  } } as unknown as RpcLimit;
+  const clock = Buffer.alloc(40); clock.writeBigInt64LE(1_800_000_000n, 32);
+  const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", limit, transport: async ({ payload }) => {
+    const keys = (payload as { params: [string[]] }).params[0], mine = asked.at(-1)!;
+    mine.keys = keys;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (away) throw new Error("fetch failed");
+    return { jsonrpc: "2.0", id: "1", result: { context: { slot: 1 }, value: keys.map(at => ({ data: [(at.startsWith("SysvarC") ? clock : Buffer.alloc(0)).toString("base64"), "base64"], owner: C, lamports: Number(/^K+(\d+)$/.exec(at)?.[1] ?? 1), executable: false })) } } as never;
+  } });
+  const look = lookForWindow(chain), figures = async (n: number) => { const one = await look([RENT, ...[1, 2, 3, 4].map(i => key(10 * n + i))]); return [await one.clusterTime(), Number((await one.readRawAccount(key(10 * n + 1)))!.lamports)]; };
+  const all = Array.from({ length: 30 }, (_, i) => i + 1);
+  expect(await Promise.all(all.map(figures))).toEqual(all.map(n => [1_800_000_000, 10 * n + 1]));
+  // 120 accounts of thirty deliveries, the rent and the clock in each request, and what belongs to one delivery comes at once.
+  expect(asked.map(({ keys }) => keys.length)).toEqual([98, 26]);
+  for (const n of all) expect(asked.filter(({ keys }) => keys.includes(key(10 * n + 1)))).toEqual([{ wait: "display", keys: expect.arrayContaining([2, 3, 4].map(i => key(10 * n + i))) }]);
+  // One that goes wrong is told to everybody in it. The next one is read again.
+  away = true;
+  await Promise.all([figures(1), figures(2)].map(one => expect(one).rejects.toMatchObject({ code: "NETWORK" })));
+  away = false; full = true; asked.length = 0;
+  expect(await figures(1)).toEqual([1_800_000_000, 11]);
+  expect(asked.map(({ wait }) => wait)).toEqual(["bounded"]);
 });

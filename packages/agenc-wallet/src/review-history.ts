@@ -201,13 +201,14 @@ export async function readReviewHistory(rpc: SettlementHistoryRpc, task: Address
   const entries: ReviewAnchor[] = [];
   let before: Signature | undefined = cursor ? toSignature(cursor) : undefined;
   let complete = true;
-  const until = performance.now() + HISTORY_BUDGET_MS;
+  const until = performance.now() + HISTORY_BUDGET_MS, key = (receipt: string) => claim + "/" + task + "/" + receipt;
   const finish = async (next?: Signature): Promise<ReviewHistory> => {
     await Promise.all(entries.map(async (entry, i) => {
       if (entry.action !== "change" || entry.deadline !== null || !entry.round) return;
       const deadline = await closedRevisionDeadline(rpc, task, claim, entry, claimDuration).catch(() => null);
-      entries[i] = { ...entry, deadline };
+      const known = entries[i] = { ...entry, deadline }, receipt = key(entry.signature), kept = cache?.get(receipt);
       if (deadline === null) complete = false;
+      else if (kept) cache!.set(receipt, kept.map(one => one === entry ? known : one));
     }));
     return next ? { entries, complete: false, missing: !complete, continuation: next } : { entries, complete };
   };
@@ -221,7 +222,7 @@ export async function readReviewHistory(rpc: SettlementHistoryRpc, task: Address
       if (typeof row.signature === "string") lastRead = row.signature;
       if (typeof row.signature !== "string" || row.err === undefined) { complete = false; continue; }
       if (row.err !== null) continue;
-      const cacheKey = claim + "/" + task + "/" + row.signature;
+      const cacheKey = key(row.signature);
       const known = cache?.get(cacheKey);
       if (known) { entries.unshift(...known); continue; }
       const tx = await reviewRead(rpc.getTransaction(row.signature, {

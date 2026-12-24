@@ -1,7 +1,7 @@
 // What one step needs of the chain comes from one look at it: a few requests instead of twenty, and the same moment for all of it.
 // For figures that are shown, and for the checks of a step. Right before a signature a step takes a new look.
 import { address, type Address } from "@solana/kit";
-import { pollRead, type Chain, type RawAccount } from "./chain.js";
+import { pollRead, readFor, type Chain, type RawAccount } from "./chain.js";
 import type { SpendingChain } from "./child-reservations.js";
 import { WalletError } from "./errors.js";
 import { assertSigningRevision } from "./revision.js";
@@ -66,6 +66,29 @@ function leftOut(chain: Chain, error: unknown): boolean {
  */
 export const freeTurn = <T>(chain: Chain, read: () => Promise<T>): Promise<T> =>
   pollRead(read).catch(error => { if (leftOut(chain, error)) return read(); throw error; });
+
+/** What a window shows stands behind what somebody waits for, on a personal connection for a turn that is free. When none comes, it waits in line. */
+const shown = <T>(chain: Chain, read: () => Promise<T>): Promise<T> =>
+  readFor("display", read).catch(error => { if (leftOut(chain, error)) return read(); throw error; });
+
+/**
+ * One look for everything a window shows at a time. It asks for each delivery by itself, and whatever it asks for while a look is under
+ * way comes with the next one: about twelve deliveries in one request.
+ */
+export function lookForWindow(chain: Chain): (accounts: readonly Address[]) => Promise<Chain> {
+  let next: { keys: Set<Address>; look: Promise<Chain> } | undefined, last: Promise<unknown> = Promise.resolve();
+  return accounts => {
+    // A request holds 100 accounts, and one of them is the clock.
+    if (!next || new Set([...next.keys, ...accounts]).size > 99) {
+      const keys = new Set<Address>();
+      const mine = { keys, look: last.then(() => { if (next === mine) next = undefined; return shown(chain, () => atOnce(chain, [...keys])); }) };
+      next = mine;
+      last = mine.look.catch(() => undefined);
+    }
+    for (const key of accounts) next.keys.add(key);
+    return next.look;
+  };
+}
 
 /** The same chain, for the checks of a pass: each of its reads waits like that. */
 export const inPassing = (chain: Chain): Chain => withOwn(chain, {

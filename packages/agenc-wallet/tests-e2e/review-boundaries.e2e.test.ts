@@ -7,7 +7,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import type { WalletState } from "../src/store.js";
 import { PollPolicy } from "../src/poll-policy.js";
-import { ownerShown, HAIKU, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
+import { confirmDecision, ownerShown, HAIKU, REVIEW_ALLOWANCE, startWorld, type World } from "./harness.js";
 
 import { reviewRpc } from "./review-rpc.js";
 
@@ -41,9 +41,13 @@ it("refuses a cancel clicked after delivery and reads current terms while histor
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
   const terms = await world.wallet.reviewRecord(job.id, undefined, { termsOnly: true });
   expect(terms.quote).toMatchObject({ payer: agent.address, dailyLimitCents: 1000, canPay: true });
+  // Nothing was decided before a first delivery, so there is no history to wait for.
+  expect(await world.wallet.reviewRecord(job.id)).toMatchObject({ termsAvailable: true, historyAvailable: true, entries: [] });
   expect(history).not.toHaveBeenCalled();
+  await confirmDecision(world.wallet, job.id, "change");
   expect(await world.wallet.reviewRecord(job.id)).toMatchObject({ termsAvailable: true, historyAvailable: false });
-}, 15000);
+  expect(history).toHaveBeenCalled();
+}, 30_000);
 
 it("shows the maximum priority fee inside a buyer decision quote", async () => {
   let maximum = 5_000n;
