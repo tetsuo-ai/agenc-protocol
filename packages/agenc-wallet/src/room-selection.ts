@@ -19,7 +19,7 @@ interface CallPrice {
   /** For each byte of the job's text. */
   inputTicksPerByte: number;
 }
-/** What the first model call of a job costs at most. */
+/** What the first model call of a round costs at most. */
 export interface FirstCallPrice extends CallPrice {
   /** For a job with more bytes than `above`. */
   long?: CallPrice & { above: number };
@@ -36,6 +36,11 @@ export function firstCallFits(price: FirstCallPrice, cents: number, bytes: numbe
 export interface PaidModel {
   /** Core has none: it holds its own calls to the job's money. */
   firstCall?: FirstCallPrice;
+  /**
+   * The same at the least effort of this model. A round for the buyer's changes has a part of the pay, and the host does it
+   * at the most effort that this part holds. An entry without it is held to `firstCall` in every round.
+   */
+  leastCall?: FirstCallPrice;
   jobMs: number;
   /** The host's own words. They are part of the admission, and stay with a claim for all of its rounds. */
   entry: string;
@@ -47,6 +52,8 @@ const record = (v: unknown): v is Record<string, unknown> => typeof v === "objec
 const only = (v: Record<string, unknown>, ...names: string[]) => Object.keys(v).every(name => names.includes(name));
 const whole = (v: unknown, least: number): v is number => Number.isSafeInteger(v) && (v as number) >= least;
 const priced = (v: Record<string, unknown>) => whole(v.baseTicks, 1) && whole(v.inputTicksPerByte, 0);
+const isPrice = (v: unknown): v is FirstCallPrice => record(v) && only(v, "baseTicks", "inputTicksPerByte", "long") && priced(v) &&
+  (v.long === undefined || (record(v.long) && only(v.long, "above", "baseTicks", "inputTicksPerByte") && priced(v.long) && whole(v.long.above, 0)));
 
 /** A small regular file of this user, never through a link. Undefined: there is none. Null: it is something else. */
 function ownText(path: string): string | null | undefined {
@@ -64,12 +71,10 @@ function paidModel(agent: string, v: unknown): PaidModel | undefined {
   if (!record(v) || !whole(v.ms, 60_000) || v.ms > LONGEST_JOB_MS || (v.effort !== undefined && typeof v.effort !== "string")) return undefined;
   const entry = JSON.stringify({ agent, ...v });
   if (agent === "core") return only(v, "effort", "ms") ? { jobMs: v.ms, entry } : undefined;
-  const { first, model } = v;
-  if (!only(v, "model", "effort", "first", "ms") || !record(model) || typeof model.id !== "string" || !record(first) ||
-      !only(first, "baseTicks", "inputTicksPerByte", "long") || !priced(first)) return undefined;
-  const { long } = first;
-  if (long !== undefined && (!record(long) || !only(long, "above", "baseTicks", "inputTicksPerByte") || !priced(long) || !whole(long.above, 0))) return undefined;
-  return { firstCall: first as unknown as FirstCallPrice, jobMs: v.ms, entry };
+  const { first, least, model } = v;
+  if (!only(v, "model", "effort", "first", "least", "ms") || !record(model) || typeof model.id !== "string" || !isPrice(first) ||
+      (least !== undefined && !isPrice(least))) return undefined;
+  return { firstCall: first, ...(least !== undefined && { leastCall: least }), jobMs: v.ms, entry };
 }
 
 /** What the host's file says for each agent. Nothing when it cannot be read. */

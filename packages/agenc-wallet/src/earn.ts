@@ -201,7 +201,7 @@ export interface EarnOptions {
   assertNewClaimsOpen?: (agentId: string) => void;
   beginPaidExecution?: (agent: string, recovering?: string) => () => void;
   /** Trusted capability and pricing checks for additional in-room model adapters. */
-  connectedPublicJobs?:Readonly<Record<string,{sampleFile?:string; canDeliver:(name:string)=>boolean; firstTurnFits:(cents:number,promptBytes:number,calls?:number)=>boolean}>>;
+  connectedPublicJobs?:Readonly<Record<string,{sampleFile?:string; canDeliver:(name:string)=>boolean; firstTurnFits:(cents:number,promptBytes:number,calls?:number,later?:boolean)=>boolean}>>;
   liveRoomState?: () => RoomSelection;
   /** Host-owned exchange and supplier grant resolved independently for each seller. */
   roomWork?: (agentId: string) => WorkerContext["roomWork"];
@@ -588,10 +588,11 @@ export class EarnHost {
   #publicJobs(adapter:string, ledger?:string) {
     const adapters = this.#options.connectedPublicJobs;
     if (adapters && Object.hasOwn(adapters,adapter)) return adapters[adapter];
-    const room = this.#options.liveRoomState?.(), price = this.#paidModel(ledger)?.firstCall;
+    const room = this.#options.liveRoomState?.(), { firstCall: price, leastCall } = this.#paidModel(ledger) ?? {};
     if (room?.agent !== adapter || !price || (pricedAgent(adapter) && !room.identity)) return undefined;
     return {sampleFile:"answer.txt", canDeliver:(name:string)=>!pricedAgent(adapter) || !agreedOutputProblem(name),
-      firstTurnFits:(cents:number, bytes:number, calls=1)=>firstCallFits(price,cents,bytes,calls)};
+      // A later round is done at the most effort that its money holds, so it only has to hold the least one.
+      firstTurnFits:(cents:number, bytes:number, calls=1, later=false)=>firstCallFits(later ? leastCall ?? price : price,cents,bytes,calls)};
   }
 
   /** False while the chosen model of a connected agent cannot be read: no price, no job. */
@@ -630,13 +631,13 @@ export class EarnHost {
       const calls = needs.requiredFiles?.length || needs.allowTextOnly === false ? 2 : 1;
       const rounds = needs.modelCapCents === undefined ? undefined :
         admissionRounds(needs.modelCapCents, executor?.reserveRevisionBudget === true);
-      const allowances = !rounds ? [] : [rounds.firstRoundCents,...(pricedAgent(connected) ? rounds.laterRoundCents : [])];
+      const fits = (cents:number, later:boolean) => policy?.firstTurnFits(cents,needs.promptBytes ?? 0,calls,later) === true;
       if (!policy || !executor?.isolatedJobRoom || executor.mode !== "sandboxed" || needs.privateInputs || needs.servicePin || needs.extraRoomFeatures || executor?.argv[2] === "peer-job" ||
           (needs.requiredFiles?.some(name=>!policy.canDeliver(name))) ||
           (needs.allowTextOnly === false && !needs.requiredFiles?.length &&
             (!policy.sampleFile || agreedOutputProblem(policy.sampleFile) || !policy.canDeliver(policy.sampleFile))) ||
           ((needs.requiredFiles?.length || needs.allowTextOnly === false) && (!this.#services.fileLinkPrefix || this.#running.get(agentId)?.fileTransport === false)) ||
-          allowances.some(cents=>!policy.firstTurnFits(cents,needs.promptBytes ?? 0,calls))) return false;
+          (rounds && (!fits(rounds.firstRoundCents,false) || (pricedAgent(connected) && rounds.laterRoundCents.some(cents=>!fits(cents,true)))))) return false;
     }
     return !!executor && (executor.argv[2] !== "peer-job" || (needs.servicePin && !needs.privateInputs) === true) && (!needs.privateInputs || this.supportsPrivateInputs(agentId));
   }
@@ -1592,9 +1593,9 @@ export class EarnHost {
         if (ledger === undefined && admission.firstRoundCents !== undefined && admission.firstRoundCents < reportedMinimum * calls)
           throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
         if (connected && admission.firstRoundCents !== undefined) {
-          const rounds = [admission.firstRoundCents,...(pricedAgent(connected) ? admission.laterRoundCents ?? [] : [])];
           const policy = this.#publicJobs(connected,ledger)!;
-          if (!rounds.every(cents=>policy.firstTurnFits(cents,admission.promptBytes,calls)))
+          const fits = (cents:number, later:boolean) => policy.firstTurnFits(cents,admission.promptBytes,calls,later);
+          if (!fits(admission.firstRoundCents,admission.revision === true) || (pricedAgent(connected) && admission.laterRoundCents?.some(cents=>!fits(cents,true))))
             throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
         }
       };

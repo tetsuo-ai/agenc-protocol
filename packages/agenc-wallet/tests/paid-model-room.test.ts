@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { none, type KeyPairSigner } from "@solana/kit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { monotonicMs, type WorkerContext } from "@tetsuo-ai/agenc-worker";
+import { admissionRounds, monotonicMs, type WorkerContext } from "@tetsuo-ai/agenc-worker";
 import type { Chain } from "../src/chain.js";
 import { outputAgreementCriterion } from "../src/client/job-exchange.js";
 import { CHOOSE_MODEL_AGAIN, EarnHost, type EarnExecutor } from "../src/earn.js";
@@ -22,7 +22,8 @@ vi.mock("@tetsuo-ai/agenc-worker", async original => ({
 }));
 
 const written = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "paid-agent-models.json"), "utf8");
-interface Entry { first: { baseTicks: number; inputTicksPerByte: number; long?: { above: number; baseTicks: number; inputTicksPerByte: number } }; ms: number }
+interface Price { baseTicks: number; inputTicksPerByte: number; long?: { above: number; baseTicks: number; inputTicksPerByte: number } }
+interface Entry { first: Price; least: Price; ms: number }
 const host = JSON.parse(written) as { version: number; agents: Record<string, Entry>; core: { effort: string; ms: number } };
 const agents = Object.keys(host.agents), PI = agents.filter(id => id.startsWith("pi-"));
 const kind = (id: string) => id.startsWith("pi-") ? "pi" : ["claude-code", "codex-api", "codex-plan"].includes(id) ? id : "acp";
@@ -142,6 +143,17 @@ describe("what a job has to pay and how long it may take", () => {
   });
 });
 
+// The host's Settings names the same amounts (agenc-desktop, `leastJobCents`): the first round holds the chosen effort, and for
+// every agent but Claude Code and Codex each round of changes, a fifth of the pay, the least one.
+it.each([["claude-code", 257], ["grok", 45], ["antigravity", 50], ["codex-api", 7], ["pi-anthropic", 4], ["dsh", 10]] as const)("offers a service of %s from %i cents on", async (agent, from) => {
+  choose(agent);
+  const { earn, ctx } = await seller(), fits = (modelCapCents: number) => earn.supportsService("seller", { modelCapCents, promptBytes: 0 });
+  for (const more of [0, 1, 2, 3, 4, 5, 50, 5_000]) expect(fits(from + more), `${from + more}`).toBe(true);
+  expect(fits(from - 1)).toBe(false);
+  const { firstRoundCents, laterRoundCents } = admissionRounds(from, true);
+  await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents, laterRoundCents })).resolves.toBeTypeOf("function");
+});
+
 describe("without a model that can be read", () => {
   const entry = host.agents["claude-code"]!;
   it.each([
@@ -160,6 +172,7 @@ describe("without a model that can be read", () => {
     ["a long price without a limit", () => change("claude-code", { ...entry, first: { ...entry.first, long: { baseTicks: 1, inputTicksPerByte: 1 } } })],
     ["no time", () => change("claude-code", { ...entry, ms: undefined })],
     ["a day", () => change("claude-code", { ...entry, ms: 24 * 60 * MIN })],
+    ["no price for its changes", () => change("claude-code", { ...entry, least: null })],
     ["words of somebody else", () => change("claude-code", { ...entry, note: "x" })],
   ])("no job is taken: %s", async (_why, spoil) => {
     choose("claude-code");
@@ -189,7 +202,7 @@ describe("a job in hand", () => {
     const { ctx } = await seller();
     const words = ctx.claimModel!()!, entry = host.agents[agent]!, ledger = claim(words), need = cents(entry);
     expect(JSON.parse(words)).toEqual({ agent, ...entry });
-    expect(claimPaidModel(ledger)).toEqual({ firstCall: entry.first, jobMs: entry.ms, entry: words });
+    expect(claimPaidModel(ledger)).toEqual({ firstCall: entry.first, leastCall: entry.least, jobMs: entry.ms, entry: words });
     const guard = await ctx.checkExecutionReady!({ ...facts, ledger, firstRoundCents: need }) as () => void;
     change(agent, { ...entry, first: { baseTicks: 90_000_000_000, inputTicksPerByte: 0 }, ms: 60 * MIN });
     expect(guard).not.toThrow();
@@ -200,6 +213,28 @@ describe("a job in hand", () => {
     // A choice nobody can read stops the next job, not this one.
     writeFileSync(file("models"), "{");
     expect(guard).not.toThrow();
+  });
+
+  it.each(["claude-code", "grok", "antigravity", "pi-anthropic"])("needs for the buyer's changes only what the least effort of its model does, for %s", async agent => {
+    choose(agent);
+    const { ctx } = await seller();
+    const entry = host.agents[agent]!, ledger = claim(ctx.claimModel!()), first = cents(entry), least = cents({ ...entry, first: entry.least });
+    expect(least).toBeLessThan(first);
+    // What the seller chose since is another model's price.
+    change(agent, { ...entry, first: { baseTicks: 90_000_000_000, inputTicksPerByte: 0 }, least: { baseTicks: 80_000_000_000, inputTicksPerByte: 0 } });
+    const changes = { ...facts, ledger, revision: true };
+    await expect(ctx.checkExecutionReady!({ ...changes, firstRoundCents: least })).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({ ...changes, firstRoundCents: least - 1 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    const file = cents({ ...entry, first: entry.least }, 4_000, 2), delivers = { ...changes, promptBytes: 4_000, acceptance: files };
+    await expect(ctx.checkExecutionReady!({ ...delivers, firstRoundCents: file })).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({ ...delivers, firstRoundCents: file - 1 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    // The first round has what the job was taken for.
+    await expect(ctx.checkExecutionReady!({ ...facts, ledger, firstRoundCents: first - 1 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    // A claim from before its record named the least effort: every round holds the chosen one.
+    const { least: _, ...before } = entry;
+    claim(JSON.stringify({ agent, ...before }));
+    await expect(ctx.checkExecutionReady!({ ...changes, firstRoundCents: first })).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({ ...changes, firstRoundCents: first - 1 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
   });
 
   it("goes by today's model when it is from before claims named one, and not at all when nobody can read its own", async () => {
