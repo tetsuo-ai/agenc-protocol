@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { eventually, privateRoomDouble, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
+import { SMALL } from "../tests/paid-model.js";
 
 let world: World | undefined, dir = "";
 afterEach(async () => {
@@ -92,7 +93,7 @@ it("keeps the private-files promise of an unlisted service while a different roo
     services: base => ({ ...base, publishListing: input => { published.push(input.spec); return base.publishListing(input); } }),
     earn: { executor: { argv: [process.execPath, script, "job", join(dir, "{agent}"), "{prompt}"], mode: "sandboxed",
       envAllowlist: [], timeoutMs: 40_000, jobRoom: true, isolatedJobRoom: true }, roomWork: privateRoomDouble(), pollIntervalMs: 120,
-      liveRoomState: () => ({ agent: selected, ready: true, coreCommand: null, generation: selected }) },
+      liveRoomState: () => ({ agent: selected, ready: true, coreCommand: null, generation: selected, model: SMALL }) },
   });
   const { wallet } = world;
   const agent = await wallet.createAgent("Studio");

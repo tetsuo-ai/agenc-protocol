@@ -667,14 +667,14 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
   if (read.kind !== "task" || taskClaimGeneration(read.task) !== held.taskGeneration)
     throw new Error("The selected claim changed. Review a new quote.");
   const quote = await authorize(held, () => heldWork(ctx, agent, proposal));
-  const generation = ctx.admissionGeneration?.();
+  const generation = ctx.admissionGeneration?.(true);
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   const assertAuthorized = () => {
     signal.throwIfAborted();
     if (quote) quote();
     if (action === "submit" && !proposal && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined, marker)) checkResultExecutor(ctx, held.claimAccount);
-    if (action === "submit" && (ctx.admissionGeneration?.() !== generation || ctx.chosenRoomCurrent?.() === false))
+    if (action === "submit" && (ctx.admissionGeneration?.(true) !== generation || ctx.chosenRoomCurrent?.() === false))
       throw new Error("This claim's room changed.");
   };
   let ix;

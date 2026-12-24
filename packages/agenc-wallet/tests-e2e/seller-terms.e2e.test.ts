@@ -6,6 +6,7 @@ import { afterEach, expect, it } from "vitest";
 import { fixedPrice } from "../src/pricing.js";
 import { checkHireOperator } from "../src/payable-operator.js";
 import { readListing, readProtocolConfig, readTask } from "../src/market.js";
+import { SMALL } from "../tests/paid-model.js";
 import {
   DEFAULT_SELLER_TERMS,
   SELLER_CATEGORIES,
@@ -567,7 +568,7 @@ it("binds a cold-room quote to one seller setup across a wallet restart", async 
 
 it("checks the connected room's first turn before quoting a listing",async()=>{
   world=await startWorld({earn:{...earn,executor:{...earn.executor,isolatedJobRoom:true,reserveRevisionBudget:true},
-    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice"}),checkExecutionReady:async()=>{}}});
+    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice",model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent();
   const quote=(modelCapCents:number)=>world.wallet.quoteEarn(seller.id,{...service,terms:{modelCapCents}});
   await expect(quote(1)).rejects.toThrow(/allowance|start/);
@@ -576,7 +577,7 @@ it("checks the connected room's first turn before quoting a listing",async()=>{
 
 it("prices a canonical one-character hire with a 200-character description",async()=>{
   world=await startWorld({config:{prices:fixedPrice(100)},earn:{...earn,executor:{...earn.executor,isolatedJobRoom:true,reserveRevisionBudget:true},
-    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice"}),checkExecutionReady:async()=>{}}});
+    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice",model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent();
   const quote=(lamports:string)=>world.wallet.quoteEarn(seller.id,{...service,summary:"A".repeat(200),price:{lamports}});
   await expect(quote("700000")).rejects.toThrow(/allowance|start/);
@@ -587,7 +588,7 @@ it("pauses a live connected offer when its exchange rate no longer funds the fir
   let rate=100;
   world=await startWorld({config:{prices:{solUsd:async()=>rate}},earn:{...earn,
     executor:{...earn.executor,isolatedJobRoom:true,reserveRevisionBudget:true},
-    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice"}),checkExecutionReady:async()=>{}}});
+    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice",model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent(), input={...service,enableEarns:true as const};
   const quote=await world.wallet.quoteEarn(seller.id,input);
   await world.wallet.setOffer(seller.id,input,undefined,quote.quoteId);
@@ -605,7 +606,7 @@ it("does not flip a connected offer between paused and live as SOL moves by frac
   let rate=26;
   world=await startWorld({config:{prices:{solUsd:async()=>rate}},earn:{...earn,
     executor:{...earn.executor,isolatedJobRoom:true,reserveRevisionBudget:true},
-    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice"}),checkExecutionReady:async()=>{}}});
+    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice",model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent(), input={...service,enableEarns:true as const};
   const quote=await world.wallet.quoteEarn(seller.id,input);
   await world.wallet.setOffer(seller.id,input,undefined,quote.quoteId);
@@ -624,7 +625,7 @@ it("does not flip a connected offer between paused and live as SOL moves by frac
 it("pauses a Core offer without the connected room's published minimum",async()=>{
   let selected="core";
   world=await startWorld({earn:{...earn, executor:{...earn.executor,jobRoom:true,isolatedJobRoom:true,reserveRevisionBudget:true},
-    liveRoomState:()=>({agent:selected,ready:true,coreCommand:null,generation:selected}),checkExecutionReady:async()=>{}}});
+    liveRoomState:()=>({agent:selected,ready:true,coreCommand:null,generation:selected,model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent(),input={...service,enableEarns:true as const};
   const quote=await world.wallet.quoteEarn(seller.id,input);
   await world.wallet.setOffer(seller.id,input,undefined,quote.quoteId);

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { getAddressDecoder, none, type KeyPairSigner } from "@solana/kit";
-import { emptyState, saveState } from "@tetsuo-ai/agenc-worker";
+import { CLAIM_LIMITS, emptyState, saveState } from "@tetsuo-ai/agenc-worker";
 import { money } from "@tetsuo-ai/marketplace-sdk";
 import { USDC } from "../src/token.js";
 import type { Chain } from "../src/chain.js";
@@ -12,6 +12,7 @@ import type { MarketServices } from "../src/services.js";
 import { EarnHost, type EarnExecutor } from "../src/earn.js";
 import { earnOptions } from "../src/earn-bootstrap.js";
 import { withAgentExecutors } from "../src/agent-executors.js";
+import { paidModel, PLAN, SMALL, TINY, WHOLE } from "./paid-model.js";
 
 const seen = vi.hoisted(() => ({ runs: [] as { agent: string; argv: string[] }[], contexts: [] as unknown[] }));
 vi.mock("@tetsuo-ai/agenc-worker", async (importOriginal) => ({
@@ -62,7 +63,7 @@ it("applies verified requirements to callbacks, listing terms and the first paid
   const check = vi.fn(async () => {});
   const room = {...local, mode:"sandboxed" as const, isolatedJobRoom:true, jobRoom:true};
   const earn = host({executor:room, roomWork:()=>({} as never), checkExecutionReady:check,
-    defaultExecutorGeneration:()=>generation, liveRoomState:()=>({agent,coreCommand:null,generation,ready:true})});
+    defaultExecutorGeneration:()=>generation, liveRoomState:()=>({agent,coreCommand:null,generation,ready:true,model:SMALL})});
   void earn.start({agentId:"seller",signer:{address:"fake"} as unknown as KeyPairSigner,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -88,7 +89,7 @@ it.each([
 ] as const)("refuses %s before the host callback commits a claim",async (_name,extra)=>{
   const room={...local,mode:"sandboxed" as const,isolatedJobRoom:true};
   const earn=host({executor:room,roomWork:()=>({} as never),checkExecutionReady:async()=>{},
-    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"one"})});
+    liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"one",model:SMALL})});
   void earn.start({agentId:"seller",signer:{address:"fake"} as unknown as KeyPairSigner,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -102,7 +103,7 @@ it("rechecks the specific listing's advertised terms through a Core to Claude sw
   let agent:"core"|"claude-code"="core";
   const room={...local,mode:"sandboxed" as const,isolatedJobRoom:true,jobRoom:true};
   const earn=host({executor:room,roomWork:()=>({} as never),checkExecutionReady:async()=>{},
-    liveRoomState:()=>({agent,generation:agent,ready:true,coreCommand:process.execPath}),defaultExecutorGeneration:()=>agent});
+    liveRoomState:()=>({agent,generation:agent,ready:true,coreCommand:process.execPath,model:SMALL}),defaultExecutorGeneration:()=>agent});
   void earn.start({agentId:"seller",signer:{address:"fake"} as unknown as KeyPairSigner,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -384,7 +385,7 @@ it.each(["codex-api","codex-plan"] as const)("applies verified job requirements 
   const probe = vi.fn(async () => {});
   const earn = host({executor:{...local, mode:"sandboxed", isolatedJobRoom:true},
     liveRoomState:()=>({agent,ready:true,coreCommand:null,generation:"selected",
-      ...(agent === "codex-plan" && {minimumModelCents:78})}), checkExecutionReady:probe},1000,true);
+      model:agent === "codex-plan" ? PLAN : TINY}), checkExecutionReady:probe},1000,true);
   void earn.start({agentId:"seller",signer:{address:"fake"} as unknown as KeyPairSigner,minRewardLamports:0n});
   try {
     await vi.waitFor(() => expect(seen.contexts).toHaveLength(1));
@@ -410,9 +411,8 @@ it.each(["codex-api","codex-plan"] as const)("applies verified job requirements 
 
 it.each(["acp", "pi"] as const)("refuses an unfundable first %s call before the seller can sign", async agent => {
   const room = {...local, mode:"sandboxed" as const, isolatedJobRoom:true};
-  const firstCall = {baseTicks:60_000_000_000,inputTicksPerByte:0,tokenHold:500000};
   const earn = host({executor:room, roomWork:()=>({} as never), checkExecutionReady:async()=>{},
-    liveRoomState:()=>({agent, ready:true, identity:agent+":grok:"+"a".repeat(64), coreCommand:null, generation:"one", firstCall})});
+    liveRoomState:()=>({agent, ready:true, identity:agent+":grok:"+"a".repeat(64), coreCommand:null, generation:"one", model:WHOLE})});
   void earn.start({agentId:"seller",signer:{address:"fake"} as unknown as KeyPairSigner,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -427,7 +427,7 @@ it.each(["acp", "pi"] as const)("refuses an unfundable first %s call before the 
 
 it("prices the required Claude system instruction and Bash tool before admission", async () => {
   const earn = host({ executor:{...local,mode:"sandboxed",isolatedJobRoom:true}, checkExecutionReady:async()=>{},
-    liveRoomState:()=>({agent:"claude-code",coreCommand:null,ready:true,generation:"test"}) });
+    liveRoomState:()=>({agent:"claude-code",coreCommand:null,ready:true,generation:"test",model:SMALL}) });
   void earn.start({agentId:"seller",signer:{address:"fixture"} as never,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -475,14 +475,13 @@ it("pins the actual Codex executor and prices mandatory tool and final turns bef
   const check = vi.fn(async()=>{});
   let agent: "codex-plan" | "codex-api" = "codex-plan";
   const earn = host({executor:{...local, argv:["/node","/room","job","{prompt}"], mode:"sandboxed",isolatedJobRoom:true},
-    liveRoomState:()=>({agent,...(agent==="codex-plan" && {minimumModelCents:78}),coreCommand:null,ready:true,generation:agent}),
+    liveRoomState:()=>({agent,model:agent === "codex-plan" ? PLAN : TINY,coreCommand:null,ready:true,generation:agent}),
     checkExecutionReady:check},1000,true);
   void earn.start({agentId:"seller",signer:{address:"fake"} as never,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
     const ctx=seen.contexts[0] as import("@tetsuo-ai/agenc-worker").WorkerContext;
-    // A plan call is priced from its request's bytes: the 20-byte job plus the 4 KiB envelope and the route's margin,
-    // and the plan's 8,192-token answer ceiling, at the reviewed rate: 4.18 cents, then 8.71 for the tool and final turns.
+    // 4.18 cents for the first call by the price the host wrote down, then twice that for the tool and final turns.
     const job={acceptance:[outputAgreementCriterion({requiredFiles:[],allowTextOnly:true})],creator:"buyer" as never,task:"task" as never,firstRoundCents:5,promptBytes:20};
     const acceptance=[outputAgreementCriterion({allowTextOnly:false,requiredFiles:["answer.txt"]})];
     await expect(ctx.checkExecutionReady!({...job,acceptance})).rejects.toMatchObject({name:"ExecutorBudgetError"});
@@ -492,10 +491,10 @@ it("pins the actual Codex executor and prices mandatory tool and final turns bef
     await expect(ctx.checkExecutionReady!({...job,firstRoundCents:4})).rejects.toThrow(/allowance/);
     await expect(ctx.checkExecutionReady!(job)).resolves.toBeTypeOf("function");
     expect(ctx.executorIdentity!()).toBe("codex-plan");
-    // The text turn holds 14,832 tokens of the claim's million.
-    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:985_169,calls:2})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
-    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:985_168,calls:63})})).resolves.toBeTypeOf("function");
-    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:0,calls:64})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
+    // The money ends a claim long before its calls and tokens do. Those only stop a loop.
+    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:CLAIM_LIMITS.tokens,calls:2})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
+    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:40_000_000,calls:900})})).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({...job,revision:true,claimCounts:()=>({tokens:0,calls:CLAIM_LIMITS.calls})})).rejects.toMatchObject({name:"ExecutorBudgetError"});
     agent="codex-api";
     expect(ctx.executorIdentity!()).toBe("codex-api");
     await expect(ctx.checkExecutionReady!({...job,firstRoundCents:1,promptBytes:16_384})).rejects.toMatchObject({name:"ExecutorBudgetError"});
@@ -505,7 +504,7 @@ it("pins the actual Codex executor and prices mandatory tool and final turns bef
 it("uses the offer's first-round money at activation and availability", async () => {
   const check = vi.fn(async()=>{});
   const earn=host({executor:{...local, mode:"sandboxed", isolatedJobRoom:true,reserveRevisionBudget:true},
-    liveRoomState:()=>({agent:"codex-plan",minimumModelCents:78,coreCommand:null,ready:true,generation:"plan"}),checkExecutionReady:check});
+    liveRoomState:()=>({agent:"codex-plan",model:PLAN,coreCommand:null,ready:true,generation:"plan"}),checkExecutionReady:check});
   void earn.start({agentId:"seller",signer:{address:"fake"} as never,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -536,9 +535,8 @@ it("keeps file correction closed when a seller switches a pinned ACP claim to Co
 });
 
 it("prices the ACP command, answer and each promised revision before approval",async()=>{
-  const firstCall={baseTicks:60000000000,inputTicksPerByte:0,tokenHold:500000};
   const earn=host({executor:{...local, mode:"sandboxed",isolatedJobRoom:true},roomWork:()=>({} as never),
-    checkExecutionReady:async()=>{},liveRoomState:()=>({agent:"acp",identity:"acp:grok:"+"a".repeat(64),ready:true,coreCommand:null,generation:"one",firstCall})},1000,true);
+    checkExecutionReady:async()=>{},liveRoomState:()=>({agent:"acp",identity:"acp:grok:"+"a".repeat(64),ready:true,coreCommand:null,generation:"one",model:WHOLE})},1000,true);
   void earn.start({agentId:"seller",signer:{address:"fixture"} as unknown as KeyPairSigner,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -653,7 +651,7 @@ it("holds text revisions of delivered files and rejects new files in a text corr
   const previous={proofHashHex:createHash("sha256").update(body).digest("hex"),resultData:new Uint8Array(64)};
   const fetch=vi.fn(async()=>({bytes:body,uri:null}));
   const earn=host({executor:{...local,isolatedJobRoom:true,mode:"sandboxed"},
-    liveRoomState:()=>({agent:"claude-code",coreCommand:null,ready:true,generation:"same"})},1000,true,fetch);
+    liveRoomState:()=>({agent:"claude-code",coreCommand:null,ready:true,generation:"same",model:SMALL})},1000,true,fetch);
   void earn.start({agentId:"seller",signer:{address:"fixture"} as never,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -807,7 +805,7 @@ it("shares one room check between services with the same needs, inside one pass 
 it("keeps the full chosen file delivery allowance and both buyer revisions", async () => {
   const earn=host({executor:{...local,mode:"sandboxed",isolatedJobRoom:true},roomWork:()=>({} as never),checkExecutionReady:async()=>{},
     liveRoomState:()=>({agent:"acp",identity:"acp:grok:"+"b".repeat(64),ready:true,coreCommand:null,generation:"one",
-      firstCall:{baseTicks:60000000000,inputTicksPerByte:0,tokenHold:500000}})},1000,true);
+      model:WHOLE})},1000,true);
   void earn.start({agentId:"seller",signer:{address:"fixture"} as never,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));
@@ -818,16 +816,16 @@ it("keeps the full chosen file delivery allowance and both buyer revisions", asy
     const rounds=admissionRounds(6000,true,correct);
     expect(rounds).toEqual({firstRoundCents:3600,laterRoundCents:[1200,1200]});
     expect(claimBudget(6000,true,correct)).toEqual({totalCents:6000,remainingCents:3600,revisionRound:0});
-    expect(ctx.roundCapacity?.(acceptance)).toEqual({calls:2,tokens:500001});
+    expect(ctx.roundCapacity?.(acceptance)).toEqual({calls:2,tokens:2});
     await expect(ctx.checkExecutionReady!({task:"job" as never,creator:"buyer" as never,acceptance,...rounds})).resolves.toBeTypeOf("function");
   } finally { await earn.stopAll(); }
 });
 
 it("requires the business grant to cover the promised job window", async () => {
-  const start=Date.now(), firstCall={needsExpiry:true,baseTicks:100,inputTicksPerByte:0,tokenHold:25000};
+  const start=Date.now(), model=paidModel({baseTicks:100,inputTicksPerByte:0});
   let validUntil=start+600000;
   const earn=host({executor:{...local, mode:"sandboxed",isolatedJobRoom:true},roomWork:()=>({} as never),checkExecutionReady:async()=>{},
-    liveRoomState:()=>({agent:"acp",identity:"acp:antigravity-business:"+"c".repeat(64),ready:true,coreCommand:null,generation:"one",validUntil,firstCall})},1000,true);
+    liveRoomState:()=>({agent:"acp",identity:"acp:antigravity-business:"+"c".repeat(64),ready:true,coreCommand:null,generation:"one",validUntil,needsExpiry:true,model})},1000,true);
   void earn.start({agentId:"seller",signer:{address:"fixture"} as never,minRewardLamports:0n});
   try {
     await vi.waitFor(()=>expect(seen.contexts).toHaveLength(1));

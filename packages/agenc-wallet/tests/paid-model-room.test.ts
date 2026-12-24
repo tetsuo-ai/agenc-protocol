@@ -1,0 +1,225 @@
+// The model a seller chose decides what a job has to pay and how long it may take, for every agent, as the host wrote it
+// down (tests/fixtures/paid-agent-models.json is a file the desktop app wrote).
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { none, type KeyPairSigner } from "@solana/kit";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { monotonicMs, type WorkerContext } from "@tetsuo-ai/agenc-worker";
+import type { Chain } from "../src/chain.js";
+import { outputAgreementCriterion } from "../src/client/job-exchange.js";
+import { CHOOSE_MODEL_AGAIN, EarnHost, type EarnExecutor } from "../src/earn.js";
+import { admissionArgs, claimPaidModel, firstCallFits, liveRoomSelection, MODEL_ADMISSION } from "../src/room-selection.js";
+import type { MarketServices } from "../src/services.js";
+
+const seen = vi.hoisted(() => ({ contexts: [] as unknown[] }));
+vi.mock("@tetsuo-ai/agenc-worker", async original => ({
+  ...await original<typeof import("@tetsuo-ai/agenc-worker")>(),
+  checkSettlements: vi.fn(async () => []),
+  runUpkeep: vi.fn(async () => undefined),
+  runUp: vi.fn(async (ctx: unknown) => { seen.contexts.push(ctx); throw new Error("stop after one look"); }),
+}));
+
+const written = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "paid-agent-models.json"), "utf8");
+interface Entry { first: { baseTicks: number; inputTicksPerByte: number; long?: { above: number; baseTicks: number; inputTicksPerByte: number } }; ms: number }
+const host = JSON.parse(written) as { version: number; agents: Record<string, Entry>; core: { effort: string; ms: number } };
+const agents = Object.keys(host.agents), PI = agents.filter(id => id.startsWith("pi-"));
+const kind = (id: string) => id.startsWith("pi-") ? "pi" : ["claude-code", "codex-api", "codex-plan"].includes(id) ? id : "acp";
+const MIN = 60_000;
+
+let dir = "", hosts: EarnHost[] = [];
+const file = (name: string) => join(dir, name);
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "paid-model-"));
+  for (const name of ["base", "image"]) writeFileSync(file(name), "fixture");
+  writeFileSync(file("models"), written);
+  seen.contexts.length = 0;
+});
+afterEach(async () => {
+  for (const earn of hosts.splice(0)) await earn.stopAll();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const choose = (agent: string | null) => agent === null ? rmSync(file("choice"), { force: true })
+  : writeFileSync(file("choice"), JSON.stringify({ agent, version: "a".repeat(64), ...(agent === "antigravity-business" && { validUntil: Date.now() + 60 * MIN }) }));
+const room = () => liveRoomSelection({ setting: file("choice"), keyStore: file("keys"), coreCandidates: [], baseFiles: [file("base")], agentFiles: [file("image")], models: file("models"),
+  codexFiles: [file("image")], acpFiles: [file("image")], piFiles: [file("image")], piAgents: PI,
+  acpAgents: Object.fromEntries(agents.filter(id => kind(id) === "acp").map(id => [id, { needsExpiry: id === "antigravity-business" }])) });
+/** Another choice for one agent, written whole in place of the file, as the host does. */
+const change = (agent: string, entry: unknown) => {
+  writeFileSync(file("next"), JSON.stringify({ ...host, agents: { ...JSON.parse(readFileSync(file("models"), "utf8")).agents, [agent]: entry } }));
+  renameSync(file("next"), file("models"));
+};
+
+const text = [outputAgreementCriterion({ requiredFiles: [], allowTextOnly: true })];
+const files = [outputAgreementCriterion({ requiredFiles: ["answer.txt"], allowTextOnly: false })];
+const facts = { task: "job" as never, creator: "buyer" as never, acceptance: text, promptBytes: 0 };
+/** The worker's view of a seller whose jobs run in the chosen room. */
+async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000) {
+  const select = room();
+  const earn = new EarnHost({ dataDir: file("data"), chain: { clusterTime: async () => chainNow, clientFor: () => ({}), network: "sandbox" } as unknown as Chain,
+    services: { resultUploader: () => ({ url: "agenc://local", fetch: vi.fn() }), fileLinkPrefix: "agenc://file/" } as unknown as MarketServices, log: vi.fn(), notify: vi.fn(),
+    options: { executor: { argv: [process.execPath, file("base"), "job", "room:{agent}", "{prompt}"], mode: "sandboxed", envAllowlist: [], timeoutMs: 15 * MIN, isolatedJobRoom: true, jobRoom: true, reserveRevisionBudget: true, ...executor },
+      roomWork: () => ({}) as never, checkExecutionReady: async () => {}, liveRoomState: select, defaultExecutorGeneration: () => select().generation } });
+  hosts.push(earn);
+  void earn.start({ agentId: "seller", signer: { address: "fixture" } as unknown as KeyPairSigner, minRewardLamports: 0n, solUsd: async () => 100 });
+  await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
+  return { earn, select, ctx: seen.contexts.at(-1) as WorkerContext };
+}
+const cents = (entry: Entry, bytes = 0, calls = 1) => {
+  const paid = entry.first.long && bytes > entry.first.long.above ? entry.first.long : entry.first;
+  return Math.ceil((paid.baseTicks + paid.inputTicksPerByte * bytes) * calls / 100_000_000);
+};
+
+describe("what a job has to pay and how long it may take", () => {
+  it.each(agents)("comes from the model chosen for %s", async agent => {
+    choose(agent);
+    const entry = host.agents[agent]!, { ctx, select } = await seller();
+    expect(select()).toMatchObject({ agent: kind(agent), ready: true, model: { firstCall: entry.first, jobMs: entry.ms } });
+    for (const [bytes, calls, acceptance] of [[0, 1, text], [4_000, 1, text], [4_000, 2, files], [150_000, 1, text]] as const) {
+      const need = cents(entry, bytes, calls), job = { ...facts, promptBytes: bytes, acceptance };
+      await expect(ctx.checkExecutionReady!({ ...job, firstRoundCents: need }), `${bytes} bytes, ${need} cents`).resolves.toBeTypeOf("function");
+      if (need > 1) await expect(ctx.checkExecutionReady!({ ...job, firstRoundCents: need - 1 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    }
+    expect(ctx.jobTimeoutMs!()).toBe(entry.ms + 2 * MIN);
+    // Another agent's model does not matter. This one's does, at once.
+    const before = ctx.admissionGeneration!(), held = ctx.admissionGeneration!(true);
+    change(agent === "grok" ? "dsh" : "grok", { ...host.agents.grok, ms: 14 * MIN });
+    expect(ctx.admissionGeneration!()).toBe(before);
+    change(agent, { ...entry, first: { baseTicks: 90_000_000_000, inputTicksPerByte: 0 }, ms: 60 * MIN });
+    expect(ctx.admissionGeneration!()).not.toBe(before);
+    expect(ctx.admissionGeneration!(true)).toBe(held);
+    await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: 899 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: 900 })).resolves.toBeTypeOf("function");
+    expect(ctx.jobTimeoutMs!()).toBe(62 * MIN);
+  });
+
+  it("holds a check that was made for another model to nothing", async () => {
+    choose("claude-code");
+    const { ctx } = await seller();
+    const guard = await ctx.checkExecutionReady!({ ...facts, firstRoundCents: 200 }) as () => void;
+    expect(guard).not.toThrow();
+    change("claude-code", host.agents["pi-anthropic"]);
+    expect(guard).toThrow("no longer selected");
+  });
+
+  it("takes the long price above its limit, and never a sum that is no whole number", () => {
+    const price = { baseTicks: 100_000_000, inputTicksPerByte: 1_000, long: { above: 100_000, baseTicks: 200_000_000, inputTicksPerByte: 2_000 } };
+    expect(firstCallFits(price, 2, 100_000)).toBe(true);
+    expect(firstCallFits(price, 2, 100_001)).toBe(false);
+    expect(firstCallFits(price, 5, 100_001)).toBe(true);
+    expect(firstCallFits(price, 9, 100_001, 2)).toBe(true);
+    expect(firstCallFits(price, 7, 100_001, 2)).toBe(false);
+    for (const bad of [Number.NaN, -1, 1.5]) expect(firstCallFits(price, bad, 0)).toBe(false);
+    expect(firstCallFits({ baseTicks: Number.MAX_SAFE_INTEGER, inputTicksPerByte: 1 }, 999_999_999, 1)).toBe(false);
+  });
+
+  it("is told to the job's program, with the delivery's time kept apart", async () => {
+    choose("claude-code");
+    const { ctx } = await seller({ argv: [process.execPath, file("base"), "job", "room:{agent}", "core", "{jobSeconds}", "{jobDeadline}", "{prompt}"] });
+    const job = { creator: "buyer", deadline: 0n, rewardAmount: 100_000_000n, rewardMint: none(), operatorFeeBps: 0, referrerFeeBps: 0 };
+    const run = async (task: object) => {
+      const start = monotonicMs(), argv = await ctx.executorForTask!({ ...job, ...task } as never, "job" as never);
+      return { seconds: Number(argv[5]), left: (Number(argv[6]!.replace("boot:", "")) - start) / 1000 };
+    };
+    // Opus at max effort: two hours for the model, two minutes for the rest.
+    expect((await run({})).seconds).toBe(7_200);
+    expect((await run({})).left).toBeCloseTo(7_320, -1);
+    // Its deadline in 20 minutes: it ends there, and the model two minutes before it.
+    const short = await run({ deadline: 2_200n });
+    expect(short.left).toBeLessThanOrEqual(1_200);
+    expect(short.seconds).toBeGreaterThan(1_060);
+    expect(short.seconds).toBeLessThanOrEqual(1_080);
+    // Hardly any time: half of it, never none.
+    expect((await run({ deadline: 1_061n })).seconds).toBe(30);
+    // Core has the time of its effort. Without one it has what the host gave its program.
+    choose(null);
+    expect(ctx.jobTimeoutMs!()).toBe(32 * MIN);
+    writeFileSync(file("next"), JSON.stringify({ version: 1, agents: {} }));
+    renameSync(file("next"), file("models"));
+    expect(ctx.jobTimeoutMs!()).toBe(15 * MIN);
+  });
+});
+
+describe("without a model that can be read", () => {
+  const entry = host.agents["claude-code"]!;
+  it.each([
+    ["no file", () => rmSync(file("models"))],
+    ["no JSON", () => writeFileSync(file("models"), "{")],
+    ["another version", () => writeFileSync(file("models"), JSON.stringify({ ...host, version: 2 }))],
+    ["more than it should say", () => writeFileSync(file("models"), JSON.stringify({ ...host, note: 1 }))],
+    ["too much", () => writeFileSync(file("models"), written + " ".repeat(70_000))],
+    ["a link", () => { renameSync(file("models"), file("elsewhere")); symlinkSync(file("elsewhere"), file("models")); }],
+    ["a folder", () => { rmSync(file("models")); mkdirSync(file("models")); }],
+    ["no entry", () => { const { "claude-code": _, ...others } = host.agents; writeFileSync(file("models"), JSON.stringify({ ...host, agents: others })); }],
+    ["an agent to choose again", () => change("claude-code", null)],
+    ["no price", () => change("claude-code", { ...entry, first: undefined })],
+    ["a price of nothing", () => change("claude-code", { ...entry, first: { ...entry.first, baseTicks: 0 } })],
+    ["half a tick", () => change("claude-code", { ...entry, first: { ...entry.first, inputTicksPerByte: 0.5 } })],
+    ["a long price without a limit", () => change("claude-code", { ...entry, first: { ...entry.first, long: { baseTicks: 1, inputTicksPerByte: 1 } } })],
+    ["no time", () => change("claude-code", { ...entry, ms: undefined })],
+    ["a day", () => change("claude-code", { ...entry, ms: 24 * 60 * MIN })],
+    ["words of somebody else", () => change("claude-code", { ...entry, note: "x" })],
+  ])("no job is taken: %s", async (_why, spoil) => {
+    choose("claude-code");
+    const { ctx, earn, select } = await seller();
+    const guard = await ctx.checkExecutionReady!({ ...facts, firstRoundCents: 99_999 }) as () => void;
+    spoil();
+    expect(select().model).toBeUndefined();
+    expect(guard).toThrow();
+    await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: 99_999 })).rejects.toThrow(CHOOSE_MODEL_AGAIN);
+    expect(earn.knowsModel("seller")).toBe(false);
+    expect(() => earn.minimumPublicBudget("seller", 0)).toThrow();
+  });
+});
+
+describe("a job in hand", () => {
+  /** The spend ledger of a claim, with what the wallet wrote when it took the job. */
+  const claim = (words?: string) => {
+    const ledger = file("ledger");
+    mkdirSync(ledger, { recursive: true });
+    if (words === undefined) rmSync(join(ledger, "model"), { force: true });
+    else writeFileSync(join(ledger, "model"), words);
+    return ledger;
+  };
+
+  it.each(["claude-code", "grok", "pi-openai", "codex-api"])("keeps its model's price and time after the seller chose another for %s", async agent => {
+    choose(agent);
+    const { ctx } = await seller();
+    const words = ctx.claimModel!()!, entry = host.agents[agent]!, ledger = claim(words), need = cents(entry);
+    expect(JSON.parse(words)).toEqual({ agent, ...entry });
+    expect(claimPaidModel(ledger)).toEqual({ firstCall: entry.first, jobMs: entry.ms, entry: words });
+    const guard = await ctx.checkExecutionReady!({ ...facts, ledger, firstRoundCents: need }) as () => void;
+    change(agent, { ...entry, first: { baseTicks: 90_000_000_000, inputTicksPerByte: 0 }, ms: 60 * MIN });
+    expect(guard).not.toThrow();
+    await expect(ctx.checkExecutionReady!({ ...facts, ledger, firstRoundCents: need })).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: need })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
+    expect(ctx.jobTimeoutMs!(ledger)).toBe(entry.ms + 2 * MIN);
+    expect(ctx.jobTimeoutMs!()).toBe(62 * MIN);
+    // A choice nobody can read stops the next job, not this one.
+    writeFileSync(file("models"), "{");
+    expect(guard).not.toThrow();
+  });
+
+  it("goes by today's model when it is from before claims named one, and not at all when nobody can read its own", async () => {
+    choose("claude-code");
+    const { ctx } = await seller(), need = cents(host.agents["claude-code"]!);
+    await expect(ctx.checkExecutionReady!({ ...facts, ledger: claim(), firstRoundCents: need })).resolves.toBeTypeOf("function");
+    for (const words of ["", "{", "null", JSON.stringify({ agent: "claude-code" }), JSON.stringify(host.agents["claude-code"])]) {
+      expect(claimPaidModel(claim(words)), words.slice(0, 30)).toBeNull();
+      await expect(ctx.checkExecutionReady!({ ...facts, ledger: claim(words), firstRoundCents: 99_999 })).rejects.toThrow(CHOOSE_MODEL_AGAIN);
+    }
+  });
+});
+
+it("tells the room's check of every connected agent that this wallet knows the model's price", () => {
+  const argv = ["/node", "/job-room.mjs", "self-test"], select = room();
+  for (const agent of agents) {
+    choose(agent);
+    expect(admissionArgs(argv, select()), agent).toEqual([MODEL_ADMISSION]);
+  }
+  choose(null);
+  expect(admissionArgs(argv, select())).toEqual([]);
+  expect(admissionArgs(["/node", "/job-room.mjs", "peer-ready"], { ...select(), agent: "claude-code" })).toEqual([]);
+});

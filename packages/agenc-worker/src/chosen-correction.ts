@@ -1,7 +1,7 @@
 import { assertExecutorPromptFits } from "./executor.js";
 import { createHash } from "node:crypto";
 import type { Address } from "@solana/kit";
-import type { WorkerAgent, WorkerContext } from "./runtime.js";
+import { jobTimeout, type WorkerAgent, type WorkerContext } from "./runtime.js";
 import type { ReviewInputFile } from "./review-artifact.js";
 import { heldWork } from "./chosen.js";
 import { loadState, saveState } from "./state.js";
@@ -46,7 +46,8 @@ async function runCorrection(ctx: WorkerContext, agent: WorkerAgent, signal: Abo
       JSON.stringify({title:marker.title,brief:marker.jobEvidence,correction:note,
         ...(!reviewInputs.length && {previousText:body.toString("utf8")})});
     assertExecutorPromptFits(prompt);
-    const admit = await ctx.checkExecutionReady?.({task,creator:read.task.creator,requiredCapabilities:read.task.requiredCapabilities,
+    const ledger = join(modelSpendDir,ctx.signer.address + "-" + held.claimAccount);
+    const admit = await ctx.checkExecutionReady?.({ledger,task,creator:read.task.creator,requiredCapabilities:read.task.requiredCapabilities,
       acceptance:marker.jobEvidence?.acceptance ?? [],revision:true,reviewFiles:reviewInputs.length,firstRoundCents:cents,promptBytes:Buffer.byteLength(JSON.stringify(prompt)),signal:stop});
     const start = monotonicMs();
     const now = await ctx.clusterTime!({ fresh: true });
@@ -54,7 +55,7 @@ async function runCorrection(ctx: WorkerContext, agent: WorkerAgent, signal: Abo
     // owner can still deliver or give the claim back after the correction.
     const cutoff = correctionCutoff(held);
     const end = cutoff ?? Infinity;
-    const seconds = correctionRunSeconds(cutoff, now, ctx.config.executorTimeoutMs / 1000);
+    const seconds = correctionRunSeconds(cutoff, now, jobTimeout(ctx, ledger) / 1000);
     if (seconds === null) throw new Error("Too little time is left for a correction. Submit or give back the claim.");
     const deadline = deadlineFromChain(start,now,Math.floor(seconds*1000),BigInt(cutoff ?? 0));
     const checkTime = () => { if (monotonicMs() >= deadline) throw new Error("The correction deadline passed."); };

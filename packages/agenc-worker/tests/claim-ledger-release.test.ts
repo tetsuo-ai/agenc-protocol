@@ -1,11 +1,11 @@
 import { afterEach, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, existsSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claimSignatureJournal } from "../src/claim-admission.js";
-import { enrollClaimBudget, pinClaim, spendClaimRound, unspentClaim } from "../src/revision-budget.js";
+import { enrollClaimBudget, pinClaim, pinClaimModel, spendClaimRound, unspentClaim } from "../src/revision-budget.js";
 const dirs: string[] = [];
 const root = () => { const dir=mkdtempSync(join(tmpdir(),"claim-upgrade-")); dirs.push(dir); return dir; };
 afterEach(()=>{for(const dir of dirs.splice(0)) rmSync(dir,{recursive:true,force:true});});
@@ -79,6 +79,27 @@ it("lets a claim that can never land be signed again, and only one that ran noth
   expect(other.exists()).toBe(true);
   // Nothing reserved at all: nothing to clear.
   expect(claimSignatureJournal(dir, "seller", "task3", "claim3").clearNeverLanded("Sig5555")).toBe(false);
+});
+
+it("keeps the model with the pin, and takes both away from a claim that never came to be", () => {
+  const all = root(), dir = join(all, "seller-claim"), model = join(dir, "model"), journal = claimSignatureJournal(all, "seller", "task", "claim");
+  const pin = (words: string) => { journal.reserve(); pinClaim(dir, "claude-code", 40); pinClaimModel(dir, words); };
+  pin("first");
+  expect(readFileSync(model, "utf8")).toBe("first");
+  expect(statSync(model).mode & 0o777).toBe(0o600);
+  journal.clearUnsigned(true);
+  expect([existsSync(model), existsSync(join(dir, "admission"))]).toEqual([false, false]);
+  pin("second");
+  journal.signed("Sig1111");
+  expect(journal.clearNeverLanded("Sig1111")).toBe(true);
+  expect(existsSync(model)).toBe(false);
+  // Nothing to say (a host without models): no file, and a claim without one is still a claim.
+  pinClaim(dir, "claude-code", 40);
+  pinClaimModel(dir, undefined);
+  expect(existsSync(model)).toBe(false);
+  pinClaimModel(dir, "third");
+  // The record is no round and no spend.
+  expect(unspentClaim(dir)).toEqual({ budget: 40 });
 });
 
 it("knows a claim that spent nothing from every other one", () => {

@@ -16,6 +16,12 @@ and this package follows [Semantic Versioning](https://semver.org/).
 - New setting `jobs.unreadableSetting` (on by default): with it on, a delivery that was unreadable on two looks 30
   minutes or more apart, never readable, whose review time ends within 3 hours, is turned down by the wallet with
   the note "The delivery could not be read.", through the same send as the person's turn-down.
+- What a job has to pay the model of a connected agent, and how long it may take, come from the model its seller
+  chose: the host writes both into a file (`LiveRoom.models`), and the wallet reads it before every claim. The entry is
+  part of the admission, and is kept with the claim, so every round of a job keeps the model it was taken for. Without
+  an entry that can be read no job is taken. `{jobSeconds}` in the executor's command is the time of that model.
+- Capability `room-model-admission-v1` replaces `room-acp-admission-v2`, and the room's check gets the same word for
+  every connected agent.
 - The address kept for a decision's published note (the evidence address of a dispute) is now the https address of the
   store when there is one, so a reviewer can open it.
 

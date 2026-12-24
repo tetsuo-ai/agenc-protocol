@@ -1,3 +1,4 @@
+import { monotonicMs } from "../src/boot-clock.js";
 import { ClaimAdmissionPaused } from "../src/claim-admission.js";
 import { findWorkerStatsPda, signerChecksBeforeBlockhash, toAgencError, type BlockhashFreeChecks } from "@tetsuo-ai/marketplace-sdk";
 import { mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
@@ -4174,6 +4175,50 @@ it("keeps the admitted ACP profile and login after a switch during confirmation"
   expect(()=>requireClaimExecutor(dir,"core")).toThrow();
   expect(()=>requireClaimExecutor(dir,"acp:hermes:"+"b".repeat(64))).toThrow();
   expect(()=>requireClaimExecutor(dir,admitted)).not.toThrow();
+});
+
+it("keeps the admitted model and its time with the claim when the seller chooses another during confirmation",async()=>{
+  let chosen="opus, 120 minutes";
+  const minutes=(words:string)=>Number(/(\d+) minutes/.exec(words)![1])*60_000;
+  const cutoffs:number[]=[], ledgers:(string|undefined)[]=[];
+  const result=await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},async input=>{ledgers.push(input.ledger);cutoffs.push(input.deadlineMs!-monotonicMs());return ()=>{};},ctx=>{
+    ctx.modelSpendDir=path.join(ctx.stateDir,"canonical-claims");
+    ctx.modelBudgetForTask=async()=>1000;
+    ctx.executorIdentity=()=>"claude-code";
+    ctx.clusterTime=async()=>1700000015;
+    ctx.claimModel=()=>chosen;
+    ctx.jobTimeoutMs=ledger=>minutes(ledger===undefined?chosen:readFileSync(path.join(ledger,"model"),"utf8"));
+    const original=ctx.readAccount;
+    let claimed=false;
+    const terms={deadline:1_700_000_015n+86_400n};
+    ctx.readAccount=async key=>key===TASK ? taskData(claimed ? TaskStatus.InProgress : TaskStatus.Open,terms)
+      : claimed && key===(await findClaimPda({task:TASK,bidder:agent.agentPda}))[0] ? claimData(key) : original(key);
+    ctx.client={claimTaskWithJobSpec:async (_input:unknown,opts:{assertAuthorized:(stage:string,signature?:string)=>void})=>{
+      opts.assertAuthorized("sign");opts.assertAuthorized("send","practice-confirmation");
+      chosen="haiku, 13 minutes"; claimed=true;
+      return {signature:"practice-confirmation"};
+    }} as unknown as MarketplaceClient;
+  });
+  const [claim]=await findClaimPda({task:TASK,bidder:agent.agentPda});
+  const dir=path.join(result.ctx.modelSpendDir!,result.ctx.signer.address+"-"+claim);
+  expect(readFileSync(path.join(dir,"model"),"utf8")).toBe("opus, 120 minutes");
+  // Asked before the claim without a ledger, and for its first round with it: both by the time of the admitted model.
+  expect(ledgers).toEqual([undefined,dir]);
+  for (const left of cutoffs) expect(left).toBeGreaterThan(60*60_000);
+});
+
+it("asks a login that ends to last as long as the job may take, not until its deadline",async()=>{
+  const ends:number[]=[];
+  await attemptFreshClaimWithHireSnapshot({owner:PARENT,executable:false,data:new Uint8Array()},async input=>{ends.push(input.loginThroughMs!-Date.now());throw new Error("Practice check stops before signing.");},ctx=>{
+    ctx.expiringExecutorLogin=()=>true;
+    ctx.clusterTime=async()=>1_700_000_015;
+    ctx.jobTimeoutMs=()=>47*60_000;
+    const original=ctx.readAccount;
+    ctx.readAccount=async key=>key===TASK ? taskData(TaskStatus.Open,{deadline:1_700_000_015n+86_400n}) : original(key);
+  });
+  expect(ends).toHaveLength(1);
+  expect(ends[0]).toBeGreaterThan(46*60_000);
+  expect(ends[0]).toBeLessThanOrEqual(47*60_000);
 });
 
 it.each(["verified","different hash","connected"])("recovers a 0.1.16 private submission only with its signed saved output (%s)",async kind=>{

@@ -6,7 +6,7 @@ import { commandGeneration, liveRoomSelection } from "../src/room-selection.js";
 import { earnOptions } from "../src/earn-bootstrap.js";
 import { checkBusinessRoom } from "../src/business-room.js";
 
-it("selects the installed Codex room live and refuses a plan without registration", () => {
+it("selects the installed Codex room live, for a key and for a plan", () => {
   const dir = mkdtempSync(join(tmpdir(),"codex-selection-"));
   const path = (name:string) => join(dir,name);
   const room = {setting:path("choice"), keyStore:path("empty"),coreCandidates:[],
@@ -20,9 +20,9 @@ it("selects the installed Codex room live and refuses a plan without registratio
     const api = read();
     expect(api).toMatchObject({agent:"codex-api",ready:true});
     writeFileSync(room.setting,JSON.stringify({agent:"codex-plan"}));
-    expect(read()).toMatchObject({agent:"codex-plan",ready:false});
-    const plan = liveRoomSelection({...room,codexPlanMinimumCents:78})();
-    expect(plan).toMatchObject({agent:"codex-plan",ready:true,minimumModelCents:78});
+    writeFileSync(path("claude"),"fixture");
+    const plan = read();
+    expect(plan).toMatchObject({agent:"codex-plan",ready:true});
     expect(plan.generation).not.toBe(api.generation);
     writeFileSync(room.setting,"unreadable selection");
     expect(read().ready).toBe(false);
@@ -137,14 +137,14 @@ it("tracks the selected ACP image and rejects a missing or unknown profile", () 
   const path = (n: string) => join(dir, n);
   const room = {setting:path("choice"), keyStore:path("keystore"), baseFiles:[path("base")],
     agentFiles:[path("claude")], coreCandidates:[], acpFiles:[path("acp")],
-    acpPrices:{grok:{baseTicks:60_000_000_000, inputTicksPerByte:0,tokenHold:500000}, business:{baseTicks:1000,inputTicksPerByte:1,needsExpiry:true,tokenHold:32000}}};
+    acpAgents:{grok:{}, business:{needsExpiry:true}}};
   const select = liveRoomSelection(room);
   try {
     writeFileSync(path("base"), "");
     writeFileSync(path("choice"), JSON.stringify({agent:"grok",version:"1".repeat(64)}));
     expect(select().ready).toBe(false);
     writeFileSync(path("acp"), "stand-in");
-    expect(select()).toMatchObject({agent:"acp", ready:true,identity:"acp:grok:"+"1".repeat(64), firstCall:room.acpPrices.grok});
+    expect(select()).toMatchObject({agent:"acp", ready:true,identity:"acp:grok:"+"1".repeat(64)});
     const initial = select().generation;
     writeFileSync(path("acp"), "changed");
     expect(select().generation).not.toBe(initial);
@@ -189,7 +189,7 @@ it("keeps the seller selection stable when the same plan rotates its token", () 
   try {
     writeFileSync(image,"test image");
     const read = liveRoomSelection({setting,keyStore:join(dir,"keys"),coreCandidates:[],
-      agentFiles:[image],baseFiles:[image],codexFiles:[image],codexPlanMinimumCents:78});
+      agentFiles:[image],baseFiles:[image],codexFiles:[image]});
     const write = (version:string, tag:string) => writeFileSync(setting,JSON.stringify({
       agent:"codex-plan",version,tag,sealed:"fixture-"+tag}));
     write("a".repeat(64),"b".repeat(64));
@@ -214,7 +214,7 @@ it("parks a known entitlement failure only for its profile, login version and re
     writeFileSync(f("selection"),JSON.stringify({agent:"grok",version}));
     writeFileSync(f("image"),"fixture");
     const current=liveRoomSelection({setting:f("selection"),keyStore:f("keys"),baseFiles:[f("image")],agentFiles:[f("image")],
-      acpFiles:[f("image")],coreCandidates:[],acpPrices:{grok:{baseTicks:60000000000,inputTicksPerByte:0,tokenHold:500000}}});
+      acpFiles:[f("image")],coreCandidates:[],acpAgents:{grok:{}}});
     const mark=f(".paid-agent-entitlement.grok."+version);
     const old=current();
     writeFileSync(mark,String(Date.now()+300000));
@@ -225,17 +225,6 @@ it("parks a known entitlement failure only for its profile, login version and re
     writeFileSync(mark,String(Date.now()+300000));
     writeFileSync(f("selection"),JSON.stringify({agent:"grok",version:"b".repeat(64)}));
     expect(current().ready).toBe(true);
-  } finally {rmSync(root,{recursive:true,force:true});}
-});
-
-it("parks an ACP image from a Desktop that supplied no pre-call token ceiling", () => {
-  const root=mkdtempSync(join(tmpdir(),"old-acp-room-")), f=(name:string)=>join(root,name);
-  try {
-    writeFileSync(f("image"),"fixture");
-    writeFileSync(f("selection"),JSON.stringify({agent:"grok",version:"a".repeat(64)}));
-    const select=liveRoomSelection({setting:f("selection"),keyStore:f("keys"),baseFiles:[f("image")],agentFiles:[f("image")],
-      acpFiles:[f("image")],coreCandidates:[],acpPrices:{grok:{baseTicks:60000000000,inputTicksPerByte:0}}});
-    expect(select().ready).toBe(false);
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 

@@ -1,7 +1,10 @@
 import {
   accessSync,
+  closeSync,
   constants,
+  fstatSync,
   lstatSync,
+  openSync,
   readFileSync,
   readdirSync,
   statSync,
@@ -9,11 +12,85 @@ import {
 import { executablePath, ExecutorCapabilityError } from "@tetsuo-ai/agenc-worker";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
-export interface FirstCallPrice {
+/** Ten billion ticks are one dollar. */
+export const TICKS_PER_CENT = 100_000_000;
+interface CallPrice {
   baseTicks: number;
+  /** For each byte of the job's text. */
   inputTicksPerByte: number;
-  needsExpiry?: boolean;
-  tokenHold?: number;
+}
+/** What the first model call of a job costs at most. */
+export interface FirstCallPrice extends CallPrice {
+  /** For a job with more bytes than `above`. */
+  long?: CallPrice & { above: number };
+}
+
+/** Whether `cents` pay `calls` such calls for a job with `bytes` of text. */
+export function firstCallFits(price: FirstCallPrice, cents: number, bytes: number, calls = 1): boolean {
+  const paid = price.long && bytes > price.long.above ? price.long : price;
+  const ticks = (paid.baseTicks + paid.inputTicksPerByte * bytes) * calls;
+  return Number.isSafeInteger(cents) && cents >= 0 && Number.isSafeInteger(ticks) && ticks <= cents * TICKS_PER_CENT;
+}
+
+/** The model an agent does its jobs with, as the host wrote it down: its price, and how long a job may take. */
+export interface PaidModel {
+  /** Core has none: it holds its own calls to the job's money. */
+  firstCall?: FirstCallPrice;
+  jobMs: number;
+  /** The host's own words. They are part of the admission, and stay with a claim for all of its rounds. */
+  entry: string;
+}
+
+const MODELS_BYTES = 64 * 1024;
+const LONGEST_JOB_MS = 120 * 60_000;
+const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const only = (v: Record<string, unknown>, ...names: string[]) => Object.keys(v).every(name => names.includes(name));
+const whole = (v: unknown, least: number): v is number => Number.isSafeInteger(v) && (v as number) >= least;
+const priced = (v: Record<string, unknown>) => whole(v.baseTicks, 1) && whole(v.inputTicksPerByte, 0);
+
+/** A small regular file of this user, never through a link. Undefined: there is none. Null: it is something else. */
+function ownText(path: string): string | null | undefined {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0)); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null; }
+  try {
+    const stat = fstatSync(fd), uid = process.getuid?.();
+    return stat.isFile() && stat.size <= MODELS_BYTES && (uid === undefined || stat.uid === uid) ? readFileSync(fd, "utf8") : null;
+  } catch { return null; }
+  finally { closeSync(fd); }
+}
+
+function paidModel(agent: string, v: unknown): PaidModel | undefined {
+  if (!record(v) || !whole(v.ms, 60_000) || v.ms > LONGEST_JOB_MS || (v.effort !== undefined && typeof v.effort !== "string")) return undefined;
+  const entry = JSON.stringify({ agent, ...v });
+  if (agent === "core") return only(v, "effort", "ms") ? { jobMs: v.ms, entry } : undefined;
+  const { first, model } = v;
+  if (!only(v, "model", "effort", "first", "ms") || !record(model) || typeof model.id !== "string" || !record(first) ||
+      !only(first, "baseTicks", "inputTicksPerByte", "long") || !priced(first)) return undefined;
+  const { long } = first;
+  if (long !== undefined && (!record(long) || !only(long, "above", "baseTicks", "inputTicksPerByte") || !priced(long) || !whole(long.above, 0))) return undefined;
+  return { firstCall: first as unknown as FirstCallPrice, jobMs: v.ms, entry };
+}
+
+/** What the host's file says for each agent. Nothing when it cannot be read. */
+function readModels(path: string): { agents: Record<string, unknown>; core?: unknown } | undefined {
+  try {
+    const data: unknown = JSON.parse(ownText(path) ?? "");
+    return record(data) && only(data, "version", "agents", "core") && data.version === 1 && record(data.agents) ? { agents: data.agents, core: data.core } : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * What a claim's rounds run on, from its spend ledger. Undefined: a claim from before claims said so. Null: nobody can
+ * say, so no round of it starts.
+ */
+export function claimPaidModel(ledger: string): PaidModel | null | undefined {
+  const text = ownText(join(ledger, "model"));
+  if (text === undefined) return undefined;
+  try {
+    const { agent, ...entry } = JSON.parse(text ?? "") as Record<string, unknown>;
+    return typeof agent === "string" ? paidModel(agent, entry) ?? null : null;
+  } catch { return null; }
 }
 
 export interface LiveRoom {
@@ -22,24 +99,29 @@ export interface LiveRoom {
   coreCandidates: readonly string[];
   baseFiles: readonly string[];
   agentFiles: readonly string[];
+  /** The host's file with each agent's model, its price and its time. Without it no connected agent takes a job. */
+  models?: string;
   codexFiles?: readonly string[];
-  codexPlanMinimumCents?: number;
   acpFiles?: readonly string[];
-  acpPrices?: Record<string, FirstCallPrice>;
+  /** `needsExpiry`: its login ends at the envelope's `validUntil`. */
+  acpAgents?: Record<string, { needsExpiry?: boolean }>;
   piFiles?: readonly string[];
-  piPrices?: Record<string, FirstCallPrice>;
+  piAgents?: readonly string[];
   generationFiles?: readonly string[];
   managedSettingsRoot?: string;
 }
 export interface RoomSelection {
   agent: string;
-  minimumModelCents?: number;
-  firstCall?: FirstCallPrice;
+  /** What the next job runs on. Undefined for a connected agent: nobody knows its price, so it takes no job. */
+  model?: PaidModel;
+  needsExpiry?: boolean;
   validUntil?: number;
   identity?: string;
   ready: boolean;
   coreCommand: string | null;
   generation: string;
+  /** The generation without the model: a job in hand keeps the one it was taken for. */
+  heldGeneration?: string;
 }
 
 function file(path: string) {
@@ -145,20 +227,25 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
       ...(room.codexFiles ?? []),
       ...(room.acpFiles ?? []),
       ...(room.piFiles ?? []),
+      ...(room.models === undefined ? [] : [room.models]),
       ...(room.generationFiles ?? []),
       ...(room.managedSettingsRoot ? [room.managedSettingsRoot] : []),
     ].every((p) => typeof p === "string" && isAbsolute(p)) ||
     !room.baseFiles.length ||
     !room.agentFiles.length ||
-    (room.codexPlanMinimumCents !== undefined &&
-      (!Number.isSafeInteger(room.codexPlanMinimumCents) || room.codexPlanMinimumCents < 1)) ||
-    (!!room.acpPrices !== !!room.acpFiles?.length) ||
-    (!!room.piPrices !== !!room.piFiles?.length) ||
-    Object.keys(room.piPrices ?? {}).some(id => Object.hasOwn(room.acpPrices ?? {}, id)) ||
-    [...Object.values(room.acpPrices ?? {}), ...Object.values(room.piPrices ?? {})].some(p => !p || !Number.isSafeInteger(p.baseTicks) || p.baseTicks <= 0 ||
-      !Number.isSafeInteger(p.inputTicksPerByte) || p.inputTicksPerByte < 0)
+    (!!room.acpAgents !== !!room.acpFiles?.length) ||
+    (!!room.piAgents !== !!room.piFiles?.length) ||
+    (room.piAgents ?? []).some(id => typeof id !== "string" || Object.hasOwn(room.acpAgents ?? {}, id))
   )
     throw new Error("Invalid job room paths.");
+  // Read again only when the file is another one. The host replaces it whole.
+  let models: { id: string; read: ReturnType<typeof readModels> } | undefined;
+  const modelOf = (agent: string): PaidModel | undefined => {
+    if (room.models === undefined) return undefined;
+    const { id } = file(room.models);
+    if (models?.id !== id) models = { id, read: readModels(room.models) };
+    return paidModel(agent, agent === "core" ? models.read?.core : Object.hasOwn(models.read?.agents ?? {}, agent) ? models.read!.agents[agent] : undefined);
+  };
   return () => {
     const slot = file(room.setting);
     const base = room.baseFiles.map(file),
@@ -179,7 +266,7 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
     let tag: unknown;
     let validSlot = slot.regular;
     // Desktop seals the login and owns this envelope. Only its public choice enters the wallet.
-    if (slot.regular && (room.acpPrices || room.piPrices || room.codexFiles !== undefined)) {
+    if (slot.regular && (room.acpAgents || room.piAgents || room.codexFiles !== undefined)) {
       try {
         if (statSync(room.setting).size > 65536) throw new Error();
         const envelope = JSON.parse(readFileSync(room.setting, "utf8"));
@@ -199,16 +286,16 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
           planVersion = version;
           planTag = typeof tag === "string" ? tag : undefined;
         }
-      } else if (typeof profile === "string" && Object.hasOwn(room.piPrices ?? {}, profile)) agent = "pi";
-      else if (room.acpPrices) agent = "acp";
+      } else if (typeof profile === "string" && room.piAgents?.includes(profile)) agent = "pi";
+      else if (room.acpAgents) agent = "acp";
       else validSlot = false;
     }
-    const priced = agent === "acp" || agent === "pi";
-    const prices = agent === "pi" ? room.piPrices : room.acpPrices;
-    const firstCall = priced && typeof profile === "string" && prices && Object.hasOwn(prices, profile)
-      ? prices[profile] : undefined;
-    const identity = priced && firstCall && typeof version === "string" && /^[a-f0-9]{64}$/.test(version)
+    const named = agent === "acp" || agent === "pi";
+    const known = typeof profile === "string" && (agent === "pi" || (agent === "acp" && Object.hasOwn(room.acpAgents!, profile)));
+    const needsExpiry = agent === "acp" && known && room.acpAgents![profile as string]?.needsExpiry === true;
+    const identity = known && typeof version === "string" && /^[a-f0-9]{64}$/.test(version)
       ? agent + ":" + profile + ":" + version : undefined;
+    const model = modelOf(named ? (known ? profile as string : "") : agent);
     let retryAt = 0;
     let entitled = true;
     if (identity) {
@@ -218,7 +305,7 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
         entitled = Number.isSafeInteger(retryAt) && Date.now() >= retryAt;
       }
     }
-    const loginCurrent = !firstCall?.needsExpiry || (typeof validUntil === "number" && Number.isSafeInteger(validUntil) && Date.now() < validUntil);
+    const loginCurrent = !needsExpiry || (typeof validUntil === "number" && Number.isSafeInteger(validUntil) && Date.now() < validUntil);
     const agentFiles = (agent === "codex-api" || agent === "codex-plan" ? room.codexFiles ?? [] :
       agent === "pi" ? room.piFiles ?? [] : agent === "acp" ? room.acpFiles ?? [] : room.agentFiles).map(file);
     const epochPath = room.setting + ".epoch";
@@ -247,13 +334,12 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
       } catch { managed = true; }
     }
     const ready =
-      !managed && keysStable && loginCurrent && entitled && (!priced || (!!firstCall && Number.isSafeInteger(firstCall.tokenHold) && firstCall.tokenHold! > 0 && firstCall.tokenHold! <= 1000000)) &&
+      !managed && keysStable && loginCurrent && entitled &&
       (epoch === "legacy" || /^[0-9a-f-]{36}$/.test(epoch)) &&
       base.every((f) => f.regular) &&
       (agent === "core"
         ? !!coreCommand
-        : validSlot && agentFiles.length > 0 && agentFiles.every((f) => f.regular) &&
-          (agent !== "codex-plan" || room.codexPlanMinimumCents !== undefined) && (!priced || !!identity));
+        : validSlot && agentFiles.length > 0 && agentFiles.every((f) => f.regular) && (!named || !!identity));
     let refusals: string[] = [];
     if (slot.regular)
       refusals = readdirSync(dirname(room.setting))
@@ -270,7 +356,7 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
           return !/^[a-f0-9]{64}$/.test(denied) || denied === planTag;
         })
         .sort();
-    const generation = JSON.stringify([
+    const heldGeneration = JSON.stringify([
       epoch,
       keysEpoch,
       loginCurrent, entitled, retryAt,
@@ -283,17 +369,19 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
       base,
       agentFiles,
       room.generationFiles?.map(file),
-      ...(agent === "pi" ? [profile, firstCall] : []),
+      ...(agent === "pi" ? [profile] : []),
     ]);
+    const generation = JSON.stringify([heldGeneration, model?.entry ?? null]);
     const refused = refusals.includes(".paid-agent-denied.unidentified") || refusals.includes(".paid-agent-refused." + version) || (typeof tag === "string" && /^[a-f0-9]{64}$/.test(tag) &&
       (refusals.includes(".paid-agent-denied." + tag) || refusals.some(n => n.startsWith(".paid-agent-claim." + tag + "."))));
-    return { agent, ready:ready && !refused && !file(join(dirname(room.setting),".paid-agent-clearing")).regular, coreCommand, generation,
-      ...(agent === "codex-plan" && room.codexPlanMinimumCents !== undefined && {minimumModelCents:room.codexPlanMinimumCents}), ...(identity && {identity}), ...(firstCall && {firstCall}), ...(firstCall?.needsExpiry && typeof validUntil === "number" && {validUntil}) };
+    return { agent, ready:ready && !refused && !file(join(dirname(room.setting),".paid-agent-clearing")).regular, coreCommand, generation, heldGeneration,
+      ...(model && {model}), ...(identity && {identity}), ...(needsExpiry && {needsExpiry}), ...(needsExpiry && typeof validUntil === "number" && {validUntil}) };
   };
 }
 
-export const ACP_ADMISSION = "room-acp-admission-v2";
+/** Tells the room's check that this wallet goes by the chosen model's price and time (`LiveRoom.models`). Also a capability. */
+export const MODEL_ADMISSION = "room-model-admission-v1";
 
 export function admissionArgs(argv: readonly string[], selection?: RoomSelection): string[] {
-  return argv[2] === "self-test" && (selection?.agent === "acp" || selection?.agent === "pi") ? [ACP_ADMISSION] : [];
+  return argv[2] === "self-test" && selection !== undefined && selection.agent !== "core" ? [MODEL_ADMISSION] : [];
 }

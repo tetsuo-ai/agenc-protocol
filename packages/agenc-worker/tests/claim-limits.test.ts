@@ -49,7 +49,8 @@ it("reads prior counts after this invocation reserves a round and before it star
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
 
-it.each([{tokens:8,calls:64},{tokens:500001,calls:2}])("keeps a known cap refusal out of the next reservation (%o)", prior => {
+const { calls: CALLS, tokens: TOKENS } = ledger.CLAIM_LIMITS;
+it.each([{tokens:8,calls:CALLS},{tokens:TOKENS,calls:2}])("keeps a known cap refusal out of the next reservation (%o)", prior => {
   const root = mkdtempSync(join(tmpdir(), "round-cap-"));
   const wallet = "seller" as never, claim = "claim" as never, dir = join(root,"seller-claim");
   try {
@@ -57,11 +58,29 @@ it.each([{tokens:8,calls:64},{tokens:500001,calls:2}])("keeps a known cap refusa
     ledger.pinClaim(dir,"acp:grok:standin",6000);
     ledger.spendClaimRound(root,wallet,claim,0,3600);
     writeFileSync(join(dir,"0.counts"),JSON.stringify(prior));
-    const start = () => ledger.spendClaimRound(root,wallet,claim,1,1200,{tokens:500000,calls:2});
+    const start = () => ledger.spendClaimRound(root,wallet,claim,1,1200,{tokens:2,calls:2});
     expect(start).toThrow();
     expect(existsSync(join(dir,"1"))).toBe(false);
     expect(existsSync(join(dir,"1.usage"))).toBe(false);
-    writeFileSync(join(dir,"0.counts"),JSON.stringify({tokens:500000,calls:62}));
+    // What a long review reads and asks: only its money and its time end it.
+    writeFileSync(join(dir,"0.counts"),JSON.stringify({tokens:40_000_000,calls:900}));
+    expect(start()).toBe(join(dir,"1"));
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
+it("starts no further round after a call whose cost nobody knows", () => {
+  const root = mkdtempSync(join(tmpdir(), "round-cost-"));
+  const wallet = "seller" as never, claim = "claim" as never, dir = join(root,"seller-claim");
+  try {
+    ledger.enrollClaimBudget(root,wallet,claim);
+    ledger.pinClaim(dir,"claude-code",300);
+    ledger.spendClaimRound(root,wallet,claim,0,200);
+    writeFileSync(join(dir,"0.counts"),JSON.stringify({tokens:9,calls:1}));
+    writeFileSync(join(dir,"0.usage"),JSON.stringify({reservedCents:200,costUsd:null}));
+    const start = () => ledger.spendClaimRound(root,wallet,claim,1,100,{tokens:1,calls:1});
+    expect(start).toThrow();
+    expect(existsSync(join(dir,"1"))).toBe(false);
+    writeFileSync(join(dir,"0.usage"),JSON.stringify({reservedCents:200,costUsd:1.2}));
     expect(start()).toBe(join(dir,"1"));
   } finally { rmSync(root,{recursive:true,force:true}); }
 });

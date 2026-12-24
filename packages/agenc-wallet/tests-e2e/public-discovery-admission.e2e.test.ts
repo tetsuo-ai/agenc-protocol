@@ -9,6 +9,7 @@ import { EarnHost } from "../src/earn.js";
 import { createPublicCatalog } from "../src/public-discovery.js";
 import { listingMessageText, verifyListingMessage, type ListingHeartbeat, type ListingQuestion, type SignedListing, type ListingAgreement, type ListingMessage } from "../src/client/listing-exchange.js";
 import { readListing } from "../src/market.js";
+import { SMALL } from "../tests/paid-model.js";
 import { CENT, HAIKU, eventually, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
 
 let world: World;
@@ -174,7 +175,7 @@ it("publishes an expiring seller heartbeat only after a room check and uses the 
     return Response.json({ ok: true });
   } }, earn: { executor: { argv: [process.execPath, "-e", "process.stdout.write('ok')", "{prompt}"],
     envAllowlist: [], mode: "sandboxed", timeoutMs: 3000, jobRoom:true, isolatedJobRoom: true }, pollIntervalMs: 200,
-    liveRoomState: () => ({ agent: selected, generation: selected, ready: true, coreCommand: process.execPath }),
+    liveRoomState: () => ({ agent: selected, generation: selected, ready: true, coreCommand: process.execPath, model: SMALL }),
     defaultExecutorGeneration: () => selected,
     checkExecutionReady: async () => { checks++; if (!ready) throw new Error("Room offline"); } } });
   const { wallet, clock } = world;

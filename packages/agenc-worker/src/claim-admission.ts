@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
-import { enrollClaimBudget } from "./revision-budget.js";
+import { enrollClaimBudget, unpinClaim } from "./revision-budget.js";
 
 import { monotonicMs } from "./boot-clock.js";
 export { monotonicMs };
@@ -96,7 +96,7 @@ export function claimSignatureJournal(
       syncDir(dir);
     },
     clearUnsigned(createdPin = false) {
-      if (createdPin) { unlinkSync(join(dir,"admission")); syncDir(dir); }
+      if (createdPin) unpinClaim(dir);
       unlinkSync(path);
       syncDir(dir);
     },
@@ -112,7 +112,7 @@ export function claimSignatureJournal(
       const attempt = readFileSync(path, "utf8");
       if (attempt !== "" && attempt !== signature) return false;
       if (readdirSync(dir).some(name => /^(?:-1|\d)/.test(name) || name === ".agent-active" || name === ".reserving")) return false;
-      if (existsSync(join(dir, "admission"))) unlinkSync(join(dir, "admission"));
+      unpinClaim(dir);
       unlinkSync(path);
       syncDir(dir);
       return true;

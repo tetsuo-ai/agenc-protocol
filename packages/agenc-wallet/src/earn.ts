@@ -2,7 +2,6 @@ import { workerMint } from "./worker-jobs.js";
 import { taskMint, tokenLedger, USDC } from "./token.js";
 import { SharedScan, scanReaderFor, type HirePickup } from "./earn-scan.js";
 import { allowsWirePriorityFee } from "./priority-fee.js";
-import { CODEX_CAP, CODEX_PRICE, codexMinimum } from "./client/codex-allowance.js";
 import { hasDeliveryFiles } from "./work-inspection.js";
 import { createHash } from "node:crypto";
 import type { BriefTerms } from "@tetsuo-ai/agenc-worker";
@@ -68,8 +67,8 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "@tetsuo-ai/agenc-worker";
-import { admissionRounds, claimBudget, chainDeadline, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "@tetsuo-ai/agenc-worker";
-import { admissionArgs, privateProcessing, checkNamedProgram, commandGeneration, type RoomSelection } from "./room-selection.js";
+import { admissionRounds, claimBudget, chainDeadline, CLAIM_LIMITS, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "@tetsuo-ai/agenc-worker";
+import { admissionArgs, claimPaidModel, firstCallFits, privateProcessing, checkNamedProgram, commandGeneration, type PaidModel, type RoomSelection } from "./room-selection.js";
 import { ATTENDED_LEAST_WORK_SECS } from "./attendance.js";
 import { isNetworkTrouble, type Chain } from "./chain.js";
 import type { EarnState } from "./client/types.js";
@@ -110,6 +109,8 @@ export interface EarnExecutor {
    *   the delivery store. Empty with "{outbox}".
    * - "{pay}": this job's reward in whole US cents, rounded down. A missing
    *   or invalid rate stops the job before claiming or running the command.
+   * - "{jobSeconds}": how long the command may work, by the chosen model's
+   *   time (`LiveRoom.models`) or `timeoutMs`, without the delivery's part.
    */
   argv: string[];
   /**
@@ -120,27 +121,29 @@ export interface EarnExecutor {
   mode: ExecutorMode;
   /** Environment variables the command is allowed to inherit. */
   envAllowlist: string[];
-  /** Wall-clock limit for one job. */
+  /** Wall-clock limit for one job, where the host names no time for its model (`LiveRoom.models`). */
   timeoutMs: number;
   /** Host self-test, run without buyer data before every claim. Exit 0 means ready. */
   readiness?: { argv: string[]; timeoutMs?: number };
 }
 
-// The host bounds the pinned CLI's first envelope, including its system text and Bash tool.
-export const MINIMUM_MESSAGE_BYTES = 18 * 1024;
-function firstTurnFits(cents:number, bytes:number):boolean {
-  return Number.isSafeInteger(cents) && (bytes + MINIMUM_MESSAGE_BYTES + 64) * 40 + 100 <= cents * 200_000;
+/** What a job has beyond its model's own time: starting the room, and the delivery. */
+const DELIVERY_MS = 2 * 60_000;
+/** The seconds the job's program may work: what is left of the job's time, without the delivery's. */
+function workSeconds(timeoutMs: number, deadline?: number): number {
+  const left = Math.min(timeoutMs, deadline === undefined ? Infinity : deadline - monotonicMs());
+  return Math.max(1, Math.floor(Math.max(left - DELIVERY_MS, left / 2) / 1000));
 }
-// Codex checks the same envelope in the host proxy before sending its first request. A ChatGPT plan call is priced
-// from the request's bytes as well, with the plan's answer ceiling in place of the API key's output count.
-const codexFirstTurn = (plan: boolean) => (cents: number, promptBytes: number, calls = 1): boolean =>
-  Number.isSafeInteger(cents) && codexMinimum(plan, promptBytes, calls > 1).units <= cents * CODEX_PRICE.cent;
-/** Agents that bill per call at a published first-call price and keep an identified, expiring login. */
+/** The words the host uses too: the model's price or time cannot be read, and no other model takes its place. */
+export const CHOOSE_MODEL_AGAIN = "Choose the model for paid jobs again.";
+/** Agents whose claims are bound to one saved login, and that promise every later round before the first. */
 const pricedAgent = (agent?: string): boolean => agent === "acp" || agent === "pi";
 type ListingNeeds = {promptBytes?:number; requiredFiles?:readonly string[]; allowTextOnly?:boolean; privateInputs?:boolean; servicePin?:boolean; serviceDigest?:string; modelCapCents?:number; extraRoomFeatures?:boolean};
 /** The room checks that passed in one availability pass, each with the least model money its room named. */
 export type PassedChecks = Map<string, number>;
 export interface JobAdmission {
+  /** The spend ledger of the claim in hand. Its rounds keep the model the job was taken for. */
+  ledger?: string;
   claimCounts?: () => {tokens:number; calls:number};
   source: "own" | "external";
   privateInputs: boolean;
@@ -553,10 +556,11 @@ export class EarnHost {
     return own !== undefined && Object.hasOwn(own, agentId) ? own[agentId]! : this.#defaultExecutor();
   }
 
-  generationFor(agentId: string): string {
+  /** `held`: for a job in hand, which the model chosen for the next one does not change. */
+  generationFor(agentId: string, held = false): string {
     const executor = this.executorFor(agentId);
     const supplied = Object.hasOwn(this.#options.agentExecutors ?? {},agentId)
-      ? "" : this.#options.defaultExecutorGeneration?.() ?? "";
+      ? "" : (held ? this.#options.liveRoomState?.().heldGeneration : undefined) ?? this.#options.defaultExecutorGeneration?.() ?? "";
     return JSON.stringify([supplied,executor && privateProcessing(executor.argv,agentId),executor && commandGeneration(executor.argv,executor.readiness?.argv)]);
   }
 
@@ -568,20 +572,31 @@ export class EarnHost {
     return selected && selected !== "core" ? selected : undefined;
   }
 
-  #publicJobs(adapter:string) {
+  /** What a new job runs on now, or the claim in `ledger`. Undefined: nobody can say. */
+  #paidModel(ledger?: string): PaidModel | undefined {
+    const kept = ledger === undefined ? undefined : claimPaidModel(ledger);
+    return kept === null ? undefined : kept ?? this.#options.liveRoomState?.().model;
+  }
+
+  /** How long this agent's jobs may take, their delivery included. */
+  #jobTimeoutMs(agentId: string, executor: EarnExecutor, ledger?: string): number {
+    const model = Object.hasOwn(this.#options.agentExecutors ?? {},agentId) ? undefined : this.#paidModel(ledger);
+    return model === undefined ? executor.timeoutMs : model.jobMs + DELIVERY_MS;
+  }
+
+  #publicJobs(adapter:string, ledger?:string) {
     const adapters = this.#options.connectedPublicJobs;
     if (adapters && Object.hasOwn(adapters,adapter)) return adapters[adapter];
-    if (adapter === "codex-api") return {sampleFile:"answer.txt", canDeliver:()=>true, firstTurnFits:codexFirstTurn(false)};
-    if (adapter === "codex-plan") return {sampleFile:"answer.txt", canDeliver:()=>true, firstTurnFits:codexFirstTurn(true)};
-    if (adapter === "acp" || adapter === "pi") {
-      const room = this.#options.liveRoomState?.();
-      const price = room?.firstCall;
-      if (room?.agent !== adapter || !room.identity || !price || !Number.isSafeInteger(price.tokenHold) || price.tokenHold! <= 0 || price.tokenHold! > 1000000) return undefined;
-      return {sampleFile:"answer.txt", canDeliver:(name:string)=>!agreedOutputProblem(name),
-        firstTurnFits:(cents:number, bytes:number, calls=1)=>Number.isSafeInteger(cents) && cents >= 0 &&
-          (price.baseTicks + price.inputTicksPerByte * bytes) * calls <= cents * 100_000_000};
-    }
-    return adapter === "claude-code" ? {sampleFile:"answer.txt",canDeliver:()=>true,firstTurnFits} : undefined;
+    const room = this.#options.liveRoomState?.(), price = this.#paidModel(ledger)?.firstCall;
+    if (room?.agent !== adapter || !price || (pricedAgent(adapter) && !room.identity)) return undefined;
+    return {sampleFile:"answer.txt", canDeliver:(name:string)=>!pricedAgent(adapter) || !agreedOutputProblem(name),
+      firstTurnFits:(cents:number, bytes:number, calls=1)=>firstCallFits(price,cents,bytes,calls)};
+  }
+
+  /** False while the chosen model of a connected agent cannot be read: no price, no job. */
+  knowsModel(agentId: string): boolean {
+    const connected = this.connectedAgent(agentId);
+    return connected === undefined || this.#publicJobs(connected) !== undefined;
   }
 
   listingFirstRound(agentId: string, cents?: number): number | undefined {
@@ -601,7 +616,7 @@ export class EarnHost {
     return low;
   }
 
-  supportsService(agentId: string, needs: ListingNeeds): boolean {
+  supportsService(agentId: string, needs: ListingNeeds, ledger?: string): boolean {
     const executor = this.executorFor(agentId);
     if (needs.servicePin && ["job","peer-job"].includes(executor?.argv[2] ?? "") && (!this.#services.fileLinkPrefix || this.#running.get(agentId)?.fileTransport === false)) return false;
     const connected = this.connectedAgent(agentId);
@@ -610,7 +625,7 @@ export class EarnHost {
     if (!connected && !builtIn &&
         (needs.privateInputs || needs.servicePin || needs.extraRoomFeatures || needs.requiredFiles?.length || needs.allowTextOnly === false)) return false;
     if (connected) {
-      const policy = this.#publicJobs(connected);
+      const policy = this.#publicJobs(connected, ledger);
       const calls = needs.requiredFiles?.length || needs.allowTextOnly === false ? 2 : 1;
       const rounds = needs.modelCapCents === undefined ? undefined :
         admissionRounds(needs.modelCapCents, executor?.reserveRevisionBudget === true);
@@ -1500,7 +1515,7 @@ export class EarnHost {
       this.#workerEvent(agent.agentId, event);
     };
 
-    const generation = () => this.generationFor(agent.agentId);
+    const generation = (held?: boolean) => this.generationFor(agent.agentId, held);
     const named = Object.hasOwn(this.#options.agentExecutors ?? {},agent.agentId);
     const executorProgram = () => Object.hasOwn(this.#options.agentExecutors ?? {},agent.agentId)
       ? createHash("sha256").update(JSON.stringify([executor.argv,commandGeneration(executor.argv)])).digest("hex") : undefined;
@@ -1522,17 +1537,18 @@ export class EarnHost {
       if (executor.argv[2] === "job") return "core";
       return "command:" + createHash("sha256").update(JSON.stringify(executor.argv)).digest("hex");
     };
-    const guard = () => {
-      const selected = generation();
+    const guard = (held = false) => {
+      const selected = generation(held);
       return () => {
-        if (this.executorFor(agent.agentId) !== executor || selected !== generation())
+        if (this.executorFor(agent.agentId) !== executor || selected !== generation(held))
           throw new Error("This job room is no longer selected.");
       };
     };
     let goodProbe: string | undefined;
     const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false, passed?: PassedChecks) => {
       const admission = requested && { ...requested, fileTransport: requested.fileTransport && !!fileLinkPrefix };
-      const current = guard();
+      const ledger = admission?.ledger;
+      const current = guard(ledger !== undefined);
       current();
       let hostCheck: void | (() => void);
       let reportedMinimum = 0;
@@ -1549,9 +1565,10 @@ export class EarnHost {
             (admission.servicePin && ["job", "peer-job"].includes(executor.argv[2] ?? ""))))
           throw new ExecutorCapabilityError("This job needs file delivery.");
         const connected = this.connectedAgent(agent.agentId);
-        if ((admission.servicePin && (admission.revision || admission.privateInputs)) || !this.supportsService(agent.agentId,admission) ||
+        if (connected && !this.#publicJobs(connected,ledger)) throw new ExecutorCapabilityError(CHOOSE_MODEL_AGAIN);
+        if ((admission.servicePin && (admission.revision || admission.privateInputs)) || !this.supportsService(agent.agentId,admission,ledger) ||
             (connected && (!admission.verifiedAgreement || admission.extraRoomFeatures || admission.reviewFiles ||
-              !admission.requiredFiles.every(name=>this.#publicJobs(connected)?.canDeliver(name)))) ||
+              !admission.requiredFiles.every(name=>this.#publicJobs(connected,ledger)?.canDeliver(name)))) ||
             (executor.argv[2] === "peer-job" && admission.reviewFiles))
           throw new ExecutorCapabilityError("This job needs tools the selected room cannot use.");
         if (admission.verifiedPin && admission.requiredFiles.length) {
@@ -1567,15 +1584,14 @@ export class EarnHost {
         }
         if (admission.claimCounts && (connected === "codex-api" || connected === "codex-plan")) {
           const used = admission.claimCounts();
-          const needed = codexMinimum(connected === "codex-plan", admission.promptBytes, requiresFile);
-          if (used.calls + needed.calls > CODEX_CAP.calls || used.tokens + needed.tokens > CODEX_CAP.tokens)
+          if (used.calls + calls > CLAIM_LIMITS.calls || used.tokens >= CLAIM_LIMITS.tokens)
             throw new ExecutorBudgetError("The claim has too few model calls or tokens left.");
         }
         if (admission.firstRoundCents !== undefined && admission.firstRoundCents < reportedMinimum * calls)
           throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
         if (connected && admission.firstRoundCents !== undefined) {
           const rounds = [admission.firstRoundCents,...(pricedAgent(connected) ? admission.laterRoundCents ?? [] : [])];
-          const policy = this.#publicJobs(connected)!;
+          const policy = this.#publicJobs(connected,ledger)!;
           if (!rounds.every(cents=>policy.firstTurnFits(cents,admission.promptBytes,calls)))
             throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
         }
@@ -1587,7 +1603,7 @@ export class EarnHost {
       if (this.#options.checkExecutionReady !== undefined) {
         hostCheck = await this.#options.checkExecutionReady({agentId:agent.agentId,...(signal && {signal}),...(admission && {admission})});
       } else if (executor.readiness !== undefined) {
-        const proof = JSON.stringify([generation(),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
+        const proof = JSON.stringify([generation(ledger !== undefined),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
         const tracked = !named && !!(this.#options.defaultExecutorGeneration || this.#options.liveRoomState);
         if (preview && tracked && proof === goodProbe) return check;
         const known = passed?.get(agent.agentId + proof);
@@ -1659,7 +1675,9 @@ export class EarnHost {
     const ctx: WorkerContext = {
       ...this.#chainContext(agent, stateDir),
       chosenRoomCurrent:()=>this.chosenRoomFor(agent.agentId),
-      expiringExecutorLogin: () => pricedAgent(this.connectedAgent(agent.agentId)) && this.#options.liveRoomState?.().firstCall?.needsExpiry === true,
+      expiringExecutorLogin: () => pricedAgent(this.connectedAgent(agent.agentId)) && this.#options.liveRoomState?.().needsExpiry === true,
+      jobTimeoutMs: ledger => this.#jobTimeoutMs(agent.agentId, executor, ledger),
+      claimModel: () => named ? undefined : this.#paidModel()?.entry,
       chosenCorrectionFits: acceptance => {
         if (!pricedAgent(this.connectedAgent(agent.agentId))) return true;
         const outputs = outputAgreementFromSpec({acceptance:[...acceptance]});
@@ -1669,9 +1687,7 @@ export class EarnHost {
         if (!pricedAgent(this.connectedAgent(agent.agentId))) return undefined;
         const outputs = outputAgreementFromSpec({acceptance:[...acceptance]});
         const calls = outputs && outputs.allowTextOnly && !outputs.requiredFiles.length ? 1 : 2;
-        const hold = this.#options.liveRoomState?.().firstCall?.tokenHold;
-        if (!hold) throw new ExecutorCapabilityError("Update the job room before starting an ACP round.");
-        return {calls, tokens: hold + calls - 1};
+        return {calls, tokens: calls};
       },
       localExecutorReady: () => !pricedAgent(this.connectedAgent(agent.agentId)) || this.#options.liveRoomState?.().ready === true,
       ...(executor.byHand && { byHand: true }),
@@ -1695,7 +1711,7 @@ export class EarnHost {
           throw new Error("The previous delivery could not be verified.");
         if (hasDeliveryFiles(Buffer.from(body))) throw new ExecutorCapabilityError("This room can revise only text deliveries without files.");
       },
-      admissionGeneration: () => String(generation() ?? "configured") + "/" + (entry.capabilityRevision ?? 0),
+      admissionGeneration: held => String(generation(held) ?? "configured") + "/" + (entry.capabilityRevision ?? 0),
       ...(agent.admitsListing && { admitsListing: agent.admitsListing }),
       ...(agent.chooseOpenJobs && { chooseOpenJobs: agent.chooseOpenJobs }),
       ...(agent.chooseHires && { chooseHires: agent.chooseHires }),
@@ -1716,7 +1732,8 @@ export class EarnHost {
           const revoke = () => stop.abort(new Error("Taking jobs from other agents is off."));
           const current = AbortSignal.any([stop.signal, signal, this.#shutdown.signal]);
           const unwatch = this.#options.watchChosenRoom?.(revoke);
-          const selected = guard();
+          // The work includes the job itself, which keeps its model. The claim is held to the chosen one by `checkReady`.
+          const selected = guard(true);
           const check = () => {
             if (this.#heldRooms.has(agent.agentId)) { stop.abort(new Error("The owner hands in this delivery.")); return; }
             try { selected(); if (!this.chosenRoomFor(agent.agentId) || (entry.recoveryOnly && !agent.resumeChosen?.())) revoke(); }
@@ -1774,8 +1791,9 @@ export class EarnHost {
         const pay = reservedCents ?? jobPayCents(rewardAfterShares(task), await agent.solUsd?.() ?? null, taskMint(task));
         // D's paired peer gets the verified request, usage reservation and the buyer-approved processing (or null).
         const privateProcessing = paired ? await this.#privateProcessing(agent.agentId, address).catch(() => null) : undefined;
+        const timeoutMs = this.#jobTimeoutMs(agent.agentId, executor, claimRound && path.dirname(claimRound));
         const deadline = executor.argv.includes("{jobDeadline}") ? Math.min(earlierDeadlineMs ?? Infinity,
-          await chainDeadline(options => this.#chain.clusterTime(options),executor.timeoutMs,task.deadline,claimExpires ?? 0n)) : earlierDeadlineMs;
+          await chainDeadline(options => this.#chain.clusterTime(options),timeoutMs,task.deadline,claimExpires ?? 0n)) : earlierDeadlineMs;
         let legacyExpiry: bigint | undefined;
         if (executor.argv.includes("{jobExpires}")) {
           const ends = [task.deadline, claimExpires ?? 0n].filter(time => time > 0n);
@@ -1790,6 +1808,7 @@ export class EarnHost {
         if (receipt && budgetTotalCents) recordServiceBudget(stateDir,address,budgetTotalCents);
         return executor.argv.flatMap(part => {
           if (part === "{jobDeadline}") return ["boot:" + deadline];
+          if (part === "{jobSeconds}") return [String(workSeconds(timeoutMs,deadline))];
           if (part === "{requestSource}") {
             const source = ownRequest ? "own" : "external";
             // The agreed outputs alone also need the scope, so a public post without a reservation still enforces them.
@@ -1816,7 +1835,7 @@ export class EarnHost {
         executorTimeoutMs: executor.timeoutMs,
       },
       log,
-      checkExecutionReady: async ({ task, specHash, listing, signal, creator, listingMetadata, privateInputs, requiredCapabilities,
+      checkExecutionReady: async ({ ledger, task, specHash, listing, signal, creator, listingMetadata, privateInputs, requiredCapabilities,
         acceptance, promptBytes, firstRoundCents, laterRoundCents, loginThroughMs, claimCounts, deadlineMs, reviewFiles, reviewAttachments, revision, extraRoomFeatures, preview, policyOnly }) => {
         if (!listing && entry.awaitingListings) throw new Error("Services are still being reconciled.");
         if (creator && specHash && this.#ownAddresses().includes(creator)) verified.set(task, specHash);
@@ -1829,7 +1848,7 @@ export class EarnHost {
         if (creator && this.connectedAgent(agent.agentId) && firstRoundCents === undefined && !preview)
           throw Object.assign(new Error("The job needs a verified model allowance."),{name:"ExecutorBudgetError"});
         return checkReady(signal, creator ? {
-          ...(claimCounts && {claimCounts}), source:isOwn(creator, task) ? "own" : "external", privateInputs:!!privateInputs,
+          ...(ledger && {ledger}),...(claimCounts && {claimCounts}), source:isOwn(creator, task) ? "own" : "external", privateInputs:!!privateInputs,
           servicePin:!!terms?.servicePin,...(terms?.servicePin && {serviceDigest:terms.servicePin.digest,verifiedPin:terms.servicePin}),reviewFiles:Math.max(reviewFiles ?? 0,reviewAttachments ?? 0),requiredFiles:outputs?.requiredFiles ?? [],
           verifiedAgreement:!!outputs,revision:!!revision,extraRoomFeatures:!!extraRoomFeatures || !!listingTerms?.childHire || listingTerms?.fulfilment?.privateInputs === true || (requiredCapabilities ?? 1n)>1n,
           allowTextOnly:outputs?.allowTextOnly ?? true,fileTransport:!!fileLinkPrefix,promptBytes:promptBytes ?? 0,

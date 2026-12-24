@@ -30,7 +30,7 @@ import { ExchangeJournal, JobExchange, approvedOutputs, approvedPrivateInputs, a
 import type { DeliveryBinding, DeliveryChunkAck, OutputAgreement, PrivateInputPart } from "./client/job-exchange.js";
 import { DEFAULT_OUTPUT_AGREEMENT, OutputAgreementError, checkOutputAgreement, outputAgreementCriterion, outputAgreementFromSpec, requiredDeliveryFiles } from "./client/job-exchange.js";
 import { startProviderHeartbeat, type ServingListing } from "./client/provider-heartbeat.js";
-import { DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
+import { CHOOSE_MODEL_AGAIN, DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
 import { jobTried, ONE_TRY_OVER, missingPullRequest, buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
@@ -10615,7 +10615,7 @@ export class AgencWallet {
     const workSizes = new Map<string, number>();
     const result = await dispatch((worker, agent) => feeQuote.run({ prices, workSizes }, async () => {
       const { ctx, seen } = oneLook(worker);
-      const generation = this.#earn.generationFor(agentId);
+      const generation = this.#earn.generationFor(agentId, action !== "claim");
       // A claim reads the same page the list does (`openWork`), and its eligibility too.
       const existing = action === "claim" ? this.#earn.chosenClaimTask(agentId) : null;
       const page = action !== "claim" ? null : existing
@@ -10742,7 +10742,7 @@ export class AgencWallet {
       const check = () => {
         this.#workLane(agentId, action);
         signal.throwIfAborted();
-        if (rate === undefined || this.#workQuoteExpired(entry) || (action !== "release" && this.#earn.generationFor(agentId) !== entry.generation))
+        if (rate === undefined || this.#workQuoteExpired(entry) || (action !== "release" && this.#earn.generationFor(agentId, action !== "claim") !== entry.generation))
           throw new WalletError("NOT_ALLOWED", "Review a new job quote.");
         // Only the owner decides a work quote: that yes is the person's
         // approval of this exact quote, and it covers the charge above what is
@@ -13162,6 +13162,7 @@ export class AgencWallet {
     const needs = this.#listingNeeds(offer);
     if (needs.privateInputs && !this.#earn.supportsPrivateInputs(agent.id))
       return "This service takes private files. Choose the model approved for private jobs to offer it.";
+    if (!this.#earn.knowsModel(agent.id)) return CHOOSE_MODEL_AGAIN;
     if (this.#earn.connectedAgent(agent.id)) {
       try {
         const work = this.#publishedWork(agent.id,offer);

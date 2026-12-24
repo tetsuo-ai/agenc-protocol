@@ -69,7 +69,7 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
+import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, pinClaim, pinClaimModel, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration, RegistrationNotShown } from "./own-registration.js";
@@ -371,7 +371,12 @@ export type WorkerContext = {
   assertNewClaimsOpen?: () => void;
   beginPaidExecution?: (recovering?: string) => () => void;
   claimDispatched?: (signature: string) => boolean;
-  admissionGeneration?: () => string;
+  /** What admission depends on. `held`: for a job in hand, without what only the next job goes by. */
+  admissionGeneration?: (held?: boolean) => string;
+  /** What a claim made now runs on in all of its rounds, kept in the claim's spend ledger (`model`). */
+  claimModel?: () => string | undefined;
+  /** How long a job may take, its delivery included. `ledger`: of the claim in it. Absent: `config.executorTimeoutMs`. */
+  jobTimeoutMs?: (ledger?: string) => number;
   executorIdentity?: () => string;
   localExecutorReady?: () => boolean;
   expiringExecutorLogin?: () => boolean;
@@ -400,7 +405,7 @@ export type WorkerContext = {
   /** Jobs whose claim or delivery was not there at the last looks, and since when (see `jobIsOver`). */
   goneLooks?: Map<string, number>;
   /** `specHash`: the fingerprint of the job's text, as this worker verified it. */
-  checkExecutionReady?: (input: { claimCounts?: () => {tokens:number;calls:number}; task: Address; specHash?: string; listing?: Address; signal?: AbortSignal; creator?: Address;
+  checkExecutionReady?: (input: { /** The spend ledger of the claim in hand. Absent for a job not taken yet. */ ledger?: string; claimCounts?: () => {tokens:number;calls:number}; task: Address; specHash?: string; listing?: Address; signal?: AbortSignal; creator?: Address;
     privateInputs?: boolean; listingMetadata?: Uint8Array | null; requiredCapabilities?: bigint;
     revision?: boolean; reviewAttachments?: number; extraRoomFeatures?: boolean;
     acceptance?: readonly string[]; promptBytes?: number; firstRoundCents?: number; laterRoundCents?: readonly number[]; loginThroughMs?: number; deadlineMs?: number; reviewFiles?: number; policyOnly?:boolean; preview?:boolean }) => Promise<void | (() => void)>;
@@ -2058,6 +2063,10 @@ function commitSubmission(
   return record;
 }
 
+/** How long a job may take, its delivery included: the one its claim's ledger names, or a new one. */
+export const jobTimeout = (ctx: Pick<WorkerContext, "config" | "jobTimeoutMs">, ledger?: string): number =>
+  ctx.jobTimeoutMs?.(ledger) ?? ctx.config.executorTimeoutMs;
+
 /** Submit an already-persisted result intent without re-running or re-uploading it. */
 async function submitPreparedResult(
   ctx: WorkerContext,
@@ -2089,7 +2098,7 @@ async function submitPreparedResult(
       const terms = await readTask(ctx,task);
       if (!ctx.clusterTime || !live || !terms) throw new Error("The claim clock is unavailable.");
       const end = await chainDeadline(ctx.clusterTime,ctx.config.executorTimeoutMs,terms.deadline,live.expiresAt);
-      const generation = ctx.admissionGeneration?.();
+      const generation = ctx.admissionGeneration?.(true);
       const [account] = await findClaimPda({task,bidder:agent.agentPda});
       if (ctx.modelSpendDir && ctx.executorIdentity?.() === "core") {
         const dir=join(ctx.modelSpendDir,ctx.signer.address+"-"+account);
@@ -2101,7 +2110,7 @@ async function submitPreparedResult(
       assertAuthorized = () => {
         // A completed delivery drains after the seller turns off new claims.
         if (ctx.executorIdentity && ctx.modelSpendDir && !repeated) requireClaimExecutor(join(ctx.modelSpendDir,ctx.signer.address+"-"+account),ctx.executorIdentity(),false,ctx.executorProgram?.());
-        if (monotonicMs() >= end || ctx.admissionGeneration?.() !== generation) throw new Error("The claim admission changed.");
+        if (monotonicMs() >= end || ctx.admissionGeneration?.(true) !== generation) throw new Error("The claim admission changed.");
       };
     }
     assertAuthorized?.();
@@ -2247,7 +2256,7 @@ async function continueExecutedResult(
 }
 
 function revisionAdmission(ctx: WorkerContext, marker: NonNullable<ReturnType<typeof loadState>["openClaim"]>, hash?:string) {
-  return JSON.stringify([hash,marker.revisionSubmissionCount,marker.modelBudget,ctx.admissionGeneration?.(),ctx.executorIdentity?.()]);
+  return JSON.stringify([hash,marker.revisionSubmissionCount,marker.modelBudget,ctx.admissionGeneration?.(true),ctx.executorIdentity?.()]);
 }
 
 /** Execute once, persist stdout immediately, then upload/submit from the WAL. */
@@ -2300,8 +2309,9 @@ async function runAndSaveResult(
     const currentExecutor = ctx.executorIdentity?.();
     const liveClaim = await readClaim(ctx,agent,task);
     if (!liveClaim) throw new Error("The worker could not verify its claim.");
+    const jobMs = jobTimeout(ctx, ctx.modelSpendDir && join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress));
     const cutoff = await chainDeadline(ctx.clusterTime ?? (()=>claimChainTime(ctx.readAccount)),
-      ctx.config.executorTimeoutMs,decodedTask.deadline,liveClaim.expiresAt);
+      jobMs,decodedTask.deadline,liveClaim.expiresAt);
     const expired = new AbortController();
     const running = ctx.signal ? AbortSignal.any([ctx.signal,expired.signal]) : expired.signal;
     const expireIfDue = () => {
@@ -2328,7 +2338,7 @@ async function runAndSaveResult(
           if (capacity) requireRoundCapacity(join(ctx.modelSpendDir!, ctx.signer.address + "-" + claimAddress), capacity);
         }
         const deadlineMs = cutoff;
-        const ready = await ctx.checkExecutionReady?.({task,specHash:bytesToHex(new Uint8Array(verified.jobSpecHash)),creator:decodedTask.creator,privateInputs,claimCounts:()=>claimModelCounts(ledger,justReserved),
+        const ready = await ctx.checkExecutionReady?.({ledger,task,specHash:bytesToHex(new Uint8Array(verified.jobSpecHash)),creator:decodedTask.creator,privateInputs,claimCounts:()=>claimModelCounts(ledger,justReserved),
           requiredCapabilities:decodedTask.requiredCapabilities,acceptance:brief.acceptance,listingMetadata:serviceMetadata ?? null,
           ...(binding.listing && {listing:binding.listing}),reviewFiles:reviewInputs?.length ?? 0,
           revision:!!revisionHash,reviewAttachments,extraRoomFeatures:requiresExtraRoom(decodedTask,payload),
@@ -2362,7 +2372,7 @@ async function runAndSaveResult(
       if (ctx.config.executor[2] === "job" || ctx.config.executor.includes("{jobDeadline}")) {
         const claim = await readClaim(ctx,agent,task);
         if (!claim || !ctx.clusterTime) throw new Error("The claim clock is unavailable.");
-        until = await chainDeadline(ctx.clusterTime,ctx.config.executorTimeoutMs,decodedTask.deadline,claim.expiresAt);
+        until = await chainDeadline(ctx.clusterTime,jobMs,decodedTask.deadline,claim.expiresAt);
       }
       if (privateInputs && ctx.modelSpendDir && currentExecutor === "core") {
         // Every supported legacy private room used Core. Restore only its saved run.
@@ -2854,7 +2864,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     if (ctx.expiringExecutorLogin?.() && !ctx.clusterTime) throw new ExecutorCapabilityError("The login needs a verified chain clock.");
     if (ctx.clusterTime || ctx.config.executor.includes("{jobDeadline}")) {
       if (!ctx.clusterTime) throw new Error("The chain clock is unavailable.");
-      let timeout = ctx.config.executorTimeoutMs;
+      let timeout = jobTimeout(ctx);
       if (decodedTask.deadline === 0n) {
         const [pda] = await findProtocolConfigPda();
         const data = await ctx.readAccount(pda);
@@ -2870,8 +2880,9 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         if (reserveRevisions && !decodedTask.constraintHash.every(byte => byte === 0))
           throw new ExecutorCapabilityError("This login cannot cover the buyer's revision window.");
         if (decodedTask.deadline <= 0n) throw new ExecutorCapabilityError("This login needs a fixed job deadline.");
-        const end = Number(decodedTask.deadline);
-        loginThroughMs = Math.max(end * 1000, Date.now() + (end - chainNow) * 1000);
+        // As long as the job may take, and never past its deadline, by whichever clock is later.
+        const end = Number(decodedTask.deadline), now = Date.now();
+        loginThroughMs = now + Math.min(timeout, Math.max(end * 1000 - now, (end - chainNow) * 1000));
         if (!Number.isSafeInteger(loginThroughMs)) throw new ExecutorCapabilityError("The job has no verified login window.");
       }
       if (decodedTask.deadline > 0n) expires=start+1000*(Number(decodedTask.deadline)-chainNow)-999;
@@ -3106,7 +3117,12 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       journal.reserve();
       reservedSignature = true;
       try {
-        if (executor && ctx.modelSpendDir) createdPin = pinClaim(join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress),executor,budget,program);
+        if (executor && ctx.modelSpendDir) {
+          const ledger = join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress);
+          createdPin = pinClaim(ledger,executor,budget,program);
+          // The check below holds it to the model that was admitted.
+          pinClaimModel(ledger,ctx.claimModel?.());
+        }
         assertAdmission();
       } catch (error) { journal.clearUnsigned(createdPin); reservedSignature=false; throw error; }
     }
@@ -3134,7 +3150,8 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     };
     saveState(ctx.stateDir, claimedState);
     if (executor && ctx.modelSpendDir && !reservedSignature) {
-      pinClaim(join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress),executor,budget,program);
+      const ledger = join(ctx.modelSpendDir,ctx.signer.address + "-" + claimAddress);
+      if (pinClaim(ledger,executor,budget,program)) pinClaimModel(ledger,ctx.claimModel?.());
     }
     if (reservedSignature || ctx.modelSpendDir) journal.confirmed(signature);
     ctx.log({ event: "task.claimed", task, signature, parentTask, ...labels });
@@ -3948,7 +3965,7 @@ export async function resumeOpenClaim(
         requireClaimExecutor(ledger,ctx.executorIdentity(),needsPrivateRoom(payload),ctx.executorProgram?.());
       }
       await ctx.checkTextRevision?.({previous:{proofHashHex:hashHex(submission!.account.proofHash),resultData:new Uint8Array(submission!.account.resultData)}});
-      await ctx.checkExecutionReady?.({task,specHash:bytesToHex(new Uint8Array(verified.jobSpecHash)),creator:decodedTask.creator,revision:true,preview:true,policyOnly:true,
+      await ctx.checkExecutionReady?.({...(ledger && {ledger}),task,specHash:bytesToHex(new Uint8Array(verified.jobSpecHash)),creator:decodedTask.creator,revision:true,preview:true,policyOnly:true,
         ...(ledger && {claimCounts:()=>claimModelCounts(ledger!)}),
         ...(marker.listing && {listing:marker.listing as Address}),listingMetadata,requiredCapabilities:decodedTask.requiredCapabilities,
         privateInputs:needsPrivateRoom(payload),acceptance:parseJobBrief(payload).acceptance,
@@ -4024,7 +4041,8 @@ async function budgetTakenOverClaim(ctx: WorkerContext, agent: WorkerAgent, task
   const total = unspent.budget ?? await ctx.modelBudgetForTask(decodedTask, task, listingMetadata);
   if (!Number.isSafeInteger(total) || total <= 0) throw Object.assign(new Error("This job has no valid model budget."), { name: "ExecutorBudgetError" });
   const executor = ctx.executorIdentity?.();
-  if (executor && unspent.budget === undefined) pinClaim(ledger, executor, total, ctx.executorProgram?.());
+  if (executor && unspent.budget === undefined && pinClaim(ledger, executor, total, ctx.executorProgram?.()))
+    pinClaimModel(ledger, ctx.claimModel?.());
   const correct = !!(marker.chosen && ctx.reviewRoom && ctx.chosenCorrectionFits?.(acceptance) !== false);
   const budget = claimBudget(total, ctx.reserveRevisionBudget === true && decodedTask.taskType === TaskType.Exclusive, correct);
   const round = marker.revisionSubmissionCount ?? 0;

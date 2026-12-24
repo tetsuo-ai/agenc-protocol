@@ -11,6 +11,7 @@ import type { AgentView } from "../src/client/types.js";
 import { WalletError } from "../src/errors.js";
 import { FEE_HEADROOM_LAMPORTS, readListing } from "../src/market.js";
 import { checkingOffer } from "../src/simulation-previews.js";
+import { WHOLE } from "../tests/paid-model.js";
 import { CENT, eventually, startWorld, type World } from "./harness.js";
 
 const EARN = {
@@ -658,7 +659,7 @@ it("refuses to advertise a twenty cent service through the plan", async () => {
   let relays = 0;
   world = await startWorld({
     earn:{...EARN, liveRoomState:() => plan
-      ? {agent:"codex-plan",generation:"plan",ready:true,coreCommand:null,minimumModelCents:78}
+      ? {agent:"codex-plan",generation:"plan",ready:true,coreCommand:null,model:WHOLE}
       : {agent:"core",generation:"core",ready:true,coreCommand:null}},
     config:{listingRelay:async () => { relays++; return Response.json({ok:true}); }},
   });

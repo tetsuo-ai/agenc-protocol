@@ -1,4 +1,4 @@
-import { mkdirSync, openSync, closeSync, fsyncSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, fsyncSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
 import { acquireStateLock, type ModelBudget } from "./state.js";
@@ -39,6 +39,9 @@ export function admissionRounds(total: number, reserveRevisions: boolean, reserv
   return {firstRoundCents:budget.remainingCents, laterRoundCents};
 }
 
+/** A claim's money or its time ends its rounds long before these. They only stop a loop. */
+export const CLAIM_LIMITS = { calls: 10_000, tokens: 100_000_000_000 } as const;
+
 // The wallet keeps this directory outside its restorable worker ledger. A fresh
 // claim enrolls once. Recovery can consume a round only for an enrolled claim.
 function syncDirectory(dir: string): void {
@@ -67,6 +70,21 @@ export function pinClaim(dir: string, executor: string, budget?: number, program
       throw new Error("This claim already has different terms.", {cause:error});
     return false;
   }
+}
+
+/**
+ * What every round of this claim runs on, in the host's own words (`WorkerContext.claimModel`). Written with the pin,
+ * before the claim is signed, so nothing ran on it yet and an earlier attempt that never got a claim is replaced.
+ */
+export function pinClaimModel(dir: string, model: string | undefined): void {
+  if (model === undefined) return;
+  writeFileSync(join(dir, "model"), model, { mode: 0o600, flush: true });
+  syncDirectory(dir);
+}
+
+export function unpinClaim(dir: string): void {
+  for (const name of ["admission", "model"]) rmSync(join(dir, name), { force: true });
+  syncDirectory(dir);
 }
 
 export function isReleasedClaimRound(dir:string):boolean {
@@ -136,8 +154,8 @@ export function resumableClaimRound(dir: string, round: number): number | null {
       usage.modelDispatchesAccounted === true && usage.reservedCents === cents &&
       typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 &&
       Math.round(usage.costUsd * 1_000_000_000) < cents * 10_000_000 &&
-      Number.isSafeInteger(counts.tokens) && counts.tokens >= 0 && counts.tokens < 1_000_000 &&
-      Number.isSafeInteger(counts.calls) && counts.calls >= 0 && counts.calls < 64;
+      Number.isSafeInteger(counts.tokens) && counts.tokens >= 0 && counts.tokens < CLAIM_LIMITS.tokens &&
+      Number.isSafeInteger(counts.calls) && counts.calls >= 0 && counts.calls < CLAIM_LIMITS.calls;
     return known ? cents : null;
   } catch { return null; }
 }
@@ -153,8 +171,10 @@ export function requireRoundCapacity(dir: string, needed: RoundCapacity) {
     if (![used.calls, used.tokens].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("Unknown model usage.");
     calls += used.calls;
     tokens += used.tokens;
+    // A call whose outcome nobody knows leaves the round's cost open (null): no other round starts on this claim.
+    if (existsSync(join(dir, name + ".usage")) && JSON.parse(readFileSync(join(dir, name + ".usage"), "utf8")).costUsd === null) tokens = Infinity;
   }
-  if (calls > 64 || tokens > 1000000) throw Object.assign(new Error("The claim has insufficient calls or tokens for this round."), {name:"ExecutorBudgetError"});
+  if (calls > CLAIM_LIMITS.calls || tokens > CLAIM_LIMITS.tokens) throw Object.assign(new Error("The claim has insufficient calls or tokens for this round."), {name:"ExecutorBudgetError"});
 }
 
 export function spendClaimRound(root: string, wallet: Address, claim: Address, round: number, cents?: number, needed?: RoundCapacity): string {

@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { AGENT_METHODS, WALLET_CAPABILITIES } from "../src/client/index.js";
 
 it("exports exactly the documented wallet capabilities", () => {
-  expect(WALLET_CAPABILITIES).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "worker-waiver-v1", "room-acp-admission-v2", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview"]);
+  expect(WALLET_CAPABILITIES).toEqual(["earn-finishing", "job-terms", "job-spend-quotes", "contests", "service-discovery-v1", "chosen-work", "delivery-review-v4", "worker-waiver-v1", "room-model-admission-v1", "room-ready", "own-delivery", "own-delivery-v2", "file-review", "delivery-display", "scoped-work", "local-overview"]);
 });
 
 

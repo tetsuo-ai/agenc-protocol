@@ -7,6 +7,7 @@ import type { AgentView } from "../src/client/types.js";
 import type { EarnOptions } from "../src/earn.js";
 import type { AgencWallet } from "../src/wallet.js";
 import { eventually, privateRoomDouble, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
+import { SMALL } from "../tests/paid-model.js";
 
 // B2 (0.1.19): every wanted service that was not on offer said "Off offer while
 // taking jobs is switched off." Each one now names its cause and what to do.
@@ -78,7 +79,7 @@ it("says to choose the approved model when the service takes private files and n
 it("says to review the price when the selected connected agent cannot serve it", async () => {
   let selected: "core" | "claude-code" = "core";
   const { wallet, agentId } = await live({ executor: room(),
-    liveRoomState: () => ({ agent: selected, ready: true, coreCommand: null, generation: selected }) });
+    liveRoomState: () => ({ agent: selected, ready: true, coreCommand: null, generation: selected, model: SMALL }) });
   selected = "claude-code";
   expect(await reaches(wallet, agentId, "paused")).toMatchObject({
     statusText: "Review the service price for the selected agent." });
