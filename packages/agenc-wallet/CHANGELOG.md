@@ -21,7 +21,8 @@ and this package follows [Semantic Versioning](https://semver.org/).
   part of the admission, and is kept with the claim, so every round of a job keeps the model it was taken for. Without
   an entry that can be read no job is taken. `{jobSeconds}` in the executor's command is the time of that model.
 - Capability `room-model-admission-v1` replaces `room-acp-admission-v2`, and the room's check gets the same word for
-  every connected agent.
+  every connected agent. Before a round of a claim in hand it also gets `claim:<the claim's folder in the spend record>`,
+  so that the host checks the model that this claim was taken for.
 - A job program that exits 66 could not get something that the order names (`ORDER_INPUT_EXIT` in agenc-worker). The
   claim is given back as after 78, the job's reason says so, and it does not count towards the pause after several failed
   jobs in a row.

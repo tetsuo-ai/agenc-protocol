@@ -1,6 +1,6 @@
 // The model a seller chose decides what a job has to pay and how long it may take, for every agent, as the host wrote it
 // down (tests/fixtures/paid-agent-models.json is a file the desktop app wrote).
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,13 +59,13 @@ const text = [outputAgreementCriterion({ requiredFiles: [], allowTextOnly: true 
 const files = [outputAgreementCriterion({ requiredFiles: ["answer.txt"], allowTextOnly: false })];
 const facts = { task: "job" as never, creator: "buyer" as never, acceptance: text, promptBytes: 0 };
 /** The worker's view of a seller whose jobs run in the chosen room. */
-async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000, checkExecutionReady = async () => {}) {
+async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000, checkExecutionReady: (() => Promise<void>) | null = async () => {}) {
   const select = room();
   const earn = new EarnHost({ dataDir: file("data"), chain: { clusterTime: async () => chainNow, clientFor: () => ({}), network: "sandbox" } as unknown as Chain,
     services: { resultUploader: () => ({ url: "agenc://local", fetch: vi.fn() }), fileLinkPrefix: "agenc://file/" } as unknown as MarketServices, log: vi.fn(), notify: vi.fn(),
     options: { ...earnOptions({ unlockSecret: "", ownerToken: "", earn: { liveRoom: live(), executor: {
       argv: [process.execPath, file("base"), "job", "room:{agent}", "{prompt}"], mode: "sandboxed", timeoutMs: 15 * MIN, isolatedJobRoom: true, jobRoom: true, reserveRevisionBudget: true, ...executor } } }),
-      roomWork: () => ({}) as never, checkExecutionReady, chosenRoomEnabled: () => true } });
+      roomWork: () => ({}) as never, ...(checkExecutionReady && { checkExecutionReady }), chosenRoomEnabled: () => true } });
   hosts.push(earn);
   void earn.start({ agentId: "seller", signer: { address: "fixture" } as unknown as KeyPairSigner, minRewardLamports: 0n, solUsd: async () => 100 });
   await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
@@ -296,6 +296,21 @@ describe("a job in hand", () => {
     // A login that its provider refused is no good for this one either.
     expect(await work(() => writeFileSync(file(".paid-agent-refused." + "a".repeat(64)), ""))).toBe("stopped");
     expect(guard).toThrow();
+  });
+
+  it.each(["grok", "codex-api"])("names its claim to the room's check, which goes by the claim's own model, for %s", async agent => {
+    choose(agent);
+    const check = file("check.mjs"), said = file("said"), words = () => { const argv = JSON.parse(readFileSync(said, "utf8")) as string[]; rmSync(said); return argv; };
+    writeFileSync(check, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(said)}, JSON.stringify(process.argv.slice(2)));`);
+    const { ctx } = await seller({ readiness: { argv: [process.execPath, check, "self-test", "/assets", "/rooms"] } }, 1_000, null);
+    const ledger = claim(ctx.claimModel!()), firstRoundCents = cents(host.agents[agent]!);
+    await ctx.checkExecutionReady!({ ...facts, firstRoundCents });
+    expect(words()).toEqual(["self-test", "/assets", "/rooms", MODEL_ADMISSION, "admit", "external", "public"]);
+    await ctx.checkExecutionReady!({ ...facts, ledger, firstRoundCents });
+    expect(words()).toEqual(["self-test", "/assets", "/rooms", MODEL_ADMISSION, "claim:" + ledger, "admit", "external", "public"]);
+    // Before a round of a picked job the worker asks twice. Only the second time it knows the claim, and that check counts.
+    await ctx.checkChosenRoom!();
+    expect(existsSync(said)).toBe(false);
   });
 
   it("goes by today's model when it is from before claims named one, and not at all when nobody can read its own", async () => {

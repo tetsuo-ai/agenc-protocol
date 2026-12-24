@@ -1629,7 +1629,7 @@ export class EarnHost {
           return check;
         }
         const report = await runExecutor({
-          argv: [...executor.readiness.argv.map(fill), ...admissionArgs(executor.readiness.argv,named ? undefined : this.#options.liveRoomState?.()), ...(admission && executor.readiness.argv[2] === "self-test" ?
+          argv: [...executor.readiness.argv.map(fill), ...admissionArgs(executor.readiness.argv,named ? undefined : this.#options.liveRoomState?.(),ledger), ...(admission && executor.readiness.argv[2] === "self-test" ?
             [...(admission.deadlineMs === undefined ? [] : ["boot:" + admission.deadlineMs]),
               "admit",admission.source,admission.privateInputs ? "private" : admission.servicePin ? "service" : "public"] :
             executor.readiness.argv[2] === "peer-ready" && admission?.serviceDigest ? [admission.serviceDigest] : [])],
@@ -1763,11 +1763,12 @@ export class EarnHost {
             return await work(current);
           } finally { clearInterval(timer); unwatch?.(); }
         },
-        // Before each round of a picked job, which is in hand by then.
+        // Before each round of a picked job, which is in hand by then. The room itself is checked next, for that claim
+        // (`checkExecutionReady`).
         checkChosenRoom: async (scope?: AbortSignal) => {
           if (!this.chosenRoomFor(agent.agentId, true)) throw new Error("Taking jobs from other agents is off.");
           signal.throwIfAborted();
-          await checkReady(scope ?? signal, undefined, false, false, undefined, true);
+          await checkReady(scope ?? signal, undefined, false, true, undefined, true);
           if (!this.chosenRoomFor(agent.agentId, true)) throw new Error("Taking jobs from other agents is off.");
           signal.throwIfAborted();
         },

@@ -401,6 +401,8 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
 /** Tells the room's check that this wallet goes by the chosen model's price and time (`LiveRoom.models`). Also a capability. */
 export const MODEL_ADMISSION = "room-model-admission-v1";
 
-export function admissionArgs(argv: readonly string[], selection?: RoomSelection): string[] {
-  return argv[2] === "self-test" && selection !== undefined && selection.agent !== "core" ? [MODEL_ADMISSION] : [];
+/** `ledger`: of the claim in hand that the check is for. The model it was taken for counts, not the one chosen since. */
+export function admissionArgs(argv: readonly string[], selection?: RoomSelection, ledger?: string): string[] {
+  if (argv[2] !== "self-test" || selection === undefined) return [];
+  return [...(selection.agent !== "core" ? [MODEL_ADMISSION] : []), ...(ledger !== undefined ? ["claim:" + ledger] : [])];
 }
