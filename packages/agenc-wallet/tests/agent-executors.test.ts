@@ -378,6 +378,8 @@ it("takes a model minimum only from the host room readiness report", async () =>
     const paid = {task:"test" as never,creator:"buyer" as never,promptBytes:36};
     await expect(ctx.checkExecutionReady!({...paid, firstRoundCents:77})).rejects.toThrow("allowance");
     await expect(ctx.checkExecutionReady!({...paid, firstRoundCents:78})).resolves.toBeTypeOf("function");
+    // The amount is for taking a job. A round for changes to one in hand has a part of the pay and is made with that.
+    await expect(ctx.checkExecutionReady!({...paid, ledger:path.join(folder,"claim"), firstRoundCents:15})).resolves.toBeTypeOf("function");
   } finally { await earn.stopAll(); }
 });
 

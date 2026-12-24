@@ -133,7 +133,7 @@ it("closes a connection that sends no object, before and after its token, and se
 
 it.each(["own","external"])("keeps a parked 0.1.16 %s answer and resumes only with a measured Core grant",async source=>{
   const {rmSync,existsSync}=await import("node:fs");
-  const {monotonicMs}=await import("@tetsuo-ai/agenc-worker");
+  const {CLAIM_LIMITS,monotonicMs}=await import("@tetsuo-ai/agenc-worker");
   const dir=privateDir(), id="a".repeat(64);
   try {
     const resume=path.join(dir,"room-resume",task);
@@ -163,7 +163,12 @@ it.each(["own","external"])("keeps a parked 0.1.16 %s answer and resumes only wi
     writeFileSync(path.join(claimDir,"admission"),JSON.stringify({executor:"core",budget:2}));
     writeFileSync(round,"2");
     writeFileSync(round+".usage",JSON.stringify({reservedCents:2,costUsd:0.004}));
-    writeFileSync(round+".counts",JSON.stringify({tokens:400,calls:1}));
+    for (const spent of [{tokens:CLAIM_LIMITS.tokens,calls:1},{tokens:400,calls:CLAIM_LIMITS.calls}]) {
+      writeFileSync(round+".counts",JSON.stringify(spent));
+      expect(await turn.resume(start+30_000,undefined,round)).toEqual({state:"parked"});
+    }
+    // A long run is measured by the claim's own limits, as every other round.
+    writeFileSync(round+".counts",JSON.stringify({tokens:40_000_000,calls:200}));
     await turn.resume(start+30_000,undefined,round);
     expect(run[10]).toMatch(/^boot:/);
     expect(Number(run[10]!.slice(5))-start).toBeLessThan(20_000);

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Address } from "@solana/kit";
-import { chainDeadline, monotonicMs, ExecutorError, runExecutor, type WorkerContext } from "@tetsuo-ai/agenc-worker";
+import { chainDeadline, CLAIM_LIMITS, monotonicMs, ExecutorError, runExecutor, type WorkerContext } from "@tetsuo-ai/agenc-worker";
 
 type RoomWork = NonNullable<WorkerContext["roomWork"]>;
 type VerifiedRoomWork = Parameters<RoomWork["admit"]>[0];
@@ -154,8 +154,8 @@ function canResumeModel(round: string, pay: number): boolean {
     return claim.executor === "core" && Number.isSafeInteger(claim.budget) && claim.budget >= pay &&
       Number.isSafeInteger(pay) && pay > 0 && readFileSync(round, "utf8") === String(pay) &&
       usage.reservedCents === pay && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 && Math.round(usage.costUsd * 1_000_000_000) < pay * 10_000_000 &&
-      Number.isSafeInteger(counts.tokens) && counts.tokens >= 0 && counts.tokens < 1_000_000 &&
-      Number.isSafeInteger(counts.calls) && counts.calls >= 0 && counts.calls < 64;
+      Number.isSafeInteger(counts.tokens) && counts.tokens >= 0 && counts.tokens < CLAIM_LIMITS.tokens &&
+      Number.isSafeInteger(counts.calls) && counts.calls >= 0 && counts.calls < CLAIM_LIMITS.calls;
   } catch { return false; }
 }
 

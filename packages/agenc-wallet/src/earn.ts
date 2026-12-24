@@ -1587,7 +1587,8 @@ export class EarnHost {
           if (used.calls + calls > CLAIM_LIMITS.calls || used.tokens >= CLAIM_LIMITS.tokens)
             throw new ExecutorBudgetError("The claim has too few model calls or tokens left.");
         }
-        if (admission.firstRoundCents !== undefined && admission.firstRoundCents < reportedMinimum * calls)
+        // The room names the least amount for taking a job. One in hand goes on with what is set aside for its round.
+        if (ledger === undefined && admission.firstRoundCents !== undefined && admission.firstRoundCents < reportedMinimum * calls)
           throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
         if (connected && admission.firstRoundCents !== undefined) {
           const rounds = [admission.firstRoundCents,...(pricedAgent(connected) ? admission.laterRoundCents ?? [] : [])];
