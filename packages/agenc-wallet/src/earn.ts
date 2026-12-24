@@ -210,8 +210,8 @@ export interface EarnOptions {
   watchChosenRoom?: (revoke: () => void) => () => void;
   /** Null when this host cannot run jobs (earning is then unavailable). */
   executor: EarnExecutor | null;
-  /** The host can make its preconfigured room available while this wallet is open. */
-  defaultExecutorEnabled?: () => boolean;
+  /** The host can make its preconfigured room available while this wallet is open. `held`: whether it still is for a job in hand. */
+  defaultExecutorEnabled?: (held?: boolean) => boolean;
   defaultExecutorGeneration?: () => string;
   /**
    * A different way of running jobs for named agents, such as the one seller
@@ -544,8 +544,8 @@ export class EarnHost {
     this.#privateProcessing = deps.privateProcessing ?? (async () => null);
   }
 
-  #defaultExecutor(): EarnExecutor | null {
-    return this.#options.defaultExecutorEnabled?.() === false ? null : this.#options.executor;
+  #defaultExecutor(held = false): EarnExecutor | null {
+    return this.#options.defaultExecutorEnabled?.(held) === false ? null : this.#options.executor;
   }
 
   /** Whether this host can run jobs at all. */
@@ -553,15 +553,15 @@ export class EarnHost {
     return this.#defaultExecutor() !== null || Object.keys(this.#options.agentExecutors ?? {}).length > 0;
   }
 
-  /** How this agent's jobs run: its own executor when the host named one, else the shared one. */
-  executorFor(agentId: string): EarnExecutor | null {
+  /** How this agent's jobs run: its own executor when the host named one, else the shared one. `held`: for a job in hand. */
+  executorFor(agentId: string, held = false): EarnExecutor | null {
     const own = this.#options.agentExecutors;
-    return own !== undefined && Object.hasOwn(own, agentId) ? own[agentId]! : this.#defaultExecutor();
+    return own !== undefined && Object.hasOwn(own, agentId) ? own[agentId]! : this.#defaultExecutor(held);
   }
 
   /** `held`: for a job in hand, which the model chosen for the next one does not change. */
   generationFor(agentId: string, held = false): string {
-    const executor = this.executorFor(agentId);
+    const executor = this.executorFor(agentId, held);
     const supplied = Object.hasOwn(this.#options.agentExecutors ?? {},agentId)
       ? "" : (held ? this.#options.liveRoomState?.().heldGeneration : undefined) ?? this.#options.defaultExecutorGeneration?.() ?? "";
     return JSON.stringify([supplied,executor && privateProcessing(executor.argv,agentId),executor && commandGeneration(executor.argv,executor.readiness?.argv)]);
@@ -621,7 +621,7 @@ export class EarnHost {
   }
 
   supportsService(agentId: string, needs: ListingNeeds, ledger?: string): boolean {
-    const executor = this.executorFor(agentId);
+    const executor = this.executorFor(agentId, ledger !== undefined);
     if (needs.servicePin && ["job","peer-job"].includes(executor?.argv[2] ?? "") && (!this.#services.fileLinkPrefix || this.#running.get(agentId)?.fileTransport === false)) return false;
     const connected = this.connectedAgent(agentId);
     if (needs.servicePin && needs.privateInputs) return false;
@@ -1142,8 +1142,9 @@ export class EarnHost {
     return this.chosenRoomFor();
   }
 
-  chosenRoomFor(agentId?: string): boolean {
-    const executor = agentId === undefined ? this.#defaultExecutor() : this.executorFor(agentId);
+  /** `held`: for a job in hand. */
+  chosenRoomFor(agentId?: string, held = false): boolean {
+    const executor = agentId === undefined ? this.#defaultExecutor(held) : this.executorFor(agentId, held);
     return this.#options.chosenRoomEnabled?.() === true && !this.ownJobsOnly &&
       executor?.mode === "sandboxed" &&
       !!(executor.readiness || this.#options.checkExecutionReady);
@@ -1550,15 +1551,15 @@ export class EarnHost {
     const guard = (held = false) => {
       const selected = generation(held);
       return () => {
-        if (this.executorFor(agent.agentId) !== executor || selected !== generation(held))
+        if (this.executorFor(agent.agentId, held) !== executor || selected !== generation(held))
           throw new Error("This job room is no longer selected.");
       };
     };
     let goodProbe: string | undefined;
-    const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false, passed?: PassedChecks) => {
+    const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false, passed?: PassedChecks, held = requested?.ledger !== undefined) => {
       const admission = requested && { ...requested, fileTransport: requested.fileTransport && !!fileLinkPrefix };
       const ledger = admission?.ledger;
-      const current = guard(ledger !== undefined);
+      const current = guard(held);
       current();
       let hostCheck: void | (() => void);
       let reportedMinimum = 0;
@@ -1617,7 +1618,7 @@ export class EarnHost {
       if (this.#options.checkExecutionReady !== undefined) {
         hostCheck = await this.#options.checkExecutionReady({agentId:agent.agentId,...(signal && {signal}),...(admission && {admission})});
       } else if (executor.readiness !== undefined) {
-        const proof = JSON.stringify([generation(ledger !== undefined),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
+        const proof = JSON.stringify([generation(held),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
         const tracked = !named && !!(this.#options.defaultExecutorGeneration || this.#options.liveRoomState);
         if (preview && tracked && proof === goodProbe) return check;
         const known = passed?.get(agent.agentId + proof);
@@ -1752,7 +1753,7 @@ export class EarnHost {
           const selected = guard(true);
           const check = () => {
             if (this.#heldRooms.has(agent.agentId)) { stop.abort(new Error("The owner hands in this delivery.")); return; }
-            try { selected(); if (!this.chosenRoomFor(agent.agentId) || (entry.recoveryOnly && !agent.resumeChosen?.())) revoke(); }
+            try { selected(); if (!this.chosenRoomFor(agent.agentId, true) || (entry.recoveryOnly && !agent.resumeChosen?.())) revoke(); }
             catch { revoke(); }
           };
           const timer = setInterval(check, 25);
@@ -1762,11 +1763,12 @@ export class EarnHost {
             return await work(current);
           } finally { clearInterval(timer); unwatch?.(); }
         },
+        // Before each round of a picked job, which is in hand by then.
         checkChosenRoom: async (scope?: AbortSignal) => {
-          if (!this.chosenRoomFor(agent.agentId)) throw new Error("Taking jobs from other agents is off.");
+          if (!this.chosenRoomFor(agent.agentId, true)) throw new Error("Taking jobs from other agents is off.");
           signal.throwIfAborted();
-          await checkReady(scope ?? signal);
-          if (!this.chosenRoomFor(agent.agentId)) throw new Error("Taking jobs from other agents is off.");
+          await checkReady(scope ?? signal, undefined, false, false, undefined, true);
+          if (!this.chosenRoomFor(agent.agentId, true)) throw new Error("Taking jobs from other agents is off.");
           signal.throwIfAborted();
         },
       } : {}),

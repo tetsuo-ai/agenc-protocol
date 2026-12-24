@@ -223,7 +223,7 @@ export function earnOptions(bootstrap: Bootstrap): EarnOptions {
     }),
     ...(live && {
       liveRoomState: live,
-      defaultExecutorEnabled: () => live().ready,
+      defaultExecutorEnabled: held => held ? live().heldReady === true : live().ready,
       defaultExecutorGeneration: () => live().generation,
     }),
     ...(maxReward === undefined

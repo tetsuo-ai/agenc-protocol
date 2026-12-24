@@ -10,6 +10,7 @@ import { admissionRounds, monotonicMs, type WorkerContext } from "@tetsuo-ai/age
 import type { Chain } from "../src/chain.js";
 import { outputAgreementCriterion } from "../src/client/job-exchange.js";
 import { CHOOSE_MODEL_AGAIN, EarnHost, type EarnExecutor } from "../src/earn.js";
+import { earnOptions } from "../src/earn-bootstrap.js";
 import { admissionArgs, claimPaidModel, firstCallFits, liveRoomSelection, MODEL_ADMISSION } from "../src/room-selection.js";
 import type { MarketServices } from "../src/services.js";
 
@@ -44,9 +45,10 @@ afterEach(async () => {
 
 const choose = (agent: string | null) => agent === null ? rmSync(file("choice"), { force: true })
   : writeFileSync(file("choice"), JSON.stringify({ agent, version: "a".repeat(64), ...(agent === "antigravity-business" && { validUntil: Date.now() + 60 * MIN }) }));
-const room = () => liveRoomSelection({ setting: file("choice"), keyStore: file("keys"), coreCandidates: [], baseFiles: [file("base")], agentFiles: [file("image")], models: file("models"),
+const live = () => ({ setting: file("choice"), keyStore: file("keys"), coreCandidates: [], baseFiles: [file("base")], agentFiles: [file("image")], models: file("models"),
   codexFiles: [file("image")], acpFiles: [file("image")], piFiles: [file("image")], piAgents: PI,
   acpAgents: Object.fromEntries(agents.filter(id => kind(id) === "acp").map(id => [id, { needsExpiry: id === "antigravity-business" }])) });
+const room = () => liveRoomSelection(live());
 /** Another choice for one agent, written whole in place of the file, as the host does. */
 const change = (agent: string, entry: unknown) => {
   writeFileSync(file("next"), JSON.stringify({ ...host, agents: { ...JSON.parse(readFileSync(file("models"), "utf8")).agents, [agent]: entry } }));
@@ -61,8 +63,9 @@ async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000, ch
   const select = room();
   const earn = new EarnHost({ dataDir: file("data"), chain: { clusterTime: async () => chainNow, clientFor: () => ({}), network: "sandbox" } as unknown as Chain,
     services: { resultUploader: () => ({ url: "agenc://local", fetch: vi.fn() }), fileLinkPrefix: "agenc://file/" } as unknown as MarketServices, log: vi.fn(), notify: vi.fn(),
-    options: { executor: { argv: [process.execPath, file("base"), "job", "room:{agent}", "{prompt}"], mode: "sandboxed", envAllowlist: [], timeoutMs: 15 * MIN, isolatedJobRoom: true, jobRoom: true, reserveRevisionBudget: true, ...executor },
-      roomWork: () => ({}) as never, checkExecutionReady, chosenRoomEnabled: () => true, liveRoomState: select, defaultExecutorGeneration: () => select().generation } });
+    options: { ...earnOptions({ unlockSecret: "", ownerToken: "", earn: { liveRoom: live(), executor: {
+      argv: [process.execPath, file("base"), "job", "room:{agent}", "{prompt}"], mode: "sandboxed", timeoutMs: 15 * MIN, isolatedJobRoom: true, jobRoom: true, reserveRevisionBudget: true, ...executor } } }),
+      roomWork: () => ({}) as never, checkExecutionReady, chosenRoomEnabled: () => true } });
   hosts.push(earn);
   void earn.start({ agentId: "seller", signer: { address: "fixture" } as unknown as KeyPairSigner, minRewardLamports: 0n, solUsd: async () => 100 });
   await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
@@ -269,6 +272,30 @@ describe("a job in hand", () => {
     expect(guard).not.toThrow();
     // The next job is another matter.
     expect(ctx.admissionGeneration!()).not.toBe(next);
+  });
+
+  it.each(["grok", "pi-openai"])("goes on when a check for the next one finds that the account does not have the model chosen since, for %s", async agent => {
+    choose(agent);
+    const { ctx, select } = await seller(), entry = host.agents[agent]!, ledger = claim(ctx.claimModel!()), need = cents(entry), hand = { ...facts, ledger, firstRoundCents: need };
+    const guard = await ctx.checkExecutionReady!(hand) as () => void;
+    const work = async (during: () => void) => {
+      const running = ctx.withChosenRoom!(async signal => { await new Promise(resolve => setTimeout(resolve, 200)); return signal.aborted ? "stopped" : "done"; });
+      during();
+      return running.catch(() => "stopped");
+    };
+    change(agent, { ...entry, ms: 60 * MIN });
+    // The host writes until when it asks the account no more (`parkPaidEntitlement`).
+    expect(await work(() => writeFileSync(file(".paid-agent-entitlement." + agent + "." + "a".repeat(64)), String(Date.now() + 5 * MIN)))).toBe("done");
+    expect(guard).not.toThrow();
+    // Its next round starts too, for the buyer's changes.
+    await expect(ctx.checkChosenRoom!()).resolves.toBeUndefined();
+    await expect(ctx.checkExecutionReady!(hand)).resolves.toBeTypeOf("function");
+    // No other job is taken meanwhile.
+    expect(select().ready).toBe(false);
+    await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: 99_999 })).rejects.toThrow();
+    // A login that its provider refused is no good for this one either.
+    expect(await work(() => writeFileSync(file(".paid-agent-refused." + "a".repeat(64)), ""))).toBe("stopped");
+    expect(guard).toThrow();
   });
 
   it("goes by today's model when it is from before claims named one, and not at all when nobody can read its own", async () => {

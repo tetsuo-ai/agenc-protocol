@@ -133,6 +133,8 @@ export interface RoomSelection {
   validUntil?: number;
   identity?: string;
   ready: boolean;
+  /** Ready for a job in hand: that the account does not have the model chosen for the next one says nothing about it. */
+  heldReady?: boolean;
   coreCommand: string | null;
   generation: string;
   /** The generation without the model: a job in hand keeps the one it was taken for. */
@@ -347,8 +349,8 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
         managed = !!occupied(config) || !!directory && (!directory.isDirectory() || readdirSync(drop).length > 0);
       } catch { managed = true; }
     }
-    const ready =
-      !managed && keysStable && entitled &&
+    const works =
+      !managed && keysStable &&
       (epoch === "legacy" || /^[0-9a-f-]{36}$/.test(epoch)) &&
       base.every((f) => f.regular) &&
       (agent === "core"
@@ -390,7 +392,8 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
     const generation = JSON.stringify([heldGeneration, entitled, retryAt, model?.entry ?? null, ...(planVersion || (needsExpiry && identity) ? [] : [slot.id])]);
     const refused = refusals.includes(".paid-agent-denied.unidentified") || refusals.includes(".paid-agent-refused." + version) || (typeof tag === "string" && /^[a-f0-9]{64}$/.test(tag) &&
       (refusals.includes(".paid-agent-denied." + tag) || refusals.some(n => n.startsWith(".paid-agent-claim." + tag + "."))));
-    return { agent, ready:ready && !refused && !file(join(dirname(room.setting),".paid-agent-clearing")).regular, coreCommand, generation, heldGeneration,
+    const heldReady = works && !refused && !file(join(dirname(room.setting),".paid-agent-clearing")).regular;
+    return { agent, ready:heldReady && entitled, heldReady, coreCommand, generation, heldGeneration,
       ...(model && {model}), ...(identity && {identity}), ...(needsExpiry && {needsExpiry}), ...(needsExpiry && typeof validUntil === "number" && {validUntil}) };
   };
 }
