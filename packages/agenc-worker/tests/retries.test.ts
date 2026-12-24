@@ -12,10 +12,14 @@ import {
   DependencyType,
   findClaimPda,
   findTaskJobSpecPda,
+  findTaskSubmissionPda,
   getTaskClaimEncoder,
   getTaskEncoder,
   getTaskJobSpecEncoder,
+  getTaskSubmissionEncoder,
   RELEASE_CLAIM_DISCRIMINATOR,
+  SubmissionStatus,
+  taskThread,
   TaskStatus,
   TaskType,
   values,
@@ -39,7 +43,7 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
-import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, ORDER_INPUT_EXIT, SELLER_SETUP_EXIT } from "../src/executor.js";
+import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, ORDER_INPUT_EXIT, runExecutor, SELLER_SETUP_EXIT } from "../src/executor.js";
 import { ORDER_INPUT_MISSING, RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
 import { browseOpenWork } from "../src/chosen.js";
@@ -548,6 +552,33 @@ describe("a job that was given back because of its order, and one because of the
     expect(loadState(stateDir)).toMatchObject({ openClaim: null, ...counted,
       failedJobs: [{ task: TASK, cause: "attempts", attempts: 1, claimReleased: true, reason: `${failure}; the claim was given back and the deposit came back` }] });
   });
+});
+
+/** The buyer holds a delivery of this job and asked for changes. For them the order's input is read again, and the seller's login and model are needed again. */
+it.each([["the order's input cannot be read", ORDER_INPUT_EXIT, ORDER_INPUT_MISSING], ["the seller's model cannot run", SELLER_SETUP_EXIT, SELLER_SETUP_FAILURE]])(
+  "keeps a chosen job with a delivery for its owner when %s for the changes", async (_why, exit, failure) => {
+  const { stateDir, accounts, ctx, runs } = await heldJob();
+  const state = loadState(stateDir);
+  state.openClaim = { ...state.openClaim!, chosen: true, revisionSubmissionCount: 1 };
+  saveState(stateDir, state);
+  const note: taskThread.TaskThreadEnvelope = { v: 1, taskPda: TASK, parentHash: null, role: "buyer", body: "Shorter, please.", attachments: [], ts: 1_799_999_500 };
+  const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+  const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
+  accounts.set(claimPda, claimData(BigInt(1_800_000_000 - 600)));
+  accounts.set(submissionPda, new Uint8Array(getTaskSubmissionEncoder().encode({ task: TASK, claim: claimPda, worker: WORKER, status: SubmissionStatus.Rejected,
+    proofHash: new Uint8Array(32).fill(3), resultData: new Uint8Array(64), submissionCount: 1, submittedAt: 1_799_999_450n, reviewDeadlineAt: 1_800_003_000n,
+    acceptedAt: 0n, rejectedAt: 1_799_999_500n, rejectionHash: (await taskThread.envelopeHash(note)).bytes, bump: 249, reserved: new Uint8Array(5) })));
+  const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+  Object.assign(ctx, { client: { send }, withChosenRoom: (work: (signal: AbortSignal) => unknown) => work(new AbortController().signal), checkChosenRoom: async () => {},
+    reviewRoom: { fileProblem: () => null, execute: runExecutor },
+    taskThreadTransport: { baseUrl: "https://threads.example", get: async () => ({ messages: [note] }), post: async () => { throw new Error("not used"); } } });
+  ctx.config.executor = [process.execPath, "-e", `process.exit(${exit})`, "{prompt}"];
+  for (let poll = 0; poll < 3; poll += 1) await resumeOpenClaim(ctx, agent);
+  expect(runs()).toBe(1);
+  // The delivery stays on its claim.
+  expect(send).not.toHaveBeenCalled();
+  expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { task: TASK, chosen: true, ownerDecision: true, revisionSubmissionCount: 1,
+    lastFailure: expect.stringContaining(failure) } });
 });
 
 /** The review sentinel every job with a review carries. */

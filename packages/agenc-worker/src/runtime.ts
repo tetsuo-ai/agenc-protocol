@@ -1728,7 +1728,7 @@ async function giveUpForSellerSetup(
   // The task as read before the claim may still say Open: the claim itself decides.
   if (isContest(decodedTask) || decodedTask.taskType === TaskType.BidExclusive) {
     kept = SELLER_SETUP_KEPT.contest;
-  } else if (missingPR && (marker.submission || marker.revisionSubmissionCount !== undefined || marker.chosenAttempt)) {
+  } else if (marker.submission || marker.revisionSubmissionCount !== undefined || marker.chosenAttempt) {
     kept = "; prior work needs owner review";
   } else if (!ctx.dryRun) {
     try {
