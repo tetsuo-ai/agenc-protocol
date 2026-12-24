@@ -69,7 +69,7 @@ import {
   type WorkerLogEvent,
 } from "@tetsuo-ai/agenc-worker";
 import { admissionRounds, claimBudget, chainDeadline, CLAIM_LIMITS, monotonicMs, ExecutorBudgetError, ExecutorCapabilityError } from "@tetsuo-ai/agenc-worker";
-import { admissionArgs, claimPaidModel, firstCallFits, privateProcessing, checkNamedProgram, commandGeneration, type PaidModel, type RoomSelection } from "./room-selection.js";
+import { admissionArgs, claimPaidModel, firstCallFits, privateProcessing, ranUnnamed, checkNamedProgram, commandGeneration, type PaidModel, type RoomSelection } from "./room-selection.js";
 import { ATTENDED_LEAST_WORK_SECS } from "./attendance.js";
 import { isNetworkTrouble, type Chain } from "./chain.js";
 import type { EarnState } from "./client/types.js";
@@ -590,11 +590,11 @@ export class EarnHost {
   #publicJobs(adapter:string, ledger?:string) {
     const adapters = this.#options.connectedPublicJobs;
     if (adapters && Object.hasOwn(adapters,adapter)) return adapters[adapter];
-    const room = this.#options.liveRoomState?.(), { firstCall: price, leastCall } = this.#paidModel(ledger) ?? {};
-    if (room?.agent !== adapter || !price || (pricedAgent(adapter) && !room.identity)) return undefined;
+    const room = this.#options.liveRoomState?.(), { firstCall: price, leastCall } = this.#paidModel(ledger) ?? {}, unnamed = ledger !== undefined && ranUnnamed(ledger);
+    if (room?.agent !== adapter || (!price && !unnamed) || (pricedAgent(adapter) && !room.identity)) return undefined;
     return {sampleFile:"answer.txt", canDeliver:(name:string)=>!pricedAgent(adapter) || !agreedOutputProblem(name),
       // A later round is done at the most effort that its money holds, so it only has to hold the least one.
-      firstTurnFits:(cents:number, bytes:number, calls=1, later=false)=>firstCallFits(later ? leastCall ?? price : price,cents,bytes,calls)};
+      firstTurnFits:(cents:number, bytes:number, calls=1, later=false)=>unnamed ? cents > 0 : firstCallFits(later ? leastCall ?? price! : price!,cents,bytes,calls)};
   }
 
   /** False while the chosen model of a connected agent cannot be read: no price, no job. */

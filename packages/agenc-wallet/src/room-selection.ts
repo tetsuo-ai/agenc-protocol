@@ -98,6 +98,15 @@ export function claimPaidModel(ledger: string): PaidModel | null | undefined {
   } catch { return null; }
 }
 
+/**
+ * A round of this claim ran before claims said what they run on. The host does the others on the model that its agent had
+ * then, whatever was chosen since, and holds them to their money. Its price is not in the host's file.
+ */
+export function ranUnnamed(ledger: string): boolean {
+  try { return claimPaidModel(ledger) === undefined && readdirSync(ledger).some(name => /^(?:-1|[0-2])$/.test(name)); }
+  catch { return false; }
+}
+
 export interface LiveRoom {
   setting: string;
   keyStore: string;

@@ -237,6 +237,20 @@ describe("a job in hand", () => {
     await expect(ctx.checkExecutionReady!({ ...changes, firstRoundCents: first - 1 })).rejects.toMatchObject({ name: "ExecutorBudgetError" });
   });
 
+  it.each(["claude-code", "grok", "pi-anthropic"])("does the changes of a job that ran before claims named a model with the money set aside for them, for %s", async agent => {
+    choose(agent);
+    const { ctx } = await seller(), ledger = claim();
+    // The host does such a round on the model this agent started with, whatever the seller chose since (`claimChoice`).
+    for (const [name, words] of [["0", "30"], ["0.usage", JSON.stringify({ reservedCents: 30, costUsd: 0.1 })], ["0.counts", JSON.stringify({ tokens: 9, calls: 1 })]]) writeFileSync(join(ledger, name!), words!);
+    change(agent, { ...host.agents[agent]!, first: { baseTicks: 90_000_000_000, inputTicksPerByte: 0 }, least: { baseTicks: 80_000_000_000, inputTicksPerByte: 0 } });
+    const changes = { ...facts, ledger, revision: true, firstRoundCents: 10 };
+    await expect(ctx.checkExecutionReady!(changes)).resolves.toBeTypeOf("function");
+    // A choice nobody can read stops the next job, not this one.
+    writeFileSync(file("models"), "{");
+    await expect(ctx.checkExecutionReady!(changes)).resolves.toBeTypeOf("function");
+    await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents: 99_999 })).rejects.toThrow(CHOOSE_MODEL_AGAIN);
+  });
+
   it("goes by today's model when it is from before claims named one, and not at all when nobody can read its own", async () => {
     choose("claude-code");
     const { ctx } = await seller(), need = cents(host.agents["claude-code"]!);
