@@ -124,8 +124,9 @@ describe("what a job has to pay and how long it may take", () => {
       const start = monotonicMs(), argv = await ctx.executorForTask!({ ...job, ...task } as never, "job" as never);
       return { seconds: Number(argv[5]), left: (Number(argv[6]!.replace("boot:", "")) - start) / 1000 };
     };
-    // Opus at max effort: two hours for the model, two minutes for the rest.
-    expect((await run({})).seconds).toBe(7_200);
+    // Opus at max effort: two hours for the model, two minutes for the rest. A second can pass before the program is told.
+    const about = (seconds: number, whole: number) => { expect(seconds).toBeLessThanOrEqual(whole); expect(seconds).toBeGreaterThanOrEqual(whole - 2); };
+    about((await run({})).seconds, 7_200);
     expect((await run({})).left).toBeCloseTo(7_320, -1);
     // Its deadline in 20 minutes: it ends there, and the model two minutes before it.
     const short = await run({ deadline: 2_200n });
@@ -133,7 +134,7 @@ describe("what a job has to pay and how long it may take", () => {
     expect(short.seconds).toBeGreaterThan(1_060);
     expect(short.seconds).toBeLessThanOrEqual(1_080);
     // Hardly any time: half of it, never none.
-    expect((await run({ deadline: 1_061n })).seconds).toBe(30);
+    about((await run({ deadline: 1_061n })).seconds, 30);
     // Core has the time of its effort. Without one it has what the host gave its program.
     choose(null);
     expect(ctx.jobTimeoutMs!()).toBe(32 * MIN);
