@@ -195,7 +195,9 @@ it.each([true, false])("nobody looks: the marketplace is scanned for orders only
 }, 60_000);
 
 it("a job the worker took by itself is finished by hand once its bot works by hand", async () => {
-  const { wallet, id, order, quote } = await shop("SOL", false, { runReviewRoom: async () => { throw new Error("Not in this test."); } });
+  // Its program is still at work when the computer goes off.
+  const atWork = { argv: [process.execPath, "-e", "setTimeout(()=>{},15000)", "{prompt}"], mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, timeoutMs: 20_000, envAllowlist: [] };
+  const { wallet, id, order, quote } = await shop("SOL", false, { executor: atWork, runReviewRoom: async () => { throw new Error("Not in this test."); } });
   let copy = "";
   const { task } = await order();
   // The computer goes off right after the claim: what is on its disk then is what the next start finds.
