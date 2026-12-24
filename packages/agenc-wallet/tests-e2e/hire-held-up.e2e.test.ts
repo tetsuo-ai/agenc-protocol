@@ -91,7 +91,8 @@ it("says when the price of a given-up hire comes back, and why the service is bu
     return job.status === "working" || /gave it back/.test(job.statusText) ? job : null;
   }, 30_000);
   expect(held.statusText).not.toBe("Waiting for the provider to start.");
-  expect(held.statusText).toMatch(/the price comes back (in|any moment)/);
+  // Caught before or after the wallet has read why: both sentences say when.
+  expect(held.statusText).toMatch(/the price comes back (in|any moment)/i);
 
   await expect(wallet.hire({ agentId: buyer.id, listing, request: "Another haiku" })).rejects.toMatchObject({
     code: "NOT_AVAILABLE",

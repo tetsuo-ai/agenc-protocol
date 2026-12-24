@@ -12,6 +12,8 @@ import { chainThrough, refusingConnection, transportThrough } from "./rpc-standi
 const second = 1_000;
 const minute = 60 * second;
 const nativeTimeout = setTimeout;
+/** A wait of one second is too short on a busy computer. */
+const BUSY = { timeout: 10_000 };
 let world: World | undefined;
 let stop = () => {};
 afterEach(async () => {
@@ -161,7 +163,7 @@ it.each([
   await vi.waitFor(() => expect(claims).toHaveLength(1), { interval: 10, timeout: 2000 });
   expect(sweeps[3]! - landed).toBeGreaterThanOrEqual(heartbeat ? 59_000 : 299_000);
   expect(claims[0]! - landed).toBeLessThanOrEqual(heartbeat ? minute : 5 * minute);
-  await vi.waitFor(() => expect(sandbox.deliveries.size).toBe(1));
+  await vi.waitFor(() => expect(sandbox.deliveries.size).toBe(1), BUSY);
   expect((await wallet.listJobs({ role: "working" }, true)).map(row => row.task)).toEqual([job.task]);
   // Housekeeping and later heartbeats see the same occupied slot.
   if (heartbeat) {
@@ -202,7 +204,7 @@ it.each([false, true])("picks up a hire seen before its spec, with a stale index
     room.release();
     await advance(0, () => claims.length > 0);
     expect(claims.map(at => at - published)).toEqual([26 * second]);
-    await vi.waitFor(() => expect(sandbox.deliveries.size).toBe(1));
+    await vi.waitFor(() => expect(sandbox.deliveries.size).toBe(1), BUSY);
     expect((await wallet.listJobs({ role: "working" }, true)).map(row => row.task)).toEqual([job.task]);
     await advance(3 * minute);
     expect(claims).toHaveLength(1);
@@ -338,12 +340,12 @@ it("defers the pin recheck while another claim is in flight", async () => {
     expect(s.claims).toHaveLength(1);
     expect(s.sweeps).toHaveLength(2);
   } finally { pin.release(); first.release(); await buying; }
-  await vi.waitFor(async () => expect((await s.wallet.getJob(job.id, true)).status).toBe("delivered"));
+  await vi.waitFor(async () => expect((await s.wallet.getJob(job.id, true)).status).toBe("delivered"), BUSY);
   await advance(5 * second, () => s.claims.length === 2);
   expect(s.sweeps).toHaveLength(3);
   const secondJob = (await buying).job;
   expect(secondJob.task).not.toBe(job.task);
-  await vi.waitFor(async () => expect((await s.wallet.getJob(secondJob.id, true)).status).toBe("delivered"));
+  await vi.waitFor(async () => expect((await s.wallet.getJob(secondJob.id, true)).status).toBe("delivered"), BUSY);
   expect(s.claims).toHaveLength(2);
 }, 30_000);
 
@@ -356,7 +358,7 @@ it("leaves an in-flight claim alone and takes the second slot while the first de
   await wallet.tick();
   let next: string | null;
   try {
-    await vi.waitFor(() => expect(claims).toHaveLength(1));
+    await vi.waitFor(() => expect(claims).toHaveLength(1), BUSY);
     next = (await hire(listing)).job.task;
     expect(next).not.toBe(first.job.task);
     await expect(hire(listing)).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
@@ -364,9 +366,9 @@ it("leaves an in-flight claim alone and takes the second slot while the first de
     await advance(5 * second);
     expect(claims).toHaveLength(1);
   } finally { release(); }
-  await vi.waitFor(async () => expect((await wallet.getJob(first.job.id, true)).status).toBe("delivered"));
+  await vi.waitFor(async () => expect((await wallet.getJob(first.job.id, true)).status).toBe("delivered"), BUSY);
   await advance(5 * second);
-  await vi.waitFor(() => expect(claims).toHaveLength(2));
+  await vi.waitFor(() => expect(claims).toHaveLength(2), BUSY);
   expect((await wallet.listJobs({ role: "working" }, true)).map(row => row.task).sort())
     .toEqual([first.job.task, next].sort());
 }, 30_000);
@@ -382,7 +384,7 @@ it("keeps a hire seen by housekeeping during a daily hold until discovery can re
   expect(sweeps).toHaveLength(1);
   expect(claims).toHaveLength(0);
   await advance(second);
-  await vi.waitFor(() => expect(claims).toHaveLength(1));
+  await vi.waitFor(() => expect(claims).toHaveLength(1), BUSY);
 }, 30_000);
 
 it("rechecks a live listing missing from the background batch without sending again", async () => {

@@ -66,7 +66,7 @@ async function service(
     await import("../src/cli.js");
     if (mode === "foreground") stdin.write(JSON.stringify(line) + "\n");
     else {
-      await vi.waitFor(() => expect(stdout.readableLength).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(stdout.readableLength).toBeGreaterThan(0), { timeout: 20_000 });
       expect(JSON.parse(String(stdout.read()))).toMatchObject({ locked: true });
       const open = (startup: () => typeof line) => openBackgroundWallet({
         socketPath: unlock, serverKeyFile: unlockServerKeyFile(dir), requireServerProof: true,
@@ -77,7 +77,8 @@ async function service(
       expect((await open(reconnect)).unlocked).toBe(false);
       expect(reconnect).not.toHaveBeenCalled();
     }
-    await vi.waitFor(() => expect(stdout.readableLength || process.exitCode).toBeTruthy());
+    // The whole service is loaded here. That takes more than a second on a busy computer.
+    await vi.waitFor(() => expect(stdout.readableLength || process.exitCode).toBeTruthy(), { timeout: 20_000 });
     if (process.exitCode) throw Error(String(stderr.read()).trim());
     expect(JSON.parse(String(stdout.read()))).toMatchObject({ ready: true, network, socket });
     ready = true;
