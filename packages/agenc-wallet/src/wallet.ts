@@ -9007,9 +9007,9 @@ export class AgencWallet {
     const look = await reviewRead(this.#lookAtReview(job, provider, forWindow), termsWait());
     const terms = look && await reviewRead(this.#quoteReview(job, provider, rate, look), termsWait());
     const quote = terms?.quote ?? null;
-    // While the first delivery waits for a decision there was none before it. A claim that was given back and taken again starts at
-    // the first one, too, but with the decisions of the time before.
-    const undecided = quote?.submissionCount === 1 && quote.claimGeneration === "1";
+    // While the buyer has yet to decide about the first delivery there was no decision before it. A seller's quote is about one that was
+    // turned down. A claim that was given back and taken again starts at the first one, too, but with the decisions of the time before.
+    const undecided = job.role === "buying" && quote?.submissionCount === 1 && quote.claimGeneration === "1";
     const decisions = async () => undecided ? { entries: [], complete: true } : this.#chain.reviewHistory!(task, claim, options.before);
     const history: ReviewHistory | null = options.termsOnly || !this.#chain.reviewHistory ? null
       : await reviewRead(forWindow ? readFor("display", decisions) : decisions(), REVIEW_HISTORY_MS);

@@ -50,6 +50,9 @@ it("keeps an unsent dispute local and files it once after restart with fresh ter
     } }),
   });
   const { seller, sellerJob } = await turnedDown();
+  // Why the first delivery was turned down stands beside the question whether to dispute it.
+  expect(await w.wallet.reviewRecord(sellerJob.id)).toMatchObject({ quote: { actions: ["dispute"], submissionCount: 1 }, historyAvailable: true,
+    entries: [{ action: "reject", note: "The line is missing a rhyme." }] });
   const note = "The brief asked for no rhyme.";
   const draft = await w.wallet.draftReview(sellerJob.id, "dispute", note, [], seller.id);
   const bytes = Buffer.from("The brief");
