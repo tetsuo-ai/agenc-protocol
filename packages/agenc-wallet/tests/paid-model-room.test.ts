@@ -57,12 +57,12 @@ const text = [outputAgreementCriterion({ requiredFiles: [], allowTextOnly: true 
 const files = [outputAgreementCriterion({ requiredFiles: ["answer.txt"], allowTextOnly: false })];
 const facts = { task: "job" as never, creator: "buyer" as never, acceptance: text, promptBytes: 0 };
 /** The worker's view of a seller whose jobs run in the chosen room. */
-async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000) {
+async function seller(executor: Partial<EarnExecutor> = {}, chainNow = 1_000, checkExecutionReady = async () => {}) {
   const select = room();
   const earn = new EarnHost({ dataDir: file("data"), chain: { clusterTime: async () => chainNow, clientFor: () => ({}), network: "sandbox" } as unknown as Chain,
     services: { resultUploader: () => ({ url: "agenc://local", fetch: vi.fn() }), fileLinkPrefix: "agenc://file/" } as unknown as MarketServices, log: vi.fn(), notify: vi.fn(),
     options: { executor: { argv: [process.execPath, file("base"), "job", "room:{agent}", "{prompt}"], mode: "sandboxed", envAllowlist: [], timeoutMs: 15 * MIN, isolatedJobRoom: true, jobRoom: true, reserveRevisionBudget: true, ...executor },
-      roomWork: () => ({}) as never, checkExecutionReady: async () => {}, liveRoomState: select, defaultExecutorGeneration: () => select().generation } });
+      roomWork: () => ({}) as never, checkExecutionReady, liveRoomState: select, defaultExecutorGeneration: () => select().generation } });
   hosts.push(earn);
   void earn.start({ agentId: "seller", signer: { address: "fixture" } as unknown as KeyPairSigner, minRewardLamports: 0n, solUsd: async () => 100 });
   await vi.waitFor(() => expect(seen.contexts.length).toBeGreaterThan(0));
@@ -245,6 +245,37 @@ describe("a job in hand", () => {
       expect(claimPaidModel(claim(words)), words.slice(0, 30)).toBeNull();
       await expect(ctx.checkExecutionReady!({ ...facts, ledger: claim(words), firstRoundCents: 99_999 })).rejects.toThrow(CHOOSE_MODEL_AGAIN);
     }
+  });
+});
+
+describe("a login that ends after an hour", () => {
+  /** The host writes the envelope whole, in place of the one before. */
+  const login = (minutes: number) => {
+    writeFileSync(file("next"), JSON.stringify({ agent: "antigravity-business", version: "a".repeat(64), validUntil: Date.now() + minutes * MIN }));
+    renameSync(file("next"), file("choice"));
+  };
+  const job = () => ({ ...facts, firstRoundCents: 5_000, laterRoundCents: [2_000, 2_000], loginThroughMs: Date.now() + 15 * MIN });
+
+  it("is renewed by the room's check, also when it ended long ago", async () => {
+    login(-60);
+    const roomCheck = vi.fn(async () => login(60)), { ctx } = await seller({}, 1_000, roomCheck);
+    expect(ctx.localExecutorReady!()).toBe(true);
+    const generation = ctx.admissionGeneration!(), guard = await ctx.checkExecutionReady!(job()) as () => void;
+    expect(roomCheck).toHaveBeenCalledOnce();
+    expect(guard).not.toThrow();
+    expect(ctx.admissionGeneration!()).toBe(generation);
+  });
+
+  it("is too short only when the check has brought no better one, and that is not held against the job", async () => {
+    login(-60);
+    let brings = 14;
+    const { ctx } = await seller({}, 1_000, async () => login(brings));
+    await expect(ctx.checkExecutionReady!(job())).rejects.toMatchObject({ name: "Error", message: "The login expires before this job can finish." });
+    brings = 60;
+    const guard = await ctx.checkExecutionReady!(job()) as () => void;
+    // Between the check and the claim.
+    login(14);
+    expect(guard).toThrow("The login expires before this job can finish.");
   });
 });
 

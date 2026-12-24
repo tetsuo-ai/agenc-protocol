@@ -148,16 +148,28 @@ it("tracks the selected ACP image and rejects a missing or unknown profile", () 
     const initial = select().generation;
     writeFileSync(path("acp"), "changed");
     expect(select().generation).not.toBe(initial);
-    writeFileSync(path("choice"), JSON.stringify({agent:"business",version:"2".repeat(64),validUntil:Date.now() - 1}));
-    expect(select().ready).toBe(false);
-    writeFileSync(path("choice"), JSON.stringify({agent:"business",version:"2".repeat(64),validUntil:Date.now() + 60000}));
-    expect(select().ready).toBe(true);
+    // The room's check renews a login that ended, within its version, so that one does not keep the check from running.
+    const login = (version: string, validUntil: number) => writeFileSync(path("choice"), JSON.stringify({agent:"business",version:version.repeat(64),validUntil}));
+    login("2", 1);
+    const ended = select();
+    expect(ended).toMatchObject({ready:true, needsExpiry:true, validUntil:1});
+    login("2", Date.now() + 60000);
+    expect(select().generation).toBe(ended.generation);
+    login("3", 1);
+    expect(select().heldGeneration).not.toBe(ended.heldGeneration);
     writeFileSync(path("choice"), JSON.stringify({agent:"unsupported"}));
     expect(select().ready).toBe(false);
     writeFileSync(path("choice"), JSON.stringify({agent:"claude-code"}));
     expect(select().ready).toBe(false);
     writeFileSync(path("claude"), "stand-in");
     expect(select()).toMatchObject({agent:"claude-code", ready:true});
+    // Claude Code renews its login while a job runs, and the host writes that down. The job goes on, a new one is checked anew.
+    const token = (tag: string) => writeFileSync(path("choice"), JSON.stringify({agent:"claude-code",version:"4".repeat(64),tag:tag.repeat(64)}));
+    token("a");
+    const before = select();
+    token("b");
+    expect(select().heldGeneration).toBe(before.heldGeneration);
+    expect(select().generation).not.toBe(before.generation);
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 

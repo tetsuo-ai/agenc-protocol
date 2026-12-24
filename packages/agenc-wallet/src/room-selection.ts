@@ -108,7 +108,7 @@ export interface LiveRoom {
   models?: string;
   codexFiles?: readonly string[];
   acpFiles?: readonly string[];
-  /** `needsExpiry`: its login ends at the envelope's `validUntil`. */
+  /** `needsExpiry`: its login ends at the envelope's `validUntil`. The host renews it while it checks the room. */
   acpAgents?: Record<string, { needsExpiry?: boolean }>;
   piFiles?: readonly string[];
   piAgents?: readonly string[];
@@ -120,6 +120,7 @@ export interface RoomSelection {
   /** What the next job runs on. Undefined for a connected agent: nobody knows its price, so it takes no job. */
   model?: PaidModel;
   needsExpiry?: boolean;
+  /** Not part of `ready`: the room's check renews a login that ended. */
   validUntil?: number;
   identity?: string;
   ready: boolean;
@@ -310,7 +311,6 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
         entitled = Number.isSafeInteger(retryAt) && Date.now() >= retryAt;
       }
     }
-    const loginCurrent = !needsExpiry || (typeof validUntil === "number" && Number.isSafeInteger(validUntil) && Date.now() < validUntil);
     const agentFiles = (agent === "codex-api" || agent === "codex-plan" ? room.codexFiles ?? [] :
       agent === "pi" ? room.piFiles ?? [] : agent === "acp" ? room.acpFiles ?? [] : room.agentFiles).map(file);
     const epochPath = room.setting + ".epoch";
@@ -339,7 +339,7 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
       } catch { managed = true; }
     }
     const ready =
-      !managed && keysStable && loginCurrent && entitled &&
+      !managed && keysStable && entitled &&
       (epoch === "legacy" || /^[0-9a-f-]{36}$/.test(epoch)) &&
       base.every((f) => f.regular) &&
       (agent === "core"
@@ -361,13 +361,14 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
           return !/^[a-f0-9]{64}$/.test(denied) || denied === planTag;
         })
         .sort();
+    // The host writes a login that was renewed into the same envelope, within its version. A job in hand goes on.
     const heldGeneration = JSON.stringify([
       epoch,
       keysEpoch,
-      loginCurrent, entitled, retryAt,
+      entitled, retryAt,
       managed,
       refusals,
-      planVersion ?? slot.id,
+      typeof version === "string" && /^[a-f0-9]{64}$/.test(version) ? version : slot.id,
       file(room.keyStore).id,
       coreCommand,
       commands,
@@ -376,7 +377,8 @@ export function liveRoomSelection(room: LiveRoom): () => RoomSelection {
       room.generationFiles?.map(file),
       ...(agent === "pi" ? [profile] : []),
     ]);
-    const generation = JSON.stringify([heldGeneration, model?.entry ?? null]);
+    // A new job is taken on the very login that was checked, except where the check itself renews it.
+    const generation = JSON.stringify([heldGeneration, model?.entry ?? null, ...(planVersion || (needsExpiry && identity) ? [] : [slot.id])]);
     const refused = refusals.includes(".paid-agent-denied.unidentified") || refusals.includes(".paid-agent-refused." + version) || (typeof tag === "string" && /^[a-f0-9]{64}$/.test(tag) &&
       (refusals.includes(".paid-agent-denied." + tag) || refusals.some(n => n.startsWith(".paid-agent-claim." + tag + "."))));
     return { agent, ready:ready && !refused && !file(join(dirname(room.setting),".paid-agent-clearing")).regular, coreCommand, generation, heldGeneration,

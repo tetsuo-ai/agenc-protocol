@@ -1554,6 +1554,8 @@ export class EarnHost {
       current();
       let hostCheck: void | (() => void);
       let reportedMinimum = 0;
+      /** The room's own check is over. It renews a login that ends too early, so the end of the login counts from here on. */
+      let checked = false;
       const check = () => {
         signal?.throwIfAborted();
         current();
@@ -1579,10 +1581,11 @@ export class EarnHost {
         }
         const requiresFile = admission.requiredFiles.length > 0 || !admission.allowTextOnly;
         const calls = requiresFile ? 2 : 1;
-        if (pricedAgent(connected) && admission.loginThroughMs !== undefined) {
+        if (checked && pricedAgent(connected) && admission.loginThroughMs !== undefined) {
           const end = this.#options.liveRoomState?.().validUntil;
+          // Not remembered against the job: the next login lasts longer.
           if (end === undefined || !Number.isSafeInteger(end) || end <= admission.loginThroughMs)
-            throw new ExecutorCapabilityError("The login expires before this job can finish.");
+            throw new Error("The login expires before this job can finish.");
         }
         if (admission.claimCounts && (connected === "codex-api" || connected === "codex-plan")) {
           const used = admission.claimCounts();
@@ -1612,6 +1615,7 @@ export class EarnHost {
         const known = passed?.get(agent.agentId + proof);
         if (known !== undefined) {
           reportedMinimum = known;
+          checked = true;
           check();
           return check;
         }
@@ -1646,6 +1650,7 @@ export class EarnHost {
       } else if (executor.mode === "sandboxed") {
         throw new Error("The host must configure a job room readiness self-test before taking jobs.");
       }
+      checked = true;
       check();
       return check;
     };
