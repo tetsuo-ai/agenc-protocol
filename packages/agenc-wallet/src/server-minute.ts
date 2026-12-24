@@ -34,11 +34,11 @@ export class ServerMinute {
     this.#free -= 1;
   }
 
-  /** When the next call may leave. */
-  next(now: number): number {
+  /** When the next call may leave. `spare`: so many quick calls stay for others who wait. */
+  next(now: number, spare = 0): number {
     this.#forget(now);
     // Whenever one of them stops counting, there is room for one more. What is free until then has to last.
-    let free = this.#free, pace = Infinity;
+    let free = this.#free - spare, pace = Infinity;
     for (const at of this.#sent) pace = Math.min(pace, free++ / (at + MINUTE_MS - now));
     pace = Math.min(pace, free / MINUTE_MS);
     if (pace >= STEADY) return now;

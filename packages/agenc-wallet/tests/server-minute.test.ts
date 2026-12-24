@@ -204,6 +204,67 @@ describe("the pace on AgenC's connection", () => {
     expect(order).toEqual(["a yes", "its next step", "a window", "a deposit", "a list"]);
   });
 
+  it("sends what somebody asked for before everything that is only shown", async () => {
+    const server = market(), { ask } = server.wallet();
+    server.count(300); server.count(35);
+    await server.until(ask(1));
+    const order: string[] = [], call = async (name: string, wait: "bounded" | "display" | "approved", after = 0) => { await server.sleep(after); await ask(1, { wait }); order.push(name); };
+    await server.until(Promise.all([call("a delivery", "display"), call("another one", "display"), call("a price", "bounded", 100), call("a yes", "approved", 200), call("the balance", "bounded", 300)]));
+    expect(order.slice(0, 3)).toEqual(["a yes", "a price", "the balance"]);
+    expect(order.slice(3)).toEqual(["a delivery", "another one"]);
+  });
+
+  it("keeps a price and the hire after it quick while a window is being filled", async () => {
+    const server = market(), { ask, chain } = server.wallet();
+    const window = Array.from({ length: 150 }, () => ask(2, { wait: "display" }));
+    let price = 0, hire = 0;
+    await server.until((async () => {
+      await server.sleep(20_000);
+      price = await chain(6);
+      hire = await chain(32, { wait: "approved" });
+    })());
+    // One answer after the other, each with one turn of the window before it at the most.
+    expect(price).toBeLessThan(6 * 250);
+    expect(hire).toBeLessThan(32 * 250);
+    await server.until(Promise.all(window));
+    expect(server.refused).toEqual([]);
+  });
+
+  it("gives what is only shown a turn now and then behind a long list, and what was asked for, too", async () => {
+    const server = market(), { ask, chain } = server.wallet(), list = chain(300, { wait: "approved" }), waited: Record<"bounded" | "display", number[]> = { bounded: [], display: [] };
+    await server.until((async () => {
+      // The quick part of the minute is over.
+      await server.sleep(40_000);
+      await Promise.all((["bounded", "display"] as const).map(async wait => {
+        for (let i = 0; i < 6; i++) { const begun = server.now(); await ask(1, { wait }); waited[wait].push(server.now() - begun); }
+      }));
+    })());
+    // Five seconds, the next turn there is, and the answer.
+    for (const times of Object.values(waited)) expect(Math.max(...times)).toBeLessThan(8_000);
+    await server.until(list);
+    expect(server.refused).toEqual([]);
+  });
+
+  it("lets a yes go during a pause, also when others have waited for long", async () => {
+    const server = market(), { limit, ask } = server.wallet();
+    server.count(300); server.count(35);
+    await server.until(ask(1));
+    const refused = limit.run(async () => {
+      await server.sleep(200);
+      throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode: 429, message: "Too Many Requests", headers: new Headers() } as never);
+    }).catch(() => undefined);
+    const deposit = ask(1, { wait: "always" });
+    await server.until(refused);
+    await server.until(server.sleep(8_000));
+    expect(limit.paused).toBe(true);
+    const yes = server.now();
+    let left = 0;
+    await server.until(ask(1, { wait: "approved" }).then(at => { left = at; }));
+    expect(left - yes).toBeLessThan(500);
+    expect(limit.paused).toBe(true);
+    await server.until(deposit);
+  });
+
   it("sends nothing that waited for room into the pause after a refusal, except what somebody said yes to", async () => {
     const server = market(), { limit, ask, left } = server.wallet();
     server.count(300); server.count(35);

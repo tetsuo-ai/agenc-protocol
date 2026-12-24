@@ -172,8 +172,14 @@ const DAY_MS = 86_400_000;
 /** The wallet's own checks on a counted connection: one each 667 ms, 8 at once. */
 const CHECK_MS = 1000 / 1.5;
 const CHECKS_AT_ONCE = 8;
-/** A call that waits for room in the server's minute looks again this often: an answer may have said more. */
+/** A call that stands in line on a counted connection looks again this often: an answer may have said more. */
 const LOOK_AGAIN_MS = 100;
+/** The order of that line: what somebody said yes to, what was asked for, and what is only shown. */
+const YES = 0, ASKED = 1, SHOWN = 2;
+/** What is only shown leaves so many quick calls to the others: a price and the hire after it. */
+const CALLS_FOR_OTHERS = 40;
+/** Each of them has a turn after this time, so that a window does not stand still behind a long list. */
+const STANDSTILL_MS = 5_000;
 
 /** A moment in this computer's own time, with its time zone. */
 const localMoment = (at: number): string => new Date(at).toLocaleString(undefined, {
@@ -187,8 +193,9 @@ export class RpcLimit {
   #recoverAt = Infinity;
   #sentBeforeSlowdown = 0;
   readonly #minute: ServerMinute | undefined;
-  /** The calls that wait for room in it: first what somebody said yes to, then first come, first served. */
-  readonly #line: { approved: boolean }[] = [];
+  /** Everybody who waits there, in the order they go, and when somebody of each rank went last. */
+  readonly #line: { rank: number; since: number; call: () => void }[] = [];
+  readonly #went = [YES, ASKED, SHOWN].map(() => Number.NEGATIVE_INFINITY);
   #underWay = 0;
   #checks = Number.NEGATIVE_INFINITY;
   #tolerance: number;
@@ -304,7 +311,8 @@ export class RpcLimit {
    * only on a turn free right now, never waits behind other calls or a
    * pause, and a refusal of it starts no pause. Polls also take only a free
    * turn, but look again for a few seconds until one is free ({@link POLL_PATIENCE_MS}),
-   * and still respect refusals and start a pause.
+   * and still respect refusals and start a pause. On AgenC's connection everybody else stands in one line:
+   * a yes before what was asked for, and that before `wait: "display"`.
    */
   async run<T>(call: () => Promise<T>, options: {
     signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "display" | "approved"; remaining?: () => number;
@@ -312,8 +320,9 @@ export class RpcLimit {
     if (this.#adaptiveMax) this.#recover(this.#now());
     if (options.wait === "idle") this.#idleTurn();
     else if (options.wait === "poll") await this.#pollTurn(options.signal);
+    else if (this.#minute) await this.#standInLine(this.#minute, options);
     // On a personal connection, queued display reads must not reserve a payment's next turn.
-    else if (options.wait === "display" && this.#adaptiveMax && !this.#minute) await this.#pollTurn(options.signal, true);
+    else if (options.wait === "display" && this.#adaptiveMax) await this.#pollTurn(options.signal, true);
     else await this.#turn(options.signal, options.wait === "display" ? "bounded" : options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
@@ -388,25 +397,43 @@ export class RpcLimit {
     return Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil, room);
   }
 
-  /** Behind the calls that wait already, until the server's minute has room. False: a pause began meanwhile. */
-  async #room(minute: ServerMinute, signal: AbortSignal | undefined, approved: boolean, remaining?: () => number): Promise<boolean> {
-    const me = { approved }, behind = approved ? this.#line.findIndex(other => !other.approved) : -1;
-    this.#line.splice(behind < 0 ? this.#line.length : behind, 0, me);
+  /** Who goes next. In a pause that is always who is first. */
+  #first(now: number) {
+    return this.#line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? this.#line[0];
+  }
+
+  /** A turn on a counted connection: behind everybody of the same rank and before the next one, as soon as the pace and the server's minute allow it. */
+  async #standInLine(minute: ServerMinute, { signal, wait, remaining }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
+    const rank = wait === "approved" ? YES : wait === "display" ? SHOWN : ASKED, me = { rank, since: this.#now(), call: () => {} };
+    const next = this.#line.findIndex(other => other.rank > rank);
+    this.#line.splice(next < 0 ? this.#line.length : next, 0, me);
     try {
       for (;;) {
         signal?.throwIfAborted();
-        const now = this.#now(), left = remaining?.() ?? Infinity;
-        if (left <= 0) throw new RpcBusyError(this.#pausedUntil);
-        if (!approved && now < this.#pausedUntil) return false;
-        const at = this.#line[0] === me ? minute.next(now) : Infinity;
-        if (at <= now) {
-          minute.sent(now);
-          return true;
+        const now = this.#now(), left = remaining?.() ?? Infinity, paused = now < this.#pausedUntil;
+        if (left <= 0 || (paused && rank !== YES && wait !== "always" && this.#pausedUntil - now > this.#maxWaitMs)) {
+          this.counts.heldBack += 1;
+          throw new RpcBusyError(this.#pausedUntil);
         }
-        await this.#sleep(Math.min(at - now, LOOK_AGAIN_MS, left), signal);
+        const spare = rank === SHOWN && this.#line[0] === me ? CALLS_FOR_OTHERS : 0;
+        const at = this.#first(now) !== me ? Infinity : paused && rank !== YES ? this.#pausedUntil
+          : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, minute.next(now, spare));
+        if (at <= now) {
+          this.#went[rank] = now;
+          if (paused) {
+            // There is no burst during a pause. Others pay for this turn at the same pace, also across the end of it.
+            minute.sent(now);
+            this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#interval;
+            this.#tat = Math.max(this.#tat, this.#departures);
+          } else this.#takeFree(now);
+          return;
+        }
+        const called = new Promise<void>(resolve => { me.call = resolve; });
+        await Promise.race([called, this.#sleep(Math.min(at - now, LOOK_AGAIN_MS, left), signal)]);
       }
     } finally {
       this.#line.splice(this.#line.indexOf(me), 1);
+      this.#first(this.#now())?.call();
     }
   }
 
@@ -472,7 +499,6 @@ export class RpcLimit {
         }
         this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#interval;
         this.#tat = Math.max(this.#tat, this.#departures);
-        if (this.#minute) await this.#room(this.#minute, signal, true, remaining);
         return;
       }
       const start = Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil);
@@ -495,7 +521,6 @@ export class RpcLimit {
       if (after + 1 < this.#departures - this.#tolerance) continue;
       this.#departures = Math.max(this.#departures, after) + this.#interval;
       this.#tat = Math.max(this.#tat, this.#departures);
-      if (this.#minute && !await this.#room(this.#minute, signal, wait === "approved", remaining)) continue;
       return;
     }
   }
