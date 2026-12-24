@@ -2955,7 +2955,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       refused.set(task+(chosen?"/chosen":"/automatic"),{hash:bytesToHex(new Uint8Array(verified.jobSpecHash)),snapshot:observedHash,scan,generation,reason,
         ...(expires !== undefined && {expires}), ...(quoteMs !== undefined && {retryAt:monotonicMs()+quoteMs}),unchanged:()=>current()===allowance});
     }
-    ctx.log({ event: "task.execution-not-ready", task, reason });
+    ctx.log({ event: "task.execution-not-ready", task, reason, ...(error instanceof Error && error.name === "ExecutorBudgetError" && { budget: true }) });
     // The room refused this job (its check, its terms or its budget), as opposed to a read that failed: chosen
     // work says so in the room's words (`inspect` and `takeOpenWork` in chosen.ts), never "could not verify".
     return { status: "skipped", task, reason, retryable: true, ...((kept || roomCheck || error instanceof ExecutorError) && { room: true as const }) };

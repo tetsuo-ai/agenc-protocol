@@ -268,6 +268,8 @@ export interface EarnOptions {
 
 /** Why a job that names this wallet as its buyer is left alone in {@link EarnOptions.ownJobsOnly}. */
 const NOT_OUR_JOB = "Market has no record of this job.";
+/** Desktop knows this sentence, and names the model in it (`paysTooLittleLine`). */
+const PAYS_TOO_LITTLE = "This job pays too little for the model chosen for paid jobs.";
 
 export interface EarnAgent {
   /** A recovery-only lane may finish chosen work while the owner still has Earns on. */
@@ -1446,6 +1448,12 @@ export class EarnHost {
           setState("watching", "Job skipped. " + String(event.reason));
           break;
         case "task.execution-not-ready":
+          // The room is as it should be: this job's money does not reach.
+          if (event.budget === true) {
+            this.#log(`earn ${agent.agentId}: skipped ${String(event.task)}: ${String(event.reason)}`);
+            setState("watching", "Job skipped. " + String(event.reason));
+            break;
+          }
           this.#log(`earn ${agent.agentId}: job room not ready: ${String(event.reason ?? "")}`);
           // Nothing is wrong with the room: the job is somebody else's.
           if (String(event.reason).includes(NOT_OUR_JOB)) break;
@@ -1594,12 +1602,12 @@ export class EarnHost {
         }
         // The room names the least amount for taking a job. One in hand goes on with what is set aside for its round.
         if (ledger === undefined && admission.firstRoundCents !== undefined && admission.firstRoundCents < reportedMinimum * calls)
-          throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
+          throw new ExecutorBudgetError(PAYS_TOO_LITTLE);
         if (connected && admission.firstRoundCents !== undefined) {
           const policy = this.#publicJobs(connected,ledger)!;
           const fits = (cents:number, later:boolean) => policy.firstTurnFits(cents,admission.promptBytes,calls,later);
           if (!fits(admission.firstRoundCents,admission.revision === true) || (pricedAgent(connected) && admission.laterRoundCents?.some(cents=>!fits(cents,true))))
-            throw new ExecutorBudgetError("The first model turn exceeds this job's allowance.");
+            throw new ExecutorBudgetError(PAYS_TOO_LITTLE);
         }
       };
       check();
