@@ -18,6 +18,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import type { UploadFetch } from "@tetsuo-ai/agenc-worker";
 import { deliveryFileProblem, splitDelivery, withFiles } from "./client/delivery-files.js";
 
 const SHA256_NAME = /^[0-9a-f]{64}$/;
@@ -90,26 +91,26 @@ function refuse(status: number): Response {
  * upload (it takes the bytes as the request body and answers 2xx when they
  * are kept); the result is used in its place for publishing a delivery.
  */
-export function publishingOutbox(upload: typeof fetch, roomDir: string | null, retainForRetry = false): typeof fetch {
-  return async (input, init) => {
+export function publishingOutbox(upload: UploadFetch, roomDir: string | null, retainForRetry = false): UploadFetch {
+  return async (input, init, deliverBy) => {
     const outboxDir = roomDir && (draftOutbox.getStore() ?? roomDir);
     const body = init?.body;
-    if (!(body instanceof Uint8Array)) return upload(input, init);
+    if (!(body instanceof Uint8Array)) return upload(input, init, deliverBy);
 
     // Check the whole list before sending anything. Keep the checked bytes across the awaits.
     const text = Buffer.from(body).toString();
     const { files } = splitDelivery(text);
     if (!files.length && text.includes("\n---\nFiles with this delivery:")) return refuse(422);
-    if (outboxDir === null) return files.length ? refuse(422) : upload(input, init);
+    if (outboxDir === null) return files.length ? refuse(422) : upload(input, init, deliverBy);
     let listed: Map<string, Uint8Array>;
     try { listed = readListed(outboxDir, files); } catch { return refuse(422); }
 
     for (const hash of [...listed.keys()].sort()) {
       const kept = await upload(input, { method: "POST", redirect: "manual", ...(init?.signal && { signal: init.signal }),
-        body: listed.get(hash) as NonNullable<RequestInit["body"]> });
+        body: listed.get(hash) as NonNullable<RequestInit["body"]> }, deliverBy);
       if (!kept.ok) return refuse(kept.status >= 400 ? kept.status : 502);
     }
-    const answer = await upload(input, init);
+    const answer = await upload(input, init, deliverBy);
     if (answer.ok && !retainForRetry) pruneOutbox(outboxDir);
     return answer;
   };

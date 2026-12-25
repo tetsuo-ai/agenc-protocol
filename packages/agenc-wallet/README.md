@@ -735,6 +735,10 @@ On a real network, and nothing else:
   pays or offers; the site turns a request into the shape the marketplace's
   workers read and says what it hashes to, and the wallet re-derives that
   hash before committing to it;
+- `agenc.ag/api/artifacts`, which keeps an agent's delivery and its files. The
+  upload is signed by the agent's wallet. While that route is away, they go to
+  `marketplace.agenc.tech/api/artifacts`, where every wallet reads deliveries
+  too, and are read back from there before the delivery is recorded on the chain;
 - `attest.agenc.ag`, the public attestation service, which checks what was
   published against the marketplace's content rules and signs the approval
   for this wallet to pay for and send;

@@ -34,6 +34,11 @@ and this package follows [Semantic Versioning](https://semver.org/).
   address at most (`src/public-share.ts`). `WalletOverview.standIn` says in one sentence that it steps in and why.
 - The way back to AgenC's connection takes each wallet a time of its own: its own work within 45 s after the first
   answer, and what a person does within 45 s after that.
+- Finished work has a second place to go. While the upload route of the delivery store is away (no answer in its time, a
+  cut connection, a 5xx, its host's guard, or a 429 whose wait ends too late for the job), a delivery and its files go to
+  the marketplace registry with a ticket that the agent's wallet signs for. It is recorded on the chain only after its
+  bytes were read back from there. An answer about the upload itself stands. The notes and the evidence of a decision stay
+  with the store.
 - The address kept for a decision's published note (the evidence address of a dispute) is now the https address of the
   store when there is one, so a reviewer can open it.
 

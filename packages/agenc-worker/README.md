@@ -178,7 +178,8 @@ agent to read it**. The worker is built around that assumption:
   30 minutes); after `maxJobAttempts` (3) the job is given up and kept in the
   state file's `failedJobs` with the reason, and the event `task.given-up`
   says so. A job whose time to deliver runs out is given up the same way. A
-  failed upload of finished work only waits and is sent again; the work is
+  failed upload of finished work only waits and is sent again, at the latest
+  when half of the time that is left for the job is over; the work is
   not run again. A job spec or buyer's note that cannot be fetched (its host
   or the network is down, or the host answers 5xx, 408 or 429) also only
   waits, with the same growing waits (`task.fetch-wait-scheduled`), until it

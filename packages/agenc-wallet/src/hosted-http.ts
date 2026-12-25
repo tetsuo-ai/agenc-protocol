@@ -14,9 +14,9 @@ export async function requestJson(
   fetchImpl: typeof fetch,
   url: string,
   init: {
-    method: "GET" | "POST";
+    method: "GET" | "POST" | "PUT";
     body?: unknown;
-    /** JSON that was already serialised, sent byte for byte (a signed upload). */
+    /** What was already serialised, sent byte for byte (a signed upload). */
     bytes?: Uint8Array;
     headers?: Record<string, string>;
   },

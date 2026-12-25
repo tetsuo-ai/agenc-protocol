@@ -156,6 +156,9 @@ export function validateResultUri(value: unknown): string {
   return value;
 }
 
+/** The fetch that uploads a result. `deliverBy`: until when the job can be delivered (unix ms), for an uploader that has a second place. */
+export type UploadFetch = (input: Parameters<typeof fetch>[0], init?: RequestInit, deliverBy?: number) => Promise<Response>;
+
 /**
  * POST the result body to the HTTPS uploader; the response must be JSON
  * `{ "uri": "<string>" }`. Fails closed on any non-2xx status or bad shape —
@@ -164,7 +167,8 @@ export function validateResultUri(value: unknown): string {
 export async function uploadResult(options: {
   uploaderUrl: string;
   body: Uint8Array;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: UploadFetch;
+  deliverBy?: number;
   timeoutMs?: number;
   maxResponseBytes?: number;
 }): Promise<string> {
@@ -204,7 +208,7 @@ export async function uploadResult(options: {
       // redirect handling to fetch; uploaders must answer directly.
       redirect: "manual",
       signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
-    });
+    }, options.deliverBy);
   } catch (error) {
     throw new ResultUploadError(
       `result upload failed: ${(error as Error).message}`,

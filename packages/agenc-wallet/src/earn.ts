@@ -1393,7 +1393,10 @@ export class EarnHost {
     const signal = entry.controller.signal;
     const stateDir = this.stateDir(agent.agentId);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const uploader = this.#services.resultUploader(agent.signer);
+    const uploader = this.#services.resultUploader(agent.signer, async () => {
+      const { agentIdHex } = loadState(stateDir);
+      return agentIdHex === null ? undefined : (await findAgentPda({ agentId: hexToBytes(agentIdHex) }))[0];
+    });
     // Files can go with a delivery only where there is somewhere to keep them.
     const fileLinkPrefix = uploader === null ? null : this.#services.fileLinkPrefix;
     entry.fileTransport = !!fileLinkPrefix;

@@ -12,13 +12,14 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
 import { MISSING_STATUSES, probeCandidates, type ReadCheck } from "./delivery-readability.js";
-import { createPublicUriFetcher, JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { createPublicUriFetcher, JobSpecUnreachableError, RELEASE_LANDING_MARGIN_SECS, type UploadFetch, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
 import type { DetailsCache } from "./listing-details.js";
 import { hostedDiscovery } from "./hosted-discovery.js";
 import { requestJson, record, safeAddress, tidyText } from "./hosted-http.js";
+import { retryDelay } from "./rpc-limit.js";
 import { isJobSpecText } from "./job-spec-text.js";
 import { approvedPrivateInputs } from "./private-inputs.js";
 import type { ServiceState } from "./client/discovery.js";
@@ -157,7 +158,7 @@ export interface ResultUploader {
   /** Passed to the worker runtime as `resultUploader`. */
   url: string;
   /** Passed to the worker runtime as `uploadFetch`. */
-  fetch: typeof fetch;
+  fetch: UploadFetch;
 }
 
 export interface MarketServices {
@@ -220,8 +221,12 @@ export interface MarketServices {
     onMiss?: (why: DeliveryMiss, workerIssue?: ReadCheck["workerIssue"]) => void;
     confirmMissing?: boolean;
   }): Promise<{ bytes: Uint8Array; uri: string | null } | null>;
-  /** Delivery publishing for an agent that earns, or null when unavailable. */
-  resultUploader(signer: KeyPairSigner): ResultUploader | null;
+  /**
+   * Delivery publishing for an agent that earns, or null when unavailable. `agentPda` gives the agent's registration, for
+   * a delivery and its files only: every wallet reads those from the marketplace registry too, so they go there while the
+   * store's route is away. A buyer's note and the evidence of a dispute are read from the store alone.
+   */
+  resultUploader(signer: KeyPairSigner, agentPda?: () => Promise<Address | undefined>): ResultUploader | null;
   /**
    * What a file's sha-256 is added to, to make its address in the delivery
    * store. Null when this network has nowhere to keep a delivery's files:
@@ -472,9 +477,10 @@ export interface HostedServicesOptions {
    */
   artifactBaseUrl?: string | null;
   /**
-   * Marketplace registry the AgenC kit publishes deliveries to, read only: a delivery with sha-256 `h` is served at
-   * `<base>/<h>`. It can only find a delivery (bytes that match the fingerprint); every other answer is ignored.
-   * Null or unset: deliveries are read exactly as without it.
+   * Marketplace registry the AgenC kit publishes deliveries to: a delivery with sha-256 `h` is served at `<base>/<h>`.
+   * It can only find a delivery (bytes that match the fingerprint); every other answer is ignored. A delivery of this
+   * wallet goes there too while `artifactUploadUrl` is away, with a ticket from `/api/artifact-upload-tickets` on the
+   * same host. Null or unset: deliveries are read and published exactly as without it.
    */
   artifactRegistryUrl?: string | null;
   /** Control files per delivery store address; defaults to `FIXED_STORE_OBJECTS` (tests give their own). */
@@ -558,6 +564,27 @@ export function artifactUploadMessage(sha256: string, wallet: string, ts: number
   return `agenc.ag artifact upload\nsha256: ${sha256}\nwallet: ${wallet}\nts: ${ts}`;
 }
 
+/** The message a wallet signs for a ticket that lets one file into the marketplace registry. */
+export function registryTicketMessage(file: { authority: string; agentPda?: string | undefined; artifactSha256: string; sizeBytes: string; issuedAt: string }): string {
+  return ["AgenC artifact upload ticket v1", `authority=${file.authority}`, `agentPda=${file.agentPda ?? ""}`,
+    `artifactSha256=${file.artifactSha256}`, `sizeBytes=${file.sizeBytes}`, `issuedAt=${file.issuedAt}`].join("\n");
+}
+
+/** What the store's route gets to answer an upload. */
+const STORE_UPLOAD_MS = 60_000;
+/** A route that took longer than this to fail is asked last for a minute, so that a delivery with files waits for it once. */
+const STORE_SLOW_MS = 3_000;
+const STORE_LAST_MS = 60_000;
+
+/**
+ * Whether the store's route is away: it failed, its host answered in its place, or it takes the file only when the job is
+ * nearly over. Every other refusal is about this very upload, and it stands.
+ */
+function routeAway({ status, headers }: Response, leftMs: number): boolean {
+  return status >= 500 || headers.has("x-vercel-mitigated") || headers.get("x-vercel-error")?.startsWith("DEPLOYMENT_") === true ||
+    (status === 429 && (retryDelay(headers, Date.now()) ?? 0) + RELEASE_LANDING_MARGIN_SECS * 1000 >= leftMs);
+}
+
 /**
  * Three small deliveries that are in the production store today. A wallet that just started has no object of its
  * own to check the store with, so it asks for these; they must stay in the store (replace a name if one is removed).
@@ -632,8 +659,24 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     if (artifactBaseUrl === null || !HEX64.test(hash)) return { state: "unreachable" };
     return readFileAt(ownStoreFetcher, `${artifactBaseUrl}/artifacts/${hash}`, hash, timeoutMs);
   };
-  const readRegistry = (hash: string) => artifactRegistryUrl === null ? null
-    : readFileAt(publicFetcher, `${artifactRegistryUrl}/${hash}`, hash);
+  const readRegistry = (hash: string, timeoutMs?: number) => artifactRegistryUrl === null ? null
+    : readFileAt(publicFetcher, `${artifactRegistryUrl}/${hash}`, hash, timeoutMs);
+  /** Put one file into the registry. True only once it was read back from where every wallet reads it. */
+  async function putInRegistry(raw: Uint8Array, hash: string, authority: Address, agentPda: Address | undefined,
+    sign: (text: string) => Promise<string>): Promise<boolean> {
+    if (artifactRegistryUrl === null) return false;
+    const there = async () => (await readRegistry(hash, 15_000))?.state === "found";
+    // An earlier try may have brought it there. That saves a ticket: a wallet gets only a few in a quarter of an hour.
+    if (await there()) return true;
+    const file = { authority, ...(agentPda && { agentPda }), artifactSha256: hash, sizeBytes: String(raw.length), issuedAt: new Date(now()).toISOString() };
+    const asked = await requestJson(fetchImpl, new URL("/api/artifact-upload-tickets", artifactRegistryUrl).href,
+      { method: "POST", body: { ...file, signature: await sign(registryTicketMessage(file)) } }, { timeoutMs: 15_000, maxBytes: 64 * 1024 });
+    const ticket = record(asked.body)?.ticket;
+    if (asked.status !== 201 || typeof ticket !== "string") return false;
+    const sent = await requestJson(fetchImpl, `${artifactRegistryUrl}/${hash}`, { method: "PUT", bytes: raw,
+      headers: { "content-type": "application/octet-stream", "x-agenc-artifact-upload-ticket": ticket } }, { timeoutMs: STORE_UPLOAD_MS, maxBytes: 64 * 1024 });
+    return sent.status === 201 && await there();
+  }
   // Role comes from the source of the address, even when the worker names a path on a store's host.
   async function readDelivery(hash: string, data: Uint8Array, confirmMissing: boolean) {
     const pointer = decodeResultPointer(data);
@@ -667,6 +710,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     return false;
   };
 
+  /** Until when the store's route is asked last, on the clock of this process, which nobody sets. */
+  let storeLastUntil = 0;
   let info: { at: number; moderator: Address } | null = null;
 
   /**
@@ -1001,23 +1046,21 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       return null;
     },
 
-    resultUploader(signer) {
+    resultUploader(signer, agentPda) {
       if (artifactUploadUrl === null) return null;
-      const upload: typeof fetch = async (_input, init) => {
-        const raw = init?.body;
-        if (!(raw instanceof Uint8Array)) {
-          throw new Error("delivery upload expects raw bytes");
-        }
-        // Said as the store would: these bytes are refused, whenever they are sent.
-        if (raw.length > MAX_RESULT_BYTES) return new Response(null, { status: 413, statusText: "delivery is larger than the store accepts" });
-        const digest = sha256Hex(raw);
-        const ts = now();
-        const message = new TextEncoder().encode(
-          artifactUploadMessage(digest, signer.address, ts),
-        );
-        const [signed] = await signer.signMessages([{ content: message, signatures: {} }]);
+      const sign = async (text: string): Promise<string> => {
+        const [signed] = await signer.signMessages([{ content: new TextEncoder().encode(text), signatures: {} }]);
         const signature = signed?.[signer.address];
         if (signature === undefined) throw new Error("delivery upload could not be signed");
+        return Buffer.from(signature).toString("base64");
+      };
+      // The worker runtime wants exactly `{ "uri": ... }`. The delivery is addressed by its fingerprint, wherever it is kept.
+      const kept = (digest: string, headers: Record<string, string> = {}) => new Response(
+        JSON.stringify({ uri: `agenc://result/sha256/${digest}` }),
+        { status: 200, headers: { "content-type": "application/json", ...headers } },
+      );
+      const toStore = async (raw: Uint8Array, digest: string, timeoutMs: number): Promise<Response> => {
+        const ts = now();
         const response = await fetchImpl(artifactUploadUrl, {
           method: "POST",
           redirect: "error",
@@ -1025,13 +1068,13 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
             "content-type": "application/octet-stream",
             "x-agenc-wallet": signer.address,
             "x-agenc-ts": String(ts),
-            "x-agenc-signature": Buffer.from(signature).toString("base64"),
+            "x-agenc-signature": await sign(artifactUploadMessage(digest, signer.address, ts)),
           },
           body: raw as unknown as NonNullable<RequestInit["body"]>,
-          signal: AbortSignal.timeout(60_000),
+          signal: AbortSignal.timeout(timeoutMs),
         });
         if (!response.ok) {
-          return new Response(null, { status: response.status });
+          return new Response(null, { status: response.status, headers: response.headers });
         }
         const stored = record(await response.json().catch(() => null));
         if (stored?.sha256 !== digest) {
@@ -1042,12 +1085,36 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         const address = artifactBaseUrl === null ? null : `${artifactBaseUrl}/artifacts/${digest}`;
         const proven = address !== null && stored.bytes === raw.length && stored.uri === address;
         knownInStore = digest;
-        // The worker runtime wants exactly `{ "uri": ... }`. The delivery is
-        // addressed by its fingerprint; the store keeps it at that address.
-        return new Response(
-          JSON.stringify({ uri: `agenc://result/sha256/${digest}` }),
-          { status: 200, headers: { "content-type": "application/json", ...(proven ? { [STORE_CONFIRMED_HEADER]: "1" } : {}) } },
-        );
+        return kept(digest, proven ? { [STORE_CONFIRMED_HEADER]: "1" } : {});
+      };
+      const upload: UploadFetch = async (_input, init, deliverBy = Infinity) => {
+        const raw = init?.body;
+        if (!(raw instanceof Uint8Array)) {
+          throw new Error("delivery upload expects raw bytes");
+        }
+        // Said as the store would: these bytes are refused, whenever they are sent.
+        if (raw.length > MAX_RESULT_BYTES) return new Response(null, { status: 413, statusText: "delivery is larger than the store accepts" });
+        const digest = sha256Hex(raw);
+        if (agentPda === undefined || artifactRegistryUrl === null) return toStore(raw, digest, STORE_UPLOAD_MS);
+        const inRegistry = async () => {
+          try { return await putInRegistry(raw, digest, signer.address, await agentPda(), sign); } catch { return false; }
+        };
+        if (performance.now() < storeLastUntil && await inRegistry()) return kept(digest);
+        // Close to the end of the job the route gets a quarter of the time that is left.
+        const left = deliverBy - now(), asked = performance.now();
+        let answer: Response | undefined;
+        let silence: unknown;
+        try {
+          answer = await toStore(raw, digest, left > 0 ? Math.floor(Math.min(STORE_UPLOAD_MS, Math.max(5_000, left / 4))) : STORE_UPLOAD_MS);
+          if (!routeAway(answer, deliverBy - now())) return answer;
+        } catch (error) {
+          silence = error;
+        }
+        if (performance.now() - asked > STORE_SLOW_MS) storeLastUntil = performance.now() + STORE_LAST_MS;
+        if (await inRegistry()) return kept(digest);
+        // Both are away: what the route said, or that it said nothing. The worker tries again later.
+        if (answer === undefined) throw silence;
+        return answer;
       };
       return { url: artifactUploadUrl, fetch: upload };
     },

@@ -37,6 +37,7 @@ import {
   clearWorkerPause,
   DEFAULT_MAX_FETCH_WAIT_MS,
   DEFAULT_RETRY_DELAY_MS,
+  deliverableUntil,
   processCandidate,
   resumeOpenClaim,
   type WorkerAgent,
@@ -337,6 +338,30 @@ describe("a job whose work keeps failing", () => {
       waitOut();
     }
     expect(loadState(stateDir).failedJobs).toEqual([]);
+  });
+
+  it.each([[7200, [60, 240, 960, 1800, 1800]], [600, [60, 240, 300, 300]], [40, [20, 20]], [20, [15, 15]]])(
+    "comes back with finished work before half of the time that is left is over (%i seconds left)", async (left, waits) => {
+    const now = () => Math.floor(Date.now() / 1000), deadline = now() + left;
+    const { stateDir, ctx, waitOut } = await heldJob({ task: taskData(TaskStatus.InProgress, { deadline: BigInt(deadline) }) });
+    ctx.clusterTime = async () => now();
+    ctx.config.executor = [process.execPath, "-e", "process.stdout.write('Finished work.')", "{prompt}"];
+    ctx.config.resultUploader = "https://store.example/upload";
+    const told: unknown[] = [], waited: number[] = [];
+    ctx.uploadFetch = async (_input, _init, deliverBy) => { told.push(deliverBy); return new Response(null, { status: 503 }); };
+    for (const _try of waits) {
+      const before = Date.now();
+      await resumeOpenClaim(ctx, agent);
+      waited.push((Date.parse(loadState(stateDir).openClaim!.retryAt!) - before) / 1000);
+      waitOut();
+    }
+    for (const [index, wait] of waits.entries()) expect(Math.abs(waited[index]! - wait)).toBeLessThan(3);
+    // The uploader knows until when the job can be delivered.
+    expect(told).toEqual(waits.map(() => deadline * 1000));
+  });
+
+  it("a job can be delivered until its deadline or the end of its claim, whichever comes first", () => {
+    expect([deliverableUntil(500n, 400n), deliverableUntil(300, 400), deliverableUntil(0n, 400n), deliverableUntil(0n, 0n)]).toEqual([400_000, 300_000, 400_000, Infinity]);
   });
 
   it("returns an expired chosen claim to its owner in the journal", async () => {

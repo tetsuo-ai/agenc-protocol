@@ -57,7 +57,7 @@ export class RpcBusyError extends Error {
 }
 
 /** Retry-After takes precedence. A reset can be a Unix timestamp or seconds from now. */
-function retryDelay(headers: Headers | undefined, now: number): number | null {
+export function retryDelay(headers: Headers | undefined, now: number): number | null {
   const retry = headers?.get?.("retry-after");
   if (retry) {
     const seconds = Number(retry);

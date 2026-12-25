@@ -101,6 +101,7 @@ import {
   ResultUploadError,
   sha256Hex,
   uploadResult,
+  type UploadFetch,
 } from "./result.js";
 import {
   acquireStateLock,
@@ -204,6 +205,8 @@ export const DEFAULT_MAX_JOB_ATTEMPTS = 3;
 export const DEFAULT_RETRY_DELAY_MS = 60_000;
 /** The longest wait between two attempts. */
 export const MAX_RETRY_DELAY_MS = 30 * 60_000;
+/** The shortest pause before finished work is sent to the uploader again, close to the end of the job. */
+const LEAST_UPLOAD_PAUSE_MS = 15_000;
 /** Jobs given up in a row before no new job is taken. */
 export const DEFAULT_MAX_FAILED_JOBS_IN_A_ROW = 3;
 /**
@@ -293,8 +296,8 @@ export type WorkerContext = {
   fetchUri?: UriFetcher;
   /** Trusted resolver for agenc:// job-spec content addresses (embedders only). */
   resolveAgencUri?: UriFetcher;
-  /** Injectable fetch for the result uploader (tests). */
-  uploadFetch?: typeof fetch;
+  /** The embedder's own fetch for the result uploader. */
+  uploadFetch?: UploadFetch;
   readReviewArtifact?: (hash: string) => Promise<Uint8Array | null>;
   /** SDK content-rails transport used to resolve anchored change requests. */
   taskThreadTransport?: ReturnType<typeof taskThread.createContentTransport>;
@@ -1475,6 +1478,8 @@ function noteJobFailure(
   reason: string,
   options: {
     finishedWork?: boolean;
+    /** Until when the job can be delivered (unix ms). */
+    deliverBy?: number;
     rewardAmount?: bigint;
     noRetry?: true;
     /** The work itself ran and failed (see `giveUpJob`). */
@@ -1503,7 +1508,10 @@ function noteJobFailure(
     });
     return;
   }
-  const retryAt = new Date(Date.now() + retryDelayMs(ctx, failures)).toISOString();
+  // Work that only waits for its upload comes again before half of the time that is left is over.
+  const left = (options.deliverBy ?? Infinity) - Date.now();
+  const wait = Math.min(retryDelayMs(ctx, failures), left > 0 ? Math.max(LEAST_UPLOAD_PAUSE_MS, left / 2) : Infinity);
+  const retryAt = new Date(Date.now() + wait).toISOString();
   state.openClaim = { ...marker, failures, retryAt, lastFailure: line };
   saveState(ctx.stateDir, state);
   ctx.log({
@@ -2205,12 +2213,18 @@ function executionBytes(intent: ExecutionIntent): Uint8Array {
   return new Uint8Array(Buffer.from(intent.resultBytesBase64, "base64"));
 }
 
+/** Until when a job can be delivered (unix ms): its deadline or the end of its claim. Zero is no limit. */
+export function deliverableUntil(...ends: (bigint | number)[]): number {
+  return 1000 * Math.min(...ends.map(Number).filter((end) => end > 0));
+}
+
 /** Resume upload/submission from persisted stdout; the executor is never rerun. */
 async function continueExecutedResult(
   ctx: WorkerContext,
   agent: WorkerAgent,
   task: Address,
   execution: ExecutionIntent,
+  deliverBy: number,
 ): Promise<ProcessOutcome> {
   const resultBytes = executionBytes(execution);
   let resultUri: string;
@@ -2232,6 +2246,7 @@ async function continueExecutedResult(
       resultUri = await uploadResult({
         uploaderUrl: ctx.config.resultUploader,
         body: resultBytes,
+        deliverBy,
         ...(ctx.uploadFetch !== undefined
           ? { fetchImpl: ctx.uploadFetch }
           : {}),
@@ -2242,6 +2257,7 @@ async function continueExecutedResult(
       const refused = error instanceof ResultUploadError && error.final;
       noteJobFailure(ctx, task, refused ? `the delivery cannot be sent as it is: ${reason}` : `upload failed: ${reason}`, {
         finishedWork: !refused,
+        deliverBy,
       });
       return { status: "execution-failed", task, reason };
     }
@@ -2307,6 +2323,7 @@ async function runAndSaveResult(
   const binding = { task, seller: agent.agentPda, deadline: decodedTask.deadline, spec: payload, privateInputs, listingMetadata: serviceMetadata ?? null,
     listing: (evidenceState.openClaim?.listing as Address | undefined) ?? null };
   let stdout: Buffer;
+  let claimEnds = 0n;
   let watch: ReturnType<typeof setInterval> | undefined;
   /** Why the claim clock could not be read while this run was under way. */
   let clockFailure: unknown;
@@ -2325,6 +2342,7 @@ async function runAndSaveResult(
     const currentExecutor = ctx.executorIdentity?.();
     const liveClaim = await readClaim(ctx,agent,task);
     if (!liveClaim) throw new Error("The worker could not verify its claim.");
+    claimEnds = liveClaim.expiresAt;
     if (ctx.modelSpendDir) {
       const directory = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
       const { revisionSubmissionCount: round = 0, ranWork, lastFailure } = evidenceState.openClaim ?? {};
@@ -2556,7 +2574,7 @@ async function runAndSaveResult(
   };
   saveState(ctx.stateDir, executedState);
   if (marker.chosen) { recordRoomResult(ctx.stateDir, executedState.openClaim); return { status: "held", task }; }
-  return continueExecutedResult(ctx, agent, task, execution);
+  return continueExecutedResult(ctx, agent, task, execution, deliverableUntil(decodedTask.deadline, claimEnds));
 }
 
 /** Resolve the exact service bought, including after the seller edits its listing. */
@@ -3901,7 +3919,7 @@ export async function resumeOpenClaim(
       task,
       phase: marker.phase,
     });
-    return continueExecutedResult(ctx, agent, task, marker.execution);
+    return continueExecutedResult(ctx, agent, task, marker.execution, deliverableUntil(decodedTask.deadline, claim.expiresAt));
   }
 
   if (marker.phase === "claiming") {

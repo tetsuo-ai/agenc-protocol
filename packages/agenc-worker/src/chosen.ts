@@ -13,7 +13,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import {
   claimFeeReserve, claimFundingRequirement, claimDepositFor, expectedWorkerPayout, jobTitle, processCandidate, cachedJobRefusal,
-  readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY, SHARED_JOB, TOO_LITTLE_TIME,
+  deliverableUntil, readClaim, readClaimAccountRentMinimums, workerRecordShortfall, resumeOpenClaim, RELEASE_LANDING_MARGIN_SECS, LOCAL_ROOM_NOT_READY, SHARED_JOB, TOO_LITTLE_TIME,
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
@@ -685,7 +685,8 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
     assertAuthorized();
     const { resultHashHex, rewardAmount, resultBytesBase64 } = execution;
     const resultUri = ctx.config.resultUploader ? await uploadResult({ uploaderUrl: ctx.config.resultUploader,
-      body: new Uint8Array(Buffer.from(resultBytesBase64, "base64")), ...(ctx.uploadFetch && { fetchImpl: ctx.uploadFetch }) }) : resultPlaceholderUri(resultHashHex);
+      body: new Uint8Array(Buffer.from(resultBytesBase64, "base64")), deliverBy: deliverableUntil(held.deadline, held.expiresAt),
+      ...(ctx.uploadFetch && { fetchImpl: ctx.uploadFetch }) }) : resultPlaceholderUri(resultHashHex);
     prepare({ resultHashHex, rewardAmount, resultUri, preparedAt: new Date().toISOString() });
     ix = await deliveryInstruction(ctx, agent, held, read.task, resultHashHex);
   } else {

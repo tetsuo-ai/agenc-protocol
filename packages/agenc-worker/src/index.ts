@@ -74,6 +74,7 @@ export {
   sha256Hex,
   uploadResult,
   validateResultUri,
+  type UploadFetch,
 } from "./result.js";
 export {
   AGENT_ACCOUNT_RENT_LAMPORTS,
