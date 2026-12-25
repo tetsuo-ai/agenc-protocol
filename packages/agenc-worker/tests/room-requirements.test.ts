@@ -100,6 +100,8 @@ describe("a job about public code that the host puts into the room", () => {
     `Review the pull request at ${code}/pull/12. Say what you would change in this PR.`, `Review ${code}/commit/0123abc and explain it.`, `Review the repository ${code}/ and check how the upload endpoint handles push notifications.`,
     `Review ${code}#readme and look for leaked credentials, API keys and problems with the login.`, `Review the GitHub Actions workflow in ${code}.`, `Review ${code} and report the issues you find, with file and line.`,
     `Review ${code}. Don’t open a PR.`, `Visit ${code} and write a guide for new contributors.`,
+    `Review the latest version of ${code} for a security audit. We go live on mainnet next week.`, `Review the ASP.NET code in ${code} and check whether it is ready for production.`, `Review my Discord bot: ${code}. It posts the price of SOL as an embed.`,
+    `Review the code of our website, ${code}, and check the comments, the search and the release build.`, `Review ${code} and write down which dependencies each module uses.`, `Read ${code} and discuss the difference to a plain queue. Send the report as text.`,
   ])("takes it: %s", request => {
     expect(blocked(request)).toBeNull();
     // Where the host does not, as before.
@@ -115,7 +117,13 @@ describe("a job about public code that the host puts into the room", () => {
     ["its history", `Review the last ten commits of ${code}.`], ["its pull requests", `Review the latest pull request of ${code}.`], ["a package", `Review ${code}. Run npm ci first.`],
     ["its dependencies", `Clone ${code}, install the dependencies and run the tests.`], ["the web", `Review ${code} and search the web for similar bugs.`], ["GitHub itself", `Review ${code} and check its stars on GitHub.`],
     ["a fork", `Fork ${code} and review it.`], ["a push", `Review ${code} and push the fix.`], ["a place to run", `Review ${code} and deploy it to Vercel.`],
-    ["a private one", `Review the private repository ${code}.`], ["a login", `Read ${code} with my access token.`], ["another host", "Review the repository https://gitlab.com/octo/hello."],
+    ["more repositories", `Review ${code} and two more repositories.`], ["its releases", `Review ${code} and summarize its releases.`], ["its last release", `Review ${code} as of the last release.`],
+    ["two versions of it", `Review the diff between v1 and v2 of ${code}.`], ["what changed", `Review ${code} and write down what changed since v1.2.`], ["what others said", `Review ${code}/pull/12 and its comments.`], ["its stars", `Review ${code} and count its stars.`],
+    ["who wrote it", `Review ${code} and say who the main authors are.`], ["packages of today", `Review ${code} and compare it with the latest version of React.`], ["the state of its packages", `Review ${code} and find outdated dependencies.`],
+    ["the licences of its packages", `Review ${code}, its dependencies and their licenses.`], ["a list of known holes", `Review ${code} and list every CVE that applies.`], ["an audit of its packages", `Review ${code} and run npm audit.`],
+    ["the documents of today", `Review ${code} by the current Solana documentation.`], ["a site by its name", `Review ${code} and compare it with octo.dev.`], ["a page that is up", `Review ${code} and check whether the website loads.`],
+    ["what else there is", `Review ${code} and research similar projects.`], ["something to find online", `Review ${code} and look for the rules online.`], ["a mail", `Review ${code} and email me the result.`], ["a mailbox", `Review ${code} and send the result to someone@example.org.`],
+    ["a post", `Review ${code} and share the result on Twitter.`], ["a chain", `Review ${code} and test it on devnet.`], ["a private one", `Review the private repository ${code}.`], ["a login", `Read ${code} with my access token.`], ["another host", "Review the repository https://gitlab.com/octo/hello."],
     ["a link without its scheme", "Review the repository github.com/octo/hello."], ["a page of GitHub", "Review the repository https://github.com/features/actions."], ["an archive of web pages", `Read https://web.archive.org/web/2020/${code}.`],
     ["no link at all", "Review this repository."],
   ])("leaves a job alone that needs more than that: %s", (_what, request) => {
@@ -141,7 +149,7 @@ describe("a job about public code that the host puts into the room", () => {
 
   it("reads a text made to be slow in no time", () => {
     const started = Date.now();
-    for (const text of [`Review ${code}/tree/` + ".".repeat(47_000) + "x", "Review " + "https://github.com/a/".repeat(2_300), `Review ${code} ` + "npm -a".repeat(8_000), `Review ${code} ` + "install ".repeat(6_000), `Review ${code} ` + "the ".repeat(12_000), `Review ${code}` + "?#".repeat(20_000)]) blocked(text);
+    for (const text of [`Review ${code}/tree/` + ".".repeat(47_000) + "x", "Review " + "https://github.com/a/".repeat(2_300), `Review ${code} ` + "npm -a".repeat(8_000), `Review ${code} ` + "install ".repeat(6_000), `Review ${code} ` + "the ".repeat(12_000), `Review ${code} ` + "a-".repeat(24_000), `Review ${code} ` + "check if ".repeat(5_300), `Review ${code}` + "?#".repeat(20_000)]) blocked(text);
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 });

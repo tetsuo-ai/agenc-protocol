@@ -51,7 +51,7 @@ const PAGES = new Set(["apps", "collections", "customer-stories", "enterprise", 
   "readme", "resources", "search", "security", "settings", "site", "solutions", "sponsors", "stars", "team", "topics", "trending", "users"]);
 /** What a link's rest asks for: the code as it is, or that of a branch, a tag, a commit or a pull request. Null for a page that is no code. */
 function codeRef(rest: string): string | null {
-  const [kind, first] = rest.replace(/[.,;:!]+$/, "").split("/").slice(1);
+  const [kind, first] = rest.slice(0, 2_000).replace(/[.,;:!]+$/, "").split("/").slice(1);
   if (kind === undefined) return "HEAD";
   if (kind === "pull") return /^[1-9]\d{0,9}$/.test(first ?? "") ? `pull/${first}` : null;
   if (kind === "commit") return /^[\da-f]{7,64}$/i.test(first ?? "") ? first! : null;
@@ -89,18 +89,30 @@ function withoutItsCode({ request, acceptance }: Brief): string | null {
     .replace(/[ \t]+/g, " ");
 }
 /**
- * What only the network has, beside the code: another address, GitHub itself and what stands there, the code's history, a
- * package to install, a place to send something to, a login. The archive holds the files alone. A word too many here leaves
- * a job alone, as before.
+ * What only the network has, beside the code. The archive holds the files alone. A word too many here leaves a job alone,
+ * as before.
  */
 const ELSEWHERE = new RegExp([
-  "https?://", "\\bwww\\.", "\\b(?:github|gitlab|bitbucket|npmjs|pypi|docker ?hub|repo(?:sitory)?)\\b",
+  // Another address, a site by its name, another repository.
+  "https?://", "\\bwww\\.", "[\\w.+-]@[a-z\\d-]+\\.[a-z]", "\\b(?!(?:asp|ado|vb)\\.)[\\w-]{1,63}\\.(?:com|org|net|dev|app|xyz|ai|io|gg|eu)\\b(?!\\.\\w)",
+  "\\b(?:github|gitlab|bitbucket|npmjs|pypi|docker ?hub|readthedocs|stack ?overflow|wikipedia|youtube|google (?:for|it|docs?|drive|sheets?))\\b", "\\brepo(?:s|sitor(?:y|ies))?\\b",
+  // What stands on GitHub beside the code, and the code's history.
   "\\b(?:prs?|pull[ -]requests?)\\b", "#\\d+\\b", "\\b(?:issue|ticket)s? (?:no\\.? ?|number )?\\d+\\b", "\\b(?:open|closed|existing|reported|linked) (?:issue|ticket)s?\\b", "\\bissue (?:tracker|list|page)\\b",
-  "\\b(?:commit|git|version|revision) (?:history|log|messages?)\\b", "\\bgit (?:log|blame|bisect|push|pull|fetch)\\b", "\\b(?:last|latest|recent|previous|past)(?: \\w+)? commits?\\b",
-  "\\b(?:list|count|number of|top|who)\\b[^\\n.]{0,30}\\bcontributors\\b", "\\b(?:the|its|their) wiki\\b", "\\bworkflow runs?\\b", "\\bci (?:runs?|logs?)\\b",
-  "\\b(?:npm|pnpm|yarn|pip3?|pipx|poetry|cargo|composer|gem|bundle|brew|apt(?:-get)?|docker(?:[ -]compose)?)(?: -\\S+)* (?:ci|i|install|add|get|pull|update|upgrade|build|run|test|up)\\b", "\\bnpx\\b", "\\bgo (?:get|install|build|run|test|mod)\\b",
+  "\\b(?:commit|git|version|revision) (?:history|log|messages?)\\b", "\\bgit (?:log|blame|bisect|diff|push|pull|fetch)\\b", "\\b(?:last|latest|recent|previous|past)(?: \\w+)? (?:commits?|releases?)\\b",
+  "\\breleases\\b", "\\brelease notes\\b", "\\b(?:diff|difference|change)s? (?:between|since)\\b", "\\bsince (?:v?\\d|(?:the )?(?:last|version)\\b)", "\\b(?:its|their|review(?:er)?s?'?) comments\\b", "\\bdiscussions\\b",
+  "\\b(?:stars|forks|stargazers)\\b", "\\b(?:list|count|number of|top|who)\\b[^\\n.]{0,30}\\b(?:contributors|maintainers|authors)\\b", "\\b(?:the|its|their) wiki\\b", "\\bworkflow runs?\\b", "\\bci (?:runs?|logs?)\\b",
+  // Packages, and what is known about them.
+  "\\b(?:npm|pnpm|yarn|pip3?|pipx|poetry|cargo|composer|gem|bundle|brew|apt(?:-get)?|docker(?:[ -]compose)?)(?: -\\S+)* (?:ci|i|install|add|get|pull|update|upgrade|build|run|test|up|audit|outdated)\\b", "\\bnpx\\b", "\\bgo (?:get|install|build|run|test|mod)\\b",
   "\\binstall(?:s|ing)?\\b[^\\n.]{0,60}\\b(?:dependenc(?:y|ies)|packages?|modules?|librar(?:y|ies)|requirements?|it|them)\\b",
+  "\\b(?:licen[cs]es?|outdated|vulnerab\\w+|updates?|upgrade)\\b[^\\n.]{0,40}\\bdependenc(?:y|ies)\\b", "\\bdependenc(?:y|ies)\\b[^\\n.]{0,40}\\b(?:licen[cs]es?|outdated|up[ -]to[ -]date|vulnerab\\w+|updates?|newer)\\b", "\\bcves?\\b",
+  // What is true today, and looking for it.
+  "\\b(?:latest|newest|current) versions? of (?!(?:(?:this|the|my|our) )?code\\b)", "\\b(?:latest|newest|current|recent|today's) (?:\\w+ )?(?:releases?|docs|documentation|news|prices?|rates?|trends?|guidelines|advisor(?:y|ies))\\b",
+  "\\b(?:search|look|check|find|read|compare|research|published|available)\\b[^\\n.]{0,30}\\bonline\\b", "\\bresearch\\b", "\\bcompetitors?\\b", "\\bsimilar (?:projects?|code|tools?|products?|apps?)\\b",
+  "\\b(?:visit|open|load|try|crawl|scrape|compare|whether|if)\\b[^\\n.]{0,40}\\b(?:web ?sites?|web ?pages?|home ?page|(?:live|public|hosted|deployed) (?:app|demo|site|version|api|contract|program))\\b",
+  // A place to send something to or to run it, and a login.
   "\\b(?:fork|push|deploy|upload|host|publish) (?:it|them|this|to|and|(?:the|your|my|our|a|all) (?:\\w+ )?(?:codes?|changes?|fix(?:es)?|patch(?:es)?|branch(?:es)?|commits?|results?|files?|reports?|builds?|packages?|apps?|sites?|demos?|contracts?|services?|projects?|versions?))\\b",
+  "\\b(?:e-?mail|dm|message|call|contact|notify) (?:me|us|them|it|the (?:results?|reports?|findings))\\b", "\\b(?:post|share|send|submit|put|announce)\\b[^\\n.]{0,40}\\b(?:on|to|in|via) (?:twitter|x|reddit|discord|telegram|slack|linkedin|medium|notion|(?:my|our) (?:\\w+ )?(?:server|site|blog|channel|account))\\b",
+  "\\b(?:test|try|run|execute|verify|check|call|simulate|compare)\\b[^\\n.]{0,60}\\b(?:on|against|with) (?:the )?(?:solana )?(?:mainnet|devnet|testnet|(?:staging|production|live) (?:server|system|network|site|api|data))\\b",
   "\\bprivate (?:code|project)\\b", "\\b(?:invite|add) you\\b", "\\b(?:log|sign) in (?:to|at|with)\\b", "\\b(?:with (?:my|our|this|these)|us(?:e|ing) (?:my|our|the|this|these)) (?:\\w+ )?(?:login|credentials?|password|token|api key)\\b",
 ].join("|"), "i");
 
