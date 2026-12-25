@@ -159,12 +159,14 @@ it("checks a dispute whose outcome is unknown before anything else, and sends it
   expect((await w.wallet.reviewRecord(sellerJob.id)).entries.filter(entry => entry.action === "dispute")).toHaveLength(1);
 }, 120_000);
 
-it.each(["reject", "change"] as const)("sends a %s that failed after its evidence was published again, once, with the same evidence", async action => {
+it.each(["reject", "change"] as const)("sends a %s that failed again, once, with the same evidence", async action => {
+  // A change request publishes its note first. The note of a turn-down goes out once the turn-down counts.
+  const notePublic = action === "change";
   const net = { down: false, posts: 0, failures: 0 };
   w = await startWorld({
     services: services => ({ ...services, async postChangeRequest(envelope, signer) {
       await services.postChangeRequest!(envelope, signer);
-      if (envelope.role === "buyer") net.down = ++net.posts === 1;
+      if (envelope.role === "buyer") net.down = ++net.posts === 1 && notePublic;
     } }),
     transport: base => ({ ...base, async getLatestBlockhash() {
       if (net.down) { net.down = false; net.failures += 1; throw unreachable(); }
@@ -181,6 +183,7 @@ it.each(["reject", "change"] as const)("sends a %s that failed after its evidenc
   const note = "The second line is missing.";
   const draft = await w.wallet.draftReview(job.id, action, note);
   const before = await w.balance(agent.address);
+  net.down = !notePublic;
   const failed = await w.wallet.confirmReview(job.id, draft, true).then(() => null, (cause: unknown) => cause as WalletError);
   expect(net.failures).toBe(1);
   const name = action === "reject" ? "rejection" : "change request";
@@ -190,19 +193,20 @@ it.each(["reject", "change"] as const)("sends a %s that failed after its evidenc
   expect((await w.wallet.getJob(job.id, true)).status).toBe("delivered");
   const record = await w.wallet.reviewRecord(job.id);
   const evidence = record.publication!.published!;
-  expect(evidence).toHaveLength(1);
+  expect(evidence).toHaveLength(notePublic ? 1 : 0);
   expect(record.publication).toMatchObject({ action, confirmed: false, notSent: true, review: { note, attachments: [] },
     intendedDelivery: { submissionCount: quote.submissionCount, deliveryHash: quote.deliveryHash } });
   expect(record.quote!.actions).toContain(action);
   await w.wallet.confirmReview(job.id, { action, quoteId: record.quote!.id, note: record.publication!.review!.note,
     attachments: record.publication!.review!.attachments }, true);
-  expect(net.posts).toBe(2);
+  expect(net.posts).toBe(notePublic ? 2 : 1);
   expect((await w.wallet.getJob(job.id, true)).status).toBe(action === "reject" ? "in_review" : "changes_requested");
   const cost = action === "reject" ? quote.rejectionTotal.lamports : quote.fee.lamports;
   expect(charges(agent.id)).toEqual([cost]);
   if (action === "reject") expect(before - await w.balance(agent.address)).toBe(BigInt(cost));
   const after = await w.wallet.reviewRecord(job.id);
-  expect(after.entries.filter(entry => entry.action === action)).toEqual([expect.objectContaining({ hash: evidence[0], note })]);
+  expect(after.entries.filter(entry => entry.action === action)).toEqual([expect.objectContaining({ hash: after.publication!.published![0], note })]);
+  if (notePublic) expect(after.publication!.published).toEqual(evidence);
   expect(after.publication!.notSent).toBeUndefined();
   await expect(w.wallet.confirmReview(job.id, { ...draft, quoteId: record.quote!.id }, true)).rejects.toThrow();
   expect(charges(agent.id)).toHaveLength(1);

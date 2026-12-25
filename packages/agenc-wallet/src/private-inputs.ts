@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Address, type KeyPairSigner } from "@solana/kit";
 import { findClaimPda, getTaskClaimDecoder, getTaskClaimDiscriminatorBytes, taskThread, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
@@ -55,6 +55,7 @@ export class ExchangeJournal {
     const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
     writePrivateFileAtomic(join(this.dir, digest(id)), Buffer.concat([nonce, cipher.getAuthTag(), data]));
   }
+  remove(id: string) { rmSync(join(this.dir, digest(id)), { force: true }); }
 }
 
 export interface ExchangeFile extends PrivateFileView { base64: string }

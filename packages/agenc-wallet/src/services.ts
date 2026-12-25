@@ -12,9 +12,9 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
 import { MISSING_STATUSES, probeCandidates, type ReadCheck } from "./delivery-readability.js";
-import { createPublicUriFetcher, JobSpecUnreachableError, RELEASE_LANDING_MARGIN_SECS, type UploadFetch, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { createPublicUriFetcher, isDefiniteHttpRefusal, JobSpecUnreachableError, RELEASE_LANDING_MARGIN_SECS, type UploadFetch, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
-import { usesScopedRequests } from "./transport-scope.js";
+import { abortableTransport, usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
 import type { DetailsCache } from "./listing-details.js";
 import { hostedDiscovery } from "./hosted-discovery.js";
@@ -225,7 +225,8 @@ export interface MarketServices {
   /**
    * Delivery publishing for an agent that earns, or null when unavailable. `agentPda` gives the agent's registration, for
    * a delivery and its files only: every wallet reads those from the marketplace registry too, so they go there while the
-   * store's route is away. A buyer's note and the evidence of a dispute are read from the store alone.
+   * store's route is away. The evidence of a dispute is read from the store alone. So is a buyer's note by the people who
+   * rule: it may go to the registry as well (`PublishOptions.elsewhere`), and still has to reach the store.
    */
   resultUploader(signer: KeyPairSigner, agentPda?: () => Promise<Address | undefined>): ResultUploader | null;
   /**
@@ -275,6 +276,8 @@ export type FileProbe =
 
 /** Set on an upload answer the store confirmed: its sha256, byte count and public address are ours (0.1.30). */
 export const STORE_CONFIRMED_HEADER = "x-agenc-store-confirmed";
+/** Set on an upload answer when only the registry has the bytes. */
+const REGISTRY_ONLY_HEADER = "x-agenc-registry-only";
 
 /**
  * One time budget for every read-back of one decision. It counts only re-reading: the waits between reads and the
@@ -300,6 +303,22 @@ export interface PublishOptions {
   budget?: ReadBackBudget;
   /** Told when an item is published: whether its public copy was read back (false: the store confirmed it only). */
   published?: (hash: string, readBack: boolean) => void;
+  /** While the store's route is away the bytes may go to the registry, where every wallet reads them too. Told of each item that is only there. */
+  elsewhere?: (hash: string) => void;
+  /** Until when (unix ms) somebody waits for this: a silent route gets a quarter of that before the registry is asked beside it. */
+  by?: number;
+  /** Ends an upload that nobody waits for any more. */
+  signal?: AbortSignal;
+}
+
+/**
+ * The store has not got a note or a file. `away`: it did not say anything about these bytes, so the same ones can go there
+ * later. `refused`: it said no to them. `unread`: it took them, and they could not be read back.
+ */
+export class NotInStore extends WalletError {
+  constructor(readonly why: "away" | "refused" | "unread", readonly status?: number) {
+    super("NETWORK", "The published evidence could not be read back. Try again.");
+  }
 }
 
 async function probeOnce(services: MarketServices, hash: string, timeoutMs: number): Promise<FileProbe> {
@@ -334,18 +353,23 @@ export async function publishReviewBytes(
   bytes: Uint8Array,
   options: PublishOptions = {},
 ): Promise<string> {
-  const uploader = services.resultUploader(signer);
+  const uploader = services.resultUploader(signer, options.elsewhere && (async () => undefined));
   if (!uploader) throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
   const hash = sha256Hex(bytes);
-  const failed = new WalletError("NETWORK", "The published evidence could not be read back. Try again.");
+  const failed = new NotInStore("unread");
   const budget = options.budget ?? newReadBackBudget();
   const readTimeout = readTimeoutMs(bytes.length);
   let response: Response | null = null;
   let thrown: unknown = null;
   try {
-    response = await uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) });
+    response = await abortableTransport(options.signal, () => uploader.fetch(uploader.url, { method: "POST", body: Uint8Array.from(bytes) }, options.by));
   } catch (error) {
+    options.signal?.throwIfAborted();
     thrown = error;
+  }
+  if (response?.headers.get(REGISTRY_ONLY_HEADER) === "1") {
+    options.elsewhere?.(hash);
+    return hash;
   }
   if (!response?.ok) {
     // The upload route may be down or busy while the store has the file: a resend still works.
@@ -355,7 +379,7 @@ export async function publishReviewBytes(
       return hash;
     }
     if (thrown !== null) throw thrown;
-    throw failed;
+    throw new NotInStore(routeAway(response!, Infinity) || !isDefiniteHttpRefusal(response!.status) ? "away" : "refused", response!.status);
   }
   const confirmed = response.headers.get(STORE_CONFIRMED_HEADER) === "1";
   let last = await probeOnce(services, hash, readTimeout);
@@ -371,6 +395,7 @@ export async function publishReviewBytes(
     if (wait === undefined || budget.usedMs + wait + readTimeout > budget.ms) break;
     const started = Date.now();
     await new Promise<void>(resolve => setTimeout(resolve, wait));
+    options.signal?.throwIfAborted();
     last = await probeOnce(services, hash, readTimeout);
     budget.usedMs += Math.max(Date.now() - started, 0);
   }
@@ -379,7 +404,8 @@ export async function publishReviewBytes(
     options.published?.(hash, false);
     return hash;
   }
-  throw failed;
+  // The store has the bytes and does not serve anything just now.
+  throw confirmed && last.state === "unreachable" ? new NotInStore("away") : failed;
 }
 
 const READ_BACK_WAITS_MS = [500, 1000, 2000, 4000];
@@ -1133,7 +1159,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
           if (await Promise.race([answered.then(() => true, () => false), silent])) return answered;
           if (performance.now() - asked > STORE_SLOW_MS) storeSlowUntil = performance.now() + STORE_SLOW_FOR_MS;
           if (!await putInRegistry(raw, digest, signer.address, await agentPda(), sign, stop.signal)) throw new Error("The registry does not have it.");
-          return kept(digest);
+          return kept(digest, { [REGISTRY_ONLY_HEADER]: "1" });
         };
         try {
           // Both away: what the route said, or that it said nothing. The worker tries again later.

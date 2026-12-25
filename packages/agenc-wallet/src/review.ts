@@ -2,6 +2,7 @@ import { RENT } from "./at-once.js";
 import { createHash } from "node:crypto";
 import { getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, type Address, type KeyPairSigner } from "@solana/kit";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, getDisputeRejectionDiscriminatorBytes, getDisputeRejectionInstructionDataDecoder,
+  getRejectAndFreezeDiscriminatorBytes, getRejectAndFreezeInstructionDataDecoder, getRequestChangesDiscriminatorBytes, getRequestChangesInstructionDataDecoder,
   facade, findClaimPda, findCreatorStatsPda, findTaskSubmissionPda, findTaskValidationConfigPda, findWorkerStatsPda, getTaskClaimDecoder,
   getTaskClaimDiscriminatorBytes, getTaskValidationConfigDecoder, getTaskValidationConfigDiscriminatorBytes,
   SubmissionStatus, TaskType, ValidationMode, TaskStatus, taskThread, values } from "@tetsuo-ai/marketplace-sdk";
@@ -11,7 +12,7 @@ import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES } from "
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewQuote } from "./client/reviews.js";
 import { WalletError } from "./errors.js";
 import { disputeDeposit, readProgramAccount, readSubmission, readTask, readTurnDownOnChain, snapshotReader } from "./market.js";
-import { publishReviewBytes, type MarketServices, type PublishOptions } from "./services.js";
+import { publishReviewBytes, type DeliveryMiss, type MarketServices, type PublishOptions } from "./services.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { USDC, ledger, tokenLedger, rentReader } from "./token.js";
 import { money } from "./views.js";
@@ -43,6 +44,9 @@ export interface DisputeEvidence {
   uploads: ReviewFile[];
 }
 
+/** How long a turn-down looks for the files that its note only refers to. */
+const REFERENCES_MS = 5_000;
+
 /** Resolve every reference and check every byte before a dispute can be filed. */
 export async function prepareReviewFiles(services: MarketServices, review: ReviewConfirmation,
   trusted: readonly string[] = [], saved: readonly ReviewFile[] = []) {
@@ -62,6 +66,7 @@ export async function prepareReviewFiles(services: MarketServices, review: Revie
     return { name: file.name, bytes };
   });
   const names = checked.map(file => file.name);
+  const until = performance.now() + REFERENCES_MS;
   for (const file of attachments) {
     const url = new URL(file.uri);
     const name = url.hash.slice(1);
@@ -75,7 +80,16 @@ export async function prepareReviewFiles(services: MarketServices, review: Revie
     }
     // An unsent dispute can be reopened with its locally staged files.
     const local = saved.find(entry => entry.hash === file.hash);
-    const bytes = local ? Buffer.from(local.base64, "base64") : await services.fetchFile(file.hash);
+    let miss: DeliveryMiss | undefined;
+    const read = () => services.fetchFile(file.hash, why => { miss = why; });
+    const bytes = local ? Buffer.from(local.base64, "base64")
+      : review.action === "reject" ? await reviewRead(read(), Math.max(0, until - performance.now())) : await read();
+    // A store that does not answer says nothing against the file, and the time for a turn-down runs on. The note names the
+    // file with its fingerprint, so whoever opens it checks it.
+    if (!bytes && review.action === "reject" && miss !== "unpublished" && miss !== "mismatch") {
+      names.push(name);
+      continue;
+    }
     if (!bytes || createHash("sha256").update(bytes).digest("hex") !== file.hash || deliveryFileProblem(name, bytes)) {
       throw new WalletError("BAD_REQUEST", "The referenced input file could not be verified.");
     }
@@ -114,18 +128,51 @@ export async function publishReviewFiles(services: MarketServices, signer: KeyPa
   return attachments;
 }
 
-/** Recovery may publish only the evidence committed by this payer's original transaction. */
-export function disputeReceiptMatches(receipt: PendingListingSend, payer: Address, hash: string, uri: string) {
+/** Whether this payer's original transaction holds an instruction of the marketplace with this start and these terms. */
+function receiptHolds(receipt: PendingListingSend, payer: Address, start: ArrayLike<number>, terms: (data: Uint8Array) => boolean) {
   if (!receipt.signedTransaction) return false;
   const tx = getTransactionDecoder().decode(Buffer.from(receipt.signedTransaction, "base64"));
   const message = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
   if (!("instructions" in message) || getSignatureFromTransaction(tx) !== receipt.signature || message.staticAccounts[0] !== payer) return false;
-  return message.instructions.some(ix => {
-    if (message.staticAccounts[ix.programAddressIndex] !== AGENC_COORDINATION_PROGRAM_ADDRESS ||
-        !ix.data || !getDisputeRejectionDiscriminatorBytes().every((byte, i) => byte === ix.data?.[i])) return false;
-    const data = getDisputeRejectionInstructionDataDecoder().decode(ix.data);
+  return message.instructions.some(ix => message.staticAccounts[ix.programAddressIndex] === AGENC_COORDINATION_PROGRAM_ADDRESS &&
+    !!ix.data && Array.from(start).every((byte, i) => byte === ix.data![i]) && terms(Uint8Array.from(ix.data)));
+}
+
+/** Recovery may publish only the evidence committed by this payer's original transaction. */
+export function disputeReceiptMatches(receipt: PendingListingSend, payer: Address, hash: string, uri: string) {
+  return receiptHolds(receipt, payer, getDisputeRejectionDiscriminatorBytes(), bytes => {
+    const data = getDisputeRejectionInstructionDataDecoder().decode(bytes);
     return Buffer.from(data.evidenceHash).toString("hex") === hash && data.evidenceUri === uri;
   });
+}
+
+/** The same for the note of a buyer's decision. */
+export function noteReceiptMatches(receipt: PendingListingSend, payer: Address, action: string, hash: string) {
+  const committed = (bytes: ArrayLike<number>) => Buffer.from(Uint8Array.from(bytes)).toString("hex") === hash;
+  return action === "reject"
+    ? receiptHolds(receipt, payer, getRejectAndFreezeDiscriminatorBytes(), data => committed(getRejectAndFreezeInstructionDataDecoder().decode(data).rejectionHash))
+    : receiptHolds(receipt, payer, getRequestChangesDiscriminatorBytes(), data => committed(getRequestChangesInstructionDataDecoder().decode(data).changesHash));
+}
+
+/** The note of a buyer's decision as this wallet kept it. Null when it is gone, damaged or not the one the chain names. */
+export async function savedNote(read: () => DisputeEvidence | undefined, hash: string): Promise<DisputeEvidence | null> {
+  try {
+    const saved = read();
+    return saved && saved.envelope.role === "buyer" && (await taskThread.envelopeHash(saved.envelope)).hex === hash &&
+      saved.uploads.every(file => saved.envelope.attachments.some(link => link.hash === file.hash)) ? saved : null;
+  } catch { return null; }
+}
+
+export const decisionName = (action: string): string => action === "reject" ? "turn-down" : "change request";
+
+/** Beside a decision that counts while nobody else can read its note: it follows, or it cannot (`ended`). */
+export function noteStateText(action: string, ended: boolean): string {
+  return ended ? `The ${decisionName(action)} counts, but its words could not be published on agenc.ag.`
+    : `The ${decisionName(action)} was sent, and its words follow by themselves.`;
+}
+
+export function noteEndedText(action: string, title = "a job"): string {
+  return `Your ${decisionName(action)} ${action === "reject" ? "of" : "for"} ${title} counts, but its words could not be published on agenc.ag.`;
 }
 
 export function reviewChargeCents(cost: bigint, usdPerSol: number): number {

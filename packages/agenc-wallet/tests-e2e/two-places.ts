@@ -53,8 +53,8 @@ export function twoPlaces(now = () => Date.now()) {
     read: null as (() => Uint8Array | Promise<Uint8Array>) | null,
     /** What it says to an upload that it took. Null: that it took it. */
     took: null as (() => Response | Promise<Response>) | null,
-    /** Whether the store's files can be read. */
-    storeReads: true,
+    /** Whether the store's files can be read. "silent": it does not say. */
+    storeReads: true as boolean | "silent",
     store: new Map<string, Uint8Array>(),
     registry: new Map<string, Uint8Array>(),
     tickets: new Map<string, { hash: string; size: string }>(),
@@ -109,6 +109,7 @@ export function twoPlaces(now = () => Date.now()) {
     const hash = uri.slice(-64), registry = uri.startsWith(`${REGISTRY}/`);
     places.asked.push(registry ? "GET registry" : "GET store");
     if (registry && places.read) return places.read();
+    if (!registry && places.storeReads === "silent") return new Promise<Uint8Array>(() => {});
     if (!registry && !places.storeReads) throw new JobSpecUnreachableError("503 Service Unavailable");
     const bytes = (registry ? places.registry : places.store).get(hash);
     if (!bytes) throw Object.assign(new JobSpecError("404 Not Found"), { status: 404 });

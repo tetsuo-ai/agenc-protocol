@@ -89,12 +89,9 @@ it.each(["timeout", "503", "other page"].flatMap(failure => [false, true].map(la
       throw Error("request timed out");
     },
   });
-  w = await startWorld({ services: base => ({ ...base, fetchResult: hosted.fetchResult, probeDelivery: hosted.probeDelivery!,
-    postChangeRequest: async (...args) => {
-      if (publishAtSend) lastCopy = made.couplet;
-      return base.postChangeRequest!(...args);
-    },
-  }) });
+  // The wallet says that it turns the delivery down before its last look, which comes with the send.
+  w = await startWorld({ config: { log: line => { if (publishAtSend && line.includes("turning it down:")) lastCopy = made.couplet; } },
+    services: base => ({ ...base, fetchResult: hosted.fetchResult, probeDelivery: hosted.probeDelivery! }) });
   const made = await fingerprintOnly(w, 3600, 79, undefined, { url: workerUrl, requiresFile: slow });
   const id = made.delivered.id;
   // Desktop lets the buyer act on an absent delivery. Only a store failure should make the buyer wait.
@@ -474,7 +471,7 @@ it("looks again after 10 minutes, an hour, then every hour", async () => {
   expect(after).toEqual([1, 1, 2, 2, 2, 3, 4]);
 }, 120_000);
 
-// Item 8: the note of every turn-down is published before it is sent, so a reviewer can read what the buyer said.
+// Item 8: the note of every turn-down is published, so a reviewer can read what the buyer said.
 it("publishes the note of a turn-down the person makes, where its fingerprint reads back as the note", async () => {
   w = await startWorld();
   const { wallet, sandbox } = w;
@@ -501,13 +498,13 @@ async function readyToTurnDown(world: World) {
 }
 
 it("reads the delivery again at the send: one published while the send waited is not turned down", async () => {
-  let publishNow: (() => Promise<void>) | null = null;
+  let publishNow: (() => Promise<void>) | null = null, sending = false;
   const log: string[] = [];
-  w = await startWorld({ config: { log: line => log.push(line) }, services: base => ({ ...base,
-    postChangeRequest: async (...args) => { await publishNow?.(); return base.postChangeRequest!(...args); } }) });
+  w = await startWorld({ config: { log: line => { log.push(line); sending ||= line.includes("turning it down:"); } },
+    chain: base => ({ ...base, clusterTime: async options => { if (sending) await publishNow?.(); return base.clusterTime(options); } }) });
   const made = await readyToTurnDown(w);
   const before = await made.balances();
-  // The note's upload is part of the send: the worker publishes while the wallet waits there.
+  // The wallet has decided and reads the clock for its send: the worker publishes while it waits there.
   publishNow = made.publish;
   await w.wallet.tick();
   await w.wallet.tick();

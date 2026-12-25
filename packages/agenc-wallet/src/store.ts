@@ -570,10 +570,20 @@ export interface WalletState extends ChildHireState {
     disputeHash?: string;
     /** Background receipt and publication checks back off across restarts. */
     receiptRetry?: { tries: number; at: number; nextAt: number };
+    /** The fingerprint of a buyer's note that the store has not got yet. Its words and files lie in the exchange journal. */
+    noteHash?: string;
+    /** Of what is published, what only the registry has. */
+    elsewhere?: string[];
+    /** When the note is tried again, and since when the store refuses it. */
+    noteRetry?: { tries: number; at: number; nextAt: number; refusedSince?: number };
+    /** The note can never be published. Nobody tries it again. */
+    noteEnded?: true;
     /** The note and files of the decision, saved when its evidence is ready to publish, so one that was not sent can go again as it was. */
     review?: { note: string; attachments: import("./client/reviews.js").ReviewAttachment[] };
     automaticChange?: { note: string; notice: string; claimGeneration?: string; attempted?: boolean };
   }>;
+  /** Decisions that another one followed while the store had not got their note yet, by the note's fingerprint. */
+  openNotes?: Record<string, NonNullable<WalletState["reviewIntents"]>[string] & { jobId: string }>;
   workRecords?: Record<string, {
     usdcEarned?: string;
     /** The transaction that paid this job, when it was found only after the job was settled. */

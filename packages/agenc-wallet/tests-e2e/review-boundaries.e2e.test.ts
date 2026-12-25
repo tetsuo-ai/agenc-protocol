@@ -59,12 +59,13 @@ it("shows the maximum priority fee inside a buyer decision quote", async () => {
   expect(quote).toMatchObject({ canPay: true, fee: { lamports: "55000" }, maximumPriorityFee: { lamports: "50000" } });
 });
 
-it("reports public evidence and an unsent rejection after the balance drops", async () => {
+it("reports an unsent rejection after the balance drops, and publishes nothing of it", async () => {
   world = await startWorld({ services: (services, sandbox) => ({ ...services,
-    async postChangeRequest(envelope, signer) {
-      await services.postChangeRequest!(envelope, signer);
+    // Asked for while the note is prepared: after the first look at the balance, before the send.
+    resultUploader(signer) {
       const account = sandbox.market.svm.getAccount(signer.address)!;
       sandbox.market.svm.setAccount({ ...account, lamports: 0n } as never);
+      return services.resultUploader(signer);
     },
   }) });
   const job = await hire((await buyer()).id);
@@ -72,14 +73,13 @@ it("reports public evidence and an unsent rejection after the balance drops", as
   const draft = await world.wallet.draftReview(job.id, "reject", "The title is missing.");
   const error = await world.wallet.confirmReview(job.id, draft, true).then(() => null, cause => cause);
   const record = await world.wallet.reviewRecord(job.id);
-  expect(record.publication?.published).toHaveLength(1);
+  expect(record.publication).toMatchObject({ notSent: true, hashes: [], published: [] });
   expect(record.publication?.signature).toBeUndefined();
   expect(error.code).toBe("NOT_ENOUGH_MONEY");
-  expect(error.message).not.toMatch(/nothing changed|may already be public/i);
-  expect(error.message).toMatch(/evidence is public/i);
+  expect(error.message).not.toMatch(/nothing changed|public/i);
   expect(error.message).toMatch(/rejection was not sent/i);
-  // A retry can hit the same shortfall in preflight, before publication is attempted again.
-  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/evidence is public.*rejection was not sent/i);
+  // A retry can hit the same shortfall in preflight.
+  await expect(world.wallet.confirmReview(job.id, draft, true)).rejects.toThrow(/rejection was not sent/i);
   expect((await world.wallet.getJob(job.id, true)).status).toBe("delivered");
 });
 
