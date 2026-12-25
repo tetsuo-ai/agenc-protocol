@@ -26,7 +26,7 @@ import {
   type WalletMethod,
 } from "./client/protocol.js";
 import { createLineReader, WalletClientError, type WalletClient } from "./client/socket-client.js";
-import { askedFor } from "./approved-send.js";
+import { askedFor, shownFor } from "./approved-send.js";
 import { toWalletErrorShape, WalletError } from "./errors.js";
 import { describeSendFailure, thrownAt } from "./send-refusal.js";
 import type { AgencWallet } from "./wallet.js";
@@ -702,8 +702,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               session: Session,
             ) => Promise<unknown>;
             const answer = () => handler(params, activeSession);
-            const waits = activeSession.role === "owner" && !watching && WAITED_FOR.has(method);
-            respond({ id: request.id, ok: true, result: await (waits ? askedFor(answer) : answer()) });
+            const person = activeSession.role === "owner" && !watching;
+            respond({ id: request.id, ok: true, result: await (!person ? answer() : WAITED_FOR.has(method) ? askedFor(answer) : shownFor(answer)) });
           } catch (error) {
             // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
             // buyer decision or worker step says why. Never an error's own words, which can carry a credential.

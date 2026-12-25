@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { DEFAULT_OUTPUT_AGREEMENT, outputAgreementCriterion } from "./client/job-exchange.js";
-import { earnOptions, type Bootstrap } from "./earn-bootstrap.js";
+import { earnOptions, standInUrl, type Bootstrap } from "./earn-bootstrap.js";
 import { ownerGuarded, takeSecret } from "./owner-guard.js";
 /**
  * Run the wallet as a local service.
@@ -217,10 +217,13 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
       services = sandbox.services;
       prices = sandbox.prices;
     } else {
+      const standIn = standInUrl(network, bootstrap);
+      if (standIn) hideFromLog(standIn);
       chain = withSharedRent(createRpcChain({
         network,
         rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
         polls,
+        ...(standIn && { standIn: { rpcUrl: standIn, log } }),
         ...(rewardLookupTable && { rewardLookupTable }),
         ...(bootstrap.computeUnitPrice !== undefined
           ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }

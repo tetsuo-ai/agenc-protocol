@@ -293,6 +293,8 @@ export interface WalletOverview {
   rpcBusy?: boolean;
   /** The included connection has fewer units left than a send costs. */
   sendPause?: { resetAt: number; message: string };
+  /** The person's own provider is away, and AgenC's connection steps in for what they do and look at. The sentence says why. */
+  standIn?: { message: string };
   /**
    * Whose jobs an agent of this wallet may take. "off": this host cannot run
    * jobs. "own-jobs": only jobs this wallet's own agents ask for, because the

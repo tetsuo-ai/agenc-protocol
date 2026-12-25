@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import type { WalletNetwork } from "./client/types.js";
 import { liveRoomSelection, type LiveRoom } from "./room-selection.js";
+import { AGENC_RPC_HOSTS } from "./rpc-limit.js";
 import { WalletError } from "./errors.js";
 import type { EarnOptions } from "./earn.js";
 
@@ -64,10 +65,19 @@ export interface Bootstrap {
    * could read. `--rpc-url` wins when both are given.
    */
   rpcUrl?: string;
+  /** AgenC's connection for this install, on mainnet beside a person's own `rpcUrl`: it steps in while that one is away. */
+  standInUrl?: string;
   /** Operator configuration for this wallet's network, supplied only at startup. */
   usdcLookupTable?: { network: Exclude<WalletNetwork, "sandbox">; address: string };
   /** Play money given to an empty main balance in the sandbox. */
   practiceLamports?: string;
+}
+
+/** AgenC's connection beside a person's own, when the host named it. Only on mainnet, and only at AgenC's own address. */
+export function standInUrl(network: WalletNetwork, { standInUrl: named }: Pick<Bootstrap, "standInUrl">): string | undefined {
+  if (network !== "mainnet" || typeof named !== "string" || !URL.canParse(named)) return undefined;
+  const { protocol, hostname } = new URL(named);
+  return protocol === "https:" && AGENC_RPC_HOSTS.has(hostname) ? named : undefined;
 }
 
 function parseExecutor(

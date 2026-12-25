@@ -1748,7 +1748,9 @@ export class AgencWallet {
   /** Callers asking together (the panel and the badge both open Market) share one read of the balances. */
   #readBalances(mode: BalanceRead): Promise<BalanceSnapshot> {
     const force = mode !== "cached";
-    if (!force && this.#balances !== null &&
+    // While AgenC's connection steps in, what the wallet's own check could not read on the person's provider says nothing.
+    const standIn = this.#chain.standIn !== undefined;
+    if (!force && this.#balances !== null && !(standIn && this.#balances.offline) &&
         this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
       return Promise.resolve(this.#balances);
     }
@@ -1759,7 +1761,7 @@ export class AgencWallet {
       return Promise.resolve({ ...kept, usdc: null });
     }
     // A forced read (a pass, a fresh ask) never joins one that began earlier: it may predate a change.
-    if (!force && this.#balancesReading !== null) return this.#balancesReading;
+    if (!force && !standIn && this.#balancesReading !== null) return this.#balancesReading;
     const reading = this.#readBalancesNow({ mode, remaining: 2 }).finally(() => {
       if (this.#balancesReading === reading) this.#balancesReading = null;
     });
@@ -2572,6 +2574,7 @@ export class AgencWallet {
       offline: balances.offline,
       ...(balances.rpcBusy && { rpcBusy: true }),
       ...(panel?.sendPause && { sendPause: panel.sendPause }),
+      ...(this.#chain.standIn && { standIn: this.#chain.standIn }),
       earning: !this.#earn.available ? "off" : this.#earn.ownJobsOnly ? "own-jobs" : "open",
       backup: this.#backupStatus(),
       ...this.#foundOrders?.view(),

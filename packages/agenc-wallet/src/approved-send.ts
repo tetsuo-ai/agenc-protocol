@@ -23,18 +23,23 @@ interface Approval {
   checkHeight?: boolean;
   /** Only asked for, such as a price. It approves nothing. */
   asked?: true;
+  /** Only looked at in the app. It has no place before the wallet's own calls. */
+  shown?: true;
+  /** The connection it stays on, once the provider answered or AgenC's one stepped in (stand-in.ts). A yes inside a request shares it. */
+  route: { answered?: boolean; standsIn?: boolean };
 }
 
 // Only the decisions the person made get priority. Include the fresh reads
 // before signing, but do not pass it on to timers left by the decision.
 const approval = new AsyncLocalStorage<Approval>();
 
-async function during<T>(context: Approval, work: () => Promise<T>): Promise<T> {
-  waiting += 1;
+async function during<T>(kind: Omit<Approval, "active" | "route">, work: () => Promise<T>): Promise<T> {
+  const context: Approval = { active: true, route: currentRequest()?.route ?? {}, ...kind }, waits = kind.shown ? 0 : 1;
+  waiting += waits;
   try {
     return await approval.run(context, work);
   } finally {
-    waiting -= 1;
+    waiting -= waits;
     context.active = false;
   }
 }
@@ -44,7 +49,7 @@ let waiting = 0;
 export const somebodyWaits = (): boolean => waiting > 0;
 
 export function approvedSend<T>(work: () => Promise<T>, remaining = () => Infinity): Promise<T> {
-  return during({ active: true, remaining }, work);
+  return during({ remaining }, work);
 }
 
 /**
@@ -53,13 +58,24 @@ export function approvedSend<T>(work: () => Promise<T>, remaining = () => Infini
  * is no current approval.
  */
 export function askedFor<T>(work: () => Promise<T>): Promise<T> {
-  return currentStep() ? work() : during({ active: true, remaining: () => Infinity, asked: true }, work);
+  return currentStep() ? work() : during({ remaining: () => Infinity, asked: true }, work);
+}
+
+/** What the app shows a person. Its reads keep their place. Only their connection can be another one while the person's own is away. */
+export function shownFor<T>(work: () => Promise<T>): Promise<T> {
+  return currentRequest() ? work() : during({ remaining: () => Infinity, shown: true }, work);
+}
+
+/** Whatever a person did that is being answered now. */
+export function currentRequest(): Approval | undefined {
+  const context = approval.getStore();
+  return context?.active ? context : undefined;
 }
 
 /** What somebody waits for now: an approval on its way, or something that was asked for. */
 export function currentStep(): Approval | undefined {
-  const context = approval.getStore();
-  return context?.active ? context : undefined;
+  const context = currentRequest();
+  return context?.shown ? undefined : context;
 }
 
 export function currentApproval(): Approval | undefined {
@@ -77,15 +93,15 @@ function backoff(error: unknown, failures: number, now: number): number {
   return Math.max(requested, Math.min(8_000, 1_000 * 2 ** failures));
 }
 
-/** Repeat one refused read, never the wallet method, signer or receipt hooks. */
+/** Repeat one refused read, never the wallet method, signer or receipt hooks. `leaves`: the step goes on elsewhere instead. */
 export async function approvedRead<T>(
-  context: Approval, limit: RpcLimit, read: (retry: boolean) => Promise<T>, signal?: AbortSignal,
+  context: Approval, limit: RpcLimit, read: (retry: boolean) => Promise<T>, signal?: AbortSignal, leaves?: () => boolean,
 ): Promise<T> {
   for (let failures = 0; ; failures++) {
     try {
       return await read(failures > 0);
     } catch (error) {
-      if (!context.active || !isRefusal(error)) throw error;
+      if (!context.active || !isRefusal(error) || leaves?.()) throw error;
       context.retryUntil ??= limit.now() + (context.asked ? ASKED_BUDGET_MS : REFUSAL_BUDGET_MS);
       context.checkHeight = true;
       const asks = backoff(error, failures, limit.now());
