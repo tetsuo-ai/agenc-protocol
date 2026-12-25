@@ -3,6 +3,8 @@ export type RoomAccess = {
   internet: boolean;
   readRepositories: readonly string[];
   publishPullRequests: readonly string[];
+  /** The host's job program puts the code of the public GitHub repository that the job links to into the room. */
+  laysInCode?: boolean;
 };
 type Brief = { request: string; acceptance: readonly string[] };
 // "PR" is public relations too, and a text can be about a pull request that is there already. Only these known cases are
@@ -15,14 +17,18 @@ const otherThing = new RegExp("\\b(?:pr|pull[ -]request)[ -](?:plan|strateg(?:y|
 const refusal = new RegExp("(?:\\b(?:(?:do not|don't|never|no need to)(?: (?:need|have) to)?|(?<!\\b(?:no|not|don't|never|nothing)\\b[^\\n.]{0,80})without) " +
   "(?:open|publish|submitt?|creat|mak|send|brows|search|access)(?:e|ing)?(?: or \\w+)?|\\bno need for|\\bnot) (?:a |the )?(?:pr|pull[ -]request|web|internet)" +
   "(?=\\s*(?:[.,;:!?)]|$))", "gim");
-export function roomRequirements(brief: Brief) {
+/** What a text asks for, without what it says it does not need. */
+function asked(brief: Brief): string {
   const text = [brief.request, ...brief.acceptance].join("\n").replace(/’/g, "'");
   // Remove just the negated requirement. A second clause may still need the network.
   // A text that also names a link or a repository stays as it is: an offline room could not read that either.
   const plain = /https?:\/\/|\b(?:github|gitlab|repos?|repositor(?:y|ies))\b/i.test(text) ? text : text.replace(otherThing, " ").replace(refusal, " ");
-  const required = plain
+  return plain
     .replace(/\bno (?:github )?(?:pr|pull[ -]request|internet|network|repository)(?: access)? (?:is )?(?:needed|required)\b/gi, " ")
     .replace(/\b(?:do not|don't|never) (?:open|publish|submit|create) (?:a )?(?:github )?(?:pr|pull[ -]request)\b/gi, " ");
+}
+export function roomRequirements(brief: Brief) {
+  const required = asked(brief);
   const publish = /\b(?:open|raise|file|publish|submit|create|make|send|provide|deliver|return|link to|include)\b[^\n.]{0,75}\b(?:pr|pull[ -]request)\b/i.test(required)
     || /\b(?:pr|pull[ -]request)\s+(?:url|link|against|(?:is |will be )?(?:required|needed)|must be (?:opened|published|submitted|created|filed))\b/i.test(required)
     || /\b(?:public|focused) pull request\b/i.test(required)
@@ -37,8 +43,78 @@ export function roomRequirements(brief: Brief) {
 /** A room of the host that is shut off from every network. */
 export const OFFLINE_ROOM: RoomAccess = Object.freeze({ internet: false, readRepositories: [], publishPullRequests: [] });
 
+// The next two hold the rule of the host's job program: which link of the buyer's names code, and which archive it fetches.
+/** Not a part of another address, as in an archive of web pages. */
+const CODE_LINK = /(?<![\w/.:@%=&?#+~-])https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38})\/([\w.-]{1,100})(?![\w.-])((?:\/[^\s/?#<>"'`()[\]{}|\\]+)*)((?:[?#][^\s<>"'`()[\]{}|\\]*)?)/gi;
+/** GitHub's own pages, whose addresses look like a repository's. */
+const PAGES = new Set(["apps", "collections", "customer-stories", "enterprise", "events", "explore", "features", "login", "marketplace", "orgs", "organizations",
+  "readme", "resources", "search", "security", "settings", "site", "solutions", "sponsors", "stars", "team", "topics", "trending", "users"]);
+/** What a link's rest asks for: the code as it is, or that of a branch, a tag, a commit or a pull request. Null for a page that is no code. */
+function codeRef(rest: string): string | null {
+  const [kind, first] = rest.replace(/[.,;:!]+$/, "").split("/").slice(1);
+  if (kind === undefined) return "HEAD";
+  if (kind === "pull") return /^[1-9]\d{0,9}$/.test(first ?? "") ? `pull/${first}` : null;
+  if (kind === "commit") return /^[\da-f]{7,64}$/i.test(first ?? "") ? first! : null;
+  return (kind === "tree" || kind === "blob") && /^(?!\.)[\w.@+-]{1,200}$/.test(first ?? "") && !/\.\.|\.lock$/.test(first!) ? first! : null;
+}
+/** The name of a branch or a tag can go on behind a slash. With one of these it does not, so two such links mean the same code. */
+const WHOLE_REF = /^(?:HEAD|main|master|develop|trunk|v?\d+(?:\.\d+)*|[\da-f]{7,64}|pull\/\d+)$/i;
+
+/**
+ * The text of a job without the public repository whose code the host puts into the room: without its links and the plain
+ * words for it. Null where the buyer's words link to none. A second one, or another branch, stays in the text.
+ */
+function withoutItsCode({ request, acceptance }: Brief): string | null {
+  let repository: string | undefined, ref = "", link = "";
+  const without = (text: string, first: boolean) => text.replace(CODE_LINK, (whole, owner: string, name: string, rest: string) => {
+    const repo = name.replace(/\.+$/, "").replace(/\.git$/i, ""), wanted = codeRef(rest);
+    if (wanted === null || !/[^.]/.test(repo) || PAGES.has(owner.toLowerCase())) return whole;
+    const full = `${owner}/${repo}`.toLowerCase();
+    if (repository === undefined && first) { repository = full; ref = wanted; link = rest; }
+    // Another branch, or another repository, is not in the room.
+    return full === repository && wanted === ref && (rest === link || WHOLE_REF.test(ref)) ? " the code " : whole;
+  });
+  // Only the request itself is where the host looks for the link. The checks can name it again.
+  const texts = [without(request, true), ...acceptance.map(line => without(line, false))];
+  if (repository === undefined) return null;
+  const named = repository.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return texts.join("\n").replace(/’/g, "'")
+    .replace(new RegExp(`\\b(?:(?:public|open[ -]source) )?(?:(?:github|git) )?(?:(?:repo(?:sitory)?|project)\\s+)?${named}\\b(?![/-])`, "gi"), " the code ")
+    .replace(/\b(?:github|git) (?=(?:repo(?:sitory)?|project|code|link|actions (?:workflows?|files?|config(?:uration)?|setup))\b)/gi, "")
+    .replace(/\b(?:on|from|at|in) github\b(?=[\s:,(]*the code\b)/gi, " ")
+    .replace(/\bgit clone\b(?=\s+the code\b)/gi, "unpack")
+    .replace(/\b(?:repo(?:sitory)?|codebase)\b(?!\s+[\w.-]+\/[\w.-]+)/gi, "code")
+    // The code of a pull request is there, so the words for that one ask for nothing more.
+    .replace(ref.startsWith("pull/") ? /\b(?:pr|pull[ -]request)\b(?:\s*#?\d+\b)?/gi : /(?!)/, "code")
+    .replace(/[ \t]+/g, " ");
+}
+/**
+ * What only the network has, beside the code: another address, GitHub itself and what stands there, the code's history, a
+ * package to install, a place to send something to, a login. The archive holds the files alone. A word too many here leaves
+ * a job alone, as before.
+ */
+const ELSEWHERE = new RegExp([
+  "https?://", "\\bwww\\.", "\\b(?:github|gitlab|bitbucket|npmjs|pypi|docker ?hub|repo(?:sitory)?)\\b",
+  "\\b(?:prs?|pull[ -]requests?)\\b", "#\\d+\\b", "\\b(?:issue|ticket)s? (?:no\\.? ?|number )?\\d+\\b", "\\b(?:open|closed|existing|reported|linked) (?:issue|ticket)s?\\b", "\\bissue (?:tracker|list|page)\\b",
+  "\\b(?:commit|git|version|revision) (?:history|log|messages?)\\b", "\\bgit (?:log|blame|bisect|push|pull|fetch)\\b", "\\b(?:last|latest|recent|previous|past)(?: \\w+)? commits?\\b",
+  "\\b(?:list|count|number of|top|who)\\b[^\\n.]{0,30}\\bcontributors\\b", "\\b(?:the|its|their) wiki\\b", "\\bworkflow runs?\\b", "\\bci (?:runs?|logs?)\\b",
+  "\\b(?:npm|pnpm|yarn|pip3?|pipx|poetry|cargo|composer|gem|bundle|brew|apt(?:-get)?|docker(?:[ -]compose)?)(?: -\\S+)* (?:ci|i|install|add|get|pull|update|upgrade|build|run|test|up)\\b", "\\bnpx\\b", "\\bgo (?:get|install|build|run|test|mod)\\b",
+  "\\binstall(?:s|ing)?\\b[^\\n.]{0,60}\\b(?:dependenc(?:y|ies)|packages?|modules?|librar(?:y|ies)|requirements?|it|them)\\b",
+  "\\b(?:fork|push|deploy|upload|host|publish) (?:it|them|this|to|and|(?:the|your|my|our|a|all) (?:\\w+ )?(?:codes?|changes?|fix(?:es)?|patch(?:es)?|branch(?:es)?|commits?|results?|files?|reports?|builds?|packages?|apps?|sites?|demos?|contracts?|services?|projects?|versions?))\\b",
+  "\\bprivate (?:code|project)\\b", "\\b(?:invite|add) you\\b", "\\b(?:log|sign) in (?:to|at|with)\\b", "\\b(?:with (?:my|our|this|these)|us(?:e|ing) (?:my|our|the|this|these)) (?:\\w+ )?(?:login|credentials?|password|token|api key)\\b",
+].join("|"), "i");
+
+/** Whether the code that the host puts into the room is all that the job needs from the network. */
+function needsOnlyItsCode(brief: Brief): boolean {
+  const request = withoutItsCode(brief);
+  if (request === null) return false;
+  const rest = { request, acceptance: [] };
+  return !ELSEWHERE.test(asked(rest)) && !roomRequirements(rest).internet;
+}
+
 export function roomBlocker(brief: Brief, room?: RoomAccess): string | null {
   const needs = roomRequirements(brief);
+  if (!needs.publish && room?.laysInCode && needsOnlyItsCode(brief)) return null;
   if (needs.internet && !room?.internet) return needs.publish
     ? "The room is offline and cannot publish a GitHub pull request."
     : "This job requires internet access. The room is offline.";

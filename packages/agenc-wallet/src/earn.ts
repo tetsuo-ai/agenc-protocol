@@ -1813,7 +1813,8 @@ export class EarnHost {
       acceptServiceHiresBelowMinReward: true,
       ...(this.#options.attended && { leastHireSecs: ATTENDED_LEAST_WORK_SECS }),
       ...(executor.isolatedJobRoom && executor.mode === "sandboxed" && { reviewRoom: { fileProblem: deliveryFileProblem, execute: this.#options.runReviewRoom ?? runExecutor },
-        roomAccess: async () => OFFLINE_ROOM }),
+        // The host's own job program puts the public code that a job links to into the room, for a hire and a posted job alike.
+        roomAccess: async () => executor.jobRoom && executor.argv[2] === "job" ? { ...OFFLINE_ROOM, laysInCode: true } : OFFLINE_ROOM }),
       modelSpendDir: path.resolve(this.#dataDir, "..", "model-spend"),
       reserveAtLaunch: true,
       reserveRevisionBudget: executor.reserveRevisionBudget === true,

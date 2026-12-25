@@ -19,6 +19,7 @@ import {
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
 import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } from "./state.js";
 import { decodeHostedBrief } from "./hosted-brief.js";
+import { roomForJob } from "./room-work.js";
 import { oneLook, type Seen } from "./one-look.js";
 export { chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard } from "./chosen-own.js";
 import { chosenResult, isOwnResult } from "./chosen-own.js";
@@ -144,8 +145,10 @@ async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Ad
   if (balance < required) return { shortLamports: required - balance } satisfies ShortOfMoney;
   if (!simulation) return null;
   const brief = decodeHostedBrief(facts.spec.content);
+  const room = await roomForJob(ctx.roomAccess, task, JSON.parse(brief.raw), facts.task.requiredCapabilities);
   return {
     ...details, title: jobTitle(facts.spec.content) ?? "Open job", request: brief.request, criteria: brief.acceptance, brief: brief.raw,
+    ...(room?.laysInCode && { room }),
     ...(facts.hire && { listing: facts.hire.listing }),
     modelBudgetCents: modelBudgetCents ?? null, specHash: bytesToHex(facts.spec.jobSpecHash), rent: claimRent.toString(), simulation,
     ...(token && { ledgerGrowth: token.ledgerGrowth.toString() }),

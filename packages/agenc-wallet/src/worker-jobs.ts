@@ -67,7 +67,7 @@ export function workerJob(job: OpenWork | HeldWork, rate: number, defaultFee: bi
     deposit: money(job.deposit, rate, mint), deadline: job.deadline, reviewSeconds: job.reviewSeconds,
     ...(open && { offlineBlocker: typeof job.request === "string" && Array.isArray(job.criteria) &&
         job.criteria.every(line => typeof line === "string")
-      ? roomBlocker({request:job.request,acceptance:job.criteria})
+      ? roomBlocker({request:job.request,acceptance:job.criteria}, job.room)
       : "The room could not verify this job’s requirements." }),
     request: open ? job.request : "", criteria: open ? job.criteria : [], brief: open ? job.brief : "",
     buyer: job.buyer, treasury: job.treasury, worker: job.worker, selectionDeadline: job.selectionDeadline, direct: job.direct,

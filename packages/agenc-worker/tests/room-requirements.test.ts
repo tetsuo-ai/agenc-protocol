@@ -1,5 +1,5 @@
-import { it, expect } from "vitest";
-import {roomBlocker,missingPullRequest} from "../src/room-requirements.js";
+import { describe, it, expect } from "vitest";
+import {roomBlocker,missingPullRequest,OFFLINE_ROOM} from "../src/room-requirements.js";
 const brief={request:"Open one focused pull request against main at https://github.com/tetsuo-ai/agenc-desktop-source.",acceptance:["Include the PR URL and test results."]};
 const repo = "tetsuo-ai/agenc-desktop-source";
 const link = "https://github.com/"+repo+"/pull/106";
@@ -86,4 +86,62 @@ it("reads an offline job that says so as offline", () => {
     expect(roomBlocker({ request, acceptance: [] })).toBeNull();
   for (const request of ["Search the web for three bakeries.", "Do not open a PR, but fetch https://example.org/data.", "Clone the repository and list its files."])
     expect(roomBlocker({ request, acceptance: [] })).toMatch(/internet/);
+});
+
+// The host's job program puts the code of one public repository into its closed room. A posted job about it needs no network.
+describe("a job about public code that the host puts into the room", () => {
+  const room = { ...OFFLINE_ROOM, laysInCode: true }, code = "https://github.com/octo/hello";
+  const blocked = (request: string, acceptance: string[] = []) => roomBlocker({ request, acceptance }, room);
+
+  it.each([
+    `Review this repository: ${code}`, `Please review the code in ${code} and list the five most important problems.`, `Clone ${code}, find bugs and send a patch as text.`,
+    `git clone ${code}.git and read the parser. Write down what it does.`, `Review the public GitHub repository octo/hello (${code}).`, `Review my code on GitHub: ${code}. No pull request needed.`,
+    `Read ${code}/blob/main/src/app.ts and ${code}/blob/main/src/b.ts and write unit tests for both.`, `Inspect the contracts at ${code}/tree/main/contracts for mistakes.`,
+    `Review the pull request at ${code}/pull/12. Say what you would change in this PR.`, `Review ${code}/commit/0123abc and explain it.`, `Review the repository ${code}/ and check how the upload endpoint handles push notifications.`,
+    `Review ${code}#readme and look for leaked credentials, API keys and problems with the login.`, `Review the GitHub Actions workflow in ${code}.`, `Review ${code} and report the issues you find, with file and line.`,
+    `Review ${code}. Don’t open a PR.`, `Visit ${code} and write a guide for new contributors.`,
+  ])("takes it: %s", request => {
+    expect(blocked(request)).toBeNull();
+    // Where the host does not, as before.
+    expect(roomBlocker({ request, acceptance: [] }, OFFLINE_ROOM)).toBe("This job requires internet access. The room is offline.");
+    expect(roomBlocker({ request, acceptance: [] })).toBe("This job requires internet access. The room is offline.");
+  });
+
+  it.each([
+    ["another repository", `Review ${code} and compare it with https://github.com/octo/other.`], ["another repository by its name", `Review ${code} and the repo octo/other.`],
+    ["another branch", `Review ${code}/tree/main and read ${code}/tree/dev.`], ["two branches that begin alike", `Review ${code}/tree/feature/a and ${code}/tree/feature/b.`],
+    ["another page", `Review ${code} by the rules on https://example.org/style.`], ["a page that is no code", `Read ${code}/issues/3 and write an answer.`], ["an issue beside the code", `Read ${code} and fix ${code}/issues/3.`],
+    ["an issue by its number", `Review ${code} and fix issue 12.`], ["an issue by its sign", `Review ${code} for #12.`], ["the open issues", `Review ${code} and sort the open issues.`],
+    ["its history", `Review the last ten commits of ${code}.`], ["its pull requests", `Review the latest pull request of ${code}.`], ["a package", `Review ${code}. Run npm ci first.`],
+    ["its dependencies", `Clone ${code}, install the dependencies and run the tests.`], ["the web", `Review ${code} and search the web for similar bugs.`], ["GitHub itself", `Review ${code} and check its stars on GitHub.`],
+    ["a fork", `Fork ${code} and review it.`], ["a push", `Review ${code} and push the fix.`], ["a place to run", `Review ${code} and deploy it to Vercel.`],
+    ["a private one", `Review the private repository ${code}.`], ["a login", `Read ${code} with my access token.`], ["another host", "Review the repository https://gitlab.com/octo/hello."],
+    ["a link without its scheme", "Review the repository github.com/octo/hello."], ["a page of GitHub", "Review the repository https://github.com/features/actions."], ["an archive of web pages", `Read https://web.archive.org/web/2020/${code}.`],
+    ["no link at all", "Review this repository."],
+  ])("leaves a job alone that needs more than that: %s", (_what, request) => {
+    expect(blocked(request)).toBe("This job requires internet access. The room is offline.");
+  });
+
+  it("goes by the request, where the host looks for the link, and reads the checks too", () => {
+    expect(blocked("Review the repository.", [`It is ${code}.`])).toMatch(/internet/);
+    expect(blocked(`Review ${code}.`, [`Name a file of ${code} for each problem.`, "Agreed outputs v1: text-only delivery allowed; no required files"])).toBeNull();
+    expect(blocked(`Review ${code}.`, ["Read https://example.org/rules first."])).toMatch(/internet/);
+  });
+
+  it("still refuses to publish, and a result without its pull request", () => {
+    const request = `Fix the parser of ${code} and open a pull request.`;
+    expect(blocked(request)).toBe("The room is offline and cannot publish a GitHub pull request.");
+    expect(missingPullRequest({ request, acceptance: [] }, "Done.")).toBe(true);
+    expect(missingPullRequest({ request: `Review ${code}.`, acceptance: [] }, "Three problems.")).toBe(false);
+  });
+
+  it("changes nothing for a job that needs no network", () => {
+    for (const request of ["Write one line.", `Write a README for ${code}.`]) expect([blocked(request), roomBlocker({ request, acceptance: [] }, OFFLINE_ROOM)]).toEqual([null, null]);
+  });
+
+  it("reads a text made to be slow in no time", () => {
+    const started = Date.now();
+    for (const text of [`Review ${code}/tree/` + ".".repeat(47_000) + "x", "Review " + "https://github.com/a/".repeat(2_300), `Review ${code} ` + "npm -a".repeat(8_000), `Review ${code} ` + "install ".repeat(6_000), `Review ${code} ` + "the ".repeat(12_000), `Review ${code}` + "?#".repeat(20_000)]) blocked(text);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
 });

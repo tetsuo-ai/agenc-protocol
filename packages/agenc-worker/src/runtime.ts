@@ -74,7 +74,7 @@ import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type R
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration, RegistrationNotShown } from "./own-registration.js";
 import { isMarketplaceRecord, rewardAfterShares, SHARE_TO_RECORD, sharePayees, type PayShares } from "./pay-shares.js";
-import { needsPrivateRoom, waitForRoomAnswer, type RoomWork } from "./room-work.js";
+import { needsPrivateRoom, roomForJob, waitForRoomAnswer, type RoomWork } from "./room-work.js";
 import { assertActiveWorkerConfig, effectiveCapabilities, type WorkerConfig } from "./config.js";
 import {
   assertExecutorPromptFits,
@@ -2838,7 +2838,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   const verifiedSpec = JSON.parse(new TextDecoder().decode(verified.content));
   if (!options.authorizeChosen && !options.inspect) {
     const brief = parseJobBrief(verifiedSpec);
-    const room = await ctx.roomAccess?.(task).catch(() => undefined);
+    const room = await roomForJob(ctx.roomAccess, task, verifiedSpec, decodedTask.requiredCapabilities);
     // An order is for what the seller offered, so only what its host says of the room keeps it from being taken, and only
     // for a pull request: a result without one would be thrown away after the work (`missingPullRequest`).
     const reason = hireBinding.isHire && !(room && roomRequirements(brief).publish) ? null : roomBlocker(brief, room);

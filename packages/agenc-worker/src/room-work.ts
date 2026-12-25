@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
 import type { runExecutor } from "./executor.js";
+import type { RoomAccess } from "./room-requirements.js";
 
 export interface VerifiedRoomWork {
   task: Address;
@@ -20,6 +21,14 @@ export function needsPrivateRoom(spec: Record<string, unknown>): boolean {
   const criteria = spec.acceptance ?? spec.acceptanceCriteria;
   return spec.privateInputs !== undefined || (Array.isArray(criteria) &&
     criteria.some(line => typeof line === "string" && line.startsWith("Private input handoff v1: ")));
+}
+/**
+ * What the host says of the room for one job. The input disk of a private job, and of a specialist's, has files of its own,
+ * so the public code that such a job links to is not put there.
+ */
+export async function roomForJob(roomAccess: ((task: Address) => Promise<RoomAccess>) | undefined, task: Address, spec: Record<string, unknown>, requiredCapabilities: bigint): Promise<RoomAccess | undefined> {
+  const room = await roomAccess?.(task).catch(() => undefined);
+  return room?.laysInCode && (needsPrivateRoom(spec) || requiredCapabilities > 1n) ? { ...room, laysInCode: false } : room;
 }
 type Execute = typeof runExecutor;
 export type RoomTurnResult = { state: "parked" } | { state: "delivered"; stdout: Buffer };
