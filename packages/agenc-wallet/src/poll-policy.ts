@@ -71,9 +71,31 @@ export class PollPolicy {
   #nextBackoffMs = BACKOFF_FIRST_MS;
   readonly #now: () => number;
   readonly #listeners = new Set<() => void>();
+  /** The refusals and the quiet time of the connection that steps in for the chosen one (stand-in.ts). */
+  #other: PollPolicy | undefined;
+  #isElsewhere: () => boolean = () => false;
 
   constructor(now: () => number = Date.now) {
     this.#now = now;
+  }
+
+  /** Told of the refusals and answers of the connection that steps in. */
+  get elsewhere(): PollPolicy {
+    return this.#other ??= new PollPolicy(this.#now);
+  }
+
+  /** `elsewhere`: whether the caller's calls go over that one. Then its quiet time counts, and not that of the chosen one. */
+  follow(elsewhere: () => boolean): void {
+    this.#isElsewhere = elsewhere;
+  }
+
+  /** The caller's calls go over the connection that steps in. */
+  get isElsewhere(): boolean {
+    return this.#isElsewhere();
+  }
+
+  get #inUse(): PollPolicy | undefined {
+    return this.isElsewhere ? this.elsewhere : undefined;
   }
 
   // Unknown presence preserves legacy timers but never enables optional token reads.
@@ -160,18 +182,21 @@ export class PollPolicy {
 
   /** Quiet until this time (ms since epoch), for the passes nobody asked for. At most an hour after a refusal. */
   get backoffUntil(): number {
+    if (this.#inUse) return this.#inUse.backoffUntil;
     this.#checkTime();
     return this.#backoffUntil;
   }
 
   /** Held until this time (ms since epoch), the daily reset or the end of a long wait. */
   get heldUntil(): number {
+    if (this.#inUse) return this.#inUse.heldUntil;
     this.#checkTime();
     return this.#heldUntil;
   }
 
   /** The passes nobody asked for wait: a quiet time after refusals, or a hold. */
   backingOff(): boolean {
+    if (this.#inUse) return this.#inUse.backingOff();
     const now = this.#checkTime();
     return now < this.#backoffUntil || now < this.#heldUntil;
   }
@@ -181,6 +206,7 @@ export class PollPolicy {
    * except for a job that cannot wait (see the wallet's timer). Calls the person makes still go.
    */
   held(): boolean {
+    if (this.#inUse) return this.#inUse.held();
     return this.#checkTime() < this.#heldUntil;
   }
 

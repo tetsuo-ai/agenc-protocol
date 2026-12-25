@@ -1,5 +1,5 @@
 // A person's own provider is away: it refuses everything for two minutes, does not accept its key, or cannot be reached. What the person
-// says yes to and looks at goes on over AgenC's connection, each payment once, and the wallet's own checks stay with the provider.
+// says yes to and looks at goes on over AgenC's connection, each payment once, and the wallet's own checks follow after a minute.
 import type { RpcTransport } from "@solana/kit";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
@@ -74,12 +74,26 @@ it.each(rows)("%s goes through within seconds while the provider %s", async (nam
   expect(agenc.asked).toHaveLength(asked);
 }, 120_000);
 
-it("keeps the wallet's own checks with the provider while nobody looks", async () => {
+it("goes on with the wallet's own checks over AgenC's connection after a minute, and asks the provider from time to time", async () => {
   const agenc = agencConnection(), w = opened = await made.open({ more: { standIn: agenc.standIn }, window: false });
   await w.later(70_000);
   w.own.away = 401;
-  const calls = w.own.calls;
-  await w.later(300_000);
-  expect(w.own.calls).toBeGreaterThan(calls);
+  const gone = Date.now(), asks = () => w.asked.filter(one => one.at > gone).map(one => one.method);
+  // Its next check finds that out.
+  while (asks().length === 0) await w.later(1_000);
+  await w.later(55_000);
   expect(agenc.asked).toEqual([]);
+  await w.later(15_000);
+  expect(agenc.asked).toContain("getMultipleAccounts");
+  const before = asks().length;
+  await w.later(300_000);
+  expect(new Set(asks().slice(before))).toEqual(new Set(["getLatestBlockhash"]));
+  // Its first answer brings everything back to it. It is asked again after a minute and a half at most, beside the next check.
+  w.own.away = undefined;
+  await w.later(200_000);
+  const asked = agenc.asked.length;
+  await w.later(120_000);
+  expect(agenc.asked).toHaveLength(asked);
+  expect(asks()).toContain("getMultipleAccounts");
+  expect(agenc.minute.refused).toBe(0);
 }, 120_000);

@@ -8,6 +8,7 @@
 // times in a pause, the pause is over.
 import { setTimeout as delay } from "node:timers/promises";
 import { isSolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR } from "@solana/kit";
+import { PublicShare } from "./public-share.js";
 import { ServerMinute } from "./server-minute.js";
 
 export interface RpcLimitOptions {
@@ -19,6 +20,8 @@ export interface RpcLimitOptions {
   adaptive?: boolean;
   /** AgenC's server counts a minute and says what is left ({@link RpcLimit.observeLeft}). The wallet's own checks stay at 1.5 calls a second. */
   counted?: boolean;
+  /** Solana's public connection beside others behind the same address: a third of what it counts ({@link PublicShare}). */
+  shared?: boolean;
   /** The first pause after a refusal. Default 15 s. */
   pauseMs?: number;
   /** The longest pause. Default 2 minutes. */
@@ -30,6 +33,8 @@ export interface RpcLimitOptions {
    * and each waits for its own calls.)
    */
   maxWaitMs?: number;
+  /** The wallet's log of its calls, when another connection of the same wallet has one. */
+  calls?: RpcCallLog;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Retry-After on a 429 or 503, plus the marketplace's daily reset (unix ms) when identified. */
@@ -82,7 +87,7 @@ export function refusedStatus(error: unknown, now = Date.now()): { status: numbe
 
 // Kit drops the HTTP body (including MARKETPLACE_RPC_DAILY_LIMIT_REACHED). Minute limits also carry
 // the daily counters. Only the daily 429 asks for the seconds to reset, rounded up by the proxy.
-function dailyReset(error: unknown, retryAfterMs: number | null, sentAt: number, now: number): number | undefined {
+export function dailyReset(error: unknown, retryAfterMs: number | null, sentAt: number, now: number): number | undefined {
   if (!retryAfterMs || !isSolanaError(error, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR)) return;
   const headers = error.context.headers;
   const remaining = headers?.get?.("x-agenc-rpc-daily-remaining");
@@ -168,6 +173,8 @@ export const DEFAULT_MAX_PAUSE_MS = 120_000;
 export const DEFAULT_MAX_WAIT_MS = 10_000;
 /** How long a background check waits for a free turn behind the wallet's own calls. */
 export const POLL_PATIENCE_MS = 5_000;
+/** On the public connection some methods have a turn every few seconds only. */
+const PUBLIC_PATIENCE_MS = 15_000;
 // Keep room to Submit or Release a held job plus a payment. This local
 // threshold for optional work is independent of the daily read allowance.
 export const RESERVE_FLOOR = 60;
@@ -200,15 +207,19 @@ const localMoment = (at: number): string => new Date(at).toLocaleString(undefine
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
 });
 
+/** One call in the line. */
+interface Waiting { rank: number; since: number; method: string | undefined; call: () => void }
+
 export class RpcLimit {
   #interval: number;
   readonly #adaptiveMax: number;
   #rate: number;
   #recoverAt = Infinity;
   #sentBeforeSlowdown = 0;
-  readonly #minute: ServerMinute | undefined;
+  /** What the server counts of the calls, where it says so. */
+  readonly #minute: ServerMinute | PublicShare | undefined;
   /** Everybody who waits there, in the order they go, and when somebody of each rank went last. */
-  readonly #line: { rank: number; since: number; call: () => void }[] = [];
+  readonly #line: Waiting[] = [];
   readonly #went = [YES, ASKED, SHOWN].map(() => Number.NEGATIVE_INFINITY);
   #underWay = 0;
   #checks = Number.NEGATIVE_INFINITY;
@@ -242,14 +253,14 @@ export class RpcLimit {
   #nextPauseMs: number;
   readonly counts: RpcLimitCounts = { sent: 0, refused: 0, heldBack: 0, pauses: 0 };
   /** Calls handed to the connection, by method, for the wallet's periodic summary. */
-  readonly calls = new RpcCallLog();
+  readonly calls: RpcCallLog;
 
   constructor(options: RpcLimitOptions) {
     this.#interval = Number.isFinite(options.ratePerSecond) && options.ratePerSecond > 0 ? 1000 / options.ratePerSecond : 0;
     this.#rate = options.ratePerSecond;
     this.#adaptiveMax = options.adaptive && this.#interval ? this.#rate : 0;
     this.#quick = this.#rate;
-    this.#minute = options.counted ? new ServerMinute() : undefined;
+    this.#minute = options.counted ? new ServerMinute() : options.shared ? new PublicShare() : undefined;
     this.#extraTurns = Math.max(0, Math.floor(options.burst) - 1);
     this.#tolerance = this.#interval * this.#extraTurns;
     this.#pauseMs = options.pauseMs ?? DEFAULT_PAUSE_MS;
@@ -258,6 +269,7 @@ export class RpcLimit {
     this.#now = options.now ?? Date.now;
     this.#sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, signal === undefined ? {} : { signal }));
     this.#nextPauseMs = this.#pauseMs;
+    this.calls = options.calls ?? new RpcCallLog();
     this.#onRefusal = options.onRefusal;
     this.#onAnswer = options.onAnswer;
   }
@@ -280,8 +292,9 @@ export class RpcLimit {
     return this.#now() < this.#pausedUntil;
   }
 
-  /** AgenC's server says what is left of its minute: for this computer and its address, and for everybody together. */
-  observeLeft(headers: Headers): void {
+  /** AgenC's server says what is left of its minute: for this computer and its address, and for everybody together. The public one says it for the method, too. */
+  observeLeft(headers: Headers, method = ""): void {
+    if (this.#minute instanceof PublicShare) return this.#minute.heard(headers, method, this.#now());
     const left = Math.min(Number(headers.get("x-ratelimit-remaining") ?? NaN), Number(headers.get("x-agenc-rpc-global-remaining") ?? Infinity));
     // The call that is being answered is in the server's count.
     if (left >= 0) this.#minute?.heard(left, Math.max(0, this.#underWay - 1), this.#now());
@@ -344,11 +357,12 @@ export class RpcLimit {
    * a yes before what was asked for, and that before `wait: "display"`. On a person's own provider, too: a yes, then what a
    * person asked for (`wait: "asked"`, elsewhere the same as "bounded") and "always", then the rest, which waits as long as
    * somebody does. `ofStep`: a poll that somebody waits for himself, inside such a step. It does not wait for the step.
-   * `urgent`: whether somebody waits now. Then "always" does not wait for the end of a pause there.
+   * `urgent`: whether somebody waits now. Then "always" does not wait for the end of a pause there. `method`: for a server that
+   * counts each method by itself.
    */
   async run<T>(call: () => Promise<T>, options: {
     signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "display" | "approved" | "asked"; remaining?: () => number;
-    ofStep?: boolean; urgent?: () => boolean;
+    ofStep?: boolean; urgent?: () => boolean; method?: string;
   } = {}): Promise<T> {
     if (this.#adaptiveMax) this.#recover(this.#now());
     const waitedFor = this.personal && (options.wait === "approved" || options.wait === "asked");
@@ -357,8 +371,8 @@ export class RpcLimit {
       if (now >= this.#waitedFor + STEP_GOES_ON_MS) this.#waitedSince = now;
       this.#waitedFor = now;
     }
-    if (options.wait === "idle") this.#idleTurn();
-    else if (options.wait === "poll") await this.#pollTurn(options.signal, false, options.ofStep);
+    if (options.wait === "idle") this.#idleTurn(options.method);
+    else if (options.wait === "poll") await this.#pollTurn(options.signal, false, options.ofStep, options.method);
     // On a personal connection, queued display reads must not reserve a payment's next turn.
     else if (options.wait === "display" && this.personal) await this.#pollTurn(options.signal, true, options.ofStep);
     else if (this.#minute || this.personal) await this.#standInLine(options);
@@ -404,6 +418,7 @@ export class RpcLimit {
       throw error;
     } finally {
       this.#underWay -= 1;
+      if (this.#minute instanceof PublicShare) this.#minute.over();
       if (waitedFor) this.#waitedFor = this.#now();
     }
   }
@@ -440,9 +455,25 @@ export class RpcLimit {
     this.#departures = Math.max(this.#departures, now + this.#tolerance);
   }
 
+  /** When the server has room for one more call. `spare`: so many quick ones stay for others who wait. */
+  #roomAt(now: number, method: string | undefined, spare = 0): number {
+    return this.#minute?.next(now, spare, method, this.#rate / this.#adaptiveMax) ?? now;
+  }
+
+  /** Who in the line can go as far as the server is concerned. Where it counts each method by itself, one that waits for its own holds up nobody else. */
+  #ready(now: number): Waiting[] {
+    if (!(this.#minute instanceof PublicShare)) return this.#line;
+    const room = new Map<string, boolean>();
+    return this.#line.filter(({ method = "", rank }) => {
+      const key = `${rank === SHOWN} ${method}`;
+      if (!room.has(key)) room.set(key, this.#roomAt(now, method, rank === SHOWN ? CALLS_FOR_OTHERS : 0) <= now);
+      return room.get(key);
+    });
+  }
+
   /** When a call that reserves nothing finds a free turn. */
-  #freeAt(now: number): number {
-    const room = this.#line.length > 0 ? now + LOOK_AGAIN_MS : this.#minute?.next(now) ?? now;
+  #freeAt(now: number, method?: string): number {
+    const room = this.#ready(now).length > 0 ? now + LOOK_AGAIN_MS : this.#roomAt(now, method, this.#minute instanceof PublicShare ? CALLS_FOR_OTHERS : 0);
     return Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil, room);
   }
 
@@ -453,7 +484,8 @@ export class RpcLimit {
 
   /** Who goes next. In a pause that is always who is first. Between two calls of a person's step it is nobody. */
   #first(now: number) {
-    const first = this.#line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? this.#line[0];
+    const line = this.#ready(now);
+    const first = line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? line[0] ?? this.#line[0];
     return first === this.#line[0] && first?.rank === SHOWN && now < this.#stepUntil && now - Math.max(first.since, this.#went[SHOWN]!) < STANDSTILL_MS ? undefined : first;
   }
 
@@ -461,10 +493,10 @@ export class RpcLimit {
    * A turn on a counted connection or a person's own: behind everybody of the same rank and before the next one, as soon as the
    * pace and the server's minute allow it.
    */
-  async #standInLine({ signal, wait, remaining, urgent }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
+  async #standInLine({ signal, wait, remaining, urgent, method }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
     const minute = this.#minute, waitedFor = !minute && (wait === "approved" || wait === "asked");
     const rank = wait === "approved" ? YES : (minute ? wait === "display" : wait !== "asked" && wait !== "always") ? SHOWN : ASKED;
-    const me = { rank, since: this.#now(), call: () => {} };
+    const me: Waiting = { rank, since: this.#now(), method, call: () => {} };
     const next = this.#line.findIndex(other => other.rank > rank);
     this.#line.splice(next < 0 ? this.#line.length : next, 0, me);
     try {
@@ -479,16 +511,16 @@ export class RpcLimit {
         const spare = rank === SHOWN && this.#line[0] === me ? CALLS_FOR_OTHERS : 0;
         const at = this.#first(now) !== me ? Infinity : paused && !through ? this.#pausedUntil
           : waitedFor && this.#answers >= TAKES_CALLS_AGAIN ? Math.max(this.#quickTat - this.#extraTurns * 1000 / this.#quick, this.#longTat - (CALLS_AHEAD - 1) * 2000 / this.#adaptiveMax)
-          : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, minute?.next(now, spare) ?? now);
+          : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, this.#roomAt(now, method, spare));
         if (at <= now) {
           this.#went[rank] = now;
           if (paused) {
             // There is no burst during a pause. Others pay for this turn at the same pace, also across the end of it.
-            minute?.sent(now);
+            minute?.sent(now, method ?? "");
             this.#noteQuick(now);
             this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#interval;
             this.#tat = Math.max(this.#tat, this.#departures);
-          } else this.#takeFree(now);
+          } else this.#takeFree(now, method);
           return;
         }
         const called = new Promise<void>(resolve => { me.call = resolve; });
@@ -501,14 +533,14 @@ export class RpcLimit {
   }
 
   /** Take a turn only if one is free right now; otherwise give up at once, unsent, and reserve nothing. */
-  #idleTurn(): void {
+  #idleTurn(method?: string): void {
     const now = this.#now();
-    const start = this.#freeAt(now);
+    const start = this.#freeAt(now, method);
     if (start > now) {
       this.counts.heldBack += 1;
       throw new RpcBusyError(start, now < this.#pausedUntil);
     }
-    this.#takeFree(now);
+    this.#takeFree(now, method);
   }
 
   /**
@@ -516,20 +548,20 @@ export class RpcLimit {
    * because of them left every job unread until the next wake. So it looks again whenever a turn should come free.
    * It reserves nothing while it waits. A display can wait out a short pause. A poll stops at once.
    */
-  async #pollTurn(signal: AbortSignal | undefined, display = false, ofStep = false): Promise<void> {
-    const until = this.#now() + (display ? this.#maxWaitMs : POLL_PATIENCE_MS);
+  async #pollTurn(signal: AbortSignal | undefined, display = false, ofStep = false, method?: string): Promise<void> {
+    const until = this.#now() + (display ? this.#maxWaitMs : this.#minute instanceof PublicShare ? PUBLIC_PATIENCE_MS : POLL_PATIENCE_MS);
     for (;;) {
       signal?.throwIfAborted();
       const now = this.#now();
       const refused = now < this.#pausedUntil;
-      const start = Math.max(this.#freeAt(now), this.#checks - (CHECKS_AT_ONCE - 1) * CHECK_MS, ofStep ? now : this.#stepUntil);
+      const start = Math.max(this.#freeAt(now, method), this.#checks - (CHECKS_AT_ONCE - 1) * CHECK_MS, ofStep ? now : this.#stepUntil);
       if ((!display && refused) || start > until) {
         this.counts.heldBack += 1;
         throw new RpcBusyError(start, refused);
       }
       if (start <= now) {
         if (this.#minute) this.#checks = Math.max(this.#checks, now) + CHECK_MS;
-        this.#takeFree(now);
+        this.#takeFree(now, method);
         return;
       }
       await this.#sleep(start - now, signal);
@@ -542,8 +574,8 @@ export class RpcLimit {
     this.#longTat = Math.max(this.#longTat, now) + 2000 / this.#adaptiveMax;
   }
 
-  #takeFree(now: number): void {
-    this.#minute?.sent(now);
+  #takeFree(now: number, method = ""): void {
+    this.#minute?.sent(now, method);
     this.#noteQuick(now);
     this.#tat = Math.max(this.#tat, now) + this.#interval;
     this.#departures = Math.max(this.#departures, now) + this.#interval;
@@ -607,6 +639,9 @@ export function rpcLimitFor(host: string, minRequestGapMs?: number): RpcLimitOpt
   // Leave room for jitter and other callers on a 10/s plan.
   return { ratePerSecond: 6, burst: 2, adaptive: true };
 }
+
+/** Solana's public connection when it steps in for AgenC's (stand-in.ts), with several wallets behind one address. */
+export const PUBLIC_STAND_IN: RpcLimitOptions = { ratePerSecond: 8, burst: 5, adaptive: true, shared: true };
 
 /** The marketplace's connection: 360 units ({@link RPC_UNITS}) in 60 seconds for one computer and for one address, then 429. */
 export const AGENC_RPC_HOSTS = new Set(["marketplace.agenc.tech"]);

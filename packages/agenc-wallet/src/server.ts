@@ -702,8 +702,9 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               session: Session,
             ) => Promise<unknown>;
             const answer = () => handler(params, activeSession);
-            const person = activeSession.role === "owner" && !watching;
-            respond({ id: request.id, ok: true, result: await (!person ? answer() : WAITED_FOR.has(method) ? askedFor(answer) : shownFor(answer)) });
+            // Somebody waits for an agent's answer in a chat, too. Its reads have no place before others, only the same connection.
+            const waitedFor = activeSession.role === "owner" && WAITED_FOR.has(method);
+            respond({ id: request.id, ok: true, result: await (watching ? answer() : waitedFor ? askedFor(answer) : shownFor(answer)) });
           } catch (error) {
             // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
             // buyer decision or worker step says why. Never an error's own words, which can carry a credential.

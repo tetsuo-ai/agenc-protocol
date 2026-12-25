@@ -223,7 +223,7 @@ async function openService(target: ServeTarget, bootstrap: Bootstrap): Promise<O
         network,
         rpcUrl: target.rpcUrlFlag ?? ownRpcUrl(bootstrap) ?? DEFAULT_RPC_URLS[network],
         polls,
-        ...(standIn && { standIn: { rpcUrl: standIn, log } }),
+        standIn: { ...(standIn && { rpcUrl: standIn }), log },
         ...(rewardLookupTable && { rewardLookupTable }),
         ...(bootstrap.computeUnitPrice !== undefined
           ? { computeUnitPrice: BigInt(bootstrap.computeUnitPrice) }

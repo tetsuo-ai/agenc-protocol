@@ -7,7 +7,8 @@
 //
 // Every read falls back to the chain by itself: a timeout, a 5xx, a 429, a bad shape or `stale: true`
 // answers null here, and the caller reads the chain as before. A failing route is left alone for a
-// while (a breaker per route) so a storefront outage does not add load or delay.
+// while (a breaker per route) so a storefront outage does not add load or delay. A host that gives no
+// answer at all is waited for once. After that it is asked beside the callers, until it answers.
 import { address, type Address } from "@solana/kit";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
@@ -62,6 +63,9 @@ export class SharedReads {
   #enabled: boolean;
   readonly #etags = new Map<string, Entry>();
   readonly #breakers = new Map<string, Breaker>();
+  /** The host gave no answer: until when none of its routes is asked. Undefined once it answered. */
+  #silentUntil: number | undefined;
+  #isAway: () => boolean = () => false;
   readonly stats: SharedStats = { requests: 0, notModified: 0, fallbacks: 0, breakerOpens: 0 };
 
   constructor(options: SharedReadsOptions = {}) {
@@ -105,9 +109,15 @@ export class SharedReads {
     return breaker !== undefined && this.#now() < breaker.until;
   }
 
-  #fail(route: string, retryAfterMs: number | null): null {
+  /** `isAway`: somebody else knows that the host does not answer now. */
+  follow(isAway: () => boolean): void {
+    this.#isAway = isAway;
+  }
+
+  #fail(route: string, retryAfterMs: number | null, silent = false): null {
     const breaker = this.#breakers.get(route) ?? { until: 0, next: BREAKER_FIRST_MS };
     const wait = breakerDelay(breaker.next, retryAfterMs, this.#random());
+    if (silent) this.#silentUntil = this.#now() + wait;
     this.#breakers.set(route, { until: this.#now() + wait, next: Math.min(BREAKER_MAX_MS, breaker.next * 2) });
     this.stats.breakerOpens += 1;
     this.stats.fallbacks += 1;
@@ -116,10 +126,20 @@ export class SharedReads {
 
   /** One GET with If-None-Match. The parsed body, or null for "read the chain yourself". */
   async #get(route: string, path: string): Promise<Record<string, unknown> | null> {
-    if (!this.#enabled || this.breakerOpen(route)) {
-      if (this.#enabled) this.stats.fallbacks += 1;
+    if (!this.#enabled) return null;
+    const silent = this.#silentUntil !== undefined, now = this.#now();
+    if (this.breakerOpen(route) || this.#isAway() || (silent && now < this.#silentUntil!)) {
+      this.stats.fallbacks += 1;
       return null;
     }
+    if (!silent) return this.#ask(route, path);
+    this.#silentUntil = now + BREAKER_FIRST_MS;
+    void this.#ask(route, path);
+    this.stats.fallbacks += 1;
+    return null;
+  }
+
+  async #ask(route: string, path: string): Promise<Record<string, unknown> | null> {
     const url = `${this.#base}${path}`;
     const known = this.#etags.get(url);
     this.stats.requests += 1;
@@ -130,8 +150,9 @@ export class SharedReads {
         ...(known ? { headers: { "if-none-match": known.etag } } : {}),
       }, { timeoutMs: SHARED_TIMEOUT_MS, maxBytes: SHARED_MAX_BYTES });
     } catch {
-      return this.#fail(route, null);
+      return this.#fail(route, null, true);
     }
+    this.#silentUntil = undefined;
     if (response.status === 304 && known) {
       this.stats.notModified += 1;
       this.#breakers.delete(route);
@@ -211,6 +232,8 @@ export const rentFormula = (space: number): bigint => BigInt(space + 128) * 6_96
  * the chain. Every other member is the chain's own.
  */
 export function withSharedRent(chain: Chain, shared: SharedReads): Chain {
+  // The storefront is on the host of AgenC's connection.
+  shared.follow(() => chain.standIn !== undefined && !chain.personal);
   const known = new Map<number, Promise<bigint>>();
   const rent = (space: number): Promise<bigint> => {
     let hit = known.get(space);

@@ -1,6 +1,7 @@
 import { readAvailability } from "./listing-inquiry.js";
 // Standalone catalog used before custody is initialized. It needs neither a data directory nor a signer.
 import { getTaskMarkerSize } from "@tetsuo-ai/marketplace-sdk";
+import { shownFor } from "./approved-send.js";
 import { createRpcChain, type Chain } from "./chain.js";
 import { DISCOVERY_CAPABILITY, type DiscoveryQuery } from "./client/discovery.js";
 import { createHostedServices, type MarketServices } from "./services.js";
@@ -76,7 +77,7 @@ export async function servePublicCatalog() {
     if (!request || typeof request.id !== "string" || !request.query) return;
     if (active >= 8) { process.send?.({ id: request.id, error: "Too many searches. Try again." }); return; }
     active++;
-    try { process.send?.({ id: request.id, page: await search(request.query) }); }
+    try { process.send?.({ id: request.id, page: await shownFor(() => search(request.query)) }); }
     catch (err) { process.send?.({ id: request.id, error: err instanceof Error ? err.message : "Search failed." }); }
     finally { active--; }
   });

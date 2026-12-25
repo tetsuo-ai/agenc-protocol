@@ -60,10 +60,10 @@ import { finalityReader } from "./finality.js";
 import type { FinalityRow } from "./client/owner-guard.js";
 import { remembering } from "./read-transactions.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
-import { AGENC_RPC_HOSTS, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor } from "./rpc-limit.js";
-import { batchStatuses, httpTransport, marketplaceTransport } from "./rpc-transport.js";
+import { AGENC_RPC_HOSTS, PUBLIC_STAND_IN, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor, type RpcLimitOptions } from "./rpc-limit.js";
+import { batchStatuses, httpTransport, marketplaceTransport, publicTransport } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
-import { StandIn } from "./stand-in.js";
+import { answerBegins, FOR_AGENC, FOR_OWN_PROVIDER, onOneConnection, StandIn } from "./stand-in.js";
 import { abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
@@ -91,7 +91,7 @@ export interface Chain {
   readonly rpcPaused?: boolean;
   /** The connection is the person's own provider. */
   readonly personal?: boolean;
-  /** While that one is away and AgenC's connection steps in for what somebody waits for: one sentence that says so. */
+  /** While another connection steps in for this one (stand-in.ts): one sentence that says so. */
   readonly standIn?: { message: string } | undefined;
   readonly savingReserve?: boolean;
   /** While {@link savingReserve}: until when a service waits off offer, in one sentence for the person. */
@@ -390,6 +390,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         : context.purpose === "poll" ? "poll" : context.purpose === "display" ? "display" : "bounded",
       // Quote expiry ends dispatch, never the first read of a later receipt.
       ...(step && (retry || sending) && { remaining }),
+      method,
       ...(limit.personal && currentStep() && { ofStep: true }),
       ...(limit.personal && { urgent: somebodyWaits }),
     });
@@ -466,21 +467,24 @@ export interface RpcChainOptions {
   /** The connection's limit (tests). Default: from the host, see `minRequestGapMs`. */
   limit?: RpcLimit;
   /** Told of every refusal (429 or 503, with its Retry-After) and every answer: how the wallet's housekeeping learns to wait. Ignored when `limit` is given. */
-  polls?: { noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void; noteAnswer(sentAt?: number): void;
-    observeRpcHeaders?(headers: Headers): void };
+  polls?: Told & { observeRpcHeaders?(headers: Headers): void; elsewhere?: Told; follow?(elsewhere: () => boolean): void };
   /** The transport to wrap (tests). Default: plain HTTP to `rpcUrl`. */
   transport?: RpcTransport;
   /**
-   * AgenC's connection for this install, for a person's own provider that is away. It keeps its own pace, reserve and daily limit.
-   * `transport` and `limit` are for tests.
+   * The connection that steps in while this one is away, with its own pace and limits. `rpcUrl` is AgenC's connection for this
+   * install, beside a person's own provider. For AgenC's own one it is Solana's public one, without being named. `transport`,
+   * `limit` and `random` are for tests.
    */
-  standIn?: { rpcUrl: string; log?: (line: string) => void; transport?: RpcTransport; limit?: RpcLimit };
+  standIn?: { rpcUrl?: string; log?: (line: string) => void; transport?: RpcTransport; limit?: RpcLimit; random?: () => number };
   /**
    * Optional higher floor for the sampled price in micro-lamports per unit.
    * The per-transaction priority fee cap still applies.
    */
   computeUnitPrice?: bigint;
 }
+
+/** Who learns from every refusal and every answer of a connection. */
+interface Told { noteRefusal(retryAfterMs: number | null, dailyResetAt?: number): void; noteAnswer(sentAt?: number): void }
 
 /** What the network charges per signature. */
 export { BASE_FEE_LAMPORTS } from "./network-fee.js";
@@ -513,6 +517,20 @@ async function network<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Who steps in while the chosen connection is away. Nobody does for a free one, or outside of mainnet. */
+function standInFor({ network, standIn = {}, transport, polls }: RpcChainOptions, host: string, limit: RpcLimit, more: Partial<RpcLimitOptions>) {
+  if (limit.personal && standIn.rpcUrl !== undefined) {
+    const { rpcUrl } = standIn, agencHost = URL.canParse(rpcUrl) ? new URL(rpcUrl).hostname : "";
+    if (!AGENC_RPC_HOSTS.has(agencHost)) throw new WalletError("BAD_REQUEST", "Only AgenC's connection can step in.");
+    const agenc = standIn.limit ?? new RpcLimit({ ...rpcLimitFor(agencHost), ...more });
+    return { kind: FOR_OWN_PROVIDER, limit: agenc, transport: standIn.transport ?? marketplaceTransport(rpcUrl, agenc, polls) };
+  }
+  // A test that brings its own connection brings the other one, too.
+  if (network !== "mainnet" || !AGENC_RPC_HOSTS.has(host) || (transport && !standIn.transport)) return undefined;
+  const free = standIn.limit ?? new RpcLimit({ ...PUBLIC_STAND_IN, ...more });
+  return { kind: FOR_AGENC, limit: free, transport: standIn.transport ?? publicTransport(DEFAULT_RPC_URLS.mainnet, free) };
+}
+
 /** A {@link Chain} over a Solana JSON-RPC endpoint. */
 export function createRpcChain(options: RpcChainOptions): Chain {
   let host = "";
@@ -522,32 +540,28 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     throw new WalletError("BAD_REQUEST", "The network address is not a valid URL.");
   }
   // One limit for every call on this connection, sends and their checks included.
-  const limit = options.limit ?? new RpcLimit({
-    ...rpcLimitFor(host, options.minRequestGapMs),
-    ...(options.polls ? { onRefusal: (ms, reset) => options.polls!.noteRefusal(ms, reset), onAnswer: (sentAt) => options.polls!.noteAnswer(sentAt) } : {}),
-  });
+  const telling = (told: Told | undefined) => told && { onRefusal: (ms: number | null, reset?: number) => told.noteRefusal(ms, reset), onAnswer: (sentAt: number) => told.noteAnswer(sentAt) };
+  const limit = options.limit ?? new RpcLimit({ ...rpcLimitFor(host, options.minRequestGapMs), ...telling(options.polls) });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
   const http = options.transport ?? (AGENC_RPC_HOSTS.has(host)
-    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : httpTransport(options.rpcUrl));
-  const standIn = options.standIn && limit.personal ? new StandIn(limit, options.standIn.log) : undefined;
+    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : httpTransport(options.rpcUrl, answerBegins));
+  const other = standInFor(options, host, limit, { ...telling(options.polls?.elsewhere), calls: limit.calls });
+  const standIn = other && new StandIn(limit, other.kind, { ...options.standIn, isBack: sentAt => options.polls?.noteAnswer(sentAt) });
   let baseRpc = limitedTransport(standIn?.watch(http) ?? http, limit, unsent, standIn && (() => standIn.leaves()));
-  if (standIn) {
-    const { rpcUrl, transport } = options.standIn!, agencHost = new URL(rpcUrl).hostname;
-    if (!AGENC_RPC_HOSTS.has(agencHost)) throw new WalletError("BAD_REQUEST", "Only AgenC's connection can step in.");
-    const agenc = options.standIn!.limit ?? new RpcLimit(rpcLimitFor(agencHost));
-    // A transaction that one of them was handed is handed out, whichever is asked about it.
-    baseRpc = standIn.over(baseRpc, limitedTransport(transport ?? marketplaceTransport(rpcUrl, agenc), agenc, unsent));
-  }
-  // Background checks must not set the wait or error for a signed send.
-  const confirmations = batchStatuses(baseRpc);
+  // A transaction that one of them was handed is handed out, whichever is asked about it.
+  if (standIn) baseRpc = standIn.over(baseRpc, limitedTransport(other.transport, other.limit, unsent));
+  // The wallet's own passes wait out the refusals of the connection they go over, and nobody else's.
+  if (standIn) options.polls?.follow?.(() => standIn.elsewhere);
+  /** The limit of the connection that the caller's next call takes. */
+  const inUse = () => standIn?.elsewhere ? other!.limit : limit;
   const rpc = createSolanaRpcFromTransport(scopedRpcTransport((config => {
     const attempt = signedRpc.getStore();
     if (!attempt) return batches().statuses(config);
     const sends = (config.payload as { method?: string }).method === "sendTransaction";
     if (!sends) attempt.confirming = true;
-    // Two payments can be on two connections.
-    const answer = (standIn ? batches().confirmations : confirmations)(config);
+    // Background checks must not set the wait or error for a signed send. Two payments can be on two connections.
+    const answer = (standIn?.elsewhere ? elsewhere : shared).confirmations(config);
     // No network confirms a send at once, and a look that comes too early costs two calls of the person's provider.
     return sends && limit.personal ? answer.then(async sent => { await limit.sleep(YES_POLL_MS, config.signal); return sent; }) : answer;
   }) as RpcTransport));
@@ -569,11 +583,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // The first caller dispatches the batch. Never let a settlement take an
   // approval's retry budget or make an approved read wait out its pause.
   const shared = newBatches();
+  // What takes the other connection never goes along with what takes this one.
+  const elsewhere = newBatches();
   const decisions = new WeakMap<object, ReturnType<typeof newBatches>>();
   function batches() {
-    // What goes to AgenC's connection never takes a read of the wallet's own checks along.
-    const step = readContext().approval ?? askedOf(limit) ?? (standIn && currentRequest());
-    if (!step) return shared;
+    const step = readContext().approval ?? askedOf(limit) ?? (limit.personal && standIn && currentRequest());
+    if (!step) return standIn?.elsewhere ? elsewhere : shared;
     let pending = decisions.get(step);
     if (!pending) decisions.set(step, pending = newBatches());
     return pending;
@@ -603,7 +618,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     return (await batch.result)[index]!;
   };
   let clock: { seconds: number; at: number; standsIn: boolean } | undefined;
-  const standsIn = () => standIn !== undefined && currentRequest()?.route.standsIn === true;
+  const standsIn = () => standIn?.elsewhere === true;
   const keptClock = () => clock && clock.standsIn === standsIn() && Date.now() >= clock.at && Date.now() - clock.at < CLOCK_SAMPLE_MS ? clock.seconds : undefined;
   const { readAccount, readAccountInfo } = createSolanaAccountReaders(fetchInfo);
   // A confirmation is polled every 2 s, not every second: each poll is a call against the limit.
@@ -616,8 +631,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   }
   const quick = createRpcTransport({ rpc, pollIntervalMs: YES_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
   const { sendAndConfirm } = sends;
-  const send = recoverSend((tx, admit) => limit.personal && currentApproval() ? quick.sendAndConfirm(tx, admit) : sendAndConfirm(tx, admit),
-    limit, inspectSend, transportSignal);
+  // What the wallet sends by itself is confirmed on the connection that it was sent on, as a person's step is.
+  const send = recoverSend((tx, admit) => limit.personal && currentApproval() ? quick.sendAndConfirm(tx, admit)
+    : currentRequest() ? sendAndConfirm(tx, admit) : onOneConnection(() => sendAndConfirm(tx, admit)), limit, inspectSend, transportSignal);
   sends.sendAndConfirm = async (tx, admit) => {
     // A refusal after the hash was read (for example the final clock check)
     // may have consumed its lifetime. Never replace a signed transaction.
@@ -669,7 +685,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false) =>
     previews.offer(payer, instructions, () =>
       previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances));
-  async function inspectSend(signature: Signature, lastValid: bigint): Promise<Observation> {
+  // A status from one connection beside the block height of another one could call a payment expired that landed.
+  function inspectSend(signature: Signature, lastValid: bigint): Promise<Observation> { return onOneConnection(async () => {
     const status = async () => (await rpc.getSignatureStatuses([signature], {
       searchTransactionHistory: true,
     }).send()).value[0];
@@ -684,7 +701,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     // The status view can lag the height. Recheck after verified expiry.
     const last = await status();
     return first == null && last == null ? "expired" : outcome(last);
-  }
+  }); }
+  const neverLanded = (receipt: PendingListingSend) => onOneConnection(() => provenNeverLanded(rpc, receipt));
   async function reviewSendOutcome(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired"> {
     if (unsent.neverSent(receipt.signature)) return "expired";
     const outcome = await inspectSend(receipt.signature as Signature, BigInt(receipt.lastValidBlockHeight));
@@ -698,7 +716,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (outcome !== "expired") return outcome;
     if (!(receipt.operation?.kind === "funding" && receipt.operation.decision)) return "failed";
     // An approved funding decision is settled as failed only on proof that it can never land.
-    return await provenNeverLanded(rpc, receipt).catch(() => false) ? "failed" : "pending";
+    return await neverLanded(receipt).catch(() => false) ? "failed" : "pending";
   }
   const reviewTransactions = new Map<string, readonly ReviewAnchor[]>();
   const chain: Chain = usesScopedRequests<Chain>({
@@ -710,7 +728,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,
     claimDispatched: signature => unsent.dispatched(signature),
-    sendNeverLands: async receipt => unsent.neverSent(receipt.signature) || provenNeverLanded(rpc, receipt),
+    sendNeverLands: async receipt => unsent.neverSent(receipt.signature) || neverLanded(receipt),
     async reviewDebit(signature, payer) {
       const tx = await rpc.getTransaction(signature as Signature, {
         commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0,
@@ -721,14 +739,14 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       return { fee: tx.meta.fee, debit: debit > 0n ? debit : 0n };
     },
     workOutcome: reviewSendOutcome,
-    async automaticClaimOutcome(receipt) {
+    automaticClaimOutcome: receipt => onOneConnection(async () => {
       if (unsent.neverSent(receipt.signature)) return "failed";
       const [status] = (await rpc.getSignatureStatuses([receipt.signature as Signature], { searchTransactionHistory: true }).send()).value;
       if (status) return status.confirmationStatus !== "finalized" ? "pending" : status.err === null ? "landed" : "failed";
       if (!receipt.lastValidBlockHeight) return "pending";
       const dated = { ...receipt, lastValidBlockHeight: receipt.lastValidBlockHeight };
       return await provenNeverLanded(rpc, dated).catch(() => false) ? "expired" : "pending";
-    },
+    }),
     async balanceAfter(tx, payer) {
       const {value} = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
         encoding:"base64", commitment:"confirmed", sigVerify:false, replaceRecentBlockhash:true,
@@ -761,12 +779,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
     network: options.network,
     rpcCalls: limit.calls,
-    get rpcPaused() { return limit.paused; },
+    get rpcPaused() { return inUse().paused; },
     personal: limit.personal,
     get standIn() { const message = standIn?.message; return message === undefined ? undefined : { message }; },
-    get savingReserve() { return limit.savingReserve; },
-    get savingNotice() { return limit.savingNotice; },
-    get sendPause() { return limit.sendPause; },
+    get savingReserve() { return inUse().savingReserve; },
+    get savingNotice() { return inUse().savingNotice; },
+    get sendPause() { return inUse().sendPause; },
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
     clientFor(signer, sendOptions) {

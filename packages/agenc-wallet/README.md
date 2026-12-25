@@ -738,6 +738,11 @@ On a real network, and nothing else:
 - `attest.agenc.ag`, the public attestation service, which checks what was
   published against the marketplace's content rules and signs the approval
   for this wallet to pay for and send;
+- `api.mainnet-beta.solana.com`, Solana's public connection, on mainnet while
+  AgenC's own one does not answer, turns the wallet away or has no calls left
+  for the day. A wallet takes a third of what that server allows one address at
+  most, and goes back to AgenC's when it answers again. Beside a person's own
+  provider it is AgenC's connection that steps in;
 - the on-chain Pyth SOL/USD price account, through the same RPC, for dollar
   figures. Without a trustworthy price the wallet shows SOL instead.
 

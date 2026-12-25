@@ -97,6 +97,50 @@ describe("shared reads: fallback and breaker", () => {
     expect(breakerDelay(BREAKER_FIRST_MS, null, 1)).toBe(72_000);
   });
 
+  it("waits once for a host that gives no answer, and then asks it beside the callers until it answers", async () => {
+    let answers = false, late: (() => void) | undefined;
+    const s = server(url => url.includes("price") ? { body: { solUsd: 100 } } : { body: { programId: PINNED_PROGRAM_ID, treasury: PINNED_TREASURY } });
+    const slow = (async (...call: Parameters<typeof fetch>) => {
+      if (answers) return s.fetchImpl(...call);
+      s.calls.push({ url: String(call[0]), headers: {} });
+      return new Promise((_, stop) => { late = () => stop(new Error("fetch failed")); });
+    }) as typeof fetch;
+    const { shared, c } = reads(slow);
+    const first = shared.price();
+    await Promise.resolve();
+    late!();
+    expect(await first).toBeNull();
+    // Its other routes are on the same host.
+    expect(await shared.constants()).toBeNull();
+    expect(s.calls).toHaveLength(1);
+    for (let minute = 1; minute <= 3; minute++) {
+      c.t.now += 11 * 60_000;
+      expect(await shared.price()).toBeNull();
+      expect(await shared.constants()).toBeNull();
+      expect(s.calls).toHaveLength(1 + minute);
+      late!();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    answers = true;
+    c.t.now += 11 * 60_000;
+    expect(await shared.price()).toBeNull();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(await shared.price()).toBe(100);
+    expect(await shared.constants()).not.toBeNull();
+  });
+
+  it("asks nothing while AgenC's connection, which is on the same host, is away", async () => {
+    const s = server(() => ({ body: { solUsd: 100 } })), { shared } = reads(s.fetchImpl), chain = { standIn: { message: "Away." } as { message: string } | undefined, personal: false };
+    withSharedRent(chain as unknown as Chain, shared);
+    expect(await shared.price()).toBeNull();
+    expect(s.calls).toEqual([]);
+    chain.standIn = undefined;
+    expect(await shared.price()).toBe(100);
+    // A person's own provider that is away says nothing about it.
+    Object.assign(chain, { standIn: { message: "Away." }, personal: true });
+    expect(await shared.price()).toBe(100);
+  });
+
   it("makes no request when it is switched off", async () => {
     const s = server(() => ({ body: { solUsd: 100 } }));
     const { shared } = reads(s.fetchImpl);

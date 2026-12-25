@@ -14,11 +14,13 @@ import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { vi } from "vitest";
 import { createRpcChain } from "../src/chain.js";
 import { connectWallet, type WalletClient } from "../src/client/index.js";
+import type { EarnOptions } from "../src/earn.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pythPrice } from "../src/pricing.js";
 import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { serveWallet } from "../src/server.js";
 import { sha256Hex, type MarketServices } from "../src/services.js";
+import type { WalletConfig } from "../src/wallet.js";
 import { approvedPost, ownerShown, startWorld } from "./harness.js";
 import { nodeHistory } from "./node-history.js";
 import { vmRpc } from "./startup-rpc.js";
@@ -86,16 +88,16 @@ const WAY_MS = 40, CONFIRMED_AFTER_MS = 900;
  * A wallet with 40 posted jobs: 5 that somebody works on, some (`waiting`) that are delivered and wait for the person's yes, the rest open.
  * `open` starts it once on a provider of its own, with the app beside it that looks at Market.
  */
-export async function ownProviderWorld(waiting = 4) {
-  const world = await startWorld({ mainLamports: 50_000_000_000n });
+export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { jobs?: number; earn?: EarnOptions } = {}) {
+  const world = await startWorld({ mainLamports: 50_000_000_000n, ...(earn && { earn }) });
   const { wallet, sandbox } = world, { svm, moderator } = sandbox.market, history = nodeHistory(svm);
   await enableUsdc(sandbox);
   await setUsdc(sandbox, wallet.mainAddress, 50_000_000n);
   const body = Buffer.from("The report."), uploader = sandbox.services.resultUploader(moderator.signer)!;
   await uploadResult({ uploaderUrl: uploader.url, body, fetchImpl: uploader.fetch! });
   const { id: agentId } = await wallet.createAgent("Writer");
-  const delivered: string[] = [];
-  for (let i = 0; i < JOBS; i++) {
+  const delivered: string[] = [], working: { jobId: string; deliver(): Promise<unknown> }[] = [];
+  for (let i = 0; i < jobs; i++) {
     const { id, task: at } = await approvedPost(wallet, { request: `Write report number ${i}.`, reward: { usdCents: 50 }, reviewWindowSecs: 86_400 });
     if (i >= RUNNING + waiting) continue;
     const task = at as Address, spec = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount((await findTaskJobSpecPda({ task }))[0]))!);
@@ -103,8 +105,9 @@ export async function ownProviderWorld(waiting = 4) {
     await client.registerAgent({ authority, agentId: marketId, capabilities: 1n, endpoint: "https://worker.invalid", metadataUri: null, stakeAmount: 10_000_000n });
     const [worker] = await findAgentPda({ agentId: marketId }), [claim] = await findClaimPda({ task, bidder: worker });
     await client.claimTaskWithJobSpec({ task, worker, authority, jobSpecHash: Uint8Array.from(spec.jobSpecHash) });
-    if (i < RUNNING) continue;
-    await client.submitTaskResult({ task, worker, claim, authority, proofHash: Buffer.from(sha256Hex(body), "hex"), resultData: new Uint8Array(64).fill(1) });
+    const deliver = () => client.submitTaskResult({ task, worker, claim, authority, proofHash: Buffer.from(sha256Hex(body), "hex"), resultData: new Uint8Array(64).fill(1) });
+    if (i < RUNNING) { working.push({ jobId: id, deliver }); continue; }
+    await deliver();
     delivered.push(id);
   }
   for (let round = 0; round < 2; round++) await wallet.tick();
@@ -157,7 +160,8 @@ export async function ownProviderWorld(waiting = 4) {
       return { ...payment, transaction: Uint8Array.from(getTransactionEncoder().encode(await partiallySignTransaction([moderator.signer.keyPair], priced))) };
     } };
 
-  async function open(options: { more?: Partial<Parameters<typeof createRpcChain>[0]>; window?: boolean } = {}) {
+  type More = Partial<Parameters<typeof createRpcChain>[0]>;
+  async function open(options: { more?: More | ((polls: PollPolicy) => More); window?: boolean; config?: Partial<WalletConfig> } = {}) {
     const own = provider(), polls = new PollPolicy(() => Date.now()), log: string[] = [], asked: { at: number; method: string; wait: string | undefined; refused?: true }[] = [];
     const limit = new RpcLimit({ ...rpcLimitFor("rpc.example"), now: () => Date.now(), sleep,
       onRefusal: (ms, reset) => polls.noteRefusal(ms, reset), onAnswer: at => polls.noteAnswer(at) });
@@ -174,8 +178,8 @@ export async function ownProviderWorld(waiting = 4) {
       await sleep(WAY_MS);
       return { jsonrpc: "2.0", id: request.id, result };
     }) as RpcTransport;
-    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.example", polls, limit, transport, ...options.more });
-    const opened = await world.reopen({ chain, polls, services, prices: pythPrice(chain), now: () => Date.now(), log: line => log.push(line) });
+    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.example", polls, limit, transport, ...(typeof options.more === "function" ? options.more(polls) : options.more) });
+    const opened = await world.reopen({ chain, polls, services, prices: pythPrice(chain), now: () => Date.now(), log: line => log.push(line), ...options.config });
     world.wallet = opened;
     const ownerToken = randomBytes(32).toString("hex"), socketPath = join(world.dataDir, "w.sock");
     const server = await pass(serveWallet({ wallet: opened, socketPath, ownerToken, agentExists: id => opened.hasAgent(id), log: line => log.push(line) }));
@@ -216,7 +220,8 @@ export async function ownProviderWorld(waiting = 4) {
       },
     };
   }
-  return { world, open, network, sentAt };
+  /** The jobs that somebody works on and can deliver meanwhile. */
+  return { world, open, network, sentAt, working };
 }
 export type Opened = Awaited<ReturnType<Awaited<ReturnType<typeof ownProviderWorld>>["open"]>>;
 

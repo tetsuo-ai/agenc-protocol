@@ -14124,7 +14124,15 @@ export class AgencWallet {
     });
     let lastProbeAt = 0;
     let probing = false;
+    let elsewhere = false;
     this.#checkTimer = setInterval(() => {
+      // Another connection has stepped in for the wallet's own work, too: what could not be read goes on now, with every job.
+      if (!this.#polls.isElsewhere) elsewhere = false;
+      else if (!elsewhere && !this.#closed && this.#yeses === 0) {
+        elsewhere = true;
+        lastTickAt = Date.now();
+        void this.#tick(true, undefined, true);
+      }
       const quiet = this.#polls.backingOff();
       // A quiet time does not hide a delivery that can still be protected: one cheap read now and then, so a connection
       // that works again ends it and the pass that follows sees the (re)delivery in time.

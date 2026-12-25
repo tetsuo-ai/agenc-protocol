@@ -26,6 +26,14 @@ and this package follows [Semantic Versioning](https://semver.org/).
 - A job program that exits 66 could not get something that the order names (`ORDER_INPUT_EXIT` in agenc-worker). The
   claim is given back as after 78, the job's reason says so, and it does not count towards the pause after several failed
   jobs in a row.
+- Solana's public connection steps in while AgenC's own one is away (`src/stand-in.ts`): it cannot be reached, stays
+  silent for 3 s, fails with a 5xx, a 403 or a 421, shuts the wallet out for more than a minute, or has no calls left
+  for the day. A step of a person goes there at once and as a whole, the wallet's own work after a minute. No send that
+  was handed over goes to the other connection; what became of it is asked there by its signature. The same holds for a
+  person's own provider with AgenC's connection beside it. A wallet takes a third of what the public server allows one
+  address at most (`src/public-share.ts`). `WalletOverview.standIn` says in one sentence that it steps in and why.
+- The way back to AgenC's connection takes each wallet a time of its own: its own work within 45 s after the first
+  answer, and what a person does within 45 s after that.
 - The address kept for a decision's published note (the evidence address of a dispute) is now the https address of the
   store when there is one, so a reviewer can open it.
 

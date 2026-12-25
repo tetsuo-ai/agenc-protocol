@@ -214,3 +214,30 @@ describe("poll policy", () => {
     expect(polls.backingOff()).toBe(false);
   });
 });
+
+describe("while another connection steps in", () => {
+  it("counts the refusals of the one that the caller's calls go over, and gives each its own back", () => {
+    let now = 1_000_000, elsewhere = false;
+    const polls = new PollPolicy(() => now);
+    polls.noteRefusal(3_600_000);
+    expect([polls.held(), polls.backingOff(), polls.heldUntil]).toEqual([true, true, now + 3_600_000]);
+    polls.follow(() => elsewhere);
+    expect([polls.isElsewhere, polls.held()]).toEqual([false, true]);
+    elsewhere = true;
+    expect([polls.isElsewhere, polls.held(), polls.backingOff(), polls.heldUntil, polls.backoffUntil]).toEqual([true, false, false, -Infinity, -Infinity]);
+    polls.elsewhere.noteRefusal(null);
+    expect([polls.held(), polls.backingOff(), polls.backoffUntil]).toEqual([false, true, now + 60_000]);
+    // An answer of the one says nothing about the other.
+    now += 1;
+    polls.noteAnswer(now);
+    expect(polls.backingOff()).toBe(true);
+    polls.elsewhere.noteAnswer(now);
+    expect(polls.backingOff()).toBe(false);
+    elsewhere = false;
+    expect(polls.held()).toBe(true);
+    // The pace that the app sets is one for both.
+    polls.set({ walletTickSeconds: 30 });
+    elsewhere = true;
+    expect(polls.busyTickMs()).toBe(30_000);
+  });
+});

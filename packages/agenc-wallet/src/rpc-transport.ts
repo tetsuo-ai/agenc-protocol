@@ -1,6 +1,7 @@
 import type { RpcTransport } from "@solana/kit";
 import { httpTransport, parseRpcJson } from "@tetsuo-ai/agenc-worker";
 import type { RpcLimit } from "./rpc-limit.js";
+import { answerBegins } from "./stand-in.js";
 
 // The limits of an answer are the worker's as well, so they stand there.
 export { httpTransport, parseRpcJson };
@@ -10,10 +11,22 @@ type Request = Parameters<RpcTransport>[0];
 /** The included connection: its answers also say what is left of the minute and of the daily allowance, and how often to poll. */
 export function marketplaceTransport(url: string, limit: RpcLimit, polls?: { observeRpcHeaders?(headers: Headers): void }): RpcTransport {
   return httpTransport(url, headers => {
+    answerBegins();
     limit.observeLeft(headers);
     limit.observeReserve(headers);
     polls?.observeRpcHeaders?.(headers);
   });
+}
+
+/** Solana's public connection. Its answers say what is left for the method that was asked. */
+export function publicTransport(url: string, limit: RpcLimit): RpcTransport {
+  const methods = new Map<string, RpcTransport>();
+  return ((request: Request) => {
+    const { method } = request.payload as { method: string };
+    let transport = methods.get(method);
+    if (!transport) methods.set(method, transport = httpTransport(url, headers => limit.observeLeft(headers, method)));
+    return transport(request);
+  }) as RpcTransport;
 }
 
 type StatusRequest = { id: string; method: string; params: [string[], { searchTransactionHistory?: boolean }?] };
