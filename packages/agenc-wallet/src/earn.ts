@@ -61,6 +61,7 @@ import {
   OFFLINE_ROOM,
   SELLER_SETUP_FAILURE,
   ORDER_INPUT_MISSING,
+  WORK_CUT_OFF,
   type ExecutorMode,
   type UpkeepMemory,
   type WorkerAgent,
@@ -2256,6 +2257,7 @@ export function failureWords(reason: string): string {
   if (reason.startsWith(MISSING_PULL_REQUEST)) return "its result has no link to the GitHub pull request the job asks for";
   if (reason.startsWith(BUYER_FILES_MISSING)) return "the buyer did not send the private files it needs";
   if (reason.startsWith(ROOM_NOT_READY)) return "its job room was not ready";
+  if (reason.startsWith(WORK_CUT_OFF)) return WORK_CUT_OFF;
   if (/timed out|timeout/i.test(reason)) return "it took longer than a job may take";
   if (/job spec/i.test(reason)) return "the job's description could not be read";
   if (/too large/i.test(reason)) return "the job is too large to run";

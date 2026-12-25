@@ -111,6 +111,7 @@ export {
   SELLER_SETUP_FAILURE,
   ORDER_INPUT_MISSING,
   SELLER_SETUP_KEPT,
+  WORK_CUT_OFF,
   resumeOpenClaim,
   takeOverForgottenClaims,
   settleChosenSend,

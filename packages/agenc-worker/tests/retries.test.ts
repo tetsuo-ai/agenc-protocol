@@ -44,7 +44,7 @@ import {
   type WorkerLogEvent,
 } from "../src/runtime.js";
 import { MODEL_ADMISSION_RETRY_EXIT, MODEL_ALLOWANCE_EXHAUSTED_EXIT, ORDER_INPUT_EXIT, runExecutor, SELLER_SETUP_EXIT } from "../src/executor.js";
-import { ORDER_INPUT_MISSING, RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE } from "../src/runtime.js";
+import { ORDER_INPUT_MISSING, RELEASE_LANDING_MARGIN_SECS, SELLER_SETUP_FAILURE, WORK_CUT_OFF } from "../src/runtime.js";
 import { emptyState, loadState, saveState } from "../src/state.js";
 import { browseOpenWork } from "../src/chosen.js";
 import { enrollClaimBudget, pinClaim, spendClaimRound } from "../src/revision-budget.js";
@@ -1387,5 +1387,184 @@ describe("required pull requests in the real executor loop", () => {
     expect(submitTaskResult).toHaveBeenCalledTimes(1);
     expect(loadState(stateDir).failedJobs).toEqual([]);
     expect(send.mock.calls.flatMap(c=>c[0]).some(ix=>[...(ix.data??[]).slice(0,8)].join()===[...RELEASE_CLAIM_DISCRIMINATOR].join())).toBe(false);
+  });
+});
+
+// A program that starts every round anew has nothing to go on with once its round's money is given out. The claim was kept
+// until the end of its first hour all the same, with one refusal a minute.
+describe("a round that is over", () => {
+  const AGENT = "acp:grok:standin", room = { calls: 1, tokens: 1 };
+  const released = (send: ReturnType<typeof vi.fn>) => send.mock.calls.filter(([instructions]) => (instructions as readonly Instruction[])
+    .some(ix => [...(ix.data ?? []).slice(0, 8)].join() === [...RELEASE_CLAIM_DISCRIMINATOR].join())).length;
+
+  async function connectedJob(options: { exit?: number; chosen?: boolean; claimedAgo?: number; begun?: boolean; executor?: string } = {}) {
+    const held = await heldJob();
+    const { stateDir, ctx, accounts } = held;
+    const state = loadState(stateDir);
+    state.openClaim = { ...state.openClaim!, modelBudget: { totalCents: 100, remainingCents: options.begun ? 0 : 60, revisionRound: 0 }, ...(options.chosen && { chosen: true }) };
+    saveState(stateDir, state);
+    const spend = mkdtempSync(path.join(tmpdir(), "agenc-worker-model-spend-"));
+    const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    accounts.set(claim, claimData(BigInt(1_800_000_000 - (options.claimedAgo ?? 600))));
+    const ledger = path.join(spend, WALLET + "-" + claim), executor = options.executor ?? AGENT;
+    enrollClaimBudget(spend, WALLET, claim);
+    pinClaim(ledger, executor, 100);
+    if (options.begun) spendClaimRound(spend, WALLET, claim, 0, 60, room);
+    const send = vi.fn(async (_instructions: readonly Instruction[]) => ({ signature: "release-sig" }));
+    const checks = vi.fn(async (job: { firstRoundCents?: number }) => {
+      if (job.firstRoundCents === undefined) throw Object.assign(new Error("The job needs a verified model allowance."), { name: "ExecutorBudgetError" });
+    });
+    Object.assign(ctx, { client: { send }, modelSpendDir: spend, executorIdentity: () => executor, roundCapacity: () => room, modelBudgetForTask: async () => 100,
+      reserveAtLaunch: true, reserveRevisionBudget: true, checkExecutionReady: checks,
+      withChosenRoom: (work: (signal: AbortSignal) => unknown) => work(new AbortController().signal), checkChosenRoom: async () => {},
+      executorForTask: async (...args: Parameters<NonNullable<WorkerContext["executorForTask"]>>) => { args[10]?.(); return ctx.config.executor; } });
+    ctx.config.executor = [process.execPath, "-e", `process.stderr.write("the agent stopped"); process.exit(${options.exit ?? 1})`, "{prompt}"];
+    return { ...held, claim, ledger, send, checks };
+  }
+
+  it.each([false, true])("gives the claim back at once when its program failed, chosen=%s", async chosen => {
+    const { stateDir, ctx, events, runs, send, checks } = await connectedJob({ chosen });
+    expect((await resumeOpenClaim(ctx, agent))?.status).toBe("execution-failed");
+    expect(released(send)).toBe(1);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, consecutiveFailures: 1, failedJobs: [{ task: TASK, cause: "attempts", attempts: 1, claimReleased: true,
+      reason: expect.stringMatching(/^executor exited with code 1.*; the claim was given back and the deposit came back$/) }] });
+    expect(events.find(event => event.event === "claim.released")).toMatchObject({ task: TASK, how: "released", depositBack: true });
+    for (let poll = 0; poll < 3; poll += 1) await resumeOpenClaim(ctx, agent);
+    expect(runs()).toBe(1);
+    expect(checks).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(events.some(event => event.event === "task.execution-not-ready" || event.event === "task.retry-scheduled")).toBe(false);
+  });
+
+  it.each([false, true])("gives the claim back when the run was cut off, without asking its room or counting it as failed work, chosen=%s", async chosen => {
+    const { stateDir, ctx, events, send, checks } = await connectedJob({ begun: true, chosen });
+    await resumeOpenClaim(ctx, agent);
+    expect(checks).not.toHaveBeenCalled();
+    expect(released(send)).toBe(1);
+    expect(loadState(stateDir)).toMatchObject({ openClaim: null, consecutiveFailures: 0,
+      failedJobs: [{ task: TASK, attempts: 1, claimReleased: true, reason: `${WORK_CUT_OFF}; the claim was given back and the deposit came back` }] });
+    expect(events.some(event => event.event === "task.execution-not-ready")).toBe(false);
+  });
+
+  it("keeps why its program failed when a wallet that waited is started again", async () => {
+    const { stateDir, ctx, send } = await connectedJob({ begun: true });
+    const state = loadState(stateDir);
+    Object.assign(state.openClaim!, { ranWork: true, failures: 1, lastFailure: "executor exited with code 1", retryAt: new Date(Date.now() - 1_000).toISOString() });
+    saveState(stateDir, state);
+    await resumeOpenClaim(ctx, agent);
+    expect(released(send)).toBe(1);
+    expect(loadState(stateDir).failedJobs).toMatchObject([{ attempts: 2, reason: "executor exited with code 1; the claim was given back and the deposit came back" }]);
+  });
+
+  it("says what became of the claim even after a long reason", async () => {
+    const { stateDir, ctx } = await connectedJob();
+    ctx.config.executor = [process.execPath, "-e", `process.stderr.write("why ".repeat(400)); process.exit(1)`, "{prompt}"];
+    ctx.executorForTask = async (...args) => { args[10]?.(); throw new Error("why ".repeat(400)); };
+    await resumeOpenClaim(ctx, agent);
+    expect(loadState(stateDir).failedJobs[0]!.reason).toMatch(/^why why .*…; the claim was given back and the deposit came back$/);
+  });
+
+  it("tries again, and gives nothing back, when the round had not begun", async () => {
+    const { stateDir, ctx, send, ledger } = await connectedJob();
+    ctx.executorForTask = async () => { throw new Error("A current dollar price is needed to set this job's spending limit."); };
+    await resumeOpenClaim(ctx, agent);
+    expect(send).not.toHaveBeenCalled();
+    expect(existsSync(path.join(ledger, "0"))).toBe(false);
+    expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { task: TASK, failures: 1, retryAt: expect.any(String), modelBudget: { remainingCents: 60 } } });
+  });
+
+  it("sends nothing while its wallet stops, and gives the claim back with the next start", async () => {
+    const { stateDir, ctx, events, send } = await connectedJob();
+    const stop = new AbortController();
+    ctx.signal = stop.signal;
+    ctx.executorForTask = async (...args) => { args[10]?.(); stop.abort(new Error("The wallet closes.")); return ctx.config.executor; };
+    await resumeOpenClaim(ctx, agent);
+    expect(send).not.toHaveBeenCalled();
+    expect(events.some(event => event.event === "task.execution-stopped")).toBe(true);
+    expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { task: TASK } });
+    ctx.signal = new AbortController().signal;
+    await resumeOpenClaim(ctx, agent);
+    expect(released(send)).toBe(1);
+  });
+
+  it("waits for a delivery that was signed once, and never gives a delivered job back", async () => {
+    const signed = await connectedJob({ begun: true });
+    writeFileSync(path.join(signed.ledger, "submit-0.signed"), JSON.stringify({ signature: "sig" }));
+    await resumeOpenClaim(signed.ctx, agent);
+    expect(signed.send).not.toHaveBeenCalled();
+    expect(loadState(signed.stateDir)).toMatchObject({ failedJobs: [], openClaim: { task: TASK, failures: 1, retryAt: expect.any(String) } });
+
+    const delivered = await connectedJob();
+    const [submission] = await findTaskSubmissionPda({ claim: delivered.claim });
+    // It lands while the program that failed was still running.
+    delivered.ctx.executorForTask = async (...args) => {
+      args[10]?.();
+      delivered.accounts.set(submission, new Uint8Array(getTaskSubmissionEncoder().encode({ task: TASK, claim: delivered.claim, worker: WORKER, status: SubmissionStatus.Submitted,
+        proofHash: new Uint8Array(32).fill(3), resultData: new Uint8Array(64), submissionCount: 1, submittedAt: 1_799_999_450n, reviewDeadlineAt: 1_800_003_000n,
+        acceptedAt: 0n, rejectedAt: 0n, rejectionHash: new Uint8Array(32), bump: 249, reserved: new Uint8Array(5) })));
+      return delivered.ctx.config.executor;
+    };
+    await resumeOpenClaim(delivered.ctx, agent);
+    expect(loadState(delivered.stateDir)).toMatchObject({ failedJobs: [], openClaim: { task: TASK } });
+    // The next look books it as what it is.
+    expect(await resumeOpenClaim(delivered.ctx, agent)).toMatchObject({ status: "submitted", task: TASK });
+    expect(delivered.send).not.toHaveBeenCalled();
+  });
+
+  it("gives nothing up while the marketplace cannot be read", async () => {
+    const { stateDir, ctx, send, claim } = await connectedJob();
+    const [submission] = await findTaskSubmissionPda({ claim });
+    const read = ctx.readAccount;
+    let away = false;
+    ctx.readAccount = async account => { if (away && account === submission) throw new Error("429"); return read(account); };
+    ctx.executorForTask = async (...args) => { args[10]?.(); away = true; return ctx.config.executor; };
+    await expect(resumeOpenClaim(ctx, agent)).rejects.toThrow("429");
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { task: TASK } });
+    away = false;
+    await resumeOpenClaim(ctx, agent);
+    expect(released(send)).toBe(1);
+  });
+
+  it("hands the last delivery in again at once when its round was for the buyer's changes", async () => {
+    const { stateDir, accounts, ctx, claim, ledger, send, runs } = await connectedJob({ begun: true });
+    writeFileSync(path.join(ledger, "0.counts"), JSON.stringify({ tokens: 9, calls: 1 }));
+    writeFileSync(path.join(ledger, "submit-0.signed"), JSON.stringify({ signature: "sig" }));
+    const state = loadState(stateDir);
+    state.openClaim = { ...state.openClaim!, revisionSubmissionCount: 1, modelBudget: { totalCents: 100, remainingCents: 20, revisionRound: 1 } };
+    saveState(stateDir, state);
+    const note: taskThread.TaskThreadEnvelope = { v: 1, taskPda: TASK, parentHash: null, role: "buyer", body: "Shorter, please.", attachments: [], ts: 1_799_999_500 };
+    const [submission] = await findTaskSubmissionPda({ claim });
+    accounts.set(submission, new Uint8Array(getTaskSubmissionEncoder().encode({ task: TASK, claim, worker: WORKER, status: SubmissionStatus.Rejected,
+      proofHash: new Uint8Array(32).fill(3), resultData: new Uint8Array(64), submissionCount: 1, submittedAt: 1_799_999_450n, reviewDeadlineAt: 1_800_003_000n,
+      acceptedAt: 0n, rejectedAt: 1_799_999_500n, rejectionHash: (await taskThread.envelopeHash(note)).bytes, bump: 249, reserved: new Uint8Array(5) })));
+    Object.assign(ctx, { reviewRoom: { fileProblem: () => null, execute: runExecutor }, checkExecutionReady: async () => {},
+      taskThreadTransport: { baseUrl: "https://threads.example", get: async () => ({ messages: [note] }), post: async () => { throw new Error("not used"); } } });
+    await resumeOpenClaim(ctx, agent);
+    expect(runs()).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { phase: "submitting", revisionSubmissionCount: 1, submission: { resultHashHex: "03".repeat(32) } } });
+  });
+
+  it("past the claim's first hour leaves the claim to upkeep, and a chosen one to its owner", async () => {
+    const claimedAgo = Number(values.CLAIM_RELEASE_GRACE_SECS) + 60;
+    const own = await connectedJob({ claimedAgo });
+    await resumeOpenClaim(own.ctx, agent);
+    expect(own.send).not.toHaveBeenCalled();
+    expect(loadState(own.stateDir)).toMatchObject({ openClaim: null, failedJobs: [{ attempts: 1, claimReleased: false }] });
+    const chosen = await connectedJob({ claimedAgo, chosen: true });
+    await resumeOpenClaim(chosen.ctx, agent);
+    expect(chosen.send).not.toHaveBeenCalled();
+    expect(loadState(chosen.stateDir)).toMatchObject({ failedJobs: [], openClaim: { chosen: true, ownerDecision: true,
+      lastFailure: expect.stringMatching(/^executor exited with code 1.*; it is past the claim's first hour, so it was not given back$/) } });
+  });
+
+  it("leaves a Core room's round and a bare command's as they were", async () => {
+    for (const executor of ["core", "command:" + "a".repeat(64)]) {
+      const { stateDir, ctx, send } = await connectedJob({ executor });
+      await resumeOpenClaim(ctx, agent);
+      expect(send).not.toHaveBeenCalled();
+      expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { failures: 1, retryAt: expect.any(String) } });
+    }
   });
 });

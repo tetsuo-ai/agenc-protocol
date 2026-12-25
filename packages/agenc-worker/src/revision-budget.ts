@@ -160,6 +160,17 @@ export function resumableClaimRound(dir: string, round: number): number | null {
   } catch { return null; }
 }
 
+/**
+ * Whether this round was given out and nothing goes on with what is left of it, so that no later try can run the job. A Core
+ * room goes on (`resumableClaimRound`). A bare command learns at its next try that its round has no money left.
+ */
+export function claimRoundOver(dir: string, round: number): boolean {
+  try {
+    const { executor } = JSON.parse(readFileSync(join(dir, "admission"), "utf8")) as { executor?: unknown };
+    return typeof executor === "string" && !/^(?:core$|command:)/.test(executor) && existsSync(join(dir, String(round)));
+  } catch { return false; }
+}
+
 /** The program of this round ended before its room began (`ORDER_INPUT_EXIT`), so it asked no model. The claim's other rounds need these counts. */
 export function noteRoundNotStarted(dir: string, round: number): void {
   try { writeFileSync(join(dir, round + ".counts"), JSON.stringify({ tokens: 0, calls: 0 }), { flag: "wx", mode: 0o600, flush: true }); syncDirectory(dir); }

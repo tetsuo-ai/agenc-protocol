@@ -69,7 +69,7 @@ import {
   type TaskSubmission,
   values,
 } from "@tetsuo-ai/marketplace-sdk";
-import { admissionRounds, claimModelCounts, claimBudget, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, noteRoundNotStarted, pinClaim, pinClaimModel, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
+import { admissionRounds, claimModelCounts, claimBudget, claimRoundOver, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, noteRoundNotStarted, pinClaim, pinClaimModel, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
 import { recordBytes, type AccountInfoReader } from "./account-reader.js";
 import { findOwnRegistration, RegistrationNotShown } from "./own-registration.js";
@@ -1322,16 +1322,16 @@ function keptMarkerFields(
 }
 
 /** A failure reason as one bounded line for the state file and the log. */
-function reasonLine(reason: string): string {
+function reasonLine(reason: string, longest = MAX_FAILURE_REASON_CHARS): string {
   const line = reason
     .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ")
     .replace(/\s+/gu, " ")
     .trim();
   const text = line.length === 0 ? "unknown failure" : line;
   const characters = [...text];
-  return characters.length <= MAX_FAILURE_REASON_CHARS
+  return characters.length <= longest
     ? text
-    : `${characters.slice(0, MAX_FAILURE_REASON_CHARS - 1).join("")}…`;
+    : `${characters.slice(0, longest - 1).join("")}…`;
 }
 
 function retryDelayMs(ctx: WorkerContext, failures: number): number {
@@ -1677,6 +1677,11 @@ export const ORDER_INPUT_MISSING = "something that the order names could not be 
 /** The start of the reason of a job whose result lacks the pull request it asks for. Its program did run. */
 export const MISSING_PULL_REQUEST = "The required GitHub pull request is missing. No delivery was submitted";
 
+/** Room for what became of the claim, after why its job failed. */
+const RELEASE_NOTE_CHARS = 80;
+/** The start of the reason of a job whose run was cut off (its wallet ended), when no later run can go on with it. The wallet words it too. */
+export const WORK_CUT_OFF = "the work was cut off before it was finished";
+
 /**
  * Why a chosen claim whose job the seller's setup could not run was kept for
  * its owner instead of given back, as the end of its reason. The wallet tells
@@ -1707,6 +1712,9 @@ export const SELLER_SETUP_KEPT = {
  * A result without its pull request and an order whose own input is missing
  * go the same way, each with its own `failure`. For the last one no work ran,
  * so it does not count towards the pause after several failed jobs.
+ *
+ * So does a job whose round is over (`claimRoundOver`), with what its program
+ * said or `WORK_CUT_OFF`, which does not count either.
  */
 async function giveUpForSellerSetup(
   ctx: WorkerContext,
@@ -1720,7 +1728,7 @@ async function giveUpForSellerSetup(
   const missingPR = failure === MISSING_PULL_REQUEST;
   if (repeatDelivery(ctx, task, failure)) return;
   // An automatic job that cannot be safely returned now waits for its owner.
-  const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ...(failure !== ORDER_INPUT_MISSING && { ranWork: true as const }), failures: (marker.failures ?? 0) + 1 };
+  const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ...(failure !== ORDER_INPUT_MISSING && failure !== WORK_CUT_OFF && { ranWork: true as const }), failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
   let released = false;
   /** Why a chosen claim was not given back, for its owner's record. */
@@ -2316,6 +2324,15 @@ async function runAndSaveResult(
     const currentExecutor = ctx.executorIdentity?.();
     const liveClaim = await readClaim(ctx,agent,task);
     if (!liveClaim) throw new Error("The worker could not verify its claim.");
+    if (ctx.modelSpendDir) {
+      const directory = join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress);
+      const { revisionSubmissionCount: round = 0, ranWork, lastFailure } = evidenceState.openClaim ?? {};
+      // An earlier run took this round's money. Its room would be asked for nothing, once a minute.
+      if (claimRoundOver(directory, round)) {
+        activeModelRound = { directory, round };
+        throw new Error(ranWork && lastFailure || WORK_CUT_OFF);
+      }
+    }
     const jobMs = jobTimeout(ctx, ctx.modelSpendDir && join(ctx.modelSpendDir, ctx.signer.address + "-" + claimAddress));
     const cutoff = await chainDeadline(ctx.clusterTime ?? (()=>claimChainTime(ctx.readAccount)),
       jobMs,decodedTask.deadline,liveClaim.expiresAt);
@@ -2480,7 +2497,8 @@ async function runAndSaveResult(
     // The room only knows that it was stopped. A clock that failed is this try's own failure, and it counts.
     const error = clockFailure ?? caught;
     const reason = formatDiagnosticError(error);
-    if (error instanceof ExecutorError && error.detail.reason === "aborted") {
+    const roundOver = activeModelRound !== undefined && claimRoundOver(activeModelRound.directory, activeModelRound.round);
+    if ((error instanceof ExecutorError && error.detail.reason === "aborted") || (roundOver && ctx.signal?.aborted)) {
       // Stopped from outside, not the job failing: nothing is counted and the
       // open claim is picked up again on the next start.
       ctx.log({ event: "task.execution-stopped", task });
@@ -2491,6 +2509,13 @@ async function runAndSaveResult(
       // No later try can work until the seller fixes its setup, or the buyer its order: stop now, without spending again.
       if (error.detail.exitCode === ORDER_INPUT_EXIT && activeModelRound) noteRoundNotStarted(activeModelRound.directory, activeModelRound.round);
       await giveUpForSellerSetup(ctx, agent, task, decodedTask, error.detail.exitCode === ORDER_INPUT_EXIT ? ORDER_INPUT_MISSING : SELLER_SETUP_FAILURE);
+      return { status: "execution-failed", task, reason };
+    }
+    // Nothing goes on with this round, so the buyer has its answer now. A delivery that was signed once may still land: that
+    // one is waited for as before, and one that is there is booked by the next look.
+    if (roundOver && !existsSync(join(activeModelRound!.directory, `submit-${activeModelRound!.round}.signed`)) &&
+        (activeModelRound!.round > 0 || await readSubmission(ctx, agent, task) === null)) {
+      await giveUpForSellerSetup(ctx, agent, task, decodedTask, reasonLine(reason, MAX_FAILURE_REASON_CHARS - RELEASE_NOTE_CHARS));
       return { status: "execution-failed", task, reason };
     }
     const noCallFits = error instanceof ExecutorError && error.detail.reason === "exit" &&
