@@ -54,6 +54,8 @@ it("no sentence for a person in Market speaks of a wallet", () => {
     // Only a bot sends money out of its own wallet, asks for changes there and serves by itself.
     "wallet.ts: Sent money out of …'s wallet.",
     "wallet.ts: The wallet asks for changes as soon as the agent's wallet has a little more SOL for the network fee.",
+    // In the log.
+    "wallet.ts: this wallet has lost it",
     "wallet.ts: This wallet keeps its services on offer by itself.",
     "wallet.ts: This wallet keeps its services on offer by itself.",
     "wallet.ts: Wallet closing",
