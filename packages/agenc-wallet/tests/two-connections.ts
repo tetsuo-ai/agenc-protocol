@@ -12,7 +12,7 @@ import { inTransportScope, type PendingListingSend } from "../src/transport-scop
 export const me = address("11111111111111111111111111111111"), agencUrl = "https://marketplace.agenc.tech/api/rpc?client=fixture";
 export const no = (statusCode: number, headers: Record<string, string> = {}) => new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode, headers: new Headers(headers), message: "No" } as never);
 export const unreachable = () => Object.assign(new TypeError("fetch failed"), { cause: new Error("connect ECONNREFUSED") });
-/** What a call gets, by its method and as the how manieth of them. Nothing is a plain answer. */
+/** What a call gets, by its method and as the how manieth of them. Nothing is a plain answer, and `{ error }` an answer that is one. */
 export type Say = (method: string, n: number) => unknown;
 type Side = "own" | "agenc" | "public";
 const HOSTS = { own: ["https://rpc.example", rpcLimitFor("rpc.example")], agenc: [agencUrl, rpcLimitFor("marketplace.agenc.tech")], public: ["https://api.mainnet-beta.solana.com", PUBLIC_STAND_IN] } as const;
@@ -33,6 +33,7 @@ export function connections<Chosen extends Side, Other extends Side>(chosen: Cho
     now += 40;
     const said = await say(method, asked.filter(row => row.by === by && row.method === method).length);
     if (said instanceof Error) throw said;
+    if (said && typeof said === "object" && "error" in said) return { jsonrpc: "2.0", id, ...said };
     const slot = 1_000 + Math.floor((now - begun) / 400) - (by === chosen ? options.behind?.() ?? 0 : 0);
     const value = (value: unknown) => ({ jsonrpc: "2.0", id, result: { context: { slot }, value } }), result = (result: unknown) => ({ jsonrpc: "2.0", id, result });
     switch (method) {

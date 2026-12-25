@@ -73,6 +73,8 @@ export function twoServers(made: World, options: { random?: () => number } = {})
     away: undefined as Away | undefined,
     /** How long it shuts out whoever asks. */
     shutOutSecs: 3_600,
+    /** Methods that it turns away once, as in a minute that is full. */
+    turnsAwayOnce: new Set<string>(),
     /** What else the day has left for sends. */
     reserve: 10_000,
     /** Called when it has passed a transaction on, before it says so. */
@@ -96,6 +98,7 @@ export function twoServers(made: World, options: { random?: () => number } = {})
         "x-agenc-rpc-daily-remaining": "0", "x-agenc-rpc-daily-reset": String(day() / 1000) }));
       default:
     }
+    if (agenc.turnsAwayOnce.delete(method)) throw no(429, new Headers({ "retry-after": "3" }));
     const units = RPC_UNITS[method] ?? 1, left = 360 - agenc.units(), fits = units <= left;
     if (fits) taken.push({ at: now, units });
     else agenc.refused += 1;
@@ -132,7 +135,11 @@ export function twoServers(made: World, options: { random?: () => number } = {})
         const request = payload as Request, call: Call = { at: Date.now(), method: request.method, wait: how.wait };
         side.calls.push(call);
         if (side === agenc) agenc.onCall?.(agenc.calls.length);
-        if (side === agenc && agenc.away === "silent") await new Promise(() => {});
+        if (side === agenc && agenc.away === "silent") {
+          // Nobody waits longer than a minute for a whole answer, as in rpc-transport.ts.
+          await sleep(60_000);
+          throw new Error("fetch failed: no whole answer in 60 seconds");
+        }
         await sleep(WAY_MS);
         take(request.method, own);
         const result = network(request);

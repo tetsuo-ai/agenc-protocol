@@ -1,4 +1,4 @@
-import type { RpcTransport } from "@solana/kit";
+import { SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError, type RpcTransport } from "@solana/kit";
 import { httpTransport, parseRpcJson } from "@tetsuo-ai/agenc-worker";
 import type { RpcLimit } from "./rpc-limit.js";
 import { answerBegins } from "./stand-in.js";
@@ -26,6 +26,22 @@ export function publicTransport(url: string, limit: RpcLimit): RpcTransport {
     let transport = methods.get(method);
     if (!transport) methods.set(method, transport = httpTransport(url, headers => limit.observeLeft(headers, method)));
     return transport(request);
+  }) as RpcTransport;
+}
+
+/** What providers say in place of a 429, each in its own words. The node's own "scan results exceeded the limit" is not about calls. */
+const TOO_MANY = /rate.?limit|too many (?:requests?|calls)|\b(?:requests?|calls|rate|usage|credits?|quota)\b.{0,40}\b(?:reached|exceeded)|exceeded\b.{0,60}\b(?:requests?|calls|rps|rate|credits?|quota|capacity)\b/i;
+/** The node read these and says what is wrong with them: a transaction in its simulation, and a request that is not valid. */
+const READ_AND_REFUSED = [-32002, -32602];
+
+/** Some say "too many calls" in an answer with HTTP 200. For everybody behind this it is the same refusal as a 429. */
+export function refusalsInAnswers(transport: RpcTransport): RpcTransport {
+  return (async (request: Request) => {
+    const answer = await transport(request), error = (answer as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+    if (!error) return answer;
+    const code = Number(error.code), message = String(error.message ?? "");
+    if (code !== 429 && code !== -32429 && (READ_AND_REFUSED.includes(code) || !TOO_MANY.test(message))) return answer;
+    throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode: 429, message: "Too many calls", headers: new Headers() });
   }) as RpcTransport;
 }
 

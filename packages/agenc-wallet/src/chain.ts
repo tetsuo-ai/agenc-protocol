@@ -61,7 +61,7 @@ import type { FinalityRow } from "./client/owner-guard.js";
 import { remembering } from "./read-transactions.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
 import { AGENC_RPC_HOSTS, PUBLIC_STAND_IN, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor, type RpcLimitOptions } from "./rpc-limit.js";
-import { batchStatuses, httpTransport, marketplaceTransport, publicTransport } from "./rpc-transport.js";
+import { batchStatuses, httpTransport, marketplaceTransport, publicTransport, refusalsInAnswers } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
 import { answerBegins, FOR_AGENC, FOR_OWN_PROVIDER, onOneConnection, StandIn } from "./stand-in.js";
 import { abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
@@ -544,13 +544,13 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const limit = options.limit ?? new RpcLimit({ ...rpcLimitFor(host, options.minRequestGapMs), ...telling(options.polls) });
   const unsent = new UnsentSends();
   const rentMinimums = new Map<number, Promise<bigint>>();
-  const http = options.transport ?? (AGENC_RPC_HOSTS.has(host)
-    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : httpTransport(options.rpcUrl, answerBegins));
+  const http = refusalsInAnswers(options.transport ?? (AGENC_RPC_HOSTS.has(host)
+    ? marketplaceTransport(options.rpcUrl, limit, options.polls) : httpTransport(options.rpcUrl, answerBegins)));
   const other = standInFor(options, host, limit, { ...telling(options.polls?.elsewhere), calls: limit.calls });
   const standIn = other && new StandIn(limit, other.kind, { ...options.standIn, isBack: sentAt => options.polls?.noteAnswer(sentAt) });
   let baseRpc = limitedTransport(standIn?.watch(http) ?? http, limit, unsent, standIn && (() => standIn.leaves()));
   // A transaction that one of them was handed is handed out, whichever is asked about it.
-  if (standIn) baseRpc = standIn.over(baseRpc, limitedTransport(other.transport, other.limit, unsent));
+  if (standIn) baseRpc = standIn.over(baseRpc, limitedTransport(refusalsInAnswers(other.transport), other.limit, unsent));
   // The wallet's own passes wait out the refusals of the connection they go over, and nobody else's.
   if (standIn) options.polls?.follow?.(() => standIn.elsewhere);
   /** The limit of the connection that the caller's next call takes. */

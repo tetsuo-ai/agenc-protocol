@@ -43,14 +43,29 @@ it.each(ROWS)("%s goes through within seconds while AgenC's server is away (%s)"
   // A silent server is waited for once or twice, three seconds each time.
   expect(price.seconds).toBeLessThan(away === "silent" ? 8 : 2);
   const yes = await w.timed(() => step.yes(price.value!));
-  // Until the wallet's own yes to a transfer is an approval on AgenC's connection too, its app looks again.
-  expect(yes, w.log.join("\n")).toMatchObject({ value: name === "sending money" ? expect.stringMatching(/confirmed|pending/) : step.done });
+  expect(yes, w.log.join("\n")).toMatchObject({ value: step.done });
   expect(yes.seconds).toBeLessThan(name === "a hire" ? 13 : 7);
   expect(madeSince(before)).toEqual(MAKES[name]);
   if (name === "a hire") hires += 1;
   expect(two.agenc.calls.filter(call => call.signature)).toEqual([]);
   expect(await overview(w)).toMatchObject({ offline: false, standIn: { message: expect.stringContaining(why) } });
   nothingTwice(two);
+}, 120_000);
+
+it("sends money like every other yes on AgenC's connection: before the wallet's own calls, and through a refusal", async () => {
+  const two = twoServers(made), w = opened = await made.open({ more: two.more });
+  await w.later(70_000);
+  const step = STEPS["sending money"](w), price = await w.timed(step.price) as { value?: string }, before = made.sentAt.size, from = two.agenc.calls.length;
+  // The transaction is turned away once. The same one goes again as soon as the server said.
+  two.agenc.turnsAwayOnce.add("sendTransaction");
+  const yes = await w.timed(() => step.yes(price.value!));
+  expect(yes, w.log.join("\n")).toMatchObject({ value: "confirmed" });
+  expect(yes.seconds).toBeLessThan(12);
+  expect(madeSince(before)).toEqual(["a transfer"]);
+  const waits = (method: string) => two.agenc.calls.slice(from).filter(call => call.method === method).map(call => call.wait);
+  expect(waits("sendTransaction")).toEqual(["approved", "approved"]);
+  expect(waits("getLatestBlockhash")).toEqual(["approved"]);
+  expect(two.free.calls).toEqual([]);
 }, 120_000);
 
 it.each([["paying for a delivery", true], ["paying for a delivery", false], ["a hire", true]] as const)("finishes %s when the server goes away right after it took the transaction (its answer is lost: %s)", async (name, lost) => {

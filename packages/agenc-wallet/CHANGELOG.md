@@ -39,6 +39,9 @@ and this package follows [Semantic Versioning](https://semver.org/).
   the marketplace registry with a ticket that the agent's wallet signs for. It is recorded on the chain only after its
   bytes were read back from there. An answer about the upload itself stands. The notes and the evidence of a decision stay
   with the store.
+- An answer with HTTP 200 that says "too many calls" is a refusal like a 429: it is waited for, a payment goes again as
+  the same signed transaction, and another connection can step in.
+- Sending money goes before the wallet's own calls on every connection, and through a refusal, like every other yes.
 - The address kept for a decision's published note (the evidence address of a dispute) is now the https address of the
   store when there is one, so a reviewer can open it.
 

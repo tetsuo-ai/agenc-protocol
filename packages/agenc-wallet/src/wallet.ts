@@ -3368,8 +3368,8 @@ export class AgencWallet {
     const move = () => key === MAIN_KEY ? this.#lock(MAIN_KEY, once)
       // Take the agent lock before main, as for other agent actions that need main funding.
       : this.#lock(`wallet:${agent!.id}`, () => sponsored ? this.#lock(MAIN_KEY, once) : once());
-    // On the person's own provider this yes goes like every other one: before the wallet's own calls, and through a refusal.
-    return this.#first(() => this.#chain.personal ? approvedSend(move, () => quote.expiresAt - this.#now()) : move());
+    // This yes goes like every other one: before the wallet's own calls, and through a refusal.
+    return this.#first(() => approvedSend(move, () => quote.expiresAt - this.#now()));
   }
 
   async #checkTransferPending(quote: TransferQuote) {
