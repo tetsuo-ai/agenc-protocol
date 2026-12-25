@@ -28,7 +28,28 @@ function setup() {
   const buyer = services();
   return { places, signer, hosted, uploader, upload, buyer };
 }
-afterEach(() => vi.useRealTimers());
+/** From here on time passes only in `drive`. */
+function clock() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+  // AbortSignal.timeout runs on a timer of its own that no test clock moves.
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
+    return controller.signal;
+  });
+}
+/** Lets time pass until the promise settles. */
+async function drive<T>(promise: Promise<T>): Promise<T> {
+  let done = false;
+  void promise.finally(() => { done = true; }).catch(() => {});
+  while (!done) {
+    await vi.advanceTimersByTimeAsync(100);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return promise;
+}
+const after = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("a delivery while the store's route is away", () => {
   it.each([
@@ -153,21 +174,76 @@ describe("both places away", () => {
     ["nothing comes back", { read: () => { throw Object.assign(new Error("404"), { status: 404 }); } }],
   ])("the worker hears what the store's route said: %s", async (_name, registry) => {
     const { places, uploader } = setup();
+    clock();
     Object.assign(places, registry);
     places.route = paused;
-    expect(await says(uploader)).toEqual({ said: "result uploader answered 503 ", final: false });
+    expect(await drive(says(uploader))).toEqual({ said: "result uploader answered 503 ", final: false });
     places.route = cut;
-    expect(await says(uploader)).toEqual({ said: "result upload failed: fetch failed", final: false });
+    expect(await drive(says(uploader))).toEqual({ said: "result upload failed: fetch failed", final: false });
+  });
+
+  it("a file that the registry refused is not looked for", async () => {
+    const { places, upload } = setup();
+    places.route = paused;
+    places.put = refused(429);
+    expect((await upload()).status).toBe(503);
+    expect(places.asked).toEqual(["POST site", "GET registry", "POST ticket", "PUT registry"]);
   });
 
   it("a later try finds the bytes that reached the registry the first time", async () => {
     const { places, uploader } = setup();
+    clock();
     places.route = paused;
     places.read = () => { throw new Error("busy"); };
-    expect(await says(uploader)).toMatchObject({ final: false });
+    expect(await drive(says(uploader))).toMatchObject({ final: false });
     places.read = null;
     places.ticket = refused(429);
-    expect(await says(uploader)).toEqual({ uri: `agenc://result/sha256/${hash}` });
+    expect(await drive(says(uploader))).toEqual({ uri: `agenc://result/sha256/${hash}` });
+  });
+});
+
+describe("a registry that has the file and does not say so at once", () => {
+  it("is asked again when its answer to the upload was lost", async () => {
+    const { places, upload } = setup();
+    places.route = paused;
+    places.took = cut;
+    expect((await upload()).status).toBe(200);
+    expect(places.asked).toEqual(["POST site", "GET registry", "POST ticket", "PUT registry", "GET registry"]);
+  });
+
+  it("is asked three times within four seconds while it is busy", async () => {
+    const { places, upload } = setup();
+    clock();
+    places.route = paused;
+    let busy = 3;
+    places.read = () => { if (busy-- > 0) throw new Error("503"); return places.registry.get(hash)!; };
+    const start = Date.now();
+    expect((await drive(upload())).status).toBe(200);
+    expect(Math.round((Date.now() - start) / 1000)).toBe(4);
+    expect(places.asked.filter(entry => entry === "GET registry")).toHaveLength(4);
+  });
+});
+
+describe("a slow route close to the end of the job", () => {
+  it.each([["refuses", refused(403)], ["never answers", () => hanging()]])("still takes the delivery when the registry %s", async (_name, ticket) => {
+    const { places, upload } = setup();
+    clock();
+    places.route = () => after(12_000);
+    places.ticket = ticket;
+    const start = Date.now();
+    const answer = await drive(upload(start + 30_000));
+    expect({ status: answer.status, confirmed: answer.headers.get(STORE_CONFIRMED_HEADER) }).toEqual({ status: 200, confirmed: "1" });
+    expect(places.store.has(hash)).toBe(true);
+    // Nobody waits for the registry any longer than for the route.
+    expect(Math.round((Date.now() - start) / 1000)).toBe(12);
+  });
+
+  it("an answer of it about the upload stands, however late it comes", async () => {
+    const { places, upload } = setup();
+    clock();
+    places.route = async () => { await after(12_000); return new Response(null, { status: 422 }); };
+    places.ticket = refused(403);
+    expect((await drive(upload(Date.now() + 30_000))).status).toBe(422);
   });
 });
 
@@ -178,37 +254,18 @@ describe("a route that never answers", () => {
     signal!.addEventListener("abort", () => waited.push((Date.now() - asked) / 1000));
     return hanging(signal);
   };
-  /** Lets time pass until the promise settles. */
-  async function drive<T>(promise: Promise<T>): Promise<T> {
-    let done = false;
-    void promise.finally(() => { done = true; }).catch(() => {});
-    while (!done) {
-      await vi.advanceTimersByTimeAsync(100);
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    return promise;
-  }
-  beforeEach(() => {
-    waited = [];
-    // AbortSignal.timeout runs on a timer of its own that no test clock moves.
-    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
-      return controller.signal;
-    });
-  });
-  afterEach(() => vi.restoreAllMocks());
+  beforeEach(() => { waited = []; });
 
   it.each([[60, 60], [5, 60], [2, 30], [1, 15], [0.25, 5]])("has its time, less near the end of the job: %d minutes left, %d seconds", async (minutes, seconds) => {
     const { places, upload } = setup();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    clock();
     places.route = silent;
     expect((await drive(upload(Date.now() + minutes * MINUTE))).status).toBe(200);
     expect(places.registry.has(hash)).toBe(true);
     expect(waited).toEqual([seconds]);
   });
 
-  const slow = async () => { await new Promise(resolve => setTimeout(resolve, 20_000)); return new Response(null, { status: 504 }); };
+  const slow = async () => { await after(20_000); return new Response(null, { status: 504 }); };
   it.each([["never answers", silent, [60]], ["fails after 20 seconds", slow, []]] as const)(
     "is waited for once by a delivery with files, and asked again a minute later: %s", async (_name, route, times) => {
     const { places, uploader, upload, buyer } = setup();
@@ -219,7 +276,7 @@ describe("a route that never answers", () => {
       return { name: `${name}.txt`, type: "text/plain", bytes: bytes.length, sha256 };
     });
     const delivery = new TextEncoder().encode(withFiles("Three files.", files, `${STORE}/artifacts/`));
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    clock();
     places.route = route;
     expect((await drive(publishingOutbox(uploader.fetch, outbox, true)(uploader.url, { method: "POST", body: delivery }, Date.now() + 5 * MINUTE))).status).toBe(200);
     expect(places.asked.filter(entry => entry === "POST site")).toHaveLength(1);

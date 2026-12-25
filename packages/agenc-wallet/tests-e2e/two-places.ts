@@ -45,12 +45,14 @@ export function twoPlaces(now = () => Date.now()) {
   const places = {
     /** Every request, in order: "POST site", "GET registry" and so on. */
     asked: [] as string[],
-    /** What stands in for the store's upload route. Null: the route works. */
-    route: null as ((signal?: AbortSignal | null) => Response | Promise<Response>) | null,
+    /** What stands in for the store's upload route. Null, or nothing said: the route works. */
+    route: null as ((signal?: AbortSignal | null) => Response | void | Promise<Response | void>) | null,
     /** What the registry says to a ticket, an upload or a read in place of doing it. */
     ticket: null as (() => Response | Promise<Response>) | null,
     put: null as (() => Response | Promise<Response>) | null,
     read: null as (() => Uint8Array | Promise<Uint8Array>) | null,
+    /** What it says to an upload that it took. Null: that it took it. */
+    took: null as (() => Response | Promise<Response>) | null,
     /** Whether the store's files can be read. */
     storeReads: true,
     store: new Map<string, Uint8Array>(),
@@ -61,14 +63,15 @@ export function twoPlaces(now = () => Date.now()) {
     /** What the program said about itself, once for every write to the registry. */
     clients: [] as string[],
   };
-  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+  const answer = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input), method = init?.method ?? "GET", headers = new Headers(init?.headers);
     const unnamed = Object.entries(CLIENT).some(([name, form]) => !form.test(headers.get(name) ?? ""));
     if (url.startsWith("https://registry.test/") && method !== "GET")
       places.clients.push(Object.keys(CLIENT).map(name => headers.get(name)).join(" "));
     if (url === ROUTE && method === "POST") {
       places.asked.push("POST site");
-      if (places.route) return places.route(init?.signal);
+      const said = await places.route?.(init?.signal);
+      if (said) return said;
       const bytes = init!.body as Uint8Array, wallet = headers.get("x-agenc-wallet")!, ts = Number(headers.get("x-agenc-ts"));
       if (Math.abs(now() - ts) > 600_000 || !signedBy(wallet, artifactUploadMessage(sha(bytes), wallet, ts), headers.get("x-agenc-signature")!)) return json({ error: "no" }, 401);
       places.store.set(sha(bytes), Uint8Array.from(bytes));
@@ -95,10 +98,13 @@ export function twoPlaces(now = () => Date.now()) {
       if (ticket?.hash !== hash) return json({ error: { code: "ARTIFACT_REGISTRY_UNAUTHORIZED" } }, 401);
       if (ticket.size !== String(bytes.length) || sha(bytes) !== hash) return json({ error: { code: "ARTIFACT_HASH_MISMATCH" } }, 400);
       places.registry.set(hash, Uint8Array.from(bytes));
+      if (places.took) return places.took();
       return json({ ok: true, artifactSha256: hash, sizeBytes: bytes.length }, 201);
     }
     throw new Error(`no such place: ${method} ${url}`);
-  }) as typeof fetch;
+  };
+  // A request that its sender gives up ends at once, whatever the place still does.
+  const fetchImpl = ((input, init) => Promise.race([answer(input, init), hanging(init?.signal)])) as typeof fetch;
   const publicFetcher = async (uri: string) => {
     const hash = uri.slice(-64), registry = uri.startsWith(`${REGISTRY}/`);
     places.asked.push(registry ? "GET registry" : "GET store");
