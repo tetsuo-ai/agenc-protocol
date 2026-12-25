@@ -293,7 +293,7 @@ export interface WalletOverview {
   rpcBusy?: boolean;
   /** The included connection has fewer units left than a send costs. */
   sendPause?: { resetAt: number; message: string };
-  /** The person's own provider is away, and AgenC's connection steps in for what they do and look at. The sentence says why. */
+  /** The connection in use is away and another one steps in: AgenC's for the person's own, Solana's public one for AgenC's. The sentence says which and why. */
   standIn?: { message: string };
   /**
    * Whose jobs an agent of this wallet may take. "off": this host cannot run

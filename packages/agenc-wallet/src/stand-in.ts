@@ -1,15 +1,18 @@
 // Another connection steps in while the chosen one is away: AgenC's for a person's own provider, and Solana's public one for AgenC's.
 // What somebody approved, asked the price of or looks at in the app goes there at once, each step as a whole: from its first read to
 // its confirmation it stays on one connection. The wallet's own work follows when the chosen one has been away for a minute. That one
-// is asked again from time to time, and its answer ends it.
+// is asked again from time to time, and its answer ends it. A computer can reach the chosen one only: then all goes as without another.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { RpcTransport } from "@solana/kit";
 import { currentRequest } from "./approved-send.js";
 import { dailyReset, refusedStatus, type RpcLimit } from "./rpc-limit.js";
 
 type Request = Parameters<RpcTransport>[0];
-/** The connection of a step, once it has one. */
-interface Route { answered?: boolean; standsIn?: boolean }
+/**
+ * The connection of a step, once it has one: the chosen one has `answered`, or the other one `standsIn` and was `heard`. A step without
+ * an answer tries both before it fails. `asked`: the chosen one gave none. `back`: neither did the other one, so it stays with the chosen.
+ */
+export interface Route { answered?: boolean; standsIn?: boolean; heard?: boolean; asked?: boolean; back?: boolean }
 /** What a failed call says about the chosen connection. */
 interface Trouble {
   /** The sentence for the person. */
@@ -30,6 +33,10 @@ const OWN_WORK_AFTER_MS = 60_000;
 const ASK_FIRST_MS = 10_000, ASK_MOST_MS = 60_000;
 /** So many slots, about a minute, a connection can be behind the other one and still be taken again. */
 const BEHIND_SLOTS = 150;
+/** So many calls without an answer from the other connection in a row, and nobody steps in. It is asked again after this time. */
+const NOBODY_AFTER = 2, TRY_AGAIN_MS = 30_000;
+/** Is it there? */
+const QUESTION = { payload: { jsonrpc: "2.0", id: "stand-in", method: "getLatestBlockhash", params: [{ commitment: "confirmed" }] } };
 
 /** Which connection steps in for which one. */
 interface Kind {
@@ -38,6 +45,8 @@ interface Kind {
   /** So is a day with hardly any sends left. */
   usedUp?: string;
   again: string;
+  /** The one that would step in gives no answer. */
+  nobody: string;
   /**
    * With many wallets on one connection not all of them come back in the same second. Each takes its own work back after a time of
    * its own within so many ms, and what a person does within so many ms after that.
@@ -54,6 +63,7 @@ const PROVIDER = {
 export const FOR_OWN_PROVIDER: Kind = {
   refused: PROVIDER.refuses,
   again: "your own one answers again.",
+  nobody: "AgenC's one does not answer either.",
   backWithinMs: 0,
   trouble(error, _asked, now) {
     const refused = refusedStatus(error, now);
@@ -72,6 +82,7 @@ const AGENC = {
 export const FOR_AGENC: Kind = {
   usedUp: AGENC.usedUp,
   again: "AgenC's own one answers again.",
+  nobody: "Solana's public one does not answer either.",
   backWithinMs: 45_000,
   trouble(error, asked, now) {
     const refused = refusedStatus(error, now);
@@ -92,6 +103,12 @@ function lost(error: unknown): boolean {
         /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i.test(current.message)) return true;
   }
   return false;
+}
+
+/** Nothing came, or the server cannot answer, or not for more than a minute. */
+function gone(error: unknown, now: number): boolean {
+  const refused = refusedStatus(error, now);
+  return refused ? refused.status >= 500 || (refused.status === 429 && (refused.retryAfterMs ?? 0) > 60_000) : lost(error);
 }
 
 const methodOf = ({ payload }: Request): string => (payload as { method?: string }).method ?? "";
@@ -142,8 +159,13 @@ export class StandIn {
   #putOffAt = 0;
   #asking = false;
   #ask: (() => Promise<unknown>) | undefined;
-  /** The newest slot that the other connection answered from. */
+  /** The newest slot that the other connection answered from. 0: it never did. */
   #slot = 0;
+  #heard = false;
+  /** Its calls without an answer in a row, and when the last one failed. */
+  #missed = 0;
+  #missedAt = 0;
+  #asksOther = false;
 
   /** `limit`: that of the chosen connection. `isBack` is told when that one is there again, with the time of the call that it answered. */
   constructor(limit: RpcLimit, kind: Kind, options: { log?: ((line: string) => void) | undefined; random?: (() => number) | undefined; isBack?: ((sentAt: number) => void) | undefined } = {}) {
@@ -156,8 +178,11 @@ export class StandIn {
 
   /** That it steps in now, and why, in one sentence for the person. */
   get message(): string | undefined {
-    return this.#stepsIn ? this.#away?.words : undefined;
+    return this.#stepsIn && !this.#nobody ? this.#away?.words : undefined;
   }
+
+  /** The other connection gives no answer, as on a computer that only reaches listed sites. */
+  get #nobody(): boolean { return this.#missed >= NOBODY_AFTER; }
 
   /** The caller's next call takes the other connection. What has to come from one connection has it from here on. */
   get elsewhere(): boolean {
@@ -168,12 +193,12 @@ export class StandIn {
 
   /** The chosen connection, which tells how it is. */
   watch(chosen: RpcTransport): RpcTransport {
-    this.#ask = () => heardWithin(FIRST_ANSWER_MS, () =>
-      chosen({ payload: { jsonrpc: "2.0", id: "stand-in", method: "getLatestBlockhash", params: [{ commitment: "confirmed" }] } }));
+    this.#ask = () => heardWithin(FIRST_ANSWER_MS, () => chosen(QUESTION));
     return (async (config: Request) => {
       const asked = this.#limit.now(), route = currentRequest()?.route, method = methodOf(config);
-      // Nobody waits long for the first read of a step, or for a connection that is away. A server looks for a list a while before it answers.
-      const soon = (this.#away !== undefined || (route !== undefined && !route.answered)) && method !== "getProgramAccounts";
+      // Nobody waits long for the first read of a step, or for a connection that is away, unless it is the only one there is. A server
+      // looks for a list a while before it answers.
+      const soon = !this.#nobody && (this.#away !== undefined || (route !== undefined && !route.answered)) && method !== "getProgramAccounts";
       try {
         const answer = await (method === "sendTransaction" ? chosen(config) : heardWithin(soon ? FIRST_ANSWER_MS : ANSWER_MS, () => chosen(config)));
         this.#answered(asked);
@@ -188,13 +213,22 @@ export class StandIn {
   /** One connection for everybody. A step that the chosen one has answered stays there. */
   over(chosen: RpcTransport, other: RpcTransport): RpcTransport {
     const elsewhere = async (config: Request) => {
-      const answer = await other(config), slot = slotOf(answer);
-      if (slot > this.#slot) this.#slot = slot;
-      return answer;
+      try {
+        // Nobody waits long for one that was not there before.
+        const answer = await (this.#nobody && methodOf(config) !== "sendTransaction" ? heardWithin(FIRST_ANSWER_MS, () => other(config)) : other(config)), slot = slotOf(answer);
+        if (slot > this.#slot) this.#slot = slot;
+        this.#heard = true;
+        this.#missed = 0;
+        return answer;
+      } catch (error) {
+        if (!config.signal?.aborted) this.#noAnswer(error);
+        throw error;
+      }
     };
     return (async (config: Request) => {
       this.#isUsedUp();
       this.#askAgain();
+      this.#askOther(elsewhere);
       const route = currentRequest()?.route, sends = methodOf(config) === "sendTransaction";
       if (look.getStore()?.active || !route) {
         if (!this.elsewhere) return chosen(config);
@@ -202,8 +236,22 @@ export class StandIn {
         return elsewhere(config);
       }
       for (;;) {
-        if (!route.standsIn && !route.answered && !sends && this.#goes(false)) this.#stepIn(route);
-        if (route.standsIn) return elsewhere(config);
+        if (!route.standsIn && !route.answered && !route.back && !sends && this.#goes(false)) this.#stepIn(route);
+        if (route.standsIn) {
+          try {
+            const answer = await elsewhere(config);
+            // Another read of this step went back meanwhile. What this one said is not used beside the chosen one's answers.
+            if (!route.standsIn && !sends) continue;
+            route.heard = true;
+            return answer;
+          } catch (error) {
+            if (config.signal?.aborted || sends) throw error;
+            if (!route.standsIn) continue;
+            // A chosen one that only turns calls away is worth another wait. One that gave no answer a moment ago is not.
+            if (route.heard || (route.asked && !this.#limit.paused) || !(this.#nobody || gone(error, this.#limit.now()))) throw error;
+            Object.assign(route, { standsIn: false, back: true });
+          }
+        }
         try {
           const answer = await chosen(config);
           // Another read of this step found it away meanwhile. What it said is not used beside the other answers.
@@ -216,7 +264,8 @@ export class StandIn {
           const now = this.#limit.now();
           // In the pause after a refusal nothing is sent there, so nothing fails a second time.
           const paused = this.#limit.paused && (this.#kind.refused !== undefined || this.#failures > 0);
-          if (route.answered || !(this.#away || paused || this.#kind.trouble(error, now, now))) throw error;
+          if (route.answered || route.back || !(this.#away || paused || this.#kind.trouble(error, now, now))) throw error;
+          route.asked = true;
           this.#stepIn(route);
         }
       }
@@ -226,15 +275,33 @@ export class StandIn {
   /** A step that has read nothing yet goes to the other connection instead of asking the chosen one again. */
   leaves(): boolean {
     const route = currentRequest()?.route;
-    return this.#away !== undefined && route !== undefined && !route.answered;
+    return this.#away !== undefined && !this.#nobody && route !== undefined && !route.answered && !route.back;
   }
 
   /** Whether the other connection takes what begins now: a step of a person at once, the wallet's own work after a minute. */
   #goes(own: boolean): boolean {
     const now = this.#limit.now(), back = this.#back;
+    // Everything asks the chosen one first then, and a person's step the other one when that fails.
+    if (this.#nobody) return false;
     // A computer's clock can be set back meanwhile.
     if (this.#away) return !own || Math.abs(now - this.#away.since) >= OWN_WORK_AFTER_MS;
     return back !== undefined && now >= back.at && now < (own ? back.own : back.steps);
+  }
+
+  /** The other connection gave no answer. A no to one method says nothing once it has answered anything: it can be one that is not offered. */
+  #noAnswer(error: unknown): void {
+    const now = this.#limit.now(), status = refusedStatus(error, now)?.status, before = this.#missed;
+    if (!gone(error, now) && (status === undefined || status === 429 || this.#heard)) return;
+    this.#missed += status === 429 ? NOBODY_AFTER : 1;
+    this.#missedAt = now;
+    if (this.#nobody && before < NOBODY_AFTER) this.#log(`connection: ${this.#kind.nobody}`);
+  }
+
+  /** Asks from time to time whether the other one is there now, while the chosen one is away and it was not. */
+  #askOther(other: (config: Request) => Promise<unknown>): void {
+    if (!this.#away || !this.#nobody || this.#asksOther || Math.abs(this.#limit.now() - this.#missedAt) < TRY_AGAIN_MS) return;
+    this.#asksOther = true;
+    void other(QUESTION).catch(() => undefined).finally(() => { this.#asksOther = false; });
   }
 
   #stepIn(route: Route): void {

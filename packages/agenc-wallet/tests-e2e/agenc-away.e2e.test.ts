@@ -87,6 +87,30 @@ it.each([["paying for a delivery", true], ["paying for a delivery", false], ["a 
   nothingTwice(two);
 }, 120_000);
 
+it("has AgenC's server back at once on a computer that does not reach the public one", async () => {
+  const two = twoServers(made, { random: () => 0.99 }), w = opened = await made.open({ more: two.more });
+  two.free.away = true;
+  await w.later(70_000);
+  two.agenc.away = "no answer";
+  await w.later(150_000);
+  // Nobody steps in, and nothing says so.
+  expect(await overview(w)).toMatchObject({ offline: true });
+  expect((await overview(w)).standIn).toBeUndefined();
+  two.agenc.away = undefined;
+  const back = Date.now(), before = made.sentAt.size;
+  expect(await overview(w)).toMatchObject({ offline: false });
+  const step = STEPS["sending money"](w), price = await w.timed(step.price) as { value?: string };
+  expect(await w.timed(() => step.yes(price.value!)), w.log.join("\n")).toMatchObject({ value: "confirmed" });
+  expect(Date.now() - back).toBeLessThan(6_000);
+  expect(madeSince(before)).toEqual(["a transfer"]);
+  // The wallet's own checks go on at their pace, and all of it on AgenC's server.
+  const asked = two.free.calls.length;
+  await w.later(120_000);
+  expect(two.agenc.calls.filter(call => call.at > back && call.wait === "poll").length).toBeGreaterThan(0);
+  expect(two.free.calls.length).toBe(asked);
+  nothingTwice(two);
+}, 120_000);
+
 it("sees within a minute what happens to 54 jobs in an hour without AgenC's server, and has all of it back within three minutes", async () => {
   const two = twoServers(made), w = opened = await made.open({ more: two.more });
   await w.later(120_000);

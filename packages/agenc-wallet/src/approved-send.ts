@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { getSignatureFromTransaction, type Signature } from "@solana/kit";
 import type { Transport } from "@tetsuo-ai/marketplace-sdk";
 import { isRefusal, refusedStatus, type RpcLimit } from "./rpc-limit.js";
+import type { Route } from "./stand-in.js";
 
 export const REFUSAL_BUDGET_MS = 60_000;
 export const CONFIRMATION_BUDGET_MS = 120_000;
@@ -25,8 +26,8 @@ interface Approval {
   asked?: true;
   /** Only looked at in the app. It has no place before the wallet's own calls. */
   shown?: true;
-  /** The connection it stays on, once the provider answered or AgenC's one stepped in (stand-in.ts). A yes inside a request shares it. */
-  route: { answered?: boolean; standsIn?: boolean };
+  /** The connection it stays on, once one of them answered (stand-in.ts). A yes inside a request shares it. */
+  route: Route;
 }
 
 // Only the decisions the person made get priority. Include the fresh reads

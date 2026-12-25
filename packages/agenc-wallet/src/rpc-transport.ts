@@ -24,7 +24,7 @@ export function publicTransport(url: string, limit: RpcLimit): RpcTransport {
   return ((request: Request) => {
     const { method } = request.payload as { method: string };
     let transport = methods.get(method);
-    if (!transport) methods.set(method, transport = httpTransport(url, headers => limit.observeLeft(headers, method)));
+    if (!transport) methods.set(method, transport = httpTransport(url, headers => { answerBegins(); limit.observeLeft(headers, method); }));
     return transport(request);
   }) as RpcTransport;
 }

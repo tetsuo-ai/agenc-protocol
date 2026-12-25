@@ -132,6 +132,7 @@ describe("what a person does and looks at", () => {
     await expect(shownFor(balance)).rejects.toMatchObject({ code: "NETWORK" });
     await expect(shownFor(balance)).rejects.toMatchObject({ code: "NETWORK" });
     refuses = method => method === "getProgramAccounts" ? no(403) : undefined;
+    expect(await shownFor(balance)).toBe(2);
     const lists = () => (chain.gpa as unknown as { getProgramAccounts(program: string): { send(): Promise<unknown> } }).getProgramAccounts(me).send();
     await expect(shownFor(lists)).rejects.toThrow();
     expect(await shownFor(async () => [await balance(), await lists().catch(() => "no"), await balance()])).toEqual([2, "no", 2]);
