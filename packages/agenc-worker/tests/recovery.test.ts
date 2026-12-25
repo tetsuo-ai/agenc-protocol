@@ -3679,10 +3679,11 @@ describe("upkeep that cannot read the chain", () => {
       const { ctx, stateDir, submitTaskResult } = await workerWithUpkeepDown();
       // The next look is a minute away.
       Object.assign(ctx.config, { pollIntervalMs: 60_000, retryDelayMs: 100, resultUploader: "https://store.example/upload" });
-      const tries = { n: 0 }, stop = new AbortController();
+      const tries = { n: 0 }, stop = new AbortController(), chain = { silent: false }, read = ctx.readAccount;
+      ctx.readAccount = async account => { if (chain.silent) throw new Error("rpc answered 503"); return read(account); };
       ctx.uploadFetch = async (_input, init) => ++tries.n <= refusals ? new Response(null, { status: 503 })
         : Response.json({ uri: `agenc://result/sha256/${sha256Hex(init!.body as Uint8Array)}` });
-      return { ctx, stateDir, submitTaskResult, tries, stop, running: runUp(ctx, { signal: stop.signal }) };
+      return { chain, stateDir, submitTaskResult, tries, stop, running: runUp(ctx, { signal: stop.signal }) };
     };
 
     it("is taken up when its turn comes, not at the next look", async () => {
@@ -3691,6 +3692,25 @@ describe("upkeep that cannot read the chain", () => {
       stop.abort();
       await running;
       expect(tries.n).toBe(3);
+    });
+
+    it("a turn at which the chain did not answer is made up after 15 seconds", async () => {
+      const { chain, submitTaskResult, tries, stop, running } = await uploading(1);
+      const real = setTimeout, madeUp: number[] = [];
+      // The pause of 15 seconds passes at once here, and the chain answers again.
+      const pauses = vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+        if (ms !== 15_000) return real(run, ms);
+        madeUp.push(ms);
+        chain.silent = false;
+        return real(run, 0);
+      }) as typeof setTimeout);
+      try {
+        await vi.waitFor(() => expect(tries.n).toBe(1), { timeout: 8_000, interval: 5 });
+        chain.silent = true;
+        await vi.waitFor(() => expect(submitTaskResult).toHaveBeenCalledTimes(1), 8_000);
+        expect(madeUp).toEqual([15_000]);
+        expect(tries.n).toBe(2);
+      } finally { pauses.mockRestore(); stop.abort(); await running; }
     });
 
     it("is left alone after the worker was stopped", async () => {

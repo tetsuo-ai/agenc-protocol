@@ -2216,11 +2216,13 @@ function executionBytes(intent: ExecutionIntent): Uint8Array {
   return new Uint8Array(Buffer.from(intent.resultBytesBase64, "base64"));
 }
 
-/** How long until finished work gets the next try of its upload (ms). Infinity when none waits: the ordinary look takes one that is due. */
+/** How long until finished work gets the next try of its upload (ms). Infinity when none waits. */
 export function uploadDueIn(stateDir: string): number {
   const { openClaim } = loadState(stateDir);
-  const wait = openClaim?.phase === "uploading" && openClaim.retryAt !== undefined ? Date.parse(openClaim.retryAt) - Date.now() : 0;
-  return wait > 0 ? wait : Infinity;
+  if (openClaim?.phase !== "uploading" || openClaim.retryAt === undefined) return Infinity;
+  const wait = Date.parse(openClaim.retryAt) - Date.now();
+  // A turn that passed without a try, because the chain did not answer, is made up soon and never at once.
+  return wait > 0 ? wait : LEAST_UPLOAD_PAUSE_MS;
 }
 
 /** Until when a job can be delivered (unix ms): its deadline or the end of its claim. Zero is no limit. */
@@ -4905,20 +4907,23 @@ async function runUpLocked(
   /** Finished work whose upload waits is taken up when its turn comes, which can be long before the next look. */
   const wakeForUpload = (): void => {
     clearTimeout(uploadTurn);
-    const due = over ? Infinity : uploadDueIn(ctx.stateDir);
-    if (due < ctx.config.pollIntervalMs) uploadTurn = setTimeout(() => void enqueue(() => resumeOpenClaim(ctx, agent)), due);
+    if (over) return;
+    try {
+      const due = uploadDueIn(ctx.stateDir);
+      if (due < ctx.config.pollIntervalMs) uploadTurn = setTimeout(() => void enqueue(() => resumeOpenClaim(ctx, agent)), due);
+    } catch { /* A journal that cannot be read is told by the step that needs it. */ }
   };
   const enqueue = (step: () => Promise<unknown>): Promise<void> => {
     const run = async (): Promise<void> => {
       try {
         await step();
-        wakeForUpload();
       } catch (error) {
         ctx.log({
           event: "runtime.step-error",
           reason: formatDiagnosticError(error),
         });
       }
+      wakeForUpload();
     };
     chain = chain.then(run, run);
     return chain;

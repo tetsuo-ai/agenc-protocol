@@ -583,11 +583,11 @@ const REGISTRY_CLIENT = {
 
 /** What the store's route gets to answer an upload. */
 const STORE_UPLOAD_MS = 60_000;
-/** A route that failed only after this time, or was silent, is asked last for a minute, so that a delivery with files waits for it once. */
+/** After a route that failed only after this time, or was silent, the registry is asked at the same time for a minute: a delivery with files waits once. */
 const STORE_SLOW_MS = 3_000;
-const STORE_LAST_MS = 60_000;
+const STORE_SLOW_FOR_MS = 60_000;
 /** Pauses before each look for a file that the registry took: it can be busy for a moment. */
-const REGISTRY_LOOKS_MS = [0, 1_000, 3_000];
+const REGISTRY_LOOKS_MS = [0, 1_000, 3_000, 8_000];
 
 /**
  * Whether the store's route is away: it failed, its host answered in its place, or it takes the file only when the job is
@@ -674,24 +674,26 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   };
   const readRegistry = (hash: string, timeoutMs?: number) => artifactRegistryUrl === null ? null
     : readFileAt(publicFetcher, `${artifactRegistryUrl}/${hash}`, hash, timeoutMs);
-  /** Put one file into the registry. True only once it was read back from where every wallet reads it. */
+  /** Put one file into the registry. True only once it was read back from where every wallet reads it. `over`: nobody waits for it any more. */
   async function putInRegistry(raw: Uint8Array, hash: string, authority: Address, agentPda: Address | undefined,
-    sign: (text: string) => Promise<string>): Promise<boolean> {
+    sign: (text: string) => Promise<string>, over: AbortSignal): Promise<boolean> {
     if (artifactRegistryUrl === null) return false;
     const there = async () => (await readRegistry(hash, 15_000))?.state === "found";
     // An earlier try may have brought it there. That saves a ticket: a wallet gets only a few in a quarter of an hour.
     if (await there()) return true;
+    if (over.aborted) return false;
     const file = { authority, ...(agentPda && { agentPda }), artifactSha256: hash, sizeBytes: String(raw.length), issuedAt: new Date(now()).toISOString() };
     const asked = await requestJson(fetchImpl, new URL("/api/artifact-upload-tickets", artifactRegistryUrl).href,
       { method: "POST", headers: REGISTRY_CLIENT, body: { ...file, signature: await sign(registryTicketMessage(file)) } }, { timeoutMs: 15_000, maxBytes: 64 * 1024 });
     const ticket = record(asked.body)?.ticket;
-    if (asked.status !== 201 || typeof ticket !== "string") return false;
-    // An answer that was lost says nothing about the file. Any other answer than "kept" is a refusal.
+    if (asked.status !== 201 || typeof ticket !== "string" || over.aborted) return false;
+    // An answer that was lost on its way says nothing about the file, also when a server in between says so (5xx).
     const sent = await requestJson(fetchImpl, `${artifactRegistryUrl}/${hash}`, { method: "PUT", bytes: raw,
       headers: { ...REGISTRY_CLIENT, "content-type": "application/octet-stream", "x-agenc-artifact-upload-ticket": ticket } }, { timeoutMs: STORE_UPLOAD_MS, maxBytes: 64 * 1024 }).catch(() => null);
-    if (sent !== null && sent.status !== 201) return false;
+    if (sent !== null && sent.status !== 201 && sent.status < 500) return false;
     for (const pause of REGISTRY_LOOKS_MS) {
       if (pause > 0) await new Promise<void>(resolve => setTimeout(resolve, pause));
+      if (over.aborted) return false;
       if (await there()) return true;
     }
     return false;
@@ -729,8 +731,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     return false;
   };
 
-  /** Until when the store's route is asked last, on the clock of this process, which nobody sets. */
-  let storeLastUntil = 0;
+  /** Until when the store's route counts as slow, on the clock of this process, which nobody sets. */
+  let storeSlowUntil = 0;
   let info: { at: number; moderator: Address } | null = null;
 
   /**
@@ -1115,26 +1117,22 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         if (raw.length > MAX_RESULT_BYTES) return new Response(null, { status: 413, statusText: "delivery is larger than the store accepts" });
         const digest = sha256Hex(raw);
         if (agentPda === undefined || artifactRegistryUrl === null) return toStore(raw, digest);
-        const inRegistry = async () => {
-          try { return await putInRegistry(raw, digest, signer.address, await agentPda(), sign); } catch { return false; }
-        };
-        if (performance.now() < storeLastUntil && await inRegistry()) return kept(digest);
         const stop = new AbortController(), asked = performance.now();
         const route = toStore(raw, digest, stop.signal);
         const answered = route.then(answer => {
           if (routeAway(answer, deliverBy - now())) throw new Error("The route is away.");
           return answer;
         });
-        // The route keeps its whole time. After its silence the registry is asked beside it: close to the end of the job
-        // that is a quarter of the time that is left. Whichever has the file first ends the wait.
+        // The route is always asked, and keeps its whole time. After its silence the registry is asked beside it: close to the
+        // end of the job that is a quarter of the time that is left, and none when the route was slow a moment ago.
+        // Whichever has the file first ends the wait.
+        const patienceMs = asked < storeSlowUntil ? 0 : Math.min(STORE_UPLOAD_MS, Math.max(5_000, (deliverBy - now()) / 4));
         let patience: ReturnType<typeof setTimeout> | undefined;
         const beside = async (): Promise<Response> => {
-          const silent = new Promise<false>(resolve => {
-            patience = setTimeout(() => resolve(false), Math.min(STORE_UPLOAD_MS, Math.max(5_000, (deliverBy - now()) / 4)));
-          });
+          const silent = new Promise<false>(resolve => { patience = setTimeout(() => resolve(false), patienceMs); });
           if (await Promise.race([answered.then(() => true, () => false), silent])) return answered;
-          if (performance.now() - asked > STORE_SLOW_MS) storeLastUntil = performance.now() + STORE_LAST_MS;
-          if (!await inRegistry()) throw new Error("The registry does not have it.");
+          if (performance.now() - asked > STORE_SLOW_MS) storeSlowUntil = performance.now() + STORE_SLOW_FOR_MS;
+          if (!await putInRegistry(raw, digest, signer.address, await agentPda(), sign, stop.signal)) throw new Error("The registry does not have it.");
           return kept(digest);
         };
         try {

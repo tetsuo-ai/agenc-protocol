@@ -211,16 +211,23 @@ describe("a registry that has the file and does not say so at once", () => {
     expect(places.asked).toEqual(["POST site", "GET registry", "POST ticket", "PUT registry", "GET registry"]);
   });
 
-  it("is asked three times within four seconds while it is busy", async () => {
+  it("is asked again when a server in between said that it failed", async () => {
+    const { places, upload } = setup();
+    places.route = paused;
+    places.took = refused(502);
+    expect((await upload()).status).toBe(200);
+  });
+
+  it("is asked four times within twelve seconds while it is busy", async () => {
     const { places, upload } = setup();
     clock();
     places.route = paused;
-    let busy = 3;
+    let busy = 4;
     places.read = () => { if (busy-- > 0) throw new Error("503"); return places.registry.get(hash)!; };
     const start = Date.now();
     expect((await drive(upload())).status).toBe(200);
-    expect(Math.round((Date.now() - start) / 1000)).toBe(4);
-    expect(places.asked.filter(entry => entry === "GET registry")).toHaveLength(4);
+    expect(Math.round((Date.now() - start) / 1000)).toBe(12);
+    expect(places.asked.filter(entry => entry === "GET registry")).toHaveLength(5);
   });
 });
 
@@ -236,6 +243,30 @@ describe("a slow route close to the end of the job", () => {
     expect(places.store.has(hash)).toBe(true);
     // Nobody waits for the registry any longer than for the route.
     expect(Math.round((Date.now() - start) / 1000)).toBe(12);
+  });
+
+  it("a delivery with a file loses no time to a registry that never answers", async () => {
+    const { places, uploader } = setup();
+    const outbox = mkdtempSync(path.join(tmpdir(), "second-place-")), bytes = Buffer.from("The text of one."), sha256 = sha(bytes);
+    writeFileSync(path.join(outbox, sha256), bytes);
+    const delivery = new TextEncoder().encode(withFiles("One file.", [{ name: "one.txt", type: "text/plain", bytes: bytes.length, sha256 }], `${STORE}/artifacts/`));
+    clock();
+    places.route = () => after(20_000);
+    places.ticket = () => hanging();
+    const start = Date.now();
+    const answer = await drive(publishingOutbox(uploader.fetch, outbox, true)(uploader.url, { method: "POST", body: delivery }, start + MINUTE));
+    expect({ status: answer.status, seconds: Math.round((Date.now() - start) / 1000) }).toEqual({ status: 200, seconds: 40 });
+    expect([...places.store.keys()].sort()).toEqual([sha(delivery), sha256].sort());
+  });
+
+  it("nothing more is asked of the registry once the route has the delivery", async () => {
+    const { places, upload } = setup();
+    clock();
+    places.route = () => after(12_000);
+    places.read = async () => { await after(6_000); throw new Error("503"); };
+    expect((await drive(upload(Date.now() + 30_000))).headers.get(STORE_CONFIRMED_HEADER)).toBe("1");
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(places.asked).toEqual(["POST site", "GET registry"]);
   });
 
   it("an answer of it about the upload stands, however late it comes", async () => {
@@ -266,8 +297,8 @@ describe("a route that never answers", () => {
   });
 
   const slow = async () => { await after(20_000); return new Response(null, { status: 504 }); };
-  it.each([["never answers", silent, [60]], ["fails after 20 seconds", slow, []]] as const)(
-    "is waited for once by a delivery with files, and asked again a minute later: %s", async (_name, route, times) => {
+  it.each([["never answers", silent, 60, [60]], ["fails after 20 seconds", slow, 20, []]] as const)(
+    "is waited for once by a delivery with files, and stays the first place: %s", async (_name, route, seconds, times) => {
     const { places, uploader, upload, buyer } = setup();
     const outbox = mkdtempSync(path.join(tmpdir(), "second-place-"));
     const files = ["one", "two", "three"].map(name => {
@@ -278,9 +309,11 @@ describe("a route that never answers", () => {
     const delivery = new TextEncoder().encode(withFiles("Three files.", files, `${STORE}/artifacts/`));
     clock();
     places.route = route;
-    expect((await drive(publishingOutbox(uploader.fetch, outbox, true)(uploader.url, { method: "POST", body: delivery }, Date.now() + 5 * MINUTE))).status).toBe(200);
-    expect(places.asked.filter(entry => entry === "POST site")).toHaveLength(1);
-    expect(waited).toEqual(times);
+    const start = Date.now();
+    expect((await drive(publishingOutbox(uploader.fetch, outbox, true)(uploader.url, { method: "POST", body: delivery }, start + 5 * MINUTE))).status).toBe(200);
+    // The other two files and the text went out at once.
+    expect((Date.now() - start) / 1000).toBeLessThan(seconds + 2);
+    expect(waited.filter(wait => wait > 1)).toEqual(times);
     for (const file of files) expect(Buffer.from((await buyer.fetchFile(file.sha256))!).toString()).toMatch(/^The text of /);
     expect([...places.registry.keys()].sort()).toEqual([sha(delivery), ...files.map(file => file.sha256)].sort());
     // The registry takes no more: the store is asked although it was away a moment ago.
