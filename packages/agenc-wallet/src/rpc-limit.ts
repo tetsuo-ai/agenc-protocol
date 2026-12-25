@@ -3,6 +3,9 @@
 // A 429 or 503 pauses background work for 15 seconds by default. Repeated
 // refusals double the pause up to two minutes. An approved send can use
 // its own bounded wait during the pause. Each retry still takes a turn.
+// On a person's own provider the wallet's own calls wait while somebody waits
+// for a price or a payment, and once the provider answers that person a few
+// times in a pause, the pause is over.
 import { setTimeout as delay } from "node:timers/promises";
 import { isSolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR } from "@solana/kit";
 import { ServerMinute } from "./server-minute.js";
@@ -180,6 +183,17 @@ const YES = 0, ASKED = 1, SHOWN = 2;
 const CALLS_FOR_OTHERS = 40;
 /** Each of them has a turn after this time, so that a window does not stand still behind a long list. */
 const STANDSTILL_MS = 5_000;
+/**
+ * A person's own provider: so long after the last call that somebody waited for, the wallet's own calls go on. The next one of
+ * the same step follows its answer, or two seconds after the last look at a payment.
+ */
+const STEP_GOES_ON_MS = 2_500;
+/** Longer than this they do not wait: a payment can take a minute to be confirmed, and a job in hand has an end. */
+const STEP_AT_MOST_MS = 15_000;
+/** So many answers in a row, and the provider takes calls again: no pause any more, and the full pace for who waits. */
+const TAKES_CALLS_AGAIN = 3;
+/** Another program can use the same key. A long step keeps to half of the full pace over time, with so many calls ahead of it. */
+const CALLS_AHEAD = 8;
 
 /** A moment in this computer's own time, with its time zone. */
 const localMoment = (at: number): string => new Date(at).toLocaleString(undefined, {
@@ -212,6 +226,15 @@ export class RpcLimit {
   // Timers can all wake together after sleep. Also pace actual departures.
   #departures = Number.NEGATIVE_INFINITY;
   #pausedUntil = Number.NEGATIVE_INFINITY;
+  /** A person's own provider: when a call that somebody waits for was asked or answered last, and since when there are any. */
+  #waitedFor = Number.NEGATIVE_INFINITY;
+  #waitedSince = Number.NEGATIVE_INFINITY;
+  /** Its answers since the last refusal. */
+  #answers = TAKES_CALLS_AGAIN;
+  /** Its pace for what somebody waits for, and the clock of that pace. The other clocks go on with every call, so the rest pays for it. */
+  #quick: number;
+  #quickTat = Number.NEGATIVE_INFINITY;
+  #longTat = Number.NEGATIVE_INFINITY;
   #reserve: { remaining: number; resetAt: number; second: number } | undefined;
   /** Calls sent when the current pause began: a refusal of one of them does not lengthen it. */
   #sentBeforePause = 0;
@@ -225,6 +248,7 @@ export class RpcLimit {
     this.#interval = Number.isFinite(options.ratePerSecond) && options.ratePerSecond > 0 ? 1000 / options.ratePerSecond : 0;
     this.#rate = options.ratePerSecond;
     this.#adaptiveMax = options.adaptive && this.#interval ? this.#rate : 0;
+    this.#quick = this.#rate;
     this.#minute = options.counted ? new ServerMinute() : undefined;
     this.#extraTurns = Math.max(0, Math.floor(options.burst) - 1);
     this.#tolerance = this.#interval * this.#extraTurns;
@@ -241,6 +265,11 @@ export class RpcLimit {
   /** Use the same clock for turns and a send's backoff. */
   now(): number { return this.#now(); }
   sleep(ms: number, signal?: AbortSignal): Promise<void> { return this.#sleep(ms, signal); }
+
+  /** The connection is the person's own provider: not AgenC's, and not a free public one. */
+  get personal(): boolean {
+    return this.#adaptiveMax > 0 && this.#minute === undefined;
+  }
 
   /** Until when background work waits after a refusal. */
   get pausedUntil(): number {
@@ -312,24 +341,38 @@ export class RpcLimit {
    * pause, and a refusal of it starts no pause. Polls also take only a free
    * turn, but look again for a few seconds until one is free ({@link POLL_PATIENCE_MS}),
    * and still respect refusals and start a pause. On AgenC's connection everybody else stands in one line:
-   * a yes before what was asked for, and that before `wait: "display"`.
+   * a yes before what was asked for, and that before `wait: "display"`. On a person's own provider, too: a yes, then what a
+   * person asked for (`wait: "asked"`, elsewhere the same as "bounded") and "always", then the rest, which waits as long as
+   * somebody does. `ofStep`: a poll that somebody waits for himself, inside such a step. It does not wait for the step.
+   * `urgent`: whether somebody waits now. Then "always" does not wait for the end of a pause there.
    */
   async run<T>(call: () => Promise<T>, options: {
-    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "display" | "approved"; remaining?: () => number;
+    signal?: AbortSignal; wait?: "always" | "bounded" | "idle" | "poll" | "display" | "approved" | "asked"; remaining?: () => number;
+    ofStep?: boolean; urgent?: () => boolean;
   } = {}): Promise<T> {
     if (this.#adaptiveMax) this.#recover(this.#now());
+    const waitedFor = this.personal && (options.wait === "approved" || options.wait === "asked");
+    if (waitedFor) {
+      const now = this.#now();
+      if (now >= this.#waitedFor + STEP_GOES_ON_MS) this.#waitedSince = now;
+      this.#waitedFor = now;
+    }
     if (options.wait === "idle") this.#idleTurn();
-    else if (options.wait === "poll") await this.#pollTurn(options.signal);
-    else if (this.#minute) await this.#standInLine(this.#minute, options);
+    else if (options.wait === "poll") await this.#pollTurn(options.signal, false, options.ofStep);
     // On a personal connection, queued display reads must not reserve a payment's next turn.
-    else if (options.wait === "display" && this.#adaptiveMax) await this.#pollTurn(options.signal, true);
-    else await this.#turn(options.signal, options.wait === "display" ? "bounded" : options.wait, options.remaining);
+    else if (options.wait === "display" && this.personal) await this.#pollTurn(options.signal, true, options.ofStep);
+    else if (this.#minute || this.personal) await this.#standInLine(options);
+    else await this.#turn(options.signal, options.wait === "display" || options.wait === "asked" ? "bounded" : options.wait, options.remaining);
     const sequence = ++this.counts.sent;
     const sentAt = this.#now();
     this.#underWay += 1;
     try {
       const value = await call();
       if (sequence > this.#sentBeforePause) this.#nextPauseMs = this.#pauseMs;
+      if (this.personal && sequence > this.#sentBeforeSlowdown && ++this.#answers >= TAKES_CALLS_AGAIN && this.paused) {
+        this.#pausedUntil = this.#now();
+        this.#tat = this.#departures;
+      }
       if (!this.paused) this.#onAnswer?.(sentAt);
       return value;
     } catch (error) {
@@ -342,12 +385,16 @@ export class RpcLimit {
           this.#recover(now);
           // Several calls already in flight can meet the same full bucket.
           if (sequence > this.#sentBeforeSlowdown) {
+            if (waitedFor) this.#quick = Math.max(this.#adaptiveMax / 3, this.#quick / 2);
             this.#setRate(Math.max(this.#adaptiveMax / 3, this.#rate / 2));
             this.#sentBeforeSlowdown = this.counts.sent;
           }
+          this.#answers = 0;
+          // What a person's calls took ahead of the slower pace is for the others to wait out, not for the next try.
+          if (this.personal) this.#departures = Math.min(this.#departures, now + this.#tolerance + this.#interval);
           this.#recoverAt = now + 60_000;
         }
-        if (options.wait !== "idle" && !(options.wait === "approved" && this.paused)) this.#refused(sequence, refused.retryAfterMs);
+        if (options.wait !== "idle" && !((options.wait === "approved" || waitedFor || (options.wait === "always" && options.urgent?.())) && this.paused)) this.#refused(sequence, refused.retryAfterMs);
         this.#onRefusal?.(refused.retryAfterMs, reset);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
@@ -357,6 +404,7 @@ export class RpcLimit {
       throw error;
     } finally {
       this.#underWay -= 1;
+      if (waitedFor) this.#waitedFor = this.#now();
     }
   }
 
@@ -372,6 +420,7 @@ export class RpcLimit {
 
   #recover(now: number): void {
     if (now < this.#recoverAt) return;
+    this.#quick = this.#adaptiveMax;
     const steps = 1 + Math.floor((now - this.#recoverAt) / 60_000);
     this.#setRate(Math.min(this.#adaptiveMax, this.#rate + steps * this.#adaptiveMax / 6));
     this.#recoverAt = this.#rate === this.#adaptiveMax ? Infinity : this.#recoverAt + steps * 60_000;
@@ -397,32 +446,46 @@ export class RpcLimit {
     return Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil, room);
   }
 
-  /** Who goes next. In a pause that is always who is first. */
-  #first(now: number) {
-    return this.#line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? this.#line[0];
+  /** Until when the wallet's own calls let a person's step go on, on their own provider. */
+  get #stepUntil(): number {
+    return Math.min(this.#waitedFor + STEP_GOES_ON_MS, this.#waitedSince + STEP_AT_MOST_MS);
   }
 
-  /** A turn on a counted connection: behind everybody of the same rank and before the next one, as soon as the pace and the server's minute allow it. */
-  async #standInLine(minute: ServerMinute, { signal, wait, remaining }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
-    const rank = wait === "approved" ? YES : wait === "display" ? SHOWN : ASKED, me = { rank, since: this.#now(), call: () => {} };
+  /** Who goes next. In a pause that is always who is first. Between two calls of a person's step it is nobody. */
+  #first(now: number) {
+    const first = this.#line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? this.#line[0];
+    return first === this.#line[0] && first?.rank === SHOWN && now < this.#stepUntil && now - Math.max(first.since, this.#went[SHOWN]!) < STANDSTILL_MS ? undefined : first;
+  }
+
+  /**
+   * A turn on a counted connection or a person's own: behind everybody of the same rank and before the next one, as soon as the
+   * pace and the server's minute allow it.
+   */
+  async #standInLine({ signal, wait, remaining, urgent }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
+    const minute = this.#minute, waitedFor = !minute && (wait === "approved" || wait === "asked");
+    const rank = wait === "approved" ? YES : (minute ? wait === "display" : wait !== "asked" && wait !== "always") ? SHOWN : ASKED;
+    const me = { rank, since: this.#now(), call: () => {} };
     const next = this.#line.findIndex(other => other.rank > rank);
     this.#line.splice(next < 0 ? this.#line.length : next, 0, me);
     try {
       for (;;) {
         signal?.throwIfAborted();
         const now = this.#now(), left = remaining?.() ?? Infinity, paused = now < this.#pausedUntil;
-        if (left <= 0 || (paused && rank !== YES && wait !== "always" && this.#pausedUntil - now > this.#maxWaitMs)) {
+        const through = rank === YES || waitedFor || (!minute && wait === "always" && urgent?.() === true);
+        if (left <= 0 || (paused && !through && wait !== "always" && this.#pausedUntil - now > this.#maxWaitMs)) {
           this.counts.heldBack += 1;
           throw new RpcBusyError(this.#pausedUntil);
         }
         const spare = rank === SHOWN && this.#line[0] === me ? CALLS_FOR_OTHERS : 0;
-        const at = this.#first(now) !== me ? Infinity : paused && rank !== YES ? this.#pausedUntil
-          : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, minute.next(now, spare));
+        const at = this.#first(now) !== me ? Infinity : paused && !through ? this.#pausedUntil
+          : waitedFor && this.#answers >= TAKES_CALLS_AGAIN ? Math.max(this.#quickTat - this.#extraTurns * 1000 / this.#quick, this.#longTat - (CALLS_AHEAD - 1) * 2000 / this.#adaptiveMax)
+          : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, minute?.next(now, spare) ?? now);
         if (at <= now) {
           this.#went[rank] = now;
           if (paused) {
             // There is no burst during a pause. Others pay for this turn at the same pace, also across the end of it.
-            minute.sent(now);
+            minute?.sent(now);
+            this.#noteQuick(now);
             this.#departures = Math.max(this.#departures, now + this.#tolerance) + this.#interval;
             this.#tat = Math.max(this.#tat, this.#departures);
           } else this.#takeFree(now);
@@ -453,13 +516,13 @@ export class RpcLimit {
    * because of them left every job unread until the next wake. So it looks again whenever a turn should come free.
    * It reserves nothing while it waits. A display can wait out a short pause. A poll stops at once.
    */
-  async #pollTurn(signal: AbortSignal | undefined, display = false): Promise<void> {
+  async #pollTurn(signal: AbortSignal | undefined, display = false, ofStep = false): Promise<void> {
     const until = this.#now() + (display ? this.#maxWaitMs : POLL_PATIENCE_MS);
     for (;;) {
       signal?.throwIfAborted();
       const now = this.#now();
       const refused = now < this.#pausedUntil;
-      const start = Math.max(this.#freeAt(now), this.#checks - (CHECKS_AT_ONCE - 1) * CHECK_MS);
+      const start = Math.max(this.#freeAt(now), this.#checks - (CHECKS_AT_ONCE - 1) * CHECK_MS, ofStep ? now : this.#stepUntil);
       if ((!display && refused) || start > until) {
         this.counts.heldBack += 1;
         throw new RpcBusyError(start, refused);
@@ -473,8 +536,15 @@ export class RpcLimit {
     }
   }
 
+  /** Every call counts for the pace of what somebody waits for. */
+  #noteQuick(now: number): void {
+    this.#quickTat = Math.max(this.#quickTat, now) + 1000 / this.#quick;
+    this.#longTat = Math.max(this.#longTat, now) + 2000 / this.#adaptiveMax;
+  }
+
   #takeFree(now: number): void {
     this.#minute?.sent(now);
+    this.#noteQuick(now);
     this.#tat = Math.max(this.#tat, now) + this.#interval;
     this.#departures = Math.max(this.#departures, now) + this.#interval;
   }

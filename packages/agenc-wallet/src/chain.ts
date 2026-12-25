@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { approvedRead, currentApproval, recoverSend, signedRpc, timeLeft, type Observation } from "./approved-send.js";
+import { approvedRead, currentApproval, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
@@ -88,6 +88,8 @@ export interface Chain {
   rpcCalls?: import("./rpc-limit.js").RpcCallLog;
   /** True while this connection's transport is paused, including a custom limiter. */
   readonly rpcPaused?: boolean;
+  /** The connection is the person's own provider. */
+  readonly personal?: boolean;
   readonly savingReserve?: boolean;
   /** While {@link savingReserve}: until when a service waits off offer, in one sentence for the person. */
   readonly savingNotice?: { resetAt: number; message: string } | undefined;
@@ -317,6 +319,12 @@ function readContext() {
   return { purpose: purpose ?? (approval && "action"), approval } as const;
 }
 
+/** What a person asked for and waits for on a connection of their own, also when it is only shown. */
+function askedOf(limit: RpcLimit) {
+  const step = limit.personal && readPurpose.getStore() !== "poll" ? currentStep() : undefined;
+  return step?.asked ? step : undefined;
+}
+
 /**
  * Wrap an RPC transport so every call takes its turn from `limit`, the one
  * limit of the wallet's connection (see rpc-limit.ts). Only approved reads
@@ -344,7 +352,9 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     const approval = copy ? undefined : context.approval;
     const attempt = approval && signedRpc.getStore();
     const sending = method === "sendTransaction";
-    const remaining = () => approval ? timeLeft(approval, limit) : Infinity;
+    // Whoever asks for a price sends nothing.
+    const step = approval ?? (sending ? undefined : askedOf(limit));
+    const remaining = () => step ? timeLeft(step, limit) : Infinity;
     const call = (retry = false) => limit.run(async () => {
       // Bound the HTTP attempt separately from the whole signed operation.
       // A stalled POST must still leave time to check its wire signature.
@@ -372,14 +382,16 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       }
     }, {
       ...(waiting && { signal: waiting }),
-      wait: copy ? "idle" : approval ? "approved" : SEND_PATH_METHODS.has(method) ? "always"
+      wait: copy ? "idle" : approval ? "approved" : step ? "asked" : SEND_PATH_METHODS.has(method) ? "always"
         : context.purpose === "poll" ? "poll" : context.purpose === "display" ? "display" : "bounded",
       // Quote expiry ends dispatch, never the first read of a later receipt.
-      ...(approval && (retry || sending) && { remaining }),
+      ...(step && (retry || sending) && { remaining }),
+      ...(limit.personal && currentStep() && { ofStep: true }),
+      ...(limit.personal && { urgent: somebodyWaits }),
     });
     try {
       const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
-      const result = approval && !attempt && read ? await approvedRead(approval, limit, call, waiting) : await call();
+      const result = step && !attempt && read ? await approvedRead(step, limit, call, waiting) : await call();
       if (approval && method === "getLatestBlockhash") approval.checkHeight = false;
       return result;
     } catch (error) {
@@ -466,6 +478,8 @@ export { BASE_FEE_LAMPORTS } from "./network-fee.js";
 
 /** Time between two confirmation polls of a send. */
 const CONFIRM_POLL_MS = 2_000;
+/** For what somebody said yes to, on their own provider: most sends are confirmed after a second, and a hire has three of them. */
+const YES_POLL_MS = 1_000;
 
 /**
  * While the network has not seen a send and its blockhash is still valid,
@@ -510,12 +524,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const baseRpc = limitedTransport(http, limit, unsent);
   // Background checks must not set the wait or error for a signed send.
   const confirmations = batchStatuses(baseRpc);
-  const rpc = createSolanaRpcFromTransport(scopedRpcTransport(config => {
+  const rpc = createSolanaRpcFromTransport(scopedRpcTransport((config => {
     const attempt = signedRpc.getStore();
     if (!attempt) return batches().statuses(config);
-    if ((config.payload as { method?: string }).method !== "sendTransaction") attempt.confirming = true;
-    return confirmations(config);
-  }));
+    const sends = (config.payload as { method?: string }).method === "sendTransaction";
+    if (!sends) attempt.confirming = true;
+    const answer = confirmations(config);
+    // No network confirms a send at once, and a look that comes too early costs two calls of the person's provider.
+    return sends && limit.personal ? answer.then(async sent => { await limit.sleep(YES_POLL_MS, config.signal); return sent; }) : answer;
+  }) as RpcTransport));
   const encoding = { commitment: "confirmed", encoding: "base64" } as const;
   const fetchOne = async (account: Address) => (await rpc.getAccountInfo(account, encoding).send()).value;
   // Combine only peers in this microtask. Remove the batch before dispatch:
@@ -535,10 +552,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const shared = newBatches();
   const decisions = new WeakMap<object, ReturnType<typeof newBatches>>();
   function batches() {
-    const { approval } = readContext();
-    if (!approval) return shared;
-    let pending = decisions.get(approval);
-    if (!pending) decisions.set(approval, pending = newBatches());
+    const step = readContext().approval ?? askedOf(limit);
+    if (!step) return shared;
+    let pending = decisions.get(step);
+    if (!pending) decisions.set(step, pending = newBatches());
     return pending;
   }
   const fetchInfo = async (account: Address) => {
@@ -576,7 +593,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (typeof blockHeight !== "bigint" || blockHeight < 0n) throw new Error("Missing block height.");
     return blockHeight;
   }
-  const send = recoverSend(sends.sendAndConfirm, limit, inspectSend, transportSignal);
+  const quick = createRpcTransport({ rpc, pollIntervalMs: YES_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  const { sendAndConfirm } = sends;
+  const send = recoverSend((tx, admit) => limit.personal && currentApproval() ? quick.sendAndConfirm(tx, admit) : sendAndConfirm(tx, admit),
+    limit, inspectSend, transportSignal);
   sends.sendAndConfirm = async (tx, admit) => {
     // A refusal after the hash was read (for example the final clock check)
     // may have consumed its lifetime. Never replace a signed transaction.
@@ -721,6 +741,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     network: options.network,
     rpcCalls: limit.calls,
     get rpcPaused() { return limit.paused; },
+    personal: limit.personal,
     get savingReserve() { return limit.savingReserve; },
     get savingNotice() { return limit.savingNotice; },
     get sendPause() { return limit.sendPause; },

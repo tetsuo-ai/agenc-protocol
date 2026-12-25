@@ -5,6 +5,9 @@ import { isRefusal, refusedStatus, type RpcLimit } from "./rpc-limit.js";
 
 export const REFUSAL_BUDGET_MS = 60_000;
 export const CONFIRMATION_BUDGET_MS = 120_000;
+/** A price is asked for again after a refusal for this long, and this often. Whoever waits for it can press again. */
+const ASKED_BUDGET_MS = 5_000;
+const ASKED_AGAIN = 2;
 
 /** Give an approved purchase or review time to confirm without extending admission. */
 export function sendDeadlines(approved: boolean) {
@@ -18,24 +21,50 @@ interface Approval {
   remaining: () => number;
   retryUntil?: number;
   checkHeight?: boolean;
+  /** Only asked for, such as a price. It approves nothing. */
+  asked?: true;
 }
 
 // Only the decisions the person made get priority. Include the fresh reads
 // before signing, but do not pass it on to timers left by the decision.
 const approval = new AsyncLocalStorage<Approval>();
 
-export async function approvedSend<T>(work: () => Promise<T>, remaining = () => Infinity): Promise<T> {
-  const context: Approval = { active: true, remaining };
+async function during<T>(context: Approval, work: () => Promise<T>): Promise<T> {
+  waiting += 1;
   try {
     return await approval.run(context, work);
   } finally {
+    waiting -= 1;
     context.active = false;
   }
 }
 
-export function currentApproval(): Approval | undefined {
+/** Somebody waits now. It can be for a payment of the wallet's own, which holds the same money until it is confirmed. */
+let waiting = 0;
+export const somebodyWaits = (): boolean => waiting > 0;
+
+export function approvedSend<T>(work: () => Promise<T>, remaining = () => Infinity): Promise<T> {
+  return during({ active: true, remaining }, work);
+}
+
+/**
+ * What a person asked for and waits for, such as the price before a yes, or what came of the yes. On the person's own provider its
+ * reads go before the wallet's own ones and are asked again after a refusal. It approves nothing: outside of the yes itself there
+ * is no current approval.
+ */
+export function askedFor<T>(work: () => Promise<T>): Promise<T> {
+  return currentStep() ? work() : during({ active: true, remaining: () => Infinity, asked: true }, work);
+}
+
+/** What somebody waits for now: an approval on its way, or something that was asked for. */
+export function currentStep(): Approval | undefined {
   const context = approval.getStore();
   return context?.active ? context : undefined;
+}
+
+export function currentApproval(): Approval | undefined {
+  const context = currentStep();
+  return context?.asked ? undefined : context;
 }
 
 /** A queue wait counts too. Never renew the budget on each RPC or each refusal. */
@@ -57,9 +86,12 @@ export async function approvedRead<T>(
       return await read(failures > 0);
     } catch (error) {
       if (!context.active || !isRefusal(error)) throw error;
-      context.retryUntil ??= limit.now() + REFUSAL_BUDGET_MS;
+      context.retryUntil ??= limit.now() + (context.asked ? ASKED_BUDGET_MS : REFUSAL_BUDGET_MS);
       context.checkHeight = true;
-      const wait = Math.min(timeLeft(context, limit), backoff(error, failures, limit.now()));
+      const asks = backoff(error, failures, limit.now());
+      // Nobody waits for a price until a time that is too far off.
+      if (context.asked && (failures >= ASKED_AGAIN || asks > timeLeft(context, limit))) throw error;
+      const wait = Math.min(timeLeft(context, limit), asks);
       if (wait > 0) await limit.sleep(wait, signal);
       if (!context.active || timeLeft(context, limit) <= 0) throw error;
     }

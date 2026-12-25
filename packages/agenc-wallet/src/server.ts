@@ -26,6 +26,7 @@ import {
   type WalletMethod,
 } from "./client/protocol.js";
 import { createLineReader, WalletClientError, type WalletClient } from "./client/socket-client.js";
+import { askedFor } from "./approved-send.js";
 import { toWalletErrorShape, WalletError } from "./errors.js";
 import { describeSendFailure, thrownAt } from "./send-refusal.js";
 import type { AgencWallet } from "./wallet.js";
@@ -45,6 +46,11 @@ const CONNECTION_METHODS = new Set(["connections.attach", "connections.tool", "c
 const READ_METHODS = new Set(["market.find", "jobs.list", "jobs.get", "jobs.wait", "jobs.delivery",
   "jobs.reviewRecord", "jobs.callOutcome", "jobs.contestPage", "jobs.contestReceipts", "jobs.contestQuote",
   "approvals.wait", "work.list", "jobs.inbox", "earn.operation", "listings.inquiries", "jobs.readDeliveryChunk"]);
+/** A person presses a button and waits for the answer: what a job says, what something costs, and the yes to it until it says what came of it. */
+const WAITED_FOR = new Set<WalletMethod>(["jobs.get", "jobs.delivery", "wallet.transferQuote", "wallet.creditQuote", "wallet.quoteHire", "wallet.quotePost", "approvals.get", "approvals.refresh",
+  "jobs.reviewRecord", "jobs.turnDownQuote", "jobs.ratingQuote", "jobs.contestQuote", "jobs.quoteContest", "earn.quote", "work.quote",
+  "wallet.confirmTransfer", "wallet.withdraw", "agents.fund", "agents.reclaim", "approvals.decide", "jobs.approve", "jobs.confirmReview", "jobs.refund",
+  "jobs.acceptTurnDown", "jobs.decideContest", "jobs.rate", "work.decide", "earn.approveFunding", "earn.set", "earn.offer", "agents.retire"]);
 export function brokerSocketPath(socket: string): string {
   if (process.platform === "win32") return socket + "-market";
   return path.join(path.dirname(socket), createHash("sha256").update(socket).digest("hex").slice(0,12) + ".mcp");
@@ -695,7 +701,9 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               params: unknown,
               session: Session,
             ) => Promise<unknown>;
-            respond({ id: request.id, ok: true, result: await handler(params, activeSession) });
+            const answer = () => handler(params, activeSession);
+            const waits = activeSession.role === "owner" && !watching && WAITED_FOR.has(method);
+            respond({ id: request.id, ok: true, result: await (waits ? askedFor(answer) : answer()) });
           } catch (error) {
             // Every cause's kind and codes, with the program's log lines in their known forms (0.1.24): a refused
             // buyer decision or worker step says why. Never an error's own words, which can carry a credential.

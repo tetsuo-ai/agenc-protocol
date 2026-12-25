@@ -3322,9 +3322,11 @@ export class AgencWallet {
     };
     // The network's price is asked for once: the fee that is compared with the one shown is the fee that is paid.
     const once = () => feeQuote.run({ prices: new Map() }, confirm);
-    return this.#first(() => key === MAIN_KEY ? this.#lock(MAIN_KEY, once)
+    const move = () => key === MAIN_KEY ? this.#lock(MAIN_KEY, once)
       // Take the agent lock before main, as for other agent actions that need main funding.
-      : this.#lock(`wallet:${agent!.id}`, () => sponsored ? this.#lock(MAIN_KEY, once) : once()));
+      : this.#lock(`wallet:${agent!.id}`, () => sponsored ? this.#lock(MAIN_KEY, once) : once());
+    // On the person's own provider this yes goes like every other one: before the wallet's own calls, and through a refusal.
+    return this.#first(() => this.#chain.personal ? approvedSend(move, () => quote.expiresAt - this.#now()) : move());
   }
 
   async #checkTransferPending(quote: TransferQuote) {
