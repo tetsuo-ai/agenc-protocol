@@ -22,6 +22,7 @@ import { serveWallet } from "../src/server.js";
 import { sha256Hex, type MarketServices } from "../src/services.js";
 import type { WalletConfig } from "../src/wallet.js";
 import { approvedPost, ownerShown, startWorld } from "./harness.js";
+import { pastOf, Refusal } from "./from-the-past.js";
 import { nodeHistory } from "./node-history.js";
 import { vmRpc } from "./startup-rpc.js";
 import { enableUsdc, setUsdc } from "./usdc-seed.js";
@@ -30,8 +31,6 @@ const realTimeout = setTimeout;
 /** One request, as the network gets it. */
 type Asked = { id: string; method: string; params: unknown[] };
 
-/** What a node says in place of a result, with HTTP 200. */
-class Refusal extends Error { constructor(readonly error: object) { super(JSON.stringify(error)); } }
 /** The network's answer to a request, as it comes over the connection. */
 export function answered(network: (request: Asked) => unknown, request: Asked) {
   try { return { jsonrpc: "2.0", id: request.id, result: network(request) }; }
@@ -100,7 +99,8 @@ const WAY_MS = 40;
  */
 export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { jobs?: number; earn?: EarnOptions } = {}) {
   const world = await startWorld({ mainLamports: 50_000_000_000n, ...(earn && { earn }) });
-  const { wallet, sandbox } = world, { svm, moderator } = sandbox.market, history = nodeHistory(svm);
+  const { wallet, sandbox } = world, { svm, moderator } = sandbox.market, history = nodeHistory(svm), past = pastOf(svm);
+  past.scans(() => history.accounts() as Address[]);
   await enableUsdc(sandbox);
   await setUsdc(sandbox, wallet.mainAddress, 50_000_000n);
   const body = Buffer.from("The report."), uploader = sandbox.services.resultUploader(moderator.signer)!;
@@ -164,6 +164,7 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
     if (request.method === "sendTransaction") sentAt.set(String(result), Date.now());
     if (request.method !== "getSignatureStatuses") return result;
     const signatures = request.params[0] as string[], { value } = result as { value: unknown[] };
+    for (const [i, signature] of signatures.entries()) if (past.refused.has(signature)) value[i] = { confirmationStatus: "confirmed", err: { InstructionError: [0, { Custom: 1 }] } };
     return { context: context(), value: value.map((status, i) => Date.now() - (sentAt.get(signatures[i]!) ?? 0) < pace.confirmedAfterMs ? null : status) };
   }
   /** The approver of the marketplace sizes and prices its transaction by itself, on a connection of its own. */
@@ -245,7 +246,7 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
     };
   }
   /** The jobs that somebody works on and can deliver meanwhile. */
-  return { world, open, network, sentAt, working, pace };
+  return { world, open, network, sentAt, working, pace, past };
 }
 export type Opened = Awaited<ReturnType<Awaited<ReturnType<typeof ownProviderWorld>>["open"]>>;
 

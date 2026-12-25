@@ -284,12 +284,15 @@ describe("the way back", () => {
     away = false;
     behind = 400;
     for (let i = 0; i < 4; i++) { wait(90_000); expect(await shownFor(balance)).toBe(2); await settled(); }
-    expect(chain.standIn).toBeDefined();
-    behind = 20;
+    expect(chain.standIn).toEqual({ message: "Solana's public connection steps in because AgenC's own one is behind." });
+    behind = 5;
     wait(90_000);
     expect(await shownFor(balance)).toBe(2);
     await settled();
     expect(chain.standIn).toBeUndefined();
+    // What it says is from before the last answer of the public one, so that one is asked once more. A moment later it is not.
+    expect(await shownFor(balance)).toBe(2);
+    wait(5_000);
     expect(await shownFor(balance)).toBe(1);
   });
 

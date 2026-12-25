@@ -34,6 +34,9 @@ and this package follows [Semantic Versioning](https://semver.org/).
   address at most (`src/public-share.ts`). `WalletOverview.standIn` says in one sentence that it steps in and why.
 - The way back to AgenC's connection takes each wallet a time of its own: its own work within 45 s after the first
   answer, and what a person does within 45 s after that.
+- A connection is taken back when it is in step with the one that stepped in, at most 10 slots behind it (it was 150). An
+  answer from before what that one has already said is not used, the other one is asked instead, so nothing that was seen
+  goes back to what was before. One that falls behind right after that is away again (`src/stand-in.ts`).
 - Finished work has a second place to go. While the upload route of the delivery store is away (no answer in its time, a
   cut connection, a 5xx, its host's guard, or a 429 whose wait ends too late for the job), a delivery and its files go to
   the marketplace registry with a ticket that the agent's wallet signs for. It is recorded on the chain only after its

@@ -5,11 +5,12 @@ import { getBase58Decoder, getCompiledTransactionMessageDecoder, getTransactionD
 import { RpcLimit, rpcLimitFor, PUBLIC_STAND_IN, RPC_UNITS } from "../src/rpc-limit.js";
 import type { PollPolicy } from "../src/poll-policy.js";
 import type { ownProviderWorld } from "./own-provider.js";
+import { Refusal } from "./from-the-past.js";
 import { answered, sleep } from "./own-provider.js";
 
 type World = Awaited<ReturnType<typeof ownProviderWorld>>;
 type Request = Parameters<World["network"]>[0];
-type Call = { at: number; method: string; wait: string | undefined; ok?: boolean; signature?: string };
+type Call = { at: number; method: string; wait: string | undefined; ok?: boolean; signature?: string; wire?: string };
 const no = (statusCode: number, headers: Headers) => new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, { statusCode, headers, message: "No" } as never);
 const WAY_MS = 40, DAY_MS = 86_400_000;
 
@@ -36,24 +37,31 @@ export function done(made: World, signature: string): string {
   return meta.logMessages.flatMap(line => /^Program log: Instruction: (\w+)/.exec(line)?.[1] ?? []).join(" + ") || "a transfer";
 }
 
-const BLOCK_MS = 400, VALID_BLOCKS = 150;
+const BLOCK_MS = 400, VALID_BLOCKS = 150, SLOT = 400_000_000;
 /** The network with blockhashes that run out, as on mainnet: each one after 150 blocks, and a later one gives another signature. */
-export function withBlocks(made: World): World["network"] {
+export function withBlocks(made: World): (request: Request, behind?: number) => unknown {
   const { svm } = made.world.sandbox.market, begun = Date.now(), valid = new Map<string, number>();
   svm.withBlockhashCheck(false);
   // The approver of the marketplace signs on a connection of its own.
   valid.set(svm.latestBlockhash(), Infinity);
   const height = () => 1_000 + Math.floor((Date.now() - begun) / BLOCK_MS);
-  return request => {
+  const newest = (at = height()) => {
+    const blockhash = getBase58Decoder().decode(createHash("sha256").update(`${begun} ${at}`).digest());
+    valid.set(blockhash, at + VALID_BLOCKS);
+    return { context: {}, value: { blockhash, lastValidBlockHeight: at + VALID_BLOCKS } };
+  };
+  const known = (request: Request, at = height()) => {
+    const until = valid.get(String(request.params[0])) ?? 0;
+    return { context: {}, value: until === Infinity || (until >= at && until - VALID_BLOCKS <= at) };
+  };
+  /** Every block has its slot here, and every answer says from which one it is. */
+  const inSlot = (answer: unknown, behind = 0) => answer && typeof answer === "object" && "context" in answer ? { ...answer, context: { slot: SLOT + height() - behind } } : answer;
+  const now = (request: Request): unknown => {
     const answer = () => made.network(request) as { context: unknown; value?: unknown };
     switch (request.method) {
-      case "getEpochInfo": return { ...answer(), blockHeight: height() };
-      case "getLatestBlockhash": {
-        const blockhash = getBase58Decoder().decode(createHash("sha256").update(`${begun} ${height()}`).digest());
-        valid.set(blockhash, height() + VALID_BLOCKS);
-        return { ...answer(), value: { blockhash, lastValidBlockHeight: height() + VALID_BLOCKS } };
-      }
-      case "isBlockhashValid": return { ...answer(), value: (valid.get(String(request.params[0])) ?? 0) >= height() };
+      case "getEpochInfo": return { ...answer(), blockHeight: height(), absoluteSlot: SLOT + height() };
+      case "getLatestBlockhash": return newest();
+      case "isBlockhashValid": return known(request);
       // The first transactions of every account are older than all of this.
       case "getBlock": return { blockHeight: 1_000 };
       case "sendTransaction": {
@@ -63,6 +71,13 @@ export function withBlocks(made: World): World["network"] {
       }
       default: return answer();
     }
+  };
+  const node = made.past.node(now, height, BLOCK_MS), late = (request: Request, behind: number) =>
+    request.method === "getLatestBlockhash" ? newest(height() - behind) : request.method === "isBlockhashValid" ? known(request, height() - behind) : node(request, behind * BLOCK_MS);
+  return (request, behind = 0) => {
+    const slot = SLOT + height() - behind, least = Number((request.params[1] as { minContextSlot?: number | bigint } | undefined)?.minContextSlot ?? 0);
+    if (least > slot) throw new Refusal({ code: -32016, message: "Minimum context slot has not been reached", data: { contextSlot: slot } });
+    return inSlot(behind ? late(request, behind) : now(request), behind);
   };
 }
 
@@ -75,6 +90,8 @@ export function twoServers(made: World, options: { random?: () => number } = {})
     away: undefined as Away | undefined,
     /** How long it shuts out whoever asks. */
     shutOutSecs: 3_600,
+    /** It answers from so many slots ago. */
+    behind: 0,
     /** Methods that it turns away once, as in a minute that is full. */
     turnsAwayOnce: new Set<string>(),
     /** What else the day has left for sends. */
@@ -87,7 +104,7 @@ export function twoServers(made: World, options: { random?: () => number } = {})
     lost: false,
     units: () => { const now = Date.now(); return taken.filter(row => row.at > now - 60_000).reduce((sum, row) => sum + row.units, 0); },
   };
-  const free = { calls: [] as Call[], refused: 0, away: false, others: 0, refuses: new Set<string>() };
+  const free = { calls: [] as Call[], refused: 0, away: false, behind: 0, others: 0, refuses: new Set<string>() };
   const day = () => (Math.floor(Date.now() / DAY_MS) + 1) * DAY_MS;
 
   function takeAgenc(method: string, limit: RpcLimit): void {
@@ -144,9 +161,9 @@ export function twoServers(made: World, options: { random?: () => number } = {})
         }
         await sleep(WAY_MS);
         take(request.method, own);
-        const answer = answered(network, request);
+        const answer = answered(asked => network(asked, side.behind), request);
         if (request.method === "sendTransaction" && "result" in answer) {
-          call.signature = String(answer.result);
+          Object.assign(call, { signature: String(answer.result), wire: String(request.params[0]) });
           if (side === agenc) agenc.passedOn?.();
         }
         if (side === agenc && agenc.lost) {
@@ -161,7 +178,7 @@ export function twoServers(made: World, options: { random?: () => number } = {})
     return { network: "mainnet" as const, rpcUrl: "https://marketplace.agenc.tech/api/rpc", limit, transport: transport(agenc, limit, takeAgenc),
       standIn: { limit: freeLimit, transport: transport(free, freeLimit, takeFree), ...(options.random && { random: options.random }) } };
   }
-  return { agenc, free, more };
+  return { agenc, free, more, height: () => (network({ id: "1", method: "getEpochInfo", params: [] }) as { blockHeight: number }).blockHeight };
 }
 export type TwoServers = ReturnType<typeof twoServers>;
 

@@ -31,8 +31,8 @@ const ANSWER_MS = 30_000;
 const OWN_WORK_AFTER_MS = 60_000;
 /** It is asked again after 10, 20 and 40 seconds and then once a minute, half as long or half as long again by chance. */
 const ASK_FIRST_MS = 10_000, ASK_MOST_MS = 60_000;
-/** So many slots, about a minute, a connection can be behind the other one and still be taken again. */
-const BEHIND_SLOTS = 150;
+/** So many slots, about four seconds, two connections in step can be apart. While the chosen one is further behind it is not taken back. */
+const BEHIND_SLOTS = 10;
 /** So many calls without an answer from the other connection in a row, and nobody steps in. It is asked again after this time. */
 const NOBODY_AFTER = 2, TRY_AGAIN_MS = 30_000;
 /** Is it there? */
@@ -45,6 +45,8 @@ interface Kind {
   /** So is a day with hardly any sends left. */
   usedUp?: string;
   again: string;
+  /** It answers from a time that is over. */
+  behind: string;
   /** The one that would step in gives no answer. */
   nobody: string;
   /**
@@ -59,10 +61,12 @@ const PROVIDER = {
   key: "AgenC's connection steps in because your own one does not accept its key.",
   silent: "AgenC's connection steps in because your own one does not answer.",
   refuses: "AgenC's connection steps in while your own one turns calls away.",
+  behind: "AgenC's connection steps in because your own one is behind.",
 };
 export const FOR_OWN_PROVIDER: Kind = {
   refused: PROVIDER.refuses,
   again: "your own one answers again.",
+  behind: PROVIDER.behind,
   nobody: "AgenC's one does not answer either.",
   backWithinMs: 0,
   trouble(error, _asked, now) {
@@ -78,10 +82,12 @@ const AGENC = {
   silent: "Solana's public connection steps in because AgenC's own one does not answer.",
   refuses: "Solana's public connection steps in while AgenC's own one turns calls away.",
   usedUp: "Solana's public connection steps in because today's calls on AgenC's own one are used up.",
+  behind: "Solana's public connection steps in because AgenC's own one is behind.",
 };
 export const FOR_AGENC: Kind = {
   usedUp: AGENC.usedUp,
   again: "AgenC's own one answers again.",
+  behind: AGENC.behind,
   nobody: "Solana's public one does not answer either.",
   backWithinMs: 45_000,
   trouble(error, asked, now) {
@@ -112,8 +118,11 @@ function gone(error: unknown, now: number): boolean {
 }
 
 const methodOf = ({ payload }: Request): string => (payload as { method?: string }).method ?? "";
-/** The slot that an answer is from. */
-const slotOf = (answer: unknown): number => Number((answer as { result?: { context?: { slot?: unknown } } } | undefined)?.result?.context?.slot);
+/** The slot that an answer is from. Not every one says it. */
+const slotOf = (answer: unknown): number => {
+  const said = (answer as { result?: { context?: { slot?: unknown }; absoluteSlot?: unknown } } | undefined)?.result;
+  return Number(said?.context?.slot ?? said?.absoluteSlot);
+};
 
 const answering = new AsyncLocalStorage<() => void>();
 /** Called when an answer begins. It can take its time from then on, as a large one does on a slow line. */
@@ -159,8 +168,9 @@ export class StandIn {
   #putOffAt = 0;
   #asking = false;
   #ask: (() => Promise<unknown>) | undefined;
-  /** The newest slot that the other connection answered from. 0: it never did. */
+  /** The newest slot that the other connection answered from, and the last one that the chosen one did. */
   #slot = 0;
+  #chosenSlot = 0;
   #heard = false;
   /** Its calls without an answer in a row, and when the last one failed. */
   #missed = 0;
@@ -201,7 +211,7 @@ export class StandIn {
       const soon = !this.#nobody && (this.#away !== undefined || (route !== undefined && !route.answered)) && method !== "getProgramAccounts";
       try {
         const answer = await (method === "sendTransaction" ? chosen(config) : heardWithin(soon ? FIRST_ANSWER_MS : ANSWER_MS, () => chosen(config)));
-        this.#answered(asked);
+        this.#hears(answer, asked);
         return answer;
       } catch (error) {
         if (!config.signal?.aborted) this.#failed(error, asked);
@@ -229,9 +239,17 @@ export class StandIn {
       this.#isUsedUp();
       this.#askAgain();
       this.#askOther(elsewhere);
-      const route = currentRequest()?.route, sends = methodOf(config) === "sendTransaction";
-      if (look.getStore()?.active || !route) {
-        if (!this.elsewhere) return chosen(config);
+      const route = currentRequest()?.route, sends = methodOf(config) === "sendTransaction", store = look.getStore(), one = store?.active ? store : undefined;
+      if (one || !route) {
+        if (!this.elsewhere) {
+          const answer = await chosen(config);
+          // What belongs together stays where it has begun, and a transaction is handed to one of them only.
+          if (sends || one?.answered || !this.#isOld(answer)) {
+            if (one) one.answered = true;
+            return answer;
+          }
+          if (one) one.standsIn = true;
+        }
         this.#says();
         return elsewhere(config);
       }
@@ -256,6 +274,10 @@ export class StandIn {
           const answer = await chosen(config);
           // Another read of this step found it away meanwhile. What it said is not used beside the other answers.
           if (route.standsIn) continue;
+          if (!route.answered && !route.back && !sends && this.#isOld(answer)) {
+            this.#stepIn(route);
+            continue;
+          }
           route.answered = true;
           return answer;
         } catch (error) {
@@ -270,6 +292,23 @@ export class StandIn {
         }
       }
     }) as RpcTransport;
+  }
+
+  /**
+   * From before what the other connection has already said: a job from the time in between would not be there, and one that went on
+   * would be back where it was. The other one is asked instead.
+   */
+  #isOld(answer: unknown): boolean {
+    const slot = slotOf(answer);
+    return !this.#nobody && (slot >= 0 ? slot : this.#chosenSlot) < this.#slot;
+  }
+
+  /** The chosen connection answers. It is there again unless it is behind. */
+  #hears(answer: unknown, asked: number): void {
+    const slot = slotOf(answer);
+    if (slot >= 0) this.#chosenSlot = slot;
+    if (this.#chosenSlot + BEHIND_SLOTS >= this.#slot) this.#answered(asked);
+    else if (slot >= 0) this.#fails({ words: this.#kind.behind, sure: true }, asked);
   }
 
   /** A step that has read nothing yet goes to the other connection instead of asking the chosen one again. */
@@ -327,10 +366,7 @@ export class StandIn {
     const now = this.#limit.now();
     if (!this.#away || !this.#ask || this.#asking || (now < this.#askAt && now >= this.#putOffAt)) return;
     this.#asking = true;
-    void this.#ask().then(answer => {
-      // Taken again while it is behind, it would show what was: a job from the time in between would not be there.
-      if (!(slotOf(answer) + BEHIND_SLOTS < this.#slot)) this.#answered(now);
-    }, error => { this.#failed(error, now); }).finally(() => {
+    void this.#ask().then(answer => { this.#hears(answer, now); }, error => { this.#failed(error, now); }).finally(() => {
       this.#asking = false;
       this.#putOff();
     });
@@ -357,8 +393,12 @@ export class StandIn {
   }
 
   #failed(error: unknown, asked: number): void {
-    const now = this.#limit.now(), trouble = this.#kind.trouble(error, asked, now), away = this.#away;
-    if (!trouble) return;
+    const trouble = this.#kind.trouble(error, asked, this.#limit.now());
+    if (trouble) this.#fails(trouble, asked);
+  }
+
+  #fails(trouble: Trouble, asked: number): void {
+    const now = this.#limit.now(), away = this.#away;
     if (this.#failures === 0) this.#failingSince = asked;
     if (asked >= this.#failedAt) this.#failures += 1;
     this.#failedAt = now;
