@@ -657,6 +657,11 @@ export interface JobView {
   /** Full unclaimed refund and maximum costs in their original currencies. */
   refundQuote?: string;
   /**
+   * Nobody took the job as far as the wallet knows, but the chain or the costs of a cancel could not be read just now, so
+   * it cannot be cancelled this moment. The wallet looks again by itself. Never together with `refundQuote`.
+   */
+  refundUnread?: true;
+  /**
    * The figures of `refundQuote`: what comes back and to whom, what was put down for the job in the quote and comes back
    * as far as it was used, and what does not come back, at most: the network fees, and once the marketplace record.
    */

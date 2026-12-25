@@ -124,6 +124,17 @@ describe("a request in Jobs", () => {
     expect(jobView(request({ payer: "agent", unclaimed: true }), { ...quoted, isOwner: false }).canRefund).toBe(true);
     // A request the main balance paid is the person's to cancel, not the agent's.
     expect(jobView(request({ unclaimed: true }), { ...quoted, isOwner: false }).canRefund).toBe(false);
+    // Not looked at yet, or the last look failed, or the costs are missing: it says so. Never beside the figures.
+    for (const view of [jobView(request(), quoted), jobView(request({ unclaimed: true }), { ...quoted, firstRecordCostLamports: null })]) {
+      expect(view).toMatchObject({ status: "waiting", canRefund: false, refundUnread: true });
+      expect(view).not.toHaveProperty("refundQuote");
+    }
+    expect(jobView(request({ unclaimed: true }), quoted)).not.toHaveProperty("refundUnread");
+    // Looked at and not free, on its way already, not this reader's to cancel, or a chat, which reads no costs here.
+    const sending = { step: "cancel" } as unknown as NonNullable<JobRecord["postingSend"]>;
+    for (const [job, reader] of [[request({ unclaimed: false }), quoted], [request({ postingSend: sending }), quoted],
+      [request(), { ...quoted, isOwner: false }], [request(), context]] as const)
+      expect(jobView(job, reader)).not.toHaveProperty("refundUnread");
     // A delivery is the person's to turn down, not the agent's.
     const delivered = request({ chainStatus: "pending_validation", providerAgent: "Agent1111111111111111111111111111111111111" });
     expect(jobView(delivered, context)).toMatchObject({ canApprove: true, canRefund: true });

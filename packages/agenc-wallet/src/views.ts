@@ -391,10 +391,11 @@ export function jobView(
   const price = money(job.priceLamports, context.usdPerSol, job.mint ?? (job.tokenReward ? "unknown" : null));
   const buying = job.role === "buying";
   const kind = job.kind ?? "hire";
-  const canCancel = buying && !job.terms?.contest && job.unclaimed && !job.postingSend && job.task && job.payer &&
+  // Nobody took it at the last good look. Cancelling is offered only after a good look at the chain and with its costs.
+  const open = buying && !job.terms?.contest && !job.postingSend && job.task && job.payer &&
     (context.isOwner || job.payer === "agent") && (status === "waiting" || (status === "starting" && job.phase === "hired")) &&
     (!job.mint || job.mint === USDC_MINT) && (!job.tokenReward || job.mint === USDC_MINT);
-  const unclaimed = canCancel && context.firstRecordCostLamports != null && context.refundFeeLamports !== undefined
+  const unclaimed = open && job.unclaimed && context.firstRecordCostLamports != null && context.refundFeeLamports !== undefined
     ? unclaimedRefund(job, context.firstRecordCostLamports, context.refundFeeLamports, context.usdPerSol) : undefined;
   // Only a hired service can be rated: a rating is kept on its listing.
   const canRate = buying && kind === "hire" && status === "paid" && job.rating === null && !job.tidied && !job.mint;
@@ -505,6 +506,8 @@ export function jobView(
         // Turning down a delivery is a person's call, not an agent's.
         canTurnDown),
     ...unclaimed,
+    // A chat reads no costs here and asks for a cancel in its own way.
+    ...(open && unclaimed === undefined && job.unclaimed !== false && context.firstRecordCostLamports !== undefined && { refundUnread: true as const }),
     canRate,
     rating: job.rating,
     ratingCost:

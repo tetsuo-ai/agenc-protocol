@@ -348,7 +348,7 @@ export interface JobRecord {
   postingSend?: import("./transport-scope.js").PendingListingSend & { step: "approval" | "activate" | "cancel" };
   /** A failed on-chain step may already have used its quoted fee. */
   postingStopped?: "approval" | "activate" | "cancel";
-  /** Only a successful task read can expose unclaimed cancellation. */
+  /** Only a successful task read can expose unclaimed cancellation. Missing: not read yet, or the last look failed. */
   unclaimed?: boolean;
   /** A claim may arrive before this wallet has read back the publication. */
   publicationVerified?: boolean;

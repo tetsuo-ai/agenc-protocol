@@ -2383,7 +2383,7 @@ export class AgencWallet {
       isOwner,
       ratingCostLamports: this.#inChat ? null : await this.#ratingCost(),
       changesCanBeSent: this.#services.postChangeRequest !== undefined,
-      firstRecordCostLamports: this.#inChat ? null : await this.#firstRecordCost(job),
+      ...(!this.#inChat && { firstRecordCostLamports: await this.#firstRecordCost(job) }),
       ...(job.unclaimed && { refundFeeLamports: purchaseStepFee(this.#chain, job.approvedCosts) }),
       turnDownUnreadable: this.#autoTurnDownOn(),
     });
@@ -5679,7 +5679,7 @@ export class AgencWallet {
   /** Follow an existing task before every publication attempt, including after a long moderation wait. */
   async #postingTask(job: JobRecord, look: Chain | Promise<Chain>) {
     const seen = await (async () => this.#funding(job, await look))().catch(error => {
-      if (job.unclaimed) this.#patchJob(job.id, entry => { entry.unclaimed = false; });
+      if (job.unclaimed) this.#patchJob(job.id, entry => { delete entry.unclaimed; });
       throw error;
     });
     if (seen?.status === "cancelled") {
@@ -6153,7 +6153,7 @@ export class AgencWallet {
     // A pass shares one clock sample for every turned-down job it reads.
     const sharedClock = shared && (async () => (await shared.clock()).seconds);
     let seen = await inspectJob(this.#chain, task, provider, read, sharedClock).catch(error => {
-      if (job.unclaimed) this.#patchJob(job.id, entry => { entry.unclaimed = false; });
+      if (job.unclaimed) this.#patchJob(job.id, entry => { delete entry.unclaimed; });
       throw error;
     });
     if (seen === null) {
@@ -6176,7 +6176,9 @@ export class AgencWallet {
       return;
     }
     const unclaimed = seen.status === "open" && seen.workers === 0 && seen.completions === 0;
-    if (!!job.unclaimed !== unclaimed) this.#patchJob(job.id, entry => { entry.unclaimed = unclaimed; });
+    // Only an open task needs to be told from one that was not read. The other jobs get no needless mark.
+    if (!!job.unclaimed !== unclaimed || (seen.status === "open" && job.unclaimed === undefined))
+      this.#patchJob(job.id, entry => { entry.unclaimed = unclaimed; });
     // The task counts its claims, so one that was taken and given back between two looks is noticed too.
     const givenBack = unclaimed ? Number(seen.claimGeneration ?? 0) : 0;
     if (givenBack > (job.givenBack ?? 0)) this.#patchJob(job.id, entry => { entry.givenBack = givenBack; });
@@ -8252,7 +8254,7 @@ export class AgencWallet {
     // cancel costs, as one job's own view does.
     const recordCosts = this.#inChat ? [] : await Promise.all(shown.map((job) => this.#firstRecordCost(job)));
     return shown.map((job, index) => {
-      const view = jobListPreview(jobView(job, { ...context, firstRecordCostLamports: recordCosts[index] ?? null,
+      const view = jobListPreview(jobView(job, { ...context, ...(!this.#inChat && { firstRecordCostLamports: recordCosts[index] ?? null }),
         ...(job.unclaimed && { refundFeeLamports: purchaseStepFee(this.#chain, job.approvedCosts) }) }));
       return isOwner ? this.#withReceipts(job, view) : view;
     });
