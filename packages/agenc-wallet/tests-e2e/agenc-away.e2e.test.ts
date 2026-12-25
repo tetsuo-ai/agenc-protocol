@@ -79,7 +79,8 @@ it("sees within a minute what happens to 54 jobs in an hour without AgenC's serv
   const gone = Date.now(), before = made.sentAt.size;
   await w.later(20 * 60_000);
   // Meanwhile somebody delivers. The app shows it a minute later, and it can be paid for as always.
-  const { jobId, deliver } = made.working[0]!, status = async () => (await w.timed(() => w.app.call("jobs.list", { role: "buying" })) as unknown as { value: { jobs: { id: string; status: string }[] } }).value.jobs.find(job => job.id === jobId)!.status;
+  // All jobs were made at the same moment, so their ids decide which 50 stand on the first page. This asks for all of them.
+  const { jobId, deliver } = made.working[0]!, status = async () => (await w.timed(() => w.app.call("jobs.list", { role: "buying", limit: 200 })) as unknown as { value: { jobs: { id: string; status: string }[] } }).value.jobs.find(job => job.id === jobId)!.status;
   expect(await status()).toBe("working");
   await w.timed(deliver);
   await w.later(65_000);
