@@ -5,7 +5,7 @@ import { getBase58Decoder, getCompiledTransactionMessageDecoder, getTransactionD
 import { RpcLimit, rpcLimitFor, PUBLIC_STAND_IN, RPC_UNITS } from "../src/rpc-limit.js";
 import type { PollPolicy } from "../src/poll-policy.js";
 import type { ownProviderWorld } from "./own-provider.js";
-import { sleep } from "./own-provider.js";
+import { answered, sleep } from "./own-provider.js";
 
 type World = Awaited<ReturnType<typeof ownProviderWorld>>;
 type Request = Parameters<World["network"]>[0];
@@ -38,7 +38,7 @@ export function done(made: World, signature: string): string {
 
 const BLOCK_MS = 400, VALID_BLOCKS = 150;
 /** The network with blockhashes that run out, as on mainnet: each one after 150 blocks, and a later one gives another signature. */
-function withBlocks(made: World): World["network"] {
+export function withBlocks(made: World): World["network"] {
   const { svm } = made.world.sandbox.market, begun = Date.now(), valid = new Map<string, number>();
   svm.withBlockhashCheck(false);
   // The approver of the marketplace signs on a connection of its own.
@@ -54,6 +54,8 @@ function withBlocks(made: World): World["network"] {
         return { ...answer(), value: { blockhash, lastValidBlockHeight: height() + VALID_BLOCKS } };
       }
       case "isBlockhashValid": return { ...answer(), value: (valid.get(String(request.params[0])) ?? 0) >= height() };
+      // The first transactions of every account are older than all of this.
+      case "getBlock": return { blockHeight: 1_000 };
       case "sendTransaction": {
         const message = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(Buffer.from(String(request.params[0]), "base64")).messageBytes);
         if ((valid.get(message.lifetimeToken) ?? 0) < height()) throw new Error(`${request.method}: this blockhash has run out`);
@@ -142,9 +144,9 @@ export function twoServers(made: World, options: { random?: () => number } = {})
         }
         await sleep(WAY_MS);
         take(request.method, own);
-        const result = network(request);
-        if (request.method === "sendTransaction") {
-          call.signature = String(result);
+        const answer = answered(network, request);
+        if (request.method === "sendTransaction" && "result" in answer) {
+          call.signature = String(answer.result);
           if (side === agenc) agenc.passedOn?.();
         }
         if (side === agenc && agenc.lost) {
@@ -153,7 +155,7 @@ export function twoServers(made: World, options: { random?: () => number } = {})
         }
         call.ok = true;
         await sleep(WAY_MS);
-        return { jsonrpc: "2.0", id: request.id, result };
+        return answer;
       }) as RpcTransport;
     };
     return { network: "mainnet" as const, rpcUrl: "https://marketplace.agenc.tech/api/rpc", limit, transport: transport(agenc, limit, takeAgenc),

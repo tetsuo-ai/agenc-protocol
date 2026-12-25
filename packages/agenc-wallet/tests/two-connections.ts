@@ -19,10 +19,10 @@ const HOSTS = { own: ["https://rpc.example", rpcLimitFor("rpc.example")], agenc:
 
 /** Both of them. The chosen one answers with a balance of 1 and the other one with 2. The slot of an answer goes with the clock. */
 export function connections<Chosen extends Side, Other extends Side>(chosen: Chosen, other: Other, say: Say = () => undefined, otherSays: Say = () => undefined,
-  options: { polls?: PollPolicy; random?: () => number; behind?: () => number; network?: "mainnet" | "devnet"; now?: number } = {}) {
+  options: { polls?: PollPolicy; random?: () => number; behind?: () => number; network?: "mainnet" | "devnet"; now?: number; /** Called when somebody begins to wait. */ sleeps?: () => void } = {}) {
   const begun = options.now ?? 1_000_000;
   let now = begun;
-  const clock = { now: () => now, sleep: async (ms: number) => { now += ms; } }, log: string[] = [];
+  const clock = { now: () => now, sleep: async (ms: number, signal?: AbortSignal) => { options.sleeps?.(); signal?.throwIfAborted(); now += ms; } }, log: string[] = [];
   const asked: { by: Chosen | Other; method: string; at: number; wire: unknown }[] = [];
   const told = (polls: PollPolicy | undefined) => polls && { onRefusal: (ms: number | null, reset?: number) => polls.noteRefusal(ms, reset), onAnswer: (at: number) => polls.noteAnswer(at) };
   const limit = new RpcLimit({ ...HOSTS[chosen][1], ...clock, ...told(options.polls) }), otherLimit = new RpcLimit({ ...HOSTS[other][1], ...clock, ...told(options.polls?.elsewhere) });

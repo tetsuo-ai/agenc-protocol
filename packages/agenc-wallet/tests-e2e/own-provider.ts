@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import {
-  compileTransaction, decompileTransactionMessage, getCompiledTransactionMessageDecoder, getTransactionDecoder, getTransactionEncoder, lamports,
+  compileTransaction, decompileTransactionMessage, getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder, getTransactionEncoder, lamports,
   partiallySignTransaction, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError, type Address, type RpcTransport,
 } from "@solana/kit";
 import {
@@ -29,6 +29,14 @@ import { enableUsdc, setUsdc } from "./usdc-seed.js";
 const realTimeout = setTimeout;
 /** One request, as the network gets it. */
 type Asked = { id: string; method: string; params: unknown[] };
+
+/** What a node says in place of a result, with HTTP 200. */
+class Refusal extends Error { constructor(readonly error: object) { super(JSON.stringify(error)); } }
+/** The network's answer to a request, as it comes over the connection. */
+export function answered(network: (request: Asked) => unknown, request: Asked) {
+  try { return { jsonrpc: "2.0", id: request.id, result: network(request) }; }
+  catch (error) { if (error instanceof Refusal) return { jsonrpc: "2.0", id: request.id, error: error.error }; throw error; }
+}
 
 /** Waits by the test's clock. */
 export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -61,6 +69,8 @@ export function provider(perSecond = 10) {
     refuseUntil: 0, refuseNext: false, retryAfter: undefined as number | undefined, namesTheTime: false,
     /** It takes no calls at all: a status such as 401, or no answer. */
     away: undefined as number | "no answer" | undefined,
+    /** What a call meets in place of its answer, when it comes in and again when the network has `taken` it. */
+    meets: undefined as ((method: string, taken: boolean) => Error | undefined) | undefined,
     take() {
       const now = Date.now();
       left = Math.min(perSecond, left + (now - at) / 1000 * (perSecond - self.others));
@@ -81,8 +91,8 @@ export function provider(perSecond = 10) {
 export type Provider = ReturnType<typeof provider>;
 
 export const JOBS = 40, RUNNING = 5;
-/** A call and its answer are on their way so long each, and a payment is confirmed so long after it was sent. */
-const WAY_MS = 40, CONFIRMED_AFTER_MS = 900;
+/** A call and its answer are on their way so long each. */
+const WAY_MS = 40;
 
 /**
  * A wallet with 40 posted jobs: 5 that somebody works on, some (`waiting`) that are delivered and wait for the person's yes, the rest open.
@@ -130,6 +140,8 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
   price();
   const rpc = vmRpc(svm), context = () => ({ slot: Number(svm.getClock().slot) }), sentAt = new Map<string, number>(), begun = Date.now();
   let moved = 0;
+  /** A payment is confirmed so long after it was sent. */
+  const pace = { confirmedAfterMs: 900 };
   /** What the network says. Its clock goes with the test's. */
   function network(request: Asked): unknown {
     const behind = Math.floor((Date.now() - begun) / 1000) - moved;
@@ -141,11 +153,18 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
     const told = history(request);
     if (told !== undefined) return told;
     if (request.method === "getTransaction") return null;
+    if (request.method === "sendTransaction") {
+      // One signature lands once. The sandbox keeps no history that would tell, so it would run the same transaction again.
+      const [wire, { skipPreflight } = {}] = request.params as [string, { skipPreflight?: boolean }?], signature = getSignatureFromTransaction(getTransactionDecoder().decode(Buffer.from(wire, "base64")));
+      if (sentAt.has(signature) && !skipPreflight)
+        throw new Refusal({ code: -32002, message: "Transaction simulation failed: This transaction has already been processed", data: { err: "AlreadyProcessed", logs: [], accounts: null, unitsConsumed: 0, returnData: null } });
+      if (sentAt.has(signature)) return signature;
+    }
     const result = rpc.respond(request);
     if (request.method === "sendTransaction") sentAt.set(String(result), Date.now());
     if (request.method !== "getSignatureStatuses") return result;
     const signatures = request.params[0] as string[], { value } = result as { value: unknown[] };
-    return { context: context(), value: value.map((status, i) => Date.now() - (sentAt.get(signatures[i]!) ?? 0) < CONFIRMED_AFTER_MS ? null : status) };
+    return { context: context(), value: value.map((status, i) => Date.now() - (sentAt.get(signatures[i]!) ?? 0) < pace.confirmedAfterMs ? null : status) };
   }
   /** The approver of the marketplace sizes and prices its transaction by itself, on a connection of its own. */
   const aside = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
@@ -161,8 +180,8 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
     } };
 
   type More = Partial<Parameters<typeof createRpcChain>[0]>;
-  async function open(options: { more?: More | ((polls: PollPolicy) => More); window?: boolean; config?: Partial<WalletConfig> } = {}) {
-    const own = provider(), polls = new PollPolicy(() => Date.now()), log: string[] = [], asked: { at: number; method: string; wait: string | undefined; refused?: true }[] = [];
+  async function open(options: { more?: More | ((polls: PollPolicy) => More); window?: boolean; config?: Partial<WalletConfig>; network?: typeof network } = {}) {
+    const own = provider(), polls = new PollPolicy(() => Date.now()), log: string[] = [], asked: { at: number; method: string; wait: string | undefined; refused?: true; wire?: unknown }[] = [];
     const limit = new RpcLimit({ ...rpcLimitFor("rpc.example"), now: () => Date.now(), sleep,
       onRefusal: (ms, reset) => polls.noteRefusal(ms, reset), onAnswer: at => polls.noteAnswer(at) });
     const run = limit.run.bind(limit);
@@ -170,13 +189,18 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
     limit.run = (call, how) => run(() => { wait = how?.wait; return call(); }, how);
     const transport = (async ({ payload }: Parameters<RpcTransport>[0]) => {
       const request = payload as Asked;
-      const one: (typeof asked)[number] = { at: Date.now(), method: request.method, wait };
+      const one: (typeof asked)[number] = { at: Date.now(), method: request.method, wait, ...(request.method === "sendTransaction" && { wire: request.params[0] }) };
       asked.push(one);
       await sleep(WAY_MS);
-      try { own.take(); } catch (error) { one.refused = true; throw error; }
-      const result = network(request);
+      try {
+        own.take();
+        const instead = own.meets?.(request.method, false);
+        if (instead) throw instead;
+      } catch (error) { one.refused = true; throw error; }
+      const answer = answered(options.network ?? network, request), lost = own.meets?.(request.method, true);
+      if (lost) throw lost;
       await sleep(WAY_MS);
-      return { jsonrpc: "2.0", id: request.id, result };
+      return answer;
     }) as RpcTransport;
     const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.example", polls, limit, transport, ...(typeof options.more === "function" ? options.more(polls) : options.more) });
     const opened = await world.reopen({ chain, polls, services, prices: pythPrice(chain), now: () => Date.now(), log: line => log.push(line), ...options.config });
@@ -221,7 +245,7 @@ export async function ownProviderWorld(waiting = 4, { jobs = JOBS, earn }: { job
     };
   }
   /** The jobs that somebody works on and can deliver meanwhile. */
-  return { world, open, network, sentAt, working };
+  return { world, open, network, sentAt, working, pace };
 }
 export type Opened = Awaited<ReturnType<Awaited<ReturnType<typeof ownProviderWorld>>["open"]>>;
 
