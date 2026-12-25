@@ -78,7 +78,7 @@ import { renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   getBase64EncodedWireTransaction, type Transaction,
-  getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type KeyPairSigner, type Signature } from "@solana/kit";
+  getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type Instruction, type KeyPairSigner, type Signature, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda,
   AgencError, failedTokenPayment, TokenPaymentShortfall, type SendOptions,
@@ -2737,13 +2737,14 @@ export class AgencWallet {
     return this.#oneAgentView(agentId);
   }
 
-  /** Send lamports between two of this wallet's own keys, or out of it. */
-  async #send(fromKey: string, to: Address, lamports: bigint, expectedFee: bigint, singleAttempt = false, assertAuthorized?:()=>void): Promise<string> {
+  /** Send what `build` puts together, paid by one of this wallet's own keys. */
+  async #send(fromKey: string, build: (signer: KeyPairSigner) => Promise<Instruction[]>, expectedFee: bigint, singleAttempt = false, assertAuthorized?:()=>void): Promise<string> {
     const signer = await this.#signer(fromKey);
+    const instructions = await build(signer);
     try {
       const result = await this.#chain
         .clientFor(signer, { expectedFee })
-        .send([transferInstruction(signer, to, lamports)], singleAttempt || assertAuthorized ? { maxRetries: 0,...(assertAuthorized && {assertAuthorized}) } : undefined);
+        .send(instructions, singleAttempt || assertAuthorized ? { maxRetries: 0,...(assertAuthorized && {assertAuthorized}) } : undefined);
       return result.signature;
     } catch (error) {
       if (error instanceof WalletError) throw error;
@@ -2785,7 +2786,8 @@ export class AgencWallet {
         if (operation.charge) this.#reserveCharge(agent, operation.charge, signature);
         // rt15-c: what left the main balance, its transfer fee included, as the setup card counts it.
         const fee = BigInt(operation.fee ?? this.#chain.transferFeeLamports);
-        this.#note(draft, { kind: "allowance", agentId, signature, text: operation.text, lamports: BigInt(operation.lamports) + fee });
+        if (operation.lamports !== "0") this.#note(draft, { kind: "allowance", agentId, signature, text: operation.text, lamports: BigInt(operation.lamports) + fee });
+        if (operation.usdc) this.#note(draft, { kind: "allowance", agentId, signature, text: operation.text, mint: USDC, lamports: BigInt(operation.usdc) });
         // Replaying an old receipt must not overwrite a newer balance observation.
         if (completed || draft.lastMainLamports === operation.priorObservation) {
           draft.lastMainLamports = (BigInt(operation.mainBalance) - BigInt(operation.lamports)).toString();
@@ -2810,13 +2812,22 @@ export class AgencWallet {
     });
   }
 
-  /** Move `lamports` from the main balance to an agent, keeping main alive. */
+  /**
+   * The most a transfer to an agent costs. One that brings USDC along can need the agent's signature as well: the agent pays
+   * the rent of its own USDC account.
+   */
+  #fundingFee(usdc: bigint): bigint {
+    return this.#chain.transferFeeLamports + (usdc > 0n ? BASE_FEE_LAMPORTS : 0n);
+  }
+
+  /** Move `lamports`, and `usdc` in the same transaction, from the main balance to an agent, keeping main alive. */
   async #mainToAgent(
     agent: AgentRecord,
     lamports: bigint,
     text: string,
-    funding?: { approved?: boolean; exact?: EarnFundingQuote; decision?: SellerDecision; admitted?:()=>void },
+    funding?: { approved?: boolean; exact?: EarnFundingQuote; decision?: SellerDecision; admitted?:()=>void; usdc?: bigint },
   ): Promise<void> {
+    const usdc = funding?.usdc ?? 0n;
     // Behind the owner's lock nothing leaves the main balance by itself.
     if (this.ownerGuard && !ownerIsHere())
       throw new WalletError("APPROVAL_REQUIRED", "This funding needs your approval. Review the full earning quote first.");
@@ -2832,10 +2843,10 @@ export class AgencWallet {
       }
       if (funding?.exact && (funding.exact.expiresAt <= this.#now() ||
         agentBalance !== BigInt(funding.exact.agentBalance.lamports) ||
-        this.#chain.transferFeeLamports !== BigInt(funding.exact.transferFee.lamports))) {
+        this.#fundingFee(usdc) !== BigInt(funding.exact.transferFee.lamports))) {
         throw new WalletError("PRICE_CHANGED", "Funding changed or the quote expired. Review a new quote.");
       }
-      if (lamports <= 0n) throw new WalletError("BAD_REQUEST", "That amount is not valid.");
+      if (lamports < 0n || (lamports === 0n && usdc === 0n)) throw new WalletError("BAD_REQUEST", "That amount is not valid.");
       if (agentBalance + lamports < floor) {
         const rate = await this.#displayRate();
         throw new WalletError(
@@ -2845,10 +2856,18 @@ export class AgencWallet {
       }
       const id = funding?.decision?.quoteId ?? (funding ? newId("refill") : operationId());
       const recipient = agent.address as Address;
-      const transfer = transferInstruction(createNoopSigner(this.mainAddress), recipient, lamports);
-      const instructions = transportSignal() ? [transfer] : [transfer, operationMemo(id)];
+      const newAccount = usdc > 0n && await this.#usdcForAgent(recipient, usdc, funding?.exact);
+      // One transaction: the SOL first, of which the agent pays the rent of its USDC account, then the USDC.
+      const build = async (main: TransactionSigner, own: TransactionSigner) => [
+        ...(lamports > 0n ? [transferInstruction(main, recipient, lamports)] : []),
+        ...(usdc > 0n ? await usdcTransferInstructions(main, recipient, usdc, newAccount, own) : []),
+      ];
+      const parts = await build(createNoopSigner(this.mainAddress), createNoopSigner(recipient));
+      const instructions = transportSignal() ? parts : [...parts, operationMemo(id)];
       const fee = mainBalance >= lamports + floor + BASE_FEE_LAMPORTS && this.#chain.quoteFee
-        ? await this.#chain.quoteFee(this.mainAddress, instructions) : this.#chain.transferFeeLamports;
+        ? await this.#chain.quoteFee(this.mainAddress, instructions) : this.#chain.transferFeeLamports + (newAccount ? BASE_FEE_LAMPORTS : 0n);
+      if (funding?.exact && fee > BigInt(funding.exact.transferFee.lamports))
+        throw new WalletError("PRICE_CHANGED", "The funding fee changed. Review a new quote.");
       const keep = floor + fee;
       if (mainBalance - lamports < keep) {
         const rate = await this.#displayRate();
@@ -2888,7 +2907,7 @@ export class AgencWallet {
         reservation = reserved;
       }
       const operation: ListingOperation = {
-        kind: "funding", lamports: lamports.toString(), fee: fee.toString(), mainBalance: mainBalance.toString(),
+        kind: "funding", lamports: lamports.toString(), ...(usdc > 0n && { usdc: usdc.toString() }), fee: fee.toString(), mainBalance: mainBalance.toString(),
         priorObservation: this.#store.state.lastMainLamports, text,
         ...(reservation && { charge: reservation }),
         ...(funding?.decision && { decision: funding.decision }),
@@ -2903,7 +2922,8 @@ export class AgencWallet {
       };
       let signature: string;
       if (transportSignal()) {
-        signature = await withListingOperation(operation, () => this.#send(MAIN_KEY, recipient, lamports, fee, !!funding?.decision, funding?.admitted)).catch(failed);
+        signature = await withListingOperation(operation, () =>
+          this.#send(MAIN_KEY, async main => build(main, newAccount ? await this.#signer(agent.keyId) : main), fee, !!funding?.decision, funding?.admitted)).catch(failed);
       } else {
         const signer = await this.#vault.signer(MAIN_KEY);
         const receipt = await sendOperation({ chain: this.#chain, store: this.#store, signer, id,
@@ -2920,7 +2940,7 @@ export class AgencWallet {
             if (operation.charge) entry.refills = entry.refills.filter(row => row.id !== operation.charge!.id);
             if (operation.decision) recordSellerDecision(entry, operation.decision, false, signed.signature, operation.lamports);
           },
-          instructions: [transferInstruction(signer, recipient, lamports)] }).catch(failed);
+          instructions: await build(signer, newAccount ? await this.#signer(agent.keyId) : signer) }).catch(failed);
         if (receipt.state !== "confirmed") throw new WalletError("NETWORK", `Funding ${id} is ${receipt.state}. Check signature ${receipt.receipt.signature}.`);
         signature = receipt.receipt.signature;
       }
@@ -2929,6 +2949,20 @@ export class AgencWallet {
       this.#emit({ type: "overview" });
       this.#emit({ type: "activity" });
     }));
+  }
+
+  /**
+   * Looked at under the main balance's lock, right before the transfer is put together: the main balance holds the USDC, and
+   * the agent what the question showed. True: the agent has no USDC account yet, and the transfer makes it.
+   */
+  async #usdcForAgent(recipient: Address, usdc: bigint, exact?: EarnFundingQuote): Promise<boolean> {
+    const snapshot = await this.#readBalancesNow("payment", this.mainAddress, recipient);
+    if (snapshot.usdc < usdc) throw new WalletError("NOT_ENOUGH_MONEY", "There is not enough USDC in your main balance.");
+    const account = await usdcTransferAccounts(this.#chain, recipient, snapshot);
+    if (exact && (readToken(snapshot.recipientAta, recipient) !== BigInt(exact.sellerFunding!.usdcAvailable!.lamports) ||
+        account.rent !== BigInt(exact.sellerFunding!.usdcAccountRent!.lamports)))
+      throw new WalletError("PRICE_CHANGED", "Funding changed or the quote expired. Review a new quote.");
+    return account.createRecipientAccount;
   }
 
   /** Exact owner transfer terms. Opening a quote only records an intention. */
@@ -11330,8 +11364,8 @@ export class AgencWallet {
   readonly #ownersIn = (look: Chain) => async (account: Address) => (await look.readRawAccount(account))?.owner ?? null;
   readonly #ownerOf = (account: Address) => this.#ownersIn(this.#chain)(account);
 
-  /** Live funding plan. No signer, upload or transaction is used. */
-  async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string): Promise<EarnFundingQuote> {
+  /** Live funding plan. No signer, upload or transaction is used. `bringsUsdc`: the question shows the USDC that its yes moves. */
+  async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string, bringsUsdc = false): Promise<EarnFundingQuote> {
     const rate = await this.#freshRate().catch(() => null);
     const registration = await this.#earn.registration(agent.id);
     if (registration !== null && isRetiredAgent(registration.account)) {
@@ -11458,6 +11492,11 @@ export class AgencWallet {
         checks += cost + FEE_HEADROOM_LAMPORTS;
       }
     }
+    // The claim deposits that the agent lacks come along from the main balance, all of them or nothing.
+    const usdcShort = bringsUsdc && usdcDeposits > usdcAvailable ? usdcDeposits - usdcAvailable : 0n;
+    const mainUsdc = usdcShort > 0n ? (await this.#readBalancesNow("payment", this.mainAddress, undefined, [this.mainAddress])).usdc : 0n;
+    const usdcFromMain = mainUsdc >= usdcShort ? usdcShort : 0n;
+    if (usdcFromMain > 0n) usdcAccountRent = provider!.rent;
     const networkReserve = await this.#floor();
     listings += usdcAccountRent;
     const recordMinimum = await this.#chain.getMinimumBalanceForRentExemption(getAgentStatsSize());
@@ -11469,8 +11508,9 @@ export class AgencWallet {
     const required = registrationCost + workingReserve + listings + checks + networkReserve;
     const balance = await this.#chain.getBalance(agent.address as Address);
     const fromMain = required > balance ? required - balance : 0n;
-    const fee = fromMain === 0n ? 0n : this.#chain.transferFeeLamports;
-    const waitsOut = fromMain > 0n && await this.#heldByRestore(agent.id).catch(() => true);
+    const moves = fromMain > 0n || usdcFromMain > 0n;
+    const fee = moves ? this.#fundingFee(usdcFromMain) : 0n;
+    const waitsOut = moves && await this.#heldByRestore(agent.id).catch(() => true);
     const room = this.#dailyRoom(agent, rate);
     const registrationRent = registration ? 0n : await this.#chain.getMinimumBalanceForRentExemption(566);
     const lockedStake = registration ? 0n : registrationCost - registrationRent - FEE_HEADROOM_LAMPORTS;
@@ -11486,6 +11526,8 @@ export class AgencWallet {
     return {
       sellerFunding: {
         ...(usdcDeposits && {usdcDeposits:money(usdcDeposits,null,USDC), usdcAvailable:money(usdcAvailable,null,USDC),usdcAccountRent:exact(usdcAccountRent)}),
+        ...(usdcFromMain > 0n && {usdcFromMain:money(usdcFromMain,null,USDC)}),
+        ...(usdcShort > mainUsdc && {usdcShortfall:money(usdcShort - mainUsdc,null,USDC)}),
         alreadyStaked: exact(registration?.account.stake ?? 0n), lockedStake: exact(lockedStake), claimDeposits: exact(claimDeposits), refundableClaimRent: exact(refundableClaimRent),
         registrationRent: exact(registrationRent), listingRent: exact(listingRent), moderationRent: exact(moderationRent),
         firstClaimRecordRent: exact(firstClaimRecordRent), setupFees: exact(setupFees), feeReserve: exact(feeReserve),
@@ -11516,6 +11558,7 @@ export class AgencWallet {
     input?: SellerOfferInput,
     offerId?: string,
     minPayCents?: number,
+    bringsUsdc = false,
   ): Promise<EarnFundingQuote> {
     const agent = this.#agentRecord(agentId);
     this.#refuseIfRetired(agent);
@@ -11590,7 +11633,7 @@ export class AgencWallet {
     const admission = price !== null && quotedTerms ? await this.#serviceAdmission(agentId, price, quotedTerms, quotedSpec,mint) : undefined;
     const chainExpires = await this.#chain.clusterTime() + 300;
     await this.#earn.knowRegistration(agentId, agent.address as Address, () => this.#registeredBefore(agentId));
-    const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id);
+    const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id, bringsUsdc);
     if (admission) quote.serviceAdmission = admission;
     quote.confirmAction = true;
     const total = BigInt(quote.totalFromMain.lamports);
@@ -11752,8 +11795,10 @@ export class AgencWallet {
         throw new WalletError("PRICE_CHANGED", "The service or earning settings changed. Review a new quote.");
       }
       const balance = await this.#chain.getBalance(agent.address as Address);
+      const rows = entry.quote.sellerFunding;
       if (confirm) {
-        const fresh = await this.#earningQuote(agent, entry.offers, entry.quote.capacity && entry.offers.at(-1)?.id);
+        const fresh = await this.#earningQuote(agent, entry.offers, entry.quote.capacity && entry.offers.at(-1)?.id,
+          rows?.usdcFromMain !== undefined || rows?.usdcShortfall !== undefined);
         if ("offer" in confirm.effect && confirm.effect.offer.mint) {
           const approved = entry.offers.at(-1);
           if (!approved?.depositUnits || approved.mint !== confirm.effect.offer.mint || approved.priceLamports !== confirm.effect.offer.priceLamports)
@@ -11783,13 +11828,20 @@ export class AgencWallet {
         }
       }
       const missing = entry.target > balance ? entry.target - balance : 0n;
-      const quoted = BigInt(entry.quote.fromMain.lamports);
+      const quoted = BigInt(entry.quote.fromMain.lamports), quotedUsdc = BigInt(rows?.usdcFromMain?.lamports ?? "0");
+      const fee = this.#fundingFee(quotedUsdc);
       if (confirm && (entry.quote.expiresAt <= this.#now() || missing !== quoted ||
-        (quoted > 0n && this.#chain.transferFeeLamports !== BigInt(entry.quote.transferFee.lamports)))) {
+        (quoted + quotedUsdc > 0n && fee !== BigInt(entry.quote.transferFee.lamports)))) {
         throw new WalletError("PRICE_CHANGED", "Funding changed or the quote expired. Review a new quote.");
       }
       const amount = missing < quoted ? missing : quoted;
-      if (amount > 0n && amount + this.#chain.transferFeeLamports > BigInt(entry.quote.totalFromMain.lamports)) {
+      // A yes to the transfer alone moves no more than what is still missing, in USDC as in SOL.
+      let usdc = quotedUsdc;
+      if (!confirm && usdc > 0n) {
+        const now = BigInt(rows!.usdcDeposits!.lamports) - (await this.#readBalancesNow("payment", agent.address as Address)).usdc;
+        usdc = now < usdc ? now > 0n ? now : 0n : usdc;
+      }
+      if (amount + usdc > 0n && amount + fee > BigInt(entry.quote.totalFromMain.lamports)) {
         throw new WalletError("PRICE_CHANGED", "The funding fee changed. Review a new quote.");
       }
       // One decision: A needs the signing network for the receipt, C the funded amount for the setup record.
@@ -11797,10 +11849,10 @@ export class AgencWallet {
       const admitted = () => { expiry(); confirm?.admitted?.(); };
       admitted();
       const decision = confirm && { network: this.#chain.network, quoteId, action: confirm.action, effect: confirm.effect, fundedLamports: amount.toString(), expiresAt: entry.quote.expiresAt };
-      if (amount > 0n) {
+      if (amount + usdc > 0n) {
         await this.#withListingTransport(agent.id, this.#listingAbort.signal, () =>
           this.#mainToAgent(agent, amount, `Approved funding for ${agent.name} to earn.`,
-            { approved: true, admitted, ...(decision && { exact: entry.quote, decision }) }));
+            { approved: true, admitted, usdc, ...(decision && { exact: entry.quote, decision }) }));
       } else if (decision) {
         confirm?.admitted?.();
         this.#store.update((draft) => recordSellerDecision(draft.agents[agent.id]!, decision, true));

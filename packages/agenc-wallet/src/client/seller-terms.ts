@@ -39,6 +39,10 @@ export interface SellerFundingRows {
   usdcDeposits?: Money;
   usdcAvailable?: Money;
   usdcAccountRent?: Money;
+  /** The claim deposits that the agent lacks. The yes moves them from the main balance, in one transaction with `fromMain`. */
+  usdcFromMain?: Money;
+  /** What the main balance lacks for them. Then nothing in USDC moves, and the agent takes no order in USDC before it has them. */
+  usdcShortfall?: Money;
   registrationRent: Money;
   listingRent: Money;
   moderationRent: Money;

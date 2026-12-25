@@ -435,7 +435,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     "activity.list": async (params) => ({ activity: await wallet.listActivity(params.limit) }),
     "earn.set": (params) =>
       wallet.setEarn(text(params.agentId, "agent"), params.enabled === true, params.minPayCents, params.fundingQuoteId, params.localOnly === true),
-    "earn.quote": (params) => wallet.quoteEarn(text(params.agentId, "agent"), params.offer, params.offerId, params.minPayCents),
+    "earn.quote": (params) => wallet.quoteEarn(text(params.agentId, "agent"), params.offer, params.offerId, params.minPayCents, params.usdc === true),
     "earn.approveFunding": (params) => wallet.approveEarnFunding(text(params.quoteId, "quote")),
     "earn.offer": (params) =>
       wallet.setOffer(

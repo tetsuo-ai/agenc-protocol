@@ -377,7 +377,8 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   };
   /** Quote before enabling earning, offering, changing words/price, or funding upkeep. */
   "earn.quote": {
-    params: { agentId: string; offerId?: string; minPayCents?: number; offer?: SellerOfferInput };
+    /** `usdc`: the caller shows `sellerFunding.usdcFromMain` and `usdcShortfall` in its question. Without it the yes moves SOL only. */
+    params: { agentId: string; offerId?: string; minPayCents?: number; offer?: SellerOfferInput; usdc?: boolean };
     result: import("./types.js").EarnFundingQuote;
   };
   /** Owner only. Explicitly approve the quoted transfer to this agent, once. */

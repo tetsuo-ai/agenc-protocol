@@ -18,7 +18,8 @@ export interface AllowanceCharge {
 }
 
 export type ListingOperation =
-  | { kind: "funding"; decision?: SellerDecision; lamports: string; fee?: string; text: string; charge?: AllowanceCharge; mainBalance: string; priorObservation: string | null }
+  /** `usdc`: moved in the same transaction. */
+  | { kind: "funding"; decision?: SellerDecision; lamports: string; usdc?: string; fee?: string; text: string; charge?: AllowanceCharge; mainBalance: string; priorObservation: string | null }
   | { kind: "create"; listing: string; offerId?: string; listingId?: string; name: string; lamports: string }
   | { kind: "state"; state: "Active" | "Paused" | "Retired"; listings: readonly string[]; lamports: string }
   | { kind: "update" | "approval"; listings: readonly string[]; lamports: string };
