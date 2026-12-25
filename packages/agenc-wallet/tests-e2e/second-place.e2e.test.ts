@@ -19,7 +19,7 @@ const TEXT = "The finished work.";
 const program = (runs: string) => [process.execPath, "-e", `require("node:fs").appendFileSync(${JSON.stringify(runs)}, Date.now() + "\\n"); process.stdout.write(${JSON.stringify(TEXT)})`, "{prompt}"];
 const refused = (status: number) => () => new Response("{}", { status });
 
-async function seller(chosen = false, registry = true) {
+async function seller(chosen = false, registry = true, pace = { pollIntervalMs: 100, retryDelayMs: 300 }) {
   const time = { now: () => Date.now() };
   const { places, services } = twoPlaces(() => time.now());
   const runs = path.join(mkdtempSync(path.join(tmpdir(), "second-place-")), "runs");
@@ -37,8 +37,9 @@ async function seller(chosen = false, registry = true) {
       } } }) as typeof client;
     } }),
     earn: { executor: { argv: program(runs), mode: "sandboxed", envAllowlist: [], timeoutMs: 30_000, ...(chosen && { jobRoom: true, isolatedJobRoom: true }) },
-      ...(chosen && { chosenRoomEnabled: () => true, checkExecutionReady: async () => {} }), pollIntervalMs: 100, maxIdlePollIntervalMs: 100, retryDelayMs: 300 },
+      ...(chosen && { chosenRoomEnabled: () => true, checkExecutionReady: async () => {} }), maxIdlePollIntervalMs: pace.pollIntervalMs, ...pace },
   });
+  const { task } = await world.sandbox.postOpenJob({ title: "Summary", instructions: "Write one line.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
   const { wallet } = world, { id } = await wallet.createAgent("Seller");
   if (chosen) {
     wallet.chooseWork(id, true);
@@ -47,7 +48,6 @@ async function seller(chosen = false, registry = true) {
   }
   await setEarnWithApproval(wallet, id, true, chosen ? undefined : 10);
   const folder = path.join(world.dataDir, "earn", id);
-  const { task } = await world.sandbox.postOpenJob({ title: "Summary", instructions: "Write one line.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
   const deadline = Number(getTaskDecoder().decode((await world.sandbox.chain.readAccount(task))!).deadline);
   /** The delivery as the chain holds it. */
   const landed = async () => {
@@ -94,6 +94,21 @@ it.each(["the registry", "the store"])("work waits while both are away and is ha
   expect(await read()).toMatchObject({ text: TEXT });
   expect([places.registry.size, places.store.size]).toEqual(back === "the registry" ? [1, 0] : [0, 1]);
 }, 60_000);
+
+it.each(["on", "off, and the wallet was opened again"])("waiting work is handed in when its turn comes and not at the next look, a minute later (agent %s)", async agent => {
+  const { wallet, id, places, folder, landed, sends } = await seller(false, true, { pollIntervalMs: 60_000, retryDelayMs: 3_000 });
+  places.route = paused;
+  places.ticket = refused(429);
+  await eventually(async () => loadState(folder).openClaim?.failures === 1, 30_000);
+  if (agent !== "on") {
+    await wallet.setEarn(id, false);
+    await wallet.close();
+    world!.wallet = await world!.reopen();
+  }
+  places.ticket = null;
+  expect((await eventually(landed, 30_000))!.submissionCount).toBe(1);
+  expect(sends.submissions).toBe(1);
+}, 90_000);
 
 /** A job that a person picked, with its result ready to be handed in. */
 async function picked(registry = true) {

@@ -121,6 +121,7 @@ export {
   runUp,
   shareEarnings,
   couldBeWaitingPay,
+  uploadDueIn,
   SUBMISSION_ACCOUNT_RENT_LAMPORTS,
   workerStatus,
   type WorkSimulation,

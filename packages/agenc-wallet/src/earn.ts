@@ -55,6 +55,7 @@ import {
   runExecutor,
   ExecutorError,
   runUpkeep,
+  uploadDueIn,
   BUYER_FILES_MISSING,
   ROOM_NOT_READY,
   MISSING_PULL_REQUEST,
@@ -2099,7 +2100,7 @@ export class EarnHost {
         }
         const state = loadState(ctx.stateDir);
         if (!unknown && state.openClaim === null && state.failedJobs.every((job) => job.claimReleased)) return;
-        await delay(ctx.config.pollIntervalMs, undefined, { signal }).catch(() => undefined);
+        await delay(Math.min(ctx.config.pollIntervalMs, uploadDueIn(ctx.stateDir)), undefined, { signal }).catch(() => undefined);
       }
       entry.dispatch = null;
       await queue;

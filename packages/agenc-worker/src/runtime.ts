@@ -405,7 +405,7 @@ export type WorkerContext = {
   allowanceGeneration?: (task:Task, metadata:Uint8Array|null, limit?:number)=>string;
   revisionRefusals?: Map<Address,string>;
   /** While a round of changes is worked on: the delivery its buyer holds (see `repeatDelivery`). */
-  heldDelivery?: SubmissionIntent & { task: Address } | undefined;
+  heldDelivery?: SubmissionIntent & { task: Address; /** When it is handed in again in place of the changes (unix seconds). */ again: number } | undefined;
   budgetRefusals?: Map<Address, {generation:string; unchanged:()=>Promise<boolean>}>;
   /** Jobs whose claim or delivery was not there at the last looks, and since when (see `jobIsOver`). */
   goneLooks?: Map<string, number>;
@@ -1437,6 +1437,9 @@ export function giveUpJob(
 /** In the last twelfth of the time for a buyer's changes, and never later than five minutes before its end, the delivery it holds is handed in again. */
 const REPEAT_DELIVERY_SHARE = 12;
 const REPEAT_DELIVERY_LEAST_SECS = 300;
+/** `askedAt`: when the buyer asked for changes. `end`: until when they can be delivered. All in unix seconds. */
+const repeatDeliveryAt = (askedAt: number, end: number): number =>
+  Number.isFinite(end) ? end - Math.max(REPEAT_DELIVERY_LEAST_SECS, (end - askedAt) / REPEAT_DELIVERY_SHARE) : end;
 
 /**
  * The changes a buyer asked for cannot be made: its note cannot be read or used, the work failed at every try, or the
@@ -1445,7 +1448,7 @@ const REPEAT_DELIVERY_LEAST_SECS = 300;
  * took by itself: one its owner chose stays the owner's. Returns true when the job goes on this way.
  */
 function repeatDelivery(ctx: WorkerContext, task: Address, reason: string): boolean {
-  const { task: heldTask, ...delivery } = ctx.heldDelivery ?? { task: null };
+  const { task: heldTask, again: _again, ...delivery } = ctx.heldDelivery ?? { task: null, again: 0 };
   const state = loadState(ctx.stateDir);
   const marker = state.openClaim;
   if (heldTask !== task || !("resultHashHex" in delivery) || marker === null || marker.task !== task || marker.chosen) return false;
@@ -2213,6 +2216,13 @@ function executionBytes(intent: ExecutionIntent): Uint8Array {
   return new Uint8Array(Buffer.from(intent.resultBytesBase64, "base64"));
 }
 
+/** How long until finished work gets the next try of its upload (ms). Infinity when none waits: the ordinary look takes one that is due. */
+export function uploadDueIn(stateDir: string): number {
+  const { openClaim } = loadState(stateDir);
+  const wait = openClaim?.phase === "uploading" && openClaim.retryAt !== undefined ? Date.parse(openClaim.retryAt) - Date.now() : 0;
+  return wait > 0 ? wait : Infinity;
+}
+
 /** Until when a job can be delivered (unix ms): its deadline or the end of its claim. Zero is no limit. */
 export function deliverableUntil(...ends: (bigint | number)[]): number {
   return 1000 * Math.min(...ends.map(Number).filter((end) => end > 0));
@@ -2226,6 +2236,8 @@ async function continueExecutedResult(
   execution: ExecutionIntent,
   deliverBy: number,
 ): Promise<ProcessOutcome> {
+  // Changes that are ready have only until the last delivery is handed in again in their place.
+  if (ctx.heldDelivery?.task === task) deliverBy = Math.min(deliverBy, ctx.heldDelivery.again * 1000);
   const resultBytes = executionBytes(execution);
   let resultUri: string;
   if (ctx.config.resultUploader !== null) {
@@ -3613,6 +3625,7 @@ export async function resumeOpenClaim(
       rewardAmount: decodedTask!.rewardAmount.toString(),
       // Nothing of it was sent in this round, so no earlier send has to be waited for.
       preparedAt: new Date(Date.now() - TRANSACTION_RECONCILIATION_GRACE_MS).toISOString(),
+      again: repeatDeliveryAt(Number(submission!.account.rejectedAt), deliverableUntil(decodedTask!.deadline, claim?.expiresAt ?? 0n) / 1000),
     };
   }
 
@@ -3817,7 +3830,7 @@ export async function resumeOpenClaim(
     // The time for the buyer's changes, from its request to the end of the job.
     const end = Math.min(...[deliverBy, claimEnds].filter((time) => time > 0));
     if (now !== null && revisionRound && marker.phase !== "submitting" && Number.isFinite(end) && now <= end &&
-        end - now <= Math.max(REPEAT_DELIVERY_LEAST_SECS, (end - Number(submission!.account.rejectedAt)) / REPEAT_DELIVERY_SHARE) &&
+        now >= repeatDeliveryAt(Number(submission!.account.rejectedAt), end) &&
         repeatDelivery(ctx, task, "the time for the buyer's changes is nearly over")) {
       return { status: "execution-failed", task, reason: "The last delivery is handed in again." };
     }
@@ -4887,10 +4900,19 @@ async function runUpLocked(
   // swallow their own errors (each logs internally), so the chain never
   // rejects.
   let chain: Promise<void> = Promise.resolve();
+  let over = false;
+  let uploadTurn: ReturnType<typeof setTimeout> | undefined;
+  /** Finished work whose upload waits is taken up when its turn comes, which can be long before the next look. */
+  const wakeForUpload = (): void => {
+    clearTimeout(uploadTurn);
+    const due = over ? Infinity : uploadDueIn(ctx.stateDir);
+    if (due < ctx.config.pollIntervalMs) uploadTurn = setTimeout(() => void enqueue(() => resumeOpenClaim(ctx, agent)), due);
+  };
   const enqueue = (step: () => Promise<unknown>): Promise<void> => {
     const run = async (): Promise<void> => {
       try {
         await step();
+        wakeForUpload();
       } catch (error) {
         ctx.log({
           event: "runtime.step-error",
@@ -4962,6 +4984,7 @@ async function runUpLocked(
   const stopped = new AbortController();
   const lifetime = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
   try {
+    wakeForUpload();
     ctx.onWorkerReady?.((operation) => new Promise((resolve, reject) => {
       if (lifetime.aborted) { reject(new Error("The worker stopped.")); return; }
       void enqueue(async () => {
@@ -5023,6 +5046,8 @@ async function runUpLocked(
   } finally {
     ctx.onWorkerReady?.(null);
     clearInterval(settleTimer);
+    over = true;
+    clearTimeout(uploadTurn);
     // The watch also ends by itself, when a read gets no answer in time. Only a stop cuts off a step that is under way.
     if (!signal?.aborted) await chain;
     stopped.abort();

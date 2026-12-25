@@ -2714,6 +2714,22 @@ describe("transaction-boundary recovery", () => {
       expect(events.filter((event) => event.event === "task.delivery-repeated")).toHaveLength(1);
     });
 
+    it("changes that are ready have until then to be uploaded", async () => {
+      const { stateDir, ctx, later, held } = await asked();
+      const resultBytes = new TextEncoder().encode("the changes"), state = loadState(stateDir);
+      state.openClaim = { ...state.openClaim!, phase: "executed", revisionSubmissionCount: 1, execution: { resultBytesBase64: Buffer.from(resultBytes).toString("base64"),
+        resultHashHex: sha256Hex(resultBytes), rewardAmount: REWARD.toString(), executedAt: "2026-07-18T00:01:00.000Z" } };
+      saveState(stateDir, state);
+      ctx.config.resultUploader = "https://store.example/upload";
+      const told: unknown[] = [];
+      ctx.uploadFetch = async (_input, _init, deliverBy) => { told.push(deliverBy); return new Response(null, { status: 503 }); };
+      // Of the day for the changes the last two hours belong to the delivery that the buyer has.
+      later(22 * 3_600 - 60 - 100);
+      await resumeOpenClaim(ctx, agent);
+      expect(told).toEqual([(ASKED_AT + 22 * 3_600) * 1_000]);
+      expect((Date.parse(held().openClaim!.retryAt!) - Date.now()) / 1_000).toBe(50);
+    });
+
     it("stays with its owner when the owner chose the job", async () => {
       const { ctx, later, held, submitTaskResult } = await asked({ chosen: true });
       delete ctx.reviewRoom;
@@ -3656,6 +3672,37 @@ describe("upkeep that cannot read the chain", () => {
       await expect(step).resolves.toBe("done");
       await running;
     } finally { vi.useRealTimers(); }
+  });
+
+  describe("finished work whose upload failed", () => {
+    const uploading = async (refusals: number) => {
+      const { ctx, stateDir, submitTaskResult } = await workerWithUpkeepDown();
+      // The next look is a minute away.
+      Object.assign(ctx.config, { pollIntervalMs: 60_000, retryDelayMs: 100, resultUploader: "https://store.example/upload" });
+      const tries = { n: 0 }, stop = new AbortController();
+      ctx.uploadFetch = async (_input, init) => ++tries.n <= refusals ? new Response(null, { status: 503 })
+        : Response.json({ uri: `agenc://result/sha256/${sha256Hex(init!.body as Uint8Array)}` });
+      return { ctx, stateDir, submitTaskResult, tries, stop, running: runUp(ctx, { signal: stop.signal }) };
+    };
+
+    it("is taken up when its turn comes, not at the next look", async () => {
+      const { submitTaskResult, tries, stop, running } = await uploading(2);
+      await vi.waitFor(() => expect(submitTaskResult).toHaveBeenCalledTimes(1), 8_000);
+      stop.abort();
+      await running;
+      expect(tries.n).toBe(3);
+    });
+
+    it("is left alone after the worker was stopped", async () => {
+      const { stateDir, submitTaskResult, tries, stop, running } = await uploading(Infinity);
+      await vi.waitFor(() => expect(tries.n).toBe(1), 8_000);
+      stop.abort();
+      await running;
+      await new Promise(resolve => setTimeout(resolve, 400));
+      expect(tries.n).toBe(1);
+      expect(submitTaskResult).not.toHaveBeenCalled();
+      expect(loadState(stateDir).openClaim).toMatchObject({ phase: "uploading", failures: 1 });
+    });
   });
 
   it("goes on after this computer's clock was set back by a day", async () => {
