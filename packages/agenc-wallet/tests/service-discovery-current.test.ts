@@ -38,11 +38,13 @@ function market() {
   /** What the chain says. */
   const chain = new Map<string, ListingNow | null>();
   let chainDown = false;
+  let rate = async (): Promise<number | null> => 100;
+  let listed = (): void => {};
   const asked: Address[][] = [];
   const discovery = new ServiceDiscovery({
-    rate: async () => 100,
+    rate: () => rate(),
     fillTerms: async (rows) => rows,
-    listServices: async () => list.map((entry) => ({ ...entry })),
+    listServices: async () => { listed(); return list.map((entry) => ({ ...entry })); },
     ownServices: async () => [],
     context: async (rows, rate): Promise<ServiceContext> => ({ known: { reading: false, record: null }, rate, feeBps: 500, byProvider: new Map() }),
     listings: async (addresses) => {
@@ -57,6 +59,9 @@ function market() {
     clock, chain, asked,
     setList: (rows: CatalogRow[]) => { list = rows; },
     chainDown: (down: boolean) => { chainDown = down; },
+    /** The price of SOL is known only once the site's list was asked for. */
+    rateAfterList: () => { const asks = new Promise<void>((resolve) => { listed = resolve; }); rate = async () => { await asks; return 100; }; },
+    rateFails: () => { rate = async () => { throw new Error("no price"); }; },
     find: async (params: Parameters<ServiceDiscovery["search"]>[0] = { limit: 50 }) => (await discovery.search(params)).page,
     names: async (params?: Parameters<ServiceDiscovery["search"]>[0]) => (await discovery.search(params ?? { limit: 50 })).page.services.map((s) => s.name).sort(),
   };
@@ -236,6 +241,17 @@ describe("a search checks the site's list against the chain", () => {
     const again = await m.find();
     expect(again.services.map((s) => s.name)).toEqual(["Service 10"]);
     expect(again.unchecked).toBeUndefined();
+  });
+
+  it("reads the list beside the price of SOL, and waits for the price first only where a price limit needs it", async () => {
+    const m = market();
+    m.setList([row(10)]);
+    m.chain.set(at(10), onChain(10));
+    m.rateAfterList();
+    expect(await m.names()).toEqual(["Service 10"]);
+    m.rateFails();
+    await expect(m.find()).rejects.toThrow("no price");
+    await expect(m.find({ limit: 50, maxPriceCents: 500 })).rejects.toThrow("no price");
   });
 
   it("checks a list filtered by state against the chain's state", async () => {

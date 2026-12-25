@@ -435,9 +435,12 @@ export class ServiceDiscovery {
     const query = (params.query ?? "").trim();
     const exact = isAddress(query);
     const words = exact ? [] : searchWords(query);
-    const rate = await this.source.rate();
+    // The price of SOL is read beside the list: only a price limit needs it first.
+    const reading = this.source.rate();
+    reading.catch(() => {});
     let maxLamports: bigint | null = null;
     if (params.maxPriceCents !== undefined) {
+      const rate = await reading;
       if (rate === null) {
         throw new WalletError(
           "NETWORK",
@@ -458,7 +461,7 @@ export class ServiceDiscovery {
       distinctOffers([...listed, ...(await this.source.ownServices(listed))], (row) => row), params.state ?? "active",
       (row) => (!exact || row.listing === query) && (provider === undefined || row.providerAgent === provider)
         && (maxLamports === null || row.priceLamports <= (row.mint ? priceCeiling(params.maxPriceCents!,1)/1000n : maxLamports)));
-    const context = await this.source.context(rows, rate);
+    const context = await this.source.context(rows, await reading);
     const trustFiltered = minRating !== undefined || minPaidJobs !== undefined;
     let pending = trustFiltered && (context.known.record?.pending ?? 0) > 0;
     let recordsUnavailable = false;
