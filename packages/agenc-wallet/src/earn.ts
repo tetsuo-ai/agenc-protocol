@@ -164,6 +164,8 @@ export interface JobAdmission {
   laterRoundCents?: readonly number[];
   loginThroughMs?: number;
   deadlineMs?: number;
+  /** For a service on offer, before any order: its login has to be there. How long it has to last is asked for each order. */
+  offering?: true;
 }
 
 /** Offline copy for one explicitly selected job. No network fallback or URL supplied by the caller.
@@ -457,6 +459,8 @@ interface Running {
   lastError: string | null;
   /** Set while the worker takes no new job after several failed in a row. */
   paused: string | null;
+  /** What the room's check for the last job said to people when it did not pass, and until when it says so. */
+  roomWait?: { said: string; until: number } | undefined;
   /** The last job it could not fund: what its wallet must hold to take it. Cleared once a job starts. */
   fundingShort?: { task: string; requiredLamports: bigint; at: number } | null;
 }
@@ -537,7 +541,14 @@ export class EarnHost {
       this.#options = limited ? { ...deps.options, oneJob: NO_JOB } : deps.options;
     }
     this.#dataDir = deps.dataDir;
-    this.#log = deps.log;
+    // A job that waits for its room is tried again every minute. Its line stands there once, until something else happens to the agent.
+    const waiting = new Map<string, string>();
+    this.#log = line => {
+      const [, agent, notReady] = /^earn (\S+): (job room not ready: )?/.exec(line) ?? [];
+      if (agent !== undefined && notReady !== undefined && waiting.get(agent) === line) return;
+      if (agent !== undefined) waiting.set(agent, line);
+      deps.log(line);
+    };
     this.#notify = deps.notify;
     this.#serves = deps.serves ?? (() => false);
     this.#ownAddresses = deps.ownAddresses ?? (() => []);
@@ -732,6 +743,12 @@ export class EarnHost {
   /** The job this agent could not fund, with what its wallet must hold to take it, or null. */
   fundingShort(agentId: string): { task: string; requiredLamports: bigint; at: number } | null {
     return this.#running.get(agentId)?.fundingShort ?? null;
+  }
+
+  /** Why this agent's next job waits, in the words of its room's check, while that check is the last one and its time is not over. */
+  roomWait(agentId: string): string | null {
+    const wait = this.#running.get(agentId)?.roomWait;
+    return wait !== undefined && Date.now() < wait.until ? wait.said : null;
   }
 
   /** Whether one of these agents could not fund this task the last time it tried it. */
@@ -1289,6 +1306,7 @@ export class EarnHost {
       requiredFiles:needs.requiredFiles ?? [],allowTextOnly:needs.allowTextOnly ?? true,fileTransport:!!this.#services.fileLinkPrefix,promptBytes:needs.promptBytes ?? 0, verifiedAgreement:true,
       ...(needs.extraRoomFeatures && {extraRoomFeatures:true}),
       ...(needs.modelCapCents !== undefined && admissionRounds(needs.modelCapCents,this.executorFor(agentId)?.reserveRevisionBudget === true)),
+      offering: true,
     };
     const local = opening && !Object.hasOwn(this.#options.agentExecutors ?? {}, agentId) &&
       !this.#options.checkExecutionReady && this.executorFor(agentId)?.readiness?.argv[2] === "self-test";
@@ -1562,6 +1580,13 @@ export class EarnHost {
       };
     };
     let goodProbe: string | undefined;
+    /** What a check for a job said about the room. Without a time of its own it holds until the next tries would have said it again. */
+    const waits = (error?: unknown): void => {
+      const { said, until } = error instanceof ExecutorError ? error.detail : {};
+      const before = this.roomWait(agent.agentId);
+      entry.roomWait = said === undefined ? undefined : { said, until: until ?? Date.now() + 3 * (this.#options.pollIntervalMs ?? DEFAULT_EARN_POLL_INTERVAL_MS) };
+      if (before !== this.roomWait(agent.agentId)) this.#notify(agent.agentId, { type: "state" });
+    };
     const checkReady = async (signal?: AbortSignal, requested?: JobAdmission, preview = false, policyOnly = false, passed?: PassedChecks, held = requested?.ledger !== undefined) => {
       const admission = requested && { ...requested, fileTransport: requested.fileTransport && !!fileLinkPrefix };
       const ledger = admission?.ledger;
@@ -1624,7 +1649,7 @@ export class EarnHost {
       if (this.#options.checkExecutionReady !== undefined) {
         hostCheck = await this.#options.checkExecutionReady({agentId:agent.agentId,...(signal && {signal}),...(admission && {admission})});
       } else if (executor.readiness !== undefined) {
-        const proof = JSON.stringify([generation(held),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest]);
+        const proof = JSON.stringify([generation(held),admission?.source,admission?.privateInputs,admission?.servicePin,admission?.serviceDigest,admission?.offering]);
         const tracked = !named && !!(this.#options.defaultExecutorGeneration || this.#options.liveRoomState);
         if (preview && tracked && proof === goodProbe) return check;
         const known = passed?.get(agent.agentId + proof);
@@ -1634,20 +1659,26 @@ export class EarnHost {
           check();
           return check;
         }
+        const timeoutMs = executor.readiness.timeoutMs ?? 30_000;
+        // A room asks for a login that lasts until the end it is told, else for one that lasts for the longest job. A service is
+        // on offer with any login that is there, so its check names its own end.
+        const until = admission?.deadlineMs ?? (admission?.offering && this.connectedAgent(agent.agentId) ? monotonicMs() + timeoutMs : undefined);
         const report = await runExecutor({
           argv: [...executor.readiness.argv.map(fill), ...admissionArgs(executor.readiness.argv,named ? undefined : this.#options.liveRoomState?.(),ledger), ...(admission && executor.readiness.argv[2] === "self-test" ?
-            [...(admission.deadlineMs === undefined ? [] : ["boot:" + admission.deadlineMs]),
+            [...(until === undefined ? [] : ["boot:" + until]),
               "admit",admission.source,admission.privateInputs ? "private" : admission.servicePin ? "service" : "public"] :
             executor.readiness.argv[2] === "peer-ready" && admission?.serviceDigest ? [admission.serviceDigest] : [])],
-          timeoutMs: executor.readiness.timeoutMs ?? 30_000,
+          timeoutMs,
           envAllowlist: executor.envAllowlist,
           maxStdoutBytes: 64 * 1024,
           ...(signal === undefined ? {} : { signal }),
         }).catch(error => {
           // A failed check supersedes any earlier successful preview.
           goodProbe = undefined;
+          if (admission && !admission.offering) waits(error);
           throw error;
         });
+        if (admission && !admission.offering) waits();
         if (admission && executor.readiness.argv[2] === "self-test") {
           const text = report.stdout.toString("utf8").trimStart();
           if (text.startsWith("{")) {

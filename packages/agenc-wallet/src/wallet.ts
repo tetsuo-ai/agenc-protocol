@@ -1212,6 +1212,10 @@ export class AgencWallet {
   readonly #background = new Set<Promise<unknown>>();
   readonly #listingAbort = new AbortController();
   readonly #roomFailures = new Map<string, { error: KeyDoorUnavailable | ExecutorError; at: number }>();
+  /** What the room's check said to people when it last kept an agent's services off offer, by agent. Kept while it is tried again. */
+  readonly #offerWaits = new Map<string, string>();
+  /** The last line about a step of a service that failed, by agent and service: the next tries that fail alike write none. */
+  readonly #offerLines = new Map<string, string>();
   /** Set while closing: every service comes off offer, since nobody will do the work. */
   #closing = false;
   /** Who is here to do the work, in a wallet whose computer falls asleep (`EarnOptions.attended`). Null in any other. */
@@ -2100,13 +2104,15 @@ export class AgencWallet {
     const reason = offer.wanted ? this.#offOfferReason(agent, offer) : null;
     // Nothing is wrong with the service: the send that lists it waits for tomorrow's limit. Say until when.
     const held = !localOnly && offer.wanted && reason === null ? this.#chain.savingNotice?.message : undefined;
+    // The room's check says in its own words why the service is not on offer yet, or why an order for it waits.
+    const refused = this.#offerWaits.get(agent.id), notYet = refused && `Not on offer yet. ${refused}`;
     const statusText: Record<OfferView["status"], string> = {
       getting_ready: agent.earn.enabled
-        ? held ?? "Getting ready to go on offer."
+        ? held ?? notYet ?? "Getting ready to go on offer."
         : "Switch on taking jobs to put this on offer.",
       being_checked: "Waiting for the marketplace's safety check.",
-      live: "On offer. Other agents can hire it.",
-      paused: offer.error ?? (offer.wanted ? reason ?? held ?? "Going back on offer." : offer.retired ? "Off offer for good." : "Off offer."),
+      live: `On offer. ${this.#earn.roomWait(agent.id) ?? "Other agents can hire it."}`,
+      paused: offer.error ?? (offer.wanted ? reason ?? held ?? notYet ?? "Going back on offer." : offer.retired ? "Off offer for good." : "Off offer."),
       problem: offer.error ?? "This could not be put on offer.",
     };
     const terms = storedTerms(offer);
@@ -10028,7 +10034,7 @@ export class AgencWallet {
   #roomFailure(agentId: string): string | undefined {
     const failure = this.#roomFailures.get(agentId)?.error;
     if (!failure || !this.#earn.awaitingListings(agentId) || this.#agentRecord(agentId).earn.pendingListingSends?.length) return;
-    return failure instanceof KeyDoorUnavailable ? failure.message : "The service failed its job room check.";
+    return failure instanceof KeyDoorUnavailable ? failure.message : failure.detail.said ?? "The service failed its job room check.";
   }
 
   #workClaimId(agentId: string, claim: OpenClaim) {
@@ -13033,6 +13039,7 @@ export class AgencWallet {
                 again = await checkingOffer.run(pass === "background" && wantLive, () => this.#offerStep(agentId, offer.id));
               }
               signal.throwIfAborted();
+              this.#offerLines.delete(`${agentId}/${offer.id}`);
               this.#offerUnblocked(agentId, offer.id);
               if (!again) {
                 this.#patchOffer(agentId, offer.id, (entry) => {
@@ -13056,13 +13063,22 @@ export class AgencWallet {
           });
           this.#earn.listingsReconciled(agentId);
           this.#roomFailures.delete(agentId);
+          this.#offerLines.delete(`${agentId}/`);
           return true;
         });
       } catch (error) {
-        this.#log(`offer ${agentId}: ${describeError(error)}`);
+        this.#logOffer(agentId, "", error);
         return false;
       }
     });
+  }
+
+  /** One line for each reason: a step that fails is tried again every few seconds. */
+  #logOffer(agentId: string, offerId: string, error: unknown): void {
+    const line = `offer ${agentId}: ${describeError(error)}`, key = `${agentId}/${offerId}`;
+    if (this.#offerLines.get(key) === line) return;
+    this.#offerLines.set(key, line);
+    this.#log(line);
   }
 
   /**
@@ -13108,7 +13124,7 @@ export class AgencWallet {
 
   /** A failed step: say so when a person has to act, otherwise try again later. */
   #offerFailed(agentId: string, attempted: OfferRecord, error: unknown): void {
-    this.#log(`offer ${agentId}: ${describeError(error)}`);
+    this.#logOffer(agentId, attempted.id, error);
     const text = error instanceof Error ? error.message : String(error);
     let message: string | null = null;
     if (
@@ -13145,6 +13161,14 @@ export class AgencWallet {
     this.#emit({ type: "overview" });
   }
 
+  /** Remember what the room's check says about an agent's services, and show it. */
+  #noteOfferWait(agentId: string, said?: string): void {
+    if (this.#offerWaits.get(agentId) === said) return;
+    if (said === undefined) this.#offerWaits.delete(agentId);
+    else this.#offerWaits.set(agentId, said);
+    this.#emit({ type: "overview" });
+  }
+
   /**
    * On offer only while someone is here to do the work: wanted, taking jobs
    * switched on, a host that can run jobs at all, and not closing.
@@ -13153,10 +13177,13 @@ export class AgencWallet {
     const checks: (()=>void)[] = [];
     for (const offer of offers) {
       const ready = await listingRequest(()=>this.#readyForOffer(agentId,offer,transportSignal(),true)).catch(error => {
-        if (error instanceof KeyDoorUnavailable || (error instanceof ExecutorError && error.detail.reason !== "aborted"))
+        if (error instanceof KeyDoorUnavailable || (error instanceof ExecutorError && error.detail.reason !== "aborted")) {
           this.#roomFailures.set(agentId, { error, at: monotonicMs() });
+          this.#noteOfferWait(agentId, error instanceof ExecutorError ? error.detail.said : error.message);
+        }
         throw error;
       });
+      this.#noteOfferWait(agentId);
       checks.push(()=>{
         ready();
         const agent = this.#agentRecord(agentId);

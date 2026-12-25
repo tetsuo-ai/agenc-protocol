@@ -87,6 +87,9 @@ export class ExecutorError extends Error {
         | "prompt-invalid"
         | "spawn"
         | "aborted";
+      /** A readiness probe's own sentence for people about why it did not pass, and until when it says so (ms since the epoch). */
+      said?: string;
+      until?: number;
     },
   ) {
     super(message);
@@ -327,24 +330,27 @@ function killExecutor(child: ReturnType<typeof spawn>): void {
 
 /**
  * Why a host's readiness probe did not pass, from the report it prints on
- * stdout (`{"ok":false,"checks":[...],"failure":"..."}`): its reason, or which
- * checks failed. Null when it printed none. One bounded line for the log.
+ * stdout (`{"ok":false,"checks":[...],"failure":"...","said":"...","until":0}`):
+ * its reason, or which checks failed (`why`, one bounded line for the log), and
+ * what it says to people, if it says anything to them.
  */
-function probeReason(stdout: Buffer): string | null {
-  type Report = { failure?: unknown; checks?: unknown } | null;
+function probeReport(stdout: Buffer): { why: string | null; said?: string; until?: number } {
+  type Report = { failure?: unknown; checks?: unknown; said?: unknown; until?: unknown } | null;
   let report: Report;
   try {
     report = JSON.parse(stdout.toString("utf8").trim().split("\n").at(-1) ?? "") as Report;
   } catch {
-    return null;
+    return { why: null };
   }
   const failed = (Array.isArray(report?.checks) ? report.checks as ({ id?: unknown; ok?: unknown } | null)[] : [])
     .filter((check) => check?.ok === false).map((check) => String(check!.id));
-  const said = typeof report?.failure === "string" ? report.failure
-    : failed.length > 0 ? `these checks were not as expected: ${failed.join(", ")}` : "";
-  // eslint-disable-next-line no-control-regex
-  const line = said.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").trim().slice(0, 300);
-  return line === "" ? null : line;
+  const oneLine = (text: unknown): string => typeof text !== "string" ? ""
+    // eslint-disable-next-line no-control-regex
+    : text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").trim().slice(0, 300);
+  const why = oneLine(typeof report?.failure === "string" ? report.failure
+    : failed.length > 0 ? `these checks were not as expected: ${failed.join(", ")}` : "");
+  const said = oneLine(report?.said), until = report?.until;
+  return { why: why === "" ? null : why, ...(said !== "" && { said, ...(typeof until === "number" && Number.isSafeInteger(until) && until > 0 && { until }) }) };
 }
 
 /**
@@ -569,11 +575,11 @@ export async function runExecutor(options: {
       if (exitCode !== 0) {
         // Only a probe's words are the host's own: a job program's output is
         // shaped by its task and stays out of the operator's log.
-        const why = prompt === undefined ? probeReason(Buffer.concat(chunks)) : null;
+        const { why, ...said } = prompt === undefined ? probeReport(Buffer.concat(chunks)) : { why: null };
         reject(
           new ExecutorError(
             `executor exited with code ${exitCode} — task execution failed, nothing submitted${why === null ? "" : ` (${why})`}`,
-            { exitCode, signal: null, reason: "exit" },
+            { exitCode, signal: null, reason: "exit", ...said },
           ),
         );
         return;
