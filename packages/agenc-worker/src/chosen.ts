@@ -674,7 +674,7 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
     signal.throwIfAborted();
     if (quote) quote();
     if (action === "submit" && !proposal && !isOwnResult(ctx.stateDir, task, held.resultHash ?? undefined, marker)) checkResultExecutor(ctx, held.claimAccount);
-    if (action === "submit" && (ctx.admissionGeneration?.(true) !== generation || ctx.chosenRoomCurrent?.() === false))
+    if (action === "submit" && (ctx.admissionGeneration?.(true) !== generation || ctx.chosenRoomCurrent?.(true) === false))
       throw new Error("This claim's room changed.");
   };
   let ix;

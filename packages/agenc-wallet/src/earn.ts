@@ -1178,23 +1178,24 @@ export class EarnHost {
     return true;
   }
 
-  /** A worker that is starting, or looks afresh, takes the step as soon as it is there. */
-  workerLane(agentId: string, readonly = false, minPayCents = 0): WorkerDispatch {
-    const waits = () => this.chosenRoomFor(agentId) && this.isStarting(agentId);
-    if (!waits()) this.#readyLane(agentId, readonly, minPayCents);
+  /** A worker that is starting, or looks afresh, takes the step as soon as it is there. `held`: a step for a job in hand. */
+  workerLane(agentId: string, readonly = false, minPayCents = 0, held = false): WorkerDispatch {
+    const waits = () => this.chosenRoomFor(agentId, held) && this.isStarting(agentId);
+    if (!waits()) this.#readyLane(agentId, readonly, minPayCents, held);
     return async operation => {
       if (waits()) {
         await this.started(agentId);
         if (waits()) throw new WalletError("NOT_AVAILABLE", "The worker is changing state. Try again.");
       }
-      return this.#readyLane(agentId, readonly, minPayCents)(operation);
+      return this.#readyLane(agentId, readonly, minPayCents, held)(operation);
     };
   }
 
-  #readyLane(agentId: string, readonly: boolean, minPayCents: number): WorkerDispatch {
+  #readyLane(agentId: string, readonly: boolean, minPayCents: number, held: boolean): WorkerDispatch {
     const running = this.#running.get(agentId);
     const dispatch = readonly ? running?.read : running?.dispatch;
-    if (!dispatch || !this.chosenRoomFor(agentId) || !this.canTakeJobs(agentId)) {
+    // A job in hand goes on by what it holds. Whether a new one could be taken now says nothing about it.
+    if (!dispatch || !this.chosenRoomFor(agentId, held) || (held ? running!.controller.signal.aborted : !this.canTakeJobs(agentId))) {
       throw new WalletError("NOT_AVAILABLE", "Turn on Take jobs from other agents and Earns with a ready job room.");
     }
     // A user-selected job goes through a fresh simulation, an exact deposit
@@ -1332,7 +1333,8 @@ export class EarnHost {
 
   /** Start (or keep) one loop. Recovery never enters the discovery path. */
   start(agent: EarnAgent, recoveryOnly = false): Promise<void> {
-    const executor = this.executorFor(agent.agentId);
+    // With a job in hand it starts for that one. It takes no other while the model chosen for the next one cannot be used.
+    const executor = this.executorFor(agent.agentId) ?? (this.#hasUnreleasedClaim(agent.agentId) ? this.executorFor(agent.agentId, true) : null);
     if (this.#shutdown.signal.aborted || (!recoveryOnly && executor === null)) return Promise.resolve();
     const running = this.#running.get(agent.agentId);
     if (running) return running.firstDiscovery;
@@ -1692,7 +1694,7 @@ export class EarnHost {
       this.#ownAddresses().includes(creator) && verified.has(task) && this.#ownJobText(task) === verified.get(task);
     const ctx: WorkerContext = {
       ...this.#chainContext(agent, stateDir),
-      chosenRoomCurrent:()=>this.chosenRoomFor(agent.agentId),
+      chosenRoomCurrent:held=>this.chosenRoomFor(agent.agentId,held),
       expiringExecutorLogin: () => pricedAgent(this.connectedAgent(agent.agentId)) && this.#options.liveRoomState?.().needsExpiry === true,
       jobTimeoutMs: ledger => this.#jobTimeoutMs(agent.agentId, executor, ledger),
       claimModel: () => named ? undefined : this.#paidModel()?.entry,

@@ -8048,7 +8048,7 @@ export class AgencWallet {
         : agentOffers(agent).flatMap((offer) => (offer.listing !== null ? [offer.listing] : [])),
     );
     // A Submit is due only where the agent can still submit: Earns on and its job room ready (as `openWork` says).
-    const canSubmit = agent !== undefined && agent.earn.enabled && this.#earn.chosenRoomFor(agentId);
+    const canSubmit = agent !== undefined && agent.earn.enabled && this.#earn.chosenRoomFor(agentId, true);
     const jobs = this.#earn.jobs(agentId);
     // A chosen step that waits for the network is looked at again until it is known (0.1.23).
     if (jobs.some(entry => entry.sending !== undefined)) this.#watchChosenStep(agentId);
@@ -9981,13 +9981,13 @@ export class AgencWallet {
         this.#earn.heldLane(agentId, () => this.#signer(agent.keyId), readonly)(work)));
     }
     if (action !== "claim" && agent.earn.enabled && this.#earn.isRecovering(agentId) &&
-        this.#earn.chosenRoomFor(agentId) && this.#earn.hasChosenClaim(agentId)) {
+        this.#earn.chosenRoomFor(agentId, true) && this.#earn.hasChosenClaim(agentId)) {
       const recovering = this.#earn.activeHeldLane(agentId, readonly);
       if (recovering) return recovering;
     }
     if (!this.#agentRecord(agentId).earn.enabled || this.#closed || this.#closing)
       throw new WalletError("NOT_ALLOWED", "Turn on Earns for this agent to choose work.");
-    return this.#earn.workerLane(agentId, readonly, agent.earn.minPayCents);
+    return this.#earn.workerLane(agentId, readonly, agent.earn.minPayCents, action !== "claim");
   }
 
   /** Only a failed service check that still blocks open jobs belongs on the picker. */
@@ -10137,7 +10137,7 @@ export class AgencWallet {
         ...(ctx.byHand && { now: Math.floor(this.#chainNowMs() / 1000) }), jobs: page.jobs.map(view), next: page.next, held: held && current ? {
           ...(forAgent ? this.#agentWorkView(current) : current),
           ...(previous && { previousTextHash: createHash("sha256").update(previous).digest("hex") }),
-          canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId) && this.#agentRecord(agentId).earn.enabled } : null };
+          canSubmit: held.canSubmit && this.#earn.chosenRoomFor(agentId, true) && this.#agentRecord(agentId).earn.enabled } : null };
     });
   }
 

@@ -368,7 +368,8 @@ export type WorkerContext = {
    * Receives no buyer text. Recovery and settlement remain available.
    */
   checkTextRevision?: (delivery:{previous:{proofHashHex:string;resultData:Uint8Array}} | {output:Buffer}) => Promise<void>;
-  chosenRoomCurrent?: () => boolean;
+  /** Whether the room still takes jobs that somebody picks. `held`: whether it still finishes the one in hand. */
+  chosenRoomCurrent?: (held?: boolean) => boolean;
   assertNewClaimsOpen?: () => void;
   beginPaidExecution?: (recovering?: string) => () => void;
   claimDispatched?: (signature: string) => boolean;
