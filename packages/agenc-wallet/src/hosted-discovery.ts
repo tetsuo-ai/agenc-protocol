@@ -66,6 +66,12 @@ interface ListedService {
   specUri: string | null;
 }
 
+/** The list's word on a seller's last report. A clock that runs ahead of this one counts as now. */
+function lastReport(value: unknown, now: number): Pick<CatalogRow, "lastReport"> {
+  if (value === null) return { lastReport: null };
+  return Number.isSafeInteger(value) && Number(value) > 0 ? { lastReport: Math.min(Number(value), now) } : {};
+}
+
 function describedRow(
   entry: ListedService,
   details: ListingDetails,
@@ -227,6 +233,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         ratingCount: Math.max(0, Math.trunc(ratingCount)),
         jobsDone: Math.max(0, Math.trunc(settled ?? 0)),
         deliverySecs: deadline !== null && deadline > 0 ? Math.trunc(deadline) : null,
+        ...lastReport(item.lastReport, now()),
       },
       // The list does not carry these today. They are kept as a fallback for
       // a list that does, and never override what the description itself says.

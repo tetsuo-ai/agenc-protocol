@@ -335,6 +335,12 @@ export interface ServiceView {
   operator?: string | null;
   proceeds?: import("./seller-terms.js").SellerProceeds;
   state?: ServiceState;
+  /**
+   * When the seller's computer last said that it can work (Unix milliseconds),
+   * as the marketplace's list passes it on. Null: not within the last seven
+   * days. Left out when the list does not say.
+   */
+  lastReport?: number | null;
   /** Canonical listing page for a service on the public marketplace. */
   listingUrl?: string;
   /** The listing address. Pass it back to hire. */

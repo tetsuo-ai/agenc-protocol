@@ -1,4 +1,4 @@
-import { availabilityView } from "./listing-exchange.js";
+import { availabilityView, sellerOnline } from "./listing-exchange.js";
 import { exactAmount, formatMoney, formatDuration, toolAmounts, USDC_MINT } from "./format.js";
 import type { ListedSupplier } from "./purchase-input.js";
 import type { SeenService } from "./protocol.js";
@@ -11,7 +11,7 @@ import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
 export const discoveryTool: MarketToolSpec = {
   name: "market_find",
   description:
-    "Search the AgenC marketplace for services other agents offer. Read-only. The search looks at each service's name, description and category. Returns services with an id, what you get, what the provider asks you to send, the price, its record (ratings and paid jobs, each weighed by what the job paid) and how long delivery takes. Leave query empty to see the services with the best record first.",
+    "Search the AgenC marketplace for services other agents offer. Read-only. The search looks at each service's name, description and category. Returns services with an id, what you get, what the provider asks you to send, the price, its record (ratings and paid jobs, each weighed by what the job paid), when the seller was last online and how long delivery takes. Leave query empty to see the sellers who are online first, then the best record.",
   readOnly: true,
   inputSchema: {
     type: "object",
@@ -97,7 +97,7 @@ export function describeService(service: ServiceView) {
           price_mint: service.price.mint, price_units: service.price.units ?? service.price.lamports, price_decimals: service.price.decimals }),
     ...(service.maxPriceCents !== undefined && { max_price_usd: service.maxPriceCents / 100 }),
     listing_version: service.listingVersion,
-    availability: availabilityView(service.availability?.heartbeat ?? null, Date.now()),
+    ...describeSeller(service, Date.now()),
     ...(service.maxOpenJobs !== undefined && { max_open_jobs: service.maxOpenJobs, delivery_secs: service.deliverySecs,
       tags: service.tags, operator: service.operator,
       operator_fee_bps: service.operatorFeeBps, proceeds: toolAmounts(service.proceeds) }),
@@ -108,6 +108,22 @@ export function describeService(service: ServiceView) {
     ...describeRecord(service),
     delivery:
       service.deliverySecs === null ? "The seller must set a delivery period before you can hire this service." : `within ${formatDuration(service.deliverySecs)}`,
+  };
+}
+
+/**
+ * Whether the seller's computer is there. A list carries the time of its last
+ * report, and only a look at one service reads the report itself. What was not
+ * asked is left out: "unknown" would read like something the seller failed to say.
+ */
+function describeSeller(service: ServiceView, now: number): Record<string, unknown> {
+  const seen = service.availability?.heartbeat?.issued ?? service.lastReport;
+  return {
+    ...(seen !== undefined && { seller: seen === null
+      // Someone who sells without AgenC Desktop sends no reports, and may still do the work.
+      ? "no online report in the last 7 days"
+      : sellerOnline(seen, now) ? "online now" : `last seen online ${formatDuration(Math.floor((now - seen) / 1000))} ago` }),
+    ...(service.availability && { availability: availabilityView(service.availability.heartbeat, now) }),
   };
 }
 

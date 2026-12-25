@@ -100,6 +100,13 @@ export function availabilityView(heartbeat: ListingHeartbeat | null, now: number
     inquiries: current?.inquiries ?? false };
 }
 
+/** So long after its last report a seller counts as online. Reports come every minute, and the marketplace's list can be two minutes old. */
+const SELLER_SEEN_MS = 5 * 60_000;
+/** Whether the computer that does a seller's work was there a moment ago. */
+export function sellerOnline(lastReport: number | null | undefined, now: number): boolean {
+  return typeof lastReport === "number" && now - lastReport < SELLER_SEEN_MS;
+}
+
 export type ListingThread = { question: SignedListing<ListingQuestion>; reply?: SignedListing<ListingReply> };
 export interface ListingExchangeView {
   identity: ListingIdentity;

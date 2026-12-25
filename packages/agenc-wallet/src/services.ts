@@ -43,6 +43,8 @@ export interface CatalogRow {
   operator?: string | null;
   listing: Address;
   state?: ServiceState;
+  /** When the seller's computer last said that it can work (Unix milliseconds). Null: not within seven days. Left out: the list does not say. */
+  lastReport?: number | null;
   /** The provider profile is waiting for sibling listings on a cold ID lookup. */
   recordPending?: boolean;
   providerAgent: Address;

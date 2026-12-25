@@ -62,6 +62,38 @@ function market() {
   };
 }
 
+describe("sellers who are online", () => {
+  const all = [10, 11, 12, 13];
+  const order = async (m: ReturnType<typeof market>, params: Parameters<ServiceDiscovery["search"]>[0] = { limit: 50 }) =>
+    (await m.find(params)).services.map((s) => s.name);
+  function offers() {
+    const m = market();
+    for (const seed of all) m.chain.set(at(seed), onChain(seed, { priceLamports: BigInt(seed) * 1_000_000n }));
+    m.setList([row(10, { lastReport: NOW - 18 * 60 * MINUTE }), row(11, { lastReport: null }), row(12), row(13, { lastReport: NOW - 2 * MINUTE })]);
+    return m;
+  }
+
+  it("come first, and nobody goes down for an old report, for none, or because the list does not say", async () => {
+    const m = offers();
+    expect(await order(m)).toEqual(["Service 13", "Service 10", "Service 11", "Service 12"]);
+    m.clock.now += 4 * MINUTE;
+    expect(await order(m)).toEqual(["Service 10", "Service 11", "Service 12", "Service 13"]);
+  });
+
+  it("leaves the order that the person chose as it is", async () => {
+    const m = offers();
+    expect(await order(m, { limit: 50, sort: "price_low" })).toEqual(["Service 10", "Service 11", "Service 12", "Service 13"]);
+    expect(await order(m, { limit: 50, sort: "price_high" })).toEqual(["Service 13", "Service 12", "Service 11", "Service 10"]);
+  });
+
+  it("passes the time of the last report on, also with the chain's terms", async () => {
+    const services = (await offers().find()).services;
+    expect(Object.fromEntries(services.map((s) => [s.name, s.lastReport])))
+      .toEqual({ "Service 10": NOW - 18 * 60 * MINUTE, "Service 11": null, "Service 12": undefined, "Service 13": NOW - 2 * MINUTE });
+    expect("lastReport" in services.find((s) => s.name === "Service 12")!).toBe(false);
+  });
+});
+
 describe("a search checks the site's list against the chain", () => {
   it("leaves out a service taken off offer while the site's list still shows it", async () => {
     const m = market();

@@ -205,6 +205,21 @@ describe("the catalog", () => {
     expect(hosts.asked).toEqual([LIVE_ITEM.specUri]);
   });
 
+  it("takes over when a seller last reported, and nothing that is not a time", async () => {
+    const now = 1_800_000_000_000;
+    const words: [unknown, object][] = [
+      [now - 90_000, { lastReport: now - 90_000 }], [null, { lastReport: null }], [undefined, {}],
+      // A clock ahead of this one counts as now.
+      [now + 40_000, { lastReport: now }],
+      ["soon", {}], [-5, {}], [1.5, {}], [{}, {}],
+    ];
+    for (const [lastReport, expected] of words) {
+      const { fetch } = fakeFetch({ "GET https://agenc.ag/api/listings": () => json({ total: 1, items: [{ ...LIVE_ITEM, lastReport }] }) });
+      const [row] = await createHostedServices({ fetchImpl: fetch, publicFetcher: fakeHosts({}).fetcher, now: () => now }).listServices();
+      expect("lastReport" in row! ? { lastReport: row.lastReport } : {}).toEqual(expected);
+    }
+  });
+
   it("loads the whole catalog once, even when two searches cross the former 300-row cutoff", async () => {
     const items = Array.from({ length: 315 }, (_, index) => {
       const bytes = new Uint8Array(32);

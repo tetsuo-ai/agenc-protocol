@@ -1,7 +1,9 @@
 // What a listing's seller and buyers read of each other's signed messages: each one counts by itself.
 import { generateKeyPairSigner, type KeyPairSigner } from "@solana/kit";
-import { expect, it } from "vitest";
-import { listingMessageText, verifiedExchange, type ListingExchangeView, type ListingMessage } from "../src/client/listing-exchange.js";
+import { expect, it, vi } from "vitest";
+import { describeService } from "../src/client/discovery-tool.js";
+import { listingMessageText, sellerOnline, verifiedExchange, type ListingExchangeView, type ListingMessage } from "../src/client/listing-exchange.js";
+import type { ServiceView } from "../src/client/types.js";
 
 const NOW = 1_800_000_000_000;
 const [listing, seller, buyer, other] = await Promise.all([1, 2, 3, 4].map(() => generateKeyPairSigner())) as [KeyPairSigner, KeyPairSigner, KeyPairSigner, KeyPairSigner];
@@ -42,4 +44,31 @@ it("takes a seller's sign of life only when it verifies, and the questions eithe
   expect(await verifiedExchange(view([{ question }], own), identity, NOW)).toMatchObject({ heartbeat: own, threads: [{ question }] });
   expect(await verifiedExchange(view([{ question }], foreign), identity, NOW)).toMatchObject({ heartbeat: null, threads: [{ question }] });
   await expect(verifiedExchange(view(Array(33).fill({ question })), identity, NOW)).rejects.toThrow("The inquiry list is invalid.");
+});
+
+it("counts a seller as online for five minutes after the last report", () => {
+  expect([NOW, NOW - 299_000, NOW - 300_000, NOW - 86_400_000, null, undefined].map(seen => sellerOnline(seen, NOW)))
+    .toEqual([true, true, false, false, false, false]);
+});
+
+it("tells an agent when a seller was last seen, and says nothing of what was not asked", () => {
+  vi.useFakeTimers({ now: NOW });
+  try {
+    const money = { lamports: "100", usd: 1 };
+    const service = (more: object) => describeService({ listing: listing.address, name: "Report", price: money, paid: money, tags: [], inputs: [],
+      outputs: [], terms: [], buyers: 0, jobsDone: 0, rating: null, ratingCount: 0, offeredBy: null, ...more } as unknown as ServiceView) as Record<string, unknown>;
+    expect(service({ lastReport: NOW - 40_000 })).toMatchObject({ seller: "online now" });
+    expect(service({ lastReport: NOW - 18 * 3_600_000 })).toMatchObject({ seller: "last seen online 18 hours ago" });
+    expect(service({ lastReport: null })).toMatchObject({ seller: "no online report in the last 7 days" });
+    const silent = service({});
+    expect("seller" in silent || "availability" in silent).toBe(false);
+    // A look at one service reads the seller's signed report itself: that one counts.
+    const heartbeat = { ...base, kind: "availability" as const, roomChecked: NOW - 6_000, startSeconds: 60, inquiries: true, expires: NOW + 30_000 };
+    expect(service({ lastReport: NOW - 18 * 3_600_000, availability: { identity, heartbeat } }))
+      .toMatchObject({ seller: "online now", availability: { status: "available", inquiries: true } });
+    expect(service({ lastReport: null, availability: { identity, heartbeat: null } }))
+      .toMatchObject({ seller: "no online report in the last 7 days", availability: { status: "unknown" } });
+  } finally {
+    vi.useRealTimers();
+  }
 });

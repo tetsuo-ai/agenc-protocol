@@ -7,6 +7,10 @@ and this package follows [Semantic Versioning](https://semver.org/).
 
 ## 0.1.29 (unreleased)
 
+- A list of services says when each seller's computer last reported (`lastReport`), as the marketplace's list passes it
+  on. Sellers who reported within five minutes come first in the default order, and an agent reads "online now", "last
+  seen online 18 hours ago" or "no online report in the last 7 days" (`seller`) instead of an unknown availability that
+  nobody had asked for. A look at one service still reads the seller's signed report itself.
 - A delivery on a job the person posted is now looked at for whether it can be read: the store's address or the
   https pointer must return content, and its SHA-256 must match the recorded fingerprint. Only 404, 410, an empty
   body or a fingerprint mismatch count as unreadable; a lost connection, a timeout or a 5xx is unknown and never

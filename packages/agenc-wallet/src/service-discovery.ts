@@ -4,6 +4,7 @@ import type { ListingTerms } from "./market.js";
 import { isAddress, type Address } from "@solana/kit";
 import type { DiscoveryQuery, DiscoveryPage, ServiceSort, ServiceState } from "./client/discovery.js";
 import { SERVICE_STATES, SERVICE_SORTS } from "./client/discovery.js";
+import { sellerOnline } from "./client/listing-exchange.js";
 import type { ProviderView, ServiceView } from "./client/types.js";
 import { WalletError } from "./errors.js";
 import type { ListingNow } from "./listing-now.js";
@@ -114,6 +115,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
   return {
     listing: row.listing,
     ...(row.state ? { state: row.state } : {}),
+    ...(row.lastReport !== undefined && { lastReport: row.lastReport }),
     ...(publicNetwork ? { listingUrl: `https://agenc.ag/listings/${row.listing}` } : {}),
     name: row.name,
     summary: row.details === "ready" ? row.summary : null,
@@ -513,6 +515,7 @@ export class ServiceDiscovery {
     // Then by what buyers really paid and said, weighed by money: many good
     // paid jobs rank above one excellent cheap one (trust.ts).
     const recordOf = (row: CatalogRow): TrustRecord => knownRecord(context.known, row) ?? EMPTY_RECORD;
+    const now = this.source.now();
     scored.sort(
       (a, b) =>
         // A service without a delivery period cannot be hired: last, whatever order the person chose.
@@ -521,6 +524,8 @@ export class ServiceDiscovery {
         b.inName - a.inName ||
         // A service nobody can read about goes below the ones that say what they do.
         Number(a.row.details === "unavailable") - Number(b.row.details === "unavailable") ||
+        // A seller whose computer is there takes the job now. Of the others nobody knows when.
+        Number(sellerOnline(b.row.lastReport, now)) - Number(sellerOnline(a.row.lastReport, now)) ||
         compareRecords(recordOf(a.row), recordOf(b.row)) ||
         (a.row.mint !== b.row.mint ? (a.row.mint ? 1 : -1) : 0) ||
         (a.row.priceLamports < b.row.priceLamports ? -1 : a.row.priceLamports > b.row.priceLamports ? 1 : 0) ||
