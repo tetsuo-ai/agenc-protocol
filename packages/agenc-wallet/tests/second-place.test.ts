@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withFiles } from "../src/client/delivery-files.js";
 import { publishingOutbox } from "../src/outbox.js";
 import { publishReviewBytes, STORE_CONFIRMED_HEADER } from "../src/services.js";
+import { version } from "../package.json";
 import { cut, hanging, paused, quickSigner, REGISTRY, ROUTE, sha, STORE, twoPlaces } from "../tests-e2e/two-places.js";
 
 const AGENT = "8yZFpHVBmgTTL1pZEnp3w1QhV39DM3fBqBEmMpJRaY8r" as Address;
@@ -99,6 +100,17 @@ describe("a delivery while the store's route is away", () => {
     expect([[...places.registry.keys()], [...places.store.keys()]]).toEqual([[hash], [sha(second)]]);
     expect(await buyer.fetchFile(hash)).toEqual(body);
     expect(await buyer.fetchFile(sha(second))).toEqual(second);
+  });
+
+  it("tells the registry which program writes there, and nothing about whose it is", async () => {
+    const said = await Promise.all([setup(), setup()].map(async ({ places, upload }) => {
+      places.route = paused;
+      expect((await upload()).status).toBe(200);
+      return places.clients;
+    }));
+    const system = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+    const same = `agenc-wallet-delivery package-or-source ${version} stable ${system} ${process.arch === "arm64" ? "arm64" : "x64"}`;
+    expect(said).toEqual([[same, same], [same, same]]);
   });
 
   it("the same bytes again need no second ticket", async () => {

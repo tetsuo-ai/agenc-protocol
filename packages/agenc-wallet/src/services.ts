@@ -23,6 +23,7 @@ import { retryDelay } from "./rpc-limit.js";
 import { isJobSpecText } from "./job-spec-text.js";
 import { approvedPrivateInputs } from "./private-inputs.js";
 import type { ServiceState } from "./client/discovery.js";
+import { version } from "../package.json";
 export { tidyText } from "./hosted-http.js";
 
 /**
@@ -570,6 +571,16 @@ export function registryTicketMessage(file: { authority: string; agentPda?: stri
     `artifactSha256=${file.artifactSha256}`, `sizeBytes=${file.sizeBytes}`, `issuedAt=${file.issuedAt}`].join("\n");
 }
 
+/** The marketplace asks every program that writes there which one it is. This says the program and never whose it is: the same for every wallet. */
+const REGISTRY_CLIENT = {
+  "x-agenc-install-id": "agenc-wallet-delivery",
+  "x-agenc-distribution": "package-or-source",
+  "x-agenc-version": version,
+  "x-agenc-channel": "stable",
+  "x-agenc-platform": process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux",
+  "x-agenc-arch": process.arch === "arm64" ? "arm64" : "x64",
+};
+
 /** What the store's route gets to answer an upload. */
 const STORE_UPLOAD_MS = 60_000;
 /** A route that took longer than this to fail is asked last for a minute, so that a delivery with files waits for it once. */
@@ -670,11 +681,11 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     if (await there()) return true;
     const file = { authority, ...(agentPda && { agentPda }), artifactSha256: hash, sizeBytes: String(raw.length), issuedAt: new Date(now()).toISOString() };
     const asked = await requestJson(fetchImpl, new URL("/api/artifact-upload-tickets", artifactRegistryUrl).href,
-      { method: "POST", body: { ...file, signature: await sign(registryTicketMessage(file)) } }, { timeoutMs: 15_000, maxBytes: 64 * 1024 });
+      { method: "POST", headers: REGISTRY_CLIENT, body: { ...file, signature: await sign(registryTicketMessage(file)) } }, { timeoutMs: 15_000, maxBytes: 64 * 1024 });
     const ticket = record(asked.body)?.ticket;
     if (asked.status !== 201 || typeof ticket !== "string") return false;
     const sent = await requestJson(fetchImpl, `${artifactRegistryUrl}/${hash}`, { method: "PUT", bytes: raw,
-      headers: { "content-type": "application/octet-stream", "x-agenc-artifact-upload-ticket": ticket } }, { timeoutMs: STORE_UPLOAD_MS, maxBytes: 64 * 1024 });
+      headers: { ...REGISTRY_CLIENT, "content-type": "application/octet-stream", "x-agenc-artifact-upload-ticket": ticket } }, { timeoutMs: STORE_UPLOAD_MS, maxBytes: 64 * 1024 });
     return sent.status === 201 && await there();
   }
   // Role comes from the source of the address, even when the worker names a path on a store's host.

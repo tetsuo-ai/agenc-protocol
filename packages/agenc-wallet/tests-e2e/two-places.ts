@@ -35,6 +35,12 @@ function signedBy(wallet: string, message: string, signature: string): boolean {
   return verify(null, Buffer.from(message), key, Buffer.from(signature, "base64"));
 }
 
+/** The registry lets a program write only when it says which one it is, in these forms. */
+const CLIENT: Record<string, RegExp> = {
+  "x-agenc-install-id": /^[a-z0-9][a-z0-9_-]{7,79}$/, "x-agenc-distribution": /^(signed-binary|package-or-source)$/, "x-agenc-version": /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/,
+  "x-agenc-channel": /^(stable|next)$/, "x-agenc-platform": /^(macos|windows|linux)$/, "x-agenc-arch": /^(arm64|x64)$/,
+};
+
 export function twoPlaces(now = () => Date.now()) {
   const places = {
     /** Every request, in order: "POST site", "GET registry" and so on. */
@@ -52,9 +58,14 @@ export function twoPlaces(now = () => Date.now()) {
     tickets: new Map<string, { hash: string; size: string }>(),
     /** The registrations that tickets were asked for with. */
     agents: [] as unknown[],
+    /** What the program said about itself, once for every write to the registry. */
+    clients: [] as string[],
   };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input), method = init?.method ?? "GET", headers = new Headers(init?.headers);
+    const unnamed = Object.entries(CLIENT).some(([name, form]) => !form.test(headers.get(name) ?? ""));
+    if (url.startsWith("https://registry.test/") && method !== "GET")
+      places.clients.push(Object.keys(CLIENT).map(name => headers.get(name)).join(" "));
     if (url === ROUTE && method === "POST") {
       places.asked.push("POST site");
       if (places.route) return places.route(init?.signal);
@@ -66,6 +77,7 @@ export function twoPlaces(now = () => Date.now()) {
     if (url === "https://registry.test/api/artifact-upload-tickets" && method === "POST") {
       places.asked.push("POST ticket");
       if (places.ticket) return places.ticket();
+      if (unnamed) return json({ error: { code: "HOSTED_ENTITLEMENT_METADATA_REQUIRED" } }, 403);
       const body = JSON.parse(String(init!.body)) as Record<string, string>;
       const message = `AgenC artifact upload ticket v1\nauthority=${body.authority}\nagentPda=${body.agentPda ?? ""}\nartifactSha256=${body.artifactSha256}\nsizeBytes=${body.sizeBytes ?? ""}\nissuedAt=${body.issuedAt}`;
       if (Math.abs(now() - Date.parse(body.issuedAt!)) > 300_000) return json({ error: { code: "ARTIFACT_UPLOAD_TICKET_STALE" } }, 400);
@@ -78,6 +90,7 @@ export function twoPlaces(now = () => Date.now()) {
     if (url.startsWith(`${REGISTRY}/`) && method === "PUT") {
       places.asked.push("PUT registry");
       if (places.put) return places.put();
+      if (unnamed) return json({ error: { code: "HOSTED_ENTITLEMENT_METADATA_REQUIRED" } }, 403);
       const bytes = init!.body as Uint8Array, hash = url.slice(REGISTRY.length + 1), ticket = places.tickets.get(headers.get("x-agenc-artifact-upload-ticket") ?? "");
       if (ticket?.hash !== hash) return json({ error: { code: "ARTIFACT_REGISTRY_UNAUTHORIZED" } }, 401);
       if (ticket.size !== String(bytes.length) || sha(bytes) !== hash) return json({ error: { code: "ARTIFACT_HASH_MISMATCH" } }, 400);
