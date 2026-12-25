@@ -1,7 +1,7 @@
 // A decision about a delivery does not wait for its note. A turn-down is sent with the fingerprint of its note, and the note
 // follows by itself until the store has it. A change request sends its note first, to the registry while the store's route is
 // away, and with both away it goes out all the same. The program is the compiled one, the two places are stand-ins.
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { getSignatureFromTransaction } from "@solana/kit";
@@ -31,22 +31,26 @@ const MIN = 60_000;
 async function delivered(options: { reviewWindowSecs?: number; main?: boolean; registry?: boolean; unreadable?: boolean; file?: string; config?: Partial<WalletConfig> } = {}) {
   const { places, services } = twoPlaces();
   const hosted = services(options.registry === false ? { artifactRegistryUrl: null } : {});
-  const net = { sends: [] as { signature: string; at: number }[], lose: false, down: false, onSent: () => {} };
-  /** Every look for the delivery takes this long and finds no answer, once it is set. */
-  const looks = { silentMs: 0 };
+  const net = { sends: [] as { signature: string; at: number }[], lose: false as boolean | "before", down: false, onSent: () => {} };
+  /** Every look for the delivery takes this long and finds no answer, once it is set. `probeMs`: how long the one before a turn-down takes. */
+  const looks = { silentMs: 0, probeMs: 0 };
   const log: string[] = [];
   world = await startWorld({
     config: { log: line => log.push(line), ...options.config },
     services: (base): MarketServices => ({ ...base, resultUploader: hosted.resultUploader, postChangeRequest: hosted.postChangeRequest!,
       fetchFile: hosted.fetchFile, probeFile: hosted.probeFile!, fileLinkPrefix: hosted.fileLinkPrefix,
       fetchResult: input => looks.silentMs ? new Promise(resolve => setTimeout(() => { input.onMiss?.("unreachable"); resolve(null); }, looks.silentMs)) : base.fetchResult(input),
-      ...(options.unreadable && { probeDelivery: async () => ({ state: "unreadable" as const, reason: "nothing was published for this delivery" }),
+      ...(options.unreadable && { probeDelivery: async () => {
+        await new Promise(resolve => setTimeout(resolve, looks.probeMs));
+        return { state: "unreadable" as const, reason: "nothing was published for this delivery" };
+      },
         fetchResult: async ({ onMiss }) => { onMiss?.("unpublished"); return null; } }) }),
     transport: base => ({ ...base, async getLatestBlockhash() {
       if (net.down) throw new WalletError("NETWORK", "The network could not be reached. Try again in a moment.");
       return base.getLatestBlockhash();
     }, async sendAndConfirm(tx, guard) {
       net.sends.push({ signature: getSignatureFromTransaction(tx), at: Date.now() });
+      if (net.lose === "before") throw new Error("fetch failed");
       const result = await base.sendAndConfirm(tx, guard);
       net.onSent();
       if (net.lose) throw new Error("fetch failed");
@@ -195,7 +199,7 @@ it("a turn-down whose answer was lost is looked up before anything else, sent on
   const { places, net, decide, wallet, seen, state, id, words, committed, pass } = await delivered();
   net.lose = true;
   const said = await decide("reject").then(() => "", error => error.message as string);
-  expect(said).toBe("The turn-down was handed to the network. Market looks up by itself whether it arrived. Its transaction is in the job record.");
+  expect(said).toBe("The turn-down was handed to the network. Market looks up by itself whether it arrived, and tells you if it did not. Its transaction is in the job record.");
   // Nothing is public of a turn-down that may not count.
   expect(places.asked).toEqual([]);
   expect(state().reviewIntents![id]).toMatchObject({ confirmed: false, receipt: { signature: net.sends[0]!.signature } });
@@ -494,5 +498,90 @@ it("a restored wallet publishes nothing before its owner said that this is the c
   expect(places.asked.filter(line => line === "POST site")).toEqual([]);
   await world!.wallet.confirmRestoredDevice(restoredAt);
   await eventually(async () => { pass(1); await world!.wallet.tick(); return places.store.size === 1; });
+  expect(words(places.store.get(await committed()))).toBe(NOTE);
+}, 60_000);
+
+it.each(["reject", "change"] as const)("says that a %s whose answer was lost never went through, until the person decides again", async action => {
+  const { places, sandbox, net, pass, decide, seen, wallet } = await delivered({ registry: false });
+  if (action === "change") places.route = paused;
+  net.lose = "before";
+  await expect(decide(action)).rejects.toThrow(/tells you if it did not/);
+  net.lose = false;
+  sandbox.market.expireBlockhash();
+  pass(2);
+  await wallet.tick();
+  const words = action === "reject" ? "turn-down" : "change request";
+  await eventually(async () => (await seen()).statusText.startsWith(`Your ${words} did not go through. Decide again before the review time ends. Delivered.`));
+  const told = async () => (await wallet.listActivity()).filter(row => row.text.includes("did not go through"));
+  expect((await told()).map(row => row.text)).toEqual([expect.stringMatching(new RegExp(`^Your ${words} (of|for) .+ did not go through\\. Decide again before the review time ends\\.$`))]);
+  // Nothing of it was published by itself.
+  for (let i = 0; i < 3; i += 1) { pass(2); await wallet.tick(); }
+  expect(places.store.size).toBe(0);
+  expect(await told()).toHaveLength(1);
+  places.route = null;
+  const answer = await decide(action);
+  expect(answer.status).toBe(action === "reject" ? "in_review" : "changes_requested");
+  expect(answer.statusText).not.toContain("did not go through");
+  expect(net.sends).toHaveLength(2);
+}, 60_000);
+
+it("what is decided on a restored wallet is published at once, also before its owner confirmed the computer", async () => {
+  const { places, decide, wallet, state, words, committed } = await delivered();
+  await wallet.close();
+  writeFileSync(join(world!.dataDir, "state.json"), JSON.stringify({ ...state(), businessRecovery: { restoredAt: world!.clock.now, requiresConsent: true, sellers: [] } }));
+  world!.wallet = await world!.reopen();
+  world!.clock.now += MIN;
+  expect((await decide("reject")).statusText).not.toContain("follow");
+  expect(words(places.store.get(await committed()))).toBe(NOTE);
+}, 60_000);
+
+it("behind the owner's lock the note of an order that the main balance paid follows, too", async () => {
+  const { places, net, decide, wallet, words, committed, pass } = await delivered({ main: true });
+  // As after a restore on a computer with a bot: the order is older than the lock.
+  await wallet.close();
+  const locked = world!.wallet = await world!.reopen({ ownerGuard: true });
+  const secret = () => new Uint8Array(32).fill(7);
+  await locked.ownerGuard!.enroll(secret());
+  Object.assign(places, { route: paused, ticket: refused(503) });
+  expect((await locked.ownerGuard!.run(secret(), undefined, () => decide("reject"))).statusText).toContain(FOLLOWS.reject);
+  Object.assign(places, { route: null, ticket: null });
+  await eventually(async () => { pass(1); await locked.tick(); return places.store.size === 1; });
+  expect(words(places.store.get(await committed()))).toBe(NOTE);
+  expect(net.sends).toHaveLength(1);
+}, 60_000);
+
+it("a decision that fails to go out does not take back what the wallet knows of a delivery that nobody can read", async () => {
+  const { net, looks, decide, wallet, pass, seen } = await delivered({ unreadable: true, reviewWindowSecs: 5 * 3600 });
+  await wallet.tick();
+  for (const minutes of [11, 60]) { pass(minutes); await wallet.tick(); }
+  pass(60);
+  // This pass would turn it down. The person decides while it looks, and that decision does not get out.
+  looks.probeMs = 700;
+  const passing = wallet.tick();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  net.down = true;
+  await expect(decide("change")).rejects.toThrow("The change request was not sent.");
+  await passing;
+  Object.assign(looks, { probeMs: 0 });
+  net.down = false;
+  expect((await seen()).status).toBe("delivered");
+  pass(1);
+  await wallet.tick();
+  expect((await seen()).status).toBe("in_review");
+}, 60_000);
+
+it("a kept note that cannot be read for a moment is not given up", async () => {
+  const { places, decide, wallet, state, id, words, committed, pass, seen } = await delivered({ registry: false });
+  places.route = paused;
+  await decide("reject");
+  places.route = null;
+  const kept = join(world!.dataDir, "job-exchange"), [payer] = readdirSync(kept), [note] = readdirSync(join(kept, payer!));
+  chmodSync(join(kept, payer!, note!), 0o000);
+  pass(2);
+  await wallet.tick();
+  await eventually(async () => state().reviewIntents![id]!.noteRetry!.tries === 2);
+  expect((await seen()).statusText).toContain(FOLLOWS.reject);
+  chmodSync(join(kept, payer!, note!), 0o600);
+  await eventually(async () => { pass(5); await wallet.tick(); return places.store.size === 1; });
   expect(words(places.store.get(await committed()))).toBe(NOTE);
 }, 60_000);

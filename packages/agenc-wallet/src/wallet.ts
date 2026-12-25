@@ -101,7 +101,7 @@ import { atOnce, beforeItIsMade, freeTurn, gathering, inPassing, lookForWindow, 
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice, type ReviewHistory } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
-import { MAX_REVISION_ROUNDS, decisionName, disputeReceiptMatches, type DisputeEvidence, noteEndedText, noteReceiptMatches, noteStateText, prepareReviewFiles, publishCheckedFiles, savedNote, reviewChargeCents, quoteReview, reviewAccounts, reviewRead, reviewAttachments, reviewNote } from "./review.js";
+import { MAX_REVISION_ROUNDS, decisionName, disputeReceiptMatches, type DisputeEvidence, lostText, noteEndedText, noteReceiptMatches, noteStateText, prepareReviewFiles, publishCheckedFiles, savedNote, reviewChargeCents, quoteReview, reviewAccounts, reviewRead, reviewAttachments, reviewNote } from "./review.js";
 import { unreadableDeliveryWords } from "./client/types.js";
 import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
@@ -544,6 +544,8 @@ const NOTE_TRY_MS = 30_000;
 const NOTE_SHORT_WAIT_MS = 5_000;
 /** For this long a note is tried every few minutes, and for this long in a row the store may refuse one before that counts as its last word. */
 const NOTE_PATIENCE_MS = 24 * 60 * 60_000;
+/** Why a look for a delivery ended without an answer. */
+const LOOK_ENDED = new Error("A person decides about this job.");
 /** Answers about the bytes themselves: too large, or of a kind the store does not take. */
 const REFUSED_BYTES: readonly number[] = [413, 415, 422];
 /** How long the owner's word after a restore waits for what was signed before it. The later passes look up the rest. */
@@ -6684,11 +6686,11 @@ export class AgencWallet {
     if (privateInputs && !privateQuote) return retry(quoteError ?? new Error("The review quote is unavailable."));
     const read = asking ? null : privateQuote
       ? await reviewRead(this.#missingReviewFiles(job, provider, privateQuote))
-      : await reviewRead(this.#lookFor(job.id, () => checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required, {
+      : await reviewRead(checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData, required, {
           automatic: submission.submissionCount >= MAX_REVISION_ROUNDS ? "reject" : "change",
           cached: job.result, checked: check?.files, verified: this.#publicRead(job),
           onMiss: why => { deliveryMissing = why === "unpublished"; },
-        })), fileCheckTimeout(submission.resultData));
+        }), fileCheckTimeout(submission.resultData));
     // What this delivery lacked when its text was read. The text is bound by its fingerprint, so that stays true, and a
     // provider who takes the text down later switches nothing off.
     const known = asking ? { missing: waiting!.missing, textAsFile: true } : null;
@@ -6875,19 +6877,19 @@ export class AgencWallet {
       return current.result?.verified && current.result.hash === submission.proofHashHex ||
         this.#verifiedFiles(job) !== undefined;
     };
-    const inspect = async (): Promise<Pick<ReadCheck, "state" | "reason" | "missing" | "workerIssue">> => {
+    const inspect = async (): Promise<Pick<ReadCheck, "state" | "reason" | "missing" | "workerIssue"> | undefined> => {
       if (finalFile) {
         if (!required) return { state: "unknown", reason: "the file requirements are unavailable" };
-        const result = await reviewRead(this.#lookFor(job.id, () => checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData,
-          required, { automatic: "reject", cached: job.result, verified: this.#publicRead(job) })), fileCheckTimeout(submission.resultData));
+        const result = await reviewRead(checkPublicFiles(this.#services, submission.proofHashHex, submission.resultData,
+          required, { automatic: "reject", cached: job.result, verified: this.#publicRead(job) }), fileCheckTimeout(submission.resultData));
         if (!result) return { state: "unknown", reason: "the file check failed" };
         const missing = this.#stillMissing(job, required, result.missing);
         return missing.length ? { state: "unreadable", missing, reason: missingFileNote(missing.join(", ")) }
           : { state: "readable", reason: "the required files were verified" };
       }
       const answer = await this.#lookFor(job.id, () => probe!.call(this.#services, { proofHashHex: submission.proofHashHex, resultData: submission.resultData }))
-        .catch(() => ({ state: "unknown" as const, reason: "the look failed" }));
-      if (answer.state === "readable") this.#deliveryLooks.note(this.#lookKey(job.id, job.deliveryPointer!), "found", this.#now());
+        .catch(error => error === LOOK_ENDED ? undefined : { state: "unknown" as const, reason: "the look failed" });
+      if (answer?.state === "readable") this.#deliveryLooks.note(this.#lookKey(job.id, job.deliveryPointer!), "found", this.#now());
       return answer;
     };
     const now = await sampled().then(seconds => seconds * 1000, () => undefined);
@@ -6899,6 +6901,8 @@ export class AgencWallet {
     };
     const look = async (beforeSendAt?: number): Promise<ReadCheck | undefined> => {
       const answer = alreadyRead() ? null : await inspect();
+      // A person decides about the job now. That says nothing about the delivery either, and the misses before it stand.
+      if (answer === undefined) return;
       const at = this.#now();
       if (!answer || alreadyRead() || answer.state === "readable")
         return { at, ...(now !== undefined && { chainAt: now }), state: "readable", reason: "the delivery was verified" };
@@ -7090,8 +7094,8 @@ export class AgencWallet {
     const lookedAt = this.#deliveryLooks.lookedAt(this.#lookKey(job.id, job.deliveryPointer));
     if (lookedAt === undefined || this.#now() < lookedAt || this.#now() - lookedAt > FRESH_LOOK_MS) {
       await this.#refreshDelivery(this.#jobRecord(job.id), { force: true });
-      // A person decides about it now.
-      if (this.#looks.get(job.id)?.signal.aborted) return false;
+      // A person's decision ended that look.
+      if (this.#deliveryLooks.lookedAt(this.#lookKey(job.id, job.deliveryPointer)) === lookedAt) return false;
       const fresh = this.#jobRecord(job.id);
       if (fresh.result !== null || fresh.deliveryMiss?.hash !== submission.proofHashHex ||
           fresh.deliveryMiss.why !== "unpublished") return false;
@@ -7723,7 +7727,7 @@ export class AgencWallet {
   async #withoutLooks<T>(jobId: string, decide: () => Promise<T>): Promise<T> {
     const looks = this.#looks.get(jobId) ?? new AbortController();
     this.#looks.set(jobId, looks);
-    looks.abort();
+    looks.abort(LOOK_ENDED);
     try { return await decide(); }
     finally { if (this.#looks.get(jobId) === looks) this.#looks.delete(jobId); }
   }
@@ -9298,8 +9302,16 @@ export class AgencWallet {
         intent.reconciled = !prior.agentId || paid !== null;
       } else {
         delete intent.receipt;
+        if (prior.byPerson && (prior.action === "reject" || prior.action === "change")) {
+          intent.lost = true;
+          this.#note(state, { kind: "note", text: lostText(prior.action, job?.title), agentId: prior.agentId, jobId });
+        }
       }
     });
+    if (this.#store.state.reviewIntents?.[jobId]?.lost && !prior.lost) {
+      this.#patchJob(jobId, () => {});
+      this.#emit({ type: "activity" });
+    }
   }
 
   /** The signed transport supplies the signature before broadcast. Persist the
@@ -9397,6 +9409,7 @@ export class AgencWallet {
           (state.reviewIntents ??= {})[jobId] = { quoteId: quote.id, action, confirmed: false, payer: payer.address, agentId, rate: counted,
             ...(automaticChange && { automaticChange: { note: automaticChange.note, notice: automaticChange.notice,
               ...(quote.claimGeneration !== undefined && { claimGeneration: quote.claimGeneration }) } }),
+            ...(ownerYes && { byPerson: true as const }),
             ...(action !== "dispute" && { intendedDelivery: { submissionCount: quote.submissionCount, deliveryHash: quote.deliveryHash } }),
             createdAt: prior?.quoteId === quote.id || resend ? prior!.createdAt : this.#now(),
             hashes: prior && !prior.confirmed ? prior.hashes : [], published: prior && !prior.confirmed ? prior.published ?? [] : [],
@@ -9475,7 +9488,7 @@ export class AgencWallet {
       const status = intent.confirmed
         ? (intent.reconciled ? "The review was confirmed." : "The review was confirmed. Its final cost is awaiting reconciliation in the job record.")
         : action === "reject" || action === "change"
-          ? `The ${decisionName(action)} was handed to the network. Market looks up by itself whether it arrived. Its transaction is in the job record.`
+          ? `The ${decisionName(action)} was handed to the network. Market looks up by itself whether it arrived, and tells you if it did not. Its transaction is in the job record.`
           : "Check the review transaction in the job record before retrying.";
       return new WalletError(intent.reconciled ? "NOT_ALLOWED" : "NETWORK", [status, evidence].filter(Boolean).join(" "), { cause });
     }
@@ -9648,7 +9661,8 @@ export class AgencWallet {
       throw new WalletError("NOT_AVAILABLE", "This network has nowhere to publish evidence.");
     const intent = this.#store.state.reviewIntents![job.id]!;
     const [field, role] = review.action === "dispute" ? ["disputeHash", "worker"] as const : ["noteHash", "buyer"] as const;
-    const journal = await ExchangeJournal.open(this.#config.dataDir, payer);
+    const journal = await ExchangeJournal.open(this.#config.dataDir,
+      review.action === "dispute" ? payer : await this.#signer(this.#noteKeys(intent)[0]!));
     const key = (review.action === "dispute" ? "dispute/" : "note/") + job.id + "/";
     let prior: DisputeEvidence | undefined;
     // Without them the files of the last try have to be given again.
@@ -9670,6 +9684,15 @@ export class AgencWallet {
     });
     // The address a reviewer can open. A network with no public store keeps its own address form.
     return { saved, journal, hash, hex, uri: (this.#services.fileLinkPrefix ?? "agenc://artifact/sha256/") + hex };
+  }
+
+  /**
+   * The keys that keep and upload the note of a buyer's decision, the usual one first. Behind the owner's lock the main key is closed
+   * again as soon as the decision is out, so another one of this wallet does it for an order that the main balance paid. The store takes
+   * a note from any wallet, and whoever reads it goes by its fingerprint. A note from before the lock still needs the main key.
+   */
+  #noteKeys({ agentId }: ReviewIntent): string[] {
+    return agentId !== null ? [this.#agentRecord(agentId).keyId] : this.ownerGuard ? [STAGING_KEY, MAIN_KEY] : [MAIN_KEY];
   }
 
   /** A turn-down and a dispute go out with the fingerprint of their note. The note itself follows once they count. */
@@ -9788,10 +9811,12 @@ export class AgencWallet {
 
   /** Publish what is due of them, beside everything else: a silent store holds up no payment and no other decision. */
   #publishOpenNotes(): void {
-    if (this.#closed || this.#store.state.businessRecovery?.requiresConsent) return;
+    if (this.#closed) return;
+    // Nothing of a restored wallet goes out before its owner confirmed this computer. What is decided here since then does.
+    const { requiresConsent, restoredAt = 0 } = this.#store.state.businessRecovery ?? {};
     for (const [jobId, intent] of this.#openNotes()) {
       const hash = intent.noteHash!;
-      if (intent.noteEnded || this.#notesUnderWay.has(hash) || this.#noteWaits(intent)) continue;
+      if ((requiresConsent && intent.createdAt <= restoredAt) || intent.noteEnded || this.#notesUnderWay.has(hash) || this.#noteWaits(intent)) continue;
       const work = this.#publishNote(jobId, hash).finally(() => this.#notesUnderWay.delete(hash));
       this.#notesUnderWay.set(hash, work);
       this.#backgroundWork(work);
@@ -9847,18 +9872,22 @@ export class AgencWallet {
       this.#log(`${what} cannot be published: ${why}`);
     };
     try {
-      const payer = await this.#signer(intent.agentId === null ? MAIN_KEY : this.#agentRecord(intent.agentId).keyId);
-      const journal = await ExchangeJournal.open(this.#config.dataDir, payer);
-      const saved = payer.address === intent.payer && noteReceiptMatches(intent.receipt!, payer.address, intent.action, hash)
-        ? await savedNote(() => journal.read<DisputeEvidence>("note/" + jobId + "/" + hash), hash) : null;
-      if (!saved) return end("this wallet has lost it");
+      let kept: { saved: DisputeEvidence; signer: KeyPairSigner; journal: ExchangeJournal } | undefined;
+      for (const key of noteReceiptMatches(intent.receipt!, intent.payer as Address, intent.action, hash) ? this.#noteKeys(intent) : []) {
+        const signer = await this.#signer(key), journal = await ExchangeJournal.open(this.#config.dataDir, signer);
+        const saved = await savedNote(() => journal.read<DisputeEvidence>("note/" + jobId + "/" + hash), hash);
+        if (!saved) continue;
+        kept = { saved, signer, journal };
+        break;
+      }
+      if (!kept) return end("this wallet has lost it");
       const { publishing, options } = this.#evidenceProgress(at);
       const readable = intent.published?.includes(hash) === true;
-      await this.#putNote(payer, saved, hash, publishing, { ...options, ...(!readable && this.#registryToo(at)),
+      await this.#putNote(kept.signer, kept.saved, hash, publishing, { ...options, ...(!readable && this.#registryToo(at)),
         by: Date.now() + NOTE_TRY_MS, signal: this.#listingAbort.signal });
       const only = at(this.#store.state).elsewhere?.length;
       if (only) this.#noteLater(at);
-      else this.#noteDone(at, journal, jobId, hash);
+      else this.#noteDone(at, kept.journal, jobId, hash);
       this.#log(`${what} is in ${only ? "the marketplace registry. The store gets it later" : "the store"}`);
       if (!readable || !only) this.#patchJob(jobId, () => {});
     } catch (error) {
@@ -9873,9 +9902,13 @@ export class AgencWallet {
     }
   }
 
-  /** Says of a decision that counts that its words follow, or that they cannot. Nothing once the other side can read them. */
+  /**
+   * Says of a decision that counts that its words follow, or that they cannot. Nothing once the other side can read them. And of a
+   * decision whose answer was lost that it never went through.
+   */
   #sayNote(job: JobRecord, view: JobView): JobView {
     const intent = this.#store.state.reviewIntents?.[job.id];
+    if (intent?.lost && view.status === "delivered") view.statusText = `${lostText(intent.action)} ${view.statusText}`;
     if (!intent?.confirmed || !intent.noteHash || (!intent.noteEnded && intent.published?.includes(intent.noteHash)) ||
         view.status !== (intent.action === "reject" ? "in_review" : "changes_requested")) return view;
     const text = noteStateText(intent.action, intent.noteEnded === true);

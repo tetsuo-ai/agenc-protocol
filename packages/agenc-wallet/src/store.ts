@@ -578,6 +578,10 @@ export interface WalletState extends ChildHireState {
     noteRetry?: { tries: number; at: number; nextAt: number; refusedSince?: number };
     /** The note can never be published. Nobody tries it again. */
     noteEnded?: true;
+    /** The person confirmed this decision, not the wallet by itself. */
+    byPerson?: true;
+    /** Its answer was lost, and the lookup found that it never went through. */
+    lost?: true;
     /** The note and files of the decision, saved when its evidence is ready to publish, so one that was not sent can go again as it was. */
     review?: { note: string; attachments: import("./client/reviews.js").ReviewAttachment[] };
     automaticChange?: { note: string; notice: string; claimGeneration?: string; attempted?: boolean };

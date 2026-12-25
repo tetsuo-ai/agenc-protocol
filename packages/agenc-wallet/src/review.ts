@@ -160,7 +160,11 @@ export async function savedNote(read: () => DisputeEvidence | undefined, hash: s
     const saved = read();
     return saved && saved.envelope.role === "buyer" && (await taskThread.envelopeHash(saved.envelope)).hex === hash &&
       saved.uploads.every(file => saved.envelope.attachments.some(link => link.hash === file.hash)) ? saved : null;
-  } catch { return null; }
+  } catch (error) {
+    // The file may be readable again in a moment.
+    if ((error as NodeJS.ErrnoException).syscall) throw error;
+    return null;
+  }
 }
 
 export const decisionName = (action: string): string => action === "reject" ? "turn-down" : "change request";
@@ -173,6 +177,11 @@ export function noteStateText(action: string, ended: boolean): string {
 
 export function noteEndedText(action: string, title = "a job"): string {
   return `Your ${decisionName(action)} ${action === "reject" ? "of" : "for"} ${title} counts, but its words could not be published on agenc.ag.`;
+}
+
+/** A decision that was handed to the network and never went through. */
+export function lostText(action: string, title?: string): string {
+  return `Your ${decisionName(action)} ${title ? `${action === "reject" ? "of" : "for"} ${title} ` : ""}did not go through. Decide again before the review time ends.`;
 }
 
 export function reviewChargeCents(cost: bigint, usdPerSol: number): number {
