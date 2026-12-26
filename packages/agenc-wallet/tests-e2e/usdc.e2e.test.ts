@@ -3950,7 +3950,8 @@ it("bounds RPC for a cold restart, nine steady minutes and two USDC owner decisi
     expect(deliveryQuote.reserve).toBe(6);
     expect(claim.reserve + submit.reserve).toBeLessThanOrEqual(26);
     for (const step of [takeQuote, claim, deliveryQuote, submit]) expect(step.outsideReserve).toBe(0);
-    expect(rpc.probes.filter(probe => !probe.replace)).toHaveLength(2);
+    // The node checks the signed bytes itself before it sends them. No second simulation goes out for that.
+    expect(rpc.probes.filter(probe => !probe.replace)).toHaveLength(0);
   } finally { vi.useRealTimers(); }
 }, 30_000);
 
