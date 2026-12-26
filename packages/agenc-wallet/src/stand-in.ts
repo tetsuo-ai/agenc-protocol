@@ -273,7 +273,7 @@ export class StandIn {
         try {
           const answer = await chosen(config);
           // Another read of this step found it away meanwhile. What it said is not used beside the other answers.
-          if (route.standsIn) continue;
+          if (route.standsIn && !sends) continue;
           if (!route.answered && !route.back && !sends && this.#isOld(answer)) {
             this.#stepIn(route);
             continue;

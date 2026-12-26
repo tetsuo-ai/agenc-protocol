@@ -16,7 +16,7 @@ export interface MoneyOperation {
   id: string; network?: string; fingerprint: string; payer: string; recipient: string; kind: string;
   asset?: TransferRequest["asset"];
   state: "pending" | "confirmed" | "failed";
-  allowance?: { agentId: string; usdPerSol: number };
+  allowance?: { agentId: string; usdPerSol: number; feeRetry?: { at: number; wait: number } };
   receipt: PendingListingSend; amount: string; fee: string; recorded?: boolean; jobId?: string;
 }
 export type TransferReservation =
@@ -139,6 +139,8 @@ export async function sendOperation(options: {
     const signed = savedTransaction(prior);
     if (signed && await chain.operationBlockhashValid?.(signed.lifetimeConstraint.blockhash)) {
       try { options.checkExpiry?.(); } catch { return prior; }
+      // Admission of this copy cannot disprove the original, even across a restart.
+      chain.rememberDispatch?.(prior.receipt.signature);
       const result = await transport.sendAndConfirm(signed, options.checkExpiry).catch(() => null);
       if (result?.signature === prior.receipt.signature)
         settleOperation(store, id, "confirmed");
@@ -178,10 +180,11 @@ export async function sendOperation(options: {
       if (cause instanceof WalletError) throw cause;
       throw new WalletError("NETWORK", "Market could not confirm this step.", { cause: error });
     }
-    // With maxRetries zero the SDK attaches the local signature to every
-    // ambiguous transport error. Only its proven pre-broadcast refusal is unsigned.
-    if ((error instanceof AgencError && error.signature === null) ||
-        (error instanceof PreflightRefusal && error.signature === store.operation(id)?.receipt.signature)) {
+    // After handoff only the matching first preflight response can release the debit.
+    // Older SDK transports report a proven pre-broadcast refusal with no signature.
+    const signature = store.operation(id)!.receipt.signature;
+    if ((error instanceof AgencError && error.signature === null && !chain.claimDispatched?.(signature)) ||
+        (error instanceof PreflightRefusal && error.signature === signature)) {
       store.update(draft => {
         const row = draft.moneyOperations![id]!;
         row.state = "failed";

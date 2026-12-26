@@ -12,7 +12,7 @@ export function moneyHandlers(wallet: AgencWallet): Handlers {
     "wallet.usdcCredits": async (_p, session) => { owner(session); return wallet.listUsdcCredits(); },
     "wallet.creditQuote": async (p, session) => { owner(session); return wallet.quoteCredit(p); },
     "wallet.transferQuote": async (p, session) => { owner(session); return wallet.quoteTransfer(p); },
-    "wallet.confirmTransfer": async (p, session) => { owner(session); return wallet.confirmTransfer(p.id); },
+    "wallet.confirmTransfer": async (p, session) => { owner(session); return wallet.confirmTransfer(p.id, p.retry); },
     "wallet.pendingTransfers": async (_p, session) => { owner(session); return wallet.pendingTransfers(); },
     "wallet.operationOutcome": async (p, session) => { owner(session); return wallet.operationOutcome(p.id); },
     "wallet.moneyHistory": async (p, session) => { owner(session); return wallet.readMoneyHistory(p); },

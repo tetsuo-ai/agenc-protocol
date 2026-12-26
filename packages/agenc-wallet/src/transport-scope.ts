@@ -19,7 +19,7 @@ export interface AllowanceCharge {
 
 export type ListingOperation =
   /** `usdc`: moved in the same transaction. */
-  | { kind: "funding"; decision?: SellerDecision; lamports: string; usdc?: string; fee?: string; text: string; charge?: AllowanceCharge; mainBalance: string; priorObservation: string | null }
+  | { kind: "funding"; payer?: string; decision?: SellerDecision; lamports: string; usdc?: string; fee?: string; text: string; charge?: AllowanceCharge; mainBalance: string; priorObservation: string | null }
   | { kind: "create"; listing: string; offerId?: string; listingId?: string; name: string; lamports: string }
   | { kind: "state"; state: "Active" | "Paused" | "Retired"; listings: readonly string[]; lamports: string }
   | { kind: "update" | "approval"; listings: readonly string[]; lamports: string };
@@ -305,7 +305,7 @@ export function scopedSendTransport(base: Transport): Transport {
       beforeSend?.();
       context.sending({
         signature,
-        ...((!context.operation || (context.operation.kind === "funding" && context.operation.decision)) && { signedTransaction: getBase64EncodedWireTransaction(transaction) }),
+        signedTransaction: getBase64EncodedWireTransaction(transaction),
         lastValidBlockHeight: transaction.lifetimeConstraint.lastValidBlockHeight.toString(),
         ...(context.operation && { operation: context.operation }),
       });

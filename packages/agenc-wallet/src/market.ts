@@ -565,6 +565,7 @@ async function jobDeposits(
   const cancellationRent = await creatorRecordCost(chain, payer, rent, !!tokenTask);
   const networkFees = jobNetworkFees(chain);
   return { ...(tokenTask && { creationRent: [taskRent, escrowRent, hireRent, validationRent, firstRecordRent] }),
+    publication: { payer, approval: String(approvalRent + approvalFeeLimit(chain)), activate: String(jobSpecRent + chain.transferFeeLamports) },
     total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
 }
 

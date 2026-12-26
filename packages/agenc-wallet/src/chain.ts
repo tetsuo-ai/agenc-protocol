@@ -120,6 +120,8 @@ export interface Chain {
   contestHistory?(task: Address, since: string | null, checkpoint?: import("./contest-history.js").ContestCheckpoint): Promise<import("./contest-history.js").ContestHistory>;
   readonly network: WalletNetwork;
   claimDispatched?: (signature: string) => boolean;
+  /** A saved signature may already have left in an earlier run. */
+  rememberDispatch?(signature: string): void;
   balanceAfter?(tx: Transaction, payer: Address): Promise<bigint | null>;
   unitPriceFor?(writable: readonly Address[]): Promise<bigint>;
   /** Price the instructions a hosted moderator has already built. */
@@ -155,7 +157,7 @@ export interface Chain {
    * no longer land (see send-expiry.ts). False, absent or a thrown error means
    * "not proven": the payment stays pending and its payer stays held.
    */
-  sendNeverLands?(receipt: PendingListingSend): Promise<boolean>;
+  sendNeverLands?(receipt: PendingListingSend, fundingTask?: Address): Promise<boolean>;
   /** True only after confirmation, failure, or verified expiry of an interrupted listing send. */
   listingSendSettled?(receipt: PendingListingSend): Promise<boolean>;
   /**
@@ -361,7 +363,7 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       !(config.payload as { params?: [unknown, { accounts?: unknown }?] }).params?.[1]?.accounts;
     const pause = probe ? limit.sendPause : undefined;
     if (pause) throw new WalletError("NETWORK", pause.message);
-    let handed = false;
+    let handed = false, earlierCopy = false;
     // A send's first copy waits for its turn only until its scope's last moment to go (an automatic change request's).
     const until = sendAdmissionSignal(config);
     const waiting = until === undefined ? config.signal : config.signal === undefined ? until : AbortSignal.any([config.signal, until]);
@@ -386,7 +388,10 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         if (stopped) throw new WalletError("NETWORK", stopped.message);
         handed = true;
         limit.calls.note(method, (config.payload as { params?: unknown[] }).params?.[0]);
-        if (signature !== null) unsent!.handed(signature);
+        if (signature !== null) {
+          earlierCopy = unsent!.dispatched(signature);
+          unsent!.handed(signature);
+        }
         return base(signal ? { ...config, signal } : config);
       };
       try {
@@ -411,6 +416,9 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
       const result = step && !attempt && read ? await approvedRead(step, limit, call, waiting, leaves) : await call();
       if (sending && !copy && signature && (result as { error?: unknown })?.error) {
+        // Both providers share this dispatch record. Even BlockhashNotFound
+        // on a later copy must never become an unsigned refusal in the SDK.
+        if (earlierCopy) throw Object.assign(new Error("The transaction is awaiting confirmation."), { signature });
         const step = signingRound.getStore()?.step;
         const wire = (config.payload as { params: [string] }).params[0];
         const units = step && step !== "moderation" && step !== "transfer"
@@ -723,6 +731,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // Saved worker receipts and the post-expiry recheck may be older than
   // the recent status cache. Live SDK confirmation still uses recent polls.
   sends.getSignatureStatus = async signature => {
+    // The worker checks its journaled signature here before replaying it.
+    if (!unsent.neverSent(signature)) unsent.handed(signature);
     const [status] = (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send()).value;
     return status ? { confirmationStatus: status.confirmationStatus ?? null, err: status.err } : null;
   };
@@ -815,8 +825,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (unsent.neverSent(receipt.signature)) return "failed";
     const outcome = await reviewSendOutcome(receipt);
     if (outcome !== "expired") return outcome;
-    if (!(receipt.operation?.kind === "funding" && receipt.operation.decision)) return "failed";
-    // An approved funding decision is settled as failed only on proof that it can never land.
+    // Older listing receipts lack bytes and use the subsequent listing read.
+    if (!receipt.signedTransaction && !(receipt.operation?.kind === "funding" && receipt.operation.decision)) return "failed";
     return await neverLanded(receipt).catch(() => false) ? "failed" : "pending";
   }
   const reviewTransactions = new Map<string, readonly ReviewAnchor[]>();
@@ -829,7 +839,22 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,
     claimDispatched: signature => unsent.dispatched(signature),
-    sendNeverLands: async receipt => unsent.neverSent(receipt.signature) || neverLanded(receipt),
+    rememberDispatch: signature => unsent.handed(signature),
+    sendNeverLands: async (receipt, fundingTask) => {
+      if (unsent.neverSent(receipt.signature)) return true;
+      if (receipt.signedTransaction || !fundingTask) return neverLanded(receipt);
+      // Older wallets discarded failed funding bytes. A funded task always
+      // leaves an account at its address, even after it becomes a marker.
+      return onOneConnection(async () => {
+        const tip = await rpc.getEpochInfo({ commitment: "finalized" }).send();
+        if (BigInt(tip.blockHeight) <= BigInt(receipt.lastValidBlockHeight)) return false;
+        const minContextSlot = BigInt(tip.absoluteSlot);
+        const status = await rpc.getSignatureStatuses([receipt.signature as Signature], { searchTransactionHistory: true }).send();
+        if (status.value[0] !== null || BigInt(status.context.slot) < minContextSlot) return false;
+        const task = await rpc.getAccountInfo(fundingTask, { encoding: "base64", commitment: "finalized", minContextSlot }).send();
+        return task.value === null && BigInt(task.context.slot) >= minContextSlot;
+      });
+    },
     async reviewDebit(signature, payer) {
       const tx = await rpc.getTransaction(signature as Signature, {
         commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0,

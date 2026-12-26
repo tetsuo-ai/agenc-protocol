@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   appendTransactionMessageInstruction,
   createTransactionMessage,
+  createNoopSigner,
   compileTransaction,
   address,
   type SignatureBytes,
@@ -21,7 +22,7 @@ import {
 import { AgencError } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, isNetworkTrouble, limitedTransport, pollRead, readFor, UnsentSends } from "../src/chain.js";
 import { inTransportScope } from "../src/transport-scope.js";
-import { approvedSend, signedRpc } from "../src/approved-send.js";
+import { approvedSend, newDispatch, PreflightRefusal, signedRpc } from "../src/approved-send.js";
 import { POLL_PATIENCE_MS, RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { WalletError } from "../src/errors.js";
@@ -904,6 +905,22 @@ describe("a send that never left the wallet", () => {
     expect(methods).toEqual(["getBalance"]);
   });
 
+  it("never treats a second provider's refusal of the same wire as a first dispatch", async () => {
+    const { wire, signature } = fixtureTransfer();
+    const seen = new UnsentSends(), limit = new RpcLimit({ ratePerSecond: Infinity, burst: 2 });
+    const first = limitedTransport(async () => { throw Error("No answer"); }, limit, seen);
+    const second = limitedTransport((async () => ({ jsonrpc: "2.0", id: 1,
+      error: { code: -32002, data: { err: "BlockhashNotFound" } } })) as RpcTransport, limit, seen);
+    const payload = { jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [wire, { encoding: "base64" }] };
+    await expect(first({ payload })).rejects.toThrow("No answer");
+    const result = await newDispatch(async () => {
+      await second({ payload });
+      throw Error("Preflight failed");
+    }).catch(error => error);
+    expect(result).not.toBeInstanceOf(PreflightRefusal);
+    expect(result).toMatchObject({ signature });
+  });
+
   // Round 2 (review 31): the same signed bytes are sent more than once (an owner
   // operation's retry, the worker's claim resend). A resend that gives up says nothing
   // about the first send, which went out.
@@ -932,6 +949,20 @@ describe("a send that never left the wallet", () => {
     expect(await chain.listingSendOutcome!(receipt)).toBe("pending");
     expect(await chain.sendNeverLands!(receipt)).toBe(false);
     expect(methods.slice(0, 4)).toEqual(["sendTransaction", "getBalance", "getSignatureStatuses", "getEpochInfo"]);
+  });
+
+  it("keeps a reopened worker claim pending when the copy never reaches the provider", async () => {
+    const { wire, signature } = fixtureTransfer();
+    const { chain, rpc, methods } = chainWith(method => method === "getBalance" ? refused(429) : method === "getSignatureStatuses"
+      ? { context: { slot: 1 }, value: [null] } : { absoluteSlot: 1, blockHeight: 1 }, 300);
+    const worker = chain.clientFor(createNoopSigner(address("11111111111111111111111111111111")));
+    await worker.transport!.getSignatureStatus!(signature);
+    await expect(rpc.getBalance("11111111111111111111111111111111").send()).rejects.toBeTruthy();
+    await expect(rpc.sendTransaction(wire, { encoding: "base64" }).send({
+      abortSignal: AbortSignal.timeout(20),
+    })).rejects.toBeTruthy();
+    expect(methods).toEqual(["getSignatureStatuses", "getBalance"]);
+    expect(await chain.workOutcome!({ signature, lastValidBlockHeight: "100" })).toBe("pending");
   });
 
   it("forgets nothing handed when a later resend of other bytes gives up", () => {

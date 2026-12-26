@@ -17,7 +17,7 @@ import { StateStore } from "../src/store.js";
 
 const BLOCKHASH = "11111111111111111111111111111111";
 
-it("does not settle as failed, and so never pays again, an operation whose resend gave up after the first send went out", async () => {
+it.each([false, true])("does not settle as failed, and so never pays again, an operation whose resend gave up after the first send went out (restart %s)", async restart => {
   let height = 1;
   let quoteExpired = false;
   let chain!: Chain;
@@ -58,9 +58,11 @@ it("does not settle as failed, and so never pays again, an operation whose resen
       default: throw new Error(`Unexpected ${method}`);
     }
   }) as unknown as RpcTransport;
-  chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport,
+  const connect = () => createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.example", transport,
     limit: new RpcLimit({ ratePerSecond: Infinity, burst: 1, pauseMs: 300 }) });
-  const store = StateStore.open(path.join(mkdtempSync(path.join(tmpdir(), "agenc-wallet-resend-")), "state.json"));
+  chain = connect();
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "agenc-wallet-resend-")), "state.json");
+  let store = StateStore.open(file);
   const signer = await generateKeyPairSigner();
   const recipient = (await generateKeyPairSigner()).address as Address;
   let released = 0;
@@ -74,6 +76,11 @@ it("does not settle as failed, and so never pays again, an operation whose resen
   // The first send goes out; its outcome is unknown.
   expect((await sendOperation(operation)).state).toBe("pending");
   expect(dispatched).toHaveLength(1);
+  if (restart) {
+    store.close();
+    operation.chain = chain = connect();
+    operation.store = store = StateStore.open(file);
+  }
   // The retry of the same bytes gives up at admission, after the pause, never handed over.
   expect((await sendOperation(operation)).state).toBe("pending");
   expect(quoteExpired).toBe(true);
@@ -88,4 +95,5 @@ it("does not settle as failed, and so never pays again, an operation whose resen
   expect((await sendOperation(operation)).state).toBe("pending");
   expect(dispatched).toHaveLength(1);
   expect(released).toBe(0);
+  store.close();
 }, 20_000);

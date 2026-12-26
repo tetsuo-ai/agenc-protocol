@@ -35,7 +35,7 @@ interface Node {
   history: Array<{ signature: string; slot: number }>;
   /** Block height by slot; a missing slot is a block the node no longer has. */
   blocks: Record<number, number>;
-  down?: string;
+  down?: string; task?: unknown; readSlot?: number;
 }
 
 function chainOn(node: Node) {
@@ -49,7 +49,8 @@ function chainOn(node: Node) {
     const result =
       method === "getEpochInfo" ? { absoluteSlot: node.slot, blockHeight: node.height } :
       method === "isBlockhashValid" ? { context: { slot: node.slot }, value: node.blockhashValid } :
-      method === "getSignatureStatuses" ? { context: { slot: node.slot }, value: [node.status] } :
+      method === "getAccountInfo" ? { context: { slot: node.readSlot ?? node.slot }, value: node.task ?? null } :
+      method === "getSignatureStatuses" ? { context: { slot: node.readSlot ?? node.slot }, value: [node.status] } :
       method === "getSignaturesForAddress" ? node.history.slice(from, from + Number(option.limit)).map(row => ({ ...row, err: null, memo: null, blockTime: null, confirmationStatus: "finalized" })) :
       method === "getBlock" ? (node.blocks[Number(params[0])] === undefined ? null : { blockHeight: node.blocks[Number(params[0])], blockhash: HASH, previousBlockhash: HASH, parentSlot: 0, blockTime: null }) :
       undefined;
@@ -142,4 +143,41 @@ it("settles an approved funding decision as failed only on that proof", async ()
   const { signedTransaction: _bytes, ...bare } = decision;
   expect(await chainOn(expired()).chain.listingSendOutcome!(bare)).toBe("pending");
   expect(await chainOn({ ...expired(), status: { confirmationStatus: "finalized", err: null } }).chain.listingSendOutcome!(decision)).toBe("landed");
+});
+
+it("keeps a listing send pending when its signed bytes lack final proof", async () => {
+  const receipt = await signed();
+  expect(await chainOn({ ...expired(), history: [] }).chain.listingSendOutcome!(receipt)).toBe("pending");
+  expect(await chainOn(expired()).chain.listingSendOutcome!(receipt)).toBe("failed");
+});
+
+it("requires finalized expiry, searched history and an absent task or closing marker for lost funding bytes", async () => {
+  const { signature, lastValidBlockHeight, payer: task } = await signed();
+  const receipt = { signature, lastValidBlockHeight };
+  const node = expired();
+  const { chain, calls } = chainOn(node);
+  const absent = () => chain.sendNeverLands!(receipt, task);
+  node.height = LAST_VALID;
+  expect(await absent()).toBe(false);
+  node.height++;
+  node.status = { confirmationStatus: "processed", err: null };
+  expect(await absent()).toBe(false);
+  node.status = null;
+  node.task = { owner: task, executable: false, rentEpoch: 0, lamports: 1, data: ["AA==", "base64"] };
+  expect(await absent()).toBe(false);
+  node.task = null;
+  node.readSlot = node.slot - 1;
+  expect(await absent()).toBe(false);
+  node.readSlot++;
+  expect(await absent()).toBe(true);
+  expect(await chain.sendNeverLands!(receipt)).toBe(false);
+  for (const { method, params } of calls) {
+    const opts = (params.at(-1) ?? {}) as { commitment?: string; minContextSlot?: bigint };
+    if (method === "getSignatureStatuses") expect(opts).toMatchObject({ searchTransactionHistory: true });
+    else expect(opts.commitment ?? "finalized").toBe("finalized");
+    if (method === "getAccountInfo") {
+      expect(params[0]).toBe(task);
+      expect(Number(opts.minContextSlot)).toBe(node.slot);
+    }
+  }
 });

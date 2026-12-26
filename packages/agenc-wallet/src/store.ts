@@ -1,6 +1,6 @@
 import { recordListingCreation } from "./seller-operation.js";
 import { ARCHIVE_FILE, MoneyArchive } from "./money-archive.js";
-import type { ChildHireState } from "./child-hire-store.js";
+import { childHolds, type ChildHireState } from "./child-hire-store.js";
 import type { JobTerms } from "./client/types.js";
 // The wallet's journal: agents, jobs, approvals and the activity list, in one
 // private JSON file that is rewritten atomically on every change.
@@ -338,6 +338,10 @@ export interface JobRecord {
   hireLastValidBlockHeight?: string;
   /** Reserves the signed debit while its receipt can still land, including after a restart. */
   fundingPayer?: string;
+  /** Confirmed before its task could be read. Keep following the task without reserving the price. */
+  hireLanded?: true;
+  /** Remaining payer costs from the funding check, split at the two publication receipts. */
+  publication?: { payer: string; approval: string; activate: string };
   /** Its signed bytes, which the proof that it can never land needs. Gone once its outcome is known. */
   hireTransaction?: string;
   /** The signature failed on chain. Only the fee for the agent's day is outstanding. */
@@ -680,7 +684,23 @@ export function admitWaitingRequest(state: Readonly<WalletState>, agentId: strin
 
 /** Oldest first. */
 function finishedJobs(state: WalletState): JobRecord[] {
-  return Object.values(state.jobs).filter(isFinished).sort((a, b) => a.updatedAt - b.updatedAt);
+  const open = new Set<string>();
+  for (const agent of Object.values(state.agents)) {
+    for (const id of Object.keys(childHolds(agent).childHolds ?? {})) open.add(id);
+    for (const spend of agent.jobSpends ?? []) if (spend.microcents === null) open.add(spend.id);
+  }
+  for (const child of Object.values(state.childHires ?? {}))
+    if (child.send || child.purchaseSends?.some(row => !row.outcome) || child.settlementAttempts?.some(row => !row.outcome))
+      open.add(child.view.child.jobId);
+  for (const op of Object.values(state.moneyOperations ?? {}))
+    if (op.jobId && (op.state === "pending" || op.allowance)) open.add(op.jobId);
+  return Object.values(state.jobs).filter(job => {
+    if (!isFinished(job) || open.has(job.id) || job.fundingUnknown || job.fundingPayer || job.hireLanded ||
+        job.hireFailed || (job.hireLastValidBlockHeight && job.signatures.hire) || job.postingSend ||
+        job.contestPending || job.contestFailedExpense) return false;
+    const intent = state.reviewIntents?.[job.id];
+    return !intent?.receipt || intent.reconciled;
+  }).sort((a, b) => a.updatedAt - b.updatedAt);
 }
 
 function dropFinished(state: WalletState, jobs: readonly JobRecord[]): void {

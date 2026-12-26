@@ -28,7 +28,7 @@ import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pyth
 import type { MarketServices } from "../src/services.js";
 import { allowlist, ata, tokenFunds, USDC } from "../src/token.js";
 import { pendingDebit } from "../src/child-reservations.js";
-import type { StateStore } from "../src/store.js";
+import type { StateStore, WalletState } from "../src/store.js";
 import { AgencWallet } from "../src/wallet.js";
 import { ownerShown } from "./harness.js";
 import { startupHire } from "./startup-hire.js";
@@ -156,8 +156,9 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     }
     await fixture.submit(chain, task, Uint8Array.from(spec.jobSpecHash), createHash("sha256").update(body).digest());
   });
-  const held = () => pendingDebit({ state: JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) } as StateStore, main);
-  return { ...fixture, held, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean, reply?: typeof said) => { rejectUnits = n; exhaust = meter; said = reply; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
+  const journal = () => JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) as WalletState;
+  const held = () => pendingDebit({ state: journal() } as StateStore, main);
+  return { ...fixture, held, journal, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean, reply?: typeof said) => { rejectUnits = n; exhaust = meter; said = reply; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
 /** The blockhash, fee and final account batches now start together. Never
@@ -706,4 +707,124 @@ it("times sending money out with 150 ms answers", async () => {
     const result = await net.press("Send " + amount.asset, () => wallet.confirmTransfer(quote.id));
     expect(result.state).toBe("confirmed");
   }
+});
+
+it("keeps the first signed withdrawal pending when its 503 retry gets BlockhashNotFound", async () => {
+  const { SolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR } = await import("@solana/kit");
+  const timing = networkClock();
+  let hide = false;
+  timing.reply = (method, _, result) => {
+    if (method === "sendTransaction" && !hide) {
+      hide = true;
+      throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+        { statusCode: 503, message: "No answer", headers: new Headers() } as never);
+    }
+    if (hide && method === "getSignatureStatuses") (result as { value: unknown[] }).value.fill(null);
+  };
+  const f = await market(undefined, timing);
+  const to = (await generateKeyPairSigner()).address;
+  const quote = await f.wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to, amount: { lamports: "20000000" } });
+  const wires: string[] = [];
+  f.on(({ method, keys }) => {
+    if (method !== "sendTransaction") return;
+    wires.push(keys[0]!);
+    if (wires.length === 2) f.refuse(1, false, { err: "BlockhashNotFound", logs: [] });
+  });
+  const sent = await f.wallet.confirmTransfer(quote.id);
+  expect(wires).toEqual([wires[0], wires[0]]);
+  expect(f.svm.getBalance(to)).toBe(20_000_000n);
+  expect.soft(sent.state).toBe("pending");
+  expect.soft(f.held().sol).toBe(BigInt(quote.maximumDebit.lamports));
+  hide = false;
+  const wallet = await f.restart();
+  expect(await wallet.operationOutcome(quote.id)).toMatchObject({ state: "confirmed", signature: sent.signature });
+  expect(f.held().sol).toBe(0n);
+});
+
+it("retry signed transfer cannot sign a replacement quote", async () => {
+  const { moneyHandlers } = await import("../src/money-handlers.js");
+  const f = await market();
+  const to = (await generateKeyPairSigner()).address;
+  const request = { kind: "withdraw", asset: "SOL", to, amount: { lamports: "20000000" } } as const;
+  const confirm = moneyHandlers(f.wallet)["wallet.confirmTransfer"];
+  const owner = { role: "owner", agentId: null } as const;
+  const first = await f.wallet.quoteTransfer(request);
+  const sent = await confirm({ id: first.id }, owner);
+  const next = await f.wallet.quoteTransfer(request);
+  await expect(confirm({ id: next.id, retry: true }, owner)).rejects.toThrow("This transfer was never sent. Review a new quote.");
+  await expect(confirm({ id: "absent", retry: true }, owner)).rejects.toThrow("This transfer was never sent. Review a new quote.");
+  expect((await confirm({ id: first.id, retry: true }, owner)).signature).toBe(sent.signature);
+  expect(f.svm.getBalance(to)).toBe(20_000_000n);
+  expect(f.sent()).toBe(1);
+});
+
+it.each(["Post", "Hire"])("keeps the approved publication costs of a funded %s through each remaining signature", async kind => {
+  const { getTaskModerationSize } = await import("@tetsuo-ai/marketplace-sdk");
+  const { TASK_JOB_SPEC_SPACE } = await import("../src/market.js");
+  const { approvalFeeLimit } = await import("../src/approval.js");
+  const timing = networkClock();
+  let start!: () => void, finish!: () => void;
+  const reached = new Promise<void>(resolve => { start = resolve; }), gate = new Promise<void>(resolve => { finish = resolve; });
+  timing.request = async method => { if (method === "attest") { start(); await gate; } };
+  const f = await market(undefined, timing);
+  const quote = kind === "Post"
+    ? (await f.wallet.quotePost({ request: "Write about the sea.", reward: parseUsdc("2")! })).approval!
+    : await f.hire("USDC");
+  const activate = f.svm.minimumBalanceForRentExemption(BigInt(TASK_JOB_SPEC_SPACE)) + f.chain.transferFeeLamports;
+  const both = activate + f.svm.minimumBalanceForRentExemption(BigInt(getTaskModerationSize())) + approvalFeeLimit(f.chain);
+  const holds: bigint[] = [];
+  f.on(({ method }) => { if (method === "sendTransaction") holds.push(f.held().sol); });
+  const first = f.wallet.decideApproval(quote.id, true);
+  try {
+    await Promise.race([reached, first.then(() => { throw Error("No moderation request"); })]);
+    expect.soft(f.held()).toEqual({ sol: both, usdc: 0n });
+    const to = (await generateKeyPairSigner()).address;
+    const amount = f.svm.getBalance(f.main)! - f.svm.minimumBalanceForRentExemption(0n) - 25_000n;
+    await expect(f.wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to, amount: { lamports: String(amount) } }))
+      .rejects.toThrow();
+  } finally { finish(); await first; }
+  expect((await first).status).toBe("waiting");
+  expect(holds.slice(1)).toEqual([both, activate]);
+  expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
+});
+
+it("counts a pending agent top-up once across both journals and restart", async () => {
+  const f = await market();
+  const account = f.svm.getAccount(f.main);
+  if (!account.exists) throw Error("Main account missing");
+  f.svm.setAccount({ ...account, address: f.main, lamports: lamports(65_000_000n) });
+  f.on(({ method }) => { if (method === "sendTransaction") throw Error("Missing answer"); });
+  await f.wallet.setBudget(f.agentId, 500);
+  f.on();
+  const state = f.journal(), op = Object.values(state.moneyOperations!)[0]!;
+  expect(op).toMatchObject({ kind: "fund", payer: f.main, state: "pending" });
+  expect(state.agents[f.agentId]!.earn.pendingListingSends?.[0]?.signature).toBe(op.receipt.signature);
+  const spend = { sol: BigInt(op.amount) + BigInt(op.fee), usdc: 0n };
+  expect.soft(f.held()).toEqual(spend);
+  expect(pendingDebit({ state } as StateStore, address(op.recipient)).sol).toBe(0n);
+  const next = await f.restart();
+  expect.soft(f.held()).toEqual(spend);
+  await expect(next.quotePost({ request: "A new request.", reward: { usdCents: 100 } })).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect(f.sent()).toBe(0);
+});
+
+it("checks sponsored USDC returns against Main's open debits at quote and signature", async () => {
+  const f = await market();
+  await f.setBalance(address(f.journal().agents[f.agentId]!.address), 2_000_000n);
+  const post = () => f.wallet.quotePost({ request: "Write about rain.", reward: { usdCents: 50 } });
+  const held = BigInt((await post()).approval!.fromMain!.lamports) + 200_000n;
+  const balance = held + f.svm.minimumBalanceForRentExemption(0n);
+  const account = f.svm.getAccount(f.main);
+  if (!account.exists) throw Error("Main account missing");
+  f.svm.setAccount({ ...account, address: f.main, lamports: lamports(balance) });
+  const quote = () => f.wallet.quoteTransfer({ kind: "reclaim", asset: "USDC", agentId: f.agentId, amount: { units: "1000000" } });
+  const earlier = await quote();
+  const approval = (await post()).approval!;
+  f.on(({ method }) => { if (method === "sendTransaction") throw Error("Missing answer"); });
+  await f.wallet.decideApproval(approval.id, true);
+  f.on();
+  expect(f.held().sol).toBe(held);
+  await expect.soft(quote()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  await expect(f.wallet.confirmTransfer(earlier.id)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect(f.sent()).toBe(0);
 });

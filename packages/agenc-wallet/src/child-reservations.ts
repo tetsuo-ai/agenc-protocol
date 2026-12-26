@@ -17,18 +17,34 @@ export function pendingDebit(store: StateStore, payer: Address, ownJob?: string)
       else sol += BigInt(job.priceLamports);
     }
     if (job.postingSend?.payer === payer) sol += BigInt(job.postingSend.held ?? 0);
+    else if (job.publication?.payer === payer && (job.phase === "hired" || job.hireLanded) &&
+        !job.postingStopped && !job.signatures.cancel && !job.signatures.activate) {
+      sol += BigInt(job.publication.activate);
+      if (!job.signatures.approval) sol += BigInt(job.publication.approval);
+    }
   }
   for (const [id, intent] of Object.entries(store.state.reviewIntents ?? {})) {
     if (id === ownJob || intent.payer !== payer || !intent.receipt || intent.confirmed || intent.failed) continue;
     sol += BigInt(intent.held ?? 0);
     usdc += BigInt(intent.heldUsdc ?? 0);
   }
+  // A budget increase can be in both the listing and the transfer journal.
+  const funded = new Set<string>();
+  for (const agent of Object.values(store.state.agents)) {
+    for (const { signature, operation } of agent.earn?.pendingListingSends ?? []) {
+      if (operation?.kind !== "funding" || operation.payer !== payer || funded.has(signature)) continue;
+      sol += BigInt(operation.lamports) + BigInt(operation.fee ?? 0);
+      usdc += BigInt(operation.usdc ?? 0);
+      funded.add(signature);
+    }
+  }
   for (const op of Object.values(store.state.moneyOperations ?? {})) {
     if (op.state !== "pending") continue;
     const quote = store.state.transferQuotes?.[op.id]?.quote;
     if (quote && op.payer === payer) sol += BigInt(quote.maximumDebit.lamports);
     if (quote?.asset === "USDC" && quote.kind !== "collect" && quote.payer === payer) usdc += BigInt(quote.credit.units!);
-    if (op.kind === "rating" && op.payer === payer) sol += BigInt(op.amount) + BigInt(op.fee);
+    if (op.payer === payer && (op.kind === "rating" || (op.kind === "fund" && !quote && !funded.has(op.receipt.signature))))
+      sol += BigInt(op.amount) + BigInt(op.fee);
   }
   return { sol, usdc };
 }

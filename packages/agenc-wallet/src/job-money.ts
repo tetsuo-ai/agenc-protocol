@@ -9,7 +9,7 @@ import { childHolds } from "./child-hire-store.js";
 import { countOrder, dropLimits, orderRefusal, type OrderCheck } from "./standing-limits.js";
 import type { AgentRecord, JobRecord, WalletState } from "./store.js";
 
-export type JobDeposits = { creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
+export type JobDeposits = { publication?: JobRecord["publication"]; creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
   firstRecordRent?: bigint; moderationFee?: bigint };
 const SINGLE_SIGNATURE_STEPS = 4n;

@@ -120,3 +120,23 @@ it("lets so many requests of one agent wait, and so much text of all of them", (
   while (room(state, Object.values(state.jobs)) < MAX_WAITING_BYTES) add(state, Object.keys(state.jobs).length, "needs_approval", "pending");
   expect(() => admitWaitingRequest(state, "agent_b", NOW)).toThrow(/wait for the owner's answer/);
 });
+
+it("keeps signatures, holds and unsettled daily charges when trimming by bytes", () => {
+  store = StateStore.open(file(), NOW);
+  store.update(draft => {
+    const receipt = { signature: "pending", lastValidBlockHeight: "250" };
+    add(draft, -1, "failed", "approved", { signatures: { hire: "pending" }, hireLastValidBlockHeight: "250" });
+    add(draft, -2, "failed", "approved", { hireFailed: true });
+    add(draft, -3, "done", "approved", { tidied: true, postingSend: { step: "cancel", ...receipt } });
+    add(draft, -4, "done", "approved", { tidied: true, contestPending: receipt });
+    add(draft, -5, "done", "approved", { tidied: true });
+    draft.reviewIntents = { "job_-5": { payer: "payer", agentId: null, rate: null, quoteId: "review", action: "approve",
+      createdAt: NOW, hashes: [], confirmed: false, receipt } };
+    add(draft, -6, "done", "approved", { tidied: true });
+    draft.moneyOperations = { rating: { id: "rating", jobId: "job_-6", fingerprint: "key", kind: "rating", payer: "agent",
+      recipient: "recipient", amount: "1", fee: "5000", state: "failed", receipt, allowance: { agentId: "agent_a", usdPerSol: 100 } } };
+    for (let index = 0; index < 460; index++) add(draft, index, "declined", "expired");
+  });
+  expect(store.state.jobs.job_0).toBeUndefined();
+  for (let index = 1; index <= 6; index++) expect(store.state.jobs["job_-" + index]).toBeDefined();
+});

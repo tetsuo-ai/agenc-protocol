@@ -108,7 +108,7 @@ export interface MoneyMethods {
   "wallet.usdcCredits": { params: Record<string, never>; result: UsdcCredit[] };
   "wallet.creditQuote": { params: CreditRequest; result: CreditQuote };
   "wallet.transferQuote": { params: TransferRequest; result: TransferQuote };
-  "wallet.confirmTransfer": { params: { id: string }; result: PaymentOutcome };
+  "wallet.confirmTransfer": { params: { id: string; retry?: true }; result: PaymentOutcome };
   "wallet.pendingTransfers": { params: Record<string, never>; result: { quote: TransferQuote | CreditQuote; outcome: PaymentOutcome }[] };
   "wallet.operationOutcome": { params: { id: string }; result: PaymentOutcome | null };
   "wallet.moneyHistory": { params: HistoryQuery; result: { query: Omit<HistoryQuery, "before">; next: HistoryCursor | null; rows: HistoryRow[]; gaps: { account: string; message: string }[];
