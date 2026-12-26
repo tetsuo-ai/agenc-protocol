@@ -3704,6 +3704,8 @@ export class AgencWallet {
     const listing = toAddress(id, "service");
     const hint = provider ? toAddress(provider, "provider") : undefined;
     const cache = this.#formListing(listing, version, hint);
+    // Who approves a job's words is asked once here, so that the first yes after a start does not wait for it.
+    if (!this.#approvers.length) void this.#moderatorsIn(this.#chain).catch(() => {});
     const [row] = await Promise.all([cache.listing, cache.availability]);
     if (row) this.#discovery.rememberListing(row, await this.#serviceContext([row], 0, null));
   }
