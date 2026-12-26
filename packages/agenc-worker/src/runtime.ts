@@ -265,6 +265,8 @@ export type WorkerContext = {
    * journal has no registration looks for one on the marketplace, and an answer that shows none is not enough to pay for one.
    */
   registeredBefore?: () => Promise<boolean>;
+  /** Only the first registration a person requested. Discovery and housekeeping run outside this scope. */
+  registrationReads?: (candidate: Address, register: () => Promise<WorkerAgent>) => Promise<WorkerAgent>;
   /** With `byHand`: whether the marketplace said since the start which jobs this worker holds. No new one is taken before that. */
   claimsKnown?: () => boolean;
   /** Signing + sending (the hot wallet is this client's signer/fee payer). */
@@ -824,17 +826,31 @@ export function buildPrompt(
 export async function ensureRegistered(
   ctx: WorkerContext,
 ): Promise<WorkerAgent> {
+  const prepare = ctx.registrationReads;
+  const previous = loadState(ctx.stateDir).agentIdHex;
+  const candidate = previous === null ? newAgentId() : hexToBytes(previous);
+  const target = prepare && (await findAgentPda({ agentId: candidate }))[0];
   let asked: Promise<boolean> | undefined;
   const registeredBefore = () => asked ??= ctx.registeredBefore?.() ?? Promise.resolve(false);
-  // The journal can be older than the registration. A new one is made only when the marketplace and the wallet know of none.
-  const own = (ctx.byHand || ctx.registeredBefore) && loadState(ctx.stateDir).agentIdHex === null
-    ? await findOwnRegistration(ctx.gpa, ctx.signer.address, registeredBefore) : null;
+  // A restored journal can be older than the registration. Read both sources before paying for another.
+  // Observe both rejections immediately even if the other read or the signing look fails.
+  if (prepare && ctx.registeredBefore) void registeredBefore().catch(() => {});
+  const search = (ctx.byHand || ctx.registeredBefore) && previous === null
+    ? findOwnRegistration(ctx.gpa, ctx.signer.address, registeredBefore) : Promise.resolve(null);
+  if (prepare && target) {
+    void search.catch(() => {});
+    return prepare(target, async () => register(ctx, await search, candidate, registeredBefore));
+  }
+  return register(ctx, await search, candidate, registeredBefore);
+}
+
+async function register(ctx: WorkerContext, own: Uint8Array | null, candidate: Uint8Array, registeredBefore: () => Promise<boolean>): Promise<WorkerAgent> {
   const state = loadState(ctx.stateDir);
   let agentId: Uint8Array;
   if (state.agentIdHex !== null) {
     agentId = hexToBytes(state.agentIdHex);
   } else {
-    agentId = own ?? newAgentId();
+    agentId = own ?? candidate;
     state.agentIdHex = bytesToHex(agentId);
     saveState(ctx.stateDir, state);
   }

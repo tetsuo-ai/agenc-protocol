@@ -336,6 +336,8 @@ export interface JobRecord {
   hireAttemptAt: number | null;
   /** While the funding signature can still land, keep checking its task. */
   hireLastValidBlockHeight?: string;
+  /** Reserves the signed debit while its receipt can still land, including after a restart. */
+  fundingPayer?: string;
   /** Its signed bytes, which the proof that it can never land needs. Gone once its outcome is known. */
   hireTransaction?: string;
   /** Times the network was too busy to take the hire at all. It is sent again a few times. */
@@ -345,7 +347,7 @@ export interface JobRecord {
   /** When the task was confirmed to exist (start of the posting clock). */
   hiredAt: number | null;
   /** One signed purchase step at a time, persisted before dispatch. */
-  postingSend?: import("./transport-scope.js").PendingListingSend & { step: "approval" | "activate" | "cancel" };
+  postingSend?: import("./transport-scope.js").PendingListingSend & { step: "approval" | "activate" | "cancel"; payer?: string; held?: string };
   /** A failed on-chain step may already have used its quoted fee. */
   postingStopped?: "approval" | "activate" | "cancel";
   /** Only a successful task read can expose unclaimed cancellation. Missing: not read yet, or the last look failed. */
@@ -563,6 +565,8 @@ export interface WalletState extends ChildHireState {
   /** Seller delivery cache and durable review-change timestamps. */
   reviewIntents?: Record<string, {
     payer: string; agentId: string | null; rate: number | null; reconciled?: boolean;
+    held?: string;
+    heldUsdc?: string;
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
     quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; /** Published, but only confirmed by the store, not read back (0.1.30). */ unread?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;

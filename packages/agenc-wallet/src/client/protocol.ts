@@ -262,6 +262,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     result: WalletMethods["market.post"]["result"];
   };
   /** Owner previews. These always wait for a separate approvals.decide. */
+  "wallet.prepareHire": { params: { listing: string; version?: string; provider?: string }; result: null };
   "wallet.quoteHire": WalletMethods["market.hire"];
   "wallet.quotePost": { params: WalletMethods["wallet.post"]["params"]; result: WalletMethods["market.post"]["result"] };
 
@@ -476,9 +477,11 @@ export interface ConfirmedJob {
 /** Server-pushed notification: something a panel should re-read. */
 export type WalletEvent =
   | { type: "overview" }
-  | { type: "job"; jobId: string; confirmed?: ConfirmedJob }
+  | { type: "job"; jobId: string; confirmed?: ConfirmedJob;
+      /** The RPC accepted the signed bytes. id is the approval, review quote or cancellation's job id. */
+      submitted?: { id: string; job: JobView; action: string } }
   | { type: "approval"; approvalId: string }
-  | { type: "activity"; entry?: ActivityView };
+  | { type: "activity"; entry?: ActivityView; submitted?: { method: string; id: string; signature: string } };
 
 export interface RpcRequest {
   id: number;

@@ -140,8 +140,9 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     const jobSpec = getTaskJobSpecDecoder().decode((await chain.readAccount(pointer))!);
     expect(await balance(payer)).toBe(8_000_000n);
     expect(rpc.sends).toHaveLength(3);
-    // Buyer has five probes, three sends and three confirmations. The fixture moderator adds one probe.
-    expect(rpc.reserveUnits - beforeHire).toBe(27 + 3);
+    // The buyer checks the co-signed moderator packet (3), sends three times (9)
+    // and sees three confirmations (3). Only the fixture shares the moderator's probe (3).
+    expect(rpc.reserveUnits - beforeHire).toBe(3 + 9 + 3 + 3);
     expect(state().jobs[job.id]).toMatchObject({
       task, payer: "main", mint: USDC, ownerApproved: true, phase: "active",
       signatures: { hire: rpc.sends[0]!.signature, approval: rpc.sends[1]!.signature, activate: rpc.sends[2]!.signature },
@@ -184,9 +185,16 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     fixture.setTreasury((await generateKeyPairSigner()).address);
     await refused("treasury");
     fixture.setTreasury(fixture.treasury);
-    rpc.setFault("fee");
-    await refused("fee");
-    rpc.setFault();
+    // Older transports still check the fee in the final packet simulation.
+    const prepare = chain.prepareSigning;
+    try {
+      delete chain.prepareSigning;
+      rpc.setFault("fee");
+      await refused("fee");
+    } finally {
+      if (prepare) chain.prepareSigning = prepare;
+      rpc.setFault();
+    }
     let signature = "";
     rpc.onSend((sig, wire) => {
       expect(state().reviewIntents?.[job.id]).toMatchObject({
@@ -199,11 +207,11 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     const beforeAccept = rpc.reserveUnits;
     const result = await approve();
     expect(result.status).toBe("paid");
-    // One fresh sizing probe and one final packet check before signing.
-    expect(rpc.reserveUnits - beforeAccept).toBe(10);
+    // Preflight on the signed packet (3) and one status read (1).
+    expect(rpc.reserveUnits - beforeAccept).toBe(3 + 1);
     expect(signature).not.toBe("");
     expect(signed).toHaveBeenCalled();
-    expect(rpc.reads.filter(keys => keys.includes(table))).toContainEqual([table, protocol]);
+    expect(rpc.reads.some(keys => keys.includes(table) && keys.includes(protocol))).toBe(true);
     expect(state().jobs[job.id]!.signatures.accept).toBe(signature);
     const verify = async () => {
       expect(state().reviewIntents?.[job.id]).toMatchObject({ confirmed: true, reconciled: true, receipt: { signature } });

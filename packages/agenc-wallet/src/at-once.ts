@@ -1,5 +1,6 @@
 // What one step needs of the chain comes from one look at it: a few requests instead of twenty, and the same moment for all of it.
 // For figures that are shown, and for the checks of a step. Right before a signature a step takes a new look.
+import { findProtocolConfigPda } from "@tetsuo-ai/marketplace-sdk";
 import { address, type Address } from "@solana/kit";
 import type { SigningStep } from "./priority-fee.js";
 import { currentApproval } from "./approved-send.js";
@@ -47,14 +48,17 @@ export async function atOnce(chain: Chain, accounts: readonly Address[]): Promis
 // Key by the freshly assembled snapshot itself. A displayed quote has no
 // entry. Only the step that took the look can consume it, once.
 const inputs = new WeakMap<Chain, SigningInputs>();
-export async function signingLook(chain: Chain, accounts: readonly Address[], payer: Address, task?: Address, kind?: "tokenPayment" | "moderation") {
+export async function signingLook(chain: Chain, accounts: readonly Address[], payer: Address, task?: Address, kind?: "tokenPayment" | "moderation" | "transfer", prepared?: SigningInputs) {
   if (!chain.prepareSigning || !currentApproval()) return atOnce(chain, accounts);
-  const [ready, look] = await Promise.all([chain.prepareSigning(payer, task, kind), atOnce(chain, accounts)]);
+  const protocol = kind === "tokenPayment" ? (await findProtocolConfigPda())[0] : undefined;
+  const [ready, look] = await Promise.all([
+    prepared ?? chain.prepareSigning(payer, task, kind, protocol), atOnce(chain, protocol ? [protocol, ...accounts] : accounts),
+  ]);
   inputs.set(look, ready);
   return look;
 }
 
-export function withSigningLook<T>(look: Chain | undefined, step: SigningStep | "moderation", send: () => Promise<T>): Promise<T> {
+export function withSigningLook<T>(look: Chain | undefined, step: SigningStep | "moderation" | "transfer", send: () => Promise<T>): Promise<T> {
   const ready = look && inputs.get(look);
   if (!look || !ready || !currentApproval()) return send();
   inputs.delete(look);

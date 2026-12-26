@@ -127,14 +127,17 @@ export const signedRpc = new AsyncLocalStorage<SignedAttempt>();
 const sizing = new AsyncLocalStorage<{ full: boolean; refused?: string }>();
 export const fullAllowance = () => sizing.getStore()?.full === true;
 
-export function noteUnitRefusal(signature: string, reply: unknown, request: unknown) {
+export function noteUnitRefusal(signature: string, reply: unknown, request: unknown, limit: number) {
   const turn = sizing.getStore();
   if (!turn || turn.full || signature !== signedRpc.getStore()?.original) return;
-  const response = reply as { id?: unknown; error?: { code?: number; data?: { err?: { InstructionError?: unknown } } } };
+  const response = reply as { id?: unknown; error?: { code?: number; data?: { unitsConsumed?: unknown; err?: { InstructionError?: unknown } } } };
   const id = (request as { id?: unknown }).id;
   if (id == null || !response || response.id !== id || "result" in response || response.error?.code !== -32002) return;
   const problem = response.error.data?.err?.InstructionError;
-  if (Array.isArray(problem) && problem.length === 2 && problem[1] === "ComputationalBudgetExceeded")
+  if (!Array.isArray(problem) || problem.length !== 2 || !Number.isInteger(problem[0])) return;
+  const used = response.error.data?.unitsConsumed;
+  if (problem[1] === "ComputationalBudgetExceeded" || (problem[1] === "ProgramFailedToComplete" &&
+      typeof used === "number" && Number.isSafeInteger(used) && used >= limit && limit > 0))
     turn.refused = signature;
 }
 

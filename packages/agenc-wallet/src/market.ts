@@ -2185,7 +2185,7 @@ export async function sendCreateListing(
       return [await listingRent(look), fresh.rent];
     } }, options)).signature;
   }
-  const result = await chain.clientFor(provider).createServiceListing(input,options);
+  const result = await chain.clientFor(provider, { service: true }).createServiceListing(input,options);
   return result.signature;
 }
 
@@ -2221,7 +2221,7 @@ export async function sendUpdateListing(
         operator: input.terms.operator ? address(input.terms.operator) : SYSTEM_PROGRAM_ADDRESS,
         operatorFeeBps: input.terms.operatorFeeBps,
       });
-    const result = await chain.clientFor(provider).send([input.mint ? await tokenPriceUpdate(ix) : ix],assertAuthorized ? {assertAuthorized} : undefined);
+    const result = await chain.clientFor(provider, { service: true }).send([input.mint ? await tokenPriceUpdate(ix) : ix],assertAuthorized ? {assertAuthorized} : undefined);
     return result.signature;
   });
 }
@@ -2267,7 +2267,7 @@ export async function sendListingStates(
       batch.map((listing) => facade.setServiceListingState({ listing, authority: provider, providerAgent, state })),
     );
     const signature = await withListingOperation({ kind: "state", state, listings: batch, lamports: "0" },
-      async () => (await chain.clientFor(provider).send(instructions,assertAuthorized ? {assertAuthorized} : undefined)).signature);
+      async () => (await chain.clientFor(provider, { service: true }).send(instructions,assertAuthorized ? {assertAuthorized} : undefined)).signature);
     for (const listing of batch) sent.set(listing, signature);
   }
   return sent;

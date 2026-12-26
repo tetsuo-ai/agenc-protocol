@@ -105,11 +105,12 @@ export async function missingPublicFiles(...args: Parameters<typeof checkPublicF
 
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
 export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[] | undefined,
-  options: { onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean;
+  options: { delivery?: Promise<Uint8Array | undefined>; onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean;
     automatic?: "change" | "reject"; cached?: JobResult | null; contest?: boolean; verified?: (name?: string) => void } = {}): Promise<RequiredFileCheck> {
   const { onMiss, payment } = options;
   let absent = false;
-  const result = await services.fetchResult({ proofHashHex, resultData, onMiss: why => {
+  const bytes = await options.delivery;
+  const result = bytes ? { bytes } : await services.fetchResult({ proofHashHex, resultData, onMiss: why => {
     absent = why === "unpublished";
     onMiss?.(why);
   } }).catch(unavailable);

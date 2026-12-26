@@ -284,6 +284,7 @@ export interface EarnAgent {
   waitingHires?: (worker: Address) => Promise<readonly { task: Address; listing: Address }[]>;
   /** Whether it registered before, as far as its own records and transactions say (`WorkerContext.registeredBefore`). */
   registeredBefore?: () => Promise<boolean>;
+  registrationReads?: (candidate: Address, register: () => Promise<WorkerAgent>) => Promise<WorkerAgent>;
   chooseOpenJobs?: () => boolean;
   admitsListing?: (listing: Address, chosen: boolean) => boolean;
   capabilities?: bigint;
@@ -1779,6 +1780,7 @@ export class EarnHost {
       ...(agent.chooseHires && { chooseHires: agent.chooseHires }),
       ...(agent.waitingHires && { waitingHires: agent.waitingHires }),
       ...(agent.registeredBefore && { registeredBefore: agent.registeredBefore }),
+      ...(agent.registrationReads && { registrationReads: agent.registrationReads }),
       onWorkerReady: (dispatch, read) => {
         const counted = (lane: WorkerDispatch): WorkerDispatch => async work => {
           entry.steps += 1;
@@ -2180,7 +2182,7 @@ export class EarnHost {
       ...(this.#options.oneJob && { oneJob: this.#options.oneJob }),
       ...(this.#selectedReader ? { fetchUri: this.#selectedReader } : this.#options.innerContentHosts === true && {
         fetchUri: createPublicUriFetcher({ maxBytes: DEFAULT_MAX_JOB_SPEC_BYTES, firstPartyHosts: AGENC_CONTENT_HOSTS }) }),
-      client: this.#chain.clientFor(agent.signer),
+      client: this.#chain.clientFor(agent.signer, agent.registrationReads ? { service: true } : undefined),
       tokenClaimClient: (signer, fee) => {
         if (fee === undefined) throw new WalletError("NOT_AVAILABLE", "Check the network fee before claiming.");
         return this.#chain.clientFor(signer, { expectedFee: fee });

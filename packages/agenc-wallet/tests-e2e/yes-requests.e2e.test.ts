@@ -15,6 +15,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
+import { RpcLimit } from "../src/rpc-limit.js";
 import { approvedSend } from "../src/approved-send.js";
 import { reviewAccounts } from "../src/review.js";
 import { sendDisputeTurnDown } from "../src/market.js";
@@ -29,6 +30,7 @@ import { allowlist, ata, tokenFunds, USDC } from "../src/token.js";
 import { AgencWallet } from "../src/wallet.js";
 import { ownerShown } from "./harness.js";
 import { startupHire } from "./startup-hire.js";
+import { networkClock } from "./button-network.js";
 import { vmRpc } from "./startup-rpc.js";
 
 let close: (() => Promise<void>) | undefined;
@@ -60,11 +62,14 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     { ...row, listing: poem, name: "Salt poem", priceLamports: 30_000_000n, operatorFeeBps: 0, operator: null, specHashHex: values.bytesToHex(specHash) }];
   const rpc = vmRpc(svm), asked: Asked[] = [], context = () => ({ slot: Number(svm.getClock().slot) });
   /** What others ask on this connection is not the wallet's. */
-  let rejectUnits = 0;
+  let rejectUnits = 0, exhaust: boolean | undefined;
+  let disconnected = false, missed = 0;
+  const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 8, now: () => Date.now() + missed });
   let quiet = 0, onRequest: ((request: Asked) => void | Promise<void>) | undefined;
   const aside = async <T>(work: () => Promise<T>) => { quiet++; try { return await work(); } finally { quiet--; } };
-  const chain: Chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0, rewardLookupTable: { address: table, mint: USDC },
+  const chain: Chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", limit, rewardLookupTable: { address: table, mint: USDC },
     transport: async ({ payload }) => {
+      if (disconnected) { missed += 180_000; throw new Error("Offline"); }
       const request = payload as Parameters<typeof rpc.respond>[0], keys = request.params?.[0];
       if (!quiet) {
         const config = request.params?.[1] as { commitment?: string } | undefined;
@@ -77,7 +82,8 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
       if (request.method === "sendTransaction" && rejectUnits > 0) {
         rejectUnits--;
         return { jsonrpc: "2.0", id: request.id, error: { code: -32002, message: "Simulation failed",
-          data: { err: { InstructionError: [2, "ComputationalBudgetExceeded"] }, logs: [] } } } as never;
+          data: { err: { InstructionError: [2, exhaust === undefined ? "ComputationalBudgetExceeded" : "ProgramFailedToComplete"] },
+            unitsConsumed: wireBudget(getTransactionDecoder().decode(Buffer.from(String(keys), "base64")))!.computeUnitLimit - (exhaust === false ? 1 : 0), logs: [] } } } as never;
       }
       const result = request.method === "getTransaction" && keys === receipt?.signature && !receipt?.final ? null
         : request.method === "getSignatureStatuses" && receipt?.final && Array.isArray(keys) && keys.length === 1 && keys[0] === receipt.signature
@@ -88,11 +94,20 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
       return { jsonrpc: "2.0", id: request.id, result } as never;
     } });
   const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-")), clock = { ahead: 0 };
-  const wallet = await AgencWallet.open({ dataDir, unlockSecret: randomBytes(32), chain, prices: pythPrice(chain), now: () => Date.now() + clock.ahead, services: { ...sandbox.services,
+  const secret = randomBytes(32);
+  const open = () => AgencWallet.open({ dataDir, unlockSecret: Buffer.from(secret), chain, prices: pythPrice(chain), now: () => Date.now() + clock.ahead, services: { ...sandbox.services,
     trustedModerators: async () => [moderator.address],
+    async postChangeRequest(...args) {
+      await timing?.request("postNote");
+      await sandbox.services.postChangeRequest!(...args);
+      await timing?.request("getNote");
+    },
     async fetchResult(input) { await timing?.request("result"); return sandbox.services.fetchResult(input); },
     async fetchFile(...args) { await timing?.request("file"); return sandbox.services.fetchFile(...args); },
-    listServices: async filters => services.filter(service => !filters?.listing || service.listing === filters.listing),
+    async listServices(filters) {
+      await timing?.request("listing");
+      return services.filter(service => !filters?.listing || service.listing === filters.listing);
+    },
     async publishJobSpec(input) { asked.push({ method: "publish", keys: [] }); await timing?.request("publish"); return sandbox.services.publishJobSpec(input); },
     // The approver sizes and prices its transaction by itself, as the genuine one does.
     attestTask: input => aside(async () => {
@@ -105,7 +120,14 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
       const priced = compileTransaction({ ...body, instructions: [getSetComputeUnitLimitInstruction(budget.computeUnitLimit), getSetComputeUnitPriceInstruction(budget.computeUnitPrice), ...body.instructions] } as Parameters<typeof compileTransaction>[0]);
       return { ...payment, transaction: Uint8Array.from(getTransactionEncoder().encode(await partiallySignTransaction([moderator.signer.keyPair], priced))) };
     }) } });
-  close = async () => { await wallet.close(); rmSync(dataDir, { recursive: true, force: true }); };
+  const wallet = await open();
+  let current = wallet;
+  const restart = async () => {
+    await current.close();
+    disconnected = false;
+    return current = await open();
+  };
+  close = async () => { await current.close(); rmSync(dataDir, { recursive: true, force: true }); };
   const main = address(wallet.mainAddress);
   sandbox.fund(main, 5_000_000_000n);
   await setBalance(main, 10_000_000n);
@@ -132,7 +154,7 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     }
     await fixture.submit(chain, task, Uint8Array.from(spec.jobSpecHash), createHash("sha256").update(body).digest());
   });
-  return { ...fixture, chain, sends: rpc.sends, refuse: (n: number) => { rejectUnits = n; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
+  return { ...fixture, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean) => { rejectUnits = n; exhaust = meter; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
 /** The blockhash, fee and final account batches now start together. Never
@@ -390,42 +412,6 @@ it("a price never misses money that came in since the last one", async () => {
   await expect(price("Too dear.", parseUsdc("60")!)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
 });
 
-// Delay only the wire. The VM runs the signed bytes, including preflight. Delay visibility
-// of their status independently of the HTTP reply. The moderator uses a separate connection.
-function networkClock() {
-  let start = 0;
-  const sent = new Map<string, number>();
-  const calls: { method: string; at: number }[] = [];
-  return {
-    async request(method: string) {
-      if (!start) return;
-      calls.push({ method, at: Date.now() - start });
-      await new Promise(resolve => setTimeout(resolve, method === "attest" ? 450 : 150));
-    },
-    reply(method: string, keys: unknown, result: unknown) {
-      if (!start) return;
-      if (method === "sendTransaction") sent.set(String(result), Date.now() - 150);
-      if (method === "getSignatureStatuses") {
-        const { value } = result as { value: unknown[] };
-        for (const [i, key] of (keys as string[]).entries())
-          if (Date.now() - (sent.get(key) ?? 0) < 1300) value[i] = null;
-      }
-    },
-    async press<T>(name: string, work: () => Promise<T>) {
-      calls.length = 0;
-      start = Date.now();
-      try {
-        const result = await work();
-        const sends = calls.filter(c => c.method === "sendTransaction");
-        console.log(name, Date.now() - start, calls.length, calls.map(c => c.at + " " + c.method).join(", "));
-        expect.soft(sends[0]?.at, name).toBeLessThan(500);
-        expect.soft(calls.filter(c => c.method === "getEpochInfo"), name).toHaveLength(0);
-        return result;
-      } finally { start = 0; }
-    },
-  };
-}
-
 it("sends a post, cancellation, hire and payment promptly with 150 ms answers", async () => {
   const net = networkClock();
   const { wallet, hire, deliver } = await market(undefined, net);
@@ -487,10 +473,10 @@ it.each((["SOL", "USDC"] as const).flatMap(currency =>
     });
   }, 60_000);
 
-it("takes a fresh look and signs once more only on a compute preflight refusal", async () => {
+it.each([undefined, true])("takes a fresh look and signs once more only on a compute preflight refusal (loader %s)", async meter => {
   const { wallet, hire, refuse, sends, yes } = await market();
   const approval = await hire("USDC");
-  refuse(1);
+  refuse(1, meter);
   const { value, steps } = await yes(() => wallet.decideApproval(approval.id, true));
   expect(value.status).toBe("waiting");
   expect(steps).toHaveLength(5);
@@ -514,4 +500,134 @@ it("checks the same delivery again when the node refused the payment for units",
   expect(value.status).toBe("paid");
   expect(sends.length - before).toBe(1);
   expect(wireBudget(sends.at(-1)!.tx)?.computeUnitLimit).toBe(1_400_000);
+});
+it("answers each funding signature once and starts a second purchase before the first confirms", async () => {
+  const { wallet, on, sent } = await market();
+  const post = async (request: string) => (await wallet.quotePost({ request, reward: { usdCents: 50 } })).approval!;
+  // Pay for the shared posting record once.
+  await wallet.decideApproval((await post("A short poem about the hills.")).id, true);
+  const a = await post("Write about the sea."), b = await post("Write about the moon.");
+  const submissions: string[] = [];
+  wallet.on(e => { if (e.type === "job" && e.submitted) submissions.push(e.submitted.id); });
+  let unblock!: () => void, polling!: () => void;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  const firstLook = new Promise<void>(resolve => { polling = resolve; });
+  const before = sent();
+  on(async ({ method }) => { if (method === "getSignatureStatuses") { polling(); await blocked; } });
+  const first = wallet.decideApproval(a.id, true);
+  await firstLook;
+  const second = wallet.decideApproval(b.id, true);
+  try {
+    await expect.poll(() => sent() - before, { timeout: 1500 }).toBe(2);
+    expect(submissions).toEqual([a.id, b.id]);
+  } finally {
+    unblock();
+    await Promise.allSettled([first, second]);
+  }
+  expect((await first).status).toBe("waiting");
+  expect((await second).status).toBe("waiting");
+  expect(submissions).toEqual([a.id, b.id]);
+});
+
+
+it.each([[1, false, 1], [2, true, 2]] as const)("limits a loader refusal to one extra attempt only at the ceiling (%i)", async (count, meter, attempts) => {
+  const { wallet, hire, refuse, sends, yes } = await market();
+  const approval = await hire("USDC");
+  refuse(count, meter);
+  const { steps } = await yes(() => wallet.decideApproval(approval.id, true));
+  expect(steps.length - 1).toBe(attempts);
+  expect(sends).toHaveLength(0);
+});
+
+it("after opening the form, prices a hire and post in one round", async () => {
+  const net = networkClock();
+  const { wallet, hire, listing, providerAgent } = await market(undefined, net);
+  await wallet.prepareHire(listing, "1", providerAgent);
+  expect((await net.quote("Hire quote", () => hire("USDC"))).price.units).toBe("2000000");
+  expect((await net.quote("Post quote", () => wallet.quotePost({ request: "Salt report", reward: parseUsdc("1")! }))).approval).toBeTruthy();
+});
+
+it("recovers a post closed at the send without a second payment", async () => {
+  const { wallet, restart, disconnect, sent } = await market();
+  const post = (await wallet.quotePost({ request: "Write about the sea.", reward: { usdCents: 50 } })).approval!;
+  let closing: Promise<void> | undefined;
+  wallet.on(event => {
+    if (event.type !== "job" || event.submitted?.id !== post.id) return;
+    disconnect();
+    closing = wallet.close();
+  });
+  await wallet.decideApproval(post.id, true).catch(() => undefined);
+  expect(closing).toBeDefined();
+  await closing;
+  expect(sent()).toBe(1);
+  const reopened = await restart();
+  await reopened.tick();
+  expect((await reopened.getJob(post.jobId, true)).status).toBe("waiting");
+  expect(sent()).toBe(3);
+});
+
+it("counts a submitted USDC debit when the second yes sees the balance before it", async () => {
+  const { wallet, on, sent, main, setBalance } = await market();
+  const setup = await wallet.quotePost({ request: "Write about the wind.", reward: { usdCents: 50 } });
+  await wallet.decideApproval(setup.approval!.id, true);
+  const before = sent();
+  await setBalance(main, 2_500_000n);
+  const post = async (request: string) => (await wallet.quotePost({ request, reward: { mint: USDC, decimals: 6, units: "2000000" } })).approval!;
+  const a = await post("Write about the sea."), b = await post("Write about the moon.");
+  let release!: () => void, polling!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; }), checking = new Promise<void>(resolve => { polling = resolve; });
+  on(async ({ method }) => { if (method === "getSignatureStatuses") { polling(); await gate; } });
+  const first = wallet.decideApproval(a.id, true);
+  await checking;
+  try {
+    await setBalance(main, 2_500_000n);
+    let answered = false;
+    const second = wallet.decideApproval(b.id, true).catch(() => undefined).finally(() => { answered = true; });
+    await expect.poll(() => answered || sent() > before + 1, { timeout: 1500 }).toBe(true);
+    expect(sent() - before).toBe(1);
+    expect((await second)?.status).not.toBe("waiting");
+  } finally {
+    release();
+    await first;
+  }
+});
+
+it.each(["change", "reject", "rate"] as const)("times %s with 150 ms answers", async action => {
+  const net = networkClock();
+  const { wallet, hire, deliver, chain, worker, providerAgent } = await market(undefined, net);
+  const sol = action === "rate";
+  const job = await wallet.decideApproval((await hire(sol ? "SOL" : "USDC")).id, true), task = job.task as Address;
+  await deliver(task, sol);
+  await wallet.getJob(job.id, true);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  const seen = await ownerShown(wallet, job.id, quote!);
+  if (action === "rate") {
+    await wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, seen);
+    await wallet.getJob(job.id, true);
+    const rating = await wallet.quoteRating(job.id, 4, true);
+    expect((await net.press("Rate", () => wallet.rateJob(job.id, 4, true, undefined, rating.id))).rating).toBe(4);
+    return;
+  }
+  const review = await wallet.draftReview(job.id, action, "It needs a heading.");
+  const answer = await net.press(action, () => wallet.confirmReview(job.id, review, true));
+  expect(answer.status).toBe(action === "change" ? "changes_requested" : "in_review");
+  if (action === "reject") await net.press("Dispute", () => approvedSend(async () => {
+    if (!chain.prepareSigning) {
+      await sendDisputeTurnDown(chain, worker, task, providerAgent);
+      return;
+    }
+    const accounts = [...await reviewAccounts(task, providerAgent, worker.address),
+      (await findProtocolConfigPda())[0], providerAgent, await ata(worker.address)];
+    const look = await signingLook(chain, accounts, worker.address, task);
+    await withSigningLook(look, "dispute", () => sendDisputeTurnDown(look, worker, task, providerAgent));
+  }));
+});
+
+it("times sending money out with 150 ms answers", async () => {
+  const net = networkClock(), { wallet } = await market(undefined, net), { address: to } = await generateKeyPairSigner();
+  for (const amount of [{ asset: "USDC", amount: { units: "1000000" } }, { asset: "SOL", amount: { lamports: "20000000" } }] as const) {
+    const quote = await wallet.quoteTransfer({ kind: "withdraw", to, ...amount });
+    const result = await net.press("Send " + amount.asset, () => wallet.confirmTransfer(quote.id));
+    expect(result.state).toBe("confirmed");
+  }
 });

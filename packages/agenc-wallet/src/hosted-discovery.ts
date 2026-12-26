@@ -257,9 +257,28 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
 
   const providers = new Map<string, ReturnType<typeof catalogIndex>>();
 
-  async function exactListing(id: string, state: ServiceState): Promise<ListedService[]> {
+  function others(state: ServiceState, provider: string) {
+    const key = state + provider;
+    let siblings = providers.get(key);
+    if (!siblings) {
+      siblings = catalogIndex(state, provider);
+      if (providers.size >= 16) providers.delete(providers.keys().next().value!);
+      providers.set(key, siblings);
+    }
+    return siblings;
+  }
+
+  async function exactListing(id: string, state: ServiceState, provider?: string): Promise<ListedService[]> {
     if (!safeAddress(id)) return [];
     const path = encodeURIComponent(id);
+    // A provider passed by the form is only a read hint. The card and
+    // siblings below still have to match the listing we actually read.
+    if (provider && safeAddress(provider)) {
+      const index = others(state, provider);
+      if (!index.cached()) void Promise.resolve(index.load()).catch(() => {});
+    }
+    const cardRead = state === "active" ? read(`/listings/${path}/agent-card.json`, 5_000) : undefined;
+    void cardRead?.catch(() => {});
     const detail = await read(`/api/explorer/listings/${path}`, 5_000);
     if (detail.status === 404) return [];
     const listing = record(record(detail.body)?.listing);
@@ -270,20 +289,14 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     if (!row) return [];
     if (state === "active") {
       // The explorer includes diagnostic listings. Require the site's hireability verdict for this ID.
-      const reply = await read(`/listings/${path}/agent-card.json`, 5_000);
+      const reply = await cardRead!;
       const card = record(reply.body);
       if (reply.status !== 200 || card?.id !== id || card.providerAgent !== row.base.providerAgent) {
         throw new WalletError("NETWORK", "The service's availability could not be checked.");
       }
       if (record(card.hireability)?.hireable !== true) return [];
     }
-    const key = state + row.base.providerAgent;
-    let siblings = providers.get(key);
-    if (!siblings) {
-      siblings = catalogIndex(state, row.base.providerAgent);
-      if (providers.size >= 16) providers.delete(providers.keys().next().value!);
-      providers.set(key, siblings);
-    }
+    const siblings = others(state, row.base.providerAgent);
     const other = siblings.cached();
     if (other) return [row, ...other.filter((entry) => entry.base.listing !== id)];
     // The provider profile also lists its other offers. Load them off the cold ID path.
@@ -331,7 +344,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         index = catalogIndex(state);
         indexes.set(state, index);
       }
-      const listed = index.cached() ?? (filters?.listing ? await exactListing(filters.listing, state) : await index.load());
+      const listed = index.cached() ?? (filters?.listing ? await exactListing(filters.listing, state, filters.provider) : await index.load());
       // Provider profiles use the catalog, even on a narrow search. Fetch provider-hosted
       // descriptions only for candidates that could reach the result page.
       const describeMatch = (entry: ListedService): CatalogRow => {

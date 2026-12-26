@@ -51,7 +51,7 @@ export interface ComputeBudget {
  * creation. See the signed LiteSVM measurements in yes-requests. */
 export const STEP_UNITS = {
   hire: 350_000, request: 260_000, activate: 120_000, approve: 320_000,
-  change: 160_000, reject: 210_000, dispute: 140_000, cancel: 180_000,
+  change: 160_000, reject: 210_000, dispute: 140_000, cancel: 180_000, rate: 200_000, service: 400_000,
 } as const;
 export type SigningStep = keyof typeof STEP_UNITS;
 export const YES_UNIT_PRICE = 20_000n;
@@ -139,6 +139,10 @@ export const feeQuote = new AsyncLocalStorage<{
   prices: Map<string, bigint>;
   /** CU limits only, scoped to one work card. No balances or execution results. */
   workSizes?: Map<string, number>;
+  /** Only addresses, so the final check can ask for them all at once. */
+  workKeys?: Set<Address>;
+  /** Only a transfer's measured limit. The current price and all amounts are checked anew. */
+  transferSizes?: Map<string, number>;
   /** Exact messages that passed a priced check during this decision. */
   checked?: Set<string>;
   expectedFee?: bigint;
@@ -291,7 +295,7 @@ export async function estimateBudget(
   const transaction = simulationTransaction(payer, instructions, { computeUnitLimit: MAX_UNITS, computeUnitPrice: 0n }, lookupTables);
   const terms = feeQuote.getStore();
   const cap = terms?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS;
-  const key = terms?.workSizes && createHash("sha256").update(Buffer.from(transaction.messageBytes))
+  const key = (terms?.workSizes || terms?.transferSizes) && createHash("sha256").update(Buffer.from(transaction.messageBytes))
     .update(JSON.stringify([lookupTables, String(configuredFloor), String(cap)])).digest("hex");
   const sample = () => localUnitPrice(rpc, writeLocks(payer, instructions), configuredFloor);
   let sampled: bigint | undefined;
@@ -305,6 +309,8 @@ export async function estimateBudget(
   // An approval checks the priced packet again (including CU consumption,
   // fee and transfers). The SDK may take that size only after this check,
   // and still runs its final simulation with the dispatch blockhash.
+  const measured = key && terms?.transferSizes?.get(key);
+  if (measured) return { ...await priceFor(measured), key, reused: true };
   const size = key && terms?.workSizes?.get(key);
   if (key && workPreview) terms?.checked?.delete(key);
   if (key && size && (workPreview || terms?.checked?.has(key))) {
@@ -345,5 +351,10 @@ export async function estimateBudget(
     : payerRent ? await probe(rpc, simulationTransaction(payer, instructions, budget, lookupTables)) : undefined;
   if (payerRent && priced?.value.err !== null)
     throw new WalletError("NOT_AVAILABLE", "The transaction cannot pay the quoted network fee.");
+  if (key && terms?.transferSizes) {
+    const sizes = terms.transferSizes;
+    if (sizes.size >= 128) sizes.delete(sizes.keys().next().value!);
+    sizes.set(key, budget.computeUnitLimit);
+  }
   return { budget, fee, priced, key, reused: false };
 }

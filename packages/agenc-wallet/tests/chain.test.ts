@@ -130,7 +130,7 @@ describe("a paced endpoint", () => {
       () => 400 - options.now());
     const results = await run(Promise.allSettled([...reads, payment]));
     expect(starts[2]?.id).toBe("payment");
-    expect(starts[2]?.at).toBeCloseTo(1000 / 6);
+    expect(starts[2]?.at).toBe(0);
     expect(results.every(result => result.status === "fulfilled")).toBe(true);
     expect(starts).toHaveLength(9);
   });
@@ -202,7 +202,7 @@ describe("a paced endpoint", () => {
     await expect(limit.run(async () => 1, { wait: "poll" })).rejects.toThrow(RpcBusyError);
     stall(5 * 60_000);
     const after = await run(pass());
-    expect(await run(pass())).toBe(after);
+    for (let i = 0; i < 3; i++) expect(await run(pass())).toBeCloseTo(after);
     expect(await run(pass()) - after).toBeCloseTo(1000 / 6);
   });
 
@@ -216,6 +216,14 @@ describe("a paced endpoint", () => {
     expect(starts).toHaveLength(30);
     for (const { at } of starts)
       expect(starts.filter(s => s.at > at - 1_000 && s.at <= at).length).toBeLessThanOrEqual(8);
+  });
+
+  it("gives a press four immediate personal turns then keeps six per second", async () => {
+    const { starts, base, options, call, run } = setup();
+    const transport = limitedTransport(base, limited(options, rpcLimitFor("rpc.example")));
+    await run(approvedSend(() => Promise.all([1, 2, 3, 4, 5].map(id => call(transport, id)))));
+    expect(starts.slice(0, 4).map(entry => entry.at)).toEqual([0, 0, 0, 0]);
+    expect(starts[4]!.at).toBeGreaterThanOrEqual(166);
   });
 
   it("still honors an explicit zero gap", async () => {

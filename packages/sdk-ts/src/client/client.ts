@@ -261,7 +261,7 @@ export type MarketplaceClientConfig = MarketplaceClientConnectionConfig & {
   rewardLookupTable?: RewardLookupTable;
   /** With a measured compute allowance and mandatory node preflight, omit the
    * extra unsigned simulation. All message and signature checks still run. */
-  rewardPreflight?: boolean;
+  rewardPreflight?: boolean | (() => boolean);
   /** The signer used as fee payer and embedded transaction signer. */
   signer: TransactionSigner;
   /**
@@ -649,7 +649,7 @@ export function createMarketplaceClient(
   const rewardLookupTable = config.rewardLookupTable && Object.freeze({
     address: address(config.rewardLookupTable.address), mint: address(config.rewardLookupTable.mint),
   });
-  const rewardPreflight = config.rewardPreflight === true;
+  const rewardPreflight = config.rewardPreflight;
   const allowResign = config.allowResign !== false;
   const defaultMaxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
   const defaultReferrer =
@@ -943,7 +943,8 @@ export function createMarketplaceClient(
         // blockhash, so a retry is a new signature over a new lifetime.
         const signers = getSignersFromTransactionMessage(message);
         const validation = reward
-          ? await simulateRewardPacket(transport, compileTransaction(message), allInstructions, signers, rewardPreflight)
+          ? await simulateRewardPacket(transport, compileTransaction(message), allInstructions, signers,
+              typeof rewardPreflight === "function" ? rewardPreflight() : rewardPreflight === true)
           : undefined;
         signedTransaction = (await (admit || validation
           ? signTransactionWithSigners(

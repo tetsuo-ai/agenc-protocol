@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { noteUnitRefusal, approvedRead, currentApproval, currentRequest, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
+import { fullAllowance, noteUnitRefusal, approvedRead, currentApproval, currentRequest, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
@@ -64,7 +64,7 @@ import { AGENC_RPC_HOSTS, PUBLIC_STAND_IN, RpcBusyError, RpcLimit, refusedStatus
 import { batchStatuses, httpTransport, marketplaceTransport, publicTransport, refusalsInAnswers } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
 import { answerBegins, FOR_AGENC, FOR_OWN_PROVIDER, onOneConnection, StandIn } from "./stand-in.js";
-import { abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
+import { transportSubmitted, abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
 
 export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111");
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
@@ -91,10 +91,12 @@ export interface SigningInputs {
   lookup?: Awaited<ReturnType<NonNullable<Transport["getRewardLookupAccounts"]>>>;
   latest: Awaited<ReturnType<Transport["getLatestBlockhash"]>>;
 }
-export const signingRound = new AsyncLocalStorage<SigningInputs & { look: Chain; step: SigningStep | "moderation" }>();
+export const signingRound = new AsyncLocalStorage<SigningInputs & { look: Chain; step: SigningStep | "moderation" | "transfer" }>();
 
 export interface Chain {
-  prepareSigning?(payer: Address, task?: Address, kind?: "tokenPayment" | "moderation"): Promise<SigningInputs>;
+  warmPrice?(payer: Address, task: Address): void;
+  withSigningReads?<T>(keys: readonly Address[], run: () => Promise<T>, seller?: Address): Promise<T>;
+  prepareSigning?(payer: Address, task?: Address, kind?: "tokenPayment" | "moderation" | "transfer", protocol?: Address): Promise<SigningInputs>;
 
   /** The calls this connection handed out since the last summary (the wallet logs them every 10 minutes). */
   rpcCalls?: import("./rpc-limit.js").RpcCallLog;
@@ -136,7 +138,7 @@ export interface Chain {
    * program unless the program is on the revision this service signs for
    * (`assertSigningRevision`).
    */
-  clientFor(signer: TransactionSigner, options?: { review?: boolean; expectedFee?: bigint }): MarketplaceClient;
+  clientFor(signer: TransactionSigner, options?: { review?: boolean; expectedFee?: bigint; service?: boolean }): MarketplaceClient;
   /**
    * Send a transaction that was built somewhere else, once it carries every
    * signature it needs. Returns its signature when it is confirmed. The
@@ -408,8 +410,14 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     try {
       const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
       const result = step && !attempt && read ? await approvedRead(step, limit, call, waiting, leaves) : await call();
-      if (sending && !copy && attempt?.original && signature && signingRound.getStore() && signingRound.getStore()?.step !== "moderation")
-        noteUnitRefusal(signature, result, config.payload);
+      if (sending && !copy && attempt?.original && signature && (result as { error?: unknown })?.error) {
+        const step = signingRound.getStore()?.step;
+        if (step && step !== "moderation" && step !== "transfer") {
+          const wire = (config.payload as { params: [string] }).params[0];
+          const limit = wireBudget(getTransactionDecoder().decode(Buffer.from(wire, "base64")))?.computeUnitLimit;
+          if (limit) noteUnitRefusal(signature, result, config.payload, limit);
+        }
+      }
       if (approval && method === "getLatestBlockhash") approval.checkHeight = false;
       return result;
     } catch (error) {
@@ -584,7 +592,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // Combine only peers in this microtask. Remove the batch before dispatch:
   // even a second check while the first is in flight needs its own observation.
   type Row = Awaited<ReturnType<typeof fetchOne>>;
-  type Batch = { keys: Address[]; result: Promise<readonly Row[]> };
+  type Batch = { keys: Address[]; slot?: bigint; result: Promise<readonly Row[]> };
   const newClocks = () => new Map<AbortSignal | undefined, Promise<number>>();
   const newBatches = () => ({
     statuses: batchStatuses(baseRpc),
@@ -607,30 +615,65 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (!pending) decisions.set(step, pending = newBatches());
     return pending;
   }
-  const fetchInfo = async (account: Address) => {
+  // Independent readers for a single decision share one fresh observation.
+  // Never reuse it for another signature, after a handoff, or after a pause.
+  const reads = new AsyncLocalStorage<{
+    at: number; connection: boolean; done: boolean;
+    rows: Map<Address, Row>; latest: SigningInputs["latest"];
+    checked: Map<string, WorkSimulation>; priced?: boolean; seller?: Address; price?: bigint;
+  }>();
+  const currentChecks = () => {
+    const round = reads.getStore();
+    if (!round || round.done || !currentApproval()) return;
+    if (round.connection !== !!standIn?.elsewhere || Math.abs(Date.now() - round.at) >= 500 || currentApproval()?.checkHeight) {
+      round.done = true;
+      return;
+    }
+    return round;
+  };
+  const fetchInfo = async (account: Address, group?: { batch?: Batch }) => {
+    feeQuote.getStore()?.workKeys?.add(account);
+    const round = currentChecks();
+    if (!group && round?.rows.has(account)) return round.rows.get(account)!;
     // Unmarked lookups include automatic settlements and signing checks.
     const purpose = readPurpose.getStore() ?? "action";
     const groups = batches()[purpose];
     const max = accountsAtOnce(purpose);
     const signal = transportSignal();
     let batch = groups.get(signal);
+    if (group && batch && batch.keys.length + 2 > max) batch = undefined;
     if (!batch) {
       const keys: Address[] = [];
       const result = Promise.resolve().then(async () => {
         if (groups.get(signal) === batch) groups.delete(signal);
         if (keys.length === 1) return [await fetchOne(account)];
-        const { value } = await rpc.getMultipleAccounts(keys, encoding).send();
+        const { value, context } = await rpc.getMultipleAccounts(keys, encoding).send();
+        batch!.slot = context?.slot;
         if (value.length !== keys.length || value.some(row => row === undefined)) throw new Error("Incomplete account batch.");
         return value;
       });
       batch = { keys, result };
       groups.set(signal, batch);
     }
+    if (group) group.batch = batch;
     let index = batch.keys.indexOf(account);
     if (index < 0) index = batch.keys.push(account) - 1;
     if (batch.keys.length === max) groups.delete(signal);
     return (await batch.result)[index]!;
   };
+  // Keep the lookup account, configuration and slot in one response,
+  // alongside the other signing checks. Never fill these from a display.
+  async function lookupPair(table: Address, protocol: Address) {
+    const group: { batch?: Batch } = {};
+    const [a, b] = await Promise.all([fetchInfo(table, group), fetchInfo(protocol)]);
+    const slot = group.batch?.slot;
+    if (slot === undefined) throw new WalletError("NETWORK", "The lookup table could not be verified.");
+    const decode = (address: Address, row: Row) => row?.data[1] === "base64" ? {
+      address, programAddress: row.owner, executable: row.executable, data: Uint8Array.from(Buffer.from(row.data[0], "base64")),
+    } : null;
+    return { slot, table: decode(table, a), protocol: decode(protocol, b) };
+  }
+
   let clock: { seconds: number; at: number; standsIn: boolean } | undefined;
   const standsIn = () => standIn?.elsewhere === true;
   const keptClock = () => clock && clock.standsIn === standsIn() && Date.now() >= clock.at && Date.now() - clock.at < CLOCK_SAMPLE_MS ? clock.seconds : undefined;
@@ -645,9 +688,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   }
   const interactive = {
     rpc, rebroadcastIntervalMs: REBROADCAST_MS,
-    onSubmitted() {
+    onSubmitted(signature: string) {
       const attempt = signedRpc.getStore();
-      if (attempt) attempt.submittedAt = limit.now();
+      if (attempt && attempt.submittedAt === undefined) {
+        attempt.submittedAt = limit.now();
+        transportSubmitted(signature);
+      }
     },
     pollSchedule: {
       intervalMs: yesInterval, heightIntervalMs: REBROADCAST_MS,
@@ -660,6 +706,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const send = recoverSend((tx, admit) => currentApproval() ? quick.sendAndConfirm(tx, admit)
     : currentRequest() ? sendAndConfirm(tx, admit) : onOneConnection(() => sendAndConfirm(tx, admit)), limit, inspectSend, transportSignal);
   sends.sendAndConfirm = async (tx, admit) => {
+    const checks = reads.getStore();
+    if (checks) checks.done = true;
     // A refusal after the hash was read (for example the final clock check)
     // may have consumed its lifetime. Never replace a signed transaction.
     if (currentApproval()?.checkHeight) {
@@ -689,6 +737,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   const nextBlockhash = sends.getLatestBlockhash;
   // A slow check, a pause, or a retry must not consume a prefetched lifetime.
   const lifetime = (fallback: Transport["getLatestBlockhash"]) => async () => {
+    const checks = currentChecks();
+    if (checks) return checks.latest;
     const prepared = signingRound.getStore();
     if (!prepared || currentApproval()?.checkHeight || Date.now() - prepared.at > 2_000)
       return fallback();
@@ -721,6 +771,17 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         : { data: new Uint8Array(Buffer.from(value.data[0], "base64")), owner: value.owner };
     });
 
+  // Only an estimate of competition can be shared. No account data,
+  // admission, blockhash or quote is retained with it.
+  const samples = new Map<string, { at: number; price: bigint }>();
+  const sample = async (payer: Address, task?: Address) => {
+    const key = [standsIn(), payer, task].join(":"), at = Date.now(), prior = samples.get(key);
+    if (!fullAllowance() && prior && Math.abs(at - prior.at) < 10_000) return prior.price;
+    const price = await localUnitPrice(rpc, task ? [payer, task] : [payer], options.computeUnitPrice);
+    if (samples.size >= 128) samples.delete(samples.keys().next().value!);
+    samples.set(key, { at, price });
+    return price;
+  };
   const approvalPrice = () => currentApproval() && (options.computeUnitPrice ?? 0n) < YES_UNIT_PRICE
     ? YES_UNIT_PRICE : options.computeUnitPrice;
   const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false, floor = options.computeUnitPrice) =>
@@ -802,8 +863,22 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     // Release or Submit also needs to work on the action reserve.
     previewWork: (payer, ix, guards = [], kind, read) => previews.display(payer, [...guards, ix], kind,
       () => chain.simulateWork!(payer, ix, guards), read ?? (keys => readFor("action", () => chain.readRawAccounts(keys)))),
+    async withSigningReads(keys, run, seller) {
+      const addresses = [...new Set([CLOCK_SYSVAR_ADDRESS, ...keys])];
+      const at = Date.now(), connection = !!standIn?.elsewhere;
+      const [latest, rows, price] = await Promise.all([
+        nextBlockhash(), Promise.all(addresses.map(key => fetchInfo(key))), seller && sample(seller),
+      ]);
+      return reads.run({ at, connection, ...(seller && price !== undefined && { seller, price }), done: false, latest, checked: new Map(),
+        rows: new Map(addresses.map((key, index) => [key, rows[index]!])) }, run);
+    },
     async simulateWork(payer, ix, guards = []) {
       const instructions = [...guards, ix];
+      const round = currentChecks();
+      const key = round && JSON.stringify([payer, instructions.map(i => [i.programAddress,
+        i.accounts?.map(a => [a.address, a.role]), i.data && Buffer.from(i.data).toString("base64")])]);
+      const prior = key && round?.checked.get(key);
+      if (prior) return prior;
       let estimate: Awaited<ReturnType<typeof budgetFor>>;
       try {
         estimate = await budgetFor(payer, instructions, true);
@@ -814,7 +889,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       const { preview, fee } = estimate;
       if (!preview?.value.preBalances || !preview.value.postBalances) return null;
       const accounts = transactionAccounts(preview.tx, preview.tables);
-      return balanceChanges(accounts, preview.value.preBalances, preview.value.postBalances, fee);
+      const changes = balanceChanges(accounts, preview.value.preBalances, preview.value.postBalances, fee);
+      if (key && changes) round!.checked.set(key, changes);
+      return changes;
     },
     listingSendOutcome,
     listingSendSettled: async (receipt) => await listingSendOutcome(receipt) !== "pending",
@@ -828,13 +905,17 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     get sendPause() { return inUse().sendPause; },
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
-    async prepareSigning(payer, task, kind) {
+    warmPrice(payer, task) {
+      if (inUse().personal && !inUse().paused)
+        void readFor("display", () => sample(payer, task)).catch(() => {});
+    },
+    async prepareSigning(payer, task, kind, protocol) {
       const at = Date.now();
       const [price, latest, lookup] = await Promise.all([
-        kind === "moderation" ? 0n : localUnitPrice(rpc, task ? [payer, task] : [payer], options.computeUnitPrice),
+        (kind === "moderation" || kind === "transfer") ? 0n : sample(payer, task),
         nextBlockhash(),
-        kind === "tokenPayment" && rewardLookupTable && sends.getRewardLookupAccounts
-          ? findProtocolConfigPda().then(([program]) => sends.getRewardLookupAccounts!(rewardLookupTable.address, program))
+        kind === "tokenPayment" && rewardLookupTable && protocol
+          ? lookupPair(rewardLookupTable.address, protocol)
           : undefined,
       ]);
       return { price, latest, at, ...(lookup && { lookup }) };
@@ -846,18 +927,27 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           transport: sendOptions?.review ? reviewTransport : transport,
           signer,
           allowResign: false,
-          ...(prepared && { rewardPreflight: true }),
+          // A worker can hold its client across steps. Only the exact
+          // message priced and checked inside this decision qualifies.
+          ...{ rewardPreflight: () => !!prepared || currentChecks()?.priced === true },
           ...(rewardLookupTable && { rewardLookupTable }),
           async estimateComputeBudget(instructions, tables) {
-            if (prepared && prepared.step !== "moderation" && sendOptions?.expectedFee === undefined && feeQuote.getStore()?.expectedFee === undefined) {
+            const service = sendOptions?.service && currentChecks();
+            if (service && service.seller === signer.address && service.price !== undefined && feeQuote.getStore()?.expectedFee === undefined) {
+              if (limit.sendPause) throw new WalletError("NETWORK", limit.sendPause.message);
+              return preflightBudget(service.price, "service");
+            }
+            if (prepared && prepared.step !== "moderation" && prepared.step !== "transfer" && sendOptions?.expectedFee === undefined && feeQuote.getStore()?.expectedFee === undefined) {
               if (limit.sendPause) throw new WalletError("NETWORK", limit.sendPause.message);
               return preflightBudget(prepared.price, prepared.step);
             }
-            const { budget, fee } = await previews.offer(signer.address, instructions,
+            const { budget, fee, key } = await previews.offer(signer.address, instructions,
               () => estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables));
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
             if (expected !== undefined && fee !== expected)
               throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
+            const round = currentChecks();
+            if (round) round.priced = !!key && !!feeQuote.getStore()?.checked?.has(key);
             return budget;
           },
         }),
@@ -890,6 +980,11 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     readRawAccounts: (accounts, minContextSlot) =>
       network(async () => {
         const out: Array<RawAccount | null> = [];
+        const remember = feeQuote.getStore()?.workKeys;
+        if (remember) for (const address of accounts) remember.add(address);
+        const round = currentChecks();
+        if (round && minContextSlot === undefined && accounts.every(address => round.rows.has(address)))
+          return Promise.all(accounts.map(address => chain.readRawAccount(address)));
         // Explicit bulk snapshots keep whole jobs together. An action can
         // also request a batch directly, e.g. the other button's preview.
         const max = accountsAtOnce(readContext().purpose);
@@ -918,10 +1013,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         }
         return out;
       }),
-    getBalance: (account) =>
-      network(async () =>
-        BigInt((await rpc.getBalance(account, { commitment: "confirmed" }).send()).value),
-      ),
+    getBalance: (account) => network(async () => {
+      feeQuote.getStore()?.workKeys?.add(account);
+      const round = currentChecks();
+      if (round?.rows.has(account)) return BigInt(round.rows.get(account)?.lamports ?? 0);
+      return BigInt((await rpc.getBalance(account, { commitment: "confirmed" }).send()).value);
+    }),
     getBalances: (accounts) =>
       network(async () => {
         // The proxy excludes dataSlice from the action reserve.

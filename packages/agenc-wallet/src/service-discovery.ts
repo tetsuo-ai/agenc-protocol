@@ -266,6 +266,9 @@ export class ServiceDiscovery {
     return view;
   }
 
+  /** Only a hint for assembling the read. The live listing chooses the payee. */
+  operatorFor(listing: Address) { return this.recentRows.get(listing)?.row.operator; }
+
   /** Optional description for a hire. Only reuse text for the currently committed hash. */
   describeHire(terms: ListingTerms, rate: number | null, feeBps: number | null): ServiceView {
     const cached = this.recentRows.get(terms.listing);

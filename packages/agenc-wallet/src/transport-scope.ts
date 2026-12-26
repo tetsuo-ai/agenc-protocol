@@ -45,6 +45,8 @@ interface TransportScope {
   signal: AbortSignal;
   timeoutMs?: number;
   operation?: ListingOperation;
+  /** A matching RPC acknowledgement, before confirmation. */
+  submitted?: (signature: string) => void;
   startConfirmation?: () => void;
   /**
    * The send's last checks against the chain. They run before the send's
@@ -75,6 +77,14 @@ interface TransportScope {
 // Carry its cancellation through those shared helpers without cancelling
 // unrelated worker or owner requests using the same chain instance.
 const scope = new AsyncLocalStorage<TransportScope>();
+// An owner socket can observe its own request. Its final RPC answer is
+// unchanged, including when a chat or an older client waits for it.
+export const onSubmission = new AsyncLocalStorage<(signature: string) => void>();
+export function transportSubmitted(signature: string): void {
+  onSubmission.getStore()?.(signature);
+  scope.getStore()?.submitted?.(signature);
+}
+
 export function inTransportScope<T>(context: TransportScope, work: () => Promise<T>): Promise<T> {
   return scope.run(context, work);
 }

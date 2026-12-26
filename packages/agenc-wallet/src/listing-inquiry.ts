@@ -56,12 +56,15 @@ export async function publishListingMessage(identity: ListingIdentity, message: 
 
 export async function readAvailability(chain: Chain, listing: Address, version: string | undefined, read = fetch) {
   if (chain.network !== "mainnet") return undefined;
-  const identity = await currentListingIdentity(chain, listing);
+  const [identity, response] = await Promise.all([
+    currentListingIdentity(chain, listing),
+    requestJson(read, "https://agenc.ag/api/listings/" + listing + "/availability",
+      { method: "GET" }, { timeoutMs: 2500, maxBytes: 4096 }).catch(() => null),
+  ]);
   if (identity.version !== version) return undefined;
   let heartbeat: ListingHeartbeat | null = null;
   try {
-    const response = await requestJson(read, "https://agenc.ag/api/listings/" + listing + "/availability",
-      { method: "GET" }, { timeoutMs: 2500, maxBytes: 4096 });
+    if (!response) return { identity, heartbeat };
     const signed = (response.body as { heartbeat?: SignedListing<ListingHeartbeat> })?.heartbeat;
     if (response.status === 200 && signed?.message.kind === "availability") {
       await verifyListingMessage(signed, identity, Date.now(), true);

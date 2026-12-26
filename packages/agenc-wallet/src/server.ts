@@ -26,6 +26,7 @@ import {
   type WalletMethod,
 } from "./client/protocol.js";
 import { createLineReader, WalletClientError, type WalletClient } from "./client/socket-client.js";
+import { onSubmission } from "./transport-scope.js";
 import { askedFor, shownFor } from "./approved-send.js";
 import { toWalletErrorShape, WalletError } from "./errors.js";
 import { describeSendFailure, thrownAt } from "./send-refusal.js";
@@ -43,7 +44,7 @@ import type { OwnerGuardMethods } from "./client/owner-guard.js";
 
 const CONNECTION_METHODS = new Set(["connections.attach", "connections.tool", "connections.info", "connections.changes", "connections.subscribe",
   "handoff.status", "handoff.delivery", "handoff.file", "handoff.propose"]);
-const READ_METHODS = new Set(["market.find", "jobs.list", "jobs.get", "jobs.wait", "jobs.delivery",
+const READ_METHODS = new Set(["market.find", "wallet.prepareHire", "jobs.list", "jobs.get", "jobs.wait", "jobs.delivery",
   "jobs.reviewRecord", "jobs.callOutcome", "jobs.contestPage", "jobs.contestReceipts", "jobs.contestQuote",
   "approvals.wait", "work.list", "jobs.inbox", "earn.operation", "listings.inquiries", "jobs.readDeliveryChunk"]);
 /** A person presses a button and waits for the answer: what a job says, what something costs, and the yes to it until it says what came of it. */
@@ -338,6 +339,10 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       });
     },
     "wallet.post": async (params) => ({ job: await wallet.postFromBalance(params) }),
+    "wallet.prepareHire": async params => {
+      await wallet.prepareHire(text(params.listing, "service"), params.version, params.provider);
+      return null;
+    },
     "wallet.quoteHire": (params) => {
       purchaseTerms(params);
       return wallet.hire(params, true);
@@ -701,7 +706,20 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
               params: unknown,
               session: Session,
             ) => Promise<unknown>;
-            const answer = () => handler(params, activeSession);
+            const answer = async () => {
+              const id = method === "wallet.confirmTransfer" || (method === "work.decide" && params.approve === true) ? params.id :
+                method === "earn.offer" || method === "earn.set" ? params.fundingQuoteId ?? params.offerId :
+                method === "earn.approveFunding" ? params.quoteId : undefined;
+              if (!unsubscribe || activeSession.role !== "owner" || typeof id !== "string") return handler(params, activeSession);
+              let listening = true;
+              try {
+                return await onSubmission.run(signature => {
+                  if (!listening || socket.destroyed) return;
+                  listening = false;
+                  send({ event: { type: "activity", submitted: { method, id, signature } } });
+                }, () => handler(params, activeSession));
+              } finally { listening = false; }
+            };
             // Somebody waits for an agent's answer in a chat, too. Its reads have no place before others, only the same connection.
             const waitedFor = activeSession.role === "owner" && WAITED_FOR.has(method);
             respond({ id: request.id, ok: true, result: await (watching ? answer() : waitedFor ? askedFor(answer) : shownFor(answer)) });

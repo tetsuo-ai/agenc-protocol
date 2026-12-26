@@ -509,8 +509,13 @@ export class RpcLimit {
           throw new RpcBusyError(this.#pausedUntil);
         }
         const spare = rank === SHOWN && this.#line[0] === me ? CALLS_FOR_OTHERS : 0;
+        // An approved signing look on a personal provider may start four
+        // calls together. Every one counts against both rolling clocks.
+        // Leave the reduced pace after a refusal and all other bursts alone.
+        const ahead = rank === YES && !paused && this.#quick === this.#adaptiveMax
+          ? Math.max(this.#extraTurns, 3) : this.#extraTurns;
         const at = this.#first(now) !== me ? Infinity : paused && !through ? this.#pausedUntil
-          : waitedFor && this.#answers >= TAKES_CALLS_AGAIN ? Math.max(this.#quickTat - this.#extraTurns * 1000 / this.#quick, this.#longTat - (CALLS_AHEAD - 1) * 2000 / this.#adaptiveMax)
+          : waitedFor && this.#answers >= TAKES_CALLS_AGAIN ? Math.max(this.#quickTat - ahead * 1000 / this.#quick, this.#longTat - (CALLS_AHEAD - 1) * 2000 / this.#adaptiveMax)
           : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, this.#roomAt(now, method, spare));
         if (at <= now) {
           this.#went[rank] = now;

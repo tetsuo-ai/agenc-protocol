@@ -33,7 +33,7 @@ export const OWNER_RULES: Readonly<Record<Exclude<WalletMethod, LimitMethod>, Ow
 
   overview: "read", "polls.set": "read", "shared.set": "read", "activity.list": "read", "business.status": "read",
   "market.find": "read", "listings.inquiries": "read",
-  "wallet.quoteHire": "read", "wallet.quotePost": "read", "wallet.transferQuote": "read", "wallet.creditQuote": "read",
+  "wallet.prepareHire": "read", "wallet.quoteHire": "read", "wallet.quotePost": "read", "wallet.transferQuote": "read", "wallet.creditQuote": "read",
   "wallet.usdcCredits": "read", "wallet.pendingTransfers": "read", "wallet.operationOutcome": "read", "wallet.moneyHistory": "read",
   "approvals.page": "read", "approvals.get": "read", "approvals.outcome": "read", "approvals.refresh": "read",
   "approvals.list": "read", "approvals.wait": "read", "approvals.decide": declines,

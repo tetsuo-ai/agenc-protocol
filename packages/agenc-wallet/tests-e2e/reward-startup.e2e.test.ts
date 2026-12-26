@@ -247,22 +247,31 @@ async function checkWire(fixture: Payment, rpc: Rpc, account: Task, expectedDeli
 
   const final = rpc.probes.filter(probe => !probe.replace &&
     Buffer.from(probe.tx.messageBytes).equals(Buffer.from(sent.tx.messageBytes))).at(-1)!;
-  expect(final.tx.signatures[buyer.address]).toBeNull();
-  expect(await verifySignature(await getPublicKeyFromAddress(buyer.address), sent.tx.signatures[buyer.address]!,
-    final.tx.messageBytes)).toBe(true);
-  expect(final.preBalances).toHaveLength(sent.keys.length);
-  expect(final.preBalances).toEqual(sent.preBalances);
-  expect(final.postBalances).toEqual(sent.postBalances);
-  expect(final.tx.messageBytes).toEqual(sent.tx.messageBytes);
-  expect(final.units).toBe(sent.units);
-  expect(final.fee).toBe(sent.fee);
   const budget = wireBudget(sent.tx)!;
-  expect(budget.computeUnitLimit).toBe(Math.ceil(sent.units * 1.2));
-  expect(budget.computeUnitPrice).toBe(1000n);
+  // A direct SDK call still checks its unsigned packet. A person's payment
+  // has one preflight of the signed wire on this test node.
+  if (signature) {
+    expect(final).toBeUndefined();
+    expect(sent.signedUnits).toBe(sent.units);
+    expect(budget.computeUnitLimit).toBe(320_000);
+    expect(budget.computeUnitPrice).toBe(20_000n);
+  } else {
+    expect(final.tx.signatures[buyer.address]).toBeNull();
+    expect(final.preBalances).toHaveLength(sent.keys.length);
+    expect(final.preBalances).toEqual(sent.preBalances);
+    expect(final.postBalances).toEqual(sent.postBalances);
+    expect(final.tx.messageBytes).toEqual(sent.tx.messageBytes);
+    expect(final.units).toBe(sent.units);
+    expect(final.fee).toBe(sent.fee);
+    expect(budget.computeUnitLimit).toBe(Math.ceil(sent.units * 1.2));
+    expect(budget.computeUnitPrice).toBe(1000n);
+  }
+  expect(await verifySignature(await getPublicKeyFromAddress(buyer.address), sent.tx.signatures[buyer.address]!,
+    sent.tx.messageBytes)).toBe(true);
   expect(operationFee(sent.tx)).toBe(BigInt(sent.fee));
-  expect(sent.fee).toBe(5000 + Math.ceil(budget.computeUnitLimit / 1000));
+  expect(sent.fee).toBe(5000 + Math.ceil(budget.computeUnitLimit * Number(budget.computeUnitPrice) / 1e6));
   return { claimLength: claim.length, uncompressed: getTransactionSize(plain), signed: sent.bytes, sha256: sent.sha256,
-    loaded: loaded.length, simulated: final.units, executed: sent.units, limit: budget.computeUnitLimit,
+    loaded: loaded.length, simulated: sent.signedUnits, executed: sent.units, limit: budget.computeUnitLimit,
     price: Number(budget.computeUnitPrice), fee: sent.fee };
 }
 

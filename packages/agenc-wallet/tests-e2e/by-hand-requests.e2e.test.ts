@@ -4,6 +4,7 @@
 import { afterEach, expect, it } from "vitest";
 import type { Address } from "@solana/kit";
 import { findProtocolConfigPda, findTaskValidationConfigPda, facade, getTaskValidationConfigDecoder, getTaskValidationConfigEncoder, SURFACE_REVISION_CURRENT, SURFACE_REVISION_OFFSET } from "@tetsuo-ai/marketplace-sdk";
+import { networkClock } from "./button-network.js";
 import { createRpcChain } from "../src/chain.js";
 import { allowlist, USDC } from "../src/token.js";
 import { eventually, type World } from "./harness.js";
@@ -16,7 +17,7 @@ afterEach(async () => { await world?.wallet.close(); world = undefined; });
 const executor = { argv: [process.execPath, "-e", "", "{prompt}"], mode: "sandboxed" as const, jobRoom: true, isolatedJobRoom: true, byHand: true, timeoutMs: 60_000, envAllowlist: [] };
 
 /** A bot with limits and one open job in USDC, over a connection that writes down what it is asked. */
-async function counted() {
+async function counted(net?: ReturnType<typeof networkClock>) {
   const made = await workingWorld({ earn: { executor, pollIntervalMs: 60_000 } });
   world = made.world;
   const { id, address } = made, { svm } = world.sandbox.market;
@@ -38,9 +39,11 @@ async function counted() {
   const wallet = world.wallet = await world.reopen({ chain: createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
     transport: async ({ payload }) => {
       const request = payload as Parameters<typeof rpc.respond>[0];
+      await net?.request(request.method);
       asked.push({ method: request.method, keys: JSON.stringify(request.params?.[0] ?? null) });
       const result = request.method === "getEpochInfo" ? { blockHeight: 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
         : request.method === "isBlockhashValid" ? { context: context(), value: true } : rpc.respond(request);
+      net?.reply(request.method, request.params?.[0], result);
       return { jsonrpc: "2.0", id: request.id, result } as never;
     } }) });
   await eventually(async () => (await wallet.openWorkFacts(id).catch(() => null))?.open?.length === 1);
@@ -90,4 +93,14 @@ it("signs nothing when something it read for the quote has changed since", async
   expect(sent()).toBe(1);
   await wallet.applyWork(id, (await wallet.quoteWork(id, task, "claim", undefined, true)).id);
   expect(sent()).toBe(2);
+}, 90_000);
+
+it.each(["release", "submit"] as const)("times taking a job and %s with 150 ms answers", async action => {
+  const net = networkClock(), { wallet, id, task } = await counted(net);
+  const claim = await wallet.quoteWork(id, task, "claim", undefined, true);
+  expect(await net.press("Take", () => wallet.decideWork(claim.id, true))).toEqual({ approved: true });
+  await eventually(async () => (await wallet.openWork(id)).held?.task === task);
+  const hash = action === "submit" ? (await wallet.writeWork(id, task, "Salt is a mineral.", true)).hash : undefined;
+  const ready = await wallet.quoteWork(id, task, action, hash, true);
+  expect(await net.press(action, () => wallet.decideWork(ready.id, true))).toEqual({ approved: true });
 }, 90_000);

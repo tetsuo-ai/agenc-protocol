@@ -5,9 +5,37 @@ import { WalletError } from "./errors.js";
 import { reservedLamports } from "./child-hire-store.js";
 import type { StateStore } from "./store.js";
 
+/** Count the maximum unconfirmed debit even if a newer balance already reflects it.
+ * The receipt and the hold disappear together. Never reserve a child hold twice. */
+export function pendingDebit(store: StateStore, payer: Address, ownJob?: string) {
+  let sol = 0n, usdc = 0n;
+  for (const job of Object.values(store.state.jobs)) {
+    if (job.id === ownJob) continue;
+    if (job.fundingPayer === payer && job.hireLastValidBlockHeight && job.signatures.hire && job.approvedCosts) {
+      sol += BigInt(job.approvedCosts.total);
+      if (job.mint) usdc += BigInt(job.priceLamports);
+      else sol += BigInt(job.priceLamports);
+    }
+    if (job.postingSend?.payer === payer) sol += BigInt(job.postingSend.held ?? 0);
+  }
+  for (const [id, intent] of Object.entries(store.state.reviewIntents ?? {})) {
+    if (id === ownJob || intent.payer !== payer || !intent.receipt || intent.confirmed) continue;
+    sol += BigInt(intent.held ?? 0);
+    usdc += BigInt(intent.heldUsdc ?? 0);
+  }
+  for (const op of Object.values(store.state.moneyOperations ?? {})) {
+    if (op.state !== "pending") continue;
+    const quote = store.state.transferQuotes?.[op.id]?.quote;
+    if (quote && op.payer === payer) sol += BigInt(quote.maximumDebit.lamports);
+    if (quote?.asset === "USDC" && quote.kind !== "collect" && quote.payer === payer) usdc += BigInt(quote.credit.units!);
+    if (op.kind === "rating" && op.payer === payer) sol += BigInt(op.amount) + BigInt(op.fee);
+  }
+  return { sol, usdc };
+}
+
 export function reservedForPayer(store: StateStore, payer: Address, ownJob?: string) {
   const agent = Object.values(store.state.agents).find((a) => a.address === payer);
-  return agent ? reservedLamports(agent, ownJob) : 0n;
+  return pendingDebit(store, payer, ownJob).sol + (agent ? reservedLamports(agent, ownJob) : 0n);
 }
 
 /** A transaction's message without its lifetime: what a check before the blockhash and the signature share. */

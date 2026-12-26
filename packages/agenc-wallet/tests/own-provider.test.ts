@@ -225,9 +225,9 @@ it("approves nothing by asking for a price, and keeps its reads apart from the w
   expect(asked.map(row => row.keys).sort()).toEqual([1, 1, 1, 2]);
 });
 
-it("looks once after a second whether a payment is confirmed that somebody said yes to, on a person's own provider", async () => {
+it("checks a yes every 300 ms on either connection and keeps background confirmations at two seconds", async () => {
   const signer = await generateKeyPairSigner();
-  /** How long a transfer takes that the network shows after nine tenths of a second, and how many looks. */
+  /** How long a transfer takes that the network shows after eight tenths of a second, and how many looks. */
   async function took(host: string, approved: boolean) {
     let looks = 0, sentAt = 0;
     const chain = createRpcChain({ network: "localnet", rpcUrl: `https://${host}`, transport: (async ({ payload }) => {
@@ -236,7 +236,7 @@ it("looks once after a second whether a payment is confirmed that somebody said 
       const result = method === "simulateTransaction" ? value({ err: null, unitsConsumed: 1_000 }) : method === "getRecentPrioritizationFees" ? []
         : method === "getLatestBlockhash" ? value({ blockhash: "1".repeat(32), lastValidBlockHeight: 150 }) : method === "getEpochInfo" ? { blockHeight: 100 }
         : method === "sendTransaction" ? (sentAt = Date.now(), getSignatureFromTransaction(getTransactionDecoder().decode(Buffer.from(String(params[0]), "base64"))))
-        : (looks += 1, value([Date.now() - sentAt < 900 ? null : { confirmationStatus: "confirmed", err: null }]));
+        : (looks += 1, value([Date.now() - sentAt < 800 ? null : { confirmationStatus: "confirmed", err: null }]));
       return { jsonrpc: "2.0", id, result };
     }) as RpcTransport });
     const send = () => chain.clientFor(signer).send([transferInstruction(signer, signer.address, 1n)]), begun = Date.now();
@@ -244,10 +244,12 @@ it("looks once after a second whether a payment is confirmed that somebody said 
     return { ms: Date.now() - begun, looks };
   }
   const [yes, itself, agenc] = await Promise.all([took("rpc.example", true), took("rpc.example", false), took("marketplace.agenc.tech", true)]);
-  expect(yes).toMatchObject({ looks: 1 });
-  expect(yes.ms).toBeLessThan(1_950);
-  // Everywhere else as before: at once, and every two seconds.
-  for (const other of [itself, agenc]) { expect(other).toMatchObject({ looks: 2 }); expect(other.ms).toBeGreaterThanOrEqual(1_990); }
+  for (const press of [yes, agenc]) {
+    expect(press.looks).toBe(3);
+    expect(press.ms).toBeLessThan(1_950);
+  }
+  expect(itself.looks).toBe(2);
+  expect(itself.ms).toBeGreaterThanOrEqual(1_990);
 }, 15_000);
 
 it("takes a request of the app for a price or with a yes as something that somebody waits for, and nothing else", async () => {

@@ -234,8 +234,9 @@ describe.each([["own", "agenc"], ["agenc", "public"]] as const)("the wallet's ow
   it.each([true, false])("stays where a transaction was sent until it is confirmed (a person approved it: %s)", async yes => {
     let away = true;
     const two: Two = connections(chosen, other, () => away ? unreachable() : undefined, (method, n) => {
-      if (method === "sendTransaction") { away = false; two.wait(200_000); }
-      return method === "getSignatureStatuses" && n === 1 ? null : undefined;
+      if (method === "sendTransaction" && n === 1) { away = false; two.wait(200_000); }
+      // A late confirmation exercises height and the identical copy as well.
+      return method === "getSignatureStatuses" && n <= (yes ? 14 : 1) ? null : undefined;
     }, { random: () => 0 }), { balance, by, wait, chain } = two;
     for (let i = 0; i < 2; i++) await expect(balance()).rejects.toMatchObject({ code: "NETWORK" });
     wait(60_000);
@@ -243,8 +244,11 @@ describe.each([["own", "agenc"], ["agenc", "public"]] as const)("the wallet's ow
     expect((await sent).signature).toBe(receipts[0]!.signature);
     expect(chain.standIn).toBeUndefined();
     for (const method of ["sendTransaction", "getSignatureStatuses", "getEpochInfo"]) expect(new Set(by(method)), method).toEqual(new Set([other]));
-    expect(by("getSignatureStatuses")).toHaveLength(2);
-    expect(by("sendTransaction")).toHaveLength(1);
+    expect(by("getSignatureStatuses")).toHaveLength(yes ? 15 : 2);
+    // Copies only use idle turns. A shared connection can decline the extra one.
+    const packets = two.asked.filter(row => row.method === "sendTransaction");
+    expect(packets.length).toBeGreaterThan(0);
+    expect(new Set(packets.map(row => row.wire)).size).toBe(1);
   }, 10_000);
 });
 
