@@ -3786,11 +3786,17 @@ export class AgencWallet {
     const duration = terms.deliverySecs;
     if (duration === null) throw new WalletError("NOT_AVAILABLE", "The seller must set a delivery period before this service can be quoted.");
     const jobTerms = resolveJobTerms(params, await look.clusterTime(), this.#config.reviewWindowSecs ?? DEFAULT_REVIEW_WINDOW_SECS, duration);
-    const listingRow = form ? await form.listing : params.privateCommitment !== undefined || params.childPolicyDigest !== undefined
+    let listingRow = form ? await form.listing : params.privateCommitment !== undefined || params.childPolicyDigest !== undefined
       ? (await this.#services.listServices({ listing }).catch(() => [])).find(row => row.listing === listing)
       : this.#discovery.currentCatalogRow(terms);
     const hashHex = values.bytesToHex(terms.specHash);
-    if (listingRow && (listingRow.mint !== terms.mint || listingRow.specHashHex !== hashHex)) throw new WalletError("PRICE_CHANGED", "The description changed. Refresh the listing.");
+    const changed = () => !!listingRow && (listingRow.mint !== terms.mint || listingRow.specHashHex !== hashHex);
+    if (form && changed()) {
+      // The form keeps its copy for a while, and the service was changed meanwhile. The marketplace is asked once more.
+      if (this.#forms.get(listing) === form) this.#forms.delete(listing);
+      listingRow = await this.#formListing(listing).listing;
+    }
+    if (changed()) throw new WalletError("PRICE_CHANGED", "The description changed. Refresh the listing.");
     const fulfilment = listingRow?.details === "ready" ? listingRow.fulfilment : undefined;
     if (terms.mint && fulfilment?.supplier) throw new WalletError("NOT_ALLOWED", "Supplier hires require a service priced in SOL.");
     if (rate !== null) serviceEconomics({ ...fulfilment, mint:terms.mint, priceLamports: terms.priceLamports, usdPerSol: rate,
