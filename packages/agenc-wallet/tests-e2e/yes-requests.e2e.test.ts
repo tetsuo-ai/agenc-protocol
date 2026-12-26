@@ -18,6 +18,7 @@ import { afterEach, expect, it } from "vitest";
 import { RENT } from "../src/at-once.js";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS, type Chain } from "../src/chain.js";
 import { parseUsdc } from "../src/client/format.js";
+import type { WalletEvent } from "../src/client/protocol.js";
 import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pythPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
 import { allowlist, ata, tokenFunds, USDC } from "../src/token.js";
@@ -30,11 +31,11 @@ let close: (() => Promise<void>) | undefined;
 afterEach(async () => { await close?.(); close = undefined; });
 
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
-type Asked = { method: string; keys: string[] };
+type Asked = { method: string; keys: string[]; commitment?: string };
 type Row = Awaited<ReturnType<MarketServices["listServices"]>>[number];
 
 /** A person's wallet beside a marketplace with a service in USDC and one in SOL. It writes down what it is asked for. */
-async function market() {
+async function market(receipt?: { signature: string; final: boolean }) {
   const fixture = await startupHire(), { svm, sandbox, table, worker, providerAgent, setBalance } = fixture, { moderator } = sandbox.market;
   const price = Buffer.alloc(134);
   price.set(Buffer.from("22f123639d7ef4cd", "hex"));
@@ -61,11 +62,16 @@ async function market() {
     transport: async ({ payload }) => {
       const request = payload as Parameters<typeof rpc.respond>[0], keys = request.params?.[0];
       if (!quiet) {
-        const entry = { method: request.method, keys: Array.isArray(keys) ? keys as string[] : [String(keys)] };
+        const config = request.params?.[1] as { commitment?: string } | undefined;
+        const entry = { method: request.method, keys: Array.isArray(keys) ? keys as string[] : [String(keys)],
+          ...(request.method === "getTransaction" && { commitment: config?.commitment ?? "finalized" }) };
         asked.push(entry);
         await onRequest?.(entry);
       }
-      const result = request.method === "getEpochInfo" ? { blockHeight: 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
+      const result = request.method === "getTransaction" && keys === receipt?.signature && !receipt?.final ? null
+        : request.method === "getSignatureStatuses" && receipt?.final && Array.isArray(keys) && keys.length === 1 && keys[0] === receipt.signature
+          ? { context: context(), value: [{ err: null, confirmationStatus: "finalized" }] }
+        : request.method === "getEpochInfo" ? { blockHeight: 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
         : request.method === "isBlockhashValid" ? { context: context(), value: true } : rpc.respond(request);
       return { jsonrpc: "2.0", id: request.id, result } as never;
     } });
@@ -141,8 +147,20 @@ it("a hire in USDC asks little of the network, and looks at everything again bef
 }, 90_000);
 
 it("a hire in SOL and a posted job ask as little", async () => {
-  const { wallet, yes, hire } = await market();
-  const poem = await hire("SOL"), bought = await yes(() => wallet.decideApproval(poem.id, true));
+  const { wallet, yes, hire, on } = await market();
+  const poem = await hire("SOL");
+  let receipts = 0, atHire: number | undefined;
+  const off = wallet.on(event => {
+    if (event.type === "job" && event.jobId === poem.jobId && event.confirmed?.job.publicationVerified)
+      atHire ??= receipts;
+  });
+  on(({ method }) => { if (method === "getTransaction") receipts++; });
+  const bought = await yes(() => wallet.decideApproval(poem.id, true));
+  off();
+  on();
+  expect(atHire).toBe(0);
+  expect(receipts).toBeGreaterThan(0);
+  expect((await wallet.listActivity()).find(line => line.jobId === poem.jobId && line.kind === "hired")?.amount).toBeTruthy();
   expect(bought.value.status).toBe("waiting");
   for (const [i, most] of [11, 8, 7, 5].entries()) expect(bought.counts[i]).toBeLessThanOrEqual(most);
   const { approval } = await wallet.quotePost({ request: "Write one line about salt.", reward: parseUsdc("1.00")! });
@@ -161,6 +179,74 @@ it("shows what a hire or a posted job costs after few requests, too", async () =
   expect(post.counts[0]).toBeLessThanOrEqual(3);
 }, 90_000);
 
+it.each(["slow", "missing until final"] as const)("reports payment at confirmation with the transaction body %s", async body => {
+  const receipt = { signature: "", final: false };
+  const { wallet, yes, hire, deliver, on, sent } = await market(receipt);
+  const job = await wallet.decideApproval((await hire("USDC")).id, true);
+  await deliver(job.task as Address);
+  await wallet.getJob(job.id, true);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  const shown = await ownerShown(wallet, job.id, quote!);
+  const pay = () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown);
+  const before = sent();
+  let time = 0, confirmedAt = -1;
+  const answers: { at: number; change: NonNullable<Extract<WalletEvent, { type: "job" }>["confirmed"]> }[] = [];
+  const returns: WalletEvent[] = [];
+  const off = wallet.on(event => {
+    if (event.type === "activity" && event.entry?.jobId === job.id) returns.push(event);
+    if (event.type === "job" && event.jobId === job.id && event.confirmed) answers.push({ at: time, change: event.confirmed });
+  });
+  // The VM confirms at 1.8 s. The node either hangs for 25 s or returns null until finality 13 s later.
+  on(({ method, keys }) => {
+    if (method === "getSignatureStatuses" && sent() > before && confirmedAt < 0) {
+      confirmedAt = time += 1_800;
+      receipt.signature = keys[0]!;
+    }
+    if (method === "getTransaction" && keys[0] === receipt.signature && body === "slow") {
+      time += 25_000;
+      receipt.final = true;
+    }
+  });
+  const { value, steps } = await yes(pay);
+  const replyAt = time;
+  on();
+  const after = steps[1]!.map(step => step.method);
+  expect(value.status).toBe("paid");
+  expect(confirmedAt).toBe(1_800);
+  const transactions = steps[1]!.filter(step => step.method === "getTransaction" && step.keys[0] === receipt.signature);
+  expect(transactions.length).toBeGreaterThan(0);
+  expect(transactions.map(step => step.commitment)).toEqual(transactions.map(() => "confirmed"));
+  if (body === "slow") {
+    expect(replyAt - confirmedAt, after.join(" ")).toBe(25_000);
+    expect(after).toEqual(["getSignatureStatuses", "getTransaction", "getSignaturesForAddress"]);
+  } else {
+    // Missing data is a prompt null. Do not poll for it or wait for finality in approveJob.
+    expect(replyAt).toBe(confirmedAt);
+    expect(value.operatorPayment).toBeUndefined();
+    expect((await wallet.finality([receipt.signature])).rows[0]?.state).toBe("pending");
+    time += 13_000;
+    receipt.final = true;
+    expect((await wallet.finality([receipt.signature])).rows[0]?.state).toBe("finalized");
+    const later = await wallet.getJob(job.id, true);
+    expect(later.status).toBe("paid");
+    expect(later.operatorPayment).toBeDefined();
+  }
+  expect(answers[0]?.at, after.join(" ")).toBe(confirmedAt);
+  expect(answers[0]?.change).toMatchObject({
+    job: { id: job.id, status: "paid", canApprove: false, price: { units: "2000000" } },
+    buyer: { usdcHeld: { units: "0" }, usdcSpent: { units: "2000000" } },
+    activity: { kind: "paid", jobId: job.id, amount: { units: "2000000" } },
+  });
+  const activity = (await wallet.listActivity()).filter(a => a.jobId === job.id);
+  off();
+  expect(activity.filter(a => a.kind === "paid")).toHaveLength(1);
+  expect(activity.filter(a => a.kind === "tidied" && a.signature === receipt.signature)).toHaveLength(1);
+  expect(returns).toMatchObject([{ entry: { kind: "tidied", signature: receipt.signature } }]);
+  // The original answer could have been lost. The same approval still returns the paid job.
+  expect((await pay()).status).toBe("paid");
+  expect(sent() - before).toBe(1);
+});
+
 it.each([["pay", 13, 3], ["change", 11, 2], ["reject", 11, 4]] as const)("a decision about a delivery (%s) asks little, too, and looks at the delivery again before its signature", async (action, most, after) => {
   const { wallet, providerAgent, yes, hire, deliver } = await market();
   const job = await wallet.decideApproval((await hire("USDC")).id, true), task = job.task as Address;
@@ -170,8 +256,12 @@ it.each([["pay", 13, 3], ["change", 11, 2], ["reject", 11, 4]] as const)("a deci
   const { value: { quote }, counts: [asked] } = await yes(() => wallet.reviewRecord(job.id, undefined, { termsOnly: true }));
   expect(asked).toBe(1);
   const seen = await ownerShown(wallet, job.id, quote!), review = action === "pay" ? undefined : await wallet.draftReview(job.id, action, "The heading is missing.");
+  const events: WalletEvent[] = [];
+  const off = wallet.on(event => { if (event.type === "job" && event.confirmed) events.push(event); });
   const { value, steps, counts } = await yes(() => review ? wallet.confirmReview(job.id, review, true) : wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, seen));
+  off();
   expect(value.status).toBe({ pay: "paid", change: "changes_requested", reject: "in_review" }[action]);
+  expect(events[0]).toMatchObject({ jobId: job.id, confirmed: { job: { status: value.status, canApprove: false } } });
   expect(counts).toHaveLength(2);
   expect(counts[0], steps[0]!.map(entry => entry.method).join(" ")).toBeLessThanOrEqual(most);
   expect(counts[1], steps[1]!.map(entry => entry.method).join(" ")).toBeLessThanOrEqual(after);
@@ -188,9 +278,16 @@ it("money sent out and a cancel ask little, too", async () => {
     expect(out.value.state).toBe("confirmed");
     for (const [i, most] of [amount.asset === "SOL" ? 8 : 7, 1].entries()) expect(out.counts[i]).toBeLessThanOrEqual(most);
   }
+  const changes: WalletEvent[] = [];
+  const off = wallet.on(event => { if (event.type === "job" && event.confirmed) changes.push(event); });
   const job = await wallet.decideApproval((await hire("USDC")).id, true);
   await wallet.getJob(job.id, true);
   const cancelled = await yes(() => wallet.refundJob(job.id, true));
+  off();
+  expect(changes).toMatchObject([
+    { jobId: job.id, confirmed: { job: { status: "waiting", publicationVerified: true }, buyer: { usdcHeld: { units: "2000000" } } } },
+    { jobId: job.id, confirmed: { job: { status: "refunded", canRefund: false }, buyer: { usdcHeld: { units: "0" } } } },
+  ]);
   expect(cancelled.value.status).toBe("refunded");
   for (const [i, most] of [10, 2].entries()) expect(cancelled.counts[i]).toBeLessThanOrEqual(most);
   // Everything that decides about the refund is read again after its fee was asked for.

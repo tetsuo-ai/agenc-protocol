@@ -465,12 +465,20 @@ export const AGENT_METHODS: readonly WalletMethod[] = [
   "jobs.rate",
 ];
 
+/** The owner's row and journal totals at confirmation. Receipts and balances follow on the usual reads. */
+export interface ConfirmedJob {
+  job: JobView;
+  held: Money;
+  buyer: Pick<AgentView, "spent" | "usdcHeld" | "usdcSpent"> & { held?: Money };
+  activity?: ActivityView;
+}
+
 /** Server-pushed notification: something a panel should re-read. */
 export type WalletEvent =
   | { type: "overview" }
-  | { type: "job"; jobId: string }
+  | { type: "job"; jobId: string; confirmed?: ConfirmedJob }
   | { type: "approval"; approvalId: string }
-  | { type: "activity" };
+  | { type: "activity"; entry?: ActivityView };
 
 export interface RpcRequest {
   id: number;

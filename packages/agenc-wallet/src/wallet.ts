@@ -1657,6 +1657,11 @@ export class AgencWallet {
   }
 
   #displayRateKept: { at: number; value: number | null } | null = null;
+  #cachedPanelRate(now: number): number | null {
+    const kept = this.#displayRateKept;
+    return kept && now >= kept.at && now - kept.at < DISPLAY_RATE_TTL_MS ? kept.value : null;
+  }
+
 
   /**
    * The rate for figures the panel only shows beside amounts (overview, job and
@@ -1666,9 +1671,9 @@ export class AgencWallet {
    * #freshRate, which read the chain price. A storefront value is not stored.
    */
   async #panelRate(): Promise<number | null> {
-    const kept = this.#displayRateKept;
-    if (this.#polls.held()) return kept?.value ?? null;
-    if (kept !== null && kept.value !== null && this.#now() - kept.at >= 0 && this.#now() - kept.at < DISPLAY_RATE_TTL_MS) return kept.value;
+    if (this.#polls.held()) return this.#displayRateKept?.value ?? null;
+    const kept = this.#cachedPanelRate(this.#now());
+    if (kept !== null) return kept;
     const shown = await listingRequest(() => this.#config.prices.solUsd({ display: true })).catch(() => null);
     const value = shown !== null && Number.isFinite(shown) && shown > 0 ? shown : await this.#displayRate();
     this.#displayRateKept = { at: this.#now(), value };
@@ -2117,6 +2122,16 @@ export class AgencWallet {
     return held;
   }
 
+  // Agent-requested hires count on that agent even when paid from the main balance.
+  #buyerTotals(agent: AgentRecord | undefined, rate: number | null) {
+    const state = this.#store.state;
+    return {
+      spent: money((agent ? agent.spentLamports : state.mainSpentLamports) ?? "0", rate),
+      usdcHeld: money(this.#heldBy(agent?.id ?? "", USDC), null, USDC),
+      usdcSpent: money((agent ? agent.usdcSpent : state.mainUsdcSpent) ?? "0", null, USDC),
+    };
+  }
+
   #offerView(agent: AgentRecord, offer: OfferRecord, rate: number | null, localOnly = false): OfferView {
     const status = offer.status === "awaiting_approval" ? "problem" : offer.status;
     const reason = offer.wanted ? this.#offOfferReason(agent, offer) : null;
@@ -2197,12 +2212,10 @@ export class AgencWallet {
       usdcBalance: this.#tokenBalance(balances, agent.id),
       ...(balances.usdc?.get(agent.id)?.frozen && { usdcFrozen: true }),
       ...this.#owedTo(agent),
-      usdcHeld: money(this.#heldBy(agent.id,USDC),null,USDC),
-      usdcSpent: money(agent.usdcSpent ?? "0",null,USDC),
+      ...this.#buyerTotals(agent, rate),
       usdcEarned: money(agent.usdcEarned ?? "0",null,USDC),
       balanceKnown: balance !== null,
       held: money(this.#heldBy(agent.id), rate),
-      spent: money(agent.spentLamports, rate),
       earned: money(agent.earnedLamports, rate),
       policy: agent.policy,
       earn: {
@@ -2379,11 +2392,13 @@ export class AgencWallet {
     if (!signature || !owner || !read || this.#chain.rpcPaused || this.#chain.savingReserve ||
         this.#polls.held() || this.#polls.backingOff()) return;
     const indexed = this.#store.state.moneyRows?.[signature + "/" + owner] ?? this.#store.archive.change(owner, signature);
-    if (indexed?.usdcMovements?.some(leg => leg.task === job.task)) return;
-    const row = await readFor("display", () => read.call(this.#chain, owner as Address, signature));
-    if (this.#closed || !row || row.failed || row.signature !== signature || row.account !== owner ||
-        !row.usdcMovements?.some(leg => leg.task === job.task)) return;
-    this.#keepReceipt(row);
+    const known = indexed?.usdcMovements?.some(leg => leg.task === job.task);
+    const row = known ? indexed : await readFor("display", () => read.call(this.#chain, owner as Address, signature));
+    if (this.#closed || !row || row.failed || row.signature !== signature || row.account !== owner) return;
+    // The node can confirm before it has the body. Use the same receipt when it turns up.
+    if (job.role === "buying" && job.signatures.accept === signature && !job.paymentBackLamports)
+      this.#recordPaymentBack(job.id, signature, BigInt(row.delta));
+    if (!known && row.usdcMovements?.some(leg => leg.task === job.task)) this.#keepReceipt(row);
   }
 
   /**
@@ -2580,14 +2595,10 @@ export class AgencWallet {
         address: this.mainAddress,
         usdcBalance: this.#tokenBalance(balances, MAIN_KEY),
         ...(balances.usdc?.get(MAIN_KEY)?.frozen && { usdcFrozen: true }),
-        // Agent-requested hires are counted on the corresponding agent,
-        // even when the owner approved the transfer from the main balance.
-        usdcHeld: money(this.#heldBy("",USDC),null,USDC),
-        usdcSpent: money(state.mainUsdcSpent ?? "0",null,USDC),
+        ...this.#buyerTotals(undefined, rate),
         balance: money(balances.values.get(MAIN_KEY) ?? 0n, rate),
         // Offline with no figure kept from an earlier read, the 0 above is not known to be the balance.
         balanceKnown: balances.values.has(MAIN_KEY),
-        spent: money(state.mainSpentLamports ?? "0", rate),
       },
       held: money(this.#heldBy(null), rate),
       agents,
@@ -4932,7 +4943,27 @@ export class AgencWallet {
     return true;
   }
 
-  #patchJob(jobId: string, patch: (job: JobRecord, draft: WalletState) => void, announce = true): void {
+  /** Fill the existing owner event from the committed journal, before any follow-up network reads. */
+  #confirmedJob(job: JobRecord, previousActivity: string | undefined) {
+    const { agents, activity } = this.#store.state;
+    const agent = agents[job.agentId];
+    const last = activity.at(-1);
+    const now = this.#now(), rate = this.#cachedPanelRate(now);
+    const view = jobView(job, {
+      usdPerSol: rate, now, network: this.#chain.network, isOwner: true,
+      changesCanBeSent: this.#services.postChangeRequest !== undefined,
+      turnDownUnreadable: this.#autoTurnDownOn(),
+    });
+    return {
+      job: jobListPreview(this.#sayNote(job, view)),
+      held: money(this.#heldBy(null), rate),
+      buyer: { ...this.#buyerTotals(agent, rate), ...(agent && { held: money(this.#heldBy(agent.id), rate) }) },
+      ...(last?.jobId === job.id && last.id !== previousActivity && { activity: activityView(last, rate) }),
+    };
+  }
+
+  #patchJob(jobId: string, patch: (job: JobRecord, draft: WalletState) => void, announce: boolean | "confirmed" = true): void {
+    const previousActivity = announce === "confirmed" ? this.#store.state.activity.at(-1)?.id : undefined;
     this.#store.update((draft) => {
       const job = draft.jobs[jobId];
       if (job === undefined) return;
@@ -4941,7 +4972,13 @@ export class AgencWallet {
       followOrder(draft.agents[job.agentId], job);
       job.updatedAt = this.#now();
     });
-    if (announce) this.#emit({ type: "job", jobId });
+    if (!announce) return;
+    const event: WalletEvent = { type: "job", jobId };
+    if (announce === "confirmed" && this.#listeners.size && !this.#inChat) {
+      try { event.confirmed = this.#confirmedJob(this.#jobRecord(jobId), previousActivity); }
+      catch (error) { this.#log(`job ${jobId} preview: ${describeError(error)}`); }
+    }
+    this.#emit(event);
   }
 
   #failJob(jobId: string, message: string, creation?: "unsent"): void {
@@ -5816,13 +5853,6 @@ export class AgencWallet {
       const chainRefundAt = deadline > 0 ? this.#now() + Math.max(0, deadline - clock) * 1000 : null;
       const refundAt = timeoutAt === null ? chainRefundAt
         : chainRefundAt === null ? timeoutAt : Math.min(timeoutAt, chainRefundAt);
-      // What moved from the payer, read from the hire's own transactions (its price or reward included).
-      const sent = this.#jobRecord(job.id);
-      const activated = sent.signatures.activate
-        ?? childForJob(this.#store.state, sent)?.purchaseSends?.find(a => a.step === "activate" && a.outcome === "landed")?.signature;
-      // A job in USDC is told with its price, so nothing is read for it.
-      const moved = job.mint ? null : await hireMovedLamports(this.#chain, creator,
-        [sent.signatures.hire, ...(sent.signatures.approval === undefined ? [] : [sent.signatures.approval]), activated]);
       this.#patchJob(job.id, (entry, draft) => {
         entry.phase = "active";
         entry.publicationVerified = true;
@@ -5842,13 +5872,30 @@ export class AgencWallet {
             ? `${agent?.name ?? "You"} ${request ? "posted" : "hired"} ${entry.title} from ${entry.payer === "main" ? "your main balance" : "the agent's balance"}.`
             : request ? `${agent?.name ?? "You"} posted a request: ${entry.title}.`
             : `${agent?.name ?? "An agent"} hired ${entry.title}.`,
-          ...(entry.mint ? {mint:entry.mint,lamports:BigInt(entry.priceLamports)} : moved !== null && { lamports: moved }),
+          ...(entry.mint && { mint: entry.mint, lamports: BigInt(entry.priceLamports) }),
           agentId: agent === undefined ? null : entry.agentId,
           jobId: entry.id,
           signature: entry.signatures.hire ?? null,
         });
-      });
-      this.#emit({ type: "activity" });
+      }, "confirmed");
+      // Publication is verified. Only the SOL debit on its Lately line needs the hire receipts.
+      const hired = this.#store.state.activity.at(-1);
+      let updated;
+      if (!job.mint && hired?.jobId === job.id && hired.kind === "hired") {
+        const sent = this.#jobRecord(job.id);
+        const activated = sent.signatures.activate
+          ?? childForJob(this.#store.state, sent)?.purchaseSends?.find(a => a.step === "activate" && a.outcome === "landed")?.signature;
+        const moved = await hireMovedLamports(this.#chain, creator,
+          [sent.signatures.hire, ...(sent.signatures.approval === undefined ? [] : [sent.signatures.approval]), activated]);
+        if (moved !== null) {
+          this.#store.update(draft => {
+            const line = draft.activity.find(row => row.id === hired.id);
+            if (line) line.lamports = moved.toString();
+          });
+          updated = this.#store.state.activity.find(row => row.id === hired.id);
+        }
+      }
+      this.#announceActivity(updated);
       this.#emit({ type: "overview" });
       return;
     }
@@ -6108,7 +6155,7 @@ export class AgencWallet {
         jobId: entry.id,
         signature,
       });
-    });
+    }, "confirmed");
     this.#dropBalances();
     this.#emit({ type: "activity" });
     this.#emit({ type: "overview" });
@@ -6159,7 +6206,7 @@ export class AgencWallet {
         jobId: entry.id,
         signature,
       });
-    });
+    }, "confirmed");
     this.#dropBalances();
     this.#emit({ type: "activity" });
     this.#emit({ type: "overview" });
@@ -6209,14 +6256,24 @@ export class AgencWallet {
   async #notePaymentBack(jobId: string, payer: Address, signature: string): Promise<void> {
     if (this.#store.state.jobs[jobId]?.paymentBackLamports) return;
     const back = await paymentBackLamports(this.#chain, payer, signature);
-    if (back === null) return;
-    this.#patchJob(jobId, (entry, draft) => {
-      if (entry.paymentBackLamports) return;
+    if (back !== null) this.#recordPaymentBack(jobId, signature, back);
+  }
+
+  #recordPaymentBack(jobId: string, signature: string, back: bigint): void {
+    const job = this.#store.state.jobs[jobId];
+    if (back <= 0n || job?.outcome !== "paid" || job.signatures.accept !== signature || job.paymentBackLamports) return;
+    // Only Lately changed. A new job timestamp would cause the open card to read the same receipt again.
+    this.#store.update(draft => {
+      const entry = draft.jobs[jobId]!;
       entry.paymentBackLamports = back.toString();
       this.#note(draft, { kind: "tidied", text: paymentBackNoteText(entry.title), lamports: back,
         agentId: entry.agentId === "" ? null : entry.agentId, jobId: entry.id, signature });
     });
-    this.#emit({ type: "activity" });
+    this.#announceActivity(this.#store.state.activity.at(-1));
+  }
+
+  #announceActivity(line?: WalletState["activity"][number]): void {
+    this.#emit({ type: "activity", ...(!this.#inChat && line && { entry: activityView(line, this.#cachedPanelRate(this.#now())) }) });
   }
 
   /**
@@ -9568,7 +9625,7 @@ export class AgencWallet {
         const fee = wire ? operationFee(getTransactionDecoder().decode(Buffer.from(wire, "base64"))) : BASE_FEE_LAMPORTS;
         this.#note(state, { kind: "note", text: notice, lamports: fee, agentId: entry.agentId || null, jobId, signature });
       }
-    });
+    }, "confirmed");
     if (notice) {
       this.#dropBalances();
       this.#emit({ type: "activity" });
@@ -9630,19 +9687,23 @@ export class AgencWallet {
           case "reject": {
             const { signature } = await sendRejectAndFreeze(this.#chain, payer, task, provider, reason.hash, await this.#amountWords(), quote, BigInt(quote.rejectionRent.lamports));
             this.#workerRecords.delete(provider);
-            const ownSeller = await this.#ownAgentNameAt(provider);
             this.#forgetRecordCost(job);
-            const frozen = await this.#readFreezeBack(task, provider, job.mint);
-            this.#patchJob(jobId, (entry, state) => {
+            this.#patchJob(jobId, entry => {
               entry.chainStatus = "reject_frozen";
               entry.signatures.reject = signature;
               entry.providerRecorded = true;
+              entry.reviewDeadlineAt = null;
+              delete entry.turnDown;
+            }, "confirmed");
+            const ownSeller = await this.#ownAgentNameAt(provider);
+            const frozen = await this.#readFreezeBack(task, provider, job.mint);
+            this.#patchJob(jobId, (entry, state) => {
               entry.reviewDeadlineAt = frozen ? frozen.rulingUntil ?? frozen.disputeUntil : null;
               const record = turnDownRecord(frozen);
               if (record) entry.turnDown = record;
               this.#note(state, { kind: "note", text: turnDownNoteText(entry.title, ownSeller),
                 lamports: BigInt(quote.rejectionTotal.lamports), agentId: entry.agentId || null, jobId, signature });
-            });
+            }, false);
             break;
           }
           case "dispute": {
