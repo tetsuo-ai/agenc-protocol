@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { approvedRead, currentApproval, currentRequest, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
+import { noteUnitRefusal, approvedRead, currentApproval, currentRequest, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { preflightBudget, estimateBudget, operationFee, previewBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
+import { type SigningStep, YES_UNIT_PRICE, preflightBudget, estimateBudget, operationFee, previewBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
 import { balanceChanges, transactionAccounts } from "./work-simulation.js";
 // The one seam between the wallet and a Solana cluster. Everything above this
 // file asks for bytes, balances and a signing client; nothing above it knows
@@ -91,7 +91,7 @@ export interface SigningInputs {
   lookup?: Awaited<ReturnType<NonNullable<Transport["getRewardLookupAccounts"]>>>;
   latest: Awaited<ReturnType<Transport["getLatestBlockhash"]>>;
 }
-export const signingRound = new AsyncLocalStorage<SigningInputs & { look: Chain }>();
+export const signingRound = new AsyncLocalStorage<SigningInputs & { look: Chain; step: SigningStep | "moderation" }>();
 
 export interface Chain {
   prepareSigning?(payer: Address, task?: Address, kind?: "tokenPayment" | "moderation"): Promise<SigningInputs>;
@@ -408,6 +408,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     try {
       const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
       const result = step && !attempt && read ? await approvedRead(step, limit, call, waiting, leaves) : await call();
+      if (sending && !copy && attempt?.original && signature && signingRound.getStore() && signingRound.getStore()?.step !== "moderation")
+        noteUnitRefusal(signature, result, config.payload);
       if (approval && method === "getLatestBlockhash") approval.checkHeight = false;
       return result;
     } catch (error) {
@@ -719,9 +721,11 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         : { data: new Uint8Array(Buffer.from(value.data[0], "base64")), owner: value.owner };
     });
 
-  const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false) =>
+  const approvalPrice = () => currentApproval() && (options.computeUnitPrice ?? 0n) < YES_UNIT_PRICE
+    ? YES_UNIT_PRICE : options.computeUnitPrice;
+  const budgetFor = (payer: Address, instructions: readonly Instruction[], balances = false, floor = options.computeUnitPrice) =>
     previews.offer(payer, instructions, () =>
-      previewBudget(rpc, payer, instructions, sends, rewardLookupTable, options.computeUnitPrice, balances));
+      previewBudget(rpc, payer, instructions, sends, rewardLookupTable, floor, balances));
   // A status from one connection beside the block height of another one could call a payment expired that landed.
   function inspectSend(signature: Signature, lastValid: bigint): Promise<Observation> { return onOneConnection(async () => {
     const status = async () => (await rpc.getSignatureStatuses([signature], {
@@ -791,8 +795,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       }).send();
       return value.err === null ? value.accounts?.[0]?.lamports ?? null : null;
     },
-    unitPriceFor: writable => localUnitPrice(rpc, writable, options.computeUnitPrice),
-    computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions)).budget,
+    unitPriceFor: writable => localUnitPrice(rpc, writable, approvalPrice()),
+    computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions, false, approvalPrice())).budget,
     quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
     // WorkDisplays supplies its own reader. The alternative button during a
     // Release or Submit also needs to work on the action reserve.
@@ -845,9 +849,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
           ...(prepared && { rewardPreflight: true }),
           ...(rewardLookupTable && { rewardLookupTable }),
           async estimateComputeBudget(instructions, tables) {
-            if (prepared && sendOptions?.expectedFee === undefined && feeQuote.getStore()?.expectedFee === undefined) {
+            if (prepared && prepared.step !== "moderation" && sendOptions?.expectedFee === undefined && feeQuote.getStore()?.expectedFee === undefined) {
               if (limit.sendPause) throw new WalletError("NETWORK", limit.sendPause.message);
-              return preflightBudget(prepared.price);
+              return preflightBudget(prepared.price, prepared.step);
             }
             const { budget, fee } = await previews.offer(signer.address, instructions,
               () => estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables));

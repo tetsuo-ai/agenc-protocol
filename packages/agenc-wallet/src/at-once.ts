@@ -1,6 +1,7 @@
 // What one step needs of the chain comes from one look at it: a few requests instead of twenty, and the same moment for all of it.
 // For figures that are shown, and for the checks of a step. Right before a signature a step takes a new look.
 import { address, type Address } from "@solana/kit";
+import type { SigningStep } from "./priority-fee.js";
 import { currentApproval } from "./approved-send.js";
 import { pollRead, readFor, signingRound, type SigningInputs, type Chain, type RawAccount } from "./chain.js";
 import type { SpendingChain } from "./child-reservations.js";
@@ -53,12 +54,12 @@ export async function signingLook(chain: Chain, accounts: readonly Address[], pa
   return look;
 }
 
-export function withSigningLook<T>(look: Chain | undefined, send: () => Promise<T>): Promise<T> {
+export function withSigningLook<T>(look: Chain | undefined, step: SigningStep | "moderation", send: () => Promise<T>): Promise<T> {
   const ready = look && inputs.get(look);
   if (!look || !ready || !currentApproval()) return send();
   inputs.delete(look);
   if (Math.abs(Date.now() - ready.at) > 2_000) return send();
-  return signingRound.run({ ...ready, look }, send);
+  return signingRound.run({ ...ready, look, step }, send);
 }
 
 /** The same chain for a job that nobody has made yet. Its accounts have addresses from a random number of a moment ago, so nothing is there. */

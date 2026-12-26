@@ -108,7 +108,7 @@ import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, historyNotOffered, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
 import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
-import { approvedSend, currentApproval, sendDeadlines } from "./approved-send.js";
+import { approvedSend, currentApproval, fullAllowance, MoreUnits, retryCompute, sendDeadlines, unitRefused } from "./approved-send.js";
 
 /**
  * Find the limiter's own error and its retry time, or for balances a direct refusal. On the wallet's chain it arrives wrapped
@@ -4339,7 +4339,7 @@ export class AgencWallet {
     const signature = target.kind === "listing"
       ? await withListingOperation({ kind: "approval", listings: [target.listing],
           lamports: lamports.toString() }, () => this.#chain.sendSigned(ready.transaction))
-      : await withSigningLook(look, () => this.#chain.sendSigned(ready.transaction));
+      : await withSigningLook(look, "moderation", () => this.#chain.sendSigned(ready.transaction));
     this.#dropBalances();
     this.#emit({ type: "overview" });
     return signature;
@@ -5213,7 +5213,8 @@ export class AgencWallet {
           }
           if (before.phase === "cleared" || before.phase === "hiring" || before.phase === "hired") {
             const advanceFunding = () => before.phase === "cleared" ? this.#stepClear(before, checked)
-              : before.phase === "hiring" ? this.#stepHire(before, false, checked) : this.#stepPost(before);
+              : before.phase === "hiring" ? retryCompute(() => this.#stepHire(this.#jobRecord(jobId), false, checked))
+              : retryCompute(() => this.#stepPost(this.#jobRecord(jobId)));
             if (before.terms?.contest) {
               const expiry = before.approvedCosts?.expiresAt ?? 0;
               const signal = AbortSignal.timeout(Math.max(1, expiry - this.#now()));
@@ -5637,6 +5638,15 @@ export class AgencWallet {
     try {
       this.#markHired(job.id, await this.#purchaseSend(job, "hire", create, gate));
     } catch (error) {
+      if (signed && !child && unitRefused(signed) && this.#jobRecord(job.id).signatures.hire === signed) {
+        this.#patchJob(job.id, entry => {
+          delete entry.signatures.hire;
+          delete entry.hireLastValidBlockHeight;
+          delete entry.hireTransaction;
+          entry.hireAttemptAt = null;
+        }, false);
+        throw new MoreUnits();
+      }
       // Outside the limits after all, and nothing left this wallet: the same quote waits for the owner.
       if (gate?.refusal && !gate.passed) return this.#returnToOwner(job.id, gate.refusal.message, signed);
       if (expired && !signed) {
@@ -5735,7 +5745,7 @@ export class AgencWallet {
       }
       const chainExpiry = job.contestRegistration ? await this.#chain.clusterTime() + Math.floor((job.approvedCosts!.expiresAt - this.#now()) / 1000) : 0;
       await this.#sendCreation(job, "request", landed, options => job.contestRegistration
-        ? sendContest(this.#chain, payer, intent, job.contestRegistration, chainExpiry, options) : withSigningLook(look.chain, () => sendRequest(this.#chain, payer, intent, options, look.chain)));
+        ? sendContest(this.#chain, payer, intent, job.contestRegistration, chainExpiry, options) : withSigningLook(look.chain, "request", () => sendRequest(this.#chain, payer, intent, options, look.chain)));
     });
   }
 
@@ -5845,7 +5855,7 @@ export class AgencWallet {
         }, () => this.#sendCreation(job, "order", landed, () => sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!)));
         return;
       }
-      await this.#sendCreation(job, "order", landed, options => withSigningLook(look.chain, () =>
+      await this.#sendCreation(job, "order", landed, options => withSigningLook(look.chain, "hire", () =>
         sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!, options, look.chain)));
     });
   }
@@ -5878,17 +5888,17 @@ export class AgencWallet {
   async #stepPost(job: JobRecord, readOnly = false): Promise<void> {
     const task = job.task as Address;
     const hash = values.hexToBytes(job.jobSpecHashHex);
+    const creator = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     /** The job, the approval of its words, and one account more. */
     const lookAt = async (more: Address) => {
       const keys = [task, more, ...readOnly ? [] : await gateAccounts({ task, hash }, this.#approvers)];
-      return more === RENT && !readOnly && !childForJob(this.#store.state, job)
-        ? signingLook(this.#chain, [...keys, (await findProtocolConfigPda())[0]], creator, task)
+      return (more === RENT || fullAllowance()) && !readOnly && !childForJob(this.#store.state, job)
+        ? signingLook(this.#chain, [...keys, RENT, (await findProtocolConfigPda())[0]], creator, task)
         : atOnce(this.#chain, keys);
     };
     const looking = lookAt((await findTaskJobSpecPda({ task }))[0]);
     const seen = await this.#postingTask(job, looking), look = await looking;
     if (!seen || this.#cancelPending(job)) return;
-    const creator = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     const request = isRequest(job);
     const pointer = await activationState(look, task, { creator, hash, uri: job.jobSpecUri });
     if (pointer === "verified") {
@@ -6073,8 +6083,13 @@ export class AgencWallet {
       const rentTerms = request ? undefined : job.approvedCosts?.rentTerms;
       await this.#purchaseSend(job, "activate", () =>
         withPurchaseStep(this.#store, this.#chain, job, "activate", purchaseStepFee(this.#chain, job.approvedCosts),
-          () => withSigningLook(found, () => sendActivation(this.#chain, payer, { task, jobSpecHash: hash, jobSpecUri: uri }, activationGate, rentTerms, found))));
+          () => withSigningLook(found, "activate", () => sendActivation(this.#chain, payer, { task, jobSpecHash: hash, jobSpecUri: uri }, activationGate, rentTerms, found))));
     } catch (error) {
+      const pending = this.#jobRecord(job.id).postingSend;
+      if (pending?.step === "activate" && unitRefused(pending.signature)) {
+        this.#patchJob(job.id, entry => { delete entry.postingSend; }, false);
+        throw new MoreUnits();
+      }
       if (error instanceof LaterRentRose) {
         await this.#cancelUnposted(job, laterRentText(request));
         return;
@@ -6119,6 +6134,10 @@ export class AgencWallet {
     } catch (error) {
       const pending = this.#jobRecord(job.id).postingSend;
       if (pending?.step !== "cancel") throw error;
+      if (unitRefused(pending.signature)) {
+        this.#patchJob(job.id, entry => { delete entry.postingSend; }, false);
+        throw new MoreUnits();
+      }
       if ((await this.#funding(job).catch(() => null))?.status === "cancelled") return pending.signature;
       this.#emit({ type: "job", jobId: job.id });
       throw new WalletError("NOT_AVAILABLE", "Waiting for cancellation to confirm. Market will check again.", { cause: error });
@@ -9104,7 +9123,7 @@ export class AgencWallet {
           child: !!childForJob(this.#store.state, job), now: this.#now(),
         });
         const final = fast && Math.abs(Date.now() - started) < 500 ? look : undefined;
-        const signature = await withSigningLook(final, () => sendApproval(final ?? this.#chain, payer, job.task as Address, provider, quote, payees));
+        const signature = await withSigningLook(final, "approve", () => sendApproval(final ?? this.#chain, payer, job.task as Address, provider, quote, payees));
         this.#recordPaid(jobId, signature);
         await this.#notePaymentBack(jobId, payer.address, signature);
         this.#records.invalidate();
@@ -9115,7 +9134,7 @@ export class AgencWallet {
       // Avoid first refreshing the display of a delivery already on screen.
       if (!isOwner || initial.phase !== "active" || initial.chainStatus !== "pending_validation" ||
           initial.postingSend || !initial.providerAgent) await this.#advance(jobId);
-      await pay();
+      await retryCompute(pay);
     };
     if (isOwner) await this.#first(() => approvedSend(decide, () => this.#reviewTimeLeft(jobId)));
     else await decide();
@@ -9634,6 +9653,19 @@ export class AgencWallet {
           }),
         }, () => this.#spendingJob.run(job.id, () => work(payer, now)));
         await this.#finishReview(jobId);
+      } catch (error) {
+        const receipt = this.#store.state.reviewIntents?.[jobId]?.receipt;
+        if (!ownerYes || childForJob(this.#store.state, job) || !receipt || !unitRefused(receipt.signature)) throw error;
+        this.#store.update(state => {
+          const intent = state.reviewIntents![jobId]!;
+          if (intent.confirmed || intent.receipt?.signature !== receipt.signature) throw error;
+          delete intent.receipt;
+          if (agentId) {
+            const agent = state.agents[agentId]!;
+            agent.refills = agent.refills.filter(row => row.signature !== receipt.signature);
+          }
+        });
+        throw new MoreUnits();
       } finally {
         this.#reviewSending.delete(jobId);
       }
@@ -9641,6 +9673,7 @@ export class AgencWallet {
   }
 
   #reviewError(jobId: string, quoteId: string, action: ReviewAction | "approve", cause: unknown) {
+    if (cause instanceof MoreUnits) return cause;
     const intent = this.#store.state.reviewIntents?.[jobId];
     if (!intent || intent.quoteId !== quoteId || intent.action !== action) return cause;
     if (intent.confirmed && intent.disputeHash)
@@ -9711,7 +9744,7 @@ export class AgencWallet {
     const review = { ...input, note: reviewNote(input.note), attachments: reviewAttachments(input.attachments, initial.task) };
     return this.#withoutLooks(jobId, async () => {
       try {
-        await this.#first(() => approvedSend(() => this.#lock(`job:${jobId}`, () => this.#sendReview(jobId, review, "owner")),
+        await this.#first(() => approvedSend(() => this.#lock(`job:${jobId}`, () => retryCompute(() => this.#sendReview(jobId, review, "owner"))),
           () => review.action === "dispute" ? Infinity : this.#reviewTimeLeft(jobId)));
       } catch (error) {
         const intent = this.#store.state.reviewIntents?.[jobId];
@@ -9753,7 +9786,7 @@ export class AgencWallet {
           : await this.#stageNote(job, payer, review, parent);
         const look = fast ? await this.#signingReview(job, provider, true) : undefined;
         if (fast || review.action !== "change") await this.#checkReview(job, review, review.action, look);
-        await withSigningLook(look, async () => {
+        await withSigningLook(look, review.action, async () => {
         switch (review.action) {
           case "change": {
             const signature = await sendChangesRequest(look ?? this.#chain, payer, task, provider, reason.hash, quote);
@@ -10164,7 +10197,7 @@ export class AgencWallet {
     // Signal a queued cancellation to a publication waiting on moderation.
     // The job lock still serializes all reads, receipts and sends.
     const cancel = () => this.#cancelPurchase(jobId, isOwner);
-    return this.#lock(`cancel:${jobId}`, () => isOwner ? this.#first(() => approvedSend(cancel)) : cancel());
+    return this.#lock(`cancel:${jobId}`, () => isOwner ? this.#first(() => approvedSend(() => retryCompute(cancel))) : cancel());
   }
 
   async #cancelPurchase(jobId: string, isOwner: boolean): Promise<JobView> {
@@ -10208,10 +10241,10 @@ export class AgencWallet {
       }
       const payer = await this.#payerSigner(job);
       try {
-        const signature = await withSigningLook(look, () => this.#sendRefund(job, payer, provider, look));
+        const signature = await withSigningLook(look, "cancel", () => this.#sendRefund(job, payer, provider, look));
         this.#recordRefund(jobId, signature, null);
       } catch (error) {
-        if (error instanceof WalletError) throw error;
+        if (error instanceof WalletError || error instanceof MoreUnits) throw error;
         throw new WalletError(
           "NOT_ALLOWED",
           isRequest(job)

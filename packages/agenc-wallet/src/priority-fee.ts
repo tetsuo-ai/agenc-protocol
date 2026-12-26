@@ -27,7 +27,7 @@ import {
   getSetComputeUnitPriceInstruction,
 } from "@tetsuo-ai/marketplace-sdk";
 
-import { currentApproval } from "./approved-send.js";
+import { currentApproval, fullAllowance } from "./approved-send.js";
 import { WalletError } from "./errors.js";
 import { isRefusal, RpcBusyError } from "./rpc-limit.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
@@ -47,13 +47,22 @@ export interface ComputeBudget {
   computeUnitPrice: bigint;
 }
 
-/** For steps whose quote reserved the maximum fee. Use the full transaction
- * allowance, lowering the bid per unit to stay inside that exact ceiling.
- * Exact-fee quotes, balance simulations and the moderator use their own sizes. */
-export function preflightBudget(price: bigint): ComputeBudget {
+/** Roughly twice the larger observed SOL or USDC cost, including account
+ * creation. See the signed LiteSVM measurements in yes-requests. */
+export const STEP_UNITS = {
+  hire: 350_000, request: 260_000, activate: 120_000, approve: 320_000,
+  change: 160_000, reject: 210_000, dispute: 140_000, cancel: 180_000,
+} as const;
+export type SigningStep = keyof typeof STEP_UNITS;
+export const YES_UNIT_PRICE = 20_000n;
+
+/** These quotes reserve a maximum fee. A full-size retry has the same cap. */
+export function preflightBudget(price: bigint, step: SigningStep): ComputeBudget {
+  const computeUnitLimit = fullAllowance() ? MAX_UNITS : STEP_UNITS[step];
   const cap = feeQuote.getStore()?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS;
-  const maxPrice = cap * MICRO_LAMPORTS / BigInt(MAX_UNITS);
-  return { computeUnitLimit: MAX_UNITS, computeUnitPrice: price < maxPrice ? price : maxPrice };
+  const maxPrice = cap * MICRO_LAMPORTS / BigInt(computeUnitLimit);
+  const bid = price < YES_UNIT_PRICE ? YES_UNIT_PRICE : price;
+  return { computeUnitLimit, computeUnitPrice: bid < maxPrice ? bid : maxPrice };
 }
 
 export function priorityFee({

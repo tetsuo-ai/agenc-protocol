@@ -1753,6 +1753,7 @@ export async function sendDisputeTurnDown(
     });
   const result = mint ? await tokenSend(chain, provider,
     [...cost.guards, prefix(ix,await workerMetas("dispute",task,provider.address))], {
+      ...(signingRound.getStore()?.look === chain && { seen: chain }),
       accounts: [(await ledger(task))[0], await facade.findRejectionDisputeBondPda(task), await ata(provider.address)],
       async rent(look) {
         const current = await tokenLedger(look,task,account.creator);

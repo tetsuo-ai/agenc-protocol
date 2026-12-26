@@ -227,7 +227,7 @@ export async function simulateRewardPacket(
     throw new Error("Reward packets require one compute unit limit.");
   const limit = new DataView(Uint8Array.from(data).buffer).getUint32(1, true);
   if (!limit || limit > MAX_UNITS) throw new Error("Invalid reward compute unit limit.");
-  if (!preflight || limit !== MAX_UNITS) {
+  if (!preflight) {
     if (!transport.simulateTransaction) throw new Error("This transport cannot simulate reward packets.");
     const result = await transport.simulateTransaction(tx);
     if (result?.err !== null || typeof result.unitsConsumed !== "bigint" || result.unitsConsumed <= 0n)

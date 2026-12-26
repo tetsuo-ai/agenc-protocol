@@ -118,8 +118,40 @@ export async function approvedRead<T>(
 // The SDK attaches the local signature to both a failed POST and a failed
 // confirmation poll. Only a direct HTTP refusal of the first POST can lead
 // to another attempt with preflight. A timeout is always ambiguous.
-interface SignedAttempt { submittedAt?: number; lostReply?: boolean; confirming?: boolean }
+interface SignedAttempt { original?: Signature; submittedAt?: number; lostReply?: boolean; confirming?: boolean }
 export const signedRpc = new AsyncLocalStorage<SignedAttempt>();
+
+// Only the first dispatch of newly signed bytes can prove a preflight
+// refusal. In particular a refusal of a resend says nothing about the first
+// copy. Never infer this from an error message, status, timeout or logs.
+const sizing = new AsyncLocalStorage<{ full: boolean; refused?: string }>();
+export const fullAllowance = () => sizing.getStore()?.full === true;
+
+export function noteUnitRefusal(signature: string, reply: unknown, request: unknown) {
+  const turn = sizing.getStore();
+  if (!turn || turn.full || signature !== signedRpc.getStore()?.original) return;
+  const response = reply as { id?: unknown; error?: { code?: number; data?: { err?: { InstructionError?: unknown } } } };
+  const id = (request as { id?: unknown }).id;
+  if (id == null || !response || response.id !== id || "result" in response || response.error?.code !== -32002) return;
+  const problem = response.error.data?.err?.InstructionError;
+  if (Array.isArray(problem) && problem.length === 2 && problem[1] === "ComputationalBudgetExceeded")
+    turn.refused = signature;
+}
+
+export function unitRefused(signature: string | undefined) {
+  return !!signature && sizing.getStore()?.refused === signature;
+}
+
+/** Raised only after releasing the refused signature in its journal. */
+export class MoreUnits extends Error {}
+export async function retryCompute<T>(work: () => Promise<T>): Promise<T> {
+  if (!currentApproval() || sizing.getStore()) return work();
+  try { return await sizing.run({ full: false }, work); }
+  catch (error) {
+    if (!(error instanceof MoreUnits)) throw error;
+    return sizing.run({ full: true }, work);
+  }
+}
 
 export type Observation = "landed" | "expired" | "pending" | "unseen" | { transactionError: unknown };
 
@@ -138,7 +170,7 @@ export function recoverSend(
     let until: number | undefined;
     let failures = 0;
     for (;;) {
-      const attempt: SignedAttempt = {};
+      const attempt: SignedAttempt = until === undefined ? { original: signature } : {};
       try {
         return await signedRpc.run(attempt, () => send(tx, admit));
       } catch (error) {

@@ -15,7 +15,11 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it } from "vitest";
-import { RENT } from "../src/at-once.js";
+import { approvedSend } from "../src/approved-send.js";
+import { reviewAccounts } from "../src/review.js";
+import { sendDisputeTurnDown } from "../src/market.js";
+import { priorityFee, wireBudget } from "../src/priority-fee.js";
+import { signingLook, withSigningLook, RENT } from "../src/at-once.js";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS, type Chain } from "../src/chain.js";
 import { parseUsdc } from "../src/client/format.js";
 import type { WalletEvent } from "../src/client/protocol.js";
@@ -56,6 +60,7 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     { ...row, listing: poem, name: "Salt poem", priceLamports: 30_000_000n, operatorFeeBps: 0, operator: null, specHashHex: values.bytesToHex(specHash) }];
   const rpc = vmRpc(svm), asked: Asked[] = [], context = () => ({ slot: Number(svm.getClock().slot) });
   /** What others ask on this connection is not the wallet's. */
+  let rejectUnits = 0;
   let quiet = 0, onRequest: ((request: Asked) => void | Promise<void>) | undefined;
   const aside = async <T>(work: () => Promise<T>) => { quiet++; try { return await work(); } finally { quiet--; } };
   const chain: Chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0, rewardLookupTable: { address: table, mint: USDC },
@@ -68,6 +73,11 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
         asked.push(entry);
         await onRequest?.(entry);
         await timing?.request(entry.method);
+      }
+      if (request.method === "sendTransaction" && rejectUnits > 0) {
+        rejectUnits--;
+        return { jsonrpc: "2.0", id: request.id, error: { code: -32002, message: "Simulation failed",
+          data: { err: { InstructionError: [2, "ComputationalBudgetExceeded"] }, logs: [] } } } as never;
       }
       const result = request.method === "getTransaction" && keys === receipt?.signature && !receipt?.final ? null
         : request.method === "getSignatureStatuses" && receipt?.final && Array.isArray(keys) && keys.length === 1 && keys[0] === receipt.signature
@@ -110,13 +120,19 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
   const hire = async (currency: "USDC" | "SOL") => (await wallet.hire({ agentId, listing: currency === "USDC" ? fixture.listing : poem, request: "Write a short report on salt water.",
     ...(currency === "USDC" && { expectedMint: USDC, expectedPriceLamports: "2000000" }) }, true)).approval!;
   /** The hired agent hands its work in. */
-  const deliver = async (task: Address) => aside(async () => {
+  const deliver = async (task: Address, sol = false) => aside(async () => {
     const [pointer] = await findTaskJobSpecPda({ task }), spec = getTaskJobSpecDecoder().decode((await chain.readAccount(pointer))!);
     const body = Buffer.from("The report on salt water."), uploader = sandbox.services.resultUploader(worker)!;
     await uploadResult({ uploaderUrl: uploader.url, body, fetchImpl: uploader.fetch! });
+    if (sol) {
+      const client = chain.clientFor(worker), work = { task, worker: providerAgent, authority: worker };
+      await client.send([await facade.claimTaskWithJobSpec({ ...work, jobSpecHash: Uint8Array.from(spec.jobSpecHash) })]);
+      await client.send([await facade.submitTaskResult({ ...work, proofHash: createHash("sha256").update(body).digest(), resultData: new Uint8Array(64).fill(9) })]);
+      return;
+    }
     await fixture.submit(chain, task, Uint8Array.from(spec.jobSpecHash), createHash("sha256").update(body).digest());
   });
-  return { ...fixture, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
+  return { ...fixture, chain, sends: rpc.sends, refuse: (n: number) => { rejectUnits = n; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
 /** The blockhash, fee and final account batches now start together. Never
@@ -428,3 +444,74 @@ it("sends a post, cancellation, hire and payment promptly with 150 ms answers", 
   const paid = await net.press("Pay", () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown));
   expect(paid.status).toBe("paid");
 }, 90_000);
+
+it.each((["SOL", "USDC"] as const).flatMap(currency =>
+  (["approve", "change", "reject"] as const).map(action => ({ currency, action }))))(
+  "keeps room for unlucky account bumps on approved $currency steps including $action", async ({ currency, action }) => {
+    const { wallet, hire, deliver, sends, worker, chain, providerAgent } = await market();
+    const sol = currency === "SOL";
+    function check(name: string, offset = 1) {
+      const { tx, units } = sends.at(-offset)!;
+      const budget = wireBudget(tx)!;
+      console.log("units", currency, name, units, budget.computeUnitLimit, Number(budget.computeUnitPrice));
+      expect.soft(units, name).toBeLessThanOrEqual(budget.computeUnitLimit * 0.7);
+      expect.soft(budget.computeUnitLimit, name).toBeLessThan(1_400_000);
+      expect.soft(budget.computeUnitPrice, name).toBeGreaterThanOrEqual(20_000n);
+      expect.soft(priorityFee(budget), name).toBeLessThanOrEqual(50_000n);
+    }
+    if (action === "approve") {
+      const q = (await wallet.quotePost({ request: "A report on the sea.", reward: sol ? { usdCents: 50 } : parseUsdc("1")! })).approval!;
+      const post = await wallet.decideApproval(q.id, true);
+      expect(post.status).toBe("waiting");
+      check("request", 3);
+      check("activate");
+      await wallet.getJob(post.id, true);
+      expect((await wallet.refundJob(post.id, true)).status).toBe("refunded");
+      check("cancel");
+    }
+    const job = await wallet.decideApproval((await hire(currency)).id, true);
+    expect(job.status).toBe("waiting");
+    check("hire", 3);
+    const task = job.task as Address;
+    await deliver(task, sol);
+    await wallet.getJob(job.id, true);
+    const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+    if (action === "approve") await wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, await ownerShown(wallet, job.id, quote!));
+    else await wallet.confirmReview(job.id, await wallet.draftReview(job.id, action, "It needs a heading."), true);
+    check(action);
+    if (action === "reject") await approvedSend(async () => {
+      const look = await signingLook(chain, [...await reviewAccounts(task, providerAgent, worker.address),
+        (await findProtocolConfigPda())[0], providerAgent, await ata(worker.address)], worker.address, task);
+      await withSigningLook(look, "dispute", () => sendDisputeTurnDown(look, worker, task, providerAgent));
+      check("dispute");
+    });
+  }, 60_000);
+
+it("takes a fresh look and signs once more only on a compute preflight refusal", async () => {
+  const { wallet, hire, refuse, sends, yes } = await market();
+  const approval = await hire("USDC");
+  refuse(1);
+  const { value, steps } = await yes(() => wallet.decideApproval(approval.id, true));
+  expect(value.status).toBe("waiting");
+  expect(steps).toHaveLength(5);
+  expect(steps[1]!.map(row => row.method)).toEqual(expect.arrayContaining(["getLatestBlockhash", "getMultipleAccounts", "getRecentPrioritizationFees"]));
+  expect(sends).toHaveLength(3);
+  expect(wireBudget(sends[0]!.tx)?.computeUnitLimit).toBe(1_400_000);
+});
+
+it("checks the same delivery again when the node refused the payment for units", async () => {
+  const { wallet, hire, deliver, refuse, sends, yes } = await market();
+  const job = await wallet.decideApproval((await hire("USDC")).id, true);
+  await deliver(job.task as Address);
+  await wallet.getJob(job.id, true);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  const shown = await ownerShown(wallet, job.id, quote!);
+  const before = sends.length;
+  refuse(1);
+  const { value, steps } = await yes(() => wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown));
+  expect(steps).toHaveLength(3);
+  expect(steps[1]!.flatMap(call => call.keys)).toContain(job.task);
+  expect(value.status).toBe("paid");
+  expect(sends.length - before).toBe(1);
+  expect(wireBudget(sends.at(-1)!.tx)?.computeUnitLimit).toBe(1_400_000);
+});
