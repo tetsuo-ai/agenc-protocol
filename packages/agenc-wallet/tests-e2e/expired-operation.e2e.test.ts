@@ -840,6 +840,45 @@ it("looks for one failed rating fee per pass with growing waits", async () => {
   expect(state().agents[agent.id]!.jobSpends?.find(row => row.id === rating.id)?.microcents).toBe("50000");
 });
 
+it.each(["funding", "approval", "activate", "review"])("restores an agent's 0.1.45 hold at its %s, so taking everything back leaves it", async step => {
+  const { net, start } = lossyWorld();
+  w = await start();
+  const agent = await w.wallet.createAgent("Buyer");
+  w.sandbox.fund(agent.address as Address, SOL);
+  await w.wallet.setPolicy(agent.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+  net.skip = ["funding", "approval", "activate"].indexOf(step);
+  net.drop = step !== "review";
+  const { job } = await w.wallet.hire({ agentId: agent.id, listing: w.listing, request: "One poem." });
+  if (step === "review") {
+    await w.sandbox.workOnce();
+    net.drop = true;
+    net.skip = 0;
+    await confirmPayout(w.wallet, job.id).catch(() => undefined);
+  }
+  net.drop = false;
+  const original = held(agent.address).sol;
+  expect(original).toBeGreaterThan(0n);
+  expect(net.sends).toBe(1);
+  await w.wallet.close();
+  const store = StateStore.open(path.join(w.dataDir, "state.json"));
+  store.update(draft => {
+    const row = draft.jobs[job.id]!;
+    expect(row.payer).toBe("agent");
+    delete row.fundingPayer;
+    delete row.publication;
+    if (row.postingSend) { delete row.postingSend.payer; delete row.postingSend.held; }
+    if (step === "review") delete draft.reviewIntents![job.id]!.held;
+  });
+  store.close();
+  w.wallet = await w.reopen();
+  expect(held(agent.address).sol).toBe(original);
+  const back = await w.wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", amount: "all", agentId: agent.id });
+  expect((await w.wallet.confirmTransfer(back.id)).state).toBe("confirmed");
+  expect(await w.balance(agent.address)).toBeGreaterThanOrEqual(original);
+  // What was on its way still finds its money.
+  await net.deliver(net.lost[0]!);
+});
+
 it.each(["approval", "activate", "cancel", "review"])("reserves Main's open 0.1.45 %s receipt before the first pass", async step => {
   const { net, start } = lossyWorld();
   w = await start();

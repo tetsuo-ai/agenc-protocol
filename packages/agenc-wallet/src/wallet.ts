@@ -1445,35 +1445,39 @@ export class AgencWallet {
       if (!vault.has(MAIN_KEY)) await vault.create(MAIN_KEY);
       if (location.ownerGuard && !vault.has(STAGING_KEY)) await vault.create(STAGING_KEY);
       const store = StateStore.open(path.join(config.dataDir, "state.json"), (config.now ?? Date.now)());
-      // 0.1.45 journaled signatures before dispatch but did not record Main's holds.
+      // 0.1.45 journaled signatures before dispatch but did not record what they hold.
       const main = vault.address(MAIN_KEY);
-      const older = Object.values(store.state.jobs).filter(job => job.payer === "main" && (
+      // A supplier hire has its own reserve in its agent's record.
+      const payerOf = (job: JobRecord | undefined) => job?.payer === "main" ? main
+        : job?.payer === "agent" && !childForJob(store.state, job) ? store.state.agents[job.agentId]?.address : undefined;
+      const older = Object.values(store.state.jobs).filter(job => payerOf(job) && (
         (job.signatures.hire && job.hireLastValidBlockHeight && !job.fundingPayer && !job.hireLanded && !job.hireFailed &&
           // A failure without an attempt time was proven never to have left. It holds nothing.
           (job.phase === "hiring" || (job.phase === "failed" && job.hireAttemptAt !== null))) ||
         (job.phase === "hired" && !job.publication && !job.signatures.activate && !job.signatures.cancel) ||
         (job.postingSend && !job.postingSend.payer)));
-      const reviews = Object.entries(store.state.reviewIntents ?? {}).filter(([, intent]) =>
-        intent.payer === main && intent.receipt && intent.held === undefined && !intent.confirmed && !intent.failed);
+      const reviews = Object.entries(store.state.reviewIntents ?? {}).filter(([id, intent]) =>
+        (intent.payer === main || intent.payer === payerOf(store.state.jobs[id])) &&
+        intent.receipt && intent.held === undefined && !intent.confirmed && !intent.failed);
       const topUps = Object.values(store.state.agents).filter(agent =>
         agent.earn.pendingListingSends?.some(send => send.operation?.kind === "funding" && !send.operation.payer));
       if (older.length || reviews.length || topUps.length) store.update(draft => {
         for (const { id } of older) {
-          const job = draft.jobs[id]!;
+          const job = draft.jobs[id]!, payer = payerOf(job)!;
           const quote = draft.approvals[job.approvalId ?? ""];
           if (!job.publication && quote?.retainedRent && job.approvedCosts) {
             // The old quote kept the marker rent plus the first posting record.
             // Use its approved rate including Solana's 128 bytes of account overhead.
             const marker = BigInt(quote.retainedRent) - BigInt(quote.firstRecordRent ?? 0);
             const rent = (size: number) => marker * BigInt(size + 128) / BigInt(getTaskMarkerSize() + 128);
-            if (marker > 0n) job.publication = { payer: main,
+            if (marker > 0n) job.publication = { payer,
               approval: String(rent(getTaskModerationSize()) + BigInt(job.approvedCosts.moderationFee ?? APPROVAL_FEE_LAMPORTS)),
               activate: String(rent(TASK_JOB_SPEC_SPACE) + purchaseStepFee(config.chain, job.approvedCosts)) };
           }
           if (job.postingSend) {
-            job.postingSend.payer = main;
+            job.postingSend.payer = payer;
             job.postingSend.held = postingDebit(config.chain, job, job.postingSend.step);
-          } else if (job.hireLastValidBlockHeight) job.fundingPayer = main;
+          } else if (job.hireLastValidBlockHeight) job.fundingPayer = payer;
         }
         for (const [id] of reviews) {
           const intent = draft.reviewIntents![id]!, wire = intent.receipt!.signedTransaction;
@@ -3127,7 +3131,8 @@ export class AgencWallet {
     if (target.recipient !== payer) await this.#checkMoneyPending(target.recipient);
     const [floor, keep, inHand] = await Promise.all([chain.getMinimumBalanceForRentExemption(0), this.#keepOnAll(own, chain), own === "main" ? 0n : this.#jobInHandNeeds(own.id)]);
     const reserve = keep - this.#chain.transferFeeLamports;
-    return creditTerms(chain, payer, target, id, expiresAt, (reserve > floor ? reserve : floor) + inHand);
+    // The raw balance still shows what a signed step is about to take.
+    return creditTerms(chain, payer, target, id, expiresAt, (reserve > floor ? reserve : floor) + inHand + pendingDebit(this.#store, payer).sol);
   }
 
   /** The main balance pays the network for what an agent gets. Behind the owner's lock it has nothing, and the agent's own wallet pays. */

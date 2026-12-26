@@ -563,6 +563,32 @@ it("lists a missing-account refund after cleanup and collects it once with the a
   expect((await wallet.listActivity()).filter(a => a.signature === send.signature)).toHaveLength(1);
 });
 
+it.each(["before", "after"])("leaves the SOL of a post on its way alone when a credit was reviewed %s it", async reviewed => {
+  let drop = false;
+  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    if (drop) throw new Error("Connection lost before reply");
+    return base.sendAndConfirm(tx, guard);
+  } }) });
+  const { wallet } = world;
+  const request = await missingRefund();
+  const post = async () => (await wallet.quotePost({ request: "Write about hail.", reward: { usdCents: 50 } })).approval!;
+  // Enough for the post and the smallest balance, not for a collection beside it.
+  const enough = BigInt((await post()).fromMain!.lamports) + 1_500_000n;
+  put(request.recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, enough);
+  const approval = await post();
+  const early = reviewed === "before" ? await wallet.quoteCredit(request) : null;
+  drop = true;
+  await wallet.decideApproval(approval.id, true);
+  drop = false;
+  const collect = () => early ? wallet.confirmTransfer(early.id) : wallet.quoteCredit(request);
+  await expect(collect()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect(await world.balance(request.recipient)).toBe(enough);
+  put(request.recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, enough + 2_044_280n);
+  const quote = await wallet.quoteCredit(request);
+  expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
+  expect(await balance(request.recipient)).toBe(1_000_001n);
+});
+
 it("keeps a USDC credit listed through refusal, expiry, a changed fee and an unsafe account", async () => {
   let fee = 5_000n;
   world = await startWorld({ chain: base => ({ ...base, quoteFee: async () => fee }) });
