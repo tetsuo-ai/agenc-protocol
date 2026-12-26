@@ -340,6 +340,8 @@ export interface JobRecord {
   fundingPayer?: string;
   /** Its signed bytes, which the proof that it can never land needs. Gone once its outcome is known. */
   hireTransaction?: string;
+  /** The signature failed on chain. Only the fee for the agent's day is outstanding. */
+  hireFailed?: true;
   /** Times the network was too busy to take the hire at all. It is sent again a few times. */
   hireRetries?: number;
   /** Earliest retry of a refused creation, only while no transaction is in flight. */
@@ -567,6 +569,8 @@ export interface WalletState extends ChildHireState {
     payer: string; agentId: string | null; rate: number | null; reconciled?: boolean;
     held?: string;
     heldUsdc?: string;
+    /** A chain failure settles the balance before the fee receipt settles the day. */
+    failed?: true;
     intendedDelivery?: import("./client/reviews.js").ReviewedDelivery;
     quoteId: string; action: string; createdAt: number; hashes: string[]; published?: string[]; /** Published, but only confirmed by the store, not read back (0.1.30). */ unread?: string[]; confirmed: boolean;
     receipt?: PendingListingSend;

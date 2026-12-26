@@ -1,3 +1,4 @@
+import { newDispatch, PreflightRefusal } from "./approved-send.js";
 import { allowsWirePriorityFee, operationFee } from "./priority-fee.js";
 import { signedOperation, recordsSignedOperations } from "./operation-transport.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -166,7 +167,8 @@ export async function sendOperation(options: {
       });
   }
   try {
-    const result = await signedOperation.run(record, () => client.send([...options.instructions, operationMemo(id)], { maxRetries: 0, ...(options.checkExpiry && {assertAuthorized:options.checkExpiry}) }));
+    const result = await newDispatch(() => signedOperation.run(record, () => client.send([...options.instructions, operationMemo(id)],
+      { maxRetries: 0, ...(options.checkExpiry && {assertAuthorized:options.checkExpiry}) })));
     if (store.operation(id)?.receipt.signature !== result.signature) throw new WalletError("NETWORK", "The signature did not match.");
     settleOperation(store, id, "confirmed");
   } catch (error) {
@@ -178,7 +180,8 @@ export async function sendOperation(options: {
     }
     // With maxRetries zero the SDK attaches the local signature to every
     // ambiguous transport error. Only its proven pre-broadcast refusal is unsigned.
-    if (error instanceof AgencError && error.signature === null) {
+    if ((error instanceof AgencError && error.signature === null) ||
+        (error instanceof PreflightRefusal && error.signature === store.operation(id)?.receipt.signature)) {
       store.update(draft => {
         const row = draft.moneyOperations![id]!;
         row.state = "failed";

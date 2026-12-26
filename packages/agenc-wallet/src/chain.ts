@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { fullAllowance, noteUnitRefusal, approvedRead, currentApproval, currentRequest, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
+import { fullAllowance, notePreflightRefusal, approvedRead, currentApproval, currentRequest, currentStep, recoverSend, signedRpc, somebodyWaits, timeLeft, type Observation } from "./approved-send.js";
 import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
@@ -410,13 +410,12 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     try {
       const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
       const result = step && !attempt && read ? await approvedRead(step, limit, call, waiting, leaves) : await call();
-      if (sending && !copy && attempt?.original && signature && (result as { error?: unknown })?.error) {
+      if (sending && !copy && signature && (result as { error?: unknown })?.error) {
         const step = signingRound.getStore()?.step;
-        if (step && step !== "moderation" && step !== "transfer") {
-          const wire = (config.payload as { params: [string] }).params[0];
-          const limit = wireBudget(getTransactionDecoder().decode(Buffer.from(wire, "base64")))?.computeUnitLimit;
-          if (limit) noteUnitRefusal(signature, result, config.payload, limit);
-        }
+        const wire = (config.payload as { params: [string] }).params[0];
+        const units = step && step !== "moderation" && step !== "transfer"
+          ? wireBudget(getTransactionDecoder().decode(Buffer.from(wire, "base64")))?.computeUnitLimit : undefined;
+        notePreflightRefusal(signature, result, config.payload, units ?? 0);
       }
       if (approval && method === "getLatestBlockhash") approval.checkHeight = false;
       return result;

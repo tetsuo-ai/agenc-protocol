@@ -108,7 +108,7 @@ import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, historyNotOffered, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
 import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
-import { approvedSend, currentApproval, signedRpc, fullAllowance, MoreUnits, retryCompute, sendDeadlines, unitRefused } from "./approved-send.js";
+import { approvedSend, currentApproval, signedRpc, fullAllowance, MoreUnits, newDispatch, PreflightRefusal, retryCompute, sendDeadlines, unitRefused } from "./approved-send.js";
 
 /**
  * Find the limiter's own error and its retry time, or for balances a direct refusal. On the wallet's chain it arrives wrapped
@@ -983,6 +983,17 @@ function nothingSent(error: unknown): boolean {
 
 function didNotReachMarketplace(what: "order" | "request"): string {
   return `The ${what} did not reach the marketplace. Nothing was spent.`;
+}
+
+/** The network checked the transaction first and did not send it, so it cost nothing, not even a fee. */
+function refusedBeforeSending(error: unknown, what: "order" | "request"): string {
+  if (!(error instanceof AgencError)) return didNotReachMarketplace(what);
+  if (failedTokenPayment(error) === "reward" ||
+      [error.errorName ?? "", error.message, ...error.logs].some(line => /insufficient (funds|lamports)|InsufficientFunds/i.test(line)))
+    return `There was not enough money for the ${what}. Nothing was spent.`;
+  if (assertionFailed(error) || /Price|Version|ListingChanged|Mismatch/i.test(error.errorName ?? ""))
+    return "The terms changed. Nothing was spent. Get a new quote.";
+  return error.code === null ? didNotReachMarketplace(what) : `The marketplace did not accept the ${what}. Nothing was spent.`;
 }
 
 function hireFailureText(
@@ -5088,9 +5099,19 @@ export class AgencWallet {
     // On a later pass only the approved step gets priority. Background checks
     // and automatic refunds keep their ordinary turns.
     const resume = !ownScope && job.ownerApproved && step !== "cancel" && !currentApproval();
-    const signature = resume
-      ? await approvedSend(dispatch, () => step === "hire" && job.approvedCosts ? job.approvedCosts.expiresAt - this.#now() : Infinity)
-      : await dispatch();
+    const signature = await newDispatch(() => resume
+      ? approvedSend(dispatch, () => step === "hire" && job.approvedCosts ? job.approvedCosts.expiresAt - this.#now() : Infinity)
+      : dispatch()).catch(error => {
+      if (error instanceof PreflightRefusal && !unitRefused(error.signature) &&
+          this.#jobRecord(job.id).postingSend?.signature === error.signature) {
+        this.#patchJob(job.id, entry => {
+          entry.postingStopped = entry.postingSend!.step;
+          entry.error = "The network refused the transaction. Review the refund in Jobs.";
+          delete entry.postingSend;
+        });
+      }
+      throw error;
+    });
     // Funding and cancellation are committed in #markHired and #recordRefund.
     if (step === "approval" || step === "activate") this.#patchJob(job.id, entry => {
       entry.signatures[step] = signature;
@@ -5102,16 +5123,20 @@ export class AgencWallet {
   /** In the job lock, before any new send. A stale Open read cannot disprove a signed cancellation. */
   async #reconcilePurchase(job: JobRecord): Promise<boolean> {
     const receipt = job.postingSend!;
-    const seen = await this.#funding(job);
-    if (seen?.status === "cancelled") {
-      this.#recordRefund(job.id, receipt.step === "cancel" ? receipt.signature : null, null);
-      return true;
-    }
-    const outcome = await this.#chain.workOutcome?.(receipt);
+    const cancelled = receipt.step === "cancel" && job.signatures.cancel === receipt.signature;
+    const outcome = cancelled ? "landed" : await this.#chain.workOutcome?.(receipt);
     if (!outcome || outcome === "pending") return false;
     if (outcome === "expired" && !await this.#chain.sendNeverLands?.(receipt)) return false;
-    // Let the task catch up before cleanup. A stale Open would look like nothing to tidy.
-    if (outcome === "landed" && receipt.step === "cancel") return false;
+    if (outcome === "landed" && receipt.step === "cancel") {
+      // The debit is settled. Keep the cancellation fence until the task catches up for cleanup.
+      if (!cancelled) this.#patchJob(job.id, entry => {
+        entry.signatures.cancel = receipt.signature;
+        delete entry.postingSend!.held;
+      }, false);
+      if ((await this.#funding(job))?.status !== "cancelled") return false;
+      this.#recordRefund(job.id, receipt.signature, null);
+      return true;
+    }
     this.#patchJob(job.id, entry => {
       if (outcome === "landed") entry.signatures[receipt.step] = receipt.signature;
       if (outcome === "expired" && receipt.step === "approval") entry.approvalAttemptAt = null;
@@ -5164,9 +5189,13 @@ export class AgencWallet {
 
   #failJob(jobId: string, message: string, creation?: "unsent"): void {
     this.#patchJob(jobId, (job, draft) => {
-      if (creation === "unsent") job.hireAttemptAt = null;
-      // Only an agent's day still asks what became of it (`#countFailedPurchase`).
-      if (job.payer !== "agent") delete job.hireTransaction;
+      // An uncertain failure still needs the signed bytes to prove expiry, even for the main balance.
+      if (creation === "unsent") {
+        job.hireAttemptAt = null;
+        delete job.fundingPayer;
+        delete job.hireTransaction;
+        delete job.hireLastValidBlockHeight;
+      }
       delete job.hireRetryAt;
       const agent = draft.agents[job.agentId];
       if (agent?.jobSpends && job.hireAttemptAt === null) agent.jobSpends = agent.jobSpends.filter(entry => entry.id !== jobId);
@@ -5319,6 +5348,19 @@ export class AgencWallet {
           if (before.postingSend) {
             if (!await this.#reconcilePurchase(before)) return;
             continue;
+          }
+          if (before.phase === "failed" && before.hireLastValidBlockHeight && before.signatures.hire) {
+            // A late task can be adopted, but a failed job must never sign another purchase.
+            if (!before.hireFailed && before.hireAttemptAt !== null) {
+              await this.#stepHire(before, true).catch(error => this.#log(`job ${jobId} task: ${describeSendFailure(error)}`));
+              if (this.#jobRecord(jobId).phase === "hired") continue;
+            }
+            await this.#countFailedPurchase(jobId);
+            // Without an answer the passes ask again, each time after a longer wait.
+            if (protectFiles && this.#purchaseHeld(this.#jobRecord(jobId)))
+              this.#jobFailedAt.set(jobId, { at: this.#now(), tries: (this.#jobFailedAt.get(jobId)?.tries ?? 0) + 1 });
+            else this.#jobFailedAt.delete(jobId);
+            return;
           }
           const child = childForJob(this.#store.state, before);
           // A paid supplier job can still have receipts. A storage retry must not start their chain reads.
@@ -5601,6 +5643,7 @@ export class AgencWallet {
       if (entry.phase === "failed") entry.error = null;
       entry.phase = "hired";
       delete entry.hireRetryAt;
+      delete entry.fundingPayer;
       delete entry.hireLastValidBlockHeight;
       delete entry.hireTransaction;
       entry.hiredAt ??= signature === undefined ? entry.hireAttemptAt ?? this.#now() : this.#now();
@@ -5657,7 +5700,12 @@ export class AgencWallet {
   ): Promise<boolean> {
     // Every retry needs a fresh, successful absence check, even after a restart.
     if (job.hireAttemptAt === null && !job.hireRetries) return false;
-    if (await landed()) this.#markHired(job.id);
+    const matched = await landed().catch(async error => {
+      // An unavailable task cannot permit a retry. Its independent receipt can still settle the hold.
+      if (!observeOnly && job.fundingPayer && job.hireAttemptAt !== null) await this.#checkCreationReceipt(job, what);
+      throw error;
+    });
+    if (matched) this.#markHired(job.id);
     else if (observeOnly) return true;
     else if (job.hireAttemptAt === null) return false;
     else if (childForJob(this.#store.state, job)) {
@@ -5692,51 +5740,73 @@ export class AgencWallet {
     const lastValidBlockHeight = job.hireLastValidBlockHeight;
     if (signature && lastValidBlockHeight) {
       const outcome = await this.#chain.workOutcome?.({ signature, lastValidBlockHeight });
-      if (!outcome || outcome === "pending" || outcome === "landed") return;
+      if (!outcome || outcome === "pending") return;
+      if (outcome === "landed") {
+        // The task may lag the signature. Wait for a matching task before publication.
+        if (job.fundingPayer) this.#patchJob(job.id, entry => { delete entry.fundingPayer; }, false);
+        return;
+      }
       // A structured rejection may have no status. Expiry alone supplies no reason.
       if (outcome === "failed" || (error instanceof AgencError && error.code !== null)) {
         const reason = hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined);
         this.#failJob(job.id, reason.code === "PRICE_CHANGED" || job.mint === USDC ? reason.message :
           "The marketplace refused the transaction. A network fee may apply. Review a new quote.");
-        await this.#countFailedPurchase(job.id);
+        await this.#countFailedPurchase(job.id, outcome);
+        return;
+      }
+      if (await this.#chain.sendNeverLands?.({ signature, lastValidBlockHeight,
+        ...(job.hireTransaction && { signedTransaction: job.hireTransaction }) }).catch(() => false)) {
+        this.#failJob(job.id, didNotReachMarketplace(what), "unsent");
         return;
       }
     }
     if (job.hireAttemptAt !== null && this.#now() - job.hireAttemptAt > HIRE_RECONCILE_GRACE_MS) {
-      // That nothing was spent is said of a signed one only with the proof. Without it the task is looked for again whenever
-      // somebody opens the job.
-      const never = !!signature && !!lastValidBlockHeight && await this.#chain.sendNeverLands?.({ signature, lastValidBlockHeight,
-        ...(job.hireTransaction && { signedTransaction: job.hireTransaction }) }).catch(() => false) === true;
-      if (never) this.#failJob(job.id, didNotReachMarketplace(what), "unsent");
-      else this.#failJob(job.id, job.mint || signature
+      this.#failJob(job.id, job.mint || signature
         ? "The task could not be confirmed. Check its address and balances before retrying. A SOL fee may apply."
         : didNotReachMarketplace(what));
-      await this.#countFailedPurchase(job.id);
     }
+  }
+
+  /** A failed purchase that still counts against a balance or an agent's day. An older record that holds nothing is looked at when somebody opens it. */
+  #purchaseHeld(job: JobRecord): boolean {
+    return job.phase === "failed" && !!job.signatures.hire && !!job.hireLastValidBlockHeight &&
+      (!!job.fundingPayer || !!job.hireFailed || (job.payer === "agent" && !!this.#store.state.agents[job.agentId]?.jobSpends?.some(row => row.id === job.id)));
   }
 
   /**
    * A purchase that failed after it was signed keeps in the agent's day what it really paid: its network fee, or nothing when it
    * can never land. Until the network tells which, the whole amount stays counted, and every pass asks again.
    */
-  async #countFailedPurchase(jobId: string): Promise<void> {
+  async #countFailedPurchase(jobId: string, known?: "failed" | "expired"): Promise<void> {
     const job = this.#jobRecord(jobId), signature = job.signatures.hire, lastValidBlockHeight = job.hireLastValidBlockHeight;
     if (job.phase !== "failed" || !signature || !lastValidBlockHeight) return;
+    // An unsent purchase keeps neither its attempt time nor its bytes. Nothing can land, so its hold ends.
+    // A signed failure without proof keeps its attempt time, also when it lost the bytes.
+    if (job.payer === "main" && job.fundingPayer === this.mainAddress && job.hireAttemptAt === null && !job.hireTransaction) {
+      this.#patchJob(jobId, entry => { delete entry.fundingPayer; delete entry.hireLastValidBlockHeight; }, false);
+      return;
+    }
     const receipt = { signature, lastValidBlockHeight, ...(job.hireTransaction && { signedTransaction: job.hireTransaction }) };
     try {
-      const outcome = await this.#chain.workOutcome?.(receipt);
-      if (job.payer === "main") {
-        if (job.fundingPayer && (outcome === "failed" || (outcome === "expired" && await this.#chain.sendNeverLands?.(receipt))))
-          this.#patchJob(jobId, entry => { delete entry.fundingPayer; }, false);
+      const outcome = job.hireFailed ? "failed" : known ?? await this.#chain.workOutcome?.(receipt);
+      if (outcome === "expired" && !await this.#chain.sendNeverLands?.(receipt)) return;
+      if (!outcome || outcome === "pending") return;
+      if (outcome === "landed") {
+        if (job.fundingPayer) this.#patchJob(jobId, entry => { delete entry.fundingPayer; }, false);
         return;
       }
-      const paid = outcome === "failed" ? (await this.#chain.reviewDebit?.(signature, this.#agentRecord(job.agentId).address as Address))?.fee
-        : outcome === "expired" && await this.#chain.sendNeverLands?.(receipt) === true ? 0n : undefined;
+      // A failed signature ends the balance hold even if its actual fee is not readable yet.
+      if (outcome === "failed" && job.payer === "agent" && !job.hireFailed)
+        this.#patchJob(jobId, entry => { delete entry.fundingPayer; entry.hireFailed = true; }, false);
+      const paid = outcome === "failed" && job.payer === "agent"
+        ? (await this.#chain.reviewDebit?.(signature, this.#agentRecord(job.agentId).address as Address))?.fee : 0n;
       if (paid === undefined) return;
       this.#patchJob(jobId, (entry, draft) => {
-        // Known now, so it is not asked again.
+        delete entry.fundingPayer;
+        delete entry.hireFailed;
         delete entry.hireLastValidBlockHeight;
         delete entry.hireTransaction;
+        if (entry.payer !== "agent") return;
         const agent = draft.agents[entry.agentId]!, spend = agent.jobSpends?.find(row => row.id === jobId);
         const rate = draft.approvals[entry.approvalId ?? ""]?.quoteRate ?? draft.lastSolUsd?.value;
         if (paid === 0n) agent.jobSpends = agent.jobSpends?.filter(row => row.id !== jobId) ?? [];
@@ -5814,11 +5884,16 @@ export class AgencWallet {
       if (signed && !child && unitRefused(signed) && this.#jobRecord(job.id).signatures.hire === signed) {
         this.#patchJob(job.id, entry => {
           delete entry.signatures.hire;
+          delete entry.fundingPayer;
           delete entry.hireLastValidBlockHeight;
           delete entry.hireTransaction;
           entry.hireAttemptAt = null;
         }, false);
         throw new MoreUnits();
+      }
+      if (error instanceof PreflightRefusal && error.signature === signed && !child) {
+        this.#failJob(job.id, refusedBeforeSending(error.cause, what), "unsent");
+        return;
       }
       // Outside the limits after all, and nothing left this wallet: the same quote waits for the owner.
       if (gate?.refusal && !gate.passed) return this.#returnToOwner(job.id, gate.refusal.message, signed);
@@ -9655,17 +9730,19 @@ export class AgencWallet {
     const prior = intents[jobId];
     if (!prior?.receipt || prior.reconciled) return;
     const receipt = prior.receipt;
-    const outcome = prior.confirmed ? "landed" : this.#chain.reviewSendOutcome
+    const outcome = prior.confirmed ? "landed" : prior.failed ? "failed" : this.#chain.reviewSendOutcome
       ? await this.#chain.reviewSendOutcome(receipt) : await this.#chain.listingSendOutcome?.(receipt);
     if (!outcome || outcome === "pending") {
       throw new WalletError("NETWORK", "The review transaction is awaiting confirmation. Open the record for its signature.");
     }
     // History can lose the status again while we wait for the transaction body.
-    if (outcome === "landed" && !prior.confirmed && prior.agentId) {
+    if ((outcome === "landed" || outcome === "failed") && !prior.confirmed && !prior.failed && prior.agentId) {
       this.#store.update(state => {
         if (!state.reviewIntents || !Object.hasOwn(state.reviewIntents, jobId)) return;
         const intent = state.reviewIntents[jobId];
-        if (intent?.receipt?.signature === receipt.signature) intent.confirmed = true;
+        if (intent?.receipt?.signature !== receipt.signature) return;
+        if (outcome === "landed") intent.confirmed = true;
+        else intent.failed = true;
       });
     }
     const paid = prior.agentId && this.#chain.reviewDebit
@@ -9716,6 +9793,7 @@ export class AgencWallet {
         intent.reconciled = !prior.agentId || paid !== null;
       } else {
         delete intent.receipt;
+        delete intent.failed;
         if (prior.byPerson && (prior.action === "reject" || prior.action === "change")) {
           intent.lost = true;
           this.#note(state, { kind: "note", text: lostText(prior.action, job?.title), agentId: prior.agentId, jobId });
@@ -9879,11 +9957,12 @@ export class AgencWallet {
             const intent = state.reviewIntents![jobId]!;
             if (intent.receipt?.signature === signature) intent.confirmed = true;
           }),
-        }, () => this.#spendingJob.run(job.id, () => work(payer, recheck)));
+        }, () => this.#spendingJob.run(job.id, () => newDispatch(() => work(payer, recheck))));
         await this.#finishReview(jobId);
       } catch (error) {
         const receipt = this.#store.state.reviewIntents?.[jobId]?.receipt;
-        if (!ownerYes || childForJob(this.#store.state, job) || !receipt || !unitRefused(receipt.signature)) throw error;
+        if (childForJob(this.#store.state, job) || !receipt ||
+            !(error instanceof PreflightRefusal && error.signature === receipt.signature)) throw error;
         this.#store.update(state => {
           const intent = state.reviewIntents![jobId]!;
           if (intent.confirmed || intent.receipt?.signature !== receipt.signature) throw error;
@@ -9893,7 +9972,8 @@ export class AgencWallet {
             agent.refills = agent.refills.filter(row => row.signature !== receipt.signature);
           }
         });
-        throw new MoreUnits();
+        if (ownerYes && unitRefused(receipt.signature)) throw new MoreUnits();
+        throw error;
       } finally {
         this.#reviewSending.delete(jobId);
       }
@@ -11819,6 +11899,7 @@ export class AgencWallet {
       job.phase = "needs_approval";
       job.hireAttemptAt = null;
       delete job.signatures.hire;
+      delete job.fundingPayer;
       delete job.hireLastValidBlockHeight;
       delete job.hireTransaction;
       job.updatedAt = this.#now();
@@ -14575,6 +14656,7 @@ export class AgencWallet {
         !(periodic && !only && !ignoreRetryWait && (this.#failedRetryAt(job) ?? 0) > this.#now() + 1_000) &&
         job.role === "buying" &&
         (job.phase === "cleared" ||
+          this.#purchaseHeld(job) ||
           job.phase === "hiring" ||
           job.phase === "hired" ||
           job.phase === "active" ||
@@ -14652,7 +14734,6 @@ export class AgencWallet {
       if (agent.standing) await this.#settleSteps(agent.id).catch(error => this.#log(`limits: ${describeSendFailure(error)}`));
       if (agent.refills.some(entry => entry.work))
         await this.#reconcileWorkAllowance(agent.id).catch(error => this.#log(`worker allowance: ${describeSendFailure(error)}`));
-      for (const { id } of agent.jobSpends ?? []) if (this.#store.state.jobs[id]?.phase === "failed") await this.#countFailedPurchase(id);
       if (!sellerPaused && (!agent.earn.enabled || agent.earn.pendingEnable) && agent.earn.retiredAt == null) {
         await this.#lock(`earn-start:${agent.id}`, () => this.#startDrain(agent));
         if (agent.earn.enabled) continue;
@@ -14848,7 +14929,8 @@ export class AgencWallet {
   async #refill(): Promise<void> {
     // A top-up whose broadcast was lost holds the day's allowance. Settle it
     // first: once the chain proves it can never land, its reservation is free.
-    const pending = Object.values(this.#store.state.moneyOperations ?? {}).filter(op => op.state === "pending");
+    const pending = Object.values(this.#store.state.moneyOperations ?? {}).filter(op =>
+      op.state === "pending" || (op.state === "failed" && op.allowance));
     // Independent receipts can share the same history status query.
     await Promise.all(pending.map(op => this.operationOutcome(op.id).catch(() => null)));
     if (this.ownerGuard || this.#chain.savingReserve || this.#chain.rpcPaused) return;

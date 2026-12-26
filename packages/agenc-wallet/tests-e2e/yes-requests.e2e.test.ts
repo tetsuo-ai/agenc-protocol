@@ -2,7 +2,7 @@
 // one and a half requests a second, so a hire that asked 112 times took more than a minute. Each step takes one look at what it
 // goes by. Right before each signature everything is read again, and that is held here, too.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,6 +27,8 @@ import type { WalletEvent } from "../src/client/protocol.js";
 import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pythPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
 import { allowlist, ata, tokenFunds, USDC } from "../src/token.js";
+import { pendingDebit } from "../src/child-reservations.js";
+import type { StateStore } from "../src/store.js";
 import { AgencWallet } from "../src/wallet.js";
 import { ownerShown } from "./harness.js";
 import { startupHire } from "./startup-hire.js";
@@ -62,7 +64,7 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     { ...row, listing: poem, name: "Salt poem", priceLamports: 30_000_000n, operatorFeeBps: 0, operator: null, specHashHex: values.bytesToHex(specHash) }];
   const rpc = vmRpc(svm), asked: Asked[] = [], context = () => ({ slot: Number(svm.getClock().slot) });
   /** What others ask on this connection is not the wallet's. */
-  let rejectUnits = 0, exhaust: boolean | undefined;
+  let rejectUnits = 0, exhaust: boolean | undefined, said: { err: unknown; logs: string[] } | undefined;
   let disconnected = false, missed = 0;
   const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 8, now: () => Date.now() + missed });
   let quiet = 0, onRequest: ((request: Asked) => void | Promise<void>) | undefined;
@@ -82,7 +84,7 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
       if (request.method === "sendTransaction" && rejectUnits > 0) {
         rejectUnits--;
         return { jsonrpc: "2.0", id: request.id, error: { code: -32002, message: "Simulation failed",
-          data: { err: { InstructionError: [2, exhaust === undefined ? "ComputationalBudgetExceeded" : "ProgramFailedToComplete"] },
+          data: said ?? { err: { InstructionError: [2, exhaust === undefined ? "ComputationalBudgetExceeded" : "ProgramFailedToComplete"] },
             unitsConsumed: wireBudget(getTransactionDecoder().decode(Buffer.from(String(keys), "base64")))!.computeUnitLimit - (exhaust === false ? 1 : 0), logs: [] } } } as never;
       }
       const result = request.method === "getTransaction" && keys === receipt?.signature && !receipt?.final ? null
@@ -154,7 +156,8 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     }
     await fixture.submit(chain, task, Uint8Array.from(spec.jobSpecHash), createHash("sha256").update(body).digest());
   });
-  return { ...fixture, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean) => { rejectUnits = n; exhaust = meter; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
+  const held = () => pendingDebit({ state: JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) } as StateStore, main);
+  return { ...fixture, held, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean, reply?: typeof said) => { rejectUnits = n; exhaust = meter; said = reply; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
 /** The blockhash, fee and final account batches now start together. Never
@@ -531,12 +534,85 @@ it("answers each funding signature once and starts a second purchase before the 
 
 
 it.each([[1, false, 1], [2, true, 2]] as const)("limits a loader refusal to one extra attempt only at the ceiling (%i)", async (count, meter, attempts) => {
-  const { wallet, hire, refuse, sends, yes } = await market();
+  const { wallet, hire, refuse, sends, yes, held, restart } = await market();
   const approval = await hire("USDC");
   refuse(count, meter);
   const { steps } = await yes(() => wallet.decideApproval(approval.id, true));
   expect(steps.length - 1).toBe(attempts);
   expect(sends).toHaveLength(0);
+  await restart();
+  expect(held()).toEqual({ sol: 0n, usdc: 0n });
+});
+
+it.each([
+  ["The marketplace did not accept the order. Nothing was spent.", { err: { InstructionError: [2, { Custom: 6054 }] }, logs: ["Program log: refused"] }],
+  ["There was not enough money for the order. Nothing was spent.", { err: { InstructionError: [2, { Custom: 1 }] }, logs: ["Transfer: insufficient lamports 1000, need 9000"] }],
+  ["There was not enough money for the order. Nothing was spent.", { err: "InsufficientFundsForFee", logs: [] }],
+  ["The order did not reach the marketplace. Nothing was spent.", { err: "BlockhashNotFound", logs: [] }],
+])("a refused order says why: %s", async (words, reply) => {
+  const { wallet, hire, refuse, sends, held } = await market();
+  const approval = await hire("USDC");
+  refuse(1, false, reply);
+  await wallet.decideApproval(approval.id, true).catch(() => undefined);
+  expect((await wallet.listJobs({ role: "buying" }, true))[0]).toMatchObject({ status: "failed", statusText: words });
+  expect(sends).toHaveLength(0);
+  expect(held()).toEqual({ sol: 0n, usdc: 0n });
+});
+
+it.each([
+  ["approval", 2, false], ["activate", 3, false], ["cancel", 4, false], ["review", 4, false], ["rating", 5, false],
+  ["activate", 3, true], ["cancel", 4, true], ["review", 4, true],
+] as const)("releases a direct preflight refusal of %s through restart (send %i, retry %s)", async (step, at, retry) => {
+  const { wallet, hire, deliver, refuse, held, restart, on } = await market();
+  const offer = await hire(step === "rating" ? "SOL" : "USDC");
+  let sent = 0;
+  on(request => {
+    if (request.method !== "sendTransaction" || ++sent < at) return;
+    expect.soft(held().sol).toBeGreaterThan(0n);
+    if (sent === at) refuse(retry ? 2 : 1, retry);
+  });
+  const job = await wallet.decideApproval(offer.id, true);
+  if (step === "cancel") await wallet.refundJob(job.id, true).catch(() => undefined);
+  if (step === "review" || step === "rating") {
+    await deliver(job.task as Address, step === "rating");
+    await wallet.getJob(job.id, true);
+    const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+    const shown = await ownerShown(wallet, job.id, quote!);
+    await wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown).catch(() => undefined);
+    if (step === "rating") {
+      await wallet.getJob(job.id, true);
+      const rating = await wallet.quoteRating(job.id, 4, true);
+      await expect(wallet.rateJob(job.id, 4, true, undefined, rating.id)).rejects.toThrow();
+    }
+  }
+  expect(sent).toBe(at + Number(retry));
+  await restart();
+  expect(held()).toEqual({ sol: 0n, usdc: 0n });
+});
+
+it("releases the first preflight refusal of a withdrawal through restart", async () => {
+  const { wallet, refuse, held, restart, on } = await market();
+  const to = (await generateKeyPairSigner()).address;
+  const quote = await wallet.quoteTransfer({ kind: "withdraw", asset: "USDC", to, amount: { units: "1000000" } });
+  refuse(1, false);
+  const outcome = await wallet.confirmTransfer(quote.id);
+  const reopened = await restart();
+  expect(held()).toEqual({ sol: 0n, usdc: 0n });
+  expect(outcome.state).toBe("failed");
+
+  // A refusal of a saved copy proves nothing about its first dispatch.
+  const next = await reopened.quoteTransfer({ kind: "withdraw", asset: "USDC", to, amount: { units: "1000000" } });
+  let sends = 0;
+  on(request => {
+    if (request.method === "sendTransaction" && ++sends === 1) throw new Error("Missing answer");
+  });
+  const pending = await reopened.confirmTransfer(next.id);
+  expect(pending.state).toBe("pending");
+  const again = await restart();
+  refuse(1, false);
+  expect(await again.confirmTransfer(next.id)).toMatchObject({ state: "pending", signature: pending.signature });
+  expect(sends).toBe(2);
+  expect(held().usdc).toBe(1_000_000n);
 });
 
 it("after opening the form, prices a hire and post in one round", async () => {

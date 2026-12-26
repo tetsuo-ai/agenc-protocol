@@ -152,7 +152,8 @@ export class MoneyArchive {
   // the compacted journal is renamed leaves duplicate, idempotent archive work.
   checkpoint(state: WalletState): boolean {
     const rows = Object.values(state.moneyRows ?? {});
-    const operations = Object.values(state.moneyOperations ?? {}).filter(op => op.state !== "pending");
+    // A failed rating can still owe the agent's day its fee adjustment.
+    const operations = Object.values(state.moneyOperations ?? {}).filter(op => op.state !== "pending" && !(op.state === "failed" && op.allowance));
     const purchases = Object.entries(state.callReceipts ?? {});
     const legacy = Object.entries(state.legacyTransfers ?? {});
     const bindings = Object.entries(state.purchaseBindings ?? {});

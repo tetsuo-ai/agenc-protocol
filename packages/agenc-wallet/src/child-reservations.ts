@@ -19,7 +19,7 @@ export function pendingDebit(store: StateStore, payer: Address, ownJob?: string)
     if (job.postingSend?.payer === payer) sol += BigInt(job.postingSend.held ?? 0);
   }
   for (const [id, intent] of Object.entries(store.state.reviewIntents ?? {})) {
-    if (id === ownJob || intent.payer !== payer || !intent.receipt || intent.confirmed) continue;
+    if (id === ownJob || intent.payer !== payer || !intent.receipt || intent.confirmed || intent.failed) continue;
     sol += BigInt(intent.held ?? 0);
     usdc += BigInt(intent.heldUsdc ?? 0);
   }

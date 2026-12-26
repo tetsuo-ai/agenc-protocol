@@ -127,13 +127,34 @@ export const signedRpc = new AsyncLocalStorage<SignedAttempt>();
 const sizing = new AsyncLocalStorage<{ full: boolean; refused?: string }>();
 export const fullAllowance = () => sizing.getStore()?.full === true;
 
-export function noteUnitRefusal(signature: string, reply: unknown, request: unknown, limit: number) {
-  const turn = sizing.getStore();
-  if (!turn || turn.full || signature !== signedRpc.getStore()?.original) return;
+/** Installed only around a new journal entry. Replaying a saved transaction cannot prove the original was refused. */
+const firstDispatch = new AsyncLocalStorage<{ refused?: string }>();
+export class PreflightRefusal extends Error {
+  constructor(readonly signature: string, cause: unknown) {
+    super("The network refused the transaction before sending it.", { cause });
+  }
+}
+export async function newDispatch<T>(send: () => Promise<T>): Promise<T> {
+  const first: { refused?: string } = {};
+  try { return await firstDispatch.run(first, send); }
+  catch (error) {
+    if (first.refused) throw new PreflightRefusal(first.refused, error);
+    throw error;
+  }
+}
+
+export function notePreflightRefusal(signature: string, reply: unknown, request: unknown, limit: number) {
+  const attempt = signedRpc.getStore();
+  if (attempt && (attempt.original !== signature || attempt.lostReply || attempt.confirming)) return;
   const response = reply as { id?: unknown; error?: { code?: number; data?: { unitsConsumed?: unknown; err?: { InstructionError?: unknown } } } };
   const id = (request as { id?: unknown }).id;
   if (id == null || !response || response.id !== id || "result" in response || response.error?.code !== -32002) return;
-  const problem = response.error.data?.err?.InstructionError;
+  if (response.error.data?.err == null) return;
+  const first = firstDispatch.getStore();
+  if (first) first.refused = signature;
+  const turn = sizing.getStore();
+  if (!turn || turn.full || !attempt || !limit) return;
+  const problem = response.error.data.err.InstructionError;
   if (!Array.isArray(problem) || problem.length !== 2 || !Number.isInteger(problem[0])) return;
   const used = response.error.data?.unitsConsumed;
   if (problem[1] === "ComputationalBudgetExceeded" || (problem[1] === "ProgramFailedToComplete" &&

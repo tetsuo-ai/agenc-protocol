@@ -7,9 +7,13 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { generateKeyPairSigner, getSignatureFromTransaction, type Address } from "@solana/kit";
 import { AgencError, getServiceListingEncoder, type SignedTransaction } from "@tetsuo-ai/marketplace-sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readListing } from "../src/market.js";
-import type { WalletState } from "../src/store.js";
+import { PollPolicy } from "../src/poll-policy.js";
+import { giveUsdc, openUsdc, priceInUsdc, usdcOf } from "./standing-world.js";
+import { USDC } from "../src/token.js";
+import { pendingDebit } from "../src/child-reservations.js";
+import { StateStore, type WalletState } from "../src/store.js";
 import { confirmPayout, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
 
 let w: World;
@@ -22,14 +26,14 @@ afterEach(async () => { await w?.wallet.close(); });
  * are refused for good, and its own proof of that becomes available.
  */
 function lossyWorld(options: Parameters<typeof startWorld>[0] = {}) {
-  const net = { drop: false, expired: false, rpcDown: false, sends: 0, lost: [] as SignedTransaction[],
+  const net = { drop: false, skip: 0, taskDown: "", failed: false, feeMissing: false, expired: false, rpcDown: false, sends: 0, lost: [] as SignedTransaction[], asked: [] as string[],
     deliver: async (_tx: SignedTransaction): Promise<unknown> => undefined, expire() {} };
   const start = async () => {
     const world = await startWorld({ ...options,
       transport: base => {
         net.deliver = tx => base.sendAndConfirm(tx);
         return { ...base, sendAndConfirm(tx) {
-          if (net.drop) { net.sends++; net.lost.push(tx); throw new Error("Connection lost before reply"); }
+          if (net.drop && net.skip-- <= 0) { net.sends++; net.lost.push(tx); throw new Error("Connection lost before reply"); }
           return base.sendAndConfirm(tx);
         } };
       },
@@ -39,8 +43,22 @@ function lossyWorld(options: Parameters<typeof startWorld>[0] = {}) {
           return net.expired && await base.sendNeverLands!(receipt);
         };
         return { ...base,
+          readAccountInfo: key => key === net.taskDown ? Promise.reject(new Error("task unavailable")) : base.readAccountInfo(key),
+          readRawAccount: key => key === net.taskDown ? Promise.reject(new Error("task unavailable")) : base.readRawAccount(key),
+          workOutcome: async receipt => {
+            net.asked.push(receipt.signature);
+            return net.failed && net.lost.some(tx => getSignatureFromTransaction(tx) === receipt.signature) ? "failed" : base.workOutcome!(receipt);
+          },
           operationBlockhashValid: async hash => !net.expired && base.operationBlockhashValid!(hash),
+          accountChange: async (account, signature) => {
+            if (net.failed && net.lost.some(tx => getSignatureFromTransaction(tx) === signature))
+              return net.feeMissing ? null : { account, signature, delta: "-5000", payerFee: "5000", failed: true, at: 1, externalSender: null };
+            return base.accountChange!(account, signature);
+          },
+          reviewDebit: async (signature, payer) => net.failed && net.lost.some(tx => getSignatureFromTransaction(tx) === signature)
+            ? net.feeMissing ? null : { fee: 5000n, debit: 5000n } : base.reviewDebit!(signature, payer),
           reviewSendOutcome: async receipt => {
+            if (net.failed && net.lost.some(tx => getSignatureFromTransaction(tx) === receipt.signature)) return "failed";
             const seen = await base.reviewSendOutcome!(receipt);
             return seen === "expired" && !net.expired ? "pending" : seen;
           },
@@ -378,6 +396,7 @@ describe("an order the marketplace did not take", () => {
     expect((await order("With terms that just changed.")).job.status).toBe("failed");
     await w.wallet.tick();
     expect(counted()).toEqual([expect.closeTo(204.3, 0)]);
+    expect(held(Object.values(state().agents)[0]!.address)).toEqual({ sol: 0n, usdc: 0n });
     expect((await order("While nobody knows.")).approval).not.toBeNull();
     silent = false;
     await w.wallet.close();
@@ -407,3 +426,220 @@ describe("an order the marketplace did not take", () => {
     expect((await order("The order of the day.")).approval).toBeNull();
   }, 60_000);
 });
+
+const held = (payer: string = w.wallet.mainAddress) => pendingDebit({ state: state() } as StateStore, payer as Address);
+
+describe.each(["Post", "Hire"] as const)("main balance %s", kind => {
+  it.each(["SOL", "USDC"].flatMap(currency => ["now", "task unavailable", "after an outage", "restart before expiry", "restart after failure", "late landing"]
+    .map(mode => ({ currency, mode }))))("settles $currency without opening the job ($mode)", async ({ currency, mode }) => {
+    const { net, start } = lossyWorld();
+    w = await start();
+    const main = w.wallet.mainAddress, token = currency === "USDC";
+    if (token) {
+      await openUsdc(w);
+      await giveUsdc(w, main, mode === "late landing" ? 5_000_000n : 2_000_000n);
+      if (kind === "Hire") priceInUsdc(w);
+    }
+    const agent = await w.wallet.createAgent("Buyer");
+    const quote = async (request: string) => kind === "Post"
+      ? (await w.wallet.quotePost({ request, reward: token
+        ? { mint: USDC, decimals: 6, units: "2000000" } : { usdCents: 20 } })).approval!
+      : (await w.wallet.hire({ agentId: agent.id, listing: w.listing, request,
+        ...(token && { expectedMint: USDC, expectedPriceLamports: "2000000" }) }, true)).approval!;
+    const to = (await generateKeyPairSigner()).address;
+    const available = async () => (await w.wallet.quoteTransfer({ kind: "withdraw", to, asset: "SOL", amount: "all" })).credit.lamports;
+    const before = await available();
+    const offer = await quote("Write a poem about salt.");
+    net.drop = true;
+    const job = await w.wallet.decideApproval(offer.id, true);
+    net.drop = false;
+    expect(job.status).toBe("starting");
+    expect(state().jobs[job.id]?.fundingPayer).toBe(main);
+    expect(state().jobs[job.id]?.hireAttemptAt).not.toBeNull();
+    expect(held().sol).toBeGreaterThan(0n);
+    expect(held().usdc).toBe(token ? 2_000_000n : 0n);
+    const restart = async () => { await w.wallet.close(); w.wallet = await w.reopen(); };
+    if (mode === "restart before expiry") await restart();
+    if (mode !== "late landing") net.expire();
+    if (mode === "task unavailable") net.taskDown = job.task!;
+    net.rpcDown = mode !== "now" && mode !== "task unavailable";
+    w.clock.now += mode === "now" ? 35_000 : 200_000;
+    await w.wallet.tick();
+    net.taskDown = "";
+    expect(state().jobs[job.id]?.phase).toBe("failed");
+    if (net.rpcDown) {
+      expect(held().sol).toBeGreaterThan(0n);
+      expect.soft(state().jobs[job.id]?.hireTransaction).toBeTruthy();
+      if (mode === "restart after failure" || mode === "late landing") await restart();
+      net.rpcDown = false;
+      if (mode === "late landing") {
+        await net.deliver(net.lost[0]!);
+        // Home sees the debit before the receipt settles. Signing still counts the hold.
+        const { main: panel } = await w.wallet.overview({ fresh: true });
+        expect(panel.balance.lamports).toBe(String(await w.balance(main)));
+        if (token) expect(panel.usdcBalance?.units).toBe("3000000");
+        expect(held().sol).toBeGreaterThan(0n);
+        await w.wallet.tick();
+        expect(held()).toEqual({ sol: 0n, usdc: 0n });
+        expect(state().jobs[job.id]?.phase).toBe("active");
+        expect(state().jobs[job.id]?.signatures.hire).toBe(getSignatureFromTransaction(net.lost[0]!));
+        return;
+      }
+      await w.wallet.tick();
+    }
+    expect.soft(held()).toEqual({ sol: 0n, usdc: 0n });
+    expect.soft(await available()).toBe(before);
+    if (token) expect(await usdcOf(w, main)).toBe(2_000_000n);
+    const next = await quote("Write a poem about water.");
+    expect((await w.wallet.decideApproval(next.id, true)).status).toBe("waiting");
+    expect(net.sends).toBe(1);
+  });
+});
+
+it.each(["review", "rating"])("ends a failed %s hold before its fee arrives, then settles the day after restart", async kind => {
+  const { net, start } = lossyWorld();
+  w = await start();
+  const agent = await w.wallet.createAgent("Reader");
+  await w.wallet.setPolicy(agent.id, { askAboveCents: 100, refill: REVIEW_ALLOWANCE });
+  await w.wallet.fundAgent(agent.id, { usdCents: 300 });
+  const { job } = await w.wallet.hire({ agentId: agent.id, listing: w.listing, request: "One poem." });
+  await w.sandbox.workOnce();
+  if (kind === "rating") await confirmPayout(w.wallet, job.id);
+  net.drop = true;
+  if (kind === "review") await confirmPayout(w.wallet, job.id).catch(() => undefined);
+  else {
+    const stars = await w.wallet.quoteRating(job.id, 5, true);
+    await expect(w.wallet.rateJob(job.id, 5, true, undefined, stars.id)).rejects.toThrow(/pending/);
+  }
+  expect(held(agent.address).sol).toBeGreaterThan(0n);
+  net.drop = false;
+  net.failed = net.feeMissing = true;
+  w.clock.now += 120_000;
+  await w.wallet.tick();
+  expect.soft(held(agent.address)).toEqual({ sol: 0n, usdc: 0n });
+  const signature = getSignatureFromTransaction(net.lost[0]!);
+  const op = () => Object.values(state().moneyOperations ?? {}).find(row => row.receipt.signature === signature);
+  const id = op()?.id;
+  if (kind === "rating") expect(op()?.allowance).toBeDefined();
+  else expect(state().reviewIntents?.[job.id]?.receipt?.signature).toBe(signature);
+  await w.wallet.close();
+  w.wallet = await w.reopen();
+  net.feeMissing = false;
+  w.clock.now += 3_600_000;
+  await w.wallet.tick();
+  expect(held(agent.address)).toEqual({ sol: 0n, usdc: 0n });
+  if (kind === "rating") {
+    expect(op()?.allowance).toBeUndefined();
+    expect(state().agents[agent.id]!.jobSpends?.find(row => row.id === id)?.microcents).toBe("50000");
+  } else expect(state().reviewIntents?.[job.id]?.receipt).toBeUndefined();
+});
+
+it.each((["approval", "activate", "cancel"] as const).flatMap(step => ["confirmed", "failed", "expired"].map(end => ({ step, end }))))(
+  "settles the $step hold when $end despite a delayed task read after restart", async ({ step, end }) => {
+    const { net, start } = lossyWorld();
+    w = await start();
+    const { approval } = await w.wallet.quotePost({ request: "Write a poem about salt.", reward: { usdCents: 20 } });
+    net.skip = step === "approval" ? 1 : step === "activate" ? 2 : 3;
+    net.drop = true;
+    const job = await w.wallet.decideApproval(approval!.id, true);
+    if (step === "cancel") await expect(w.wallet.refundJob(job.id, true)).rejects.toThrow(/cancellation/);
+    const pending = () => state().jobs[job.id]!.postingSend;
+    const signature = getSignatureFromTransaction(net.lost[0]!);
+    expect(pending()).toMatchObject({ step, signature });
+    expect(held().sol).toBeGreaterThan(0n);
+    await w.wallet.close();
+    w.wallet = await w.reopen();
+    net.drop = false;
+    net.rpcDown = true;
+    if (end === "expired") net.expire();
+    await w.wallet.tick();
+    expect(pending()?.signature).toBe(signature);
+    expect(held().sol).toBeGreaterThan(0n);
+    net.rpcDown = false;
+    if (end === "confirmed") await net.deliver(net.lost[0]!);
+    net.failed = end === "failed";
+    net.taskDown = job.task!;
+    await w.wallet.tick();
+    expect(held()).toEqual({ sol: 0n, usdc: 0n });
+    net.taskDown = "";
+    await w.wallet.tick();
+    expect(pending()).toBeUndefined();
+    if (end === "confirmed") expect(state().jobs[job.id]?.signatures[step]).toBe(signature);
+    if (end === "failed") expect(state().jobs[job.id]?.postingStopped).toBe(step);
+    expect(net.sends).toBe(1);
+  });
+
+it("recognizes a prior journal's proven unsent marker, never missing bytes alone", async () => {
+  const { net, start } = lossyWorld();
+  w = await start();
+  const post = async (request: string) => {
+    const { approval } = await w.wallet.quotePost({ request, reward: { usdCents: 20 } });
+    return w.wallet.decideApproval(approval!.id, true);
+  };
+  net.drop = true;
+  const first = await post("Write about snow.");
+  const one = held();
+  const second = await post("Write about rain.");
+  net.drop = false;
+  await w.wallet.close();
+  // Both old records lost their bytes. Only the proven unsent path reset the attempt.
+  const store = StateStore.open(path.join(w.dataDir, "state.json"));
+  store.update(draft => {
+    for (const { id } of [first, second]) {
+      const job = draft.jobs[id]!;
+      job.phase = "failed";
+      delete job.hireTransaction;
+    }
+    draft.jobs[first.id]!.hireAttemptAt = null;
+  });
+  store.close();
+  net.expire();
+  w.wallet = await w.reopen();
+  await w.wallet.tick();
+  expect(held()).toEqual(one);
+  expect(state().jobs[first.id]!.fundingPayer).toBeUndefined();
+  expect(state().jobs[second.id]!.fundingPayer).toBe(w.wallet.mainAddress);
+});
+
+it("asks for a lost purchase after longer and longer waits, and leaves an older one that holds nothing alone", async () => {
+  const { net, start } = lossyWorld({ config: { now: () => Date.now() } });
+  w = await start();
+  const post = async (request: string) => {
+    const { approval } = await w.wallet.quotePost({ request, reward: { usdCents: 20 } });
+    return w.wallet.decideApproval(approval!.id, true);
+  };
+  net.drop = true;
+  const waiting = await post("Write about snow."), older = await post("Write about rain.");
+  net.drop = false;
+  await w.wallet.close();
+  const store = StateStore.open(path.join(w.dataDir, "state.json"));
+  store.update(draft => {
+    for (const { id } of [waiting, older]) Object.assign(draft.jobs[id]!, { phase: "failed", hireTransaction: undefined });
+    // What 0.1.45 left of a failed purchase from the main balance.
+    delete draft.jobs[older.id]!.fundingPayer;
+  });
+  store.close();
+  net.expire();
+  const delay = setTimeout;
+  vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const polls = new PollPolicy(() => Date.now());
+    polls.set({ walletTickSeconds: 20, historySeconds: 300, visible: true, looking: true, backgroundPolling: true });
+    w.wallet = await w.reopen({ polls });
+    net.asked.length = 0;
+    w.wallet.start();
+    for (let i = 0; i < 720; i++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await new Promise(resolve => delay(resolve, 2));
+    }
+    const signature = (id: string) => state().jobs[id]!.signatures.hire!;
+    const times = (id: string) => net.asked.filter(asked => asked === signature(id)).length;
+    expect(times(waiting.id)).toBeGreaterThan(3);
+    expect(times(waiting.id)).toBeLessThan(20);
+    expect(times(older.id)).toBe(0);
+    expect(state().jobs[waiting.id]!.fundingPayer).toBe(w.wallet.mainAddress);
+    // Somebody who opens it still gets a look at the marketplace.
+    await w.wallet.getJob(older.id, true);
+    expect(times(older.id)).toBeGreaterThan(0);
+  } finally { vi.useRealTimers(); }
+}, 60_000);
