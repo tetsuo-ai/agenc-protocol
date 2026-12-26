@@ -8,6 +8,8 @@ and this package follows [Semantic Versioning](https://semver.org/).
 ## 0.1.29 (unreleased)
 
 - A search reads the marketplace's list and the price of SOL at the same time.
+- A full service is found again as soon as a place is free, also after an own order was cancelled. Before, it stayed away
+  for more than a minute, until the marketplace's list had it back.
 - A list of services says when each seller's computer last reported (`lastReport`), as the marketplace's list passes it
   on. Sellers who reported within five minutes come first in the default order, and an agent reads "online now", "last
   seen online 18 hours ago" or "no online report in the last 7 days" (`seller`) instead of an unknown availability that

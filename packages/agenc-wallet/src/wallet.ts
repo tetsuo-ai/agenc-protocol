@@ -6048,6 +6048,8 @@ export class AgencWallet {
     this.#forgetWorker(jobId);
     const refunded = this.#store.state.jobs[jobId];
     if (refunded !== undefined) this.#forgetRecordCost(refunded);
+    // Its place is free again: the person may want to hire the same service once more.
+    if (refunded?.listing) this.#discovery.fullUntilNow(refunded.listing);
     this.#patchJob(jobId, (entry, draft) => {
       entry.phase = "done";
       entry.chainStatus = "cancelled";

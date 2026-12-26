@@ -188,6 +188,8 @@ const LISTED_ASKED_MAX = 100;
  * rebuilt at most every 45 s and kept 30 s at its edge, up to 90 s while it is
  * renewed); one it still leaves out after this is left out for a reason of its
  * own (its safety check ran out, its agent stopped), and the list is followed.
+ * The same goes for a full service with a free place again: the list leaves
+ * full ones out, and a place changes nothing the chain counts as a new version.
  */
 const CATCH_UP_MS = 5 * 60_000;
 /** When the chain cannot be read, what it said of a listing this recently still counts. */
@@ -205,7 +207,7 @@ const CHAIN_VIEW_MAX = 2_000;
 function withChainTerms(row: CatalogRow, chain: ListingNow, state: ServiceState): CatalogRow | null {
   if (chain.state !== state || chain.providerAgent !== row.providerAgent) return null;
   if (row.specHashHex !== null && chain.specHashHex !== row.specHashHex) return null;
-  if ((chain.tokenPriced && chain.mint !== USDC_MINT) || (state === "active" && chain.maxOpenJobs > 0 && chain.openJobs >= chain.maxOpenJobs)) return null;
+  if ((chain.tokenPriced && chain.mint !== USDC_MINT) || (state === "active" && isFull(chain))) return null;
   return {
     ...row,
     mint: chain.mint, priceLamports: chain.priceLamports,
@@ -215,6 +217,11 @@ function withChainTerms(row: CatalogRow, chain: ListingNow, state: ServiceState)
     operator: chain.operator,
     operatorFeeBps: chain.operatorFeeBps,
   };
+}
+
+/** Every place of the service is taken: nobody can hire it now. */
+function isFull(chain: ListingNow): boolean {
+  return chain.maxOpenJobs > 0 && chain.openJobs >= chain.maxOpenJobs;
 }
 
 /** True when `version` (a decimal string) is later than `than`; false when either is not known. */
@@ -231,7 +238,7 @@ export class ServiceDiscovery {
   private readonly snapshots = new Map<string, { expires: number; criteria: string; ranking: Ranking }>();
   private readonly recentRows = new Map<string, { row: CatalogRow; view: ServiceView }>();
   /** Services the marketplace's list showed on offer, as it showed them last and when, oldest first. */
-  private readonly listed = new Map<string, { row: CatalogRow; at: number }>();
+  private readonly listed = new Map<string, { row: CatalogRow; at: number; fullAt?: number }>();
   /** Each listing as the chain had it at the last read that answered, and when. */
   private readonly chainView = new Map<string, { listing: ListingNow | null; at: number }>();
   constructor(private readonly source: {
@@ -359,6 +366,7 @@ export class ServiceDiscovery {
     try {
       for (const [listing, value] of await read(addresses)) {
         view.set(listing, value);
+        if (value && isFull(value)) this.fullUntilNow(listing);
         this.chainView.delete(listing);
         this.chainView.set(listing, { listing: value, at: now });
       }
@@ -387,11 +395,23 @@ export class ServiceDiscovery {
     }
     for (const row of missing) {
       const chain = view.get(row.listing);
-      if (!chain || !laterVersion(chain.version, row.listingVersion) || now - chain.updatedAtMs >= CATCH_UP_MS) continue;
+      if (!chain) continue;
+      const changed = laterVersion(chain.version, row.listingVersion) && now - chain.updatedAtMs < CATCH_UP_MS;
+      const wasFull = now - (this.listed.get(row.listing)?.fullAt ?? Number.NEGATIVE_INFINITY) < CATCH_UP_MS;
+      if (!changed && !wasFull) continue;
       const fresh = withChainTerms(row, chain, state);
       if (fresh !== null) current.push(fresh);
     }
     return { rows: current, unchecked };
+  }
+
+  /**
+   * Note that a service was full until now (`current`): the chain said so, or an order of this wallet gave its place
+   * back. The marketplace's list may leave it out for a while still.
+   */
+  fullUntilNow(listing: string): void {
+    const entry = this.listed.get(listing);
+    if (entry !== undefined) entry.fullAt = this.source.now();
   }
 
   /** Note the services the marketplace's list shows on offer now (`current`). */

@@ -63,6 +63,8 @@ function market() {
     rateAfterList: () => { const asks = new Promise<void>((resolve) => { listed = resolve; }); rate = async () => { await asks; return 100; }; },
     rateFails: () => { rate = async () => { throw new Error("no price"); }; },
     find: async (params: Parameters<ServiceDiscovery["search"]>[0] = { limit: 50 }) => (await discovery.search(params)).page,
+    /** An order of this wallet gave its place back. */
+    cancelled: (listing: Address) => discovery.fullUntilNow(listing),
     names: async (params?: Parameters<ServiceDiscovery["search"]>[0]) => (await discovery.search(params ?? { limit: 50 })).page.services.map((s) => s.name).sort(),
   };
 }
@@ -155,6 +157,41 @@ describe("a search checks the site's list against the chain", () => {
     await m.find();
     // The site left it out without any change on the chain (its safety check ran out, its agent stopped): followed.
     m.setList([]);
+    expect(await m.names()).toEqual([]);
+  });
+
+  it("shows a full service as soon as a place is free, while the site's list still leaves it out", async () => {
+    const m = market();
+    m.setList([row(10), row(11)]);
+    m.chain.set(at(10), onChain(10));
+    m.chain.set(at(11), onChain(11, { maxOpenJobs: 1 }));
+    await m.find();
+    // Its only place is taken. The site's list leaves it out a little later.
+    m.chain.set(at(11), onChain(11, { maxOpenJobs: 1, openJobs: 1 }));
+    expect(await m.names()).toEqual(["Service 10"]);
+    m.setList([row(10)]);
+    m.clock.now += MINUTE;
+    expect(await m.names()).toEqual(["Service 10"]);
+    // The order is cancelled: the same version, a free place.
+    m.clock.now += MINUTE;
+    m.chain.set(at(11), onChain(11, { maxOpenJobs: 1 }));
+    expect(await m.names()).toEqual(["Service 10", "Service 11"]);
+    // Five minutes later the site still leaves it out: it has a reason of its own.
+    m.clock.now += 5 * MINUTE;
+    expect(await m.names()).toEqual(["Service 10"]);
+  });
+
+  it("shows a service again after this wallet's own order was cancelled, when no search saw it full", async () => {
+    const m = market();
+    m.setList([row(11)]);
+    m.chain.set(at(11), onChain(11, { maxOpenJobs: 1 }));
+    await m.find();
+    m.setList([]);
+    expect(await m.names()).toEqual([]);
+    m.cancelled(at(11));
+    m.cancelled(at(12));
+    expect(await m.names()).toEqual(["Service 11"]);
+    m.chain.set(at(11), onChain(11, { state: "paused", version: "2", updatedAtMs: m.clock.now }));
     expect(await m.names()).toEqual([]);
   });
 
