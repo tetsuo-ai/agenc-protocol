@@ -654,6 +654,16 @@ read source, avoiding the SDK's independent signature polling fallback.
 Housekeeping runs every minute while busy and every five minutes while idle.
 Explicit poll and housekeeping intervals still override these defaults.
 
+What somebody waits for is looked at sooner. A host that reports its services
+as online (`startListingHeartbeats`) also reads them every 20 seconds between
+two reports, so that a new hire wakes the worker. A buyer's job is looked at as
+often for the first half hour after an agent took it, and for a quarter of an
+hour after it was hired or posted, while the host shows the app
+(`setPolls({ visible: true })`), and once a minute while the app is hidden.
+Each look is one read for all of them. It follows the pace that the
+connection's server names, and takes at most 30% of what is left of that
+server's reads for the day.
+
 The local one-day test measured 1,536 program scans at five weighted units each
 and 1,829 ordinary reads: **9,509 units/day** for one seller with one live
 listing and no jobs. Discovery alone uses 7,680. This is a local timer

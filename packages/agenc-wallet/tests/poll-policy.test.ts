@@ -31,6 +31,51 @@ describe("poll policy", () => {
     expect(polls.idleTickMs()).toBe(3_600_000);
   });
 
+  it("looks at what somebody waits for as often as the server allows, and every 20 seconds where no server says", () => {
+    const polls = new PollPolicy();
+    expect(polls.promptTickMs()).toBe(20_000);
+    // What the person sees names no pace.
+    polls.set({ visible: true, looking: false });
+    expect(polls.promptTickMs()).toBe(20_000);
+    polls.set({ walletTickSeconds: 20 });
+    expect(polls.promptTickMs()).toBe(20_000);
+    // More computers share the connection now. The steps fall together with the looks once a minute.
+    polls.set({ walletTickSeconds: 90 });
+    expect(polls.promptTickMs()).toBe(100_000);
+    polls.observeRpcHeaders(new Headers({ "x-agenc-poll-wallet-tick-seconds": "45" }));
+    expect(polls.promptTickMs()).toBe(60_000);
+    polls.set({ walletTickSeconds: 1 });
+    expect(polls.promptTickMs()).toBe(20_000);
+  });
+
+  it("spends no more than a share of the day's reads on looking at what somebody waits for", () => {
+    const midnight = Date.parse("2026-12-27T00:00:00Z"), hour = 3_600_000;
+    let now = midnight - 24 * hour;
+    const polls = new PollPolicy(() => now);
+    const answer = (left: string, resetAt = midnight / 1_000) => polls.observeRpcHeaders(new Headers({ "x-agenc-poll-wallet-tick-seconds": "20",
+      "x-agenc-rpc-daily-remaining": left, "x-agenc-rpc-daily-reset": String(resetAt) }));
+    // One computer, or a few: the server's own pace.
+    answer("100000");
+    expect(polls.promptTickMs()).toBe(20_000);
+    // Two dozen computers share the connection. 1,440 looks of two reads take less than three of the ten thousand.
+    answer("10000");
+    expect(polls.promptTickMs()).toBe(60_000);
+    // Little of it was used by noon.
+    now += 12 * hour;
+    answer("9000");
+    expect(polls.promptTickMs()).toBe(40_000);
+    // Nothing is left: the looks stop until the day ends, and then what was said about it no longer counts.
+    answer("0");
+    expect(polls.promptTickMs()).toBeGreaterThan(24 * hour);
+    now = midnight;
+    expect(polls.promptTickMs()).toBe(20_000);
+    // A damaged answer says nothing.
+    answer("-5");
+    answer("lots");
+    answer("1", Number.NaN);
+    expect(polls.promptTickMs()).toBe(20_000);
+  });
+
   it("a damaged value goes back to the built-in one; a missing field keeps its value", () => {
     const polls = new PollPolicy();
     polls.set({ walletTickSeconds: 120, backgroundPolling: false });

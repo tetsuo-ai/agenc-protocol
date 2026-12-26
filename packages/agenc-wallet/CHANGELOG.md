@@ -7,6 +7,12 @@ and this package follows [Semantic Versioning](https://semver.org/).
 
 ## 0.1.29 (unreleased)
 
+- A job that an agent works on is looked at every 20 seconds for its first half hour while the app is on the screen, and
+  once a minute while it is hidden (before: once a minute, and every five minutes unless Market was open). The same goes
+  for a hire and a post in their first quarter of an hour. A seller's wallet looks for new orders of its services at the
+  same pace, also between two heartbeats, and looks again after 10 and 30 seconds when the order's text is not there
+  yet. All of it follows the pace the connection's server names, in one read for all jobs or services, and takes at most
+  30% of what is left of a day's reads.
 - A delivery that only says that the work was not done is named as that to its buyer (`deliveryLack`), and so is one
   without a link to the GitHub pull request that the request asks for. An agent reads the same words with the time the
   delivery is paid by itself. It is a notice: the buyer decides. An owner's own delivery with nothing but such words is

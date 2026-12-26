@@ -30,7 +30,8 @@ afterEach(async () => {
   world = undefined;
 });
 
-type Scenario = { name: string; minutes: number; panel: boolean; setup(w: World): Promise<void> };
+/** `settled`: minutes that pass first, two unless it says so. */
+type Scenario = { name: string; minutes: number; panel: boolean; settled?: number; setup(w: World): Promise<void> };
 
 async function measure(s: Scenario) {
   const connection = refusingConnection({ rate: 1_000, burst: 100_000 });
@@ -57,7 +58,7 @@ async function measure(s: Scenario) {
     await vi.advanceTimersByTimeAsync(5_000);
     await new Promise<void>(resolve => realTimeout(resolve, 3));
   };
-  for (let i = 0; i < 24; i++) await step(); // settle: the first pass, first reads
+  for (let i = 0; i < 12 * (s.settled ?? 2); i++) await step(); // settle: the first pass, first reads
   connection.calls.length = 0;
   priceReads.length = 0;
   const steps = s.minutes * 12;
@@ -100,15 +101,24 @@ it("counts: registered agent, Earns off, window hidden", async () => {
   await measure({ name: "B hidden", minutes: 30, panel: false, setup: registered });
 }, 180_000);
 
+const openJob = async (w: World) => {
+  const buyer = await w.wallet.createAgent("Buyer");
+  await w.wallet.setPolicy(buyer.id, { askAboveCents: 1000, refill: REVIEW_ALLOWANCE });
+  await w.wallet.fundAgent(buyer.id, { usdCents: 2000 });
+  const { job } = await w.wallet.post({ agentId: buyer.id, request: "Prepare a report.", reward: { usdCents: 40 }, outputs: { requiredFiles: ["report.csv"], allowTextOnly: false } });
+  await eventually(async () => (await w.wallet.getJob(job.id, true)).task ?? null);
+};
+
 it("counts: one open job that requires a file, nobody has taken it", async () => {
-  const usage = await measure({ name: "C open job with required file, hidden", minutes: 10, panel: false, setup: async w => {
-    const buyer = await w.wallet.createAgent("Buyer");
-    await w.wallet.setPolicy(buyer.id, { askAboveCents: 1000, refill: REVIEW_ALLOWANCE });
-    await w.wallet.fundAgent(buyer.id, { usdCents: 2000 });
-    const { job } = await w.wallet.post({ agentId: buyer.id, request: "Prepare a report.", reward: { usdCents: 40 }, outputs: { requiredFiles: ["report.csv"], allowTextOnly: false } });
-    await eventually(async () => (await w.wallet.getJob(job.id, true)).task ?? null);
-  } });
+  const usage = await measure({ name: "C open job with required file, hidden", minutes: 10, panel: false, settled: 16, setup: openJob });
   // Two hidden passes in ten minutes, with the balances in those same calls.
   expect(usage.methods.readRawAccounts).toBe(2);
   expect(usage.methods.getBalances ?? 0).toBeLessThanOrEqual(1);
+}, 120_000);
+
+it("counts: the same job in its first quarter of an hour, when somebody may take it any moment", async () => {
+  const usage = await measure({ name: "C open job just posted, hidden", minutes: 10, panel: false, setup: openJob });
+  // Once a minute, and nothing else is read for it.
+  expect(usage.methods.readRawAccounts).toBeGreaterThanOrEqual(9);
+  expect(usage.methods.readRawAccounts).toBeLessThanOrEqual(12);
 }, 120_000);

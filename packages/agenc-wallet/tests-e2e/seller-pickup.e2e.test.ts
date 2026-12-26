@@ -155,14 +155,15 @@ it.each([
   const landed = Date.now();
   expect(await readListing(sandbox.chain, listing)).toMatchObject({ openJobs: 1, totalHires: 1n, maxOpenJobs: 1 });
   await expect(hire(listing)).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
-  await advance(59 * second);
+  await advance(19 * second);
   if (!heartbeat) {
     expect(claims).toEqual([]);
-    await advance(4 * minute);
+    await advance(40 * second + 4 * minute);
   }
   await vi.waitFor(() => expect(claims).toHaveLength(1), { interval: 10, timeout: 2000 });
-  expect(sweeps[3]! - landed).toBeGreaterThanOrEqual(heartbeat ? 59_000 : 299_000);
-  expect(claims[0]! - landed).toBeLessThanOrEqual(heartbeat ? minute : 5 * minute);
+  // The seller looks at its service between two heartbeats too: the buyer waits 20 seconds at most, not a minute.
+  expect(sweeps[3]! - landed).toBeGreaterThanOrEqual(heartbeat ? 14_000 : 299_000);
+  expect(claims[0]! - landed).toBeLessThanOrEqual(heartbeat ? 20 * second : 5 * minute);
   await vi.waitFor(() => expect(sandbox.deliveries.size).toBe(1), BUSY);
   expect((await wallet.listJobs({ role: "working" }, true)).map(row => row.task)).toEqual([job.task]);
   // Housekeeping and later heartbeats see the same occupied slot.
@@ -244,18 +245,21 @@ it.each(["own.invalid", "marketplace.agenc.tech"])("sends within a minute of pub
   }
 }, 30_000);
 
-it("looks again just once if the buyer never pins during pickup", async () => {
+it("looks again twice if the buyer never pins during pickup", async () => {
   const pin = gate();
   const s = await seller(false, { beforePin: pin.pause });
   const { start, publish } = await startHire(s, pin);
   try {
-    const recheck = start + minute + 30 * second;
-    await advance(30 * second, () => s.pinReads.at(-1) === recheck);
+    const rechecks = [start + minute + 10 * second, start + minute + 30 * second];
+    await advance(10 * second, () => s.pinReads.at(-1) === rechecks[0]);
+    await advance(20 * second, () => s.pinReads.at(-1) === rechecks[1]);
     await advance(90 * second);
-    expect(s.sweeps).toEqual([start, start + minute, recheck]);
-    const reads = s.connection.calls.filter(call => call.at === recheck);
-    expect(reads.length).toBeLessThanOrEqual(5);
-    expect(reads.filter(call => call.method === "getProgramAccounts")).toHaveLength(4);
+    expect(s.sweeps).toEqual([start, start + minute, ...rechecks]);
+    for (const recheck of rechecks) {
+      const reads = s.connection.calls.filter(call => call.at === recheck);
+      expect(reads.length).toBeLessThanOrEqual(6);
+      expect(reads.filter(call => call.method === "getProgramAccounts")).toHaveLength(4);
+    }
     // The pending pin blocks cancellation. A buyer record lookup can finish on either side of the recheck.
     expect(s.connection.calls.filter(call => call.at > start + minute && call.at < start + 2 * minute &&
       call.method === "readAccountInfo")).toHaveLength(0);
@@ -279,7 +283,7 @@ it.each(["spec", "room"])("keeps the delayed pickup behind the hold and rejects 
   });
   const { polls, sweeps, claims } = s;
   const { publish } = await startHire(s, pin);
-  await advance(10 * second);
+  await advance(5 * second); // before the first recheck
   await publish();
   published = true;
   badSpec.mockClear();
@@ -373,6 +377,30 @@ it("leaves an in-flight claim alone and takes the second slot while the first de
     .toEqual([first.job.task, next].sort());
 }, 30_000);
 
+it("looks for the next order between two heartbeats while the agent has no job in hand", async () => {
+  const claim = gate();
+  const { wallet, sandbox, listing, claims } = await seller(true, { staleIndex: true, maxOpenJobs: 2, firstClaim: claim.pause() });
+  const single = vi.spyOn(sandbox.chain, "readRawAccount");
+  const looks = () => single.mock.calls.filter(([key]) => key === listing).length;
+  const hire = await buyerFor(wallet);
+  try {
+    single.mockClear();
+    await advance(55 * second);
+    expect(looks()).toBe(2); // after 20 and 40 seconds, not once more just before the heartbeat
+    const { job } = await hire(listing);
+    await advance(5 * second, () => claims.length === 1);
+    single.mockClear();
+    await advance(50 * second);
+    expect(looks()).toBe(0);
+    claim.release();
+    await vi.waitFor(async () => expect((await wallet.getJob(job.id, true)).status).toBe("delivered"), BUSY);
+    // The buyer has days to decide. Until then the second place is free.
+    single.mockClear();
+    await advance(65 * second);
+    expect(looks()).toBeGreaterThanOrEqual(2);
+  } finally { claim.release(); single.mockRestore(); }
+}, 30_000);
+
 it("keeps a hire seen by housekeeping during a daily hold until discovery can resume", async () => {
   const { wallet, listing, claims, sweeps, polls } = await seller(true, { staleIndex: true });
   stop();
@@ -419,5 +447,7 @@ it("counts a hidden idle hour with one live service and no hires", async () => {
   expect(methods.getProgramAccounts).toBe(40);
   // Two half-hour passes over the main and agent wallets. Neither has a USDC account.
   expect(methods.accountChanges).toBe(4);
-  expect(connection.calls.length).toBeLessThanOrEqual(170);
+  // Two looks at the service between two heartbeats, one account each. The rest is as it was.
+  expect(methods.readRawAccount).toBe(120);
+  expect(connection.calls.length - 120).toBeLessThanOrEqual(170);
 }, 30_000);

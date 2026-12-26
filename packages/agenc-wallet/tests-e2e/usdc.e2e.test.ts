@@ -3942,7 +3942,8 @@ it("bounds RPC for a cold restart, nine steady minutes and two USDC owner decisi
     for (const sample of steady) {
       expect(sample.calls).toBeLessThanOrEqual(16);
       expect(sample.clocks).toBeLessThanOrEqual(2);
-      expect(sample.units).toBeLessThanOrEqual(24);
+      // Two of these reads look at the buyer's job, which the worker has in hand, between two looks a minute apart.
+      expect(sample.units).toBeLessThanOrEqual(24 + 2 * 2);
       expect(sample.reserve).toBe(0);
     }
     expect(takeQuote.reserve).toBe(6);

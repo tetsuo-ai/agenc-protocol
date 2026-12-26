@@ -284,7 +284,7 @@ import {
 import { admitQuotedService, serviceEconomics } from "./service-economics.js";
 import { purchaseAdmission, purchaseCriteria, refuseReservedPurchase, type PurchaseAdmission, type PurchaseAttachments } from "./purchase-admission.js";
 import { readAvailability, currentListingIdentity, publishListingMessage, readListingExchange, verifyAgreedTerms } from "./listing-inquiry.js";
-import { publicListingBrief, type ListingAgreement, type ListingIdentity, type ListingMessage } from "./client/listing-exchange.js";
+import { HEARTBEAT_TTL, publicListingBrief, type ListingAgreement, type ListingIdentity, type ListingMessage } from "./client/listing-exchange.js";
 import { ServiceDiscovery, recordRow, type ServiceContext } from "./service-discovery.js";
 import { priceCeiling } from "./price-ceiling.js";
 import { providerCannotFundText, serviceNeedsMoney } from "./service-needs-money.js";
@@ -495,6 +495,10 @@ const CHAT_STARS_MS = 45_000;
 const FAST_CHECK_IDLE_MIN_MS = 5_000;
 const MARKET_JOB_MS = 60_000;
 const IDLE_JOB_MS = 5 * 60_000;
+/** So long after a job was taken it is looked at as often as the connection allows. Most are done by then, and one that takes hours loses nothing by a minute. */
+const UNDER_WAY_MS = 30 * 60_000;
+/** The same after a hire or a post, until an agent takes it. */
+const JUST_ORDERED_MS = 15 * 60_000;
 /** A saved refund time stays while the chain's clock gives one less than this away from it. */
 const REFUND_TIME_SLACK_MS = 60_000;
 /** An end this wallet booked is taken back when the marketplace still does not show it this long after it first did not. */
@@ -1162,6 +1166,8 @@ export class AgencWallet {
   readonly #unreadWakeAt = new Map<string, number>();
   /** When each job last had its own pass started (unix ms): a moment it must act at counts once a pass starts after it. */
   readonly #jobServed = new Map<string, number>();
+  /** When this wallet first saw a job in its worker's hands (unix ms), since it opened. */
+  readonly #inWorkSince = new Map<string, number>();
   // Two confirmed absences pause only automatic observation, never alter the journal.
   readonly #absent = new Map<string, number>();
   #customInterval = false;
@@ -4576,14 +4582,10 @@ export class AgencWallet {
   startListingHeartbeats() {
     if (this.#chain.network !== "mainnet" && !this.#config.listingRelay) return () => {};
     // Services of one agent with the same needs share a room check, within one pass only: every check starts after its roomChecked.
-    let passed: PassedChecks = new Map();
-    return startProviderHeartbeat(async () => {
-      const candidates = Object.values(this.#store.state.agents).flatMap(agent => {
-        if (!agent.earn.enabled || !this.#earn.canTakeJobs(agent.id) || this.#earn.ownJobsOnly) return [];
-        return agentOffers(agent).flatMap(offer => offer.status === "live" && offer.listing && this.#wantsLive(agent, offer)
-          ? [{ agent, listing: toAddress(offer.listing, "service") }] : []);
-      });
-      const roomChecked = this.#now();
+    let passed: PassedChecks = new Map(), beatAt = Number.NEGATIVE_INFINITY, lookedAt = beatAt, looking = false;
+    const beats = startProviderHeartbeat(async () => {
+      const candidates = this.#servedOffers();
+      const roomChecked = beatAt = lookedAt = this.#now();
       passed = new Map();
       const read = await observeAccounts(this.#chain, candidates.map(({ listing }) => listing));
       const serving: ServingListing[] = [];
@@ -4602,6 +4604,39 @@ export class AgencWallet {
       }
       return serving;
     }, (id, message) => this.#postListingMessage(id, message, message, passed), this.#now);
+    // Has somebody hired one of the services since the last heartbeat? The buyer waits, so this is asked in between. A
+    // heartbeat reads the services too: just before the next one nothing is asked.
+    const hires = setInterval(() => {
+      const now = this.#now(), beat = now - beatAt - HEARTBEAT_TTL / 2;
+      if (looking || this.#closed || this.#polls.backingOff() || now - lookedAt < this.#polls.promptTickMs() - 1_000 ||
+          (beat >= -OFFER_CHECK_FAST_MS && beat < 3 * OFFER_CHECK_FAST_MS)) return;
+      lookedAt = now;
+      looking = true;
+      void this.#lookForHires().catch(() => undefined).finally(() => { looking = false; });
+    }, OFFER_CHECK_FAST_MS);
+    hires.unref?.();
+    return () => { clearInterval(hires); beats(); };
+  }
+
+  /** The services that agents of this wallet sell right now. */
+  #servedOffers(): { agent: AgentRecord; listing: Address }[] {
+    return Object.values(this.#store.state.agents).flatMap(agent => {
+      if (!agent.earn.enabled || !this.#earn.canTakeJobs(agent.id) || this.#earn.ownJobsOnly) return [];
+      return agentOffers(agent).flatMap(offer => offer.status === "live" && offer.listing && this.#wantsLive(agent, offer)
+        ? [{ agent, listing: toAddress(offer.listing, "service") }] : []);
+    });
+  }
+
+  /** One read for the services of all agents that are free to begin. An agent with a job in hand hears of the next order with the heartbeat. */
+  async #lookForHires(): Promise<void> {
+    const served = this.#servedOffers().filter(({ agent }) => !this.#earn.hasJobInHand(agent.id));
+    // Whatever the person asks for goes first.
+    const read = await observeAccounts(inPassing(this.#chain), served.map(({ listing }) => listing), false);
+    if (!read) return;
+    for (const { agent, listing } of served) {
+      const account = await readListing(this.#chain, listing, read).catch(() => null);
+      if (account?.authority === agent.address && Number(account.state) === LISTING_STATE_ACTIVE) this.#earn.observeHires(agent.id, listing, account);
+    }
   }
 
   async listingExchange(listing: string) {
@@ -7235,6 +7270,19 @@ export class AgencWallet {
       (this.#now() >= check.at && this.#now() < check.nextAt));
   }
 
+  /** What somebody waits for now: an agent began to work on it, or it was hired or posted a moment ago. */
+  #underWay(job: JobRecord, now: number): boolean {
+    if (job.chainStatus !== "in_progress") {
+      // Below zero after a clock was set back: such an order is not a new one.
+      const age = now - (job.hiredAt ?? job.createdAt);
+      return (job.chainStatus === "open" || job.chainStatus === null) && age >= 0 && age < JUST_ORDERED_MS;
+    }
+    const since = this.#inWorkSince.get(job.id) ?? now;
+    // A clock set back begins it again.
+    if (since > now || !this.#inWorkSince.has(job.id)) this.#inWorkSince.set(job.id, now);
+    return now - since < UNDER_WAY_MS;
+  }
+
   // Full housekeeping and the five-second safety timer consult the same
   // schedule. A short review on one job never speeds up its neighbours.
   #observationDue(job: JobRecord, now: number): boolean {
@@ -7245,7 +7293,9 @@ export class AgencWallet {
     const retry = this.#failedRetryAt(job);
     if (retry !== undefined) return now >= retry;
     const { visible, looking } = this.#polls.settings;
-    const first = Math.min(visible && looking ? MARKET_JOB_MS : IDLE_JOB_MS, this.#firstSightMs(job));
+    const waited = !this.#underWay(job, now) ? IDLE_JOB_MS
+      : visible ? this.#polls.promptTickMs() : Math.max(MARKET_JOB_MS, 3 * this.#polls.promptTickMs());
+    const first = Math.min(visible && looking ? MARKET_JOB_MS : IDLE_JOB_MS, waited, this.#firstSightMs(job));
     // A task the chain did not show is looked for again soon, then at the idle pace and at the job's own moments below.
     // Never given up: a node can answer without an account for a while, and a funded task never leaves its address empty.
     if (absent === 1) return age >= first;
@@ -14697,6 +14747,7 @@ export class AgencWallet {
     }
     for (const id of this.#reviewEnded.keys()) if (!jobs[id]) this.#reviewEnded.delete(id);
     for (const id of this.#jobServed.keys()) if (jobs[id] === undefined) this.#jobServed.delete(id);
+    for (const id of this.#inWorkSince.keys()) if (jobs[id]?.chainStatus !== "in_progress") this.#inWorkSince.delete(id);
     for (const id of this.#absent.keys()) if (jobs[id]?.phase !== "active") this.#absent.delete(id);
     for (const id of this.#jobFailedAt.keys()) if (jobs[id] === undefined) this.#jobFailedAt.delete(id);
     for (const id of this.#lookSubmission.keys()) if (jobs[id] === undefined) this.#lookSubmission.delete(id);

@@ -12,6 +12,7 @@ import type { Chain } from "../src/chain.js";
 import { RpcBusyError } from "../src/rpc-limit.js";
 import { WalletError } from "../src/errors.js";
 import type { MarketServices } from "../src/services.js";
+import { StateStore } from "../src/store.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { RpcCallLog } from "../src/rpc-limit.js";
 import type { WalletEvent } from "../src/index.js";
@@ -111,6 +112,9 @@ async function unreadableDelivery(w: World, reviewWindowSecs: number, publish = 
   };
   return Object.assign(posted, { redeliver, workerAgent, deliver, claim });
 }
+
+/** A job that was taken or posted a moment ago is looked at more often. After this long that is over for both. */
+const QUIET_MS = 31 * 60_000;
 
 /** Fake time moves in 5 s steps, with a real beat after each so the wallet's promises settle. */
 let beatMs = 3;
@@ -299,14 +303,14 @@ it.each([60, 20])("protects a free job while another attestation blocks the full
     await w.wallet.getJob(job.id, false); // Also drain the legacy five-second observation.
     await job.deliver();
     expect(await waiting(w, job.task as Address, job.workerAgent)).toBe(true);
-    // The job is due at 30 s and the safe send interval ends at 65 s.
+    // The job is due at 30 s, at the 20 s tick 20 s after it was taken, and the safe send interval ends at 65 s.
     // Keep the other attestation in flight for 100 s, inside its 120 s timeout.
     for (let t = 10; t <= 100; t += 5) {
       w.sandbox.advanceClock(5);
       await vi.advanceTimersByTimeAsync(5_000);
       // Let the quote finish at either version's first check. Observe only the
       // chain here, since opening the job could start a file check itself.
-      if (t === 30 || t === 35) {
+      if (t >= 15 && t <= 35) {
         for (let i = 0; i < 30 && await waiting(w, job.task as Address, job.workerAgent); i++)
           await new Promise<void>(resolve => realTimeout(resolve, 50));
       }
@@ -387,7 +391,12 @@ it("a buying job that waits for a review for hours does not keep the busy tick",
       const { wallet } = w;
       const { approval } = await wallet.quotePost({ request: "Write a haiku.", reward: { usdCents: 40 } });
       await wallet.decideApproval(approval!.id, true);
-    }, async (_w, count) => { await advance(20 * 60_000); calls = count(); }, p => p.set({ walletTickSeconds: tick }));
+    }, async (_w, count) => {
+      await advance(QUIET_MS);
+      const first = count();
+      await advance(20 * 60_000);
+      calls = count() - first;
+    }, p => p.set({ walletTickSeconds: tick }));
     await world?.wallet.close();
     world = undefined;
     vi.useRealTimers();
@@ -702,6 +711,11 @@ async function sixJobs(extra: number) {
       await w.wallet.decideApproval(approval!.id, true);
     }
     jobId = (await unreadableDelivery(w, 3.5 * 3600)).id;
+    // As if they had been posted an hour ago: a request of a moment ago is looked at more often.
+    await w.wallet.close();
+    const store = StateStore.open(path.join(w.dataDir, "state.json"));
+    store.update(state => { for (const job of Object.values(state.jobs)) if (job.id !== jobId) job.hiredAt! -= 3_600_000; });
+    store.close();
   }, async (w, count) => {
     w.wallet.setPolls({ looking: false });
     // The first look is in the start-up pass; the second is due 10 minutes after it. No idle pass runs in this time.
@@ -1073,7 +1087,7 @@ it("r1 finding 3: tick() during a pass for some jobs answers only after the full
 }, 900_000);
 
 it("one claimed job, nothing delivered, Market closed, the connection working: the quiet-time probe adds no calls in 10 minutes", async () => {
-  const { calls } = await quietCalls(async w => (await postedAndDelivered(w, 1800, true, true)).id, { looking: false });
+  const { calls } = await quietCalls(async w => (await postedAndDelivered(w, 1800, true, true)).id, { looking: false, skip: () => advance(QUIET_MS) });
   note(`idle cost: ${calls} calls in 10 min (one claimed job, Market closed)`);
   expect(calls).toBeLessThanOrEqual(IDLE_CALLS_BOUND);
 }, 240_000);

@@ -431,8 +431,8 @@ const RESTART_DELAY_MS = 20_000;
  */
 const PASSING_TROUBLE_MS = 60_000;
 const PASSING_RETRY_MS = 5_000;
-// Moderation and SetTaskJobSpec follow the hire in separate transactions.
-const HIRE_PIN_RECHECK_MS = 30_000;
+// Moderation and SetTaskJobSpec follow the hire in separate transactions, usually within ten seconds or so.
+const HIRE_PIN_RECHECKS_MS = [10_000, 20_000];
 export const DEFAULT_SERVICE_REFRESH_MS = 15 * 60_000;
 export const DEFAULT_EARN_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_EARN_IDLE_POLL_INTERVAL_MS = 5 * 60_000;
@@ -441,7 +441,7 @@ interface Running {
   fileTransport?: boolean;
   capabilityRevision?: number;
   hires?: Map<Address, bigint>;
-  pickup?: { listingHashes: Set<string>; recheckAt?: number };
+  pickup?: { listingHashes: Set<string>; recheckAt?: number; rechecks?: number };
   wakeForHire?: () => void;
   dispatch?: WorkerDispatch | null;
   read?: WorkerDispatch | undefined;
@@ -732,6 +732,7 @@ export class EarnHost {
     pickup.listingHashes.add(Buffer.from(account.specHash).toString("hex"));
     // A new hire takes precedence over a delayed look at an earlier hire.
     delete pickup.recheckAt;
+    delete pickup.rechecks;
     entry.wakeForHire?.();
   }
 
@@ -783,6 +784,11 @@ export class EarnHost {
     if (account) seen(account);
     const { openClaim, submissions, failedJobs } = loadState(this.stateDir(agentId));
     return active > (openClaim ? 1 : 0) + submissions.filter(row => !row.settled).length + failedJobs.filter(job => !job.claimReleased).length;
+  }
+
+  /** A job it took is not handed in yet. One that waits for its buyer's decision does not count: the next order can be taken. */
+  hasJobInHand(agentId: string): boolean {
+    return this.#hasUnreleasedClaim(agentId);
   }
 
   #hasUnreleasedClaim(agentId: string): boolean {
@@ -1977,12 +1983,13 @@ export class EarnHost {
       if (pickup) {
         delete entry.pickup;
         // The first sweep can beat the pin. Use the existing local refresh and
-        // the same hold and claim gates for one more direct sweep, even if the index lags.
-        watchGpa = this.#scanFor(agent, pickup.recheckAt !== undefined ? "recheck" : {
+        // the same hold and claim gates for another direct sweep or two, even if the index lags.
+        const rechecks = pickup.rechecks ?? 0, wait = HIRE_PIN_RECHECKS_MS[rechecks];
+        watchGpa = this.#scanFor(agent, wait === undefined ? "recheck" : {
           listingHashes: pickup.listingHashes,
           missingPin: () => {
             if (!run.signal.aborted && !entry.pickup)
-              entry.pickup = { ...pickup, recheckAt: Date.now() + HIRE_PIN_RECHECK_MS };
+              entry.pickup = { ...pickup, recheckAt: Date.now() + wait, rechecks: rechecks + 1 };
           },
         });
       }

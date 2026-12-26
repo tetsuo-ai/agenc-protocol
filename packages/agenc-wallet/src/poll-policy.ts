@@ -35,6 +35,11 @@ export const POLL_LIMITS = {
   historySeconds: [300, 3_600],
 } as const;
 
+/** The pace of a look at what somebody waits for, on a connection that names no pace of its own. */
+export const PROMPT_TICK_SECONDS = 20;
+/** These looks take at most so much of what is left of a day's reads. One look counts as so many reads at AgenC's connection. */
+const PROMPT_SHARE = 0.3, PROMPT_READS = 2, DAY_MS = 24 * 60 * 60_000;
+
 /** A pass while nothing is time critical is never faster than this, whatever the server says. */
 export const IDLE_TICK_FLOOR_SECONDS = 120;
 
@@ -70,6 +75,10 @@ export class PollPolicy {
   #lastRefusalAt = Number.NEGATIVE_INFINITY;
   #nextBackoffMs = BACKOFF_FIRST_MS;
   readonly #now: () => number;
+  /** The server has named a pace. */
+  #paced = false;
+  /** What the server last said about this day: the reads that are left, and when the next day begins. */
+  #day: { left: number; endsAt: number } | undefined;
   readonly #listeners = new Set<() => void>();
   /** The refusals and the quiet time of the connection that steps in for the chosen one (stand-in.ts). */
   #other: PollPolicy | undefined;
@@ -125,6 +134,8 @@ export class PollPolicy {
       const value = headers.get(header);
       if (value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0) hints[field] = Number(value);
     }
+    const left = headers.get("x-agenc-rpc-daily-remaining"), endsAt = Number(headers.get("x-agenc-rpc-daily-reset")) * 1_000;
+    if (left && /^\d+$/.test(left) && Number.isSafeInteger(endsAt)) this.#day = { left: Number(left), endsAt };
     const background = headers.get("x-agenc-background-polling");
     if (background === "0" || background === "1") hints.backgroundPolling = background === "1";
     if (Object.keys(hints).length) this.set(hints);
@@ -137,6 +148,7 @@ export class PollPolicy {
   set(input: Partial<Record<keyof PollSettings, unknown>>): Readonly<PollSettings> {
     const before = JSON.stringify(this.#settings);
     const next = { ...this.#settings };
+    if ("walletTickSeconds" in input) this.#paced = true;
     if ("walletTickSeconds" in input) next.walletTickSeconds = seconds(input.walletTickSeconds, POLL_LIMITS.walletTickSeconds, DEFAULT_POLL_SETTINGS.walletTickSeconds);
     if ("historySeconds" in input) next.historySeconds = seconds(input.historySeconds, POLL_LIMITS.historySeconds, DEFAULT_POLL_SETTINGS.historySeconds);
     if ("backgroundPolling" in input) next.backgroundPolling = typeof input.backgroundPolling === "boolean" ? input.backgroundPolling : true;
@@ -226,6 +238,19 @@ export class PollPolicy {
   /** Pace of a pass while something is open. */
   busyTickMs(): number {
     return this.#settings.walletTickSeconds * 1_000;
+  }
+
+  /**
+   * Pace of a look at what somebody waits for: a job under way, a new order for an own service. It reads only that, in
+   * one call, no more often than the server lets a pass be. It slows down when many computers share the connection or the
+   * day's reads run short: what a person asks for needs them more. In steps of 20 seconds, so that it falls together with
+   * the looks once a minute.
+   */
+  promptTickMs(): number {
+    const step = PROMPT_TICK_SECONDS * 1_000, named = this.#paced ? this.#settings.walletTickSeconds * 1_000 : step;
+    const rest = this.#day ? this.#day.endsAt - this.#now() : 0;
+    const spared = this.#day && rest > 0 && rest <= DAY_MS ? PROMPT_READS * rest / (PROMPT_SHARE * Math.max(1, this.#day.left)) : 0;
+    return Math.ceil(Math.max(named, spared) / step) * step;
   }
 
   /** Pace of a pass while nothing is open. Never faster than the busy pace. */

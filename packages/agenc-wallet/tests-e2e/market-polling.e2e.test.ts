@@ -214,6 +214,9 @@ function supplierLink(w: World, id: string, parent: string) {
   store.close();
 }
 
+/** After this long nothing that just happened is looked at more often than the rest. */
+const SETTLED_SECS = 31 * 60;
+
 async function run(size: number) {
   const rpc = meter();
   let prices!: ReturnType<typeof pythPrice>;
@@ -232,7 +235,7 @@ async function run(size: number) {
     if (!index) continue;
     // The older claim's original review length is unknown. A short one
     // exercises the busy pass. POLL_CONTROL=long removes both assumptions.
-    const secs = index === 9 && control !== "long" ? 1_500 : state === "third" ? 23_400 : 86_400;
+    const secs = index === 9 && control !== "long" ? 1_500 : state === "third" ? 23_400 + SETTLED_SECS : 86_400;
     jobs.push(await post(w, state, state + index, rpc.labels, secs, rpc.transactions));
   }
   await w.wallet.close();
@@ -252,6 +255,8 @@ async function run(size: number) {
   expect(status).toEqual(size === 10
     ? { working: 1, waiting: 2, paid: 1, delivered: 1, in_review: 5 }
     : { working: 4, waiting: 9, paid: 1, delivered: 4, in_review: 5, changes_requested: 2 });
+  // A job in hand and a fresh request are looked at more often at first. That is counted by itself below.
+  await advance(w, SETTLED_SECS);
   // What happened before the wallet was opened is read once, a page of each account at every pass. It is no part of a day.
   for (let read = -1; read !== rpc.transactionsRead();) { read = rpc.transactionsRead(); await advance(w, 330); }
   for (const mode of size === 25 ? ["home"] : ["home", "job", "hidden"]) {
@@ -301,7 +306,41 @@ async function status(w: World, id: string) {
   return (await w.wallet.listJobs({ role: "buying" }, true)).find(job => job.id === id)?.status;
 }
 
-it("sees a delivery on Home in a minute and another while hidden in five minutes", async () => {
+it("looks at a job in hand every 20 seconds for half an hour, then once a minute, and at a fresh request for a quarter of an hour", async () => {
+  const rpc = meter();
+  world = await startWorld({ config: { now: () => Date.now() }, chain: rpc.chain });
+  const w = world;
+  const job = await post(w, "claimed", "claimed1", rpc.labels, 86_400);
+  await post(w, "open", "open1", rpc.labels, 86_400);
+  await startTimer(w);
+  const looks = async (minutes: number) => {
+    rpc.start();
+    await advance(w, minutes * 60);
+    await settle(100);
+    const { batched, longestGapSecs } = rpc.counts();
+    return { claimed: batched.claimed1 ?? 0, open: batched.open1 ?? 0, gap: longestGapSecs };
+  };
+  const first = await looks(14);
+  expect.soft(first.gap.claimed1).toBeLessThanOrEqual(25);
+  expect.soft(first.gap.open1).toBeLessThanOrEqual(25);
+  // One look covers both.
+  expect.soft(first.claimed).toBeLessThanOrEqual(3 * 14 + 2);
+  await advance(w, 120);
+  const second = await looks(10);
+  expect.soft(second.gap.claimed1).toBeLessThanOrEqual(25);
+  expect.soft(second.open).toBeLessThanOrEqual(12);
+  await advance(w, 6 * 60);
+  const third = await looks(10);
+  expect.soft(third.claimed).toBeLessThanOrEqual(12);
+  expect.soft(third.gap.claimed1).toBeLessThanOrEqual(65);
+  // Something happened: it was sent in, so the ordinary pace of a delivery holds.
+  await job.deliver();
+  await advance(w, 60);
+  await settle(250);
+  expect(await status(w, job.id)).toBe("delivered");
+}, 240_000);
+
+it("sees a delivery on Home in 25 seconds and another while hidden in a minute", async () => {
   const rpc = meter();
   world = await startWorld({ config: { now: () => Date.now() }, chain: rpc.chain });
   const w = world;
@@ -309,19 +348,17 @@ it("sees a delivery on Home in a minute and another while hidden in five minutes
   const second = await post(w, "open", "second", rpc.labels);
   await startTimer(w);
   await first.deliver();
-  await advance(w, 60);
+  await advance(w, 25);
   await settle(250);
   expect.soft(await status(w, first.id)).toBe("delivered");
   w.wallet.setPolls({ visible: false, looking: false });
   rpc.start();
   await second.take();
   await second.deliver();
-  await advance(w, 180);
-  expect.soft(await status(w, second.id)).toBe("waiting");
-  await advance(w, 120);
+  await advance(w, 65);
   await settle(250);
   expect(await status(w, second.id)).toBe("delivered");
-  // One check in five minutes. It found a worker, so it read the job once more with that worker's accounts, in one request.
+  // One check in a minute. It found a worker, so it read the job once more with that worker's accounts, in one request.
   expect(rpc.counts().batched.second).toBe(2);
   expect(rpc.counts().singles.second ?? 0).toBe(0);
 }, 90_000);

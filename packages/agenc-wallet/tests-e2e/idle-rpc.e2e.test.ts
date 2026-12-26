@@ -103,7 +103,8 @@ it.each([true, false])("keeps background RPC within budget with two services and
         await new Promise<void>(resolve => realTimeout(resolve, 5));
       }
     };
-    for (let i = 0; i < 5; i++) await minute();
+    // In their first quarter of an hour new orders are looked at more often.
+    for (let i = 0; i < 16; i++) await minute();
     connection.calls.length = 0;
     batches.length = 0;
     const sentBefore = connection.sent.length;

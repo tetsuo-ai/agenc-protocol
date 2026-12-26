@@ -1,7 +1,7 @@
 // What a delivery that waits for its buyer does not hold, by its own words. Seven like the first one here waited on one
 // buyer's requests, each to be paid by itself at the end of its review time.
 import { describe, expect, it } from "vitest";
-import type { MarketClient } from "../src/client/client.js";
+import type { WalletClient } from "../src/client/socket-client.js";
 import { runMarketTool } from "../src/client/tools.js";
 import type { JobRecord } from "../src/store.js";
 import { jobView } from "../src/views.js";
@@ -55,7 +55,7 @@ describe("a delivery that does not hold what was asked for", () => {
     const told = async (job: JobRecord) => {
       const view = jobView(job, context);
       const client = { call: async (method: string) => method === "jobs.get" ? { job: view } : { entries: [], historyAvailable: true, termsAvailable: true, resubmitBy: null, quote: null, draft: null } };
-      return ((await runMarketTool(client as unknown as MarketClient, "agent_1", "market_status", { job_id: "job_1" })).job as { delivery_warning?: string }).delivery_warning;
+      return ((await runMarketTool(client as unknown as WalletClient, "agent_1", "market_status", { job_id: "job_1" })).job as { delivery_warning?: string }).delivery_warning;
     };
     expect(await told(delivered(DECLINED))).toMatch(/^This delivery only says that the work was not done\. Turn it down before .+ or it is paid automatically\.$/);
     expect(await told(delivered("The patch is attached.", { request: PULL }))).toMatch(/^You asked for a GitHub pull request\. This delivery has no link to one\. Decide before .+ or it is paid automatically\.$/);

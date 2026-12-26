@@ -31,7 +31,7 @@ import { TASK_DESCRIPTION_OFFSET } from "./records.js";
 export type ScanFilter = { dataSize: number } | { memcmp: { offset: number; bytes: Uint8Array } };
 export type ScanRow = { address: string; data: Uint8Array };
 
-/** Only the first direct look for a new hire can request a second one. */
+/** A direct look for a new hire can request another one, the last ("recheck") cannot. */
 export type HirePickup = "recheck" | {
   listingHashes: ReadonlySet<string>;
   missingPin(): void;
