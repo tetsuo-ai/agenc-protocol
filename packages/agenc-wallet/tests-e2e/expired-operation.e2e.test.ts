@@ -840,6 +840,36 @@ it("looks for one failed rating fee per pass with growing waits", async () => {
   expect(state().agents[agent.id]!.jobSpends?.find(row => row.id === rating.id)?.microcents).toBe("50000");
 });
 
+it.each(["expired", "failed"])("settles %s funding after its agent was removed", async outcome => {
+  const { net, start } = lossyWorld();
+  w = await start();
+  const agent = await w.wallet.createAgent("Buyer");
+  w.sandbox.fund(agent.address as Address, SOL);
+  await w.wallet.setPolicy(agent.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+  net.drop = true;
+  const { job } = await w.wallet.hire({ agentId: agent.id, listing: w.listing, request: "One poem." });
+  net.drop = false;
+  const original = held(agent.address).sol;
+  expect(original).toBeGreaterThan(0n);
+  await w.wallet.close();
+  const store = StateStore.open(path.join(w.dataDir, "state.json"));
+  store.update(draft => { delete draft.agents[agent.id]; });
+  store.close();
+  w.wallet = await w.reopen();
+  net.rpcDown = true;
+  net.expire();
+  await w.wallet.tick();
+  expect(held(agent.address).sol).toBe(original);
+  net.rpcDown = false;
+  net.failed = outcome === "failed";
+  net.feeMissing = true;
+  w.clock.now += 3_600_000;
+  await w.wallet.tick();
+  expect(held(agent.address).sol).toBe(0n);
+  expect(state().jobs[job.id]!.hireLastValidBlockHeight).toBeUndefined();
+  expect(net.sends).toBe(1);
+});
+
 it.each(["funding", "approval", "activate", "review"])("restores an agent's 0.1.45 hold at its %s, so taking everything back leaves it", async step => {
   const { net, start } = lossyWorld();
   w = await start();

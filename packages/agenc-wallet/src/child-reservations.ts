@@ -3,7 +3,11 @@ import { recheckSigningAdmission, signerChecksAdmission, signerChecksBeforeBlock
 import type { Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
 import { reservedLamports } from "./child-hire-store.js";
-import type { StateStore } from "./store.js";
+import type { JobRecord, StateStore } from "./store.js";
+
+export function pendingFunding(job: JobRecord, payer: Address) {
+  return job.fundingPayer === payer && job.hireLastValidBlockHeight && job.signatures.hire ? job.approvedCosts : undefined;
+}
 
 /** Count the maximum unconfirmed debit even if a newer balance already reflects it.
  * The receipt and the hold disappear together. Never reserve a child hold twice. */
@@ -11,8 +15,9 @@ export function pendingDebit(store: StateStore, payer: Address, ownJob?: string)
   let sol = 0n, usdc = 0n;
   for (const job of Object.values(store.state.jobs)) {
     if (job.id === ownJob) continue;
-    if (job.fundingPayer === payer && job.hireLastValidBlockHeight && job.signatures.hire && job.approvedCosts) {
-      sol += BigInt(job.approvedCosts.total);
+    const funding = pendingFunding(job, payer);
+    if (funding) {
+      sol += BigInt(funding.total);
       if (job.mint) usdc += BigInt(job.priceLamports);
       else sol += BigInt(job.priceLamports);
     }
@@ -25,6 +30,8 @@ export function pendingDebit(store: StateStore, payer: Address, ownJob?: string)
   }
   for (const [id, intent] of Object.entries(store.state.reviewIntents ?? {})) {
     if (id === ownJob || intent.payer !== payer || !intent.receipt || intent.confirmed || intent.failed) continue;
+    if (intent.action === "dispute" && intent.held === undefined)
+      throw new WalletError("NOT_AVAILABLE", "A dispute of this agent is still being confirmed. Try again in a minute.");
     sol += BigInt(intent.held ?? 0);
     usdc += BigInt(intent.heldUsdc ?? 0);
   }

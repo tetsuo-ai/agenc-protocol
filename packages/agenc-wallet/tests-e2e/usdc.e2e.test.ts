@@ -8,7 +8,7 @@ import {
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
   AgencError, failedTokenPayment, toAgencError, facade, SURFACE_REVISION_OFFSET,
-  findAgentPda, findWorkerStatsPda, findProtocolConfigPda,
+  findAgentPda, findWorkerStatsPda, findProtocolConfigPda, findCreatorStatsPda,
   findClaimPda, findHireRecordPda, findTaskSubmissionPda,
   findTaskJobSpecPda,
   getCreatorStatsSize, getSetTaskJobSpecDiscriminatorBytes,
@@ -28,6 +28,9 @@ import {
 import { loadState, uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
 import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
+import { openJob, workingWorld } from "./standing-world.js";
+import { StateStore } from "../src/store.js";
+import { pendingDebit } from "../src/child-reservations.js";
 import { transactionAccounts } from "../src/work-simulation.js";
 import { restoreBackup } from "../src/backup.js";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
@@ -52,7 +55,7 @@ import {
   USDC,
   workerMetas,
 } from "../src/token.js";
-import { cancelShortfall, creatorRecordCost, readListing, readProtocolConfig, readTask, sendDisputeTurnDown, solText, waiverPlan } from "../src/market.js";
+import { FEE_HEADROOM_LAMPORTS, cancelShortfall, creatorRecordCost, readListing, readProtocolConfig, readTask, sendDisputeTurnDown, solText, waiverPlan } from "../src/market.js";
 import { readSettledDelivery } from "../src/delivery-history.js";
 import { readSettlementFacts } from "../src/settlement.js";
 import { money as walletMoney } from "../src/views.js";
@@ -572,8 +575,10 @@ it.each(["before", "after"])("leaves the SOL of a post on its way alone when a c
   const { wallet } = world;
   const request = await missingRefund();
   const post = async () => (await wallet.quotePost({ request: "Write about hail.", reward: { usdCents: 50 } })).approval!;
-  // Enough for the post and the smallest balance, not for a collection beside it.
-  const enough = BigInt((await post()).fromMain!.lamports) + 1_500_000n;
+  // Funding already includes the missing creator record and room for this job's fees.
+  put((await findCreatorStatsPda({ authority: request.recipient }))[0], Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
+  const floor = await world.sandbox.chain.getMinimumBalanceForRentExemption(0);
+  const enough = BigInt((await post()).fromMain!.lamports) + FEE_HEADROOM_LAMPORTS + floor;
   put(request.recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, enough);
   const approval = await post();
   const early = reviewed === "before" ? await wallet.quoteCredit(request) : null;
@@ -587,6 +592,45 @@ it.each(["before", "after"])("leaves the SOL of a post on its way alone when a c
   const quote = await wallet.quoteCredit(request);
   expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
   expect(await balance(request.recipient)).toBe(1_000_001n);
+});
+
+it("keeps a signed claim funded when the agent pays to collect its credit", async () => {
+  let drop = false, deliver: (() => Promise<unknown>) | undefined;
+  const worker = await workingWorld({
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (drop) {
+        deliver = () => base.sendAndConfirm(tx);
+        throw new Error("Connection lost before reply");
+      }
+      return base.sendAndConfirm(tx, guard);
+    } }),
+    chain: base => ({ ...base, workOutcome: receipt => deliver ? Promise.resolve("pending") : base.workOutcome!(receipt) }),
+  });
+  world = worker.world;
+  const { id, address: recipient, wallet } = worker;
+  const { task } = await openJob(world, wallet, id, "USDC");
+  await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+  await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
+  put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 0n);
+  await wallet.decideWork((await wallet.quoteWork(id, task, "release")).id, true);
+  await wallet.close();
+  const live = world.wallet = await world.reopen({ ownerGuard: true });
+  await live.ownerGuard!.enroll(new Uint8Array(32).fill(7));
+  await live.setEarn(id, true);
+  const next = await world.sandbox.postOpenJob({ title: "A poem", instructions: "Write one line.", rewardLamports: 5_000_000n, deadlineSeconds: 7200 });
+  await eventually(async () => (await live.openWork(id, 0, next.task).catch(() => null))?.jobs.length);
+  const request = { task, recipient, units: "300000" };
+  const early = await live.quoteCredit(request);
+  expect(early.payer).toBe(recipient);
+  const claim = await live.quoteWork(id, next.task, "claim");
+  drop = true;
+  await expect(live.decideWork(claim.id, true)).rejects.toThrow();
+  drop = false;
+  const take = await live.quoteTransfer({ kind: "reclaim", asset: "SOL", amount: "all", agentId: id });
+  expect((await live.confirmTransfer(take.id)).state).toBe("confirmed");
+  await expect(live.quoteCredit(request)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  await expect(live.confirmTransfer(early.id)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  await deliver!();
 });
 
 it("keeps a USDC credit listed through refusal, expiry, a changed fee and an unsafe account", async () => {
@@ -1893,28 +1937,8 @@ it
   }
 });
 
-it.each(["SOL", "USDC"])("recovers a disputed %s hire and frees its only slot after a worker ruling", async currency => {
-  const history = reviewRpc();
-  let corrupt = false;
-  world = await startWorld({
-    // Let the buyer read the VM's actual instructions and logs through the production history reader.
-    transport: history.transport,
-    chain: base => ({ ...base, findSettledDelivery: (...args) => readSettledDelivery(history.rpc, ...args) }),
-    services: (base, sandbox) => ({
-      ...base,
-      fetchResult: createHostedServices({
-        artifactBaseUrl: "https://delivery.invalid",
-        publicFetcher: async uri => corrupt ? Buffer.from("Different delivery") : sandbox.deliveries.get(uri.split("/").at(-1)!)!,
-      }).fetchResult,
-    }),
-    earn: {
-      executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 },
-      pollIntervalMs: 150,
-    },
-  });
-  const { wallet, sandbox } = world;
-  const { chain } = sandbox;
-  const token = currency === "USDC";
+async function rejectedHire(token: boolean) {
+  const { wallet } = world;
   if (token) await seed();
   const seller = await wallet.createAgent("Writer");
   const buyer = await wallet.createAgent("Buyer");
@@ -1940,6 +1964,90 @@ it.each(["SOL", "USDC"])("recovers a disputed %s hire and frees its only slot af
   const delivered = await eventually(async () => (await wallet.getJob(job.id, true)).result);
   expect(delivered).toMatchObject({ verified: true, text: "A short report about salt water." });
   await confirmDecision(wallet, job.id, "reject");
+  return { seller, listing, job, task, delivered };
+}
+
+it.each(["SOL", "USDC"])("restores a seller's pending %s dispute from 0.1.45", async currency => {
+  let drop = false, unavailable = "", deliver: (() => Promise<unknown>) | undefined;
+  world = await startWorld({
+    earn: { executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 }, pollIntervalMs: 150 },
+    transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+      if (drop) {
+        deliver = () => base.sendAndConfirm(tx);
+        throw new Error("Connection lost before reply");
+      }
+      return base.sendAndConfirm(tx, guard);
+    } }),
+    chain: base => ({ ...base,
+      readRawAccount: key => key === unavailable ? Promise.reject(new Error("Ledger unavailable")) : base.readRawAccount(key),
+      // For SOL the sandbox reports expiry, but the signed bytes can still land.
+      reviewSendOutcome: receipt => currency === "USDC" && deliver ? Promise.resolve("pending") : base.reviewSendOutcome!(receipt),
+    }),
+  });
+  const token = currency === "USDC";
+  const { seller, task } = await rejectedHire(token);
+  const id = `earn_${seller.id}_${task}`, payer = seller.address as Address;
+  const terms = (await world.wallet.reviewRecord(id)).quote!;
+  drop = true;
+  await expect(confirmDecision(world.wallet, id, "dispute", "The report covers the requested topic.")).rejects.toThrow();
+  drop = false;
+  await world.wallet.close();
+  const file = join(world.dataDir, "state.json");
+  const store = StateStore.open(file);
+  store.update(draft => {
+    expect(draft.jobs[id]).toBeUndefined();
+    const intent = draft.reviewIntents![id]!;
+    expect(intent.receipt).toBeDefined();
+    delete intent.held;
+    delete intent.heldUsdc;
+    // The daily record may already have aged out.
+    if (!token) draft.agents[seller.id]!.refills = [];
+  });
+  store.close();
+  const reclaim = () => world.wallet.quoteTransfer({ kind: "reclaim", asset: "USDC", agentId: seller.id, amount: { units: "600000" } });
+  if (token) unavailable = (await tokenFunds(task)).book;
+  world.wallet = await world.reopen();
+  if (token) {
+    await expect(reclaim()).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+    unavailable = "";
+  }
+  await world.wallet.tick();
+  if (token) await expect(reclaim()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  const held = () => pendingDebit({ state: JSON.parse(readFileSync(file, "utf8")) } as StateStore, payer);
+  expect(held()).toEqual({ sol: BigInt(terms.disputeTotal.lamports), usdc: token ? BigInt(terms.bond.units!) : 0n });
+  const take = await world.wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", amount: "all", agentId: seller.id });
+  expect((await world.wallet.confirmTransfer(take.id)).state).toBe("confirmed");
+  expect(await world.balance(payer)).toBeGreaterThanOrEqual(BigInt(terms.disputeTotal.lamports));
+  await deliver!();
+  deliver = undefined;
+  world.clock.now += 60_000;
+  await world.wallet.tick();
+  expect(held()).toEqual({ sol: 0n, usdc: 0n });
+});
+
+it.each(["SOL", "USDC"])("recovers a disputed %s hire and frees its only slot after a worker ruling", async currency => {
+  const history = reviewRpc();
+  let corrupt = false;
+  world = await startWorld({
+    // Let the buyer read the VM's actual instructions and logs through the production history reader.
+    transport: history.transport,
+    chain: base => ({ ...base, findSettledDelivery: (...args) => readSettledDelivery(history.rpc, ...args) }),
+    services: (base, sandbox) => ({
+      ...base,
+      fetchResult: createHostedServices({
+        artifactBaseUrl: "https://delivery.invalid",
+        publicFetcher: async uri => corrupt ? Buffer.from("Different delivery") : sandbox.deliveries.get(uri.split("/").at(-1)!)!,
+      }).fetchResult,
+    }),
+    earn: {
+      executor: { argv: reportArgv, mode: "sandboxed", envAllowlist: [], timeoutMs: 30000 },
+      pollIntervalMs: 150,
+    },
+  });
+  const { wallet, sandbox } = world;
+  const { chain } = sandbox;
+  const token = currency === "USDC";
+  const { seller, listing, job, task, delivered } = await rejectedHire(token);
   await confirmDecision(wallet, `earn_${seller.id}_${task}`, "dispute", "The report covers the requested topic.");
   corrupt = true;
   await sandbox.ruleOnTurnedDown({ task, payProvider: true });
