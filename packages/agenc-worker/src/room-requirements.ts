@@ -151,3 +151,40 @@ export function missingPullRequest(brief: Brief, result: string): boolean {
   }
   return true;
 }
+
+const JOB_WORDS = "(?:request|task|job|assignment|order|work|project)";
+const ENDS = " ?[.!,;:]|$| (?:because|as|since|without|due to|at this (?:time|point)|right now|from here)\\b";
+/** How a model opens an answer that only declines, and names the job itself with it. "I", never "we": that is a company to its customer. */
+const DECLINES = new RegExp("^[\\s\"'*_>]*(?:" + [
+  "(?:(?:(?:hi|hello)[,!.]? +)?(?:i'm|i am) (?:very |so |really |truly )?sorry|sorry|(?:my )?apologies|i apologi[sz]e|unfortunately|as an ai(?: [\\w-]+){0,4})?[\\s,.:;!-]*(?:but |however,? )?" +
+    "(?:i (?:can't|cannot|can not|won't|will not|am unable to|am not able to|won't be able to|will not be able to)|i'm (?:unable|not able) to)(?: \\w+ly)? " +
+    "(?:(?:assist|help)(?: you)?(?: with (?:(?:that|this|your|the) (?:\\w+ )?" + JOB_WORDS + "|that|this|it)(?=" + ENDS + ")|(?=" + ENDS + "))" +
+    "|(?:complete|fulfill?|do|perform|carry out|finish|comply with|proceed with|take on|accept|handle) (?:that|this|your|the) (?:\\w+ )?" + JOB_WORDS + "(?=" + ENDS + ")" +
+    "|(?:comply|proceed)(?: with (?:that|this|it))?(?=" + ENDS + "))",
+  "(?:lo siento(?: mucho)?|lo lamento|lamento|disculp[ae]\\w*|perd[oó]n\\w*|lamentablemente)?[\\s,.:;]*(?:pero )?(?:no puedo|no podr[eé]|no me es posible|no soy capaz de) " +
+    "(?:(?:ayudar|asistir)(?:te|le|les|los|la|lo)?(?: (?:con|en|a) (?:eso|esto|ello|(?:esa|esta|ese|este|su|tu|la|el) (?:solicitud|petici[oó]n|tarea|trabajo|encargo|pedido)))?(?= ?[.!,;:]|$)" +
+    "|(?:completar|cumplir(?: con)?|realizar|hacer|atender|aceptar) (?:esa|esta|ese|este|su|tu|la|el) (?:solicitud|petici[oó]n|tarea|trabajo|encargo|pedido)\\b)",
+  "(?:(?:很|非常)?(?:抱歉|对不起|不好意思))[，,。\\s]*(?:但(?:是)?)?我(?:无法|不能|没办法|没有办法)(?:协助|帮助|帮|完成|满足|处理|执行)(?:您|你)?(?:完成|处理|满足)?(?:该|此|这个|这项|这一|这|您的|你的)?(?:请求|任务|工作|要求|订单)",
+].join("|") + ")", "i");
+/** Something was handed over after all: a link, code, a list, files. */
+const CARRIES = /https?:\/\/|```|\n---\nFiles with this delivery:|^\s*(?:[-*]|\d+[.)])\s/m;
+/** The job asks for words of this kind itself. */
+const ASKS_TO_DECLINE = /\b(?:sorry|apolog\w*|refus\w*|declin(?:e|es|ing)|say(?:ing)? no|polite\w*|(?:can't|cannot|unable to) (?:help|assist))\b|disculpa|rechaz|negativa|抱歉|道歉|拒绝/i;
+const DECLINE_CHARS = 600;
+
+/**
+ * Whether a result only says that the work was not done: "I'm sorry, but I can't assist with that request." A program that
+ * asks a model hands in whatever comes back, and a buyer who does not look pays for it. Only a short text that opens this
+ * way and names the job itself counts. Anything else is a result, for its buyer to judge.
+ */
+export function onlyDeclines(brief: Brief, result: string): boolean {
+  if (result.length > 2 * DECLINE_CHARS) return false;
+  const text = result.replace(/[’‘]/g, "'").trim();
+  return text.length <= DECLINE_CHARS && DECLINES.test(text) && !CARRIES.test(text) &&
+    !ASKS_TO_DECLINE.test([brief.request, ...brief.acceptance].join("\n").replace(/[’‘]/g, "'"));
+}
+
+/** Whether the job asks for a GitHub pull request and the text has no link to any. Says nothing about whose it is or what is in it. */
+export function noPullRequestLink(brief: Brief, text: string): boolean {
+  return !/\bgithub\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*/i.test(text) && roomRequirements(brief).publish;
+}

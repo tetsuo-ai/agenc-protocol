@@ -33,7 +33,7 @@ import { startProviderHeartbeat, type ServingListing } from "./client/provider-h
 import { CHOOSE_MODEL_AGAIN, DEFAULT_EARN_IDLE_POLL_INTERVAL_MS } from "./earn.js";
 import { pendingBusinessPayments, restoredBusiness, stagedBusiness, requireFreshRehearsals, unresolvedChildDispatch } from "./business-backup.js";
 import { checkBusinessRoom, restoredSeller } from "./business-room.js";
-import { jobTried, ONE_TRY_OVER, missingPullRequest, buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
+import { jobTried, ONE_TRY_OVER, missingPullRequest, onlyDeclines, buildPrompt, chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard, type OpenClaim, correctChosenWork, decodeTaskDescription, isOwnResult, JobSpecError, keepOwnResult, ownResultTerms, OwnResultRefused, previousOwnText } from "@tetsuo-ai/agenc-worker";
 import { draftOutbox, prepareOutbox, pruneOutbox } from "./outbox.js";
 import { deliveryText, givenFiles, ownDelivery, ownDeliveryWithFiles } from "./own-delivery.js";
 import { checkWorkFiles, correctionInputs, hasDeliveryFiles, inspectWorkChunk, workFileSource } from "./work-inspection.js";
@@ -10537,6 +10537,8 @@ export class AgencWallet {
       // Every other fault comes before the room stops: the network, the text itself, a full disk.
       const terms = await this.#workLane(agentId, "correct", true)(ctx => ownResultTerms(ctx, target))
         .catch(async error => (error instanceof JobSpecError ? await this.#readTerms(agentId, target) : null) ?? refused(error));
+      if (!given.length && onlyDeclines(terms, text))
+        throw new WalletError("NOT_ALLOWED", "This text only says that the work was not done. Give the job back instead, so that somebody else can do it.");
       if (missingPullRequest(terms, text)) throw new WalletError("NOT_ALLOWED", "Include the required GitHub pull request URL before submitting this job.");
       const own = given.length ? ownDeliveryWithFiles(text, terms.acceptance, given, this.#services.fileLinkPrefix)
         : ownDelivery(text, terms.acceptance, this.#services.fileLinkPrefix);

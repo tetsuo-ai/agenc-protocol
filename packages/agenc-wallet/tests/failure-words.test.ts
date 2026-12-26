@@ -1,4 +1,4 @@
-import { BUYER_FILES_MISSING, ROOM_NOT_READY, MISSING_PULL_REQUEST, ORDER_INPUT_MISSING, SELLER_SETUP_FAILURE } from "@tetsuo-ai/agenc-worker";
+import { BUYER_FILES_MISSING, ROOM_NOT_READY, MISSING_PULL_REQUEST, ORDER_INPUT_MISSING, SELLER_SETUP_FAILURE, WORK_DECLINED } from "@tetsuo-ai/agenc-worker";
 import { expect, it } from "vitest";
 import { failureWords, SELLER_SETUP_WORDS } from "../src/earn.js";
 
@@ -9,6 +9,11 @@ it("says that a result without its pull request lacks the link, given back or ke
   }
   expect(failureWords(SELLER_SETUP_FAILURE)).toBe(SELLER_SETUP_WORDS);
   expect(failureWords("executor exited with code 1")).toBe("the program that does the work kept failing");
+});
+
+it("says that the model declined the work", () => {
+  for (const end of ["; the claim was given back and the deposit came back", "; it is past the claim's first hour, so it was not given back", ""])
+    expect(failureWords(WORK_DECLINED + end)).toBe("the AI model declined the work");
 });
 
 it("says what a claim was given back for: the buyer's private files, or the job room", () => {

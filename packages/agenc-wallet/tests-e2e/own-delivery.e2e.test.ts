@@ -138,6 +138,9 @@ it("hands in the one file the job names, so the buyer's wallet can pay", async (
       code: "NOT_ALLOWED", message: expect.stringContaining("GitHub pull request URL"),
     });
   }
+  await expect(wallet.writeWork(id, job.task!, "I'm sorry, but I can't complete this task.")).rejects.toMatchObject({
+    code: "NOT_ALLOWED", message: expect.stringContaining("Give the job back"),
+  });
   expect(world!.sandbox.deliveries.size).toBe(0);
   await wallet.writeWork(id, job.task!, PULL);
   expect(flushed).toContain(path.join(world!.dataDir, "earn", id, "own-outbox"));

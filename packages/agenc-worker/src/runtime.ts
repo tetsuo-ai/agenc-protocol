@@ -8,7 +8,7 @@ import { ClaimAdmissionPaused, chainDeadline, deadlineFromChain, monotonicMs, cl
 import { assertTaskClaimGeneration, taskClaimGeneration } from "./claim-generation.js";
 import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
-import { roomBlocker, roomRequirements, missingPullRequest, type RoomAccess } from "./room-requirements.js";
+import { roomBlocker, roomRequirements, missingPullRequest, onlyDeclines, type RoomAccess } from "./room-requirements.js";
 import { jobTried, ONE_TRY_OVER } from "./one-job.js";
 import { parseJobBrief, programBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
@@ -1688,6 +1688,8 @@ export const SELLER_SETUP_FAILURE = "the seller's AI model could not run this jo
 export const ORDER_INPUT_MISSING = "something that the order names could not be read, so the job was not started";
 /** The start of the reason of a job whose result lacks the pull request it asks for. Its program did run. */
 export const MISSING_PULL_REQUEST = "The required GitHub pull request is missing. No delivery was submitted";
+/** The start of the reason of a job whose result only says that the work was not done (`onlyDeclines`). Its program did run. */
+export const WORK_DECLINED = "The AI model declined the work. No delivery was submitted";
 
 /** Room for what became of the claim, after why its job failed. */
 const RELEASE_NOTE_CHARS = 80;
@@ -1721,8 +1723,8 @@ export const SELLER_SETUP_KEPT = {
  * then pays the deposit to the buyer, so that is the owner's decision.
  * Contest and bid claims cannot be given back early.
  *
- * A result without its pull request and an order whose own input is missing
- * go the same way, each with its own `failure`. For the last one no work ran,
+ * A result without its pull request, one that only declines the work and an
+ * order whose own input is missing go the same way, each with its own `failure`. For the last one no work ran,
  * so it does not count towards the pause after several failed jobs.
  *
  * So does a job whose round is over (`claimRoundOver`), with what its program
@@ -1737,10 +1739,10 @@ async function giveUpForSellerSetup(
 ): Promise<void> {
   const marker = loadState(ctx.stateDir).openClaim;
   if (marker === null || marker.task !== task) return;
-  const missingPR = failure === MISSING_PULL_REQUEST;
+  const nothingToHandIn = failure === MISSING_PULL_REQUEST || failure === WORK_DECLINED;
   if (repeatDelivery(ctx, task, failure)) return;
   // An automatic job that cannot be safely returned now waits for its owner.
-  const failed: OpenClaim = { ...marker, ...(missingPR && {chosen:true as const}), ...(failure !== ORDER_INPUT_MISSING && failure !== WORK_CUT_OFF && { ranWork: true as const }), failures: (marker.failures ?? 0) + 1 };
+  const failed: OpenClaim = { ...marker, ...(nothingToHandIn && {chosen:true as const}), ...(failure !== ORDER_INPUT_MISSING && failure !== WORK_CUT_OFF && { ranWork: true as const }), failures: (marker.failures ?? 0) + 1 };
   // The executor's own words stay in the log (`task.execution-failed`); this is what the seller reads.
   let released = false;
   /** Why a chosen claim was not given back, for its owner's record. */
@@ -1753,7 +1755,7 @@ async function giveUpForSellerSetup(
   } else if (!ctx.dryRun) {
     try {
       const claim = await readClaim(ctx, agent, task);
-      if (missingPR && (!claim || claim.isCompleted || claim.isValidated || await readSubmission(ctx,agent,task) !== null))
+      if (nothingToHandIn && (!claim || claim.isCompleted || claim.isValidated || await readSubmission(ctx,agent,task) !== null))
         throw new Error("Could not verify an unsubmitted claim.");
       const now = claim === null ? 0 : await clusterNowSeconds(ctx);
       if (claim !== null && Number(claim.claimedAt) + Number(values.CLAIM_RELEASE_GRACE_SECS) - now >= RELEASE_LANDING_MARGIN_SECS) {
@@ -2563,9 +2565,11 @@ async function runAndSaveResult(
     return { status: "execution-failed", task, reason };
   } finally { clearInterval(watch); }
 
-  if (missingPullRequest(brief, stdout.toString("utf8"))) {
-    await giveUpForSellerSetup(ctx, agent, task, decodedTask, MISSING_PULL_REQUEST);
-    return { status:"execution-failed", task, reason: MISSING_PULL_REQUEST + "." };
+  const answer = stdout.toString("utf8");
+  const nothing = onlyDeclines(brief, answer) ? WORK_DECLINED : missingPullRequest(brief, answer) ? MISSING_PULL_REQUEST : undefined;
+  if (nothing !== undefined) {
+    await giveUpForSellerSetup(ctx, agent, task, decodedTask, nothing);
+    return { status:"execution-failed", task, reason: nothing + "." };
   }
   const resultBytes = new Uint8Array(stdout);
   const execution: ExecutionIntent = {

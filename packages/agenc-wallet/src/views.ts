@@ -1,4 +1,5 @@
 import type {} from "./service-usage.js";
+import { noPullRequestLink, onlyDeclines } from "@tetsuo-ai/agenc-worker";
 // Turn the journal's records into what a person reads.
 import { MAX_REVISION_ROUNDS, MAX_KEPT_CHECKS, REQUIRED_FILE_LANDING_MARGIN_SECS, TURN_DOWN_NEEDS_OWNER, turnDownFits, turnDownCanOpenFirst } from "./delivery-readability.js";
 import { contestPage } from "./contest-page.js";
@@ -8,6 +9,7 @@ import { USDC_MINT, formatMoney, formatUsd, formatWait } from "./client/format.j
 import type {
   ActivityView,
   ApprovalView,
+  DeliveryLack,
   JobStatus,
   JobView,
   Money,
@@ -44,6 +46,18 @@ export function finalFileMissing(job: JobRecord): boolean {
   const watch = job.deliveryRead;
   return !!watch && !watch.everReadable && !!job.deliveryPointer && watch.key.startsWith(`${job.deliveryPointer.hash}:`) &&
     watch.key.includes(":file:") && watch.key.endsWith(`:${job.reviewDeadlineAt}`);
+}
+
+/**
+ * What the delivery that waits for its buyer does not hold, by its own words, once it was read. The buyer reads it and
+ * decides: nothing here turns it down. An older delivery that is still kept says nothing about the one that waits.
+ */
+export function deliveryLack(job: JobRecord): DeliveryLack | null {
+  const { result } = job;
+  if (job.role !== "buying" || job.terms?.contest || !result?.verified || result.text === null || result.textTruncated ||
+      !job.deliveryPointer || result.hash !== job.deliveryPointer.hash) return null;
+  if (!result.files?.length && onlyDeclines(job, result.text)) return "declined";
+  return noPullRequestLink(job, result.text) ? "no_pull_request" : null;
 }
 
 /** The plain status of a purchase, derived from where the journal says it is. */
@@ -410,6 +424,7 @@ export function jobView(
     job.deliveryPointer && job.deliveryRead.key.startsWith(`${job.deliveryPointer.hash}:`);
   const round = Number((job.deliveryPointer?.reviewKey ?? job.deliveryRead?.key)?.split(":")[1]);
   const lastRound = round >= MAX_REVISION_ROUNDS;
+  const lack = status === "delivered" ? deliveryLack(job) : null;
   const automatic = context.turnDownUnreadable !== false && !waitingForOwner;
   const checkedAt = job.deliveryRead?.checks.at(-1)?.chainAt;
   const changeFits = context.changesCanBeSent && checkedAt !== undefined && job.reviewDeadlineAt !== null &&
@@ -464,6 +479,7 @@ export function jobView(
     ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash &&
       { deliveryUnread: job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
         : status === "delivered" && job.deliveryMiss.why === "mismatch" ? "unreachable" : job.deliveryMiss.why }),
+    ...(status === "delivered" && lack !== null && { deliveryLack: lack }),
     ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
       deliveryRead: {
         state: job.deliveryRead.checks.at(-1)!.state,

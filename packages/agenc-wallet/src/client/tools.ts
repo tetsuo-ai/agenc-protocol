@@ -12,7 +12,7 @@ import { outputAgreementFromSpec, requiredDeliveryFiles } from "./job-exchange.j
 import { exactAmount, formatMoney, formatWait, parseUsdc, toolAmounts, USDC_MINT } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
-import { DELIVERY_UNREAD_WORDS, unreadableDeliveryWords, type JobView } from "./types.js";
+import { DELIVERY_UNREAD_WORDS, deliveryLackWords, unreadableDeliveryWords, type JobView } from "./types.js";
 
 import { discoveryTool, findServices, type describeService, type ShownServices } from "./discovery-tool.js";
 import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
@@ -358,6 +358,8 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
       : {}),
     // A delivery the provider recorded that cannot be read: why, never an empty delivery (0.1.23).
     ...(job.result === null && job.deliveryUnread && { delivery_unreadable: DELIVERY_UNREAD_WORDS[job.deliveryUnread] }),
+    // One that was read and only says that the work was not done, or lacks the pull request that was asked for.
+    ...(job.deliveryLack && { delivery_warning: deliveryLackWords(job.deliveryLack, job.autoApproveAt) }),
     // 0.1.29: a delivery the wallet looked at and could not read, with when it is paid by itself.
     ...(job.role === "buying" && job.status === "delivered" && job.deliveryRead?.state === "unreadable" && job.autoApproveAt !== null && {
       delivery_warning: job.finalMissingFile ? job.requiredFileNotice : unreadableDeliveryWords(job.autoApproveAt),

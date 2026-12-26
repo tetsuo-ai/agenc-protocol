@@ -7,6 +7,10 @@ and this package follows [Semantic Versioning](https://semver.org/).
 
 ## 0.1.29 (unreleased)
 
+- A delivery that only says that the work was not done is named as that to its buyer (`deliveryLack`), and so is one
+  without a link to the GitHub pull request that the request asks for. An agent reads the same words with the time the
+  delivery is paid by itself. It is a notice: the buyer decides. An owner's own delivery with nothing but such words is
+  refused before it goes out.
 - A search reads the marketplace's list and the price of SOL at the same time.
 - A full service is found again as soon as a place is free, also after an own order was cancelled. Before, it stayed away
   for more than a minute, until the marketplace's list had it back.

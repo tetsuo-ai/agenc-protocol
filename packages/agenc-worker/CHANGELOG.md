@@ -13,6 +13,9 @@ revision-8 pin.
 
 ### Revision 9
 
+- A result that only says that the work was not done, such as "I'm sorry, but I can't assist with that request.", is no
+  longer handed in. The job is given back while that is free, as one without its pull request, and later waits for its
+  owner (`onlyDeclines`). A job that asks for such words itself is left alone.
 - The claim funding gate charges the task's exact claim deposit (10% of the
   worker's share, at least 0.005 SOL; the entry deposit for a contest) and the
   worker record's rent on a first claim. Registration budgets the record and a

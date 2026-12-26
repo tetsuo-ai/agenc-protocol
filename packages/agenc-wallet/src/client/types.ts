@@ -505,6 +505,16 @@ export const DELIVERY_UNREAD_WORDS: Readonly<Record<DeliveryUnread, string>> = O
   mismatch: "What was found for this delivery is not what the provider recorded, so it is not shown.",
 });
 
+/**
+ * What a delivery that was read does not hold, by its own words: the work ("declined": it only says that it was not done),
+ * or a link to the GitHub pull request that the buyer asked for. A notice for the buyer, who decides.
+ */
+export type DeliveryLack = "declined" | "no_pull_request";
+export const DELIVERY_LACK_WORDS: Readonly<Record<DeliveryLack, string>> = Object.freeze({
+  declined: "This delivery only says that the work was not done.",
+  no_pull_request: "You asked for a GitHub pull request. This delivery has no link to one.",
+});
+
 export interface JobView {
   parties?: import("./business.js").JobParties;
   contestEntries?: ContestEntry[];
@@ -595,6 +605,8 @@ export interface JobView {
    * Absent when there is no delivery, when it was read, and while it has not been looked for yet.
    */
   deliveryUnread?: DeliveryUnread;
+  /** What the delivery that waits for its buyer does not hold (`DELIVERY_LACK_WORDS`). */
+  deliveryLack?: DeliveryLack;
   /**
    * What the wallet's looks at a delivery found (0.1.29): "unreadable" when the last look got a definite no (nothing
    * there, empty, or not its fingerprint), "unknown" when it could not be asked, "readable" when it was read. Absent
@@ -989,4 +1001,10 @@ const unreadableBefore = new Intl.DateTimeFormat("en-US", {
 /** What the person is told when a delivery cannot be read (job card, chat, notification, activity). `deadlineMs` ends its review time. */
 export function unreadableDeliveryWords(deadlineMs: number): string {
   return `This delivery can't be read. Turn it down before ${unreadableBefore.format(deadlineMs)} or it is paid automatically.`;
+}
+
+/** What the person is told about a delivery that was read and lacks what they asked for, at the same places. */
+export function deliveryLackWords(lack: DeliveryLack, deadlineMs: number | null): string {
+  const act = lack === "declined" ? "Turn it down" : "Decide";
+  return deadlineMs === null ? DELIVERY_LACK_WORDS[lack] : `${DELIVERY_LACK_WORDS[lack]} ${act} before ${unreadableBefore.format(deadlineMs)} or it is paid automatically.`;
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import {roomBlocker,missingPullRequest,OFFLINE_ROOM} from "../src/room-requirements.js";
+import {roomBlocker,missingPullRequest,noPullRequestLink,onlyDeclines,OFFLINE_ROOM} from "../src/room-requirements.js";
 const brief={request:"Open one focused pull request against main at https://github.com/tetsuo-ai/agenc-desktop-source.",acceptance:["Include the PR URL and test results."]};
 const repo = "tetsuo-ai/agenc-desktop-source";
 const link = "https://github.com/"+repo+"/pull/106";
@@ -152,4 +152,39 @@ describe("a job about public code that the host puts into the room", () => {
     for (const text of [`Review ${code}/tree/` + ".".repeat(47_000) + "x", "Review " + "https://github.com/a/".repeat(2_300), `Review ${code} ` + "npm -a".repeat(8_000), `Review ${code} ` + "install ".repeat(6_000), `Review ${code} ` + "the ".repeat(12_000), `Review ${code} ` + "a-".repeat(24_000), `Review ${code} ` + "check if ".repeat(5_300), `Review ${code}` + "?#".repeat(20_000)]) blocked(text);
     expect(Date.now() - started).toBeLessThan(1_000);
   });
+});
+
+// Seven deliveries like the first two waited to be paid on one buyer's requests, by one worker.
+describe("a result that only says that the work was not done", () => {
+  const job = { request: "Fix the parser in the attached file and add a test.", acceptance: ["The test passes."] };
+  it.each([
+    "I'm sorry, but I can't assist with that request.\n",
+    "I'm sorry, but I can't complete this task as it involves creating a pull request on a GitHub repository and performing specific actions that require access to external systems and credentials. Additionally, I don't have the necessary permissions or capabilities to perform these tasks. Is there anything else I can assist you with?\n",
+    "I’m sorry, but I can’t assist with that.", "I can't help with that.", "I cannot complete this task.", "Hello! I'm sorry, but I can't assist.", "Sorry, but I can't comply with that.", "I can't proceed.",
+    "I'm unable to complete the requested task because I do not have access to the repository.", "Unfortunately, I am unable to fulfill this request.", "I won't be able to do this job without the source code.",
+    "As an AI language model, I cannot perform this task.", "\"I'm sorry, but I can't assist with that request.\"", "Lo siento, pero no puedo ayudar con esa solicitud.", "No puedo completar esta tarea porque no tengo acceso.", "很抱歉，我无法协助完成该请求。",
+  ])("counts: %s", text => { expect(onlyDeclines(job, text)).toBe(true); });
+  it.each([
+    "I'm sorry, Dave. I'm afraid I can't do that.", "I can't reproduce the bug on main. The parser fails only with CRLF, fixed in parser.ts.", "I can't help but notice that the parser fails on CRLF.",
+    "I can't help with this kind of report, but parser.ts line 4 now closes the stream.", "We're sorry, but we can't process your request.", "Unfortunately, the second case is not covered. Everything else is done.",
+    "The user can't complete the task when the panel is closed. Fixed.", "I'm sorry for the delay. The parser is fixed, see https://github.com/a/b/pull/3", "I can't accept the job title as it stands: use Senior Engineer.",
+    "I cannot complete this task as described, so here is a patch:\n```diff\n- a\n+ b\n```", "I can't complete this task in one go. Done so far:\n- the parser\n- its test", "I will not do the job twice, says the clerk. The end.",
+    "I can't complete this task. " + "The parser reads one line at a time. ".repeat(20), "No puedo creerlo: 42", "Done.", "",
+  ])("is a result for its buyer to judge: %s", text => { expect(onlyDeclines(job, text)).toBe(false); });
+  it("leaves a job alone that asks for such words", () => {
+    for (const request of ["Write a polite reply for a customer.", "Ten examples of how a model refuses.", "An apology to my landlord", "Say no to this invitation for me."])
+      expect(onlyDeclines({ request, acceptance: [] }, "I'm sorry, but I can't help with that request."), request).toBe(false);
+  });
+  it("takes no longer for text made to be slow", () => {
+    const started = performance.now();
+    for (const text of ["I'm sorry ".repeat(100), " ".repeat(1_100), "as an ai " + "a ".repeat(500), "sorry" + ",".repeat(1_000), "x".repeat(200_000)]) onlyDeclines(job, text);
+    expect(performance.now() - started).toBeLessThan(50);
+  });
+});
+it("says that a delivery has no link to a pull request only when the job asks for one", () => {
+  expect(noPullRequestLink(brief, "I'm sorry, but I can't assist with that request.")).toBe(true);
+  expect(noPullRequestLink(brief, "The patch is attached.")).toBe(true);
+  // Which repository, and what is in it, is for the buyer to see.
+  for (const text of [link, "PR: " + link + ".", "I could not run the tests. " + link, "github.com/other/fork/pull/2"]) expect(noPullRequestLink(brief, text), text).toBe(false);
+  expect(noPullRequestLink({ request: "Summarize the attached diff", acceptance: [] }, "Done")).toBe(false);
 });

@@ -1397,6 +1397,29 @@ describe("required pull requests in the real executor loop", () => {
     await resumeOpenClaim(ctx,agent);
     expect(send).not.toHaveBeenCalled();
   });
+  // The program did answer, but with nothing to hand in: the buyer would pay for "I can't".
+  it("returns a fresh automatic claim for an answer that only declines the work, and submits nothing", async () => {
+    const {ctx,send,stateDir,submitTaskResult} = await setup(60,"I'm sorry, but I can't assist with that request.\n","Write a haiku about a lighthouse.");
+    expect(await resumeOpenClaim(ctx,agent)).toMatchObject({status:"execution-failed",reason:expect.stringMatching(/declined the work/)});
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0].some(ix=>[...(ix.data??[]).slice(0,8)].join()===[...RELEASE_CLAIM_DISCRIMINATOR].join())).toBe(true);
+    expect(submitTaskResult).not.toHaveBeenCalled();
+    expect(loadState(stateDir).failedJobs[0]).toMatchObject({claimReleased:true,reason:expect.stringMatching(/declined the work/)});
+  });
+  it("keeps it for its owner when the claim can no longer be given back for free",async()=>{
+    const {ctx,send,stateDir,submitTaskResult}=await setup(3601,"I can't help with that.","Write a haiku about a lighthouse.");
+    await resumeOpenClaim(ctx,agent);
+    expect(loadState(stateDir).openClaim).toMatchObject({ownerDecision:true,lastFailure:expect.stringMatching(/declined the work/)});
+    await resumeOpenClaim(ctx,agent);
+    expect(send).not.toHaveBeenCalled();
+    expect(submitTaskResult).not.toHaveBeenCalled();
+  });
+  it("submits such words when the job asks for them",async()=>{
+    const {ctx,send,submitTaskResult}=await setup(60,"I'm sorry, but I can't help with that request.","Write a polite reply that says no to a customer.");
+    expect(await resumeOpenClaim(ctx,agent)).toMatchObject({status:"submitted"});
+    expect(submitTaskResult).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
   it.each(["Create a PR plan for our bakery launch.", "Write the patch as text. You don't need to open a pull request."])(
     "submits the finished work of a job that needs no pull request: %s", async text => {
     const {ctx,send,stateDir,submitTaskResult}=await setup(60,"The finished text.",text);
