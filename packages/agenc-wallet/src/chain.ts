@@ -71,7 +71,7 @@ const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock1111111111111111111111111111111
 /** How long a clock that was read serves the callers that did not ask for a fresh one. */
 const CLOCK_SAMPLE_MS = 2_000;
 const MAX_MULTIPLE_ACCOUNTS = 100;
-// Larger account batches cannot use the marketplace proxy's settlement reserve.
+// Larger account batches cannot use the marketplace proxy's settlement reserve. A person's own provider has none (`accountsAtOnce`).
 const MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS = 8;
 
 /** A wallet with no data needs this much to exist at all (0-byte account). */
@@ -555,6 +555,9 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   if (standIn) options.polls?.follow?.(() => standIn.elsewhere);
   /** The limit of the connection that the caller's next call takes. */
   const inUse = () => standIn?.elsewhere ? other!.limit : limit;
+  /** So many accounts go into one call there. */
+  const accountsAtOnce = (purpose: string | undefined) =>
+    purpose === "action" && !inUse().personal ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
   const rpc = createSolanaRpcFromTransport(scopedRpcTransport((config => {
     const attempt = signedRpc.getStore();
     if (!attempt) return batches().statuses(config);
@@ -597,7 +600,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     // Unmarked lookups include automatic settlements and signing checks.
     const purpose = readPurpose.getStore() ?? "action";
     const groups = batches()[purpose];
-    const max = purpose === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+    const max = accountsAtOnce(purpose);
     const signal = transportSignal();
     let batch = groups.get(signal);
     if (!batch) {
@@ -834,7 +837,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         const out: Array<RawAccount | null> = [];
         // Explicit bulk snapshots keep whole jobs together. An action can
         // also request a batch directly, e.g. the other button's preview.
-        const max = readContext().purpose === "action" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+        const max = accountsAtOnce(readContext().purpose);
         for (let start = 0; start < accounts.length; start += max) {
           const keys = accounts.slice(start, start + max);
           const { value } = await rpc

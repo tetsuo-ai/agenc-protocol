@@ -1,7 +1,7 @@
 // AgenC's connection steps in for a person's own provider that is away, over the genuine connection code: each step as a whole, and only
 // until the provider answers again. The wallet's own work and the public connection are in stand-in-for-agenc.test.ts.
 import { expect, it } from "vitest";
-import type { RpcTransport } from "@solana/kit";
+import { getAddressDecoder, type RpcTransport } from "@solana/kit";
 import { approvedSend, askedFor, shownFor } from "../src/approved-send.js";
 import { createRpcChain, pollRead } from "../src/chain.js";
 import { standInUrl } from "../src/earn-bootstrap.js";
@@ -139,6 +139,22 @@ it("keeps the reserve and the pace of AgenC's connection, and is not there witho
     await expect(shownFor(() => same.getBalance(me))).rejects.toMatchObject({ code: "NETWORK" });
     expect(same.standIn).toBeUndefined();
   }
+});
+
+// A hire looks at twenty accounts right before its signature. In three calls they held back everything behind them.
+it("asks the provider for a whole look in one call, and AgenC's connection for eight accounts at a time", async () => {
+  let away = false;
+  const { chain, asked } = both(() => away ? unreachable() : undefined);
+  const keys = Array.from({ length: 20 }, (_, i) => getAddressDecoder().decode(new Uint8Array(32).fill(i + 1)));
+  const sizes = () => asked.filter(row => row.method === "getMultipleAccounts").map(row => [row.by, (row.wire as string[]).length]);
+  const looks = [() => Promise.all(keys.map(key => chain.readRawAccount(key))), () => chain.readRawAccounts(keys)];
+  for (const look of looks) for (const step of [approvedSend, askedFor]) expect(await step<unknown[]>(look)).toHaveLength(20);
+  expect(sizes()).toEqual([1, 2, 3, 4].map(() => ["own", 20]));
+  // The call that finds it away goes to the other one as it is. The next ones of the step are small enough for the reserve of AgenC's server.
+  away = true;
+  asked.length = 0;
+  expect(await approvedSend(async () => [...await looks[0]!(), ...await looks[1]!()])).toHaveLength(40);
+  expect(sizes()).toEqual([["own", 20], ["agenc", 20], ...[8, 8, 4].map(size => ["agenc", size])]);
 });
 
 it("does not wait long for a provider that stays silent", async () => {
