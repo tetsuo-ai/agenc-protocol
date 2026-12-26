@@ -35,7 +35,7 @@ type Asked = { method: string; keys: string[]; commitment?: string };
 type Row = Awaited<ReturnType<MarketServices["listServices"]>>[number];
 
 /** A person's wallet beside a marketplace with a service in USDC and one in SOL. It writes down what it is asked for. */
-async function market(receipt?: { signature: string; final: boolean }) {
+async function market(receipt?: { signature: string; final: boolean }, timing?: ReturnType<typeof networkClock>) {
   const fixture = await startupHire(), { svm, sandbox, table, worker, providerAgent, setBalance } = fixture, { moderator } = sandbox.market;
   const price = Buffer.alloc(134);
   price.set(Buffer.from("22f123639d7ef4cd", "hex"));
@@ -67,22 +67,27 @@ async function market(receipt?: { signature: string; final: boolean }) {
           ...(request.method === "getTransaction" && { commitment: config?.commitment ?? "finalized" }) };
         asked.push(entry);
         await onRequest?.(entry);
+        await timing?.request(entry.method);
       }
       const result = request.method === "getTransaction" && keys === receipt?.signature && !receipt?.final ? null
         : request.method === "getSignatureStatuses" && receipt?.final && Array.isArray(keys) && keys.length === 1 && keys[0] === receipt.signature
           ? { context: context(), value: [{ err: null, confirmationStatus: "finalized" }] }
         : request.method === "getEpochInfo" ? { blockHeight: 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
         : request.method === "isBlockhashValid" ? { context: context(), value: true } : rpc.respond(request);
+      if (!quiet) timing?.reply(request.method, keys, result);
       return { jsonrpc: "2.0", id: request.id, result } as never;
     } });
   const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-")), clock = { ahead: 0 };
   const wallet = await AgencWallet.open({ dataDir, unlockSecret: randomBytes(32), chain, prices: pythPrice(chain), now: () => Date.now() + clock.ahead, services: { ...sandbox.services,
     trustedModerators: async () => [moderator.address],
+    async fetchResult(input) { await timing?.request("result"); return sandbox.services.fetchResult(input); },
+    async fetchFile(...args) { await timing?.request("file"); return sandbox.services.fetchFile(...args); },
     listServices: async filters => services.filter(service => !filters?.listing || service.listing === filters.listing),
-    async publishJobSpec(input) { asked.push({ method: "publish", keys: [] }); return sandbox.services.publishJobSpec(input); },
+    async publishJobSpec(input) { asked.push({ method: "publish", keys: [] }); await timing?.request("publish"); return sandbox.services.publishJobSpec(input); },
     // The approver sizes and prices its transaction by itself, as the genuine one does.
     attestTask: input => aside(async () => {
       asked.push({ method: "attest", keys: [] });
+      await timing?.request("attest");
       const payment = await sandbox.services.attestTask(input);
       if (!payment) return null;
       const message = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(payment.transaction).messageBytes);
@@ -114,12 +119,13 @@ async function market(receipt?: { signature: string; final: boolean }) {
   return { ...fixture, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
-/** Every account the wallet read right before a transaction's blockhash, with nothing else in between. */
+/** The blockhash, fee and final account batches now start together. Never
+ * count accounts from before publication or a simulation as the last look. */
 const lastLook = (step: Asked[]) => {
-  const methods = step.map(({ method }) => method), hash = methods.lastIndexOf("getLatestBlockhash");
-  let from = hash;
-  while (from > 0 && /^get(AccountInfo|MultipleAccounts)$/.test(methods[from - 1]!)) from--;
-  return step.slice(from, hash).flatMap(({ keys }) => keys);
+  const methods = step.map(({ method }) => method);
+  const from = Math.max(methods.lastIndexOf("publish"), methods.lastIndexOf("simulateTransaction"));
+  expect(methods.lastIndexOf("getLatestBlockhash")).toBeGreaterThan(from);
+  return step.slice(from + 1).filter(({ method }) => /^get(AccountInfo|MultipleAccounts)$/.test(method)).flatMap(({ keys }) => keys);
 };
 
 it("a hire in USDC asks little of the network, and looks at everything again before each signature", async () => {
@@ -317,7 +323,8 @@ it.each(["money", "rent"])("signs nothing when the %s changed after the checks",
   const approval = await hire("USDC");
   // The fee is asked for after every check has passed. What changes then, only the last look can see.
   on(async ({ method }) => { if (method === "getRecentPrioritizationFees") { on(); await change(); } });
-  expect((await wallet.decideApproval(approval.id, true)).status).toBe("starting");
+  // A changed rent now fails the quote check before the write-ahead send marker.
+  expect((await wallet.decideApproval(approval.id, true)).status).toBe(what === "rent" ? "failed" : "starting");
   expect(sent()).toBe(0);
   expect(await balance(main)).toBe(what === "money" ? 1_000_000n : 10_000_000n);
 }, 90_000);
@@ -366,3 +373,58 @@ it("a price never misses money that came in since the last one", async () => {
   expect((await price("One in USDC.", parseUsdc("40")!)).approval).not.toBeNull();
   await expect(price("Too dear.", parseUsdc("60")!)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
 });
+
+// Delay only the wire. The VM runs the signed bytes, including preflight. Delay visibility
+// of their status independently of the HTTP reply. The moderator uses a separate connection.
+function networkClock() {
+  let start = 0;
+  const sent = new Map<string, number>();
+  const calls: { method: string; at: number }[] = [];
+  return {
+    async request(method: string) {
+      if (!start) return;
+      calls.push({ method, at: Date.now() - start });
+      await new Promise(resolve => setTimeout(resolve, method === "attest" ? 450 : 150));
+    },
+    reply(method: string, keys: unknown, result: unknown) {
+      if (!start) return;
+      if (method === "sendTransaction") sent.set(String(result), Date.now() - 150);
+      if (method === "getSignatureStatuses") {
+        const { value } = result as { value: unknown[] };
+        for (const [i, key] of (keys as string[]).entries())
+          if (Date.now() - (sent.get(key) ?? 0) < 1300) value[i] = null;
+      }
+    },
+    async press<T>(name: string, work: () => Promise<T>) {
+      calls.length = 0;
+      start = Date.now();
+      try {
+        const result = await work();
+        const sends = calls.filter(c => c.method === "sendTransaction");
+        console.log(name, Date.now() - start, calls.length, calls.map(c => c.at + " " + c.method).join(", "));
+        expect.soft(sends[0]?.at, name).toBeLessThan(500);
+        expect.soft(calls.filter(c => c.method === "getEpochInfo"), name).toHaveLength(0);
+        return result;
+      } finally { start = 0; }
+    },
+  };
+}
+
+it("sends a post, cancellation, hire and payment promptly with 150 ms answers", async () => {
+  const net = networkClock();
+  const { wallet, hire, deliver } = await market(undefined, net);
+  const post = (await wallet.quotePost({ request: "Write a short report on salt water.", reward: { usdCents: 50 } })).approval!;
+  const posted = await net.press("Post", () => wallet.decideApproval(post.id, true));
+  expect(posted.status).toBe("waiting");
+  await wallet.getJob(posted.id, true);
+  expect((await net.press("Cancel", () => wallet.refundJob(posted.id, true))).status).toBe("refunded");
+  const order = await hire("USDC");
+  const job = await net.press("Hire", () => wallet.decideApproval(order.id, true));
+  expect(job.status).toBe("waiting");
+  await deliver(job.task as Address);
+  await wallet.getJob(job.id, true);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  const shown = await ownerShown(wallet, job.id, quote!);
+  const paid = await net.press("Pay", () => wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown));
+  expect(paid.status).toBe("paid");
+}, 90_000);

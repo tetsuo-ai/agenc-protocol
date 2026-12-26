@@ -118,7 +118,7 @@ export async function approvedRead<T>(
 // The SDK attaches the local signature to both a failed POST and a failed
 // confirmation poll. Only a direct HTTP refusal of the first POST can lead
 // to another attempt with preflight. A timeout is always ambiguous.
-interface SignedAttempt { lostReply?: boolean; confirming?: boolean }
+interface SignedAttempt { submittedAt?: number; lostReply?: boolean; confirming?: boolean }
 export const signedRpc = new AsyncLocalStorage<SignedAttempt>();
 
 export type Observation = "landed" | "expired" | "pending" | "unseen" | { transactionError: unknown };
@@ -149,7 +149,7 @@ export function recoverSend(
         // Quote expiry ends permission to dispatch, never the search for
         // the transaction. An outage outlasting this foreground check leaves
         // the original signature in the journal for later reconciliation.
-        until ??= limit.now() + CONFIRMATION_BUDGET_MS;
+        until ??= (attempt.submittedAt ?? limit.now()) + CONFIRMATION_BUDGET_MS;
         let trouble = error;
         for (;;) {
           const wait = Math.min(until - limit.now(), backoff(trouble, failures++, limit.now()));

@@ -92,6 +92,7 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { USDC, allowlist, tokenEntry, tokenFunds, requireUsdc, rentReader, ledger, ata, readToken, taskMint, tokenLedger, ingress, prefix, payeeTokens, tokenCancel, tokenPriceUpdate, workerMetas } from "./token.js";
 import { atOnce, freeTurn, inPassing, RENT } from "./at-once.js";
+import { signingRound } from "./chain.js";
 import { feeQuote } from "./priority-fee.js";
 import type { Chain, RawAccount } from "./chain.js";
 import { SYSTEM_PROGRAM_ADDRESS, isNetworkTrouble } from "./chain.js";
@@ -693,6 +694,12 @@ async function tokenSend(
     if (await now.getBalance(signer.address) < total + fee)
       throw new WalletError("NOT_ENOUGH_MONEY", "Add SOL for account rent and network fees.");
   };
+  // An owner action with its final snapshot already in hand reserved the
+  // maximum network fee. Check that full amount, including the rent above.
+  if (signingRound.getStore()?.look === first) {
+    await checkBalance(first, chain.transferFeeLamports);
+    return chain.clientFor(signer).send(instructions, options);
+  }
   await checkBalance(first, chain.quoteFee ? BASE_FEE_LAMPORTS : chain.transferFeeLamports);
   // The quoted fee is the fee that is paid: its price and size are asked for once and hold for this transaction.
   return feeQuote.run({ prices: new Map(), workSizes: new Map(), checked: new Set(), ...feeQuote.getStore() }, async () => {

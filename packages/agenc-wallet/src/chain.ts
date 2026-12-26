@@ -4,7 +4,7 @@ import { operationTransport } from "./operation-transport.js";
 import { readChangePage, readAccountChange, type AccountChange, type ChangePage } from "./money-history.js";
 import { readEscrowReceipt, type EscrowReceipt } from "./child-escrow.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { estimateBudget, operationFee, previewBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
+import { preflightBudget, estimateBudget, operationFee, previewBudget, localUnitPrice, MAX_PRIORITY_FEE_LAMPORTS, priorityFee, wireBudget, feeQuote, type ComputeBudget } from "./priority-fee.js";
 import { balanceChanges, transactionAccounts } from "./work-simulation.js";
 // The one seam between the wallet and a Solana cluster. Everything above this
 // file asks for bytes, balances and a signing client; nothing above it knows
@@ -28,7 +28,7 @@ import {
 import {
   createMarketplaceClient,
   createRpcTransport,
-  facade,
+  facade, findProtocolConfigPda,
   type MarketplaceClient,
   type RewardLookupTable,
   type ProgramAccountsSource,
@@ -84,7 +84,18 @@ export interface RawAccount {
   executable?: boolean;
 }
 
+/** Fresh inputs for one signature. Never stored in a quote or shared across decisions. */
+export interface SigningInputs {
+  at: number;
+  price: bigint;
+  lookup?: Awaited<ReturnType<NonNullable<Transport["getRewardLookupAccounts"]>>>;
+  latest: Awaited<ReturnType<Transport["getLatestBlockhash"]>>;
+}
+export const signingRound = new AsyncLocalStorage<SigningInputs & { look: Chain }>();
+
 export interface Chain {
+  prepareSigning?(payer: Address, task?: Address, kind?: "tokenPayment" | "moderation"): Promise<SigningInputs>;
+
   /** The calls this connection handed out since the last summary (the wallet logs them every 10 minutes). */
   rpcCalls?: import("./rpc-limit.js").RpcCallLog;
   /** True while this connection's transport is paused, including a custom limiter. */
@@ -491,8 +502,8 @@ export { BASE_FEE_LAMPORTS } from "./network-fee.js";
 
 /** Time between two confirmation polls of a send. */
 const CONFIRM_POLL_MS = 2_000;
-/** For what somebody said yes to, on their own provider: most sends are confirmed after a second, and a hire has three of them. */
-const YES_POLL_MS = 1_000;
+/** A person waits for the first few slots. Leave the wallet's own checks on their regular pace. */
+const yesInterval = (elapsed: number) => elapsed < 6_000 ? 300 : elapsed < 30_000 ? 1_000 : CONFIRM_POLL_MS;
 
 /**
  * While the network has not seen a send and its blockhash is still valid,
@@ -564,9 +575,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     const sends = (config.payload as { method?: string }).method === "sendTransaction";
     if (!sends) attempt.confirming = true;
     // Background checks must not set the wait or error for a signed send. Two payments can be on two connections.
-    const answer = (standIn?.elsewhere ? elsewhere : shared).confirmations(config);
-    // No network confirms a send at once, and a look that comes too early costs two calls of the person's provider.
-    return sends && limit.personal ? answer.then(async sent => { await limit.sleep(YES_POLL_MS, config.signal); return sent; }) : answer;
+    return (standIn?.elsewhere ? elsewhere : shared).confirmations(config);
   }) as RpcTransport));
   const encoding = { commitment: "confirmed", encoding: "base64" } as const;
   const fetchOne = async (account: Address) => (await rpc.getAccountInfo(account, encoding).send()).value;
@@ -632,10 +641,21 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (typeof blockHeight !== "bigint" || blockHeight < 0n) throw new Error("Missing block height.");
     return blockHeight;
   }
-  const quick = createRpcTransport({ rpc, pollIntervalMs: YES_POLL_MS, rebroadcastIntervalMs: REBROADCAST_MS });
+  const interactive = {
+    rpc, rebroadcastIntervalMs: REBROADCAST_MS,
+    onSubmitted() {
+      const attempt = signedRpc.getStore();
+      if (attempt) attempt.submittedAt = limit.now();
+    },
+    pollSchedule: {
+      intervalMs: yesInterval, heightIntervalMs: REBROADCAST_MS,
+      now: () => limit.now(), wait: (ms: number) => limit.sleep(ms, transportSignal()),
+    },
+  };
+  const quick = createRpcTransport(interactive);
   const { sendAndConfirm } = sends;
   // What the wallet sends by itself is confirmed on the connection that it was sent on, as a person's step is.
-  const send = recoverSend((tx, admit) => limit.personal && currentApproval() ? quick.sendAndConfirm(tx, admit)
+  const send = recoverSend((tx, admit) => currentApproval() ? quick.sendAndConfirm(tx, admit)
     : currentRequest() ? sendAndConfirm(tx, admit) : onOneConnection(() => sendAndConfirm(tx, admit)), limit, inspectSend, transportSignal);
   sends.sendAndConfirm = async (tx, admit) => {
     // A refusal after the hash was read (for example the final clock check)
@@ -664,6 +684,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
     return value;
   };
+  const nextBlockhash = sends.getLatestBlockhash;
+  // A slow check, a pause, or a retry must not consume a prefetched lifetime.
+  const lifetime = (fallback: Transport["getLatestBlockhash"]) => async () => {
+    const prepared = signingRound.getStore();
+    if (!prepared || currentApproval()?.checkHeight || Date.now() - prepared.at > 2_000)
+      return fallback();
+    return prepared.latest;
+  };
+  sends.getLatestBlockhash = lifetime(nextBlockhash);
   const transport = operationTransport(scopedSendTransport(sends));
   // Buyer decisions are signed once, with preflight, and polled through the
   // normal RPC. Until 0.1.24 the node was also told never to pass one on
@@ -673,7 +702,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   // too. Same signature: still one decision.
   const reviewTransport = scopedSendTransport({
     ...sends,
-    getLatestBlockhash: () => reviewBlockhash(rpc),
+    getLatestBlockhash: lifetime(() => reviewBlockhash(rpc)),
+    async getRewardLookupAccounts(table, protocol) {
+      const pair = signingRound.getStore()?.lookup;
+      if (pair?.table?.address === table && pair.protocol?.address === protocol) return pair;
+      return sends.getRewardLookupAccounts!(table, protocol);
+    },
   });
   // Read every time: the stamp changes once, at a release, and a send never
   // goes out on an old answer.
@@ -790,14 +824,31 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     get sendPause() { return inUse().sendPause; },
     // Quotes for future steps reserve the maximum. A built transaction pays its sampled fee.
     transferFeeLamports: BASE_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS,
+    async prepareSigning(payer, task, kind) {
+      const at = Date.now();
+      const [price, latest, lookup] = await Promise.all([
+        kind === "moderation" ? 0n : localUnitPrice(rpc, task ? [payer, task] : [payer], options.computeUnitPrice),
+        nextBlockhash(),
+        kind === "tokenPayment" && rewardLookupTable && sends.getRewardLookupAccounts
+          ? findProtocolConfigPda().then(([program]) => sends.getRewardLookupAccounts!(rewardLookupTable.address, program))
+          : undefined,
+      ]);
+      return { price, latest, at, ...(lookup && { lookup }) };
+    },
     clientFor(signer, sendOptions) {
+      const prepared = signingRound.getStore();
       return revisionGatedClient(
         createMarketplaceClient({
           transport: sendOptions?.review ? reviewTransport : transport,
           signer,
           allowResign: false,
+          ...(prepared && { rewardPreflight: true }),
           ...(rewardLookupTable && { rewardLookupTable }),
           async estimateComputeBudget(instructions, tables) {
+            if (prepared && sendOptions?.expectedFee === undefined && feeQuote.getStore()?.expectedFee === undefined) {
+              if (limit.sendPause) throw new WalletError("NETWORK", limit.sendPause.message);
+              return preflightBudget(prepared.price);
+            }
             const { budget, fee } = await previews.offer(signer.address, instructions,
               () => estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables));
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
@@ -806,12 +857,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
             return budget;
           },
         }),
-        signingRevision,
+        prepared?.look.assertSigningRevision ?? signingRevision,
       );
     },
     async sendSigned(transaction) {
       // Only a marketplace call reaches here (a job's safety check).
-      await signingRevision();
+      await (signingRound.getStore()?.look.assertSigningRevision ?? signingRevision)();
       const budget = wireBudget(transaction);
       if (!budget || budget.computeUnitLimit === 0 || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS)
         throw new WalletError("NOT_AVAILABLE", "The moderator payment needs a capped priority fee.");

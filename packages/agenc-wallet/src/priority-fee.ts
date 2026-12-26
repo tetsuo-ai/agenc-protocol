@@ -27,6 +27,7 @@ import {
   getSetComputeUnitPriceInstruction,
 } from "@tetsuo-ai/marketplace-sdk";
 
+import { currentApproval } from "./approved-send.js";
 import { WalletError } from "./errors.js";
 import { isRefusal, RpcBusyError } from "./rpc-limit.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
@@ -44,6 +45,15 @@ const SIMULATION_LIFETIME = {
 export interface ComputeBudget {
   computeUnitLimit: number;
   computeUnitPrice: bigint;
+}
+
+/** For steps whose quote reserved the maximum fee. Use the full transaction
+ * allowance, lowering the bid per unit to stay inside that exact ceiling.
+ * Exact-fee quotes, balance simulations and the moderator use their own sizes. */
+export function preflightBudget(price: bigint): ComputeBudget {
+  const cap = feeQuote.getStore()?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS;
+  const maxPrice = cap * MICRO_LAMPORTS / BigInt(MAX_UNITS);
+  return { computeUnitLimit: MAX_UNITS, computeUnitPrice: price < maxPrice ? price : maxPrice };
 }
 
 export function priorityFee({
@@ -274,8 +284,10 @@ export async function estimateBudget(
   const cap = terms?.maximumPriorityFee ?? MAX_PRIORITY_FEE_LAMPORTS;
   const key = terms?.workSizes && createHash("sha256").update(Buffer.from(transaction.messageBytes))
     .update(JSON.stringify([lookupTables, String(configuredFloor), String(cap)])).digest("hex");
+  const sample = () => localUnitPrice(rpc, writeLocks(payer, instructions), configuredFloor);
+  let sampled: bigint | undefined;
   const priceFor = async (computeUnitLimit: number) => {
-    const price = await localUnitPrice(rpc, writeLocks(payer, instructions), configuredFloor);
+    const price = sampled ?? await sample();
     const maxPrice = cap * MICRO_LAMPORTS / BigInt(computeUnitLimit);
     const budget = { computeUnitLimit, computeUnitPrice: price < maxPrice ? price : maxPrice };
     const baseFee = BASE_FEE_LAMPORTS * BigInt(Object.keys(transaction.signatures).length);
@@ -289,7 +301,8 @@ export async function estimateBudget(
   if (key && size && (workPreview || terms?.checked?.has(key))) {
     return { ...await priceFor(size), key, reused: true };
   }
-  const sizing = await probe(rpc, transaction);
+  const [sizing, price] = await Promise.all([probe(rpc, transaction), currentApproval() ? sample() : undefined]);
+  sampled = price;
   const { value } = sizing;
   // A transfer of the entire balance leaves just its priority fee in the
   // zero-price probe. Rent is checked after execution, so its CU count is complete.

@@ -1,7 +1,8 @@
 // What one step needs of the chain comes from one look at it: a few requests instead of twenty, and the same moment for all of it.
 // For figures that are shown, and for the checks of a step. Right before a signature a step takes a new look.
 import { address, type Address } from "@solana/kit";
-import { pollRead, readFor, type Chain, type RawAccount } from "./chain.js";
+import { currentApproval } from "./approved-send.js";
+import { pollRead, readFor, signingRound, type SigningInputs, type Chain, type RawAccount } from "./chain.js";
 import type { SpendingChain } from "./child-reservations.js";
 import { WalletError } from "./errors.js";
 import { assertSigningRevision } from "./revision.js";
@@ -40,6 +41,24 @@ export async function atOnce(chain: Chain, accounts: readonly Address[]): Promis
     ...(chain.assertSigningRevision && { assertSigningRevision: () => assertSigningRevision(read) }),
   };
   return withOwn(chain, own);
+}
+
+// Key by the freshly assembled snapshot itself. A displayed quote has no
+// entry. Only the step that took the look can consume it, once.
+const inputs = new WeakMap<Chain, SigningInputs>();
+export async function signingLook(chain: Chain, accounts: readonly Address[], payer: Address, task?: Address, kind?: "tokenPayment" | "moderation") {
+  if (!chain.prepareSigning || !currentApproval()) return atOnce(chain, accounts);
+  const [ready, look] = await Promise.all([chain.prepareSigning(payer, task, kind), atOnce(chain, accounts)]);
+  inputs.set(look, ready);
+  return look;
+}
+
+export function withSigningLook<T>(look: Chain | undefined, send: () => Promise<T>): Promise<T> {
+  const ready = look && inputs.get(look);
+  if (!look || !ready || !currentApproval()) return send();
+  inputs.delete(look);
+  if (Math.abs(Date.now() - ready.at) > 2_000) return send();
+  return signingRound.run({ ...ready, look }, send);
 }
 
 /** The same chain for a job that nobody has made yet. Its accounts have addresses from a random number of a moment ago, so nothing is there. */

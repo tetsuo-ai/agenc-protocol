@@ -205,6 +205,7 @@ export async function simulateRewardPacket(
   tx: Transaction,
   instructions: readonly Instruction[],
   signers: readonly TransactionSigner[],
+  preflight = false,
 ) {
   const keys = Object.keys(tx.signatures) as Address[];
   if (
@@ -226,17 +227,19 @@ export async function simulateRewardPacket(
     throw new Error("Reward packets require one compute unit limit.");
   const limit = new DataView(Uint8Array.from(data).buffer).getUint32(1, true);
   if (!limit || limit > MAX_UNITS) throw new Error("Invalid reward compute unit limit.");
-  if (!transport.simulateTransaction) throw new Error("This transport cannot simulate reward packets.");
-  const result = await transport.simulateTransaction(tx);
-  if (result?.err !== null || typeof result.unitsConsumed !== "bigint" || result.unitsConsumed <= 0n)
-    throw Object.assign(new Error("Reward packet simulation failed."), {
-      logs: result?.logs ?? [],
-      context: { err: result?.err },
-    });
-  if (result.unitsConsumed * 120n > BigInt(limit) * 100n)
-    throw new Error(
-      `The compute limit of ${limit} needs 20% margin over ${result.unitsConsumed} simulated units.`,
-    );
+  if (!preflight || limit !== MAX_UNITS) {
+    if (!transport.simulateTransaction) throw new Error("This transport cannot simulate reward packets.");
+    const result = await transport.simulateTransaction(tx);
+    if (result?.err !== null || typeof result.unitsConsumed !== "bigint" || result.unitsConsumed <= 0n)
+      throw Object.assign(new Error("Reward packet simulation failed."), {
+        logs: result?.logs ?? [],
+        context: { err: result?.err },
+      });
+    if (result.unitsConsumed * 120n > BigInt(limit) * 100n)
+      throw new Error(
+        `The compute limit of ${limit} needs 20% margin over ${result.unitsConsumed} simulated units.`,
+      );
+  }
   const checkMessage = (candidate: Transaction) => {
     const actual = Object.keys(candidate.signatures);
     if (

@@ -187,12 +187,16 @@ it.each(["sendTransaction", "getSignatureStatuses", "getEpochInfo"])(
     const rpc = await fixture((method, n) => {
       if (lost === method && n === 1) return new DOMException("Request timed out", "TimeoutError");
       if (method !== "getSignatureStatuses") return;
-      if (n === 1 && lost === "getEpochInfo") return null;
+      // Height is first needed at the rebroadcast check, after 14 polls.
+      if (lost === "getEpochInfo") {
+        if (n <= 14) return null;
+        n -= 13;
+      }
       if (n <= 3) return refusal({ "Retry-After": "2" });
     });
     const { signature } = await rpc.send(() => 500 - rpc.elapsed());
     const checks = rpc.attempts("getSignatureStatuses");
-    expect(checks).toHaveLength(4);
+    expect(checks).toHaveLength(lost === "getEpochInfo" ? 17 : 4);
     expect(checks.every(r => String(r.params[0]) === signature)).toBe(true);
     expect(checks.at(-1)!.params[1]).toMatchObject({ searchTransactionHistory: true });
     expect(rpc.elapsed()).toBeGreaterThanOrEqual(5_000);
@@ -329,4 +333,21 @@ it("does not retry or wait out a program's preflight rejection", async () => {
   await expect(rpc.send()).rejects.toThrow(/simulation failed/);
   expect(rpc.attempts("sendTransaction")).toHaveLength(1);
   expect(rpc.elapsed()).toBe(0);
+});
+
+it("checks a person's signature every 300 ms from the reply without looking up height on a short wait", async () => {
+  const rpc = await fixture((method, n) => method === "getSignatureStatuses" && n < 5 ? null : undefined);
+  await rpc.send();
+  expect(rpc.attempts("getSignatureStatuses").map(row => row.at)).toEqual([300, 600, 900, 1200, 1500]);
+  expect(rpc.attempts("getEpochInfo")).toHaveLength(0);
+  expect(rpc.attempts("sendTransaction")).toHaveLength(1);
+});
+
+it("slows a long wait after six seconds and again after thirty", async () => {
+  const rpc = await fixture((method, n) => method === "getSignatureStatuses" && n < 46 ? null : undefined);
+  await rpc.send();
+  const times = rpc.attempts("getSignatureStatuses").map(row => row.at);
+  expect(times.slice(18, 22)).toEqual([5700, 6000, 7000, 8000]);
+  expect(times.slice(-3)).toEqual([30000, 32000, 34000]);
+  expect(rpc.attempts("getEpochInfo")[0]!.at).toBeGreaterThanOrEqual(4000);
 });

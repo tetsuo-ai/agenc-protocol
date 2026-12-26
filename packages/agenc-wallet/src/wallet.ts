@@ -97,7 +97,7 @@ import { childHireActions } from "./child-hire-store.js";
 import { workerMint, workerJob, workAddress, quoteTransfers, quotedTransfers, workAuthorizationTerms, releaseQuoteLifetime } from "./worker-jobs.js";
 import type { WorkerQuote, WorkAction } from "./client/types.js";
 import { deadlineFromChain, monotonicMs, readClaimAccountRentMinimums, loadState as loadWorkerState, saveState as saveWorkerState, type SubmissionIntent, type WorkerDispatch, heldWorkEligibility, workEligibility, browseOpenWork, openWorkFacts, heldWork, takeOpenWork, ChosenWorkRefused, ChosenTakeNotSent, finishChosenWork, type OpenWork, type HeldWork, readReviewEnvelope, decodeHostedBrief, fetchAndVerifyJobSpec, SELLER_SETUP_KEPT, oneLook, type Seen, settleChosenSend, pendingChosenSend, type ChosenSend, type ChosenSendOutcome, type WorkerContext, type WorkerAgent } from "@tetsuo-ai/agenc-worker";
-import { atOnce, beforeItIsMade, freeTurn, gathering, inPassing, lookForWindow, RENT } from "./at-once.js";
+import { atOnce, signingLook, withSigningLook, beforeItIsMade, freeTurn, gathering, inPassing, lookForWindow, RENT } from "./at-once.js";
 import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-assertions.js";
 import { deliveryNotice, type ReviewHistory } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
@@ -306,6 +306,11 @@ const AGENT_SHORT = "The agent's balance is too low for this.";
 type Spendable = { sol: bigint; usdc: bigint };
 /** What the checks of an order go by: one look at the chain, and the price of SOL in the same moment. */
 type OrderLook = { chain: Chain; rate: number | null };
+type OrderChecks = {
+  look: Chain;
+  before: number;
+  reading?: { at: number; ready: Promise<OrderLook>; revision: number };
+};
 /** What the price of a request goes by, with the accounts that were read. */
 type PriceLook = OrderLook & { accounts: readonly Address[] };
 /** What is missing for an order, to the last unit. Zero or less: enough is there. */
@@ -3813,12 +3818,14 @@ export class AgencWallet {
   }
 
   /** Everything the checks of an order go by, in one look, and the price of SOL in the same moment. */
-  async #lookAtOrder(job: JobRecord, payer: Address, more: readonly Address[] = []): Promise<OrderLook> {
+  async #lookAtOrder(job: JobRecord, payer: Address, more: readonly Address[] = [], signing = false): Promise<OrderLook> {
     const task = job.mint ? await taskAddressFor(payer, values.hexToBytes(job.taskIdHex)) : undefined;
     const [[protocol], accounts] = await Promise.all([findProtocolConfigPda(), orderAccounts(payer, task, !isRequest(job))]);
     const service = isRequest(job) ? [] : [job.listing, ...(job.terms?.hire?.operator ? [job.terms.hire.operator] : [])] as Address[];
     // The price first: it asks for the clock as well, and both looks then share it.
-    const [rate, chain] = await Promise.all([this.#freshRate(true), atOnce(this.#chain, [...accounts, protocol, ...service, ...more])]);
+    const keys = [...accounts, protocol, ...service, ...more];
+    const [rate, chain] = await Promise.all([this.#freshRate(true),
+      signing ? signingLook(this.#chain, keys, payer, task ?? await taskAddressFor(payer, values.hexToBytes(job.taskIdHex))) : atOnce(this.#chain, keys)]);
     return { chain, rate };
   }
 
@@ -4327,7 +4334,7 @@ export class AgencWallet {
     const signature = target.kind === "listing"
       ? await withListingOperation({ kind: "approval", listings: [target.listing],
           lamports: lamports.toString() }, () => this.#chain.sendSigned(ready.transaction))
-      : await this.#chain.sendSigned(ready.transaction);
+      : await withSigningLook(look, () => this.#chain.sendSigned(ready.transaction));
     this.#dropBalances();
     this.#emit({ type: "overview" });
     return signature;
@@ -4517,7 +4524,9 @@ export class AgencWallet {
     }
     const payer = job.payer;
     const address = payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
-    const look = await this.#lookAtOrder(job, address);
+    const before = Date.now();
+    const look = await this.#lookAtOrder(job, address, isRequest(job) ? [] :
+      await gateAccounts({ listing: job.listing as Address, hash: values.hexToBytes(job.listingSpecHashHex) }, this.#approvers));
     const deposits = await this.#jobDeposits(job, address, look.chain);
     const hold = await this.#serviceHold(address);
     const need = (job.mint ? 0n : BigInt(job.priceLamports)) + deposits.total + await this.#floor() + hold;
@@ -4569,7 +4578,7 @@ export class AgencWallet {
     if (panel) this.#panelQuotes.delete(approvalId);
     this.#emit({ type: "approval", approvalId });
     this.#emit({ type: "overview" });
-    await this.#advance(jobId, true);
+    await this.#advance(jobId, true, false, undefined, false, undefined, { look: look.chain, before });
     if (this.ownerGuard && this.#jobRecord(jobId).phase === "needs_approval")
       throw new WalletError("NOT_ENOUGH_MONEY", "The agent's balance is too low. Fund it and approve this quote again.");
     this.#emit({ type: "job", jobId });
@@ -5113,7 +5122,8 @@ export class AgencWallet {
    * Move one job as far as it can go right now. Safe to call at any time. With `later` a finished job that is ready to be
    * tidied is only noted there: the caller tidies it behind what is more urgent.
    */
-  #advance(jobId: string, fundContest = false, observed: boolean | "owner" = false, tracking?: JobTracking, protectFiles = false, later?: Set<string>): Promise<void> {
+  #advance(jobId: string, fundContest = false, observed: boolean | "owner" = false, tracking?: JobTracking, protectFiles = false, later?: Set<string>,
+    checked?: OrderChecks): Promise<void> {
     return this.#lock(`job:${jobId}`, async () => {
       const away = this.#ownerAway(this.#store.state.jobs[jobId]);
       if (away) { observed ||= true; protectFiles = false; }
@@ -5197,8 +5207,8 @@ export class AgencWallet {
             return;
           }
           if (before.phase === "cleared" || before.phase === "hiring" || before.phase === "hired") {
-            const advanceFunding = () => before.phase === "cleared" ? this.#stepClear(before)
-              : before.phase === "hiring" ? this.#stepHire(before) : this.#stepPost(before);
+            const advanceFunding = () => before.phase === "cleared" ? this.#stepClear(before, checked)
+              : before.phase === "hiring" ? this.#stepHire(before, false, checked) : this.#stepPost(before);
             if (before.terms?.contest) {
               const expiry = before.approvedCosts?.expiresAt ?? 0;
               const signal = AbortSignal.timeout(Math.max(1, expiry - this.#now()));
@@ -5254,14 +5264,39 @@ export class AgencWallet {
     }
   }
 
+  // Publication starts only after the yes passes. The funding accounts
+  // depend on the fixed task address, not the upload reply. Read alongside
+  // it, discard on a slow upload, another debit or a wait for this payer.
+  #readWhilePublishing(job: JobRecord, payer: Address, checks?: OrderChecks) {
+    if (!checks || !this.#chain.prepareSigning || job.terms?.contest || childForJob(this.#store.state, job)) return;
+    const ready = this.#fundingLook(job, payer);
+    checks.reading = { ready, at: Date.now(), revision: this.#balanceRevision };
+    // A failed upload never consumes this read.
+    void ready.catch(() => {});
+  }
+
+  async #fundingLook(job: JobRecord, payer: Address, checks?: OrderChecks) {
+    const reading = checks?.reading;
+    if (reading) {
+      delete checks!.reading;
+      const seen = await reading.ready;
+      if (reading.revision === this.#balanceRevision && Math.abs(Date.now() - reading.at) < 500) return seen;
+    }
+    const more = isRequest(job) ? [] : await gateAccounts({
+      listing: job.listing as Address, hash: values.hexToBytes(job.listingSpecHashHex),
+    }, this.#approvers);
+    return this.#lookAtOrder(job, payer, more, !job.terms?.contest && !childForJob(this.#store.state, job));
+  }
+
   /** cleared -> hiring: fix the payer and the task address, re-check terms. */
-  async #stepClear(job: JobRecord): Promise<void> {
+  async #stepClear(job: JobRecord, checks?: OrderChecks): Promise<void> {
+    const checked = checks && Math.abs(Date.now() - checks.before) < 1_000 ? checks.look : undefined;
     if (isRequest(job)) {
-      await this.#stepClearRequest(job);
+      await this.#stepClearRequest(job, checked, checks);
       return;
     }
     const listing = job.listing as Address;
-    const look = await atOnce(this.#chain, [listing, ...await gateAccounts({ listing, hash: values.hexToBytes(job.listingSpecHashHex) }, this.#approvers)]);
+    const look = checked ?? await atOnce(this.#chain, [listing, ...await gateAccounts({ listing, hash: values.hexToBytes(job.listingSpecHashHex) }, this.#approvers)]);
     await this.#checkBeforePublish(job, look);
     const payer = await this.#payerSigner(job);
     let terms: ListingTerms;
@@ -5299,7 +5334,7 @@ export class AgencWallet {
     // moves. The hire commits to the hash of exactly what was published.
     let published: PublishedJob;
     try {
-      published = await this.#services.publishJobSpec({
+      const publishing = this.#services.publishJobSpec({
         title: job.title,
         request: job.request,
         acceptance: job.acceptance,
@@ -5307,6 +5342,8 @@ export class AgencWallet {
         listing: job.listing as Address,
         signer: payer,
       });
+      this.#readWhilePublishing(job, payer.address, checks);
+      published = await publishing;
     } catch (error) {
       if (error instanceof WalletError && error.code !== "NETWORK") {
         this.#failJob(job.id, `${error.message} Nothing was spent.`);
@@ -5329,12 +5366,12 @@ export class AgencWallet {
    * before any money moves), then fix the task address and the time by which
    * it must be delivered.
    */
-  async #stepClearRequest(job: JobRecord): Promise<void> {
+  async #stepClearRequest(job: JobRecord, checked?: Chain, checks?: OrderChecks): Promise<void> {
     const payer = await this.#payerSigner(job);
-    await this.#checkBeforePublish(job);
+    await this.#checkBeforePublish(job, checked);
     let published: PublishedJob;
     try {
-      published = await this.#services.publishJobSpec({
+      const publishing = this.#services.publishJobSpec({
         title: job.title,
         request: job.request,
         acceptance: job.acceptance,
@@ -5342,6 +5379,8 @@ export class AgencWallet {
         listing: null,
         signer: payer,
       });
+      this.#readWhilePublishing(job, payer.address, checks);
+      published = await publishing;
     } catch (error) {
       if (error instanceof WalletError && error.code !== "NETWORK") {
         this.#failJob(job.id, `${error.message} Nothing was spent.`);
@@ -5638,7 +5677,7 @@ export class AgencWallet {
   }
 
   /** hiring -> hired, for a request: create its task with the reward in escrow. */
-  async #stepSendRequest(job: JobRecord, readOnly = false): Promise<void> {
+  async #stepSendRequest(job: JobRecord, readOnly = false, checks?: OrderChecks): Promise<void> {
     const authority = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     const task = job.task as Address;
     const intent: RequestIntent = {
@@ -5656,7 +5695,7 @@ export class AgencWallet {
     if (await this.#reconcileCreation(job, landed, "request", readOnly && (!job.terms?.contest || job.phase === "failed")) || readOnly) return;
     const payer = await this.#payerSigner(job);
     await this.#lock(this.#payerLock(job), async () => {
-      const look = await this.#lookAtOrder(job, payer.address);
+      const look = await this.#fundingLook(job, payer.address, checks);
       let deposits;
       try {
         deposits = await this.#jobDeposits(job, payer.address, look.chain);
@@ -5691,12 +5730,12 @@ export class AgencWallet {
       }
       const chainExpiry = job.contestRegistration ? await this.#chain.clusterTime() + Math.floor((job.approvedCosts!.expiresAt - this.#now()) / 1000) : 0;
       await this.#sendCreation(job, "request", landed, options => job.contestRegistration
-        ? sendContest(this.#chain, payer, intent, job.contestRegistration, chainExpiry, options) : sendRequest(this.#chain, payer, intent, options, look.chain));
+        ? sendContest(this.#chain, payer, intent, job.contestRegistration, chainExpiry, options) : withSigningLook(look.chain, () => sendRequest(this.#chain, payer, intent, options, look.chain)));
     });
   }
 
   /** hiring -> hired: send the hire once, then let the chain say what happened. */
-  async #stepHire(job: JobRecord, readOnly = false): Promise<void> {
+  async #stepHire(job: JobRecord, readOnly = false, checks?: OrderChecks): Promise<void> {
     if (job.hireRetryAt !== undefined && job.hireAttemptAt === null) {
       if (this.#now() < job.hireRetryAt) return;
       if (this.#chain.rpcPaused && !currentApproval()) {
@@ -5707,7 +5746,7 @@ export class AgencWallet {
       }
     }
     if (isRequest(job)) {
-      await this.#stepSendRequest(job, readOnly);
+      await this.#stepSendRequest(job, readOnly, checks);
       return;
     }
     const authority = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
@@ -5739,7 +5778,7 @@ export class AgencWallet {
         deliverySecs: null,
         ratingCount: 0,
       };
-      const look = await this.#lookAtOrder(job, payer.address, await gateAccounts({ listing: intent.listing, hash: intent.listingSpecHash }, this.#approvers));
+      const look = await this.#fundingLook(job, payer.address, checks);
       const gate = await findListingGate(look.chain, this.#services, terms, await this.#moderatorsIn(look.chain));
       if (gate === null) {
         this.#failJob(
@@ -5801,7 +5840,8 @@ export class AgencWallet {
         }, () => this.#sendCreation(job, "order", landed, () => sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!)));
         return;
       }
-      await this.#sendCreation(job, "order", landed, options => sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!, options, look.chain));
+      await this.#sendCreation(job, "order", landed, options => withSigningLook(look.chain, () =>
+        sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!, options, look.chain)));
     });
   }
 
@@ -5834,7 +5874,12 @@ export class AgencWallet {
     const task = job.task as Address;
     const hash = values.hexToBytes(job.jobSpecHashHex);
     /** The job, the approval of its words, and one account more. */
-    const lookAt = async (more: Address) => atOnce(this.#chain, [task, more, ...readOnly ? [] : await gateAccounts({ task, hash }, this.#approvers)]);
+    const lookAt = async (more: Address) => {
+      const keys = [task, more, ...readOnly ? [] : await gateAccounts({ task, hash }, this.#approvers)];
+      return more === RENT && !readOnly && !childForJob(this.#store.state, job)
+        ? signingLook(this.#chain, [...keys, (await findProtocolConfigPda())[0]], creator, task)
+        : atOnce(this.#chain, keys);
+    };
     const looking = lookAt((await findTaskJobSpecPda({ task }))[0]);
     const seen = await this.#postingTask(job, looking), look = await looking;
     if (!seen || this.#cancelPending(job)) return;
@@ -5966,7 +6011,7 @@ export class AgencWallet {
         if (payment !== null) {
           // The check took its time. What the payment depends on is looked at again.
           const [[protocol], [moderation]] = await Promise.all([findProtocolConfigPda(), findModerationConfigPda()]);
-          const now = await atOnce(this.#chain, [RENT, task, protocol, moderation]);
+          const now = await signingLook(this.#chain, [RENT, task, protocol, moderation], payer.address, task, "moderation");
           if (!await this.#postingTask(this.#jobRecord(job.id), now)) return;
           // The moderator signs this transaction, so it cannot carry our Rent
           // check. Compare the rate with the approval right before signing.
@@ -6023,7 +6068,7 @@ export class AgencWallet {
       const rentTerms = request ? undefined : job.approvedCosts?.rentTerms;
       await this.#purchaseSend(job, "activate", () =>
         withPurchaseStep(this.#store, this.#chain, job, "activate", purchaseStepFee(this.#chain, job.approvedCosts),
-          () => sendActivation(this.#chain, payer, { task, jobSpecHash: hash, jobSpecUri: uri }, activationGate, rentTerms, found)));
+          () => withSigningLook(found, () => sendActivation(this.#chain, payer, { task, jobSpecHash: hash, jobSpecUri: uri }, activationGate, rentTerms, found))));
     } catch (error) {
       if (error instanceof LaterRentRose) {
         await this.#cancelUnposted(job, laterRentText(request));
@@ -9021,7 +9066,10 @@ export class AgencWallet {
       if (job.phase !== "active" || job.chainStatus !== "pending_validation") {
         throw new WalletError("NOT_ALLOWED", "There is no delivery to approve yet.");
       }
-      const provider = this.#knownProvider(job), look = await this.#lookAtReview(job, provider);
+      const provider = this.#knownProvider(job);
+      const fast = isOwner && this.#chain.prepareSigning && !childForJob(this.#store.state, job);
+      const started = Date.now();
+      const look = fast ? await this.#signingReview(job, provider, true) : await this.#lookAtReview(job, provider);
       const { quote } = await this.#quoteReview(job, provider, null, look);
       if (!quote?.canPay || quote.id !== quoteId) {
         throw new WalletError("NOT_ALLOWED", "The delivery or payment terms changed. Open the job and review it again.");
@@ -9050,13 +9098,20 @@ export class AgencWallet {
           network: this.#chain.network, main: this.mainAddress, payer: payer.address,
           child: !!childForJob(this.#store.state, job), now: this.#now(),
         });
-        const signature = await sendApproval(this.#chain, payer, job.task as Address, provider, quote, payees);
+        const final = fast && Math.abs(Date.now() - started) < 500 ? look : undefined;
+        const signature = await withSigningLook(final, () => sendApproval(final ?? this.#chain, payer, job.task as Address, provider, quote, payees));
         this.#recordPaid(jobId, signature);
         await this.#notePaymentBack(jobId, payer.address, signature);
         this.#records.invalidate();
-      }, isOwner, undefined, undefined, gate).catch(cause => { throw gate?.refusal && !gate.passed ? gate.refusal : this.#reviewError(jobId, quote.id, "approve", cause); });
+      }, isOwner, undefined, undefined, gate, fast && Math.abs(Date.now() - started) < 500 ? look : undefined).catch(cause => { throw gate?.refusal && !gate.passed ? gate.refusal : this.#reviewError(jobId, quote.id, "approve", cause); });
     });
-    const decide = async () => { await this.#advance(jobId); await pay(); };
+    const decide = async () => {
+      // The payment itself reads the live task, claim, submission and deadline.
+      // Avoid first refreshing the display of a delivery already on screen.
+      if (!isOwner || initial.phase !== "active" || initial.chainStatus !== "pending_validation" ||
+          initial.postingSend || !initial.providerAgent) await this.#advance(jobId);
+      await pay();
+    };
     if (isOwner) await this.#first(() => approvedSend(decide, () => this.#reviewTimeLeft(jobId)));
     else await decide();
     // A request was not hired from a service, so there is nothing to rate.
@@ -9139,6 +9194,14 @@ export class AgencWallet {
     const payer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
     const accounts = await reviewAccounts(job.task as Address, provider, payer);
     return forWindow ? this.#lookForWindow(accounts) : atOnce(this.#chain, accounts);
+  }
+
+  /** A decision's final look includes the destination and the program stamp. */
+  async #signingReview(job: JobRecord, provider: Address, paying = false) {
+    const payer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
+    const task = job.task as Address;
+    return signingLook(this.#chain, [...await reviewAccounts(task, provider, payer), provider, (await findProtocolConfigPda())[0],
+      ...(job.role === "working" && job.mint ? [await ata(payer)] : [])], payer, task, paying && job.mint ? "tokenPayment" : undefined);
   }
 
   /** The same for each decision on a delivery. Unlike an order, a decision may also take the last lamport. */
@@ -9313,10 +9376,10 @@ export class AgencWallet {
     return draft;
   }
 
-  async #checkReview(job: JobRecord, review: ReviewConfirmation, action: ReviewAction) {
+  async #checkReview(job: JobRecord, review: ReviewConfirmation, action: ReviewAction, look?: Chain) {
     const provider = await this.#reviewProvider(job);
     const { quote } = provider && job.task
-      ? await this.#quoteReview(job, provider, null, await this.#lookAtReview(job, provider))
+      ? await this.#quoteReview(job, provider, null, look ?? await this.#lookAtReview(job, provider))
       : { quote: null };
     if (!quote || !quote.actions.includes(action) || review.action !== action || quote.id !== review.quoteId) {
       throw new WalletError("NOT_ALLOWED", "The delivery, deadline or costs changed. Open the job and review it again.");
@@ -9426,14 +9489,15 @@ export class AgencWallet {
   /** The signed transport supplies the signature before broadcast. Persist the
    * receipt and debit together, including when its acknowledgement never arrives. */
   async #withReviewPayment(job: JobRecord, quote: ReviewQuote, action: ReviewAction | "approve",
-    work: (payer: KeyPairSigner) => Promise<void>,
+    work: (payer: KeyPairSigner, look: Chain) => Promise<void>,
     /** The person confirmed this exact decision: that yes covers its charge above the day's amount, once. */
     ownerYes = false,
     automaticChange?: { note: string; notice: string; beforeSend: () => Promise<void>; abandon?: AbortSignal },
     /** A last check before the transaction is handed over, and a signal that gives it up (the wallet's own turn-down). */
     guard?: AutomaticTurnDown,
     /** Standing limits that let the agent pay for this order alone, in place of its daily amount. */
-    gate?: StandingGate): Promise<void> {
+    gate?: StandingGate,
+    checked?: Chain): Promise<void> {
     const jobId = job.id;
     const cost = BigInt((action === "reject" ? quote.rejectionTotal : action === "dispute" ? quote.disputeTotal : quote.fee).lamports);
     const payer = await this.#payerSigner(job);
@@ -9445,7 +9509,7 @@ export class AgencWallet {
       if (prior?.confirmed && (prior.disputeHash || prior.quoteId === quote.id))
         throw new WalletError("NOT_ALLOWED", "This decision is already confirmed.");
       const tokenDispute = action === "dispute" && quote.bond.mint === USDC;
-      const now = await atOnce(this.#chain, [(await findProtocolConfigPda())[0], payer.address, ...(tokenDispute ? [await ata(payer.address)] : [])]);
+      const now = checked ?? await atOnce(this.#chain, [(await findProtocolConfigPda())[0], payer.address, ...(tokenDispute ? [await ata(payer.address)] : [])]);
       await now.assertSigningRevision?.();
       const balance = await this.#spendingJob.run(job.id, () => now.getBalance(payer.address));
       if (tokenDispute) {
@@ -9563,7 +9627,7 @@ export class AgencWallet {
             const intent = state.reviewIntents![jobId]!;
             if (intent.receipt?.signature === signature) intent.confirmed = true;
           }),
-        }, () => this.#spendingJob.run(job.id, () => work(payer)));
+        }, () => this.#spendingJob.run(job.id, () => work(payer, now)));
         await this.#finishReview(jobId);
       } finally {
         this.#reviewSending.delete(jobId);
@@ -9665,9 +9729,13 @@ export class AgencWallet {
     try {
       await this.#reconcileReview(jobId);
       const job = this.#reviewJob(jobId);
-      const quote = await this.#checkReview(job, review, review.action);
       const task = job.task as Address;
       const provider = (await this.#reviewProvider(job))!;
+      const fast = decision === "owner" && !!provider && !!this.#chain.prepareSigning && !childForJob(this.#store.state, job);
+      const first = fast ? await atOnce(this.#chain, [...await reviewAccounts(task, provider,
+        job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address), provider,
+        (await findProtocolConfigPda())[0]]) : undefined;
+      const quote = await this.#checkReview(job, review, review.action, first);
       await this.#withReviewPayment(job, quote, review.action, async payer => {
         let parent = job.changes.at(-1)?.hashHex ?? null;
         if (review.action === "dispute") {
@@ -9676,16 +9744,19 @@ export class AgencWallet {
           parent = Buffer.from(submission.account.rejectionHash).toString("hex");
         }
         const reason = review.action === "change"
-          ? await this.#publishDecision(job, payer, review, parent, quote)
-          : await this.#stageDecision(job, payer, review, parent);
+          ? await this.#publishDecision(job, payer, review, parent, quote, fast)
+          : await this.#stageNote(job, payer, review, parent);
+        const look = fast ? await this.#signingReview(job, provider, true) : undefined;
+        if (fast || review.action !== "change") await this.#checkReview(job, review, review.action, look);
+        await withSigningLook(look, async () => {
         switch (review.action) {
           case "change": {
-            const signature = await sendChangesRequest(this.#chain, payer, task, provider, reason.hash, quote);
+            const signature = await sendChangesRequest(look ?? this.#chain, payer, task, provider, reason.hash, quote);
             this.#recordChanges(jobId, signature, reason.hex, review.note);
             break;
           }
           case "reject": {
-            const { signature } = await sendRejectAndFreeze(this.#chain, payer, task, provider, reason.hash, await this.#amountWords(), quote, BigInt(quote.rejectionRent.lamports));
+            const { signature } = await sendRejectAndFreeze(look ?? this.#chain, payer, task, provider, reason.hash, await this.#amountWords(), quote, BigInt(quote.rejectionRent.lamports));
             this.#workerRecords.delete(provider);
             this.#forgetRecordCost(job);
             this.#patchJob(jobId, entry => {
@@ -9707,7 +9778,7 @@ export class AgencWallet {
             break;
           }
           case "dispute": {
-            const sent = await sendDisputeTurnDown(this.#chain, payer, task, provider, await this.#amountWords(), reason,
+            const sent = await sendDisputeTurnDown(look ?? this.#chain, payer, task, provider, await this.#amountWords(), reason,
               quote.disputeTotal ? BigInt(quote.disputeTotal.lamports) : undefined,
               quote.bond.mint ? BigInt(quote.bond.units ?? quote.bond.lamports) : undefined);
             this.#workerRecords.delete(provider);
@@ -9722,7 +9793,8 @@ export class AgencWallet {
             break;
           }
         }
-      }, decision === "owner", undefined, decision === "owner" ? undefined : decision);
+        });
+      }, decision === "owner", undefined, decision === "owner" ? undefined : decision, undefined, first);
     } catch (cause) { throw this.#reviewError(jobId, review.quoteId, review.action, cause); }
   }
 
@@ -9808,13 +9880,6 @@ export class AgencWallet {
     return agentId !== null ? [this.#agentRecord(agentId).keyId] : this.ownerGuard ? [STAGING_KEY, MAIN_KEY] : [MAIN_KEY];
   }
 
-  /** A turn-down and a dispute go out with the fingerprint of their note. The note itself follows once they count. */
-  async #stageDecision(job: JobRecord, payer: KeyPairSigner, review: ReviewConfirmation, parentHash: string | null) {
-    const note = await this.#stageNote(job, payer, review, parentHash);
-    await this.#checkReview(job, review, review.action);
-    return note;
-  }
-
   /** The payer lock serializes the original confirmation and recovery after a lost reply. */
   async #finishReview(jobId: string) {
     try {
@@ -9879,13 +9944,13 @@ export class AgencWallet {
    * goes to the registry, where every wallet reads it too. With both away the request is sent all the same and its note follows: a
    * worker that cannot read a note yet asks again for hours, and that costs it no try.
    */
-  async #publishDecision(job: JobRecord, payer: KeyPairSigner, review: ReviewConfirmation, parentHash: string | null, quote: ReviewQuote) {
+  async #publishDecision(job: JobRecord, payer: KeyPairSigner, review: ReviewConfirmation, parentHash: string | null, quote: ReviewQuote, checkAtSigning = false) {
     const note = await this.#stageNote(job, payer, review, parentHash);
     const at = (state: WalletState) => state.reviewIntents![job.id]!;
     const { publishing, options } = this.#evidenceProgress(at);
     // Nothing answered a moment ago, and then the request did not go out. This time it does not wait for that again.
     if (this.#noteWaits(at(this.#store.state))) {
-      await this.#checkReview(job, review, review.action);
+      if (!checkAtSigning) await this.#checkReview(job, review, review.action);
       return note;
     }
     // The send still has to fit in after this.
@@ -9902,7 +9967,7 @@ export class AgencWallet {
     }
     if (away || at(this.#store.state).elsewhere?.length) this.#noteLater(at);
     else this.#noteDone(at, note.journal, job.id, note.hex);
-    await this.#checkReview(job, review, review.action);
+    if (!checkAtSigning) await this.#checkReview(job, review, review.action);
     return note;
   }
 
@@ -10098,7 +10163,9 @@ export class AgencWallet {
   }
 
   async #cancelPurchase(jobId: string, isOwner: boolean): Promise<JobView> {
-    await this.#advance(jobId, false, true);
+    const initial = this.#jobRecord(jobId);
+    if (initial.phase !== "active" || initial.postingSend || !isOwner || initial.chainStatus !== "open")
+      await this.#advance(jobId, false, true);
     await this.#lock(`job:${jobId}`, async () => {
       const job = this.#jobRecord(jobId);
       // The payer is fixed at approval; checked again where the key is chosen.
@@ -10119,7 +10186,9 @@ export class AgencWallet {
       }
       if (job.chainStatus === "pending_validation") throw this.#reviewRequired(isOwner);
       const provider = this.#provider(job), authority = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address as Address;
-      const look = await atOnce(this.#chain, await cancelAccounts(authority, job.task as Address, provider));
+      const accounts = await cancelAccounts(authority, job.task as Address, provider);
+      const look = childForJob(this.#store.state, job) ? await atOnce(this.#chain, accounts)
+        : await signingLook(this.#chain, accounts, authority, job.task as Address);
       const seen = await this.#funding(job, look);
       if (seen?.status === "cancelled") return this.#recordRefund(jobId, null, null);
       // A claimed job requires a known provider and a missed deadline.
@@ -10134,7 +10203,7 @@ export class AgencWallet {
       }
       const payer = await this.#payerSigner(job);
       try {
-        const signature = await this.#sendRefund(job, payer, provider, look);
+        const signature = await withSigningLook(look, () => this.#sendRefund(job, payer, provider, look));
         this.#recordRefund(jobId, signature, null);
       } catch (error) {
         if (error instanceof WalletError) throw error;

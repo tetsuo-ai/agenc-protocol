@@ -259,6 +259,9 @@ export type MarketplaceClientConnectionConfig =
 export type MarketplaceClientConfig = MarketplaceClientConnectionConfig & {
   /** Trusted operator configuration for large token packets on this connection. */
   rewardLookupTable?: RewardLookupTable;
+  /** With the full compute allowance and mandatory node preflight, omit the
+   * extra unsigned simulation. All message and signature checks still run. */
+  rewardPreflight?: boolean;
   /** The signer used as fee payer and embedded transaction signer. */
   signer: TransactionSigner;
   /**
@@ -939,7 +942,7 @@ export function createMarketplaceClient(
         // blockhash, so a retry is a new signature over a new lifetime.
         const signers = getSignersFromTransactionMessage(message);
         const validation = reward
-          ? await simulateRewardPacket(transport, compileTransaction(message), allInstructions, signers)
+          ? await simulateRewardPacket(transport, compileTransaction(message), allInstructions, signers, config.rewardPreflight)
           : undefined;
         signedTransaction = (await (admit || validation
           ? signTransactionWithSigners(

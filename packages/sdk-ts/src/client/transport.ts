@@ -186,6 +186,16 @@ export interface RpcTransportConfig {
   commitment?: Commitment;
   /** Polling interval (ms) for the no-subscriptions path. Defaults to 1000. */
   pollIntervalMs?: number;
+  /** Optional start-to-start polling cadence, including the first look after a reply.
+   * Keep the ordinary immediate first poll and per-poll expiry check when omitted. */
+  pollSchedule?: {
+    intervalMs(elapsed: number): number;
+    heightIntervalMs: number;
+    now(): number;
+    wait(ms: number): Promise<void>;
+  };
+  /** Polling path only. The node acknowledged this exact signature. It may still fail. */
+  onSubmitted?(signature: string): void;
   /** Maximum time (ms) to wait for confirmation on the polling path. Defaults to 60_000. */
   timeoutMs?: number;
   /**
@@ -513,6 +523,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
     rpcSubscriptions,
     commitment = "confirmed",
     pollIntervalMs = 1_000,
+    pollSchedule, onSubmitted,
     timeoutMs = 60_000,
     rebroadcastIntervalMs,
   } = config;
@@ -662,7 +673,8 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
       }
       try {
         beforeSend?.();
-        await sendRequest.send();
+        const acknowledged = await sendRequest.send();
+        if (acknowledged === signature) onSubmitted?.(signature);
       } catch (error) {
         // A standard -32002 simulation rejection is deterministic and was not
         // broadcast. In particular, BlockhashNotFound must remain eligible for
@@ -694,12 +706,16 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
       };
 
       const { lastValidBlockHeight } = signedTx.lifetimeConstraint;
-      const deadline = Date.now() + timeoutMs;
+      const now = pollSchedule?.now ?? Date.now;
+      const waitFor = pollSchedule?.wait ?? sleep;
+      const started = now();
+      const deadline = started + timeoutMs;
+      let heightAt = started + (pollSchedule?.heightIntervalMs ?? 0);
       // The same bytes again while they are unseen and still valid (see
       // `rebroadcastIntervalMs`). Never a new signature: at most one lands.
       const copyEveryMs = rebroadcastIntervalMs ?? 0;
       let copies = copyEveryMs > 0;
-      let copiedAt = Date.now();
+      let copiedAt = now();
       let copying = false;
       // A copy is due: it goes halfway through the wait before the next poll,
       // not right after the height read, so a limited connection whose one
@@ -708,7 +724,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
       // Best effort: never awaited by the polls, one at a time, and given up
       // after the interval or the confirmation deadline, whichever is sooner.
       const sendCopy = () => {
-        const wait = Math.min(copyEveryMs, deadline - Date.now());
+        const wait = Math.min(copyEveryMs, deadline - now());
         if (copying || wait <= 0) return;
         try {
           beforeSend?.();
@@ -735,16 +751,19 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
         );
       };
       try {
+        if (pollSchedule) await waitFor(pollSchedule.intervalMs(0));
         for (;;) {
+          const pollAt = now();
           let status = await pollStatus();
-          if (!status) {
+          if (!status && now() >= heightAt) {
+            heightAt = now() + (pollSchedule?.heightIntervalMs ?? 0);
             // Not seen by the cluster yet — check whether the blockhash
             // lifetime is over.
             const epochInfo = await rpc.getEpochInfo({ commitment }).send();
             if (
               copies &&
               epochInfo.blockHeight <= lastValidBlockHeight &&
-              Date.now() - copiedAt >= copyEveryMs
+              now() - copiedAt >= copyEveryMs
             ) {
               copyDue = true;
             }
@@ -755,7 +774,7 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
               // the epoch-info read. Re-poll the status a couple more times
               // before concluding it can never land.
               for (let i = 0; i < EXPIRY_STATUS_RECHECKS && !status; i += 1) {
-                await sleep(pollIntervalMs);
+                await waitFor(pollIntervalMs);
                 status = await pollStatus();
               }
               if (!status) {
@@ -778,20 +797,23 @@ export function createRpcTransport(config: RpcTransportConfig): Transport {
               return { signature, logs: [] };
             }
           }
-          if (Date.now() >= deadline) {
+          if (now() >= deadline) {
             throw new Error(
               `Transaction ${signature} was not confirmed to "${commitment}" within ${timeoutMs}ms`,
             );
           }
+          const pause = pollSchedule
+            ? Math.max(0, pollAt + pollSchedule.intervalMs(pollAt - started) - now())
+            : pollIntervalMs;
           if (copyDue) {
             copyDue = false;
-            const half = Math.floor(pollIntervalMs / 2);
-            await sleep(half);
-            copiedAt = Date.now();
+            const half = Math.floor(pause / 2);
+            await waitFor(half);
+            copiedAt = now();
             sendCopy();
-            await sleep(pollIntervalMs - half);
-          } else {
-            await sleep(pollIntervalMs);
+            await waitFor(pause - half);
+          } else if (pause > 0) {
+            await waitFor(pause);
           }
         }
       } catch (error) {
