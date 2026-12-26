@@ -2563,13 +2563,18 @@ export class AgencWallet {
     if (fresh) for (const [id, kept] of this.#registrations) if (!(this.#now() - kept.at >= 0 && this.#now() - kept.at < FRESH_REGISTRATION_MIN_MS)) this.#registrations.delete(id);
     // Somebody waits for this, so its calls wait in line and take no free turn, on a personal connection either. The wallet's own
     // checks let them go first. Balances that are left out read as a network that cannot be reached.
-    const [balances, rate] = await Promise.all([this.#readBalances(fresh ? "panel" : "cached"), this.#rateBeside()]);
+    // Display costs use the network's rent rule, independent of balances and prices.
+    const [balances, rate, costs] = await Promise.all([
+      this.#readBalances(fresh ? "panel" : "cached"),
+      this.#rateBeside(),
+      this.#inChat ? { offer: null, words: null } : this.#serviceCosts(),
+    ]);
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
     const ordered = this.#orderedAgents(state);
     const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
-    const [costs] = await Promise.all([this.#inChat ? { offer: null, words: null } : this.#serviceCosts(), !this.#inChat && !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length) && this.#marketFeeBps()]);
+    if (!this.#inChat && !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length)) await this.#marketFeeBps();
     const agents = ordered.map((agent, index) => this.#agentView(agent, balances, { rate, facts: facts[index] ?? null, costs }));
     return this.#overviewView(state, balances, agents, {
       rate, postCost: this.#inChat ? null : this.#postCost(rate), sendPause: this.#chain.sendPause,

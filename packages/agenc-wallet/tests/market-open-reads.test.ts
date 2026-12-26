@@ -27,7 +27,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function open(readRawAccounts?: Chain["readRawAccounts"]) {
+async function open(readRawAccounts?: Chain["readRawAccounts"], agents = ["A", "B"]) {
   let now = 1_800_000_000_000;
   const polls = new PollPolicy(() => now);
   const dir = mkdtempSync(join(tmpdir(), "market-open-"));
@@ -38,9 +38,10 @@ async function open(readRawAccounts?: Chain["readRawAccounts"]) {
     if (slow) await new Promise<void>(resolve => { release = resolve; });
     return list.map(() => 1_000_000_000n);
   });
+  const rent = vi.fn(async () => 1000n);
   const chain = {
     clientFor: () => ({}), network: "sandbox", transferFeeLamports: 5000n,
-    getMinimumBalanceForRentExemption: async () => 1000n, getBalances,
+    getMinimumBalanceForRentExemption: rent, getBalances,
     getBalance: async () => 1_000_000_000n, readAccount: async () => null, readAccountInfo: async () => null, readRawAccount: async () => null,
     clusterTime: async () => Math.floor(now / 1000),
   } as unknown as Chain;
@@ -60,12 +61,27 @@ async function open(readRawAccounts?: Chain["readRawAccounts"]) {
   };
   const wallet = await AgencWallet.open(config);
   wallets.push(wallet);
-  await wallet.createAgent("A");
-  await wallet.createAgent("B");
+  for (const name of agents) await wallet.createAgent(name);
   // Start the token fixture after the fresh reads from creating the agents.
   if (readRawAccounts) chain.readRawAccounts = readRawAccounts;
-  return { wallet, polls, log, getBalances, registration, advance: (ms: number) => { now += ms; }, hold: () => { slow = true; }, free: () => { slow = false; release?.(); } };
+  return { wallet, polls, log, getBalances, rent, registration, advance: (ms: number) => { now += ms; }, hold: () => { slow = true; }, free: () => { slow = false; release?.(); } };
 }
+
+it("reads display costs alongside the first balances, and neither on a local check", async () => {
+  const { wallet, getBalances, rent, hold, free } = await open(undefined, []);
+  await wallet.overview({ localOnly: true });
+  expect(getBalances).not.toHaveBeenCalled();
+  expect(rent).not.toHaveBeenCalled();
+  hold();
+  const first = wallet.overview();
+  try {
+    await vi.waitFor(() => expect(getBalances).toHaveBeenCalled());
+    expect(rent).toHaveBeenCalled();
+  } finally {
+    free();
+    await first;
+  }
+});
 
 async function panel() {
   const accounts = new Map<Address, RawAccount>();

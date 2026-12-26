@@ -29,9 +29,21 @@ export class MoneyArchive {
     if (!stat.isFile() || (process.platform !== "win32" && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.())))
       throw new WalletError("INTERNAL", "The archive of your receipts must be a file that only you can open.");
     this.#db = new DatabaseSync(file);
+    try {
+      this.id = this.#initialize(expectedId);
+    } catch (error) {
+      // Closing rolls back an unfinished migration and releases its lock.
+      this.#db.close();
+      throw error;
+    }
+  }
+
+  // One durable commit for the schema and identity, even on a new disk.
+  #initialize(expectedId?: string): string {
     this.#db.exec(`PRAGMA trusted_schema=OFF;
       PRAGMA journal_mode=DELETE;
       PRAGMA synchronous=FULL;
+      BEGIN;
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, signature TEXT NOT NULL, body TEXT NOT NULL, quotes TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS operation_signature ON operations(signature);
@@ -48,11 +60,12 @@ export class MoneyArchive {
       CREATE INDEX IF NOT EXISTS job_page ON history(job, at, signature, account);`);
     const saved = this.#db.prepare("SELECT id FROM identity").get();
     if (expectedId && saved?.id !== expectedId) {
-      this.#db.close();
       throw new WalletError("INTERNAL", "The archive of receipts belongs to another balance.");
     }
-    this.id = saved ? String(saved.id) : randomUUID();
-    if (!saved) this.#db.prepare("INSERT INTO identity VALUES (?)").run(this.id);
+    const id = saved ? String(saved.id) : randomUUID();
+    if (!saved) this.#db.prepare("INSERT INTO identity VALUES (?)").run(id);
+    this.#db.exec("COMMIT");
+    return id;
   }
 
   close() { this.#db.close(); }

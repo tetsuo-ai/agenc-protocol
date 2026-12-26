@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { address, getBase64EncodedWireTransaction, getSignatureFromTransaction, type KeyPairSigner } from "@solana/kit";
@@ -10,6 +11,7 @@ import type { Chain } from "../src/chain.js";
 import { canRetryOperation, reconcileOperation, sendOperation, type MoneyOperation } from "../src/operation-receipts.js";
 import { allowsWirePriorityFee } from "../src/priority-fee.js";
 import { StateStore } from "../src/store.js";
+import { MoneyArchive } from "../src/money-archive.js";
 import { scopedSendTransport } from "../src/transport-scope.js";
 import fixture from "./fixtures/receipts-0.1.24b.json";
 
@@ -17,6 +19,23 @@ import fixture from "./fixtures/receipts-0.1.24b.json";
 // Its priced limit was 250,000 units. The default wire carried only a limit.
 const worker = address(fixture.worker), task = address(fixture.task);
 const signer = { address: address(fixture.payer) } as KeyPairSigner;
+
+it("leaves an older receipt archive untouched when its identity check fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "upgrade-archive-"));
+  const file = join(dir, "money.sqlite");
+  writeFileSync(file, "", { mode: 0o600 });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE identity (id TEXT NOT NULL); INSERT INTO identity VALUES ('original')");
+    expect(() => new MoneyArchive(file, "other")).toThrow(/another balance/);
+    expect(db.prepare("SELECT name FROM sqlite_schema").all()).toEqual([{ name: "identity" }]);
+    // A failed migration must also leave no lock behind.
+    const archive = new MoneyArchive(file, "original");
+    try { expect(archive.page({}, []).rows).toEqual([]); }
+    finally { archive.close(); }
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 function dispatch() {
   const send = vi.fn(async (tx: SignedTransaction) => ({ signature: getSignatureFromTransaction(tx) }));
   const transport = scopedSendTransport({ sendAndConfirm: send, getSignatureStatus: async () => null } as unknown as Transport);
