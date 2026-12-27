@@ -141,10 +141,11 @@ export function toHex(bytes: ArrayLike<number>): string {
 
 /**
  * Format a `[0,1]` rate as an integer percentage string, or a fallback when the
- * rate is `null` (no denominator — the P6.6 provisional state).
+ * rate is `null` (no denominator — the P6.6 provisional state) or not a finite
+ * number (`NaN`, `Infinity`, `-Infinity`).
  */
 export function formatRate(rate: number | null, fallback = "—"): string {
-  if (rate === null || Number.isNaN(rate)) return fallback;
+  if (rate === null || !Number.isFinite(rate)) return fallback;
   const pct = Math.round(rate * 100);
   return `${pct}%`;
 }
