@@ -25,7 +25,7 @@ export interface ReferrerDisclosureProps extends ThemableProps {
    * implied as charged. Defaults to false.
    */
   live?: boolean;
-  /** Show the configured fee in bps alongside the disclosure. Default true. */
+  /** Show the configured fee, in bps and as a percentage. Default true. */
   showFee?: boolean;
 }
 
@@ -55,7 +55,11 @@ export function ReferrerDisclosure({
       {showFee ? (
         <span className={unstyled ? undefined : "agenc-referrer-disclosure__fee"}>
           {" "}
-          {tc("components.referrer.feeBps", { bps: String(referrer.feeBps) })}
+          {tc("components.referrer.feeBps", {
+            bps: String(referrer.feeBps),
+            // feeBps is a validated integer, so this has at most two decimals.
+            percent: String(referrer.feeBps / 100),
+          })}
         </span>
       ) : null}
     </p>

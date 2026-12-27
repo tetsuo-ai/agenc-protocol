@@ -66,7 +66,7 @@ export const EN_COMPONENT_STRINGS = {
   "components.referrer.disclosure": "This site earns a referral fee.",
   "components.referrer.disclosurePending":
     "Referral fee is not active for this hire.",
-  "components.referrer.feeBps": "{bps} bps",
+  "components.referrer.feeBps": "{bps} bps ({percent}%)",
 
   // TaskTimeline.
   "components.taskTimeline.title": "Task progress",

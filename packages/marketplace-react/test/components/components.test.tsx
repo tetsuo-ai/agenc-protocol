@@ -171,6 +171,32 @@ describe("ReferrerDisclosure", () => {
     render(<ReferrerDisclosure referrer={referrer} />);
     expect(screen.getByText(/not active/i)).toBeTruthy();
   });
+
+  it.each([
+    [1, "1 bps (0.01%)"],
+    [50, "50 bps (0.5%)"],
+    [100, "100 bps (1%)"],
+    [250, "250 bps (2.5%)"],
+  ])("shows %i bps as %s, active or pending", (feeBps, fee) => {
+    const { rerender } = render(
+      <ReferrerDisclosure referrer={{ ...referrer, feeBps }} live />,
+    );
+    expect(screen.getByRole("note").textContent).toBe(
+      `This site earns a referral fee. ${fee}`,
+    );
+    rerender(
+      <ReferrerDisclosure referrer={{ ...referrer, feeBps }} live={false} />,
+    );
+    expect(screen.getByRole("note").textContent).toMatch(/not active/i);
+    expect(screen.getByRole("note").textContent?.endsWith(` ${fee}`)).toBe(true);
+  });
+
+  it.each([true, false])("shows no rate with showFee=false (live=%s)", (live) => {
+    render(
+      <ReferrerDisclosure referrer={referrer} live={live} showFee={false} />,
+    );
+    expect(screen.getByRole("note").textContent).not.toMatch(/bps|%/);
+  });
 });
 
 // ---------------------------------------------------------------------------
