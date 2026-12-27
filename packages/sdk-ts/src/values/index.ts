@@ -60,6 +60,8 @@ export {
   decodeListingCategory,
   encodeListingTags,
   decodeListingTags,
+  previewListingTagsSpace,
+  type ListingTagsSpacePreview,
 } from "./listing.js";
 export {
   STORE_HANDLE_BYTES,

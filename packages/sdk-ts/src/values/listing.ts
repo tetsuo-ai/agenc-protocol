@@ -204,3 +204,37 @@ export function decodeListingTags(bytes: Uint8Array): string[] {
   }
   return tags;
 }
+
+/** Space used by a listing's tags inside the fixed-width ServiceListing.tags field. */
+export interface ListingTagsSpacePreview {
+  /** UTF-8 byte length of the tags joined with "," (separators included, no NUL padding). */
+  readonly bytes: number;
+  /** Capacity of the on-chain tags field in bytes ({@link LISTING_TAGS_BYTES}). */
+  readonly capacity: number;
+  /** Whether the joined tags fit the field (bytes <= capacity). */
+  readonly fits: boolean;
+  /** Bytes left in the field; negative when the joined tags are over capacity. */
+  readonly remainingBytes: number;
+}
+
+/**
+ * Measures the space a list of tags would use in the LISTING_METADATA v1 tags
+ * field: the UTF-8 bytes of the tags joined with "," (including the comma
+ * separators), and whether that fits {@link LISTING_TAGS_BYTES}.
+ *
+ * Read-only preview: it does not encode, pad, or validate the tags, and never
+ * throws for tags that {@link encodeListingTags} would reject. An empty list
+ * uses 0 bytes.
+ *
+ * @param tags - The tag tokens, in the order they would be joined.
+ * @returns The byte count, the field capacity, whether it fits, and the bytes left.
+ */
+export function previewListingTagsSpace(tags: readonly string[]): ListingTagsSpacePreview {
+  const bytes = utf8Encoder.encode(tags.join(",")).length;
+  return {
+    bytes,
+    capacity: LISTING_TAGS_BYTES,
+    fits: bytes <= LISTING_TAGS_BYTES,
+    remainingBytes: LISTING_TAGS_BYTES - bytes,
+  };
+}
