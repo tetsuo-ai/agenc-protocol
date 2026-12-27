@@ -24,7 +24,7 @@ import { StateMessage, rootClass, type ThemableProps } from "./primitives.js";
 export interface ListingGridProps extends ThemableProps {
   /** The listings to render (typically `useListings().listings`). */
   listings: ListingCardData[];
-  /** True while the first load is in flight. Shows the loading state. */
+  /** True while the initial load or next-page fetch is in flight. */
   isLoading?: boolean;
   /** A load error. Shows the error state (with retry when `onRetry` given). */
   error?: Error | null;
@@ -104,6 +104,7 @@ export function ListingGrid({
     <div className={gridClass}>
       <ul
         className={unstyled ? undefined : "agenc-listing-grid__list"}
+        aria-busy={isLoading || undefined}
         // The list is a semantic list of cards; each item is a listitem.
       >
         {listings.map((listing) => (
@@ -121,12 +122,23 @@ export function ListingGrid({
           </li>
         ))}
       </ul>
+      {isLoading ? (
+        <div
+          className={unstyled ? undefined : "agenc-listing-grid__status"}
+          role="status"
+          aria-live="polite"
+        >
+          {tc("components.common.loading")}
+        </div>
+      ) : null}
       {hasMore && onLoadMore ? (
         <div className={unstyled ? undefined : "agenc-listing-grid__more"}>
           <button
             type="button"
             className={unstyled ? undefined : "agenc-button agenc-button--secondary"}
-            onClick={onLoadMore}
+            disabled={isLoading}
+            aria-busy={isLoading || undefined}
+            onClick={isLoading ? undefined : onLoadMore}
           >
             {tc("components.listingGrid.loadMore")}
           </button>

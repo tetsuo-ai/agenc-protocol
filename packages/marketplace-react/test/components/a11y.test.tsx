@@ -107,6 +107,15 @@ const CASES: Array<[string, ReactElement]> = [
       onLoadMore={() => {}}
     />,
   ],
+  [
+    "ListingGrid / loadingMore",
+    <ListingGrid
+      listings={makeListingRows(2)}
+      isLoading
+      hasMore
+      onLoadMore={() => {}}
+    />,
+  ],
 
   // HireCheckoutModal (the money path)
   [

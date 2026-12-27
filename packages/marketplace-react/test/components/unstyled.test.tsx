@@ -69,6 +69,16 @@ const CASES: Array<[string, ReactElement]> = [
     <ListingGrid listings={makeListingRows(2)} onHire={() => {}} unstyled />,
   ],
   [
+    "ListingGrid / loadingMore",
+    <ListingGrid
+      listings={makeListingRows(2)}
+      isLoading
+      hasMore
+      onLoadMore={() => {}}
+      unstyled
+    />,
+  ],
+  [
     "Modal",
     <Modal open onClose={() => {}} title="t" unstyled>
       body
