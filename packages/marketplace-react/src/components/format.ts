@@ -85,7 +85,8 @@ export function truncateAddress(
   if (value === null || value === undefined) return "";
   const s = String(value);
   if (s.length <= head + tail + 1) return s;
-  return `${s.slice(0, head)}…${s.slice(-tail)}`;
+  // `slice(-0)` is the whole string, so count the tail from the start.
+  return `${s.slice(0, head)}…${s.slice(s.length - tail)}`;
 }
 
 /**
