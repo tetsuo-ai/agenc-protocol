@@ -166,6 +166,29 @@ export function claimDepositForTask(
   return claimDepositLamports(workerShareLamports(task));
 }
 
+/** One task in a local list, with its own contest flag. */
+export type ClaimDepositListItem = {
+  task: WorkerShareTask;
+  /** true for a contest claim, which carries its own entry deposit (counted as 0 here). */
+  contest?: boolean;
+};
+
+/**
+ * Totals the {@link claimDepositForTask} deposits for a local list of tasks,
+ * each with its own contest flag. Pure and read-only: the input is not
+ * modified, amounts stay bigint, and an empty list totals 0n. Rates are
+ * unchanged.
+ */
+export function totalClaimDepositsForTasks(
+  items: readonly ClaimDepositListItem[],
+): bigint {
+  let total = 0n;
+  for (const item of items) {
+    total += claimDepositForTask(item.task, { contest: item.contest === true });
+  }
+  return total;
+}
+
 /**
  * Bond for a disputed amount: `max(amount x 10%, 0.01 SOL)`. Mirrors
  * `dispute_bond_lamports`.
