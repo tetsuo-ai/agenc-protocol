@@ -56,10 +56,12 @@ export {
   LISTING_KEBAB_PATTERN,
   encodeListingName,
   decodeListingName,
+  listingNameByteBudget,
   encodeListingCategory,
   decodeListingCategory,
   encodeListingTags,
   decodeListingTags,
+  type ListingNameByteBudget,
 } from "./listing.js";
 export {
   STORE_HANDLE_BYTES,

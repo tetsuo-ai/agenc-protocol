@@ -93,6 +93,34 @@ export function encodeListingName(name: string): Uint8Array {
   return encodeFixedUtf8(name, LISTING_NAME_BYTES, "listing name");
 }
 
+/** How much of the on-chain listing name field a name fills, in UTF-8 bytes. */
+export interface ListingNameByteBudget {
+  /** UTF-8 bytes the name takes, without padding. */
+  used: number;
+  /** Bytes left of {@link LISTING_NAME_BYTES}; negative when the name is too long. */
+  remaining: number;
+}
+
+/**
+ * Reports how many UTF-8 bytes a listing name takes and how many of
+ * {@link LISTING_NAME_BYTES} are left, for editors that show a live counter.
+ * Counts the same bytes as {@link encodeListingName} but never throws on a
+ * long name: the overage is the negative `remaining`. An embedded NUL counts
+ * as one byte here, although the encoder rejects it.
+ *
+ * @param name - The name as typed so far.
+ * @returns The bytes used and remaining.
+ *
+ * @example
+ * ```ts
+ * listingNameByteBudget("translation"); // { used: 11, remaining: 21 }
+ * ```
+ */
+export function listingNameByteBudget(name: string): ListingNameByteBudget {
+  const used = utf8Encoder.encode(name).length;
+  return { used, remaining: LISTING_NAME_BYTES - used };
+}
+
 /**
  * Decodes a 32-byte on-chain listing name back to a string by stripping
  * trailing NUL padding.

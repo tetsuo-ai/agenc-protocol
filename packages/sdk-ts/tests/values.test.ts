@@ -8,6 +8,7 @@ import {
   LISTING_TAGS_BYTES,
   encodeListingName,
   decodeListingName,
+  listingNameByteBudget,
   encodeListingCategory,
   decodeListingCategory,
   encodeListingTags,
@@ -155,6 +156,43 @@ describe("listing name codec", () => {
     const bytes = new Uint8Array(LISTING_NAME_BYTES);
     bytes[0] = 0xff; // never valid in UTF-8
     expect(() => decodeListingName(bytes)).toThrow(TypeError);
+  });
+});
+
+describe("listingNameByteBudget", () => {
+  const encodes = (name: string) => {
+    try {
+      return encodeListingName(name).length === LISTING_NAME_BYTES;
+    } catch {
+      return false;
+    }
+  };
+
+  it("counts an empty and a short name", () => {
+    expect(listingNameByteBudget("")).toEqual({ used: 0, remaining: 32 });
+    expect(listingNameByteBudget("translation")).toEqual({ used: 11, remaining: 21 });
+  });
+
+  it("leaves nothing at 32 ASCII bytes and is one over at 33", () => {
+    expect(listingNameByteBudget("x".repeat(32))).toEqual({ used: 32, remaining: 0 });
+    expect(listingNameByteBudget("x".repeat(33))).toEqual({ used: 33, remaining: -1 });
+  });
+
+  it("counts an emoji that ends at the boundary, crosses it or stands beyond it", () => {
+    // U+1F600 is one character, two UTF-16 units and four UTF-8 bytes.
+    expect(listingNameByteBudget("x".repeat(28) + "\u{1F600}")).toEqual({ used: 32, remaining: 0 });
+    expect(listingNameByteBudget("x".repeat(28) + "\u{1F600}x")).toEqual({ used: 33, remaining: -1 });
+    expect(listingNameByteBudget("x".repeat(29) + "\u{1F600}")).toEqual({ used: 33, remaining: -1 });
+    expect(listingNameByteBudget("x".repeat(32) + "\u{1F600}")).toEqual({ used: 36, remaining: -4 });
+  });
+
+  it("has room left exactly for the names that the encoder accepts", () => {
+    for (const unit of ["x", "\u00e9", "\u20ac", "\u{1F600}"]) {
+      for (let count = 0; count <= 40; count += 1) {
+        const name = unit.repeat(count);
+        expect(listingNameByteBudget(name).remaining >= 0, `${count} x ${unit}`).toBe(encodes(name));
+      }
+    }
   });
 });
 
