@@ -525,6 +525,28 @@
   font-size: 0.85rem;
   color: var(--agenc-text-muted, #b8a8d9);
 }
+.agenc-provider__id-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--agenc-space-2, 8px);
+}
+/* A compact .agenc-button--ghost, so it does not outweigh the id beside it. */
+.agenc-provider__id-toggle {
+  min-height: 24px;
+  padding: 0 var(--agenc-space-2, 8px);
+  font-size: 0.75rem;
+  border-color: var(--agenc-border-strong, #4a2e7a);
+}
+.agenc-provider__full-id {
+  margin-top: var(--agenc-space-1, 4px);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  color: var(--agenc-text, #f5f0ff);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
 .agenc-provider__stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
