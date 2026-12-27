@@ -77,6 +77,27 @@ describe("format helpers", () => {
     expect(formatRate(0.8)).toBe("80%");
     expect(formatRate(null)).toBe("—");
   });
+
+  it.each([null, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    "formatRate(%s) is the default or the given fallback",
+    (rate) => {
+      expect(formatRate(rate)).toBe("—");
+      expect(formatRate(rate, "n/a")).toBe("n/a");
+      expect(formatRate(rate, "")).toBe("");
+    },
+  );
+
+  it.each([
+    [0, "0%"],
+    [0.004, "0%"],
+    [0.005, "1%"],
+    [0.333, "33%"],
+    [0.995, "100%"],
+    [1, "100%"],
+  ])("formatRate(%s) is %s, whatever the fallback", (rate, text) => {
+    expect(formatRate(rate)).toBe(text);
+    expect(formatRate(rate, "n/a")).toBe(text);
+  });
 });
 
 // ---------------------------------------------------------------------------
