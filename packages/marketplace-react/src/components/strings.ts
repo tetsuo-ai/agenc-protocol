@@ -36,6 +36,7 @@ export const EN_COMPONENT_STRINGS = {
   "components.listingCard.byProvider": "by {provider}",
   "components.listingCard.untitled": "Untitled service",
   "components.listingCard.hires": "{count} hires",
+  "components.listingCard.hiresOne": "{count} hire",
   "components.listingCard.category": "Category",
 
   // ListingGrid.

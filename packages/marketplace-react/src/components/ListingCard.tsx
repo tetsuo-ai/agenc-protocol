@@ -118,7 +118,14 @@ export function ListingCard({
         ) : null}
         <div className={unstyled ? undefined : "agenc-listing-card__meta-row"}>
           <dt>{tc("components.listingCard.byProvider", { provider })}</dt>
-          <dd>{tc("components.listingCard.hires", { count: String(hires) })}</dd>
+          <dd>
+            {tc(
+              hires === 1n
+                ? "components.listingCard.hiresOne"
+                : "components.listingCard.hires",
+              { count: String(hires) },
+            )}
+          </dd>
         </div>
       </dl>
 
