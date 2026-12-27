@@ -86,6 +86,43 @@ export function assertCreatorReviewWindow(
   }
 }
 
+/** A CreatorReview window split into whole units, for display. */
+export type CreatorReviewWindowParts = {
+  /** Whole days, 0 to 7. */
+  days: number;
+  /** Whole hours left after the days, 0 to 23. */
+  hours: number;
+  /** Whole minutes left after the hours, 0 to 59. */
+  minutes: number;
+  /** Seconds left after the minutes, 0 to 59. */
+  seconds: number;
+};
+
+/**
+ * Split a CreatorReview window into whole days, hours, minutes and seconds.
+ * The parts always add up to `secs`; nothing is rounded. Throws the
+ * `RangeError` of {@link assertCreatorReviewWindow} for a window the program
+ * would not accept.
+ *
+ * @example
+ * ```ts
+ * creatorReviewWindowParts(90_061);
+ * // { days: 1, hours: 1, minutes: 1, seconds: 1 }
+ * ```
+ */
+export function creatorReviewWindowParts(
+  secs: number | bigint,
+): CreatorReviewWindowParts {
+  assertCreatorReviewWindow(secs, "creatorReviewWindowParts");
+  const total = Number(secs);
+  return {
+    days: Math.floor(total / 86_400),
+    hours: Math.floor((total % 86_400) / 3_600),
+    minutes: Math.floor((total % 3_600) / 60),
+    seconds: total % 60,
+  };
+}
+
 /**
  * `TaskSubmission.reserved[2]` (`freeze_kind`) value for a revision 9 freeze
  * the worker may dispute. Zero means a revision 8 freeze, or a submission
