@@ -120,6 +120,21 @@ describe("ListingCard", () => {
     render(<ListingCard listing={blank} />);
     expect(screen.getByText(/untitled/i)).toBeTruthy();
   });
+
+  it.each([
+    [0n, "0 hires"],
+    [1n, "1 hire"],
+    [2n, "2 hires"],
+  ])("words the hire count for %s", (totalHires, label) => {
+    const account = makeListing({ totalHires });
+    render(<ListingCard listing={{ address: FIXTURE_LISTING, account }} />);
+    expect(screen.getByText(label)).toBeTruthy();
+    // The provider and the price do not depend on the count.
+    expect(
+      screen.getByText(`by ${truncateAddress(FIXTURE_AGENT)}`),
+    ).toBeTruthy();
+    expect(screen.getByText("0.25 SOL")).toBeTruthy();
+  });
 });
 
 describe("ListingGrid", () => {
