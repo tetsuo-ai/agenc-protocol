@@ -24,6 +24,47 @@ export const STORE_HANDLE_MAX_LEN = 20;
  */
 export const STORE_HANDLE_PATTERN = /^[a-z0-9][a-z0-9-]{2,19}$/;
 
+/**
+ * Why {@link STORE_HANDLE_PATTERN} refuses a handle:
+ *   `too-short`: under {@link STORE_HANDLE_MIN_LEN} characters.
+ *   `too-long`: over {@link STORE_HANDLE_MAX_LEN} characters.
+ *   `bad-first-character`: does not start with `[a-z0-9]`.
+ *   `unsupported-characters`: something after it is outside `[a-z0-9-]`.
+ */
+export type StoreHandleProblem =
+  | "too-short"
+  | "too-long"
+  | "bad-first-character"
+  | "unsupported-characters";
+
+/**
+ * Says why a store handle would be refused, so that a form can explain it
+ * before anything is submitted. Pure; {@link encodeStoreHandle} accepts exactly
+ * the handles for which this returns `null`. Does not trim or lowercase. When
+ * several reasons apply, the first in the order of {@link StoreHandleProblem}
+ * is returned.
+ *
+ * @param handle - The handle as typed.
+ * @returns The reason, or `null` when the handle is valid.
+ *
+ * @example
+ * ```ts
+ * storeHandleProblem("acme-agents"); // null
+ * storeHandleProblem("-acme"); // "bad-first-character"
+ * ```
+ */
+export function storeHandleProblem(handle: string): StoreHandleProblem | null {
+  if (STORE_HANDLE_PATTERN.test(handle)) return null;
+  // Characters as people count them: an emoji is one, not two UTF-16 units.
+  const length = [...handle].length;
+  if (length < STORE_HANDLE_MIN_LEN) return "too-short";
+  if (length > STORE_HANDLE_MAX_LEN) return "too-long";
+  // The first character alone, filled up to the minimum length with valid ones,
+  // asks the shared pattern about that character only.
+  const first = handle[0] + "a".repeat(STORE_HANDLE_MIN_LEN - 1);
+  return STORE_HANDLE_PATTERN.test(first) ? "unsupported-characters" : "bad-first-character";
+}
+
 /** Shared UTF-8 decoder. `fatal: true` rejects malformed on-chain bytes. */
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 

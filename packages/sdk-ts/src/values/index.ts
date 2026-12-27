@@ -68,6 +68,8 @@ export {
   STORE_HANDLE_PATTERN,
   encodeStoreHandle,
   decodeStoreHandle,
+  storeHandleProblem,
+  type StoreHandleProblem,
 } from "./store.js";
 export {
   canonicalJobSpecJson,
