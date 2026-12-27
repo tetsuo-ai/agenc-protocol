@@ -174,7 +174,7 @@ Prebuilt, themable components are exported from the root (and tree-shakeable via
 | Component           | What it renders                                                                                                 | Wiring                                        |
 | ------------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | `GuaranteedBadge`   | Guaranteed Hire / completion-bond status badge (0.4.1)                                                          | presentational                                |
-| `ListingCard`       | one decoded listing (name, price, category, provider, moderation badge)                                         | presentational (`ListingRow`)                 |
+| `ListingCard`       | one decoded listing (name, price, category, provider, moderation badge; tags with `showTags`)                   | presentational (`ListingRow`)                 |
 | `ListingGrid`       | a responsive grid of cards + loading/empty/error/load-more                                                      | takes `useListings()` fields                  |
 | `HireButton`        | price-aware CTA that opens the checkout and runs the hire                                                       | **connected** (`useHire` + `useWalletSigner`) |
 | `HireCheckoutModal` | accessible money modal: price, moderation badge, escrow note, referrer disclosure, confirm/pending/funded/error | presentational (map `useHire()`)              |

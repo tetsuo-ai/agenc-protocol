@@ -200,6 +200,19 @@
 .agenc-listing-card__meta dd {
   margin: 0;
 }
+.agenc-listing-card__tags {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--agenc-space-2, 8px);
+  font-size: 0.85rem;
+}
+/* One tag can fill the whole 64-byte field; wrap it inside the card. */
+.agenc-listing-card__tag {
+  overflow-wrap: anywhere;
+}
 .agenc-listing-card__footer {
   display: flex;
   align-items: center;

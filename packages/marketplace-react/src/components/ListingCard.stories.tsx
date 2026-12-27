@@ -45,6 +45,15 @@ export const DisplayOnly: Story = () => (
   <ListingCard listing={row} moderation={makeIndexerListing()} />
 );
 
+export const WithTags: Story = () => (
+  <ListingCard
+    listing={row}
+    moderation={makeIndexerListing()}
+    onHire={() => {}}
+    showTags
+  />
+);
+
 export const Unstyled: Story = () => (
   <ListingCard
     listing={row}
