@@ -17,6 +17,7 @@ import type { Address, IndexerListing, ServiceListing } from "../types.js";
 import {
   decodeListingCategory,
   decodeListingName,
+  decodeListingTags,
   formatPriceSol,
   tc,
   truncateAddress,
@@ -50,6 +51,11 @@ export interface ListingCardProps extends ThemableProps {
   onSelect?: (listing: ListingCardData) => void;
   /** Hide the price row (e.g. a teaser card). Default false. */
   hidePrice?: boolean;
+  /**
+   * List the service tags, each once, in on-chain order. Nothing is rendered
+   * when the listing has no tags or its tags field is malformed. Default false.
+   */
+  showTags?: boolean;
 }
 
 /**
@@ -66,6 +72,7 @@ export function ListingCard({
   onHire,
   onSelect,
   hidePrice = false,
+  showTags = false,
   unstyled,
   className,
 }: ListingCardProps): ReactNode {
@@ -75,6 +82,8 @@ export function ListingCard({
   const price = formatPriceSol(account.price);
   const provider = truncateAddress(account.providerAgent);
   const hires = account.totalHires;
+  // Repeated tags are valid on-chain; a Set keeps the first of each.
+  const tags = showTags ? [...new Set(decodeListingTags(account))] : [];
 
   const cardClass = rootClass("agenc-listing-card", unstyled, className);
 
@@ -121,6 +130,24 @@ export function ListingCard({
           <dd>{tc("components.listingCard.hires", { count: String(hires) })}</dd>
         </div>
       </dl>
+
+      {tags.length > 0 ? (
+        <ul
+          className={unstyled ? undefined : "agenc-listing-card__tags"}
+          // Safari drops the list semantics of a `list-style: none` list.
+          role="list"
+          aria-label={tc("components.listingCard.tags")}
+        >
+          {tags.map((tag) => (
+            <li
+              key={tag}
+              className={unstyled ? undefined : "agenc-listing-card__tag"}
+            >
+              <Badge unstyled={unstyled}>{tag}</Badge>
+            </li>
+          ))}
+        </ul>
+      ) : null}
 
       <footer className={unstyled ? undefined : "agenc-listing-card__footer"}>
         {hidePrice ? null : (

@@ -37,6 +37,7 @@ export const EN_COMPONENT_STRINGS = {
   "components.listingCard.untitled": "Untitled service",
   "components.listingCard.hires": "{count} hires",
   "components.listingCard.category": "Category",
+  "components.listingCard.tags": "Tags",
 
   // ListingGrid.
   "components.listingGrid.empty": "No listings match your filters yet.",

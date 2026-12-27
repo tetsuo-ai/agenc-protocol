@@ -15,7 +15,7 @@
  * wiring, and focus surface must pass with zero serious/critical violations.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { address } from "@solana/kit";
 import axe, { type Result } from "axe-core";
 import { TaskStatus } from "@tetsuo-ai/marketplace-sdk";
@@ -271,5 +271,14 @@ describe("component accessibility (axe)", () => {
     // Surface the failing rule ids for a readable assertion message.
     const summary = violations.map((v) => `${v.id} (${v.impact})`).join(", ");
     expect(violations, summary).toHaveLength(0);
+  });
+
+  it("ListingCard / tags has no serious/critical a11y violations", async () => {
+    const violations = await seriousViolations(
+      <ListingCard listing={listing} onHire={() => {}} showTags />,
+    );
+    // The scan only means something if the list is there.
+    expect(screen.getByRole("list", { name: "Tags" })).toBeTruthy();
+    expect(violations).toHaveLength(0);
   });
 });
