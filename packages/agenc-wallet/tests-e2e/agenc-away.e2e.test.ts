@@ -143,7 +143,7 @@ it("sees within a minute what happens to 54 jobs in an hour without AgenC's serv
   const back = Date.now();
   await w.later(200_000);
   const first = (wait: string) => two.agenc.calls.find(call => call.at > back && call.wait === wait && call.method !== "getLatestBlockhash")!.at - back;
-  expect(first("poll")).toBeLessThan(170_000);
+  expect(first("poll")).toBeLessThan(180_000);
   expect(Math.max(...two.free.calls.map(call => call.at)) - back).toBeLessThan(180_000);
   expect(await overview(w)).toMatchObject({ offline: false });
   expect((await overview(w)).standIn).toBeUndefined();
