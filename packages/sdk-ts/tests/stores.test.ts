@@ -29,6 +29,7 @@ import {
   STORE_HANDLE_BYTES,
   encodeStoreHandle,
   decodeStoreHandle,
+  storeHandleProblem,
 } from "../src/values/index.js";
 
 // Structural tests (the facade-loop template): build each instruction and assert program
@@ -93,6 +94,59 @@ describe("store handle codec (values)", () => {
     const sneaky = encodeStoreHandle("acme");
     sneaky[10] = 0x61; // a non-NUL byte after the first NUL terminator
     expect(() => decodeStoreHandle(sneaky)).toThrow(TypeError);
+  });
+});
+
+describe("storeHandleProblem (values)", () => {
+  it("returns null at the 3 and 20 character edges and for inner or trailing hyphens", () => {
+    for (const good of ["abc", "a".repeat(20), "acme-agents", "7-a", "a--b", "ab-"]) {
+      expect(storeHandleProblem(good), good).toBeNull();
+    }
+  });
+
+  it("names each problem on its own", () => {
+    expect(storeHandleProblem("")).toBe("too-short");
+    expect(storeHandleProblem("ab")).toBe("too-short");
+    expect(storeHandleProblem("a".repeat(21))).toBe("too-long");
+    expect(storeHandleProblem("-acme")).toBe("bad-first-character");
+    expect(storeHandleProblem("Acme")).toBe("bad-first-character");
+    expect(storeHandleProblem("acMe")).toBe("unsupported-characters");
+    expect(storeHandleProblem("acme agents")).toBe("unsupported-characters");
+    expect(storeHandleProblem("acme_agents")).toBe("unsupported-characters");
+    expect(storeHandleProblem("acm\u00e9")).toBe("unsupported-characters");
+    expect(storeHandleProblem("acme\n")).toBe("unsupported-characters");
+  });
+
+  it("returns the first of several problems: length, first character, the rest", () => {
+    expect(storeHandleProblem("-A")).toBe("too-short");
+    expect(storeHandleProblem("-" + "A".repeat(20))).toBe("too-long");
+    expect(storeHandleProblem("-a_b")).toBe("bad-first-character");
+  });
+
+  it("counts an emoji as one character", () => {
+    expect(storeHandleProblem("a\u{1F600}")).toBe("too-short");
+    expect(storeHandleProblem("acme-" + "\u{1F600}".repeat(15))).toBe("unsupported-characters");
+    expect(storeHandleProblem("acme-" + "\u{1F600}".repeat(16))).toBe("too-long");
+    expect(storeHandleProblem("\u{1F600}cme")).toBe("bad-first-character");
+  });
+
+  it("returns null exactly for the handles that the encoder accepts", () => {
+    const pieces = ["", "a", "0", "-", "A", "_", " ", "\u00e9", "\u{1F600}"];
+    const encodes = (handle: string) => {
+      try {
+        return decodeStoreHandle(encodeStoreHandle(handle)) === handle;
+      } catch {
+        return false;
+      }
+    };
+    for (const first of pieces) {
+      for (const inner of pieces) {
+        for (const length of [0, 1, 2, 17, 18, 19]) {
+          const handle = first + inner + "b".repeat(length);
+          expect(storeHandleProblem(handle) === null, JSON.stringify(handle)).toBe(encodes(handle));
+        }
+      }
+    }
   });
 });
 
