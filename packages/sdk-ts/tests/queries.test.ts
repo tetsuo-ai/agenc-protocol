@@ -9,6 +9,7 @@ import {
 import {
   createRpcProgramAccountsTransport,
   fetchTaskGuarantee,
+  groupListingsByProvider,
   isTaskJobSpecPinned,
   isTaskStateDirectlyClaimable,
   listActiveListings,
@@ -43,6 +44,7 @@ import {
   TaskType,
   getCompletionBondEncoder,
   getHireRecordEncoder,
+  getServiceListingDecoder,
   getServiceListingEncoder,
   getTaskBidEncoder,
   getTaskClaimEncoder,
@@ -1132,5 +1134,62 @@ describe("client-side refinements", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe("groupListingsByProvider", () => {
+  const providerA = addrFromByte(0xa1);
+  const providerB = addrFromByte(0xb1);
+  const providerC = addrFromByte(0xc1);
+
+  function row(addressByte: number, providerAgent: Address) {
+    return {
+      address: addrFromByte(addressByte),
+      account: getServiceListingDecoder().decode(
+        encodeListing({ providerAgent }),
+      ),
+    };
+  }
+
+  it("groups interleaved providers in first-seen order, rows in input order", () => {
+    // Addresses descend, so sorting by address or by provider would show.
+    const b1 = row(0x09, providerB);
+    const a1 = row(0x08, providerA);
+    const b2 = row(0x07, providerB);
+    const c1 = row(0x06, providerC);
+    const a2 = row(0x05, providerA);
+    const b3 = row(0x04, providerB);
+
+    const groups = groupListingsByProvider([b1, a1, b2, c1, a2, b3]);
+
+    expect([...groups.keys()]).toEqual([providerB, providerA, providerC]);
+    expect(groups.get(providerB)).toEqual([b1, b2, b3]);
+    expect(groups.get(providerA)).toEqual([a1, a2]);
+    expect(groups.get(providerC)).toEqual([c1]);
+    // The rows themselves are passed through, not copied.
+    expect(groups.get(providerB)![0]).toBe(b1);
+  });
+
+  it("returns an empty map for empty input", () => {
+    const groups = groupListingsByProvider([]);
+    expect(groups).toBeInstanceOf(Map);
+    expect(groups.size).toBe(0);
+  });
+
+  it("leaves the input unchanged, also when a returned group is edited", () => {
+    const rows = [
+      row(0x03, providerB),
+      row(0x02, providerA),
+      row(0x01, providerB),
+    ];
+    const order = [...rows];
+    const contents = structuredClone(rows);
+    Object.freeze(rows);
+
+    groupListingsByProvider(rows).get(providerB)!.pop();
+
+    expect(rows).toHaveLength(3);
+    rows.forEach((entry, index) => expect(entry).toBe(order[index]));
+    expect(rows).toEqual(contents);
   });
 });
