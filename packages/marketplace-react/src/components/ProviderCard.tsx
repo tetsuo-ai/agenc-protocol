@@ -30,18 +30,27 @@
  *
  * @module components/ProviderCard
  */
-import type { ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import type { AgentTrackRecord } from "../hooks/useAgentTrackRecord.js";
 import type { Address } from "../types.js";
 import { formatRate, tc, truncateAddress } from "./format.js";
 import { VerifiedBadge } from "./badges.js";
-import { Badge, StateMessage, rootClass, type ThemableProps } from "./primitives.js";
+import {
+  Badge,
+  Button,
+  StateMessage,
+  rootClass,
+  type ThemableProps,
+} from "./primitives.js";
 import type { AgentVerificationResult } from "./useAgentVerification.js";
 import { UNVERIFIED } from "./useAgentVerification.js";
 
 /** Props for {@link ProviderCard}. */
 export interface ProviderCardProps extends ThemableProps {
-  /** The provider's agent PDA (for the heading). */
+  /**
+   * The provider's agent PDA (for the heading). Shown shortened, with a "Full ID"
+   * button that reveals the complete value.
+   */
   agent?: Address | string | null;
   /** The projected track record (from `useAgentTrackRecord().trackRecord`). */
   trackRecord: AgentTrackRecord | null;
@@ -124,6 +133,61 @@ function ClaimedDomainBadge({
 }
 
 /**
+ * The agent id, shortened for the header, plus a disclosure button that reveals
+ * the complete id as plain selectable text. An id short enough to show whole
+ * gets no button.
+ *
+ * The open state is the ID that was opened, not a boolean, so another provider's
+ * card is closed from its first render, while the button keeps keyboard focus.
+ */
+function ProviderAgentId({
+  id,
+  unstyled,
+}: {
+  id: string;
+  unstyled?: boolean;
+}): ReactNode {
+  const panelId = useId();
+  const [openedId, setOpenedId] = useState<string | null>(null);
+  // Forget an earlier provider, so coming back to it starts closed too.
+  if (openedId !== null && openedId !== id) setOpenedId(null);
+  const open = openedId === id;
+
+  const shortId = truncateAddress(id);
+  const shortened = (
+    <span className={unstyled ? undefined : "agenc-provider__pda"}>{shortId}</span>
+  );
+  if (shortId === id) return shortened;
+
+  return (
+    <>
+      <div className={unstyled ? undefined : "agenc-provider__id-row"}>
+        {shortened}
+        <Button
+          variant="ghost"
+          unstyled={unstyled}
+          className={unstyled ? undefined : "agenc-provider__id-toggle"}
+          aria-label={tc("components.provider.fullIdLabel", { id: shortId })}
+          aria-expanded={open}
+          aria-controls={open ? panelId : undefined}
+          onClick={() => setOpenedId(open ? null : id)}
+        >
+          {tc("components.provider.fullId")}
+        </Button>
+      </div>
+      {open ? (
+        <div
+          id={panelId}
+          className={unstyled ? undefined : "agenc-provider__full-id"}
+        >
+          {id}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/**
  * Render a provider reputation + trust card.
  */
 export function ProviderCard({
@@ -163,11 +227,7 @@ export function ProviderCard({
         <span className={unstyled ? undefined : "agenc-provider__label"}>
           {tc("components.provider.title")}
         </span>
-        {agent ? (
-          <span className={unstyled ? undefined : "agenc-provider__pda"}>
-            {truncateAddress(agent)}
-          </span>
-        ) : null}
+        {agent ? <ProviderAgentId id={String(agent)} unstyled={unstyled} /> : null}
       </div>
       <div className={unstyled ? undefined : "agenc-provider__badges"}>
         {domainBadge}

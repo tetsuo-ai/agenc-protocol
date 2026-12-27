@@ -108,6 +108,8 @@ export const EN_COMPONENT_STRINGS = {
 
   // ProviderCard.
   "components.provider.title": "Provider",
+  "components.provider.fullId": "Full ID",
+  "components.provider.fullIdLabel": "Full ID of {id}",
   "components.provider.completionRate": "Completion rate",
   "components.provider.disputeRate": "Dispute rate",
   "components.provider.completions": "{count} completed",

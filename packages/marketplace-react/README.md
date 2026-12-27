@@ -181,7 +181,7 @@ Prebuilt, themable components are exported from the root (and tree-shakeable via
 | `TaskTimeline`      | task lifecycle (Open→In progress→Pending review→Completed) + off-path terminals                                 | takes `useTaskStatus().status`                |
 | `ReviewPanel`       | buyer accept / turn down or reject / request-changes                                                            | takes `useSubmissionReview()`                 |
 | `DisputeBanner`     | open-dispute alert + initiate entry point                                                                       | takes `useDispute()`                          |
-| `ProviderCard`      | track record (provisional rates) + verified badge                                                               | takes `useAgentTrackRecord().trackRecord`     |
+| `ProviderCard`      | track record (provisional rates) + verified badge + shortened agent ID with a button for the full one           | takes `useAgentTrackRecord().trackRecord`     |
 | `PoweredByAgenC`    | optional attribution mark linking the trust page                                                                | standalone                                    |
 
 Accessibility is structural: `HireCheckoutModal` ships a focus trap, full
