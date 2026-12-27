@@ -14,6 +14,7 @@ import {
 import {
   LISTING_CATEGORIES,
   isListingCategory,
+  searchListingCategories,
   LISTING_KEBAB_PATTERN,
   LISTING_NAME_BYTES,
   LISTING_CATEGORY_BYTES,
@@ -84,6 +85,42 @@ describe("LISTING_CATEGORIES taxonomy", () => {
     expect(isListingCategory(42)).toBe(false);
     expect(isListingCategory(null)).toBe(false);
     expect(isListingCategory(undefined)).toBe(false);
+  });
+});
+
+describe("searchListingCategories", () => {
+  it("matches every word, in any order and letter case", () => {
+    expect(searchListingCategories("code gen")).toEqual(["code-generation"]);
+    expect(searchListingCategories("GEN Code")).toEqual(["code-generation"]);
+    expect(searchListingCategories("  \tcode   gen\n")).toEqual(["code-generation"]);
+    expect(searchListingCategories("code-gen")).toEqual(["code-generation"]);
+    expect(searchListingCategories("code video")).toEqual([]);
+  });
+
+  it("keeps catalog order when several match", () => {
+    expect(searchListingCategories("gen")).toEqual(["code-generation", "image-gen"]);
+    expect(searchListingCategories("data")).toEqual(["data-labeling", "data-analysis"]);
+    expect(searchListingCategories("search")).toEqual(["research", "search"]);
+  });
+
+  it("returns all on blank text and none on a miss", () => {
+    expect(searchListingCategories("")).toEqual([...LISTING_CATEGORIES]);
+    expect(searchListingCategories(" \t\n ")).toEqual([...LISTING_CATEGORIES]);
+    expect(searchListingCategories("plumbing")).toEqual([]);
+  });
+
+  it("returns a new array, so a caller cannot change the catalog", () => {
+    searchListingCategories("").length = 0;
+    expect(LISTING_CATEGORIES).toHaveLength(20);
+    expect(searchListingCategories("")).toHaveLength(20);
+  });
+
+  it("finds each canonical token by its own text and leaves the strict guard alone", () => {
+    for (const token of LISTING_CATEGORIES) {
+      expect(searchListingCategories(token.replaceAll("-", " ").toUpperCase())).toContain(token);
+    }
+    expect(isListingCategory("code gen")).toBe(false);
+    expect(isListingCategory("Code-Generation")).toBe(false);
   });
 });
 

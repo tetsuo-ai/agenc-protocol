@@ -77,6 +77,7 @@ export {
 export {
   LISTING_CATEGORIES,
   isListingCategory,
+  searchListingCategories,
   type ListingCategory,
 } from "./categories.js";
 export {

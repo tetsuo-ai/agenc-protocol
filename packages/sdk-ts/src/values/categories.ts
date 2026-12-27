@@ -45,6 +45,27 @@ export const LISTING_CATEGORIES = [
 export type ListingCategory = (typeof LISTING_CATEGORIES)[number];
 
 /**
+ * Suggests canonical categories for free-form search text. The text is split
+ * at whitespace, and a category matches when it contains every word, in any
+ * order and letter case, also inside a longer word (`"search"` finds
+ * `"research"` too). Blank text matches all categories.
+ *
+ * A match is a suggestion, not a check: {@link isListingCategory} stays exact.
+ *
+ * @param query - Search text as typed, e.g. `"code gen"`.
+ * @returns A new array of matches in catalog order; empty when none match.
+ *
+ * @example
+ * ```ts
+ * searchListingCategories("code gen"); // ["code-generation"]
+ * ```
+ */
+export function searchListingCategories(query: string): ListingCategory[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return LISTING_CATEGORIES.filter((category) => words.every((word) => category.includes(word)));
+}
+
+/**
  * Type guard: is `value` one of the 20 canonical LISTING_METADATA v1
  * categories?
  *
