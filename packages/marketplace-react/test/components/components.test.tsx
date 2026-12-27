@@ -13,6 +13,7 @@ import { address } from "@solana/kit";
 import { TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { ValidatedReferrerConfig } from "../../src/types.js";
 import {
+  COMPONENT_CATALOG,
   DisputeBanner,
   HireCheckoutModal,
   ListingCard,
@@ -308,6 +309,83 @@ describe("TaskTimeline", () => {
   it("shows the empty state for a null status", () => {
     render(<TaskTimeline status={null} />);
     expect(screen.getByRole("status")).toBeTruthy();
+  });
+  it.each([
+    [TaskStatus.Open, 1, "Step 1 of 4: Open"],
+    [TaskStatus.InProgress, 2, "Step 2 of 4: In progress"],
+    [TaskStatus.PendingValidation, 3, "Step 3 of 4: Pending review"],
+    [TaskStatus.Completed, 4, "Step 4 of 4: Completed"],
+  ])("summarizes happy-path status %i as step %i", (status, step, summary) => {
+    render(<TaskTimeline status={status} />);
+    expect(screen.getByRole("group", { name: "Task progress" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe(summary);
+    // The numbers agree with the stages on screen, not with a fixed count.
+    const stages = screen.getAllByRole("listitem");
+    expect(summary).toContain(`Step ${step} of ${stages.length}:`);
+    expect(stages[step - 1]?.getAttribute("aria-current")).toBe("step");
+  });
+  it.each([
+    [TaskStatus.Cancelled, "Cancelled"],
+    [TaskStatus.Disputed, "Disputed"],
+    [TaskStatus.RejectFrozen, "Turned down (on hold)"],
+  ])("replaces the step with the bare label for off-path status %i", (status, label) => {
+    const { rerender } = render(<TaskTimeline status={TaskStatus.InProgress} />);
+    const region = screen.getByRole("status");
+    expect(region.className).toBe("agenc-visually-hidden");
+    rerender(<TaskTimeline status={status} />);
+    // Same live region, new text, visible as before.
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region.textContent).toBe(label);
+    expect(region.className).toContain("agenc-timeline__terminal");
+    expect(region.className).not.toContain("agenc-visually-hidden");
+    expect(document.querySelector("[aria-current]")).toBeNull();
+  });
+  it("claims no step for a status it does not know", () => {
+    const { rerender } = render(<TaskTimeline status={TaskStatus.InProgress} />);
+    expect(screen.getByRole("status").textContent).toMatch(/^Step 2 of/);
+    rerender(<TaskTimeline status={99 as TaskStatus} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+  it("drops the step in the empty, loading and error states", () => {
+    const { container, rerender } = render(
+      <TaskTimeline status={TaskStatus.InProgress} />,
+    );
+    expect(container.textContent).toMatch(/step \d/i);
+    rerender(<TaskTimeline status={null} />);
+    expect(screen.getByRole("status").textContent).toBe("No task to track yet.");
+    rerender(<TaskTimeline status={null} isLoading />);
+    expect(container.textContent).not.toMatch(/step \d/i);
+    rerender(
+      <TaskTimeline status={TaskStatus.InProgress} error={new Error("rpc")} />,
+    );
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/step \d/i);
+  });
+  it("takes the summary wording and word order from the string catalog", () => {
+    const catalog = COMPONENT_CATALOG as Record<string, string>;
+    const id = "components.taskTimeline.step";
+    const original = catalog[id]!;
+    catalog[id] = "{label} ({current}/{total})";
+    try {
+      render(<TaskTimeline status={TaskStatus.InProgress} />);
+      expect(screen.getByRole("status").textContent).toBe("In progress (2/4)");
+    } finally {
+      catalog[id] = original;
+    }
+  });
+  it("hides the summary without a class when unstyled, and only the summary", () => {
+    const { rerender } = render(
+      <TaskTimeline status={TaskStatus.InProgress} unstyled />,
+    );
+    const region = screen.getByRole("status");
+    expect(region.textContent).toBe("Step 2 of 4: In progress");
+    expect(region.hasAttribute("class")).toBe(false);
+    expect(region.style.position).toBe("absolute");
+    expect(region.style.width).toBe("1px");
+    expect(region.style.overflow).toBe("hidden");
+    rerender(<TaskTimeline status={TaskStatus.Cancelled} unstyled />);
+    expect(screen.getByRole("status").textContent).toBe("Cancelled");
+    expect(screen.getByRole("status").style.position).toBe("");
   });
 });
 
