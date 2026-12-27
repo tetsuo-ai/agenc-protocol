@@ -312,3 +312,39 @@ export function renderAgentMetadata(meta: AgentMetadata): AgentMetadataView {
     tosUri: meta.tosUri,
   };
 }
+
+/** Validation messages for one field, in the order the validator reported them. */
+export interface AgentMetadataErrorGroup {
+  /** The field path, e.g. "contact.email" or "name" (the error's path). */
+  readonly field: string;
+  /** Every message reported for this field, in original order. */
+  readonly messages: readonly string[];
+}
+
+/**
+ * Groups {@link validateAgentMetadata} errors by field, keeping fields in the
+ * order they first appear and keeping every message for a field in its
+ * original order.
+ *
+ * Pure: the input array and its entries are not modified. An empty list (or
+ * the empty errors of a valid result) returns an empty array.
+ *
+ * @param errors - The errors list from {@link validateAgentMetadata}.
+ * @returns One group per distinct field, in first-seen order.
+ */
+export function groupAgentMetadataErrorsByField(
+  errors: readonly AgentMetadataError[],
+): AgentMetadataErrorGroup[] {
+  const groups: { field: string; messages: string[] }[] = [];
+  const byField = new Map<string, { field: string; messages: string[] }>();
+  for (const error of errors) {
+    let group = byField.get(error.path);
+    if (group === undefined) {
+      group = { field: error.path, messages: [] };
+      byField.set(error.path, group);
+      groups.push(group);
+    }
+    group.messages.push(error.message);
+  }
+  return groups;
+}

@@ -88,5 +88,7 @@ export {
   type AgentContact,
   type AgentMetadataError,
   type AgentMetadataResult,
+  groupAgentMetadataErrorsByField,
+  type AgentMetadataErrorGroup,
   type AgentMetadataView,
 } from "./agent-metadata.js";
