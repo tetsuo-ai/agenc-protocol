@@ -7,6 +7,7 @@ import {
   type Address,
 } from "@solana/kit";
 import {
+  countTasksByRewardMint,
   createRpcProgramAccountsTransport,
   fetchTaskGuarantee,
   isTaskJobSpecPinned,
@@ -1132,5 +1133,62 @@ describe("client-side refinements", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe("countTasksByRewardMint", () => {
+  const MINT_A = addrFromByte(0xe1);
+  const MINT_B = addrFromByte(0xe2);
+
+  // Rows go through the generated encoder and decoder, so `rewardMint` has the
+  // shape every list helper returns.
+  const rows = (...mints: Array<Address | null>) =>
+    mints.map((rewardMint, index) => ({
+      address: addrFromByte(index + 1),
+      account: getTaskDecoder().decode(
+        getTaskEncoder().encode(taskFixtureArgs({ rewardMint })),
+      ),
+    }));
+
+  it("counts native SOL apart from two mints, one of them repeated", () => {
+    const counts = countTasksByRewardMint(
+      rows(MINT_A, null, MINT_B, MINT_A, null, null),
+    );
+    expect(counts.nativeSol).toBe(3);
+    expect([...counts.byMint]).toEqual([
+      [MINT_A, 2],
+      [MINT_B, 1],
+    ]);
+  });
+
+  it("returns no mints when every task pays in native SOL", () => {
+    expect(countTasksByRewardMint(rows(null, null))).toEqual({
+      nativeSol: 2,
+      byMint: new Map(),
+    });
+  });
+
+  it("returns a zero SOL count when every task pays in a token", () => {
+    expect(countTasksByRewardMint(rows(MINT_B))).toEqual({
+      nativeSol: 0,
+      byMint: new Map([[MINT_B, 1]]),
+    });
+  });
+
+  it("returns zero and no mints for empty input", () => {
+    expect(countTasksByRewardMint([])).toEqual({
+      nativeSol: 0,
+      byMint: new Map(),
+    });
+  });
+
+  it("returns counts only and leaves the rows as they were", () => {
+    const input = rows(MINT_A, null);
+    const before = structuredClone(input);
+    expect(Object.keys(countTasksByRewardMint(input)).sort()).toEqual([
+      "byMint",
+      "nativeSol",
+    ]);
+    expect(input).toEqual(before);
   });
 });

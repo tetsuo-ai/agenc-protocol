@@ -11,7 +11,7 @@
 // ranges, fields at variable offsets) are refined CLIENT-SIDE after the fetch —
 // each helper documents exactly which of its filters are server-side vs
 // client-side.
-import { getAddressEncoder, type Address } from "@solana/kit";
+import { getAddressEncoder, isSome, type Address } from "@solana/kit";
 import {
   COMPLETION_BOND_DISCRIMINATOR,
   HIRE_RECORD_DISCRIMINATOR,
@@ -474,6 +474,49 @@ export async function listOpenTasks(
     tasks = tasks.filter(({ account }) => account.rewardAmount >= min);
   }
   return tasks;
+}
+
+/** How many tasks pay in each currency. See {@link countTasksByRewardMint}. */
+export type TaskRewardMintCounts = {
+  /** Tasks that pay in native SOL (`Task.rewardMint` is `None`). */
+  nativeSol: number;
+  /**
+   * Tasks per token mint, in the order the mints first appear. A mint that no
+   * row uses is absent. Wrapped SOL is a token mint, so it is counted here.
+   */
+  byMint: Map<Address, number>;
+};
+
+/**
+ * Count decoded task rows by the currency they pay in.
+ *
+ * Pure: reads only the rows it is given and fetches nothing. It returns
+ * counts, never amounts, because `rewardAmount` is in a different unit for
+ * each mint. Every row counts once, whatever its status, so filter first.
+ *
+ * @param tasks - Decoded tasks, e.g. the result of {@link listOpenTasks}.
+ * @returns The native SOL count and the count for each token mint.
+ *
+ * @example
+ * ```ts
+ * const { nativeSol, byMint } = countTasksByRewardMint(await listOpenTasks(rpc));
+ * for (const [mint, count] of byMint) console.log(mint, count);
+ * ```
+ */
+export function countTasksByRewardMint(
+  tasks: Iterable<DecodedProgramAccount<Pick<Task, "rewardMint">>>,
+): TaskRewardMintCounts {
+  let nativeSol = 0;
+  const byMint = new Map<Address, number>();
+  for (const { account } of tasks) {
+    if (isSome(account.rewardMint)) {
+      const mint = account.rewardMint.value;
+      byMint.set(mint, (byMint.get(mint) ?? 0) + 1);
+    } else {
+      nativeSol += 1;
+    }
+  }
+  return { nativeSol, byMint };
 }
 
 /** True iff a job-spec hash has at least one non-zero byte. */
