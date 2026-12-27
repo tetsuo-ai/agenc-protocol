@@ -688,6 +688,11 @@ it.each(["entry", "mint", "source", "none"])("checks the executable flag on USDC
       return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value } } as never;
     },
   });
+  if (flag === "none") {
+    await expect(tokenEntry(chain, buyer, 999_999n, true)).rejects.toThrow("The minimum service price is 1.00 USDC. Raise the price by 0.000001 USDC.");
+    await expect(tokenEntry(chain, buyer, 1_000_000n, true)).resolves.toMatchObject({ reward: 1_000_000n });
+    await expect(tokenEntry(chain, buyer, 999_999n)).rejects.toThrow("The USDC amount is below the marketplace minimum.");
+  }
   const admission = tokenEntry(chain, buyer, 1_000_001n);
   if (flag === "none") await expect(admission).resolves.toMatchObject({ balance: 1_000_001n });
   else await expect(admission).rejects.toMatchObject({ code: "NETWORK" });

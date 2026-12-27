@@ -622,17 +622,34 @@ export class EarnHost {
     return cents === undefined ? undefined : claimBudget(cents,this.executorFor(agentId)?.reserveRevisionBudget === true).remainingCents;
   }
 
-  minimumPublicBudget(agentId: string, bytes: number): number {
-    const policy = this.#publicJobs(this.connectedAgent(agentId) ?? "");
-    const fits = (n:number) => policy?.firstTurnFits(this.listingFirstRound(agentId,n)!,bytes) === true;
-    let low = 1, high = 999_999_999;
-    if (!fits(high)) throw new Error("This executor cannot price the first turn.");
+  /** A published price must cover the selected effort first, and a priced
+   * room's least effort on each reserved revision. Legacy metadata describes
+   * only the first call, so its reader omits the output agreement. */
+  minimumPublicBudget(agentId: string, bytes: number, work?: ListingNeeds): number {
+    const adapter = this.connectedAgent(agentId);
+    const policy = this.#publicJobs(adapter ?? "");
+    const reserve = this.executorFor(agentId)?.reserveRevisionBudget === true;
+    const calls = work?.requiredFiles?.length || work?.allowTextOnly === false ? 2 : 1;
+    const fits = (total: number) => {
+      const rounds = admissionRounds(total, reserve);
+      return policy?.firstTurnFits(rounds.firstRoundCents, bytes, calls, false) === true &&
+        (!work || !pricedAgent(adapter) || rounds.laterRoundCents.every(n => policy.firstTurnFits(n, bytes, calls, true)));
+    };
+    // At each multiple of five the initial round can shrink by a cent.
+    // Search the monotone block starts, then include the preceding cents
+    // only as far back as every amount still works.
+    // The two-argument metadata check must reproduce older published terms.
+    const step = reserve && work ? 5 : 1;
+    let low = 1, high = Math.floor(999_999_999 / step);
+    if (!fits(high * step)) throw new Error("This executor cannot price the first turn.");
     while (low < high) {
       const mid = Math.floor((low + high) / 2);
-      if (fits(mid)) high = mid;
+      if (fits(mid * step)) high = mid;
       else low = mid + 1;
     }
-    return low;
+    let minimum = low * step;
+    while (minimum > 1 && fits(minimum - 1)) minimum--;
+    return minimum;
   }
 
   supportsService(agentId: string, needs: ListingNeeds, ledger?: string): boolean {

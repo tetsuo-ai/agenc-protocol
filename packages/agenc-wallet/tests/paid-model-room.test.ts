@@ -154,8 +154,28 @@ it.each([["claude-code", 257], ["grok", 45], ["antigravity", 50], ["codex-api", 
   const { earn, ctx } = await seller(), fits = (modelCapCents: number) => earn.supportsService("seller", { modelCapCents, promptBytes: 0 });
   for (const more of [0, 1, 2, 3, 4, 5, 50, 5_000]) expect(fits(from + more), `${from + more}`).toBe(true);
   expect(fits(from - 1)).toBe(false);
+  expect(earn.minimumPublicBudget("seller", 0, {})).toBe(from);
   const { firstRoundCents, laterRoundCents } = admissionRounds(from, true);
   await expect(ctx.checkExecutionReady!({ ...facts, firstRoundCents, laterRoundCents })).resolves.toBeTypeOf("function");
+});
+
+it("prices both reserved changes and file delivery, using the selected effort first", async () => {
+  choose("grok");
+  const first = { baseTicks: 60_000_000_000, inputTicksPerByte: 0 };
+  change("grok", { ...host.agents.grok, first, least: first });
+  const { earn } = await seller();
+  for (const [work, minimum] of [
+    [{ allowTextOnly: true }, 3000], [{ requiredFiles: ["answer.txt"] }, 6000], [{ allowTextOnly: false }, 6000],
+  ] as const) {
+    expect(earn.minimumPublicBudget("seller", 0, work)).toBe(minimum);
+    expect(earn.supportsService("seller", { ...work, modelCapCents: minimum - 1 })).toBe(false);
+    expect(earn.supportsService("seller", { ...work, modelCapCents: minimum })).toBe(true);
+  }
+  change("grok", { ...host.agents.grok, first, least: { ...first, baseTicks: 20_000_000_000 } });
+  expect(earn.minimumPublicBudget("seller", 0, {})).toBe(1000);
+  const unreserved = await seller({ reserveRevisionBudget: false });
+  expect(unreserved.earn.minimumPublicBudget("seller", 0, {})).toBe(600);
+  expect(unreserved.earn.minimumPublicBudget("seller", 0, { allowTextOnly: false })).toBe(1200);
 });
 
 describe("without a model that can be read", () => {

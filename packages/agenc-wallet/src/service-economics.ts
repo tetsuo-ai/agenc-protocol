@@ -1,5 +1,13 @@
 // Market charges both basis-point shares on the gross reward, rounding each down.
 import { WalletError } from "./errors.js";
+import { exactAmount, USDC_MINT } from "./client/format.js";
+
+/** Express the gap in the seller's currency, down to one spendable unit. */
+export function minimumPriceMessage(price: bigint, minimum: bigint, token: boolean): string {
+  const amount = (n: bigint) => exactAmount({ lamports: String(n), usdCents: null,
+    ...(token && { mint: USDC_MINT, decimals: 6 }) });
+  return "The minimum service price is " + amount(minimum) + ". Raise the price by " + amount(minimum - price) + ".";
+}
 
 export interface ServiceEconomicsInput {
   mint?: string | undefined;
@@ -32,7 +40,9 @@ export function serviceEconomics(input: ServiceEconomicsInput) {
   const rate = input.mint ? 1n : BigInt(whole + fraction) * 10n ** BigInt(Math.max(-places, 0));
   const divisor = input.mint ? 10_000n : 10_000_000n * 10n ** BigInt(Math.max(places, 0));
   const minimum = input.minimumModelCents ?? 1;
-  if (!Number.isSafeInteger(minimum) || minimum < 1 || minimum > cap) throw new WalletError('NOT_AVAILABLE','The model allowance cannot fund the first turn.');
+  if (!Number.isSafeInteger(minimum) || minimum < 1) throw new WalletError("BAD_REQUEST", "Invalid model minimum.");
+  if (minimum > cap) throw new WalletError("NOT_AVAILABLE",
+    "The model spending limit must be at least $" + (minimum / 100).toFixed(2) + " per job. Changing the price alone cannot cover this.");
   const target = ((BigInt(margin) + BigInt(minimum)) * divisor + rate - 1n) / rate;
   const fees = BigInt(marketFeeBps + operatorFeeBps + referrer);
   const net = (price: bigint) => price - price * BigInt(marketFeeBps) / 10000n - price * BigInt(operatorFeeBps) / 10000n - price * BigInt(referrer) / 10000n;
@@ -42,7 +52,14 @@ export function serviceEconomics(input: ServiceEconomicsInput) {
   let minimumPriceLamports = target > 3n ? (target - 3n) * 10000n / (10000n - fees) : 1n;
   while (net(minimumPriceLamports) < target) minimumPriceLamports++;
   const sellerNetLamports = net(priceLamports);
-  if (minimum > 1 && sellerNetLamports < target) throw new WalletError('NOT_AVAILABLE','The current service price cannot fund its first turn.');
+  // Coincident fee steps can make a higher price pay less than the first
+  // acceptable one. In that case quote the next usable amount above this offer.
+  if (sellerNetLamports < target && priceLamports >= minimumPriceLamports) {
+    minimumPriceLamports = priceLamports + 1n;
+    while (net(minimumPriceLamports) < target) minimumPriceLamports++;
+  }
+  if (minimum > 1 && sellerNetLamports < target) throw new WalletError("NOT_AVAILABLE",
+    minimumPriceMessage(priceLamports, minimumPriceLamports, !!input.mint) + " This covers the required model calls, fees and margin.");
   if (sellerNetLamports < target)
     throw Object.assign(new WalletError("BAD_REQUEST", input.mint ? "Raise the USDC price to cover fees and the model budget." : `This price leaves less than one cent for the job after fees and margin. The minimum is ${minimumPriceLamports} lamports at the current rate.`), { name: "ExecutorBudgetError" });
   const available = sellerNetLamports * rate / divisor - BigInt(margin);

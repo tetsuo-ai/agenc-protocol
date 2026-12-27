@@ -1,3 +1,4 @@
+import { minimumPriceMessage } from "./service-economics.js";
 import { createHash } from "node:crypto";
 import {
   AccountRole,
@@ -224,10 +225,11 @@ export function requireUsdc(balance: bigint, due: bigint, purpose: "reward" | "d
     `The ${purpose} needs ${usdcText(due)} in ${payer ?? "the paying balance"}. Fees and rent use SOL.`);
 }
 
-function rewardTerms(entry: RawAccount | null, mint: RawAccount | null, bump: number, price: bigint) {
+function rewardTerms(entry: RawAccount | null, mint: RawAccount | null, bump: number, price: bigint, listing = false) {
   const terms = mintTerms(entry, mint, bump);
   if (!terms) throw unsupported();
-  if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC amount is below the marketplace minimum.");
+  if (price < terms.reward) throw new WalletError("BAD_REQUEST", listing
+    ? minimumPriceMessage(price, terms.reward, true) : "The USDC amount is below the marketplace minimum.");
   return terms;
 }
 
@@ -235,7 +237,7 @@ function rewardTerms(entry: RawAccount | null, mint: RawAccount | null, bump: nu
 export async function tokenEntry(chain: Chain, owner: Address, price: bigint, listing = false) {
   const [[entry, bump], account] = await Promise.all([allowlist(), ata(owner)]);
   const rows = checkedBatch(await chain.readRawAccounts([entry, USDC, account]), 3);
-  const terms = rewardTerms(rows[0]!, rows[1]!, bump, price);
+  const terms = rewardTerms(rows[0]!, rows[1]!, bump, price, listing);
   const source = rows[2]!;
   if (listing && (!source || !source.data.length)) {
     const rent = await ataRent(chain, account, source);

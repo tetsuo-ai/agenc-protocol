@@ -282,7 +282,7 @@ import {
   agentOffers,
   wantedDeliverySecs,
 } from "./store.js";
-import { admitQuotedService, serviceEconomics } from "./service-economics.js";
+import { admitQuotedService, minimumPriceMessage, serviceEconomics } from "./service-economics.js";
 import { purchaseAdmission, purchaseCriteria, refuseReservedPurchase, type PurchaseAdmission, type PurchaseAttachments } from "./purchase-admission.js";
 import { readAvailability, currentListingIdentity, publishListingMessage, readListingExchange, verifyAgreedTerms } from "./listing-inquiry.js";
 import { HEARTBEAT_TTL, publicListingBrief, type ListingAgreement, type ListingIdentity, type ListingMessage } from "./client/listing-exchange.js";
@@ -12276,7 +12276,7 @@ export class AgencWallet {
   readonly #ownerOf = (account: Address) => this.#ownersIn(this.#chain)(account);
 
   /** Live funding plan. No signer, upload or transaction is used. `bringsUsdc`: the question shows the USDC that its yes moves. */
-  async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string, bringsUsdc = false): Promise<EarnFundingQuote> {
+  async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string, bringsUsdc = false, admission?: EarnFundingQuote["serviceAdmission"]): Promise<EarnFundingQuote> {
     const rate = await this.#freshRate().catch(() => null);
     const registration = await this.#earn.registration(agent.id);
     if (registration !== null && isRetiredAgent(registration.account)) {
@@ -12291,7 +12291,7 @@ export class AgencWallet {
         if (offer.mint !== USDC) throw new WalletError("NOT_ALLOWED","Unsupported currency.");
         const price = BigInt(offer.priceLamports);
         const terms = provider ??= await tokenEntry(this.#chain,agent.address as Address,price,true);
-        if (price < terms.reward) throw new WalletError("BAD_REQUEST", "The USDC price is below the marketplace minimum.");
+        if (price < terms.reward) throw new WalletError("BAD_REQUEST", minimumPriceMessage(price, terms.reward, true));
         usdcAvailable = terms.balance;
         const amount = price/10n > terms.deposit ? price/10n : terms.deposit;
         // By hand one job is in hand at a time, whatever the services: its deposit is back before the next one goes out.
@@ -12434,7 +12434,13 @@ export class AgencWallet {
     const feeReserve = required - networkReserve - registrationRent - lockedStake - refundableClaimRent - claimDeposits -
       firstClaimRecordRent - listingRent - usdcAccountRent - moderationRent - setupFees;
     const exact = (n: bigint) => sellerMoney(n, rate);
+    // Reuse the checked allowlist read. A by-hand bot has no Desktop
+    // model cost, but the same minimum reward applies to its services.
+    const usdcMinimum = provider && wanted.some(row => row.id === quotedOfferId && row.mint === USDC)
+      ? provider.reward : 0n;
     return {
+      ...(admission && { serviceAdmission: usdcMinimum > BigInt(admission.minimumPriceLamports)
+        ? { ...admission, minimumPriceLamports: String(usdcMinimum) } : admission }),
       sellerFunding: {
         ...(usdcDeposits && {usdcDeposits:money(usdcDeposits,null,USDC), usdcAvailable:money(usdcAvailable,null,USDC),usdcAccountRent:exact(usdcAccountRent)}),
         ...(usdcFromMain > 0n && {usdcFromMain:money(usdcFromMain,null,USDC)}),
@@ -12544,8 +12550,7 @@ export class AgencWallet {
     const admission = price !== null && quotedTerms ? await this.#serviceAdmission(agentId, price, quotedTerms, quotedSpec,mint) : undefined;
     const chainExpires = await this.#chain.clusterTime() + 300;
     await this.#earn.knowRegistration(agentId, agent.address as Address, () => this.#registeredBefore(agentId));
-    const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id, bringsUsdc);
-    if (admission) quote.serviceAdmission = admission;
+    const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id, bringsUsdc, admission);
     quote.confirmAction = true;
     const total = BigInt(quote.totalFromMain.lamports);
     if (total > 0n) {
@@ -12612,7 +12617,8 @@ export class AgencWallet {
       const meta = (spec.custom as {listingMetadata:{fulfilment?:Record<string,unknown>}}).listingMetadata;
       const terms = meta.fulfilment ??= {};
       terms.minimumModelCents = 999_999_999;
-      terms.minimumModelCents = this.#earn.minimumPublicBudget(agent.id,publicListingWork(spec).promptBytes);
+      const work = publicListingWork(spec);
+      terms.minimumModelCents = this.#earn.minimumPublicBudget(agent.id, work.promptBytes, work);
     }
     return spec;
   }
@@ -12622,9 +12628,11 @@ export class AgencWallet {
     if (!this.#earn.supportsService(agentId, { servicePin: !!terms.servicePin }))
       throw new WalletError("NOT_AVAILABLE", "The selected room cannot deliver this service.");
     if (terms.servicePin) readServiceRehearsal(this.#earn.stateDir(agentId), terms.servicePin);
-    const result = serviceEconomics({ priceLamports, ...terms,mint, marketFeeBps: await this.#marketFeeBps(),
-      usdPerSol: await this.#freshRate().catch(() => null) });
-    if (!this.#earn.supportsService(agentId,{servicePin:!!terms.servicePin,extraRoomFeatures:!!terms.childPolicy,modelCapCents:result.modelBudgetCents,...(spec && this.#earn.connectedAgent(agentId) && publicListingWork(spec))}))
+    const work = spec && this.#earn.connectedAgent(agentId) ? publicListingWork(spec) : undefined;
+    const result = serviceEconomics({ priceLamports, ...terms, mint,
+      ...(work && { minimumModelCents: this.#earn.minimumPublicBudget(agentId, work.promptBytes, work) }),
+      marketFeeBps: await this.#marketFeeBps(), usdPerSol: await this.#freshRate().catch(() => null) });
+    if (!this.#earn.supportsService(agentId,{servicePin:!!terms.servicePin,extraRoomFeatures:!!terms.childPolicy,modelCapCents:result.modelBudgetCents,...work}))
       throw new WalletError("NOT_AVAILABLE","The selected room cannot start this service within its allowance.");
     return { minimumPriceLamports: String(result.minimumPriceLamports), modelBudgetCents: result.modelBudgetCents,
       capabilities: terms.servicePin?.capabilities ?? "1" };
