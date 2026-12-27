@@ -239,6 +239,13 @@
   justify-content: center;
   margin-top: var(--agenc-space-4, 16px);
 }
+.agenc-listing-grid__status {
+  display: flex;
+  justify-content: center;
+  margin-top: var(--agenc-space-3, 12px);
+  color: var(--agenc-text-muted, #b8a8d8);
+  font-size: var(--agenc-text-sm, 0.875rem);
+}
 
 /* --- Modal ------------------------------------------------------------------*/
 .agenc-modal {

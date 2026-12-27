@@ -146,6 +146,65 @@ describe("ListingGrid", () => {
     fireEvent.click(screen.getByRole("button", { name: /load more/i }));
     expect(onLoadMore).toHaveBeenCalled();
   });
+  it("retains cards, marks the list busy, announces loading politely, and ignores load-more clicks until pagination finishes", () => {
+    const onLoadMore = vi.fn();
+    const initialRows = makeListingRows(2);
+    const { rerender } = render(
+      <ListingGrid
+        listings={initialRows}
+        isLoading
+        hasMore
+        onLoadMore={onLoadMore}
+      />,
+    );
+
+    // Existing cards remain visible and the list is marked busy.
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+    const list = screen.getByRole("list");
+    expect(list.getAttribute("aria-busy")).toBe("true");
+
+    // Loading is announced politely.
+    const status = screen.getByRole("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.textContent).toMatch(/loading/i);
+
+    // Load more is disabled and ignores clicks while busy.
+    const button = screen.getByRole("button", {
+      name: /load more/i,
+    }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(button);
+    expect(onLoadMore).not.toHaveBeenCalled();
+
+    // Once the next page finishes, cards update, busy/status clear, and clicks work again.
+    rerender(
+      <ListingGrid
+        listings={makeListingRows(4)}
+        isLoading={false}
+        hasMore
+        onLoadMore={onLoadMore}
+      />,
+    );
+    expect(screen.getAllByRole("listitem")).toHaveLength(4);
+    expect(screen.getByRole("list").getAttribute("aria-busy")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    const enabledButton = screen.getByRole("button", {
+      name: /load more/i,
+    }) as HTMLButtonElement;
+    expect(enabledButton.disabled).toBe(false);
+    expect(enabledButton.getAttribute("aria-busy")).toBeNull();
+    fireEvent.click(enabledButton);
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+  it("marks the list busy and announces loading politely even without Load more", () => {
+    render(<ListingGrid listings={makeListingRows(2)} isLoading />);
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.getByRole("list").getAttribute("aria-busy")).toBe("true");
+    const status = screen.getByRole("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.textContent).toMatch(/loading/i);
+  });
 });
 
 // ---------------------------------------------------------------------------
