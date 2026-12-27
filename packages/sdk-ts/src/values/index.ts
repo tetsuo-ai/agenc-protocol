@@ -22,6 +22,8 @@ export {
   workerShareLamports,
   claimDepositLamports,
   claimDepositForTask,
+  totalClaimDepositsForTasks,
+  type ClaimDepositListItem,
   disputeBondLamports,
   disputeBondForTask,
   submissionFreezeKind,
