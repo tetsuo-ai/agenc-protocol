@@ -69,6 +69,15 @@ describe("format helpers", () => {
     expect(truncateAddress(null)).toBe("");
   });
 
+  it("truncateAddress keeps only one side when the other length is zero", () => {
+    const long = "So11111111111111111111111111111111111111112";
+    expect(truncateAddress(long, 4, 0)).toBe("So11…");
+    expect(truncateAddress(long, 0, 4)).toBe("…1112");
+    // Short values still come back whole.
+    expect(truncateAddress("short", 4, 0)).toBe("short");
+    expect(truncateAddress("short", 0, 4)).toBe("short");
+  });
+
   it("decodeListingName round-trips the encoded fixture name", () => {
     expect(decodeListingName(makeListing())).toBe("Translation service");
   });
