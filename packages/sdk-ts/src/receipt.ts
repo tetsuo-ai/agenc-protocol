@@ -22,3 +22,26 @@ export function settlementReceiptUrl(
   while (baseEnd > 0 && baseUrl.charCodeAt(baseEnd - 1) === 47) baseEnd -= 1;
   return `${baseUrl.slice(0, baseEnd)}/${signature}`;
 }
+
+/**
+ * Receipt links for a settlement history: one URL per distinct signature, in
+ * order of first appearance. Signatures are trimmed before they are compared.
+ * An invalid signature throws instead of being skipped, and the message ends
+ * with its index in `txSignatures`.
+ */
+export function settlementReceiptUrls(
+  txSignatures: readonly string[],
+  baseUrl?: string,
+): string[] {
+  const urls = new Set<string>();
+  // entries() also visits gaps, so a missing signature throws as well.
+  for (const [index, txSignature] of txSignatures.entries()) {
+    try {
+      urls.add(settlementReceiptUrl(txSignature, baseUrl));
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      throw new Error(`${reason} (index ${index})`, { cause });
+    }
+  }
+  return [...urls];
+}
