@@ -51,7 +51,7 @@ export {
 // Every successful settlement has a shareable, independently verifiable
 // receipt page — settle flows should surface this URL as the final line of
 // the settlement handoff.
-export { settlementReceiptUrl } from "./receipt.js";
+export { settlementReceiptUrl, settlementReceiptUrls } from "./receipt.js";
 
 // The complete buyer-side hire orchestration (hire → host/moderate job spec →
 // activate) — the open-SDK home of the flow the react hook and the kit wrap.

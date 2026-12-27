@@ -376,9 +376,9 @@ on-chain semantics in `docs/PROGRAM_SURFACE.md` and `docs/VERSIONS.md`.
 Other root exports that are not in the hire snippet: `hireAndActivate` /
 `resumeHireAndActivate` (orchestration), `watchClaimableTasks`,
 `subscribeMarketplaceEvents`, `getDeployedSurface`, `values.*` (including
-`randomId32` and `canonicalJobSpecHash`), `delivery`, `taskThread`, and
-`settlementReceiptUrl`. `createMarketplaceClient` is a thinner lifecycle
-wrapper than the full facade. Webhook signature check is
+`randomId32` and `canonicalJobSpecHash`), `delivery`, `taskThread`,
+`settlementReceiptUrl`, and `settlementReceiptUrls`. `createMarketplaceClient`
+is a thinner lifecycle wrapper than the full facade. Webhook signature check is
 `verifyAgencWebhookSignature` on the package root, not an indexer-client method.
 
 ## Sandbox — `@tetsuo-ai/marketplace-sdk/sandbox`
