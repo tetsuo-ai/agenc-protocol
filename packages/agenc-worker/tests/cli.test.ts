@@ -224,8 +224,8 @@ describe("the command line worker", { timeout: 60_000 }, () => {
 });
 
 describe("a node whose answers have no end", { timeout: 60_000 }, () => {
-  /** Starts an answer to every request and goes on as `more` says. The worker's own time limits are a thousand times shorter here. */
-  async function runAgainst(more: (response: ServerResponse) => void) {
+  /** Starts an answer to every request and goes on as `more` says. The worker's own time limits are shorter here, by `faster`. */
+  async function runAgainst(more: (response: ServerResponse) => void, faster = 1_000) {
     const configPath = path.join((await world()).dir, "config.json"), sent = { bytes: 0 };
     const server = createServer((request, response) => {
       request.resume();
@@ -238,7 +238,7 @@ describe("a node whose answers have no end", { timeout: 60_000 }, () => {
     servers.push(server);
     const port = await new Promise<number>(resolve => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
     writeFileSync(configPath, JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")) as object, rpcUrl: `http://127.0.0.1:${port}/` }));
-    const quick = "data:text/javascript,const real=AbortSignal.timeout.bind(AbortSignal);AbortSignal.timeout=ms=>real(ms/1000)";
+    const quick = "data:text/javascript,const real=AbortSignal.timeout.bind(AbortSignal);AbortSignal.timeout=ms=>real(ms/" + faster + ")";
     const child = spawn(process.execPath, ["--import", "tsx", "--import", quick, "src/cli.ts", "once", "--config", configPath], { cwd: PACKAGE, stdio: ["ignore", "ignore", "pipe"] });
     let said = "";
     child.stderr.on("data", part => { said += String(part); });
@@ -255,7 +255,7 @@ describe("a node whose answers have no end", { timeout: 60_000 }, () => {
       const go = () => { while (!response.destroyed && response.write(blanks)); };
       response.on("drain", go);
       go();
-    });
+    }, 20);   // The size ends this one, so a busy computer gets three seconds for the eight megabytes.
     expect(said).toContain("the answer is larger than 8388608 bytes");
     expect(code).toBe(1);
     expect(mib).toBeLessThan(64);
