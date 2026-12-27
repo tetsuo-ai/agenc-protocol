@@ -1,7 +1,7 @@
 import path from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
 import { readListing } from "../src/market.js";
 import { earnOptions } from "../src/earn-bootstrap.js";
@@ -363,6 +363,53 @@ it("releases ownership at the default deadline and fences a late shutdown read",
   await delay(100);
   expect(state().agents[agent.id]!.name).toBe("Fresh owner");
 }, 40_000);
+
+it.each(["in time", "late"])("quotes all of a seller's SOL when the offer reopens %s", async when => {
+  const resume = gate();
+  let reopening = false;
+  world = await startWorld({ earn: EARN, transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    if (reopening && transportSignal()) await resume.wait();
+    return base.sendAndConfirm(tx, guard);
+  } }) });
+  const { agent } = await liveOffer();
+  await world.wallet.close();
+  const before = await world.balance(agent.address);
+  reopening = true;
+  world.wallet = await world.reopen();
+  const { wallet } = world;
+  await resume.entered;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let main, take;
+  try {
+    let quoted = false;
+    const taking = wallet.quoteTransfer({ kind: "reclaim", asset: "SOL", agentId: agent.id, amount: "all" })
+      .then(quote => { quoted = true; return quote; });
+    // The main balance does not pay for the listing. It can be quoted independently.
+    main = await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", to: "11111111111111111111111111111112", amount: "all" });
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(quoted).toBe(false);
+    if (when === "in time") resume.release();
+    else await vi.advanceTimersByTimeAsync(1);
+    take = await taking;
+  } finally {
+    vi.useRealTimers();
+    resume.release();
+  }
+  await eventually(async () => saved(agent.id).offers![0]!.status === "live");
+  const balance = await world.balance(agent.address);
+  expect(balance).toBe(before - world.sandbox.chain.transferFeeLamports);
+  expect(BigInt(take.maximumDebit.lamports) + BigInt(take.retained.lamports)).toBe(when === "late" ? before : balance);
+  expect((await wallet.confirmTransfer(main.id)).state).toBe("confirmed");
+  if (when === "late") {
+    await expect(wallet.confirmTransfer(take.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    expect(await wallet.operationOutcome(take.id)).toBeNull();
+    expect(await world.balance(agent.address)).toBe(balance);
+    return;
+  }
+  expect((await wallet.confirmTransfer(take.id)).state).toBe("confirmed");
+  expect(await world.balance(agent.address)).toBe(BigInt(take.retained.lamports));
+  expect(await world.balance(wallet.mainAddress)).toBe(BigInt(take.credit.lamports));
+});
 
 it("recovers one activity entry and allowance charge for a landed funding transfer", async () => {
   const sent = gate();

@@ -3110,6 +3110,13 @@ export class AgencWallet {
     // balance only after that change, as the signing look will see it.
     const payer = intent.kind === "fund" || intent.agentId === undefined
       ? this.mainAddress : this.#agentRecord(intent.agentId).address;
+    // Restoring an offer spends the seller's SOL. Give startup and listing work
+    // one shared deadline before pricing "all". Confirmation catches a later fee.
+    if (intent.amount === "all" && intent.kind !== "fund" && intent.agentId) {
+      const start = this.#locks.get(`earn-start:${intent.agentId}`);
+      const offer = this.#locks.get(`offer:${intent.agentId}`);
+      if (start || offer) await reviewRead(Promise.all([start, offer]), 3_000);
+    }
     await this.#checkMoneyPending(payer);
     if (intent.asset === "USDC" && intent.kind === "reclaim") await this.#checkMoneyPending(this.mainAddress);
     const chainExpires = await this.#chain.clusterTime() + 120;
