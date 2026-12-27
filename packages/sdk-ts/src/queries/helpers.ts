@@ -653,6 +653,42 @@ export async function listingsByProvider(
 }
 
 /**
+ * Group already-loaded service listings by provider. Pure: no RPC calls, and
+ * the input is not changed.
+ *
+ * Groups appear in the order in which each provider is first seen, and rows
+ * keep their input order inside each group. A `Map` is returned because its
+ * iteration order is the insertion order.
+ *
+ * @param listings - Decoded listing rows, e.g. from {@link listActiveListings}.
+ * @returns A new `Map` from `ServiceListing.providerAgent` (the provider's
+ * **AgentRegistration PDA**, not the wallet authority) to that provider's rows.
+ *
+ * @example
+ * ```ts
+ * const groups = groupListingsByProvider(await listActiveListings(rpc));
+ * for (const [providerAgent, rows] of groups) {
+ *   console.log(providerAgent, rows.length);
+ * }
+ * ```
+ */
+export function groupListingsByProvider<
+  TRow extends DecodedProgramAccount<Pick<ServiceListing, "providerAgent">>,
+>(listings: readonly TRow[]): Map<string, TRow[]> {
+  const groups = new Map<string, TRow[]>();
+  for (const listing of listings) {
+    const providerAgent: string = listing.account.providerAgent;
+    const group = groups.get(providerAgent);
+    if (group) {
+      group.push(listing);
+    } else {
+      groups.set(providerAgent, [listing]);
+    }
+  }
+  return groups;
+}
+
+/**
  * List all bids placed on a task (any bid state).
  *
  * @param source - A kit `Rpc<GetProgramAccountsApi>` or a

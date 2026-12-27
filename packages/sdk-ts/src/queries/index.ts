@@ -57,6 +57,7 @@ export {
   bidsByTask,
   fetchTaskGuarantee,
   directClaimState,
+  groupListingsByProvider,
   isTaskJobSpecPinned,
   isTaskStateDirectlyClaimable,
   listActiveListings,
