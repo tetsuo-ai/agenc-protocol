@@ -418,7 +418,7 @@ function publishedOutputs(spec: Record<string, unknown>): OutputAgreement | unde
 function publicListingWork(spec:Record<string,unknown>) {
   const metadata = Buffer.from(JSON.stringify(spec));
   const outputs = publishedOutputs(spec) ?? DEFAULT_OUTPUT_AGREEMENT;
-  const listing = (spec.custom as {listingMetadata?:{displayName?:string}})?.listingMetadata;
+  const listing = (spec.custom as {listingMetadata?:{displayName?:string; fulfilment?:{minimumModelCents?:number}}})?.listingMetadata;
   const terms = {deadline:1_900_000_000, reviewWindowSecs:604800, eligibility:null, listingDurationSecs:31_536_000};
   const hire = buildJobSpec({title:listing?.displayName ?? "",request:"x",acceptance:[outputAgreementCriterion(outputs)],
     listing:"1".repeat(44) as Address,terms});
@@ -427,7 +427,7 @@ function publicListingWork(spec:Record<string,unknown>) {
     execution:{sandbox:"default"},custom:null,context:{}};
   const commitment = decodeTaskDescription(new Uint8Array(64).fill(1));
   const size = (job:object) => Buffer.byteLength(JSON.stringify(buildPrompt(commitment,Buffer.from(JSON.stringify(job)),null,metadata)));
-  return {promptBytes:Math.max(size(hire),size(published)),...outputs};
+  return {promptBytes:Math.max(size(hire),size(published)), minimumModelCents: listing?.fulfilment?.minimumModelCents, ...outputs};
 }
 
 /** Why the wallet refuses a purchase's agreed outputs, in words for the person or the agent. */
@@ -12516,7 +12516,7 @@ export class AgencWallet {
       if (!mint) this.#checkOfferPrice(price);
       const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, previous, mint);
       quotedTerms = terms;
-      const spec = this.#sellerSpec(agent,{ name, summary, ...terms });
+      const spec = this.#sellerSpec(agent, { name, summary, ...terms }, previous, price);
       quotedSpec = spec;
       action = this.#quotedOfferKey(offerId, name, summary, price, terms, input.enableEarns, input.setupId, "mint" in input.price ? input.price.mint : undefined);
       const completed = input.setupId && Object.hasOwn(agent.serviceSetups ?? {}, input.setupId) ? agent.serviceSetups![input.setupId] : undefined;
@@ -12611,9 +12611,17 @@ export class AgencWallet {
     return registration ? this.#enabledServiceMask(this.#agentRecord(agentId)) & registration.account.capabilities : 0n;
   }
 
-  #sellerSpec(agent: AgentRecord, input: Parameters<typeof sellerListingSpec>[0]) {
+  #sellerSpec(agent: AgentRecord, input: Parameters<typeof sellerListingSpec>[0], previous?: OfferRecord | null, price?: bigint) {
     const spec = sellerListingSpec(input,agent.address,this.#earn.supportsPrivateInputs(agent.id));
     if (this.#earn.connectedAgent(agent.id)) {
+      // Resuming an unchanged listing keeps its published budget and description hash.
+      const { name, summary, ...plan } = input;
+      if (previous?.listed && previous.priceLamports === String(price) && previous.name === name &&
+          previous.summary === summary && JSON.stringify(storedTerms(previous)) === JSON.stringify(plan)) {
+        const saved = publicListingWork(previous.spec);
+        if (saved.minimumModelCents && saved.minimumModelCents >= this.#earn.minimumPublicBudget(agent.id, saved.promptBytes))
+          return previous.spec;
+      }
       const meta = (spec.custom as {listingMetadata:{fulfilment?:Record<string,unknown>}}).listingMetadata;
       const terms = meta.fulfilment ??= {};
       terms.minimumModelCents = 999_999_999;
@@ -12630,7 +12638,8 @@ export class AgencWallet {
     if (terms.servicePin) readServiceRehearsal(this.#earn.stateDir(agentId), terms.servicePin);
     const work = spec && this.#earn.connectedAgent(agentId) ? publicListingWork(spec) : undefined;
     const result = serviceEconomics({ priceLamports, ...terms, mint,
-      ...(work && { minimumModelCents: this.#earn.minimumPublicBudget(agentId, work.promptBytes, work) }),
+      // Price the commitment in the spec. The room still checks every round at this exact budget below.
+      ...(work?.minimumModelCents !== undefined && { minimumModelCents: work.minimumModelCents }),
       marketFeeBps: await this.#marketFeeBps(), usdPerSol: await this.#freshRate().catch(() => null) });
     if (!this.#earn.supportsService(agentId,{servicePin:!!terms.servicePin,extraRoomFeatures:!!terms.childPolicy,modelCapCents:result.modelBudgetCents,...work}))
       throw new WalletError("NOT_AVAILABLE","The selected room cannot start this service within its allowance.");
@@ -13655,7 +13664,7 @@ export class AgencWallet {
     if (!mint) this.#checkOfferPrice(priceLamports);
     else if (!fundingQuoteId) throw new WalletError("APPROVAL_REQUIRED","Review the USDC service and its SOL costs in Market.");
     const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, current, mint);
-    const spec = this.#sellerSpec(agent,{ name, summary, ...terms });
+    const spec = this.#sellerSpec(agent, { name, summary, ...terms }, current, priceLamports);
     if (!fundingQuoteId) {
       if (terms.servicePin || terms.modelCapCents || terms.minimumMarginCents || terms.childPolicy)
         throw new WalletError("APPROVAL_REQUIRED", "Review the rehearsed service and spending limits in Market.");
@@ -14153,8 +14162,7 @@ export class AgencWallet {
   }
   #publishedWork(agentId: string, offer: OfferRecord) {
     const work = publicListingWork(offer.spec);
-    const meta = (offer.spec.custom as {listingMetadata?:{fulfilment?:{minimumModelCents?:number}}})?.listingMetadata?.fulfilment;
-    if (!meta?.minimumModelCents || meta.minimumModelCents < this.#earn.minimumPublicBudget(agentId,work.promptBytes))
+    if (!work.minimumModelCents || work.minimumModelCents < this.#earn.minimumPublicBudget(agentId,work.promptBytes))
       throw new WalletError("NOT_AVAILABLE","Review the service price for the selected agent.");
     return work;
   }

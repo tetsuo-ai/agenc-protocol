@@ -297,3 +297,57 @@ it("keeps a newer pending On through a replay of a spent quote and invalid appro
   await expect.poll(() => earn().enabled).toBe(true);
   expect(earn().minPayCents).toBe(75);
 });
+
+function connectedSeller(firstTurnFits: (cents: number, bytes: number) => boolean) {
+  const { config, now } = seller();
+  vi.mocked(EarnHost.prototype.supportsService).mockRestore();
+  vi.mocked(market.readProtocolConfig).mockResolvedValue({ protocolFeeBps: 500 } as Awaited<ReturnType<typeof market.readProtocolConfig>>);
+  const room = { ...config.earn!, executor: { ...config.earn!.executor!, connectedAgent: "claude-code", isolatedJobRoom: true, reserveRevisionBudget: true },
+    connectedPublicJobs: { "claude-code": { canDeliver: () => true, firstTurnFits } } };
+  return { open: () => AgencWallet.open({ ...config, earn: room }), config, now };
+}
+
+it("resumes a published service at a working price below the floor for new offers", async () => {
+  const { open, config, now } = connectedSeller(cents => cents >= 67);
+  const first = await open();
+  const { id } = await first.createAgent("Writer");
+  // At 109 cents the first turn has 67. At 110 it has only 66. From 111 it always has enough.
+  const offer = { name: "Report", summary: "Write a report.", price: { lamports: "11473684" } };
+  const legacy = EarnHost.prototype.minimumPublicBudget;
+  const old = vi.spyOn(EarnHost.prototype, "minimumPublicBudget").mockImplementation(function (this: EarnHost, agent, bytes) {
+    return legacy.call(this, agent, bytes);
+  });
+  await first.setOffer(id, offer);
+  await first.close();
+  old.mockRestore();
+  const store = StateStore.open(join(config.dataDir, "state.json"), now());
+  store.update(state => { state.agents[id]!.earn.offers![0]!.listed = true; });
+  const saved = store.state.agents[id]!.earn.offers![0]!;
+  store.close();
+
+  const wallet = await open();
+  wallets.push(wallet);
+  await wallet.setOffer(id, null, saved.id);
+  const quote = await wallet.quoteEarn(id, offer, saved.id);
+  expect(quote.serviceAdmission?.modelBudgetCents).toBe(109);
+  await wallet.setOffer(id, offer, saved.id, quote.quoteId);
+  expect(StateStore.open(join(config.dataDir, "state.json"), now()).state.agents[id]!.earn.offers![0]!.specHashHex).toBe(saved.specHashHex);
+  await expect(wallet.quoteEarn(id, { ...offer, summary: "Write two reports." }, saved.id)).rejects.toThrow(/minimum/);
+  await expect(wallet.quoteEarn(id, { ...offer, price: { lamports: "11578947" } }, saved.id)).rejects.toThrow(/minimum/);
+});
+
+it("quotes enough for the minimum written into a new service", async () => {
+  const { open, config, now } = connectedSeller((cents, bytes) => cents >= bytes);
+  const wallet = await open();
+  wallets.push(wallet);
+  const { id } = await wallet.createAgent("Writer");
+  const offer = { name: "Report", summary: "Write a report.", price: { lamports: "500000000" } };
+  const quote = await wallet.quoteEarn(id, offer);
+  await wallet.setOffer(id, offer, undefined, quote.quoteId);
+  const store = StateStore.open(join(config.dataDir, "state.json"), now());
+  const spec = store.state.agents[id]!.earn.offers![0]!.spec;
+  store.close();
+  const { listingMetadata } = spec.custom as { listingMetadata: { fulfilment: { minimumModelCents: number } } };
+  const price = BigInt(quote.serviceAdmission!.minimumPriceLamports);
+  expect(Number((price - price / 20n) / 100_000n)).toBe(listingMetadata.fulfilment.minimumModelCents);
+});

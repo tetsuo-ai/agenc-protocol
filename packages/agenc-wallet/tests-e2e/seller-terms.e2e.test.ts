@@ -571,8 +571,10 @@ it("checks the connected room's first turn before quoting a listing",async()=>{
     liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice",model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent();
   const quote=(modelCapCents:number)=>world.wallet.quoteEarn(seller.id,{...service,terms:{modelCapCents}});
-  await expect(quote(1)).rejects.toThrow(/allowance|start/);
-  await expect(quote(10)).resolves.toBeDefined();
+  await expect(quote(1)).rejects.toMatchObject({
+    message: "The model spending limit must be at least $0.07 per job. Changing the price alone cannot cover this.",
+  });
+  await expect(quote(7)).resolves.toMatchObject({ serviceAdmission: { modelBudgetCents: 7 } });
 });
 
 it("prices a canonical one-character hire with a 200-character description",async()=>{
@@ -580,8 +582,10 @@ it("prices a canonical one-character hire with a 200-character description",asyn
     liveRoomState:()=>({agent:"claude-code",ready:true,coreCommand:null,generation:"choice",model:SMALL}),checkExecutionReady:async()=>{}}});
   const seller=await world.wallet.createAgent();
   const quote=(lamports:string)=>world.wallet.quoteEarn(seller.id,{...service,summary:"A".repeat(200),price:{lamports}});
-  await expect(quote("700000")).rejects.toThrow(/allowance|start/);
-  await expect(quote("2000000")).resolves.toBeDefined();
+  await expect(quote("700000")).rejects.toMatchObject({
+    message: "The minimum service price is 0.000736842 SOL. Raise the price by 0.000036842 SOL. This covers the required model calls, fees and margin.",
+  });
+  await expect(quote("736842")).resolves.toMatchObject({ serviceAdmission: { minimumPriceLamports: "736842", modelBudgetCents: 7 } });
 });
 
 it("pauses a live connected offer when its exchange rate no longer funds the first turn",async()=>{
