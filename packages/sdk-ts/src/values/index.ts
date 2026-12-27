@@ -17,6 +17,7 @@ export {
   MIN_RESUBMIT_WINDOW_SECS,
   MAX_REVIEW_WINDOW_SECS,
   assertCreatorReviewWindow,
+  creatorReviewWindowParts,
   FREEZE_KIND_DISPUTABLE,
   SUBMISSION_FREEZE_KIND_INDEX,
   workerShareLamports,
@@ -26,6 +27,7 @@ export {
   disputeBondForTask,
   submissionFreezeKind,
   isDisputableFreeze,
+  type CreatorReviewWindowParts,
   type WorkerShareTask,
 } from "./protocol-limits.js";
 export {
