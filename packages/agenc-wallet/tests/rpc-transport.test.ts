@@ -62,6 +62,25 @@ describe("an answer of the RPC endpoint", () => {
     expect(list!.seen).toEqual({ mib: 20, cancelled: false });
   });
 
+  it("preserves split Unicode and exact amounts across many fragments and releases the stream", async () => {
+    const bytes = new TextEncoder().encode(JSON.stringify({ text: "€".repeat(2000) }).slice(0, -1) + ',"amount":9007199254740993}');
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(0));
+        for (let i = 0; i < bytes.length; i++) controller.enqueue(bytes.subarray(i, i + 1));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
+    await expect(ask("getSlot")).resolves.toEqual({ text: "€".repeat(2000), amount: 9007199254740993n });
+    expect(body.locked).toBe(false);
+  });
+
+  it("rejects invalid UTF-8 instead of changing a JSON string", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([34, 0xff, 34]))));
+    await expect(ask("getSlot")).rejects.toThrow("not valid UTF-8");
+  });
+
   it("is taken from the address the endpoint points to, within the same limits", async () => {
     const servers = [0, 1].map(() => createServer()) as [Server, Server];
     const [endpoint, target] = await Promise.all(servers.map(server => new Promise<string>(resolve =>

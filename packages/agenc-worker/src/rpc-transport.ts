@@ -17,20 +17,43 @@ const dropped = (why: string, cause?: unknown): Error => new Error(`fetch failed
 
 /** The whole answer as text. The rest of one that is larger than was asked for is not read. */
 async function answerText(response: Response, most: number): Promise<string> {
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
   const reader = response.body?.getReader();
-  while (reader) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > most) {
-      void reader.cancel().catch(() => undefined);
-      throw dropped(`the answer is larger than ${most} bytes`);
+  if (!reader) return "";
+  // Keep a single bounded buffer rather than one allocation per network fragment.
+  // The common single-chunk response needs no copy.
+  let buffer: Uint8Array | undefined;
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value.byteLength) continue;
+      const end = bytes + value.byteLength;
+      if (end > most) {
+        void reader.cancel().catch(() => undefined);
+        throw dropped("the answer is larger than " + most + " bytes");
+      }
+      if (!buffer) {
+        buffer = value;
+      } else {
+        if (end > buffer.byteLength) {
+          const next = new Uint8Array(Math.min(most, Math.max(4096, end, buffer.byteLength * 2)));
+          next.set(buffer.subarray(0, bytes));
+          buffer = next;
+        }
+        buffer.set(value, bytes);
+      }
+      bytes = end;
     }
-    chunks.push(value);
+  } finally {
+    reader.releaseLock();
   }
-  return new TextDecoder().decode(Buffer.concat(chunks));
+  // Never silently substitute a replacement character into a field from the network.
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer?.subarray(0, bytes));
+  } catch (cause) {
+    throw dropped("the answer is not valid UTF-8", cause);
+  }
 }
 
 /** No number of an RPC answer needs more digits than this: the largest floating-point number has 309. */
