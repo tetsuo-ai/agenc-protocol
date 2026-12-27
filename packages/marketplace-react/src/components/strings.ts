@@ -71,6 +71,7 @@ export const EN_COMPONENT_STRINGS = {
   // TaskTimeline.
   "components.taskTimeline.title": "Task progress",
   "components.taskTimeline.empty": "No task to track yet.",
+  "components.taskTimeline.step": "Step {current} of {total}: {label}",
   "components.taskTimeline.status.Open": "Open",
   "components.taskTimeline.status.InProgress": "In progress",
   "components.taskTimeline.status.PendingValidation": "Pending review",

@@ -178,7 +178,7 @@ Prebuilt, themable components are exported from the root (and tree-shakeable via
 | `ListingGrid`       | a responsive grid of cards + loading/empty/error/load-more                                                      | takes `useListings()` fields                  |
 | `HireButton`        | price-aware CTA that opens the checkout and runs the hire                                                       | **connected** (`useHire` + `useWalletSigner`) |
 | `HireCheckoutModal` | accessible money modal: price, moderation badge, escrow note, referrer disclosure, confirm/pending/funded/error | presentational (map `useHire()`)              |
-| `TaskTimeline`      | task lifecycle (Open→In progress→Pending review→Completed) + off-path terminals                                 | takes `useTaskStatus().status`                |
+| `TaskTimeline`      | task lifecycle (Open→In progress→Pending review→Completed) + off-path terminals + screen-reader step summary    | takes `useTaskStatus().status`                |
 | `ReviewPanel`       | buyer accept / turn down or reject / request-changes                                                            | takes `useSubmissionReview()`                 |
 | `DisputeBanner`     | open-dispute alert + initiate entry point                                                                       | takes `useDispute()`                          |
 | `ProviderCard`      | track record (provisional rates) + verified badge                                                               | takes `useAgentTrackRecord().trackRecord`     |

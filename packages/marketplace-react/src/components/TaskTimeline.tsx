@@ -4,13 +4,15 @@
  * Renders the canonical happy-path stages (Open → In progress → Pending review
  * → Completed) as an ordered, accessible list with the current stage marked,
  * and surfaces the terminal off-path states (Cancelled / Disputed / Rejected-
- * frozen) when reached. Presentational: it takes a `TaskStatus | null` (from
+ * frozen) when reached. One `role="status"` line carries the summary for screen
+ * readers: "Step 2 of 4: In progress" on the happy path, the bare label off it.
+ * Presentational: it takes a `TaskStatus | null` (from
  * `useTaskStatus().status`) plus loading/error, so it renders under SSR and in
  * Ladle without owning a reader.
  *
  * @module components/TaskTimeline
  */
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import { tc } from "./format.js";
 import { StateMessage, cx, rootClass, type ThemableProps } from "./primitives.js";
@@ -64,6 +66,23 @@ const OFF_PATH: Partial<Record<TaskStatus, { stringId: string; tone: string }>> 
     },
   };
 
+/**
+ * `.agenc-visually-hidden` as an inline style, for `unstyled` only: that mode
+ * may not emit the class, and without it the step summary would show up as an
+ * extra line of text in the host's layout.
+ */
+const VISUALLY_HIDDEN: CSSProperties = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  padding: 0,
+  margin: -1,
+  overflow: "hidden",
+  clip: "rect(0, 0, 0, 0)",
+  whiteSpace: "nowrap",
+  border: 0,
+};
+
 /** The index of `status` within the happy path, or -1. */
 function happyIndex(status: TaskStatus): number {
   return HAPPY_PATH.findIndex((s) => s.status === status);
@@ -110,9 +129,22 @@ export function TaskTimeline({
 
   const offPath = OFF_PATH[status];
   const currentIndex = offPath ? -1 : happyIndex(status);
+  const currentStage = HAPPY_PATH[currentIndex];
+  // A status this version does not know gets no summary, never a guessed step.
+  const stepSummary = currentStage
+    ? tc("components.taskTimeline.step", {
+        current: currentIndex + 1,
+        total: HAPPY_PATH.length,
+        label: tc(currentStage.stringId),
+      })
+    : null;
 
   return (
-    <div className={timelineClass} aria-label={tc("components.taskTimeline.title")}>
+    <div
+      className={timelineClass}
+      role="group"
+      aria-label={tc("components.taskTimeline.title")}
+    >
       <ol className={unstyled ? undefined : "agenc-timeline__list"}>
         {HAPPY_PATH.map((stage, index) => {
           const done = currentIndex > index;
@@ -139,21 +171,24 @@ export function TaskTimeline({
           );
         })}
       </ol>
-      {offPath ? (
-        <p
-          className={
-            unstyled
-              ? undefined
-              : cx(
+      {/* The same element for every status, so a change between two statuses
+          updates a live region that is already on the page. */}
+      <p
+        className={
+          unstyled
+            ? undefined
+            : offPath
+              ? cx(
                   "agenc-timeline__terminal",
                   `agenc-timeline__terminal--${offPath.tone}`,
                 )
-          }
-          role="status"
-        >
-          {tc(offPath.stringId)}
-        </p>
-      ) : null}
+              : "agenc-visually-hidden"
+        }
+        style={unstyled && !offPath ? VISUALLY_HIDDEN : undefined}
+        role="status"
+      >
+        {offPath ? tc(offPath.stringId) : stepSummary}
+      </p>
     </div>
   );
 }
