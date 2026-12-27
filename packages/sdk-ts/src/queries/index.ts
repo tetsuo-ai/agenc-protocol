@@ -55,6 +55,7 @@ export {
   COMPLETION_BOND_ROLE_CREATOR,
   COMPLETION_BOND_ROLE_WORKER,
   bidsByTask,
+  countTasksByRewardMint,
   fetchTaskGuarantee,
   directClaimState,
   isTaskJobSpecPinned,
@@ -71,4 +72,5 @@ export {
   type ListDirectClaimableTasksOptions,
   type ListOpenTasksOptions,
   type TaskGuarantee,
+  type TaskRewardMintCounts,
 } from "./helpers.js";
