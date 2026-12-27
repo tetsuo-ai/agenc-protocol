@@ -42,7 +42,7 @@ export interface ModalProps extends ThemableProps {
   disableOverlayClose?: boolean;
   /** Hide the close (X) button (e.g. a forced confirmation step). Default false. */
   hideCloseButton?: boolean;
-  /** Accessible label for the close button. */
+  /** Accessible label for the close button. Blank values use the default. */
   closeLabel?: string;
 }
 
@@ -100,7 +100,9 @@ export function Modal({
             <button
               type="button"
               className={unstyled ? undefined : "agenc-modal__close"}
-              aria-label={closeLabel ?? tc("components.common.close")}
+              aria-label={
+                closeLabel?.trim() ? closeLabel : tc("components.common.close")
+              }
               onClick={onClose}
             >
               <span aria-hidden="true">×</span>
