@@ -38,6 +38,8 @@ export interface ListingGridProps extends ThemableProps {
   onHire?: (listing: ListingCardData) => void;
   /** Select handler forwarded to each card. */
   onSelect?: (listing: ListingCardData) => void;
+  /** Hide the price row on every card (e.g. a teaser grid). Default false. */
+  hidePrice?: boolean;
   /**
    * Optional per-listing moderation projections, keyed by listing PDA string,
    * for the moderation badge. Absent entries render the honest "pending" badge.
@@ -59,6 +61,7 @@ export function ListingGrid({
   onRetry,
   onHire,
   onSelect,
+  hidePrice = false,
   moderationByPda,
   emptyMessage,
   unstyled,
@@ -116,6 +119,7 @@ export function ListingGrid({
               moderation={moderationByPda?.[String(listing.address)] ?? null}
               onHire={onHire}
               onSelect={onSelect}
+              hidePrice={hidePrice}
               unstyled={unstyled}
             />
           </li>

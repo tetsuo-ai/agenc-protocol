@@ -146,6 +146,30 @@ describe("ListingGrid", () => {
     fireEvent.click(screen.getByRole("button", { name: /load more/i }));
     expect(onLoadMore).toHaveBeenCalled();
   });
+  it("hides the price of every card only when hidePrice is set", () => {
+    const rows = makeListingRows(2);
+    const prices = () => screen.queryAllByText(/^0\.[12] SOL$/).length;
+    const { rerender } = render(<ListingGrid listings={rows} />);
+    expect(prices()).toBe(2);
+    rerender(<ListingGrid listings={rows} hidePrice={false} />);
+    expect(prices()).toBe(2);
+    rerender(<ListingGrid listings={rows} hidePrice />);
+    expect(prices()).toBe(0);
+    expect(screen.queryByText("Price")).toBeNull();
+    expect(screen.getByText("Service #1")).toBeTruthy();
+    expect(screen.getByText("Service #2")).toBeTruthy();
+  });
+  it("still selects the right row with the prices hidden", () => {
+    const rows = makeListingRows(2);
+    const onSelect = vi.fn();
+    render(<ListingGrid listings={rows} onSelect={onSelect} hidePrice />);
+    expect(screen.queryByText(/SOL/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Service #2" }));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0]![0]).toBe(rows[1]);
+    fireEvent.click(screen.getByRole("button", { name: "Service #1" }));
+    expect(onSelect.mock.calls[1]![0]).toBe(rows[0]);
+  });
 });
 
 // ---------------------------------------------------------------------------
