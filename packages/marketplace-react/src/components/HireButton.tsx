@@ -46,7 +46,7 @@ export interface HireButtonProps extends ThemableProps {
   onViewTask?: (taskPda: Address) => void;
   /** Show the price in the button label (`Hire for 1.5 SOL`). Default true. */
   showPriceInLabel?: boolean;
-  /** Override the button label. */
+  /** Override the button label. An empty or whitespace-only label is ignored. */
   label?: string;
 }
 
@@ -113,13 +113,14 @@ export function HireButton({
     }
   }, [buildHireInput, hire, listing, onHired]);
 
-  const buttonLabel =
-    label ??
-    (showPriceInLabel
+  // A blank label would leave the button without a visible or accessible name.
+  const buttonLabel = label?.trim()
+    ? label
+    : showPriceInLabel
       ? tc("components.hire.ctaPrice", {
           price: formatPriceSol(listing.account.price),
         })
-      : tc("components.hire.cta"));
+      : tc("components.hire.cta");
 
   return (
     <>
