@@ -379,6 +379,61 @@ describe("DisputeBanner", () => {
     fireEvent.click(screen.getByRole("button", { name: /open a dispute/i }));
     expect(onInitiate).toHaveBeenCalled();
   });
+
+  /** The one element the button's `aria-describedby` points at. */
+  const describedBy = (button: HTMLElement) => {
+    const id = button.getAttribute("aria-describedby");
+    expect(id).toBeTruthy();
+    const matches = [...document.querySelectorAll("[id]")].filter(
+      (element) => element.id === id,
+    );
+    expect(matches).toHaveLength(1);
+    return matches[0]!;
+  };
+
+  it("describes each button with the bond in its own banner", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    render(
+      <>
+        <DisputeBanner onInitiate={first} />
+        <DisputeBanner onInitiate={second} />
+      </>,
+    );
+    const banners = screen.getAllByRole("region");
+    const buttons = screen.getAllByRole("button", { name: "Open a dispute" });
+    expect(buttons).toHaveLength(2);
+    buttons.forEach((button, index) => {
+      const bond = describedBy(button);
+      expect(bond.textContent).toMatch(/posts a bond of 10% of the price/);
+      expect(banners[index]!.contains(bond)).toBe(true);
+      expect(banners[index]!.contains(button)).toBe(true);
+    });
+    expect(describedBy(buttons[0]!)).not.toBe(describedBy(buttons[1]!));
+    fireEvent.click(buttons[1]!);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the bond description while the dispute is pending", () => {
+    const onInitiate = vi.fn();
+    render(<DisputeBanner onInitiate={onInitiate} status="pending" />);
+    const button = screen.getByRole("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(describedBy(button).textContent).toMatch(/posts a bond/);
+    fireEvent.click(button);
+    expect(onInitiate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no handler", <DisputeBanner />],
+    ["an open dispute", <DisputeBanner disputeOpen onInitiate={() => undefined} />],
+  ])("has no button, bond or description when read-only: %s", (_name, banner) => {
+    const { container } = render(banner);
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByText(/posts a bond/)).toBeNull();
+    expect(container.querySelector("[aria-describedby]")).toBeNull();
+  });
 });
 
 describe("ProviderCard", () => {
