@@ -14,7 +14,7 @@
  *
  * @module components/DisputeBanner
  */
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import type { DisputeStatus } from "../hooks/useDispute.js";
 import { tc } from "./format.js";
 import { Button, cx, rootClass, type ThemableProps } from "./primitives.js";
@@ -45,6 +45,7 @@ export function DisputeBanner({
   unstyled,
   className,
 }: DisputeBannerProps): ReactNode {
+  const bondId = useId();
   const bannerClass = rootClass(
     cx(
       "agenc-dispute",
@@ -77,7 +78,7 @@ export function DisputeBanner({
       </p>
       {onInitiate ? (
         <>
-          <p className={unstyled ? undefined : "agenc-dispute__bond"}>
+          <p id={bondId} className={unstyled ? undefined : "agenc-dispute__bond"}>
             {tc("components.dispute.bond")}
           </p>
           <Button
@@ -85,6 +86,7 @@ export function DisputeBanner({
             variant="secondary"
             loading={pending}
             disabled={pending}
+            aria-describedby={bondId}
             onClick={onInitiate}
           >
             {pending
