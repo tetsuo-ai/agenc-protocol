@@ -353,6 +353,67 @@ describe("ReviewPanel", () => {
       /The worker has 72 hours to dispute this\. If it does not, the price comes back\./,
     );
   });
+  it.each([
+    ["accept", /accept/i, false],
+    ["requestChanges", /request changes/i, false],
+    ["reject", /reject/i, false],
+    // Both danger handlers given: turn-down takes precedence.
+    ["turnDown", /turn down/i, true],
+  ] as const)(
+    "shows the spinner only on the pending %s action, until it completes",
+    (pendingAction, name, withTurnDown) => {
+      const handler = vi.fn();
+      const panel = (status: "pending" | "success") => (
+        <ReviewPanel
+          hasSubmission
+          onAccept={handler}
+          onRequestChanges={handler}
+          onReject={handler}
+          onTurnDown={withTurnDown ? handler : undefined}
+          status={status}
+          pendingAction={pendingAction}
+          settledAction={pendingAction}
+        />
+      );
+      const { container, rerender } = render(panel("pending"));
+      const buttons = screen.getAllByRole<HTMLButtonElement>("button");
+      expect(buttons).toHaveLength(3);
+      for (const button of buttons) {
+        expect(button.disabled).toBe(true);
+        fireEvent.click(button);
+      }
+      expect(handler).not.toHaveBeenCalled();
+      const spinners = container.querySelectorAll(".agenc-spinner");
+      expect(spinners).toHaveLength(1);
+      const busy = screen.getByRole("button", { name });
+      expect(busy.contains(spinners[0]!)).toBe(true);
+      expect(buttons.filter((b) => b.hasAttribute("aria-busy"))).toEqual([busy]);
+
+      // Completion: the spinner goes even though the host still passes the prop.
+      rerender(panel("success"));
+      expect(container.querySelector(".agenc-spinner")).toBeNull();
+      for (const button of screen.getAllByRole<HTMLButtonElement>("button")) {
+        expect(button.disabled).toBe(false);
+        expect(button.hasAttribute("aria-busy")).toBe(false);
+      }
+    },
+  );
+  it("keeps the spinner on accept when no pending action is given", () => {
+    const { container } = render(
+      <ReviewPanel
+        hasSubmission
+        onAccept={() => {}}
+        onReject={() => {}}
+        onRequestChanges={() => {}}
+        status="pending"
+      />,
+    );
+    const spinners = container.querySelectorAll(".agenc-spinner");
+    expect(spinners).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: /accept/i }).contains(spinners[0]!),
+    ).toBe(true);
+  });
   it("names a turned-down task as on hold in the timeline", () => {
     render(<TaskTimeline status={TaskStatus.RejectFrozen} />);
     expect(screen.getByText(/turned down \(on hold\)/i)).toBeTruthy();
