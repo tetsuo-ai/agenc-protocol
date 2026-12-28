@@ -485,6 +485,9 @@ export class RpcLimit {
   /** Who goes next. In a pause that is always who is first. Between two calls of a person's step it is nobody. */
   #first(now: number) {
     const line = this.#ready(now);
+    // Signed approvals cannot wait behind reads while their blockhash ages.
+    const send = line.find(row => row.rank === YES && row.method === "sendTransaction");
+    if (send) return send;
     const first = line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? line[0] ?? this.#line[0];
     return first === this.#line[0] && first?.rank === SHOWN && now < this.#stepUntil && now - Math.max(first.since, this.#went[SHOWN]!) < STANDSTILL_MS ? undefined : first;
   }

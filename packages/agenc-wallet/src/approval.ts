@@ -43,6 +43,7 @@ import {
   getTaskModerationSize,
 } from "@tetsuo-ai/marketplace-sdk";
 import { COMPUTE_MARGIN_PERCENT, MAX_PRIORITY_FEE_LAMPORTS, feeQuote, priorityAllowance, priorityFee, withFeeLimit, wireBudget } from "./priority-fee.js";
+import { currentApproval } from "./approved-send.js";
 import { APPROVAL_FEE_LAMPORTS } from "./network-fee.js";
 import { SYSTEM_PROGRAM_ADDRESS, type Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
@@ -67,7 +68,14 @@ export async function quoteModerationBudget(chain: Chain, services: MarketServic
   if (!moderator) return undefined;
   const [record] = await moderationRecord(target, moderator);
   const prices = new Map<string, bigint>();
-  const price = await feeQuote.run({ prices }, () => chain.unitPriceFor!([payer, moderator, record]));
+  // A new task has no history. Reuse the payer's bid, then pin it to
+  // exactly the writers the signed response must have.
+  const writers = [payer, moderator, record];
+  let price: bigint;
+  if (target.kind === "task" && currentApproval()?.posting && chain.postPrice) {
+    price = await chain.postPrice(payer);
+    prices.set([...writers].sort().join(","), price);
+  } else price = await feeQuote.run({ prices }, () => chain.unitPriceFor!(writers));
   // Even a single requested unit cannot spend more than the wallet cap.
   const largestBid = MAX_PRIORITY_FEE_LAMPORTS * 1_000_000n;
   const request: ModerationBudgetRequest = { computeUnitPriceMicroLamports: String(price < largestBid ? price : largestBid),
@@ -108,7 +116,7 @@ function refuse(why: string): never {
   throw new WalletError(
     "NETWORK",
     "The marketplace's safety check sent back something that cannot be trusted. Nothing was paid.",
-    { cause: new Error(`approval transaction refused: ${why}`) },
+    { cause: new Error(`approval transaction refused: ${why}`), retryable: false },
   );
 }
 
@@ -299,7 +307,9 @@ export async function checkApprovalTransaction(
     const maximumFee = expected.maximumFee ?? APPROVAL_FEE_LAMPORTS + MAX_PRIORITY_FEE_LAMPORTS;
     if (APPROVAL_FEE_LAMPORTS + priorityFee(budget) > maximumFee)
       throw new WalletError("PRICE_CHANGED", "The moderator payment exceeds the approved fee.");
-    const wanted = await withFeeLimit(maximumFee, APPROVAL_FEE_LAMPORTS, () => expected.computeBudgetFor!(expected.payer, body));
+    const wanted = await withFeeLimit(maximumFee, APPROVAL_FEE_LAMPORTS, () => currentApproval()?.posting
+      ? expected.computeBudgetFor!(expected.payer, body, transaction)
+      : expected.computeBudgetFor!(expected.payer, body));
     if (budget.computeUnitLimit !== wanted.computeUnitLimit || budget.computeUnitPrice !== wanted.computeUnitPrice)
       throw new WalletError("PRICE_CHANGED", "The moderator payment has a different network fee. Request a fresh payment.");
   }

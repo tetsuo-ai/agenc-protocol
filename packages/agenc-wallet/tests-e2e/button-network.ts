@@ -47,8 +47,13 @@ export function networkClock() {
         if (name === "change") expect.soft(calls.filter(c => c.method === "getNote")).toHaveLength(1);
         if (name === "Post" || name === "Hire") {
           const during = (index: number) => calls.filter(c => c.at > sends[index]!.at && c.at < sends[index]!.at + 1300);
-          expect.soft(during(0).map(c => c.method)).toContain("getRecentPrioritizationFees");
-          expect.soft(during(1).map(c => c.method)).toContain("getLatestBlockhash");
+          if (name === "Post") {
+            expect.soft(calls.filter(c => c.method === "getLatestBlockhash")).toHaveLength(1);
+            expect.soft(calls.filter(c => c.method === "getRecentPrioritizationFees").length).toBeLessThanOrEqual(1);
+          } else {
+            expect.soft(during(0).map(c => c.method)).toContain("getRecentPrioritizationFees");
+            expect.soft(during(1).map(c => c.method)).toContain("getLatestBlockhash");
+          }
           expect.soft(calls.find(c => c.method === "attest")!.at).toBeGreaterThanOrEqual(sends[0]!.at + 1300);
         }
         if (name === "Pay") {

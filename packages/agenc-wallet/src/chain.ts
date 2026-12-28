@@ -61,7 +61,7 @@ import type { FinalityRow } from "./client/owner-guard.js";
 import { remembering } from "./read-transactions.js";
 import { deliveryBeforeDecision, readReviewHistory, type ReviewAnchor, type ReviewHistory } from "./review-history.js";
 import { AGENC_RPC_HOSTS, PUBLIC_STAND_IN, RpcBusyError, RpcLimit, refusedStatus, rpcLimitFor, type RpcLimitOptions } from "./rpc-limit.js";
-import { batchStatuses, httpTransport, marketplaceTransport, publicTransport, refusalsInAnswers } from "./rpc-transport.js";
+import { batchStatuses, postReads, httpTransport, marketplaceTransport, publicTransport, refusalsInAnswers } from "./rpc-transport.js";
 import { SimulationPreviews } from "./simulation-previews.js";
 import { answerBegins, FOR_AGENC, FOR_OWN_PROVIDER, onOneConnection, StandIn } from "./stand-in.js";
 import { transportSubmitted, abortableTransport, assertRpcAdmission, sendAdmissionSignal, scopedRpcTransport, scopedSendTransport, scopeAdapterRequests, transportSignal, usesScopedRequests, type ListingSendOutcome, type PendingListingSend } from "./transport-scope.js";
@@ -70,6 +70,9 @@ export const SYSTEM_PROGRAM_ADDRESS = address("11111111111111111111111111111111"
 const CLOCK_SYSVAR_ADDRESS = address("SysvarC1ock11111111111111111111111111111111");
 /** How long a clock that was read serves the callers that did not ask for a fresh one. */
 const CLOCK_SAMPLE_MS = 2_000;
+const POST_HASH_MS = 10_000;
+const POST_DISPATCH_MS = POST_HASH_MS + 2_000;
+const POST_POLL_MS = 1_050;
 const MAX_MULTIPLE_ACCOUNTS = 100;
 // Larger account batches cannot use the marketplace proxy's settlement reserve. A person's own provider has none (`accountsAtOnce`).
 const MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS = 8;
@@ -84,7 +87,7 @@ export interface RawAccount {
   executable?: boolean;
 }
 
-/** Fresh inputs for one signature. Never stored in a quote or shared across decisions. */
+/** One signing look. Its bid and blockhash may also serve another post. */
 export interface SigningInputs {
   at: number;
   price: bigint;
@@ -94,7 +97,7 @@ export interface SigningInputs {
 export const signingRound = new AsyncLocalStorage<SigningInputs & { look: Chain; step: SigningStep | "moderation" | "transfer" }>();
 
 export interface Chain {
-  warmPrice?(payer: Address, task: Address): void;
+  warmPrice?(payer: Address, task?: Address): void;
   withSigningReads?<T>(keys: readonly Address[], run: () => Promise<T>, seller?: Address): Promise<T>;
   prepareSigning?(payer: Address, task?: Address, kind?: "tokenPayment" | "moderation" | "transfer", protocol?: Address): Promise<SigningInputs>;
 
@@ -123,9 +126,10 @@ export interface Chain {
   /** A saved signature may already have left in an earlier run. */
   rememberDispatch?(signature: string): void;
   balanceAfter?(tx: Transaction, payer: Address): Promise<bigint | null>;
+  postPrice?(payer: Address): Promise<bigint>;
   unitPriceFor?(writable: readonly Address[]): Promise<bigint>;
   /** Price the instructions a hosted moderator has already built. */
-  computeBudgetFor?(payer: Address, instructions: readonly Instruction[]): Promise<ComputeBudget>;
+  computeBudgetFor?(payer: Address, instructions: readonly Instruction[], payment?: Transaction): Promise<ComputeBudget>;
   /** Total network fee for a transaction whose instructions are known. */
   quoteFee?(payer: Address, instructions: readonly Instruction[]): Promise<bigint>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
@@ -158,6 +162,8 @@ export interface Chain {
    * "not proven": the payment stays pending and its payer stays held.
    */
   sendNeverLands?(receipt: PendingListingSend, fundingTask?: Address): Promise<boolean>;
+  /** Positive local evidence that no connection took even one copy of this signature. */
+  sendNeverDispatched?(signature: string): boolean;
   /** True only after confirmation, failure, or verified expiry of an interrupted listing send. */
   listingSendSettled?(receipt: PendingListingSend): Promise<boolean>;
   /**
@@ -350,6 +356,7 @@ function askedOf(limit: RpcLimit) {
  * `leaves`: a refused read goes to another connection instead (stand-in.ts).
  */
 export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: UnsentSends, leaves?: () => boolean): RpcTransport {
+  const join = postReads();
   return (async (config: Parameters<RpcTransport>[0]) => {
     const method = (config.payload as { method?: string }).method ?? "";
     const signature = method === "sendTransaction" && unsent ? wireSignature(config.payload) : null;
@@ -374,7 +381,8 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
     // Whoever asks for a price sends nothing.
     const step = approval ?? (sending ? undefined : askedOf(limit));
     const remaining = () => step ? timeLeft(step, limit) : Infinity;
-    const call = (retry = false) => limit.run(async () => {
+    const paced = (retry: boolean, depart: () => Parameters<RpcTransport>[0]) => limit.run(async () => {
+      const config = depart();
       // Bound the HTTP attempt separately from the whole signed operation.
       // A stalled POST must still leave time to check its wire signature.
       const timeout = attempt ? AbortSignal.timeout(15_000)
@@ -384,6 +392,14 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
         assertRpcAdmission(config);
         // The signed request can yield after the limiter grants its turn.
         if (sending && approval && remaining() <= 0) throw new RpcBusyError(limit.pausedUntil);
+        // This is the last instant before HTTP, after admission and pacing.
+        // Never replace signed bytes. An old first copy stays unsent and
+        // follows the usual journal reconciliation. Copies already out may land.
+        if (sending && approval?.posting && approval.hashAt !== undefined && attempt) {
+          const age = Date.now() - approval.hashAt;
+          if (age < 0 || age >= POST_DISPATCH_MS)
+            throw new WalletError("NETWORK", "The blockhash aged while waiting to send.");
+        }
         const stopped = probe ? limit.sendPause : undefined;
         if (stopped) throw new WalletError("NETWORK", stopped.message);
         handed = true;
@@ -412,6 +428,16 @@ export function limitedTransport(base: RpcTransport, limit: RpcLimit, unsent?: U
       ...(limit.personal && currentStep() && { ofStep: true }),
       ...(limit.personal && { urgent: somebodyWaits }),
     });
+    const call = (retry = false) => {
+      if (!retry && approval?.posting && approval.posting() > 1 && method === "getMultipleAccounts") {
+        const maximum = limit.personal ? MAX_MULTIPLE_ACCOUNTS : MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS;
+        return join(config, maximum, async depart => {
+          await limit.sleep(35, waiting);
+          return paced(false, depart);
+        });
+      }
+      return paced(retry, () => config);
+    };
     try {
       const read = method.startsWith("get") || method === "simulateTransaction" || method === "isBlockhashValid";
       const result = step && !attempt && read ? await approvedRead(step, limit, call, waiting, leaves) : await call();
@@ -693,6 +719,33 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     if (typeof blockHeight !== "bigint" || blockHeight < 0n) throw new Error("Missing block height.");
     return blockHeight;
   }
+  // Wake nearby posts together. The SDK still confirms each signature,
+  // but one status call and one subsequent account read can serve them all.
+  const wake = new Map<RpcLimit, { until: number; count: number; ready: Promise<void> }>();
+  async function waitToPoll(ms: number) {
+    const posting = currentApproval()?.posting;
+    if (ms !== POST_POLL_MS || !posting) return limit.sleep(ms, transportSignal());
+    const connection = inUse(), now = connection.now();
+    const waiting = wake.get(connection);
+    if (waiting) {
+      waiting.until = now + ms;
+      waiting.count++;
+      return abortableTransport(transportSignal(), () => waiting.ready);
+    }
+    const group = { until: now + ms, count: 1, ready: Promise.resolve() };
+    wake.set(connection, group);
+    // Give the other signature time to arrive without holding up a
+    // rebroadcast if the other post has stalled or been refused.
+    const deadline = now + REBROADCAST_MS - 200;
+    group.ready = (async () => {
+      for (;;) {
+        const at = connection.now();
+        if (at < now || at >= deadline || (at >= group.until && group.count >= posting())) break;
+        await connection.sleep(Math.min(deadline - at, at < group.until ? group.until - at : 100));
+      }
+    })().finally(() => wake.delete(connection));
+    return abortableTransport(transportSignal(), () => group.ready);
+  }
   const interactive = {
     rpc, rebroadcastIntervalMs: REBROADCAST_MS,
     onSubmitted(signature: string) {
@@ -703,8 +756,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       }
     },
     pollSchedule: {
-      intervalMs: yesInterval, heightIntervalMs: REBROADCAST_MS,
-      now: () => limit.now(), wait: (ms: number) => limit.sleep(ms, transportSignal()),
+      // A post has three confirmations. Give the first poll time to see the signature.
+      intervalMs: (elapsed: number) => !elapsed && currentApproval()?.posting ? POST_POLL_MS : yesInterval(elapsed),
+      heightIntervalMs: REBROADCAST_MS,
+      now: () => limit.now(), wait: waitToPoll,
     },
   };
   const quick = createRpcTransport(interactive);
@@ -726,7 +781,17 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         throw error;
       }
     }
-    return send(tx, admit);
+    if (!currentApproval()?.posting) return send(tx, admit);
+    const connection = inUse();
+    try { return await send(tx, admit); }
+    catch (error) {
+      // An immediate retry can get the very same hash. Give the node
+      // time to advance before the job rechecks an unsent signature.
+      tips.delete(connection);
+      if (unsent.neverSent(getSignatureFromTransaction(tx)))
+        await connection.sleep(500, transportSignal()).catch(() => {});
+      throw error;
+    }
   };
   // Saved worker receipts and the post-expiry recheck may be older than
   // the recent status cache. Live SDK confirmation still uses recent polls.
@@ -744,11 +809,40 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     return value;
   };
   const nextBlockhash = sends.getLatestBlockhash;
+  // Key by the actual connection. The hash and its last valid height
+  // always travel together. Age includes the time spent waiting for RPC.
+  type Tip = { at: number; latest: Promise<SigningInputs["latest"]> };
+  const tips = new Map<RpcLimit, Tip>();
+  async function postTip(since?: number) {
+    const connection = inUse(), at = Date.now();
+    let tip = tips.get(connection);
+    if (!tip || connection.paused || currentApproval()?.checkHeight || at < tip.at ||
+        at - tip.at >= POST_HASH_MS || (since !== undefined && tip.at < since)) {
+      tip = { at, latest: nextBlockhash() };
+      tips.set(connection, tip);
+    }
+    try {
+      const latest = await tip.latest;
+      if (connection !== inUse() || Date.now() < tip.at || Date.now() - tip.at >= POST_HASH_MS)
+        throw new WalletError("NETWORK", "The connection could not supply a fresh blockhash.");
+      return { latest, at: tip.at };
+    } catch (error) {
+      if (tips.get(connection) === tip) tips.delete(connection);
+      throw error;
+    }
+  }
   // A slow check, a pause, or a retry must not consume a prefetched lifetime.
   const lifetime = (fallback: Transport["getLatestBlockhash"]) => async () => {
     const checks = currentChecks();
     if (checks) return checks.latest;
     const prepared = signingRound.getStore();
+    const approval = currentApproval();
+    if (approval?.posting) {
+      // After the reservation simulation, including on the slow SDK path.
+      const tip = await postTip();
+      approval.hashAt = tip.at;
+      return tip.latest;
+    }
     if (!prepared || currentApproval()?.checkHeight || Date.now() - prepared.at > 2_000)
       return fallback();
     return prepared.latest;
@@ -782,14 +876,18 @@ export function createRpcChain(options: RpcChainOptions): Chain {
 
   // Only an estimate of competition can be shared. No account data,
   // admission, blockhash or quote is retained with it.
-  const samples = new Map<string, { at: number; price: bigint }>();
+  const samples = new Map<string, { at: number; price: Promise<bigint> }>();
   const sample = async (payer: Address, task?: Address) => {
     const key = [standsIn(), payer, task].join(":"), at = Date.now(), prior = samples.get(key);
-    if (!fullAllowance() && prior && Math.abs(at - prior.at) < 10_000) return prior.price;
-    const price = await localUnitPrice(rpc, task ? [payer, task] : [payer], options.computeUnitPrice);
+    if (!fullAllowance() && prior && at >= prior.at && at - prior.at < 10_000) return prior.price;
+    const price = localUnitPrice(rpc, task ? [payer, task] : [payer], options.computeUnitPrice);
     if (samples.size >= 128) samples.delete(samples.keys().next().value!);
     samples.set(key, { at, price });
-    return price;
+    try { return await price; }
+    catch (error) {
+      if (samples.get(key)?.price === price) samples.delete(key);
+      throw error;
+    }
   };
   const approvalPrice = () => currentApproval() && (options.computeUnitPrice ?? 0n) < YES_UNIT_PRICE
     ? YES_UNIT_PRICE : options.computeUnitPrice;
@@ -838,6 +936,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     accountChanges: (account, before, until, owner, reads) => readChangePage(rpc, account, before, until, owner, reads),
     operationBlockhashValid: async hash => (await rpc.isBlockhashValid(hash, { commitment: "confirmed" }).send()).value,
     reviewSendOutcome,
+    sendNeverDispatched: signature => unsent.neverSent(signature),
     claimDispatched: signature => unsent.dispatched(signature),
     rememberDispatch: signature => unsent.handed(signature),
     sendNeverLands: async (receipt, fundingTask) => {
@@ -874,14 +973,36 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       return await provenNeverLanded(rpc, dated).catch(() => false) ? "expired" : "pending";
     }),
     async balanceAfter(tx, payer) {
+      const connection = inUse(), at = Date.now();
       const {value} = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
         encoding:"base64", commitment:"confirmed", sigVerify:false, replaceRecentBlockhash:true,
         accounts:{addresses:[payer], encoding:"base64"},
       }).send();
+      // Solana can return the confirmed replacement hash on this required
+      // simulation. Reuse its lifetime only, never its simulated balance.
+      const latest = value.replacementBlockhash;
+      if (currentApproval()?.posting && value.err === null && connection === inUse() &&
+          typeof latest?.blockhash === "string" && typeof latest.lastValidBlockHeight === "bigint" && latest.lastValidBlockHeight > 0n &&
+          (tips.get(connection)?.at ?? -Infinity) < at)
+        tips.set(connection, { at, latest: Promise.resolve(latest) });
       return value.err === null ? value.accounts?.[0]?.lamports ?? null : null;
     },
     unitPriceFor: writable => localUnitPrice(rpc, writable, approvalPrice()),
-    computeBudgetFor: async (payer, instructions) => (await budgetFor(payer, instructions, false, approvalPrice())).budget,
+    async postPrice(payer) {
+      const price = await sample(payer);
+      return price > YES_UNIT_PRICE ? price : YES_UNIT_PRICE;
+    },
+    async computeBudgetFor(payer, instructions, payment) {
+      const approval = currentApproval();
+      if (payment && approval?.posting) {
+        approval.moderatorAt = Date.now();
+        approval.hashAt ??= approval.moderatorAt;
+        return (await estimateBudget(rpc, payer, instructions, approvalPrice(), undefined, false, {
+          transaction: payment, waitForNode: () => inUse().sleep(500, transportSignal()),
+        })).budget;
+      }
+      return (await budgetFor(payer, instructions, false, approvalPrice())).budget;
+    },
     quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
     // WorkDisplays supplies its own reader. The alternative button during a
     // Release or Submit also needs to work on the action reserve.
@@ -936,8 +1057,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     async prepareSigning(payer, task, kind, protocol) {
       const at = Date.now();
       const [price, latest, lookup] = await Promise.all([
-        (kind === "moderation" || kind === "transfer") ? 0n : sample(payer, task),
-        nextBlockhash(),
+        (kind === "moderation" || kind === "transfer") ? 0n : sample(payer, currentApproval()?.posting ? undefined : task),
+        currentApproval()?.posting ? postTip().then(tip => tip.latest) : nextBlockhash(),
         kind === "tokenPayment" && rewardLookupTable && protocol
           ? lookupPair(rewardLookupTable.address, protocol)
           : undefined,
@@ -984,6 +1105,15 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       const budget = wireBudget(transaction);
       if (!budget || budget.computeUnitLimit === 0 || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS)
         throw new WalletError("NOT_AVAILABLE", "The moderator payment needs a capped priority fee.");
+      const approval = currentApproval();
+      if (approval?.posting && approval.hashAt !== undefined) {
+        // The moderator's signature fixes its hash. If it differs, the
+        // recovery deadline needs an upper bound observed after receipt.
+        const hash = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes).lifetimeToken;
+        const tip = await postTip();
+        const latest = tip.latest.blockhash === hash ? tip.latest : (await postTip(approval.moderatorAt ?? approval.hashAt)).latest;
+        return sendThroughTransport(transport, transaction, { getLatestBlockhash: async () => latest });
+      }
       return sendThroughTransport(transport, transaction, sends);
     },
     assertSigningRevision: signingRevision,

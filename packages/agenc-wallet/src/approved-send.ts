@@ -19,6 +19,13 @@ export function sendDeadlines(approved: boolean) {
 
 interface Approval {
   active: boolean;
+  /** A request from the panel, including publication after funding. */
+  posting?: () => number;
+  /** Start of the hash request, including the moderator's work and any retries of its simulation. */
+  hashAt?: number;
+  /** A recovery height for a different moderator hash must be observed after receipt. */
+  moderatorAt?: number;
+  postRetries?: number;
   remaining: () => number;
   retryUntil?: number;
   checkHeight?: boolean;
@@ -49,8 +56,8 @@ async function during<T>(kind: Omit<Approval, "active" | "route">, work: () => P
 let waiting = 0;
 export const somebodyWaits = (): boolean => waiting > 0;
 
-export function approvedSend<T>(work: () => Promise<T>, remaining = () => Infinity): Promise<T> {
-  return during({ remaining }, work);
+export function approvedSend<T>(work: () => Promise<T>, remaining = () => Infinity, posting = currentApproval()?.posting): Promise<T> {
+  return during({ remaining, ...(posting && { posting }) }, work);
 }
 
 /**

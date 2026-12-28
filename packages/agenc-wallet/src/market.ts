@@ -447,7 +447,7 @@ export async function findTaskGate(
  * Where these approvers keep their approval of a service or a job, and the settings that name the first of them: what the
  * two gates above read, for a look that takes it with the rest (at-once.ts). An approver missing here is read by the gate.
  */
-export async function gateAccounts(words: { listing: Address; hash: Uint8Array } | { task: Address; hash: Uint8Array }, approvers: readonly Address[]): Promise<Address[]> {
+export async function gateAccounts(words: { listing: Address; hash: Uint8Array } | { task: Address; hash: Uint8Array }, approvers: readonly Address[], currentOnly = false): Promise<Address[]> {
   const jobSpecHash = words.hash;
   const pdas = await Promise.all([findModerationConfigPda(),
     ...approvers.flatMap((moderator, i) => [
@@ -456,7 +456,9 @@ export async function gateAccounts(words: { listing: Address; hash: Uint8Array }
       ...(i > 0 ? [findModerationAttestorPda({ attestor: moderator })] : []),
     ]),
     // The gate asks here, too, before it goes on to the second one. The words of a new job are not approved yet.
-    ...("task" in words ? [facade.findLegacyTaskModerationPda({ task: words.task, jobSpecHash })]
+    // A newly paid gate normally has the current record. The legacy fallback
+    // remains a fresh read on a miss. Two activation looks now fit in eight.
+    ...("task" in words ? currentOnly ? [] : [facade.findLegacyTaskModerationPda({ task: words.task, jobSpecHash })]
       : approvers.length > 1 ? [facade.findLegacyListingModerationPda({ listing: words.listing, jobSpecHash })] : []),
   ]);
   return pdas.map(([key]) => key);

@@ -215,6 +215,23 @@ export function usdcRefundActivity(store: StateStore, s: WalletState, job: JobRe
     return { kind: "refunded" as const, text: `Refund transferred to ${destination} for ${job.title}.` };
 }
 
+/** The history pass and the verified activity can arrive in either order.
+ * Only show the actual net debit, once every posting receipt is here. */
+export function fillPostDebit(store: StateStore, state: WalletState, job: JobRecord, payer: Address) {
+  if (job.mint || job.kind !== "request" || job.payer !== "main") return;
+  const { hire, approval, activate } = job.signatures;
+  if (!hire || !approval || !activate) return;
+  const line = state.activity.find(a => a.kind === "hired" && a.jobId === job.id && a.signature === hire);
+  if (!line || line.lamports !== null) return;
+  let debit = 0n;
+  for (const signature of new Set([hire, approval, activate])) {
+    const row = state.moneyRows?.[signature + "/" + payer] ?? store.archive.change(payer, signature);
+    if (!row || row.failed !== false || row.signature !== signature || row.account !== payer) return;
+    debit -= BigInt(row.delta);
+  }
+  if (debit > 0n) line.lamports = String(debit);
+}
+
 /** A direct receipt read and either address stream can reach the same
  * signature. Enrich it once without repeating the activity. */
 export function indexChange(store: StateStore, s: WalletState, change: AccountChange, main: Address, own: ReadonlySet<string>,
@@ -229,6 +246,7 @@ export function indexChange(store: StateStore, s: WalletState, change: AccountCh
   if (previous && !enriches) return;
   (s.moneyRows ??= {})[key] = row;
   const job = row.jobId && s.jobs[row.jobId];
+  if (job && row.account === main) fillPostDebit(store, s, job, main);
   const refund = job && usdcRefundActivity(store, s, job, main, row);
   if (refund) {
     const note = s.activity.find(a => a.jobId === row.jobId && a.signature === row.signature && a.mint === USDC);

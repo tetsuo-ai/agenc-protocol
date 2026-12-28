@@ -114,3 +114,38 @@ export function batchStatuses(base: RpcTransport): RpcTransport {
     return new Promise<unknown>((resolve, reject) => batch.push({ request, payload, resolve, reject }));
   }) as RpcTransport;
 }
+
+/**
+ * Posts on one connection can add keys while a read waits for a paced turn.
+ * Seal it before dispatch. Even a caller arriving during the HTTP request
+ * needs a newer balance. A failed read leaves each decision its own retry.
+ */
+export function postReads() {
+  type Answer = { id: string; error?: unknown; result?: { value: unknown[] } };
+  type Group = { id: string; keys: string[]; answer: Promise<Answer> };
+  const waiting = new Map<string, Group>();
+  return async (request: Request, maximum: number, run: (depart: () => Request) => Promise<unknown>) => {
+    const payload = request.payload as { method: string; id: string; params: [string[], ...unknown[]] };
+    const [keys, ...options] = payload.params;
+    const key = JSON.stringify([payload.method, ...options]);
+    let group = waiting.get(key);
+    const all = new Set([...(group?.keys ?? []), ...keys]);
+    if (group && all.size <= maximum) group.keys = [...all];
+    else {
+      const clear = () => { if (waiting.get(key) === group) waiting.delete(key); };
+      const answer = run(() => {
+        clear();
+        return { ...request, payload: { ...payload, params: [group!.keys, ...options] } };
+      }).finally(clear) as Promise<Answer>;
+      group = { id: payload.id, keys: [...keys], answer };
+      waiting.set(key, group);
+    }
+    const answer = await group.answer;
+    if (answer.id !== group.id) throw new Error("Wrong posting batch.");
+    const result = answer.result;
+    if (answer.error) return { ...answer, id: payload.id };
+    if (!Array.isArray(result?.value) || result.value.length !== group.keys.length || result.value.includes(undefined))
+      throw new Error("Incomplete posting batch.");
+    return { ...answer, id: payload.id, result: { ...result, value: keys.map(k => result.value[group.keys.indexOf(k)]!) } };
+  };
+}

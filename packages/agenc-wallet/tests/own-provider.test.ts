@@ -268,3 +268,17 @@ it("takes a request of the app for a price or with a yes as something that someb
     expect(seen).toEqual(["price true", "yes true", "figures false", "terms true", "work false", "terms false"]);
   } finally { owner.close(); agent.close(); await server.close(); rmSync(folder, { recursive: true, force: true }); }
 });
+
+it.each(["rpc.example", "marketplace.agenc.tech"])("a signed post has the next paced turn ahead of approved reads on %s", async host => {
+  const time = clock(), limit = new RpcLimit({ ...rpcLimitFor(host), now: time.now, sleep: time.sleep });
+  const calls: string[] = [];
+  const ask = (method: string) => limit.run(async () => { calls.push(method); }, { wait: "approved", method });
+  // Drain the burst and leave enough reads to wait on both connections.
+  const reads = Array.from({ length: 16 }, () => ask("getMultipleAccounts"));
+  await new Promise(resolve => setImmediate(resolve));
+  const before = calls.length;
+  expect(before).toBeLessThan(reads.length);
+  await time.until(Promise.all([...reads, ask("sendTransaction")]));
+  expect(calls[before]).toBe("sendTransaction");
+  expect(calls).toHaveLength(17);
+});

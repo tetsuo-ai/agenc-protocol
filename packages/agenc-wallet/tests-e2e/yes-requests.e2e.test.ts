@@ -6,21 +6,22 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  address, compileTransaction, decompileTransactionMessage, generateKeyPairSigner, getCompiledTransactionMessageDecoder, getTransactionDecoder, getTransactionEncoder,
+  address, blockhash, compileTransaction, getBase58Decoder, getSignatureFromTransaction, decompileTransactionMessage, generateKeyPairSigner, getCompiledTransactionMessageDecoder, getTransactionDecoder, getTransactionEncoder,
   lamports, partiallySignTransaction, type Address,
 } from "@solana/kit";
 import {
   facade, findClaimPda, findCreateTaskHumanlessAuthorityRateLimitPda, findCreatorStatsPda, findProtocolConfigPda, findTaskJobSpecPda,
-  findTaskModerationPda, findTaskSubmissionPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskJobSpecDecoder, values,
+  findTaskModerationPda, findTaskSubmissionPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskDiscriminatorBytes, getTaskModerationDiscriminatorBytes, getTaskJobSpecDecoder, values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
-import { afterEach, expect, it } from "vitest";
-import { RpcLimit } from "../src/rpc-limit.js";
-import { approvedSend } from "../src/approved-send.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
+import { approvedSend, askedFor, shownFor, signedRpc } from "../src/approved-send.js";
 import { reviewAccounts } from "../src/review.js";
 import { sendDisputeTurnDown } from "../src/market.js";
 import { priorityFee, wireBudget } from "../src/priority-fee.js";
 import { signingLook, withSigningLook, RENT } from "../src/at-once.js";
+import { WalletError } from "../src/errors.js";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS, type Chain } from "../src/chain.js";
 import { parseUsdc } from "../src/client/format.js";
 import type { WalletEvent } from "../src/client/protocol.js";
@@ -39,11 +40,26 @@ let close: (() => Promise<void>) | undefined;
 afterEach(async () => { await close?.(); close = undefined; });
 
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
-type Asked = { method: string; keys: string[]; commitment?: string };
+type Asked = { method: string; keys: string[]; commitment?: string; replace?: boolean };
 type Row = Awaited<ReturnType<MarketServices["listServices"]>>[number];
 
+// LiteSVM has just one live hash. Keep signature and program verification
+// in the VM, but give each test block its own hash and enforce its lifetime at RPC.
+function blocks(ms: number) {
+  const start = Date.now(), heights = new Map<string, number>();
+  const height = () => Math.floor((Date.now() - start) / ms) + 100;
+  const left = (hash: string) => ((heights.get(hash) ?? -Infinity) - height()) * ms;
+  const lives = new Map<string, number>();
+  const latest = () => {
+    const at = height(), hash = blockhash(getBase58Decoder().decode(createHash("sha256").update(String(at)).digest()));
+    heights.set(hash, at + 149);
+    return { blockhash: hash, lastValidBlockHeight: at + 149 };
+  };
+  return { latest, height, left, lives };
+}
+
 /** A person's wallet beside a marketplace with a service in USDC and one in SOL. It writes down what it is asked for. */
-async function market(receipt?: { signature: string; final: boolean }, timing?: ReturnType<typeof networkClock>) {
+async function market(receipt?: { signature: string; final: boolean }, timing?: Pick<ReturnType<typeof networkClock>, "request" | "reply">, pace?: RpcLimit, chainClock?: ReturnType<typeof blocks>) {
   const fixture = await startupHire(), { svm, sandbox, table, worker, providerAgent, setBalance } = fixture, { moderator } = sandbox.market;
   const price = Buffer.alloc(134);
   price.set(Buffer.from("22f123639d7ef4cd", "hex"));
@@ -62,25 +78,39 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
   const services: Row[] = [
     { ...row, listing: fixture.listing, name: "Salt report", mint: USDC, priceLamports: 2_000_000n, operatorFeeBps: 100, operator: fixture.operator, specHashHex: values.bytesToHex(fixture.listingSpecHash) },
     { ...row, listing: poem, name: "Salt poem", priceLamports: 30_000_000n, operatorFeeBps: 0, operator: null, specHashHex: values.bytesToHex(specHash) }];
+  if (chainClock) svm.withBlockhashCheck(false);
   const rpc = vmRpc(svm), asked: Asked[] = [], context = () => ({ slot: Number(svm.getClock().slot) });
   /** What others ask on this connection is not the wallet's. */
   let rejectUnits = 0, exhaust: boolean | undefined, said: { err: unknown; logs: string[] } | undefined;
   let disconnected = false, missed = 0;
-  const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 8, now: () => Date.now() + missed });
+  const limit = pace ?? new RpcLimit({ ratePerSecond: Infinity, burst: 8, now: () => Date.now() + missed });
   let quiet = 0, onRequest: ((request: Asked) => void | Promise<void>) | undefined;
   const aside = async <T>(work: () => Promise<T>) => { quiet++; try { return await work(); } finally { quiet--; } };
   const chain: Chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", limit, rewardLookupTable: { address: table, mint: USDC },
     transport: async ({ payload }) => {
       if (disconnected) { missed += 180_000; throw new Error("Offline"); }
       const request = payload as Parameters<typeof rpc.respond>[0], keys = request.params?.[0];
+      const config = request.params?.[1] as { commitment?: string; replaceRecentBlockhash?: boolean } | undefined;
+      let expired = false;
+      if (chainClock && (request.method === "sendTransaction" || (request.method === "simulateTransaction" && !config?.replaceRecentBlockhash))) {
+        const tx = getTransactionDecoder().decode(Buffer.from(String(keys), "base64"));
+        const life = chainClock.left(getCompiledTransactionMessageDecoder().decode(tx.messageBytes).lifetimeToken);
+        expired = life < 0;
+        if (request.method === "sendTransaction") {
+          const signature = getSignatureFromTransaction(tx);
+          if (!chainClock.lives.has(signature)) chainClock.lives.set(signature, life);
+        }
+      }
       if (!quiet) {
-        const config = request.params?.[1] as { commitment?: string } | undefined;
         const entry = { method: request.method, keys: Array.isArray(keys) ? keys as string[] : [String(keys)],
+          ...(request.method === "simulateTransaction" && { replace: config?.replaceRecentBlockhash === true }),
           ...(request.method === "getTransaction" && { commitment: config?.commitment ?? "finalized" }) };
         asked.push(entry);
         await onRequest?.(entry);
         await timing?.request(entry.method);
       }
+      if (expired && request.method === "sendTransaction")
+        return { jsonrpc: "2.0", id: request.id, error: { code: -32002, message: "Blockhash not found", data: { err: "BlockhashNotFound", logs: [] } } } as never;
       if (request.method === "sendTransaction" && rejectUnits > 0) {
         rejectUnits--;
         return { jsonrpc: "2.0", id: request.id, error: { code: -32002, message: "Simulation failed",
@@ -90,10 +120,22 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
       const result = request.method === "getTransaction" && keys === receipt?.signature && !receipt?.final ? null
         : request.method === "getSignatureStatuses" && receipt?.final && Array.isArray(keys) && keys.length === 1 && keys[0] === receipt.signature
           ? { context: context(), value: [{ err: null, confirmationStatus: "finalized" }] }
-        : request.method === "getEpochInfo" ? { blockHeight: 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
-        : request.method === "isBlockhashValid" ? { context: context(), value: true } : rpc.respond(request);
+        : expired ? { context: context(), value: { err: "BlockhashNotFound" } }
+        : chainClock && request.method === "getLatestBlockhash" ? { context: context(), value: chainClock.latest() }
+        : request.method === "getEpochInfo" ? { blockHeight: chainClock?.height() ?? 100, absoluteSlot: context().slot, epoch: 0, slotIndex: 0, slotsInEpoch: 432_000 }
+        : request.method === "isBlockhashValid" ? { context: context(), value: !chainClock || chainClock.left(String(keys)) >= 0 } : rpc.respond(request);
+      if (pace && request.method === "simulateTransaction" && config?.replaceRecentBlockhash) {
+        Object.assign((result as { value: object }).value, { replacementBlockhash: chainClock?.latest() ?? { blockhash: svm.latestBlockhash(), lastValidBlockHeight: 200 } });
+      }
       if (!quiet) timing?.reply(request.method, keys, result);
       return { jsonrpc: "2.0", id: request.id, result } as never;
+    } });
+  // The moderator has its own connection. Its calls must neither consume a
+  // wallet turn nor hide a concurrent wallet request from the counter.
+  const moderatorChain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+    transport: async ({ payload }) => {
+      const request = payload as Parameters<typeof rpc.respond>[0];
+      return { jsonrpc: "2.0", id: request.id, result: rpc.respond(request) } as never;
     } });
   const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-")), clock = { ahead: 0 };
   const secret = randomBytes(32);
@@ -112,16 +154,17 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     },
     async publishJobSpec(input) { asked.push({ method: "publish", keys: [] }); await timing?.request("publish"); return sandbox.services.publishJobSpec(input); },
     // The approver sizes and prices its transaction by itself, as the genuine one does.
-    attestTask: input => aside(async () => {
+    async attestTask(input) {
       asked.push({ method: "attest", keys: [] });
       await timing?.request("attest");
       const payment = await sandbox.services.attestTask(input);
       if (!payment) return null;
       const message = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(payment.transaction).messageBytes);
-      const body = decompileTransactionMessage(message as Parameters<typeof decompileTransactionMessage>[0]), budget = await chain.computeBudgetFor!(input.payer, body.instructions);
+      if (chainClock) Object.assign(message, { lifetimeToken: chainClock.latest().blockhash });
+      const body = decompileTransactionMessage(message as Parameters<typeof decompileTransactionMessage>[0]), budget = await moderatorChain.computeBudgetFor!(input.payer, body.instructions);
       const priced = compileTransaction({ ...body, instructions: [getSetComputeUnitLimitInstruction(budget.computeUnitLimit), getSetComputeUnitPriceInstruction(budget.computeUnitPrice), ...body.instructions] } as Parameters<typeof compileTransaction>[0]);
       return { ...payment, transaction: Uint8Array.from(getTransactionEncoder().encode(await partiallySignTransaction([moderator.signer.keyPair], priced))) };
-    }) } });
+    } } });
   const wallet = await open();
   let current = wallet;
   const restart = async () => {
@@ -827,4 +870,284 @@ it("checks sponsored USDC returns against Main's open debits at quote and signat
   await expect.soft(quote()).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
   await expect(f.wallet.confirmTransfer(earlier.id)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
   expect(f.sent()).toBe(0);
+});
+
+// Advance the limiter and the wire on the same clock. Give local signing
+// and address derivation time to run between network answers.
+async function postingList(size: number, own: boolean, delay = false, blockMs = 220) {
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const timers = new Map<() => void, number>();
+  const sleep = (ms: number) => new Promise<void>(resolve => timers.set(resolve, now + Math.ceil(ms)));
+  const tick = setInterval(() => {
+    if (timers.size) now = Math.min(now + 25, ...timers.values());
+    for (const [done, at] of timers) if (at <= now) { timers.delete(done); done(); }
+  }, 1);
+  try {
+    const chainClock = blocks(blockMs);
+    const delayed = new Map<string, string>();
+    class Queue extends RpcLimit {
+      override run<T>(call: () => Promise<T>, options?: Parameters<RpcLimit["run"]>[1]) {
+        return super.run(async () => {
+          if (delay && options?.method === "sendTransaction" && delayed.size < 3) {
+            const signature = signedRpc.getStore()?.original;
+            const job = signature && Object.values(f.journal().jobs).find(j => j.signatures.hire === signature || j.postingSend?.signature === signature);
+            // Stall a different job at each step, after its signature is durable.
+            const step = job && (job.postingSend?.step ?? "hire");
+            if (job && step && !delayed.has(job.id) && step === ["hire", "approval", "activate"][delayed.size] && f.sent() >= 3 + 9 * delayed.size) {
+              delayed.set(job.id, step);
+              await sleep(30_000);
+            }
+          }
+          return call();
+        }, options);
+      }
+    }
+    const limit = new Queue({ ...rpcLimitFor(own ? "rpc.invalid" : "marketplace.agenc.tech"), now: () => now, sleep });
+    const sent = new Map<string, number>();
+    const f: Awaited<ReturnType<typeof market>> = await market(undefined, {
+      async request() { await sleep(150); },
+      reply(method, keys, result) {
+        if (method === "sendTransaction") sent.set(String(result), now - 150);
+        if (method === "getSignatureStatuses") {
+          const { value } = result as { value: unknown[] };
+          for (const [i, key] of (keys as string[]).entries()) if (now - (sent.get(key) ?? 0) < 1300) value[i] = null;
+        }
+      },
+    }, limit, chainClock);
+    const { wallet } = f;
+    const start = now, before = f.svm.getBalance(f.main)!;
+    f.asked.length = 0;
+    const open: number[] = [];
+    const release = new Map<string, () => void>();
+    wallet.on(event => {
+      if (event.type !== "job") return;
+      if (event.submitted) release.get(event.submitted.id)?.();
+      if (event.confirmed?.job.publicationVerified) open.push(now - start);
+    });
+    const prices = async (from: number) => {
+      const list = [];
+      for (let i = from; i < size; i++) list.push((await askedFor(() => wallet.quotePost({
+        request: `Write a poem about island ${i}.`, reward: { usdCents: 50 }, idempotencyKey: `list-${from}-${i}`,
+      }))).approval!);
+      await shownFor(() => wallet.overview({ fresh: true }));
+      return list;
+    };
+    const [first, ...others] = await prices(0);
+    expect(first!.firstRecordRent).toBeTruthy();
+    expect((await wallet.decideApproval(first!.id, true)).publicationVerified).toBe(true);
+    // The panel reprices the remaining rows once. Each group can start as
+    // soon as all the funding sends in the preceding group are acknowledged.
+    const pending = others.length ? await prices(1) : [];
+    const quotes = [first!, ...pending];
+    const answers: ReturnType<typeof wallet.decideApproval>[] = [];
+    while (pending.length) {
+      const group = pending.splice(0, pending[0]!.parallelPosts ?? 1);
+      const submitted = group.map(q => {
+        expect(q.firstRecordRent).toBeUndefined();
+        const signal = new Promise<void>(resolve => release.set(q.id, resolve));
+        const answer = wallet.decideApproval(q.id, true);
+        answers.push(answer);
+        return Promise.race([signal, answer]);
+      });
+      const replies = await Promise.all(submitted);
+      if (replies.some(job => job && !job.publicationVerified)) break;
+    }
+    const jobs = await Promise.all(answers);
+    const counts: Record<string, number> = {};
+    for (const { method } of f.asked) if (method !== "publish" && method !== "attest") counts[method] = (counts[method] ?? 0) + 1;
+    const calls = Object.values(counts).reduce((a, b) => a + b, 0);
+    const lives = [...chainClock.lives.values()].sort((a, b) => a - b);
+    const median = (lives[Math.floor(lives.length / 2)]! + lives[Math.floor((lives.length - 1) / 2)]!) / 2;
+    process.stdout.write(JSON.stringify({ size, own, blockMs, delayed: [...delayed.values()], verified: open.length, min: lives[0], median, left: String(f.svm.getBalance(f.main)), counts, calls, first: open[0], second: open[1], last: open.at(-1), done: now - start }, null, 2) + "\n");
+    expect(lives[0]).toBeGreaterThanOrEqual(15_000);
+    expect(lives).toHaveLength(3 * size);
+    expect(jobs.map(j => j.status)).toEqual(Array(size - 1).fill("waiting"));
+    expect(open).toHaveLength(size);
+    expect(f.sent()).toBe(3 * size);
+    const accounts = [...new Set(f.sends.flatMap(send => send.keys))].map(key => f.svm.getAccount(key));
+    for (const tag of [getTaskDiscriminatorBytes(), getTaskModerationDiscriminatorBytes()])
+      expect(accounts.filter(account => account.exists && tag.every((byte, i) => byte === account.data[i]))).toHaveLength(size);
+    const deposits = quotes.reduce((sum, q) => sum + BigInt(q.total!.lamports) - BigInt(q.networkFees!.lamports) - BigInt(q.cancellationRent!.lamports), 0n);
+    expect(f.svm.getBalance(f.main)).toBe(before - deposits - f.sends.reduce((sum, send) => sum + BigInt(send.fee), 0n));
+    expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
+    if (delay) expect([...delayed.values()]).toEqual(["hire", "approval", "activate"]);
+    else expect(calls).toBeLessThanOrEqual(size === 1 ? 20 : 14 * size);
+    expect(counts.getTransaction ?? 0).toBe(0);
+    if (!own) expect(f.asked.filter(q => q.method === "getMultipleAccounts").every(q => q.keys.length <= 8)).toBe(true);
+  } finally { clearInterval(tick); clock.mockRestore(); }
+}
+
+it.each([[1, true], [12, true], [12, false], [54, true], [54, false]] as const)(
+  "counts the Solana calls for %i requests (own %s)", (size, own) => postingList(size, own));
+it("posts all twelve when three signed sends age in the queue", () => postingList(12, false, true));
+it("posts 54 over AgenC with a block every 200 ms", () => postingList(54, false, false, 200));
+
+it.each(["lost reply", "refused send", "stale blockhash", "quit"])("settles a list once after a %s", async fault => {
+  let now = Date.now(), attempts = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 8, now: () => now, sleep: async ms => { now += ms; } });
+    const f = await market(undefined, {
+      async request() {},
+      reply(method) {
+        if (method === "sendTransaction" && ++attempts === 5 && fault === "lost reply") throw new Error("socket hang up");
+      },
+    }, limit);
+    const { wallet, main, svm } = f;
+    const before = svm.getBalance(main)!;
+    const quote = async (request: string) => (await wallet.quotePost({ request, reward: { usdCents: 50 } })).approval!;
+    const first = await quote("Write about the sea.");
+    const initial = await quote("Write about the hills.");
+    f.asked.length = 0;
+    expect((await wallet.decideApproval(first.id, true)).publicationVerified).toBe(true);
+    const reads = f.asked.map(q => q.method);
+    const second = await quote(initial.request);
+    expect(BigInt(second.total!.lamports)).toBe(BigInt(initial.total!.lamports) - BigInt(first.firstRecordRent!.lamports));
+    let closing: Promise<void> | undefined;
+    if (fault === "quit") wallet.on(event => {
+      if (event.type === "job" && event.submitted?.id === second.id) {
+        f.disconnect();
+        closing = wallet.close();
+      }
+    });
+    if (fault === "refused send") f.refuse(1, false, { err: "BlockhashNotFound", logs: [] });
+    if (fault === "stale blockhash") {
+      const was = svm.latestBlockhash();
+      svm.expireBlockhash();
+      expect(svm.latestBlockhash()).not.toBe(was);
+      now += 30_000;
+    }
+    const result = await wallet.decideApproval(second.id, true).catch(error => {
+      if (fault !== "quit") throw error;
+    });
+    if (fault === "quit") {
+      expect(closing).toBeDefined();
+      await closing;
+      expect(f.sent()).toBe(4);
+    } else expect(result?.status).toBe(fault === "refused send" ? "failed" : "waiting");
+    const reopened = await f.restart();
+    await reopened.tick();
+    const replay = await reopened.decideApproval(second.id, true);
+    const paid = fault === "refused send" ? [first] : [first, second];
+    expect(replay.status).toBe(paid.length === 2 ? "waiting" : "failed");
+    const keys = new Set(f.sends.flatMap(send => send.keys));
+    const tasks = [...keys].filter(key => {
+      const account = svm.getAccount(key);
+      return account.exists && getTaskDiscriminatorBytes().every((byte, i) => byte === account.data[i]);
+    });
+    const deposits = paid.reduce((sum, q) => sum + BigInt(q.total!.lamports) - BigInt(q.networkFees!.lamports) - BigInt(q.cancellationRent!.lamports), 0n);
+    const fees = f.sends.reduce((sum, send) => sum + BigInt(send.fee), 0n);
+    process.stdout.write(JSON.stringify({ fault, tasks: tasks.length, left: String(svm.getBalance(main)), fees: String(fees) }) + "\n");
+    expect(tasks).toHaveLength(paid.length);
+    expect(f.sent()).toBe(paid.length * 3);
+    expect(svm.getBalance(main)).toBe(before - deposits - fees);
+    expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
+    await reopened.readMoneyHistory();
+    const line = (await reopened.listActivity()).find(a => a.jobId === first.jobId && a.kind === "hired");
+    expect(line?.amount?.lamports).toBe(String(before - BigInt(f.sends[2]!.postBalances[0]!)));
+    expect(reads).not.toContain("getTransaction");
+    expect(reads.filter(m => m === "getLatestBlockhash")).toHaveLength(1);
+  } finally { clock.mockRestore(); }
+});
+
+it("keeps a signed post off the wire when its turn arrives too late", async () => {
+  let now = Date.now(), delayed = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  class Delayed extends RpcLimit {
+    override run<T>(call: () => Promise<T>, options?: Parameters<RpcLimit["run"]>[1]) {
+      return super.run(() => {
+        if (options?.method === "sendTransaction") {
+          delayed++;
+          now += 30_000;
+        }
+        return call();
+      }, options);
+    }
+  }
+  try {
+    const limit = new Delayed({ ratePerSecond: Infinity, burst: 8, now: () => now, sleep: async ms => { now += ms; } });
+    const f = await market(undefined, undefined, limit);
+    const before = f.svm.getBalance(f.main);
+    const post = (await f.wallet.quotePost({ request: "Write about the wind.", reward: { usdCents: 50 } })).approval!;
+    const result = await f.wallet.decideApproval(post.id, true);
+    expect(delayed).toBe(3);
+    expect(f.asked.filter(q => q.method === "sendTransaction")).toHaveLength(0);
+    expect(f.sent()).toBe(0);
+    expect(f.svm.getBalance(f.main)).toBe(before);
+    expect(result.publicationVerified).not.toBe(true);
+  } finally { clock.mockRestore(); }
+});
+
+it.each(["caught up", "still behind", "fee rose", "other error"])("checks the moderator hash when the node is %s", async fault => {
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 8, now: () => now, sleep: async ms => { now += ms; } });
+    const probes: number[] = [];
+    const f = await market(undefined, {
+      async request() {},
+      reply(method, _keys, result) {
+        if (method !== "simulateTransaction") return;
+        probes.push(now);
+        const { value } = result as { value: { err: unknown; fee: number } };
+        if (fault === "other error") value.err = "AccountNotFound";
+        else if (probes.length <= (fault === "caught up" ? 1 : 2)) value.err = "BlockhashNotFound";
+        else if (fault === "fee rose") value.fee++;
+      },
+    }, limit);
+    const q = (await f.wallet.quotePost({ request: "Write about the wind.", reward: { usdCents: 50 } })).approval!;
+    const result = await f.wallet.decideApproval(q.id, true);
+    const sims = f.asked.filter(q => q.method === "simulateTransaction");
+    expect(sims.map(q => q.replace)).toEqual(fault === "other error" ? [false] : fault === "caught up" ? [false, false] : [false, false, true]);
+    if (probes.length > 1) expect(probes[1]! - probes[0]!).toBe(500);
+    expect(new Set(sims.map(q => q.keys[0])).size).toBe(1);
+    const paid = fault === "caught up" || fault === "still behind";
+    expect(!!result.publicationVerified).toBe(paid);
+    expect(f.sent()).toBe(paid ? 3 : 1);
+  } finally { clock.mockRestore(); }
+});
+
+it.each([1, 2, 3])("retries a NETWORK error before first dispatch at step %i", async step => {
+  let now = Date.now(), attempts = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let missed: string | undefined;
+  class Offline extends RpcLimit {
+    override run<T>(call: () => Promise<T>, options?: Parameters<RpcLimit["run"]>[1]) {
+      return super.run(() => {
+        if (options?.method === "sendTransaction" && ++attempts === step) {
+          missed = signedRpc.getStore()?.original;
+          throw new WalletError("NETWORK", "Offline");
+        }
+        return call();
+      }, options);
+    }
+  }
+  try {
+    const limit = new Offline({ ratePerSecond: Infinity, burst: 8, now: () => now, sleep: async ms => { now += ms; } });
+    const f = await market(undefined, undefined, limit, blocks(220));
+    const q = (await f.wallet.quotePost({ request: "Write about the wind.", reward: { usdCents: 50 } })).approval!;
+    const result = await f.wallet.decideApproval(q.id, true);
+    expect(result.publicationVerified).toBe(true);
+    expect(attempts).toBe(4);
+    expect(missed).toBeTruthy();
+    expect(f.sends.map(tx => tx.signature)).not.toContain(missed);
+    expect(f.sent()).toBe(3);
+    expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
+  } finally { clock.mockRestore(); }
+});
+
+it("keeps a funding signature when NETWORK comes from the connection after handoff", async () => {
+  const f = await market();
+  const q = (await f.wallet.quotePost({ request: "Write about the wind.", reward: { usdCents: 50 } })).approval!;
+  f.on(({ method }) => {
+    if (method === "sendTransaction") throw new WalletError("NETWORK", "No answer");
+  });
+  const result = await f.wallet.decideApproval(q.id, true);
+  expect(result.publicationVerified).not.toBe(true);
+  const handed = f.asked.filter(q => q.method === "sendTransaction");
+  expect(handed).toHaveLength(1);
+  const job = f.journal().jobs[q.jobId]!;
+  expect(job.hireTransaction).toBe(handed[0]!.keys[0]);
+  expect(f.held().sol).toBeGreaterThan(0n);
 });

@@ -247,9 +247,9 @@ function limitFor(used: bigint) {
   return Math.min(MAX_UNITS, Number((used * BigInt(100 + COMPUTE_MARGIN_PERCENT) + 99n) / 100n));
 }
 
-async function probe(rpc: FeeRpc, tx: Transaction) {
+async function probe(rpc: FeeRpc, tx: Transaction, replaceRecentBlockhash = true) {
   const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), {
-    encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true,
+    encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash,
   }).send();
   return { tx, value };
 }
@@ -291,6 +291,7 @@ export async function estimateBudget(
   configuredFloor = 0n,
   lookupTables?: AddressesByLookupTableAddress,
   workPreview = false,
+  payment?: { transaction: Transaction; waitForNode: () => Promise<void> },
 ) {
   const transaction = simulationTransaction(payer, instructions, { computeUnitLimit: MAX_UNITS, computeUnitPrice: 0n }, lookupTables);
   const terms = feeQuote.getStore();
@@ -316,9 +317,22 @@ export async function estimateBudget(
   if (key && size && (workPreview || terms?.checked?.has(key))) {
     return { ...await priceFor(size), key, reused: true };
   }
-  const [sizing, price] = await Promise.all([probe(rpc, transaction), currentApproval() ? sample() : undefined]);
+  const sizePayment = async () => {
+    if (!payment) return probe(rpc, transaction);
+    // The moderator and this node can be a couple of slots apart. Try its
+    // exact packet twice. Replacement affects simulation only, never signing.
+    const exact = () => probe(rpc, payment.transaction, false);
+    const first = await exact();
+    if (first.value.err !== "BlockhashNotFound") return first;
+    await payment.waitForNode();
+    const second = await exact();
+    return second.value.err === "BlockhashNotFound" ? probe(rpc, payment.transaction) : second;
+  };
+  const [sizing, price] = await Promise.all([sizePayment(), currentApproval() ? sample() : undefined]);
   sampled = price;
   const { value } = sizing;
+  if (payment && (value.err !== null || value.fee !== operationFee(payment.transaction)))
+    throw new WalletError("PRICE_CHANGED", "The moderator payment or network fee changed. Review a new payment.");
   // A transfer of the entire balance leaves just its priority fee in the
   // zero-price probe. Rent is checked after execution, so its CU count is complete.
   const payerRent =
