@@ -114,10 +114,10 @@ export function t(
   options?: TranslateOptions,
 ): string {
   const catalog: StringCatalog = options?.catalog ?? EN_STRINGS;
-  const template = catalog[id] ?? id;
+  const template = Object.hasOwn(catalog, id) ? (catalog[id] ?? id) : id;
   if (vars === undefined) return template;
   return template.replace(/\{(\w+)\}/g, (match, key: string) => {
-    const value = vars[key];
+    const value = Object.hasOwn(vars, key) ? vars[key] : undefined;
     return value === undefined ? match : String(value);
   });
 }
