@@ -14,7 +14,7 @@ import {
   findTaskModerationPda, findTaskSubmissionPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskDiscriminatorBytes, getTaskModerationDiscriminatorBytes, getTaskJobSpecDecoder, values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { approvedSend, askedFor, shownFor, signedRpc } from "../src/approved-send.js";
 import { reviewAccounts } from "../src/review.js";
@@ -361,6 +361,85 @@ it.each([["pay", 13, 3], ["change", 11, 2], ["reject", 11, 4]] as const)("a deci
   const before = steps[0]!.slice(0, steps[0]!.findIndex(({ method }) => method === "simulateTransaction")).slice(-3).flatMap(({ keys }) => keys);
   expect(before).toEqual(expect.arrayContaining([task, submission, config]));
 }, 90_000);
+
+// Hold all calls that left together until the next answer. Count dependencies, not milliseconds.
+async function transferMarket() {
+  const now = Date.now;
+  let elapsed = 0;
+  const time = vi.spyOn(Date, "now").mockImplementation(() => now() + elapsed);
+  onTestFinished(() => { time.mockRestore(); });
+  const f = await market(undefined, undefined, new RpcLimit({ ratePerSecond: 1000, burst: 8, adaptive: true }));
+  const agent = address(f.journal().agents[f.agentId]!.address);
+  f.sandbox.fund(agent, 2_000_000_000n);
+  await f.setBalance(agent, 4_000_000n);
+  elapsed = 61_000; // Let the clock and the price read at agent creation expire.
+  const rounds: string[][] = [];
+  let reply: Promise<void> | undefined;
+  f.asked.length = 0;
+  f.on(({ method }) => {
+    if (!reply) {
+      rounds.push([]);
+      reply = new Promise(resolve => setTimeout(() => { reply = undefined; resolve(); }, 10));
+    }
+    rounds.at(-1)!.push(method);
+    return reply;
+  });
+  return { ...f, rounds, agent, outside: address("11111111111111111111111111111113") };
+}
+
+it.each((["fund", "reclaim", "withdraw", "agent withdrawal"] as const).flatMap(kind =>
+  (["fixed", "all", "USDC"] as const).map(asset => ({ kind, asset }))))("quotes $kind ($asset) in two rounds with the same amounts", async ({ kind, asset }) => {
+  const { main, agent, agentId, outside, rounds, wallet, asked } = await transferMarket();
+  const target = kind === "agent withdrawal" ? { kind: "withdraw" as const, to: outside, agentId }
+    : kind === "withdraw" ? { kind, to: outside } : { kind, agentId };
+  const from = kind === "fund" || kind === "withdraw" ? main : agent;
+  const to = kind === "fund" ? agent : kind === "reclaim" ? main : outside;
+  const q = await wallet.quoteTransfer(asset === "USDC"
+    ? { ...target, asset, amount: { units: "1000000" } }
+    : { ...target, asset: "SOL", amount: asset === "all" ? "all" : { usdCents: 5000 } });
+  const sol = from === main ? 5_000_000_000 : 2_000_000_000;
+  expect(q).toMatchObject({ payer: from, recipient: to });
+  if (asset === "USDC") {
+    const rent = to === outside ? 2_039_280 : 0;
+    const fee = kind === "reclaim" ? 10026 : rent ? 5044 : 5026;
+    const payer = kind === "reclaim" ? main : from;
+    expect(q).toMatchObject({ feePayer: payer, createRecipientAccount: !!rent, rent: { lamports: String(rent) },
+      fee: { lamports: String(fee) }, credit: { units: "1000000" }, retained: { units: from === main ? "9000000" : "3000000" },
+      maximumDebit: { lamports: String(fee + rent) }, retainedSol: { lamports: String((payer === main ? 5_000_000_000 : sol) - fee - rent) } });
+    expect(asked.find(a => a.method === "getRecentPrioritizationFees")?.keys.sort()).toEqual([payer, await ata(from), await ata(to)].sort());
+  } else {
+    const credit = asset === "fixed" ? 500_000_000 : sol - 5026 - (kind === "reclaim" ? 0 : 2_985_160);
+    expect(q).toMatchObject({ fee: { lamports: "5026" }, credit: { lamports: String(credit) },
+      retained: { lamports: String(sol - credit - 5026) }, maximumDebit: { lamports: String(credit + 5026) } });
+    expect(asked.find(a => a.method === "getRecentPrioritizationFees")?.keys.sort()).toEqual([from, to].sort());
+  }
+  expect(rounds.map(row => row.sort())).toEqual([["getMultipleAccounts", "getRecentPrioritizationFees"], ["simulateTransaction"]]);
+  expect(asked.find(a => a.method === "getMultipleAccounts")?.keys).toEqual(expect.arrayContaining([from, to, CLOCK, RENT, PYTH_SOL_USD_ACCOUNT]));
+});
+
+it("checks a new recipient, insufficient funds and a change after the transfer quote", async () => {
+  const { main, wallet, outside, sandbox, sent, rounds } = await transferMarket();
+  const request = { kind: "withdraw", to: outside, asset: "SOL" } as const;
+  await expect(wallet.quoteTransfer({ ...request, amount: { lamports: "1" } })).rejects.toThrow(/first payment/);
+  await expect(wallet.quoteTransfer({ ...request, amount: { usdCents: 60000 } })).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+  expect(rounds.flat()).not.toContain("simulateTransaction");
+  rounds.length = 0;
+  const quote = await wallet.quoteTransfer({ ...request, amount: { lamports: "10000000" } });
+  expect.soft(rounds).toHaveLength(2);
+  sandbox.fund(main, 1_000_000n);
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(sent()).toBe(0);
+});
+
+it("refuses a dollar transfer without a price in the first round", async () => {
+  const { wallet, outside, svm, rounds } = await transferMarket();
+  const price = svm.getAccount(PYTH_SOL_USD_ACCOUNT);
+  if (!price.exists) throw Error("Price account missing");
+  svm.setAccount({ ...price, data: new Uint8Array(price.data.length) });
+  await expect(wallet.quoteTransfer({ kind: "withdraw", to: outside, amount: { usdCents: 5000 } }))
+    .rejects.toMatchObject({ code: "NETWORK", message: "Dollar prices are not available right now. Try again in a moment." });
+  expect(rounds).toHaveLength(1);
+});
 
 it("money sent out and a cancel ask little, too", async () => {
   const { wallet, main, yes, hire } = await market(), { address: to } = await generateKeyPairSigner();

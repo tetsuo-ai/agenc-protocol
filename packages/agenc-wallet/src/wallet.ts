@@ -2118,11 +2118,11 @@ export class AgencWallet {
    * SOL the job in hand of a bot still needs beside the network's minimum: fees, and the rent that the record of a first
    * delivery holds until the job is paid. Zero without such a job. Behind the owner's lock nobody fills its wallet up again.
    */
-  async #jobInHandNeeds(agentId: string, step: WorkAction = "submit"): Promise<bigint> {
+  async #jobInHandNeeds(agentId: string, step: WorkAction = "submit", chain = this.#chain): Promise<bigint> {
     if (!this.ownerGuard || !this.worksByHand(agentId) || !this.#earn.hasUnfinishedJob(agentId)) return 0n;
     const fees = 2n * this.#chain.transferFeeLamports;
     if (step !== "submit" || loadWorkerState(this.#earn.stateDir(agentId)).openClaim?.revisionSubmissionCount) return fees;
-    return fees + (await readClaimAccountRentMinimums(space => this.#chain.getMinimumBalanceForRentExemption(space))).submission;
+    return fees + (await readClaimAccountRentMinimums(space => chain.getMinimumBalanceForRentExemption(space))).submission;
   }
 
   /**
@@ -3138,11 +3138,36 @@ export class AgencWallet {
     }
     await this.#checkMoneyPending(payer);
     if (intent.asset === "USDC" && intent.kind === "reclaim") await this.#checkMoneyPending(this.mainAddress);
-    const chainExpires = await this.#chain.clusterTime() + 120;
-    const quote = await feeQuote.run({ prices: new Map(), transferSizes: this.#transferSizes },
-      () => this.#transferTerms(intent, operationId(), this.#now() + 120_000));
-    this.#saveTransfer({ quote, request: intent, chainExpires });
-    return quote;
+    return feeQuote.run({ prices: new Map(), transferSizes: this.#transferSizes }, async () => {
+      const { look, rate } = await this.#transferLook(intent);
+      const chainExpires = await look.clusterTime() + 120;
+      const quote = await this.#transferTerms(intent, operationId(), this.#now() + 120_000, look, undefined, rate);
+      this.#saveTransfer({ quote, request: intent, chainExpires });
+      return quote;
+    });
+  }
+
+  async #transferLook(request: TransferRequest) {
+    // The local sandbox supplies balances and rent directly, without RPC batching.
+    if (!this.#chain.unitPriceFor || !this.#chain.quoteFee) return { look: this.#chain };
+    const { from, to, feePayer } = this.#transferParties(request);
+    const accounts = await this.#transferAccounts(request, from, to, feePayer);
+    // Creating the recipient's token account writes the same addresses as sending to it.
+    // quoteFee finds this sample by its exact write locks. Only sizing needs the amounts first.
+    const writable = request.asset === "USDC" ? [feePayer, await ata(from), await ata(to)] : [from, to];
+    const dollars = request.amount !== "all" && "usdCents" in request.amount;
+    const [look, rate] = await Promise.all([
+      atOnce(this.#chain, accounts), dollars ? this.#freshRate() : this.#displayRate(), this.#chain.unitPriceFor(writable),
+    ]);
+    return { look, rate };
+  }
+
+  async #transferAccounts(request: TransferRequest, from: Address, to: Address, feePayer: Address) {
+    const owners = request.amount === "all" ? from === this.mainAddress ? this.#walletIds().map(wallet => wallet.address) : [from] : undefined;
+    const accounts = request.asset === "USDC" || owners
+      ? (await this.#panelKeys([{ address: from }, { address: to }], true, owners)).keys : [from, to];
+    if (request.asset === "USDC" || owners) accounts.push((await findCreatorStatsPda({ authority: feePayer }))[0]);
+    return [...accounts, RENT];
   }
 
   #saveTransfer(entry: TransferReservation) {
@@ -3238,7 +3263,7 @@ export class AgencWallet {
     }, () => withSigningLook(look, "transfer", send));
   }
 
-  async #transferTerms(request: TransferRequest, id: string, expiresAt: number, chain = this.#chain, priced?: bigint): Promise<TransferQuote> {
+  #transferParties(request: TransferRequest) {
     if (!["fund", "reclaim", "withdraw"].includes(request.kind)) throw new WalletError("BAD_REQUEST", "Unknown transfer.");
     const agent = request.kind === "withdraw" && request.agentId === undefined ? null : this.#agentRecord(request.agentId ?? "");
     const payer = request.kind === "fund" || !agent ? "main" : agent;
@@ -3246,13 +3271,20 @@ export class AgencWallet {
     const to = request.kind === "fund" ? agent!.address as Address : request.kind === "reclaim" ? this.mainAddress : toAddress(request.to ?? "", "address");
     if (from === to || (request.kind === "withdraw" && this.#walletIds().some(wallet => wallet.address === to)))
       throw new WalletError("BAD_REQUEST", "That address is already yours: your balance or one of your agents.");
+    // Main sponsors only the USDC that comes back to it.
+    const feePayer = request.asset === "USDC" && request.kind === "reclaim" ? this.mainAddress : from;
+    return { agent, payer, from, to, feePayer } as const;
+  }
+
+  async #transferTerms(request: TransferRequest, id: string, expiresAt: number, chain = this.#chain,
+    priced?: bigint, quotedRate?: number | null): Promise<TransferQuote> {
+    const { agent, payer, from, to, feePayer } = this.#transferParties(request);
+    const displayRate = () => quotedRate === undefined ? this.#displayRate() : quotedRate;
     const maxFee = this.#chain.transferFeeLamports;
     // A take-back has one priority fee and two signatures, both paid by main.
     const maxTakeBackFee = maxFee + BASE_FEE_LAMPORTS;
     if (request.asset === "USDC") {
       const units = BigInt(request.amount.units);
-      // What an agent sends out it pays for itself. Main sponsors only what comes back to it.
-      const feePayer = request.kind === "withdraw" ? from : this.mainAddress;
       const snapshot = await this.#readBalancesNow("payment", from, to, undefined, chain);
       if (snapshot.usdc < units) {
         if (payer !== "main") throw request.kind === "reclaim" ? reclaimTooMuch(payer, "USDC")
@@ -3262,7 +3294,7 @@ export class AgencWallet {
       const own = payer !== "main" && feePayer === from ? payer : null;
       const [accounts, floor, keep, inHand, rate] = await Promise.all([
         usdcTransferAccounts(chain, to, snapshot), chain.getMinimumBalanceForRentExemption(0), this.#keepOnAll(own ?? "main", chain),
-        own ? this.#jobInHandNeeds(own.id) : 0n, this.#displayRate(),
+        own ? this.#jobInHandNeeds(own.id, "submit", chain) : 0n, displayRate(),
       ]);
       // On a return the agent authorizes its tokens, but the main wallet pays both signatures and any rent.
       const balance = from === feePayer ? snapshot.sol
@@ -3294,16 +3326,16 @@ export class AgencWallet {
     }
     const requested = request.amount;
     const all = requested === "all";
-    // Only the two SOL rows are needed. Main sponsors a return from any agent.
+    // A fixed amount needs only the two SOL rows. "All" also checks what must stay for USDC.
     const snapshot = all ? await this.#readBalancesNow("payment", from, to,
       payer === "main" ? this.#walletIds().map(wallet => wallet.address) : [from], chain) : null;
     const [floor, balance, recipient, rate] = await Promise.all([
       chain.getMinimumBalanceForRentExemption(0), snapshot?.sol ?? chain.getBalance(from),
-      snapshot ? snapshot.recipient : chain.readRawAccounts([to]).then(rows => checkedBatch(rows, 1)[0] ?? null), this.#displayRate(),
+      snapshot ? snapshot.recipient : chain.readRawAccounts([to]).then(rows => checkedBatch(rows, 1)[0] ?? null), displayRate(),
     ]);
     if (request.kind === "withdraw") requireWallet(recipient);
     const recipientBalance = recipient?.lamports ?? 0n;
-    const inHand = payer === "main" ? 0n : await this.#jobInHandNeeds(payer.id);
+    const inHand = payer === "main" ? 0n : await this.#jobInHandNeeds(payer.id, "submit", chain);
     let reserve = (all ? (await this.#keepOnAll(payer, chain)) - maxFee : floor) + inHand;
     let reserveReason = all && inHand > 0n ? "so the job in hand can still be handed in or given back." : undefined;
     if (payer !== "main" && request.kind === "withdraw" && snapshot && snapshot.usdc > 0n) {
@@ -3325,7 +3357,7 @@ export class AgencWallet {
     const retained = request.kind === "fund" && reserve < floor ? floor : reserve;
     // The System transfer uses the same units for every amount. For "all",
     // start with the amount that empties the spendable balance in a zero-price probe.
-    const amount = all ? balance - retained - BASE_FEE_LAMPORTS : await this.#toLamports(requested);
+    const amount = all ? balance - retained - BASE_FEE_LAMPORTS : await this.#toLamports(requested, quotedRate);
     // The spending balance already excludes SOL held for other jobs.
     if (!all && payer !== "main" && amount > balance && inHand === 0n) throw reclaimTooMuch(payer, "SOL");
     const recipientMinimum = () => new WalletError("BAD_REQUEST", request.kind === "fund"
@@ -3521,17 +3553,14 @@ export class AgencWallet {
         ? await usdcTransferInstructions(source, to, amount, quote.createRecipientAccount, signer)
         : [transferInstruction(signer, to, amount)];
       const from = source.address;
-      const owners = request.amount === "all" ? key === MAIN_KEY ? this.#walletIds().map(wallet => wallet.address) : [from] : undefined;
-      const accounts = quote.asset === "USDC" || owners
-        ? (await this.#panelKeys([{ address: from }, { address: to }], true, owners)).keys : [from, to];
-      if (quote.asset === "USDC" || owners) accounts.push((await findCreatorStatsPda({ authority: signer.address }))[0]);
+      const accounts = await this.#transferAccounts(request, from, to, signer.address);
       // Sample the fee for the exact quoted instructions while checking their
       // source, destination, rent, clock and signing lifetime. A restart can
       // cost a sizing probe. A previous receipt always keeps its own bytes.
       const freshSend = !earlier && this.#chain.prepareSigning;
       const [checkExpiry, look, priced] = await Promise.all([
         this.#quoteGuard(quote.expiresAt, entry.chainExpires),
-        freshSend ? signingLook(this.#chain, [...accounts, RENT], signer.address, undefined, "transfer") : undefined,
+        freshSend ? signingLook(this.#chain, accounts, signer.address, undefined, "transfer") : undefined,
         freshSend ? this.#chain.quoteFee?.(signer.address, [...instructions, operationMemo(id)]) : undefined,
       ]);
       if (!earlier) {
