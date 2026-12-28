@@ -44,6 +44,13 @@ export interface ReviewPanelProps extends ThemableProps {
   onRequestChanges?: () => void;
   /** Current action status (from `useSubmissionReview().status`). */
   status?: ReviewStatus;
+  /**
+   * Which action is in flight. While `status === "pending"` its button alone
+   * shows the spinner; every action is disabled either way. Without it the
+   * spinner stays on accept. Pass `"turnDown"` when `onTurnDown` is given: it
+   * takes precedence over `onReject`, so no reject button is shown.
+   */
+  pendingAction?: "accept" | "reject" | "turnDown" | "requestChanges";
   /** The action error to surface. */
   error?: Error | null;
   /**
@@ -73,6 +80,7 @@ export function ReviewPanel({
   onTurnDown,
   onRequestChanges,
   status = "idle",
+  pendingAction = "accept",
   error = null,
   settledAction,
   unstyled,
@@ -81,6 +89,7 @@ export function ReviewPanel({
   const panelClass = rootClass("agenc-review", unstyled, className);
   const pending = status === "pending";
   const success = status === "success";
+  const dangerAction = onTurnDown !== undefined ? "turnDown" : "reject";
 
   return (
     <section
@@ -102,7 +111,7 @@ export function ReviewPanel({
           <Button
             unstyled={unstyled}
             variant="primary"
-            loading={pending}
+            loading={pending && pendingAction === "accept"}
             disabled={pending || !onAccept}
             onClick={onAccept}
           >
@@ -111,6 +120,7 @@ export function ReviewPanel({
           <Button
             unstyled={unstyled}
             variant="secondary"
+            loading={pending && pendingAction === "requestChanges"}
             disabled={pending || !onRequestChanges}
             onClick={onRequestChanges}
           >
@@ -119,6 +129,7 @@ export function ReviewPanel({
           <Button
             unstyled={unstyled}
             variant="danger"
+            loading={pending && pendingAction === dangerAction}
             disabled={pending || !(onTurnDown ?? onReject)}
             onClick={onTurnDown ?? onReject}
           >
