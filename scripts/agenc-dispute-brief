@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+import { chainEvidence, key, MAINNET, oneCase, openCases, rpcReader } from "./dispute-brief/chain.mjs";
+import { collectContent } from "./dispute-brief/content.mjs";
+import { consultModel, recommend, render } from "./dispute-brief/report.mjs";
+
+const usage =
+  "Usage: scripts/agenc-dispute-brief <dispute-pda> | --all-open\nWrites Markdown to stdout. Set AGENC_RPC_URL to choose a mainnet read endpoint.";
+async function main(args) {
+  if (args.length === 1 && ["-h", "--help"].includes(args[0])) return console.log(usage);
+  if (args.length !== 1) throw new Error(usage);
+  const all = args[0] === "--all-open";
+  if (!all && (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(args[0]) || key(args[0]) !== args[0]))
+    throw new Error(usage);
+  const rpc = rpcReader(process.env.AGENC_RPC_URL || "https://api.mainnet-beta.solana.com");
+  if ((await rpc("getGenesisHash")) !== MAINNET) throw new Error("RPC did not return mainnet genesis");
+  const cases = all ? await openCases(rpc) : [await oneCase(rpc, args[0])];
+  if (!cases.length) return console.log("# Dispute briefs\n\nNo open disputes at finalized commitment.");
+  for (const c of cases) {
+    try {
+      const chain = await chainEvidence(rpc, c);
+      const evidence = await collectContent(chain);
+      const rules = recommend(evidence);
+      const model = await consultModel(process.env, evidence, rules);
+      process.stdout.write(render(chain, evidence, rules, model) + "\n");
+      if (!evidence.spec || !evidence.delivered) process.exitCode = 1;
+    } catch (e) {
+      if (!all) throw e;
+      console.log(`# Dispute ${c.address}\n\nEvidence pack incomplete. Check stderr.\n`);
+      console.error(`${c.address}: ${e.message}`);
+      process.exitCode = 1;
+    }
+  }
+}
+
+main(process.argv.slice(2)).catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});
