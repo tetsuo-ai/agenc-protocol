@@ -2882,7 +2882,7 @@ export class AgencWallet {
     const found = await unreachable(() => this.#earn.registration(agentId));
     if (!found) return { agent: null, contact: null, inUse: false, changeableAt: null };
     const { account, address } = found;
-    if (account.authority !== agent.address) throw new WalletError("NOT_ALLOWED", "This registration belongs to another wallet.");
+    if (account.authority !== agent.address) throw new WalletError("NOT_ALLOWED", "This agent is registered to a different account.");
     const contact = parseContact(account.metadataUri);
     return { agent: address, contact, inUse: !contact && account.metadataUri !== "",
       changeableAt: await unreachable(() => this.#contactWait(account)) };
@@ -2911,7 +2911,7 @@ export class AgencWallet {
           throw new WalletError("AGENT_NOT_REGISTERED", "An agent that is retiring or retired cannot change its public entry.");
         if (Number(account.status) === AGENT_STATUS_SUSPENDED)
           throw new WalletError("AGENT_NOT_REGISTERED", "A suspended agent cannot change its public entry.");
-        if (account.authority !== agent.address) throw new WalletError("NOT_ALLOWED", "This registration belongs to another wallet.");
+        if (account.authority !== agent.address) throw new WalletError("NOT_ALLOWED", "This agent is registered to a different account.");
         if (account.metadataUri && !parseContact(account.metadataUri))
           throw new WalletError("CONTACT_FIELD_IN_USE", "This agent already uses its public entry for something else.");
         if (account.metadataUri !== seen)
