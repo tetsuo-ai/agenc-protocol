@@ -301,6 +301,24 @@ describe("the catalog", () => {
     expect(hosts.asked).toEqual([item.specUri]);
   });
 
+  it("shows a description from before the envelope the same way, and nothing of a changed one", async () => {
+    const { specHash, bytes } = await describedAt(REPAIR_PAYLOAD);
+    const { custom: { listingMetadata: words } } = REPAIR_PAYLOAD;
+    const file = JSON.stringify({ category: REPAIR_PAYLOAD.category, custom: { listingMetadata: {
+      buyerInputs: words.buyerInputs, deliverables: words.deliverables, displayName: words.displayName, longDescription: words.longDescription,
+      sla: { refundPolicy: words.sla.refundPolicy, responseHours: words.sla.responseHours, revisions: words.sla.revisions },
+    } }, tags: REPAIR_PAYLOAD.tags });
+    const item = { ...LIVE_ITEM, specHash };
+    const listed = async (page: Uint8Array) => (await createHostedServices({
+      fetchImpl: fakeFetch(listingsRoute([item])).fetch, publicFetcher: fakeHosts({ [item.specUri]: page }).fetcher,
+    }).listServices())[0];
+    const row = await listed(new TextEncoder().encode(file));
+    expect(row).toMatchObject({ details: "ready", category: "code-generation", outputs: ["A pull request", "A short report"] });
+    expect(row).toEqual(await listed(bytes));
+    expect(await listed(new TextEncoder().encode(file.replace("every change", "every charge"))))
+      .toMatchObject({ details: "unavailable", description: null, summary: null, inputs: [], terms: [] });
+  });
+
   it("shows nothing a host serves that is not what the listing committed to", async () => {
     const honest = await describedAt(REPAIR_PAYLOAD);
     const other = await describedAt({

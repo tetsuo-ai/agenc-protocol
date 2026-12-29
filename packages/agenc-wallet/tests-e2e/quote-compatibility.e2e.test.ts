@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { createHostedServices } from "../src/services.js";
 import type { WalletState } from "../src/store.js";
-import { startWorld, type World } from "./harness.js";
+import { HAIKU, startWorld, type World } from "./harness.js";
 
 let world: World;
 afterEach(async () => { await world?.wallet.close(); });
@@ -44,6 +44,48 @@ it("keeps an unreadable current description out of the saved approval", async ()
   expect(approval!.service).toMatchObject({ details: "unavailable", summary: null });
   const state: WalletState = JSON.parse(readFileSync(join(world.dataDir, "state.json"), "utf8"));
   expect(state.approvals[approval!.id]!.service!.summary).toBeNull();
+});
+
+it.each(["in an envelope", "from before the envelope", "changed by its host"])("lists, quotes and pays for a service with a description %s", async kind => {
+  const description = { category: "writing", custom: { listingMetadata: {
+    buyerInputs: ["The screen"], deliverables: ["One help text"], displayName: "Help text", longDescription: "Short help for one screen.",
+  } }, tags: ["writing"] };
+  const file = JSON.stringify(description), payloadHash = createHash("sha256").update(file).digest("hex");
+  const page = kind === "in an envelope" ? JSON.stringify({ integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash }, payload: description })
+    : kind === "from before the envelope" ? file : file.replace("Short help", "Other help");
+  world = await startWorld({ services(base) {
+    const hosted = createHostedServices({
+      siteUrl: "https://catalog.invalid",
+      async fetchImpl() {
+        const rows = await base.listServices();
+        return Response.json({ total: rows.length, items: rows.map(row => ({
+          state: 0, pda: row.listing, providerAgent: row.providerAgent, name: row.name,
+          priceMint: null, priceLamports: row.priceLamports.toString(), defaultDeadlineSecs: row.deliverySecs,
+          specHash: row.specHashHex, specUri: "https://spec.invalid/" + row.specHashHex,
+        })) });
+      },
+      publicFetcher: async uri => {
+        if (!uri.endsWith(payloadHash)) throw new Error("Description unavailable");
+        return new TextEncoder().encode(page);
+      },
+    });
+    return { ...base, listServices: hosted.listServices };
+  } });
+  const { wallet, sandbox } = world;
+  const listing = await sandbox.addService({ ...HAIKU, name: "Help text", description });
+  const good = kind !== "changed by its host";
+  const found = (await wallet.find({ query: "help text" })).services.find(row => row.listing === listing);
+  expect(found!.summary).toBe(good ? "Short help for one screen." : null);
+  const agent = await wallet.createAgent("Buyer");
+  const { approval } = await wallet.hire({ agentId: agent.id, listing, request: "Write the help text." });
+  if (good) expect(approval!.service!.summary).toBe("Short help for one screen.");
+  else expect(approval!.service).toMatchObject({ details: "unavailable", summary: null });
+  const before = await world.balance(wallet.mainAddress);
+  if (good) expect((await wallet.decideApproval(approval!.id, true)).status).toBe("waiting");
+  else {
+    await expect(wallet.decideApproval(approval!.id, true)).rejects.toThrow("The current provider terms could not be verified.");
+    expect(await world.balance(wallet.mainAddress)).toBe(before);
+  }
 });
 
 it("replays the raw acceptance fingerprint from an older journal after restart", async () => {

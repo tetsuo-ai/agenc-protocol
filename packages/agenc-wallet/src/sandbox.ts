@@ -152,6 +152,8 @@ export interface HouseService {
   noShow?: boolean;
   /** Send a small picture back with the delivery (for trying a file delivery). */
   picture?: boolean;
+  /** The description its listing commits to. Its name and summary when left out. */
+  description?: Record<string, unknown>;
 }
 
 export interface OpenJob {
@@ -1197,7 +1199,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     async addService(service) {
       const provider = await newProvider(service.replyPrefix, service.noShow === true, service.picture === true);
       const listingId = values.randomId32();
-      const metadata = { name: service.name, summary: service.summary };
+      const metadata = service.description ?? { name: service.name, summary: service.summary };
       const specHash = (await values.canonicalJobSpecHash(metadata)).bytes;
       jobSpecs.set(values.bytesToHex(specHash), envelopeBytes(metadata, values.bytesToHex(specHash)));
       await chain.clientFor(provider.signer).createServiceListing({

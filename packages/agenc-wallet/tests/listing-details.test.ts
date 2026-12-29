@@ -1,5 +1,6 @@
 // What a provider wrote about a service: proving a fetched document is the
 // one the listing committed to, and tidying it for a person to read.
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -64,11 +65,9 @@ describe("proving a description is the listing's own", () => {
     expect(await verifiedListingPayload(swapped, hash)).toBeNull();
   });
 
-  it("refuses a document that is not an envelope, or names another way of hashing", async () => {
+  it("refuses an envelope that names another way of hashing, and what is no object", async () => {
     const payload = { custom: { listingMetadata: { displayName: "A" } } };
     const { hash } = await envelope(payload);
-    // The bare payload, with nothing saying how it was hashed.
-    expect(await verifiedListingPayload(bytesOf(payload), hash)).toBeNull();
     for (const integrity of [
       { algorithm: "sha1", canonicalization: "json-stable-v1", payloadHash: hash },
       { algorithm: "sha256", canonicalization: "none", payloadHash: hash },
@@ -89,6 +88,74 @@ describe("proving a description is the listing's own", () => {
     expect(await verifiedListingPayload(new Uint8Array([0xff, 0xfe, 0x7b, 0x7d]), hash)).toBeNull();
     expect(await verifiedListingPayload(new Uint8Array(MAX_LISTING_SPEC_BYTES + 1).fill(0x20), hash)).toBeNull();
     expect(await verifiedListingPayload(bytes, "not a hash")).toBeNull();
+  });
+});
+
+describe("a description from before the envelope", () => {
+  // The file is the payload itself, in its canonical form, and the listing recorded the hash of exactly that file.
+  const older = {
+    category: "writing",
+    custom: {
+      listingMetadata: {
+        buyerInputs: ["What the screen is for", "The words on it today"],
+        deliverables: ["One help text"],
+        displayName: "Help text",
+        longDescription: "Short help for one screen, in plain words.",
+        sla: "Within one day",
+      },
+    },
+    tags: ["help-text", "writing"],
+  };
+  const file = JSON.stringify(older);
+  const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex");
+  const read = (text: string, hash = hashOf(text)) => verifiedListingPayload(new TextEncoder().encode(text), hash);
+
+  it("is read like the same words in an envelope", async () => {
+    const { bytes, hash } = await envelope(older);
+    expect(hashOf(file)).toBe(hash);
+    const payload = await read(file);
+    expect(payload).toEqual(older);
+    expect(listingDetails(payload!)).toEqual(listingDetails((await verifiedListingPayload(bytes, hash))!));
+    expect(listingDetails(payload!)).toMatchObject({
+      description: "Short help for one screen, in plain words.", category: "writing", tags: ["help-text", "writing"],
+      inputs: ["What the screen is for", "The words on it today"], outputs: ["One help text"], terms: ["Within one day"],
+    });
+  });
+
+  it("is refused when the file differs from what the listing recorded, by a single character or a line break", async () => {
+    const hash = hashOf(file);
+    for (const other of [file.replace("plain words", "plain wordz"), file + "\n", " " + file, JSON.stringify(older, null, 2), file.slice(0, -1)]) {
+      expect(await read(other, hash), other.slice(-20)).toBeNull();
+    }
+    expect(await read(file, hash.toUpperCase())).toBeNull();
+    expect(await read(file, hashOf(file + " "))).toBeNull();
+  });
+
+  it("is refused when the recorded file can be read in two ways", async () => {
+    // The hash is right each time. The file is not the canonical form of what it says.
+    for (const other of [
+      file.replace('"category":"writing"', '"category":"design","category":"writing"'),
+      JSON.stringify(older, null, 2),
+      file + "\n",
+      JSON.stringify({ tags: older.tags, custom: older.custom, category: older.category }),
+    ]) {
+      expect(await read(other), other.slice(0, 40)).toBeNull();
+    }
+  });
+
+  it("is refused when it is not a listing's description, whatever its hash", async () => {
+    const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
+      : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => [k, canonical(v)])) : value;
+    for (const other of [
+      { ...older, integrity: null }, { ...older, payload: null }, { ...older, payload: older },
+      { integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: hashOf(file) }, payload: { ...older, category: "design" } },
+      { ...older, price: "0" }, { ...older, category: 1 }, { ...older, category: null }, { ...older, tags: "writing" }, { ...older, tags: [1] },
+      { ...older, custom: [] }, { ...older, custom: {} }, { ...older, custom: { listingMetadata: "words" } }, { category: "writing", tags: [] }, {}, [older], "words", null,
+    ]) {
+      const text = JSON.stringify(canonical(other));
+      expect(await read(text), text.slice(0, 60)).toBeNull();
+    }
+    expect(await read(JSON.stringify({ custom: older.custom }))).toEqual({ custom: older.custom });
   });
 });
 
