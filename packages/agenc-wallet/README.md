@@ -207,8 +207,9 @@ uncached addresses into one `getMultipleAccounts` call
 and keeps answers, including absences, for five minutes. It skips missing, invalid, retired and
 suspended registrations and entries without a Messages name. It never returns the field's raw text.
 
-Only `agenc-messages:1:NAME:ACCOUNT` counts. The whole value must match
-`^agenc-messages:1:([A-Za-z_][A-Za-z0-9_-]{2,31}):(a_[A-Za-z0-9_-]{22})$` without trimming or changing case.
+Only `agenc-messages:1:NAME:ACCOUNT:CODE` counts. The code stands for the root key of the account, so that a program can check
+who answers without asking the chat server. The whole value must match
+`^agenc-messages:1:([A-Za-z_][A-Za-z0-9_-]{2,31}):(a_[A-Za-z0-9_-]{22}):([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$` without trimming or changing case.
 Only the empty string means the field is free.
 
 ## Finding a service

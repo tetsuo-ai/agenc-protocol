@@ -24,7 +24,8 @@ import type {
 } from "./types.js";
 
 export type { TokenInput } from "./types.js";
-export type PublicContact = { name: string; account: string };
+/** `code` stands for the root key of the account: 32 bytes in base64url. */
+export type PublicContact = { name: string; account: string; code: string };
 export type PriceInput = AmountInput | TokenInput;
 /** An amount a caller names either in US cents or in lamports. */
 export type AmountInput = { usdCents: number } | { lamports: string };

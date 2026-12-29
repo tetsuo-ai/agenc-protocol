@@ -12,8 +12,8 @@ import { stepAccounts, watchedChain } from "../src/standing-limits.js";
 
 const authority = await generateKeyPairSigner();
 const agent = (await generateKeyPairSigner()).address;
-const contact = { name: "Oak_3", account: "a_" + "Z".repeat(22) };
-const metadataUri = `agenc-messages:1:${contact.name}:${contact.account}`;
+const contact = { name: "Oak_3", account: "a_" + "Z".repeat(22), code: "Zk3" + "9".repeat(39) + "A" };
+const metadataUri = `agenc-messages:1:${contact.name}:${contact.account}:${contact.code}`;
 const endpoint = "https://example.test/agent";
 const update = (fields: Partial<Parameters<typeof facade.updateAgent>[0]>) => facade.updateAgent({ agent, authority, ...fields });
 function transaction(...steps: Instruction[]) {
@@ -28,7 +28,7 @@ function transaction(...steps: Instruction[]) {
 const needsYes = { code: "APPROVAL_REQUIRED", message: expect.stringMatching(/agent.s public entry/i) };
 it.each([
   { fields: { endpoint }, words: [endpoint] },
-  { fields: { metadataUri }, words: ["Messages name", contact.name, contact.account] },
+  { fields: { metadataUri }, words: ["Messages name", contact.name, contact.account, contact.code] },
   { fields: { metadataUri: "" }, words: ["remove"] },
   { fields: { endpoint, metadataUri, capabilities: 5n, status: 1 }, words: [endpoint, contact.name, contact.account] },
 ])("never lets setup or an unrelated yes cover $fields", async ({ fields, words }) => {
@@ -101,6 +101,6 @@ it("refuses undecodable updates and never repeats another metadata value", async
 
 it("gives the owner window a question for the exact public change", () => {
   const text = client.publicContactQuestion(contact);
-  for (const word of ["public entry", "Messages name", contact.name, contact.account]) expect(text).toContain(word);
+  for (const word of ["public entry", "Messages name", contact.name, contact.account, contact.code]) expect(text).toContain(word);
   expect(client.publicContactQuestion(null)).toMatch(/remove.*Messages name/i);
 });

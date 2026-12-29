@@ -14,8 +14,8 @@ import { GuardedWorld, NEEDS_OWNER } from "./guarded-world.js";
 import { eventually, setEarnWithApproval, SOL, startWorld, type World } from "./harness.js";
 import { executor, limitsFor, workingWorld } from "./standing-world.js";
 
-const contact = { name: "_Ab-" + "7".repeat(28), account: "a_Ab-_" + "Z".repeat(18) };
-const entry = `agenc-messages:1:${contact.name}:${contact.account}`;
+const contact = { name: "_Ab-" + "7".repeat(28), account: "a_Ab-_" + "Z".repeat(18), code: "Ab-_" + "7".repeat(38) + "w" };
+const entry = `agenc-messages:1:${contact.name}:${contact.account}:${contact.code}`;
 const other = { ...contact, name: "Oak" };
 const empty = { agent: null, contact: null, inUse: false, changeableAt: null };
 const earn = { executor, pollIntervalMs: 200 };
@@ -109,7 +109,7 @@ it("refuses a stale name or account and leaves other text private, even when ask
   const { w, wallet, id, agent, sent, account } = await start();
   expect((await wallet.agentContact(id)).contact).toBeNull();
   change(w, agent, { metadataUri: entry });
-  for (const stale of [null, other, { ...contact, account: "a_" + "X".repeat(22) }])
+  for (const stale of [null, other, { ...contact, account: "a_" + "X".repeat(22) }, { ...contact, code: "X".repeat(42) + "A" }])
     await expect(wallet.setContact(id, contact, stale)).rejects.toMatchObject({ code: "CONTACT_CHANGED" });
   for (const text of ["https://example.test/other", " ", entry + "\n", "\uFEFF" + entry, entry + "Z", entry.replace(":1:", ":2:")]) {
     change(w, agent, { metadataUri: text });
@@ -125,7 +125,9 @@ it("validates both structured inputs without trimming or converting types", asyn
   const { wallet, id, sent } = await start();
   for (const bad of [undefined, "Oak", {}, { ...contact, name: ["Oak"] },
     ...["AB", "-ab", "1ab", "Oak ", "Oäk", "Oak\n", contact.name + "7"].map(name => ({ ...contact, name })),
-    ...[contact.account.slice(1), contact.account + "Z", contact.account.replace("a_", "A_")].map(account => ({ ...contact, account }))]) {
+    ...[contact.account.slice(1), contact.account + "Z", contact.account.replace("a_", "A_")].map(account => ({ ...contact, account })),
+    // The last character of 32 bytes in base64url has only sixteen forms. Another one would be a second text for the same code.
+    ...[undefined, "", contact.code.slice(1), contact.code + "A", contact.code.slice(0, -1) + "7", contact.code.slice(0, -1) + "="].map(code => ({ ...contact, code }))]) {
     await expect(wallet.setContact(id, bad as never, null)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await expect(wallet.setContact(id, other, bad as never)).rejects.toMatchObject({ code: "BAD_REQUEST" });
   }

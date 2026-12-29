@@ -339,8 +339,8 @@ it("a paired trading app cannot sign an update or publish a Messages name", asyn
   try {
     const { id: agentId } = await owner.call("agents.create", { name: "Oak" });
     const paired = client(await owner.call("connections.invite", { agentId, project: "Test", label: "Terminal", access: "trade" }));
-    const contact = { name: "Oak", account: "a_" + "Z".repeat(22) };
-    for (const fields of [{ endpoint: "https://example.test" }, { metadata_uri: `agenc-messages:1:Oak:${contact.account}` }]) {
+    const contact = { name: "Oak", account: "a_" + "Z".repeat(22), code: "Z".repeat(42) + "A" };
+    for (const fields of [{ endpoint: "https://example.test" }, { metadata_uri: `agenc-messages:1:Oak:${contact.account}:${contact.code}` }]) {
       await expect(paired("update_agent", fields)).rejects.toThrow("Market does not know that request");
       await expect(paired("connections.tool", { name: "update_agent", args: fields })).rejects.toThrow("Unknown Market tool");
     }
