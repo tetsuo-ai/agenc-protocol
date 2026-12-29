@@ -10,7 +10,7 @@
 import { getCompiledTransactionMessageDecoder, type Address, type Transaction } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS, CREATE_SERVICE_LISTING_DISCRIMINATOR, RECORD_LISTING_MODERATION_DISCRIMINATOR,
-  REGISTER_AGENT_DISCRIMINATOR, UPDATE_AGENT_DISCRIMINATOR, UPDATE_SERVICE_LISTING_DISCRIMINATOR,
+  REGISTER_AGENT_DISCRIMINATOR, UPDATE_SERVICE_LISTING_DISCRIMINATOR,
   type SendOptions, type SignedTransaction,
 } from "@tetsuo-ai/marketplace-sdk";
 import { requiredDeliveryFiles, outputAgreementFromSpec, type OutputAgreement } from "./client/job-exchange.js";
@@ -21,6 +21,7 @@ import { USDC_MINT } from "./client/format.js";
 import type { AgentPolicy, WorkerQuote } from "./client/types.js";
 import { MAX_LIMITS_MS, WORK_KINDS, type BotLimits, type LimitsEnd, type LimitsInput, type LimitsView, type WorkKind } from "./client/limits.js";
 import { WalletError } from "./errors.js";
+import { checkAgentUpdates } from "./public-entry.js";
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
 import { decimal } from "./price-ceiling.js";
 import { passesOn } from "./transport-scope.js";
@@ -712,13 +713,14 @@ export class StandingGate {
  * Registering, and making, changing or checking a service: the owner approved each with its own quote, and the wallet
  * does it later in the background. Its cost is not the agent's to spend.
  */
-const APPROVED_SETUP = [REGISTER_AGENT_DISCRIMINATOR, UPDATE_AGENT_DISCRIMINATOR, CREATE_SERVICE_LISTING_DISCRIMINATOR,
+const APPROVED_SETUP = [REGISTER_AGENT_DISCRIMINATOR, CREATE_SERVICE_LISTING_DISCRIMINATOR,
   UPDATE_SERVICE_LISTING_DISCRIMINATOR, RECORD_LISTING_MODERATION_DISCRIMINATOR].map(tag => Buffer.from(Uint8Array.from(tag)));
 
 /** The accounts a signed transaction names, or null for a step of the setup the owner approved. */
 export function stepAccounts(transaction: Transaction): ReadonlySet<string> | null {
-  const message = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
-  const setup = "instructions" in message && message.instructions.some(ix =>
+  // Check every update first. A different setup instruction in the same transaction cannot cover a public change.
+  const { message, hasUpdate } = checkAgentUpdates(transaction, "send");
+  const setup = hasUpdate || message.instructions.some(ix =>
     message.staticAccounts[ix.programAddressIndex] === AGENC_COORDINATION_PROGRAM_ADDRESS &&
     APPROVED_SETUP.some(tag => tag.equals(Buffer.from(ix.data ?? []).subarray(0, tag.length))));
   return setup ? null : new Set<string>(message.staticAccounts);

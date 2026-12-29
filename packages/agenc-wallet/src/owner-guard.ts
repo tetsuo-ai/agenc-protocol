@@ -32,7 +32,7 @@ export const OWNER_RULES: Readonly<Record<Exclude<WalletMethod, LimitMethod>, Ow
   "chain.finality": "read",
 
   overview: "read", "polls.set": "read", "shared.set": "read", "activity.list": "read", "business.status": "read",
-  "market.find": "read", "listings.inquiries": "read",
+  "market.find": "read", "market.contacts": "read", "agents.contact": "read", "listings.inquiries": "read",
   "wallet.prepareHire": "read", "wallet.quoteHire": "read", "wallet.quotePost": "read", "wallet.transferQuote": "read", "wallet.creditQuote": "read",
   "wallet.usdcCredits": "read", "wallet.pendingTransfers": "read", "wallet.operationOutcome": "read", "wallet.moneyHistory": "read",
   "approvals.page": "read", "approvals.get": "read", "approvals.outcome": "read", "approvals.refresh": "read",
@@ -60,7 +60,7 @@ export const OWNER_RULES: Readonly<Record<Exclude<WalletMethod, LimitMethod>, Ow
   "handoff.status": "read", "handoff.delivery": "read", "handoff.file": "read",
   "backup.check": "read",
 
-  "agents.create": "secret", "agents.setBudget": "secret", "agents.rename": "secret", "agents.setPolicy": "secret",
+  "agents.create": "secret", "agents.setBudget": "secret", "agents.rename": "secret", "agents.setContact": "secret", "agents.setPolicy": "secret",
   "agents.fund": "secret", "agents.reclaim": "secret", "agents.retire": "secret",
   "market.hire": "secret", "market.post": "secret", "market.postContest": "secret", "wallet.post": "secret",
   "wallet.confirmTransfer": "secret", "wallet.withdraw": "secret", "backup.export": "secret", "business.resume": "secret",

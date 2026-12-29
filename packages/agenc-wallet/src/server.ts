@@ -44,13 +44,14 @@ import type { OwnerGuardMethods } from "./client/owner-guard.js";
 
 const CONNECTION_METHODS = new Set(["connections.attach", "connections.tool", "connections.info", "connections.changes", "connections.subscribe",
   "handoff.status", "handoff.delivery", "handoff.file", "handoff.propose"]);
-const READ_METHODS = new Set(["market.find", "wallet.prepareHire", "jobs.list", "jobs.get", "jobs.wait", "jobs.delivery",
+const READ_METHODS = new Set(["market.find", "market.contacts", "wallet.prepareHire", "jobs.list", "jobs.get", "jobs.wait", "jobs.delivery",
   "jobs.reviewRecord", "jobs.callOutcome", "jobs.contestPage", "jobs.contestReceipts", "jobs.contestQuote",
   "approvals.wait", "work.list", "jobs.inbox", "earn.operation", "listings.inquiries", "jobs.readDeliveryChunk"]);
 /** A person presses a button and waits for the answer: what a job says, what something costs, and the yes to it until it says what came of it. */
 const WAITED_FOR = new Set<WalletMethod>(["jobs.get", "jobs.delivery", "wallet.transferQuote", "wallet.creditQuote", "wallet.quoteHire", "wallet.quotePost", "approvals.get", "approvals.refresh",
   "jobs.reviewRecord", "jobs.turnDownQuote", "jobs.ratingQuote", "jobs.contestQuote", "jobs.quoteContest", "earn.quote", "work.quote",
-  "wallet.confirmTransfer", "wallet.withdraw", "agents.fund", "agents.reclaim", "approvals.decide", "jobs.approve", "jobs.confirmReview", "jobs.refund",
+  "wallet.confirmTransfer", "wallet.withdraw", "agents.fund", "agents.reclaim", "agents.contact", "agents.setContact",
+  "approvals.decide", "jobs.approve", "jobs.confirmReview", "jobs.refund",
   "jobs.acceptTurnDown", "jobs.decideContest", "jobs.rate", "work.decide", "earn.approveFunding", "earn.set", "earn.offer", "agents.retire"]);
 export function brokerSocketPath(socket: string): string {
   if (process.platform === "win32") return socket + "-market";
@@ -308,6 +309,8 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       wallet.setBudget(text(params.agentId, "agent"), params.perDayCents),
     "agents.rename": (params) =>
       wallet.renameAgent(text(params.agentId, "agent"), text(params.name, "name")),
+    "agents.contact": (params) => wallet.agentContact(text(params.agentId, "agent")),
+    "agents.setContact": (params) => wallet.setContact(text(params.agentId, "agent"), params.contact, params.expected),
     "agents.setPolicy": (params) =>
       wallet.setPolicy(text(params.agentId, "agent"), params.policy),
     "agents.fund": (params) => wallet.fundAgent(text(params.agentId, "agent"), params.amount),
@@ -315,6 +318,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       wallet.reclaimFromAgent(text(params.agentId, "agent"), params.amount),
     "agents.retire": (params) => wallet.retireAgent(text(params.agentId, "agent")),
     "market.find": (params) => wallet.findPage(params),
+    "market.contacts": (params) => wallet.marketContacts(params.agents),
     "market.hire": (params, session) => {
       if (owner(session)) throw new WalletError("NOT_ALLOWED", "Request a quote and approve its ID before hiring.");
       purchaseTerms(params);

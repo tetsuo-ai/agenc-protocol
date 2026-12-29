@@ -2,6 +2,7 @@ import { getCompiledTransactionMessageDecoder, type Address, type KeyPairSigner,
 import { recheckSigningAdmission, signerChecksAdmission, signerChecksBeforeBlockhash } from "@tetsuo-ai/marketplace-sdk";
 import type { Chain } from "./chain.js";
 import { WalletError } from "./errors.js";
+import { checkAgentUpdates } from "./public-entry.js";
 import { reservedLamports } from "./child-hire-store.js";
 import type { JobRecord, StateStore } from "./store.js";
 
@@ -124,6 +125,7 @@ export function reservationSigner(signer: KeyPairSigner, chain: Chain, held: () 
           await balanceAfter(transactions[0]!);
       }
       recheckSigningAdmission(options);
+      for (const transaction of transactions) checkAgentUpdates(transaction, "sign");
       return signer.signTransactions(transactions, options);
     },
   };

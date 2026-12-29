@@ -27,12 +27,14 @@ export type {
 } from "./types.js";
 export { ownerRun, type Finality, type FinalityRow, type GuardedMethod, type OwnerGuardMethods, type OwnerGuardState } from "./owner-guard.js";
 export { ShownServices } from "./discovery-tool.js";
+export { publicContactQuestion } from "./public-contact.js";
 export {
   AGENT_METHODS,
   MAX_FRAME_BYTES,
   type AmountInput, type PriceInput, type TokenInput,
   type MethodParams,
   type MethodResult,
+  type PublicContact,
   type RpcHello,
   type RpcHelloReply,
   type RpcRequest,

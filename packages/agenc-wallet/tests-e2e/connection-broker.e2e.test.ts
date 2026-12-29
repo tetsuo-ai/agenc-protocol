@@ -329,3 +329,23 @@ it("hands a connection the files of the delivery it was given, and no other file
     await expect(read("handoff.file", { jobId, sha256 })).rejects.toThrow(/not part of this delivery/);
   } finally { owner.close(); await server.close(); await wallet.close(); }
 }, 45_000);
+
+it("a paired trading app cannot sign an update or publish a Messages name", async () => {
+  const { wallet, dataDir: dir } = await startWorld();
+  const options = { wallet, ownerToken: randomBytes(32).toString("hex"), socketPath: join(dir, "w"),
+    grantFile: join(dir, "connections.json"), agentExists: (id: string) => wallet.hasAgent(id) };
+  const server = await serveWallet(options);
+  const owner = await connectWallet({ socketPath: options.socketPath, token: options.ownerToken });
+  try {
+    const { id: agentId } = await owner.call("agents.create", { name: "Oak" });
+    const paired = client(await owner.call("connections.invite", { agentId, project: "Test", label: "Terminal", access: "trade" }));
+    const contact = { name: "Oak", account: "a_" + "Z".repeat(22) };
+    for (const fields of [{ endpoint: "https://example.test" }, { metadata_uri: `agenc-messages:1:Oak:${contact.account}` }]) {
+      await expect(paired("update_agent", fields)).rejects.toThrow("Market does not know that request");
+      await expect(paired("connections.tool", { name: "update_agent", args: fields })).rejects.toThrow("Unknown Market tool");
+    }
+    await expect(paired("agents.setContact", { agentId, expected: null, contact })).rejects.toThrow("Use a scoped Market tool");
+    await expect(paired("agents.contact", { agentId })).rejects.toThrow("Use a scoped Market tool");
+    await expect(owner.call("agents.contact", { agentId })).resolves.toMatchObject({ agent: null, contact: null });
+  } finally { owner.close(); await server.close(); await wallet.close(); }
+});

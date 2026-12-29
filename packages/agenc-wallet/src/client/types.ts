@@ -882,6 +882,11 @@ export interface ActivityView {
 
 /** Stable machine-readable failure reasons. */
 export type WalletErrorCode =
+  | "AGENT_NOT_REGISTERED"
+  | "CONTACT_FIELD_IN_USE"
+  | "CONTACT_CHANGED"
+  | "CONTACT_TOO_SOON"
+  | "CONTACT_UNCONFIRMED"
   | "NOT_FOUND"
   | "BAD_REQUEST"
   | "NOT_ALLOWED"
@@ -896,6 +901,10 @@ export type WalletErrorCode =
 
 export interface WalletErrorShape {
   code: WalletErrorCode;
+  /** Earliest next attempt, in Unix milliseconds. */
+  retryAt?: number;
+  /** An unconfirmed contact change. Check the registration before doing anything else. */
+  signature?: string;
   /** A sentence that is safe to show to a person. */
   message: string;
   /**

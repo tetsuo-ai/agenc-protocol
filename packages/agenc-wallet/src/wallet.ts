@@ -1,4 +1,7 @@
 import { boundPostPayees, type BoundPost } from "./bound-post.js";
+import { contactText, parseContact } from "./client/public-contact.js";
+import { MarketContacts } from "./market-contacts.js";
+import { withContactDecision } from "./public-entry.js";
 import { claimFacts, claimRefusal, countClaim, countFinish, countStep, depositReturns, dropOrder, endedClaims, followOrder, limitsView, missedStep, type ComparedSoFar, newLimits, orderFacts, orderRefusal, outsideLimits, paymentRefusal, LIMITS_CHANGED, raiseOrder, rememberSigned, settleStep, StandingGate, standingRecord, stepAccounts, watchedChain, type ClaimFacts } from "./standing-limits.js";
 import { STANDING_CAPABILITIES, type LimitsInput, type LimitsView } from "./client/limits.js";
 import { PollPolicy, type PollSettings } from "./poll-policy.js";
@@ -71,7 +74,7 @@ import { sameFundingLamports, sameServiceAdmission } from "./seller-funding-matc
 import { readServiceRehearsal } from "./service-rehearsal.js";
 import { fractionalQuoteUsd } from "./job-money.js";
 import { findAgentStatsPda, findCreatorStatsPda, findHireRecordPda, findModerationConfigPda, findProtocolConfigPda, findTaskJobSpecPda, getAgentStatsSize } from "@tetsuo-ai/marketplace-sdk";
-import type { SeenService, SellerOfferInput } from "./client/protocol.js";
+import type { PublicContact, SeenService, SellerOfferInput } from "./client/protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
@@ -108,7 +111,7 @@ import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, historyNotOffered, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
 import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
-import { approvedSend, askedFor, currentApproval, signedRpc, fullAllowance, MoreUnits, newDispatch, PreflightRefusal, retryCompute, sendDeadlines, unitRefused } from "./approved-send.js";
+import { approvedSend, askedFor, CONFIRMATION_BUDGET_MS, currentApproval, signedRpc, fullAllowance, MoreUnits, newDispatch, PreflightRefusal, retryCompute, sendDeadlines, unitRefused } from "./approved-send.js";
 
 /**
  * Find the limiter's own error and its retry time, or for balances a direct refusal. On the wallet's chain it arrives wrapped
@@ -1318,6 +1321,7 @@ export class AgencWallet {
   readonly #owed = new Map<string, ReadonlyMap<string, bigint>>();
   /** Who offers each service and what buyers paid them, read in the background. */
   readonly #discovery: ServiceDiscovery;
+  readonly #contacts = new MarketContacts();
   readonly #records: RecordKeeper;
   /** The marketplace's fee rate in basis points, as last read (null: it could not be). */
   #currentSolUsd: number | null = null;
@@ -2859,6 +2863,98 @@ export class AgencWallet {
     });
     this.#emit({ type: "overview" });
     return this.#oneAgentView(agentId);
+  }
+
+  marketContacts(agents: string[]): Promise<MethodResult<"market.contacts">> {
+    return this.#contacts.read(this.#chain, agents, this.#now());
+  }
+
+  /** update_agent measures from the last state change, including capability and status changes. */
+  async #contactWait(account: AgentRegistration): Promise<number | null> {
+    if (account.lastStateUpdate === 0n) return null;
+    const at = Number(account.lastStateUpdate + 60n);
+    const now = await this.#chain.clusterTime({ fresh: true });
+    return now < at ? at * 1000 : null;
+  }
+
+  async agentContact(agentId: string): Promise<MethodResult<"agents.contact">> {
+    const agent = this.#agentRecord(agentId);
+    const found = await unreachable(() => this.#earn.registration(agentId));
+    if (!found) return { agent: null, contact: null, inUse: false, changeableAt: null };
+    const { account, address } = found;
+    if (account.authority !== agent.address) throw new WalletError("NOT_ALLOWED", "This registration belongs to another wallet.");
+    const contact = parseContact(account.metadataUri);
+    return { agent: address, contact, inUse: !contact && account.metadataUri !== "",
+      changeableAt: await unreachable(() => this.#contactWait(account)) };
+  }
+
+  async setContact(agentId: string, contact: PublicContact | null, expected: PublicContact | null): Promise<MethodResult<"agents.setContact">> {
+    const requireOwner = () => {
+      if (this.ownerGuard && !ownerIsHere()) throw new WalletError("NOT_ALLOWED", "This needs the owner's passphrase.");
+    };
+    requireOwner();
+    const wanted = contactText(contact), seen = contactText(expected);
+    if (wanted === undefined || seen === undefined)
+      throw new WalletError("BAD_REQUEST", "Give both the new and previous Messages name and account, or null.");
+
+    // Service capability changes and retirement run under this same lock. Read *inside* the queue.
+    return this.#lock(`offer:${agentId}`, () => unreachable(async () => {
+      const agent = this.#agentRecord(agentId);
+      const address = await this.#earn.marketplaceAgent(agentId);
+      const missing = () => new WalletError("AGENT_NOT_REGISTERED", "This agent has no marketplace registration.");
+      if (!address) throw missing();
+      const check = async () => {
+        requireOwner();
+        const account = await readAgent(this.#chain, address);
+        if (!account) throw missing();
+        if (agent.earn.retiredAt != null || this.#retiring.has(agentId) || isRetiredAgent(account))
+          throw new WalletError("AGENT_NOT_REGISTERED", "An agent that is retiring or retired cannot change its public entry.");
+        if (Number(account.status) === AGENT_STATUS_SUSPENDED)
+          throw new WalletError("AGENT_NOT_REGISTERED", "A suspended agent cannot change its public entry.");
+        if (account.authority !== agent.address) throw new WalletError("NOT_ALLOWED", "This registration belongs to another wallet.");
+        if (account.metadataUri && !parseContact(account.metadataUri))
+          throw new WalletError("CONTACT_FIELD_IN_USE", "This agent already uses its public entry for something else.");
+        if (account.metadataUri !== seen)
+          throw new WalletError("CONTACT_CHANGED", "The public entry changed. Read it again before deciding.");
+        if (wanted === seen) return;
+        const retryAt = await this.#contactWait(account);
+        if (retryAt !== null)
+          throw new WalletError("CONTACT_TOO_SOON", "Wait one minute after the last change to this agent.", { retryAt });
+      };
+      await check();
+      if (wanted === seen) return { contact: parseContact(wanted), signature: null };
+
+      const signer = await this.#signer(agent.keyId);
+      const instruction = facade.updateAgent({ agent: address, authority: signer, metadataUri: wanted });
+      let signature: string | null = null;
+      try {
+        // Check the field again after waiting for the payer and fee estimate, before the blockhash and signature.
+        const sent = await withContactDecision(address, signer.address, wanted, () => inTransportScope({
+          signal: AbortSignal.timeout(CONFIRMATION_BUDGET_MS), beforeSend: check, sending() {}, confirmed() {},
+        }, () => this.#chain.clientFor(signer).send([instruction], {
+          maxRetries: 0, assertAuthorized: requireOwner,
+          onSigned: tx => { signature = getSignatureFromTransaction(tx); },
+        })));
+        signature = sent.signature;
+      } catch (error) {
+        if (!signature) {
+          if (error instanceof Error && error.cause instanceof WalletError) throw error.cause;
+          throw error;
+        }
+        // A missing answer is not proof of failure. Never sign a replacement or consult the public cache here.
+        const after = await readAgent(this.#chain, address).catch(() => null);
+        if (after?.authority !== signer.address || after.metadataUri !== wanted)
+          throw new WalletError("CONTACT_UNCONFIRMED", "Market could not confirm the change. Check the public entry again.", { signature });
+      } finally {
+        if (signature) {
+          this.#contacts.forget(address);
+          this.#dropBalances();
+          this.#emit({ type: "overview" });
+          this.#emit({ type: "activity" });
+        }
+      }
+      return { contact: parseContact(wanted), signature };
+    }));
   }
 
   async setPolicy(agentId: string, policy: AgentPolicy): Promise<AgentView> {
@@ -12157,11 +12253,12 @@ export class AgencWallet {
 
   /** Under limits every transaction the agent's wallet signs on its own is written down with its fee before it leaves. */
   #countSigned(payer: Address, tx: Transaction, lastValid?: bigint): void {
+    // Public entry changes need their own decision even without limits or during a different approval.
+    const accounts = stepAccounts(tx);
     const agent = Object.values(this.#store.state.agents).find(entry => entry.address === payer);
     if (agent?.signed) this.#store.update(draft => rememberSigned(draft.agents[agent.id]!, getSignatureFromTransaction(tx)));
     // An owner's yes covers its own cost, and a step of a job counts itself where it is reserved (`decideWork`).
     if (!agent?.standing || agent.standing.offAt !== undefined || currentApproval()) return;
-    const accounts = stepAccounts(tx);
     if (accounts === null) return;
     const job = Object.values(this.#store.state.jobs).find(entry => entry.payer === "agent" && entry.agentId === agent.id && entry.task !== null && accounts.has(entry.task));
     // The owner approved that order with the cost of all its steps.
@@ -13536,7 +13633,7 @@ export class AgencWallet {
     }
     if (isRetiredAgent(found)) {
       // Retired already (the wallet stopped right after it last time).
-      this.#markRetired(agentId, null, null);
+      this.#markRetired(agentId, providerAgent, null, null);
       return;
     }
     // Nothing is sent for an agent the marketplace would refuse anyway.
@@ -13599,7 +13696,7 @@ export class AgencWallet {
       before !== null && after !== null && before.lamports > after.lamports
         ? before.lamports - after.lamports
         : found.stake;
-    this.#markRetired(agentId, signature, returned);
+    this.#markRetired(agentId, providerAgent, signature, returned);
   }
 
   #patchListingSignatures(agentId: string, sent: ReadonlyMap<Address, string>): void {
@@ -13626,13 +13723,14 @@ export class AgencWallet {
       const again = await readAgent(this.#chain, address);
       if (again === null || !isRetiredAgent(again))
         throw new WalletError("NETWORK", "The marketplace's answers about this agent differ. Market looks again.");
-      this.#markRetired(agentId, null, null);
+      this.#markRetired(agentId, address, null, null);
     }
     return true;
   }
 
   /** Record that the agent was retired on the marketplace. */
-  #markRetired(agentId: string, signature: string | null, returned: bigint | null): void {
+  #markRetired(agentId: string, address: Address, signature: string | null, returned: bigint | null): void {
+    this.#contacts.forget(address);
     this.#store.update((draft) => {
       const agent = draft.agents[agentId];
       if (agent === undefined) return;

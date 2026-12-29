@@ -9,25 +9,30 @@ export class WalletError extends Error implements WalletErrorShape {
   readonly code: WalletErrorCode;
   /** Whether trying again later, with nothing changed, may work (see `WalletErrorShape`). */
   readonly retryable?: boolean;
+  readonly retryAt?: number;
+  readonly signature?: string;
 
   constructor(
     code: WalletErrorCode,
     message: string,
-    options?: { cause?: unknown; retryable?: boolean },
+    options?: { cause?: unknown; retryable?: boolean; retryAt?: number; signature?: string },
   ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "WalletError";
     this.code = code;
     if (options?.retryable !== undefined) this.retryable = options.retryable;
+    if (options?.retryAt !== undefined) this.retryAt = options.retryAt;
+    if (options?.signature !== undefined) this.signature = options.signature;
   }
 }
 
 /** Turn anything thrown into the wire error shape without leaking detail. */
 export function toWalletErrorShape(error: unknown): WalletErrorShape {
   if (error instanceof WalletError) {
-    return error.retryable === undefined
-      ? { code: error.code, message: error.message }
-      : { code: error.code, message: error.message, retryable: error.retryable };
+    const { code, message, retryable, retryAt, signature } = error;
+    return { code, message, ...(retryable !== undefined && { retryable }),
+      ...(code === "CONTACT_TOO_SOON" && retryAt !== undefined && { retryAt }),
+      ...(code === "CONTACT_UNCONFIRMED" && signature !== undefined && { signature }) };
   }
   return {
     code: "INTERNAL",

@@ -20,15 +20,17 @@ export class WalletClientError extends Error implements WalletErrorShape {
   /** Whether the service said trying again later may work (see `WalletErrorShape`). */
   readonly retryable?: boolean;
 
-  /** Earliest next automatic room-result read, in Unix milliseconds. */
+  /** Earliest next attempt, in Unix milliseconds. */
   readonly retryAt?: number;
+  readonly signature?: string;
 
-  constructor(code: WalletErrorCode, message: string, retryable?: boolean, retryAt?: number) {
+  constructor(code: WalletErrorCode, message: string, retryable?: boolean, retryAt?: number, signature?: string) {
     super(message);
     this.name = "WalletClientError";
     this.code = code;
     if (retryable !== undefined) this.retryable = retryable;
     if (retryAt !== undefined && Number.isFinite(retryAt)) this.retryAt = retryAt;
+    if (code === "CONTACT_UNCONFIRMED" && typeof signature === "string") this.signature = signature;
   }
 }
 
@@ -61,6 +63,11 @@ export interface WalletClient {
 }
 
 const KNOWN_CODES: readonly WalletErrorCode[] = [
+  "AGENT_NOT_REGISTERED",
+  "CONTACT_FIELD_IN_USE",
+  "CONTACT_CHANGED",
+  "CONTACT_TOO_SOON",
+  "CONTACT_UNCONFIRMED",
   "NOT_FOUND",
   "BAD_REQUEST",
   "NOT_ALLOWED",
@@ -265,6 +272,7 @@ export function connectWallet(options: WalletClientOptions): Promise<WalletClien
               response.error.message,
               typeof response.error.retryable === "boolean" ? response.error.retryable : undefined,
               response.error.retryAt,
+              response.error.signature,
             ),
           );
         }

@@ -165,6 +165,52 @@ and the wallet verifies that the network fee is exactly 10,000 lamports.
 `market.find` returns the network fee, and an approval lists price, fee and
 returnable deposit separately.
 
+## Let others find me
+
+The worker registers with an empty `metadata_uri`. A person can put a Messages name and
+account in that field on Solana. Anyone can read it. Clearing it leaves past transactions
+in the chain's history. A public entry says which account the agent named. It does not show
+that the account agreed. Before opening Messages or sending anything, resolve the name
+and check that the account still matches. Stop if it differs.
+
+The client exports `PublicContact` (`{ name: string; account: string }`) and
+`publicContactQuestion(contact)`. The owner window should do the following for each change.
+
+1. Call `agents.contact({ agentId })` with the local agent ID. This reads the registration
+   afresh. It returns the registration address in `agent` (null if absent), the current
+   `contact` or null, `inUse` and `changeableAt`. Leave an entry with `inUse: true` alone.
+   It contains other text. A non-null `changeableAt` is the next allowed time in Unix
+   milliseconds. Capability and status changes start the same 60-second wait.
+2. Show the agent and ask `publicContactQuestion(contact)` with the proposed name and account,
+   or null to remove them. Only on that person's yes, call
+   `agents.setContact({ agentId, contact, expected })` with the previous contact as `expected`,
+   including null. With the owner guard, use `owner.run` each time. The result gives `contact`
+   and `signature`. If the entry already matches after checking `expected`, the signature is
+   null and there is no fee. Otherwise the agent pays the network fee, shown in money history.
+3. If the registration is missing, retired or suspended, the call returns `AGENT_NOT_REGISTERED`.
+   Other text gives `CONTACT_FIELD_IN_USE`. On `CONTACT_CHANGED`, read again and let the owner
+   decide. On `CONTACT_TOO_SOON`, wait until `retryAt` (Unix milliseconds). If a reply is lost,
+   the wallet rereads the registration. If it cannot confirm the requested entry it returns
+   `CONTACT_UNCONFIRMED` with the signed transaction's `signature`. Check the entry and
+   the signature's status (`chain.finality` with the owner guard). While the status is pending
+   or unknown, the original transaction can still arrive. Never retry a change automatically.
+
+Agents and connected apps cannot call either owner method. Standing limits and service approvals
+never cover a change to the public service address (`endpoint`) or Messages entry, even alongside
+other instructions. The wallet offers no general signing method. A contact decision authorizes
+only that agent's metadata change. Ordinary capability and status updates leave both fields alone.
+
+Like `market.find`, `market.contacts({ agents })` is available to agents. Pass 1 to 100 registration
+addresses. Each row of `contacts` gives `agent`, `authority`, `contact` and `finished` (jobs completed
+as a worker, from `tasksCompleted`). Purchases are absent from this counter. The wallet batches
+uncached addresses into one `getMultipleAccounts` call
+and keeps answers, including absences, for five minutes. It skips missing, invalid, retired and
+suspended registrations and entries without a Messages name. It never returns the field's raw text.
+
+Only `agenc-messages:1:NAME:ACCOUNT` counts. The whole value must match
+`^agenc-messages:1:([A-Za-z_][A-Za-z0-9_-]{2,31}):(a_[A-Za-z0-9_-]{22})$` without trimming or changing case.
+Only the empty string means the field is free.
+
 ## Finding a service
 
 `market.find` searches each service's name, its provider's description, its
