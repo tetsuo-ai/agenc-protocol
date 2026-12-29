@@ -8,11 +8,11 @@
   "artifacts": {
     "idl": {
       "path": "artifacts/anchor/idl/agenc_coordination.json",
-      "sha256": "89ed7a9219bffc71178c7111497162efddff4e2bfc6cb2ed43a162bc64bebd8a"
+      "sha256": "c3880d17fcdda2fa6f385f862a7c2983b7b7ed51429f0859ac5b13126ba7ffbe"
     },
     "types": {
       "path": "artifacts/anchor/types/agenc_coordination.ts",
-      "sha256": "291a3e599c4e607b3c2067dffd55384b6e2828e7137ece0eb9cf9fa5e37de81c"
+      "sha256": "7727b2e24dcc8fe5fbeaf3bcc5829fae646974e4464dd1d8bccae1c03118bc70"
     },
     "verifierRouterIdl": {
       "path": "scripts/idl/verifier_router.json"

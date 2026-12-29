@@ -32,7 +32,10 @@ export type RejectionDisputeSettledEventData = {
   bondAmount: bigint;
   /** Who received the bond principal (default pubkey when there was no bond). */
   bondRecipient: Address;
-  /** Proposer of the ruling (default pubkey when no ruling was made). */
+  /**
+   * First counted owner in configuration order, or default on expiry. Older
+   * rulings recorded the proposer. See RulingAttribution for all deciders.
+   */
   resolvedBy: Address;
   /** Ruling rationale hash (zero when no ruling was made). */
   rationaleHash: ReadonlyUint8Array;

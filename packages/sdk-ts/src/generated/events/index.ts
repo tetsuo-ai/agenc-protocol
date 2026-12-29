@@ -88,6 +88,7 @@ export * from "./reputationDelegationRevoked";
 export * from "./reputationStakeWithdrawn";
 export * from "./reputationStaked";
 export * from "./rewardDistributed";
+export * from "./rulingAttribution";
 export * from "./serviceListingCreated";
 export * from "./serviceListingHired";
 export * from "./serviceListingStateChanged";

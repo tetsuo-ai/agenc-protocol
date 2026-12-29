@@ -863,7 +863,31 @@ test("rev9 dispute bond: two owners rule a task dispute without the protocol aut
     "db:owner2 proposes, owner2 and owner3 approve");
   const d = decode(w.svm, "Dispute", dispute);
   assert.ok(d.status.Resolved !== undefined, "Resolved");
-  assert.equal(d.resolved_by.toBase58(), owner2.publicKey.toBase58(), "the proposer is recorded");
+  assert.equal(d.resolved_by.toBase58(), owner2.publicKey.toBase58(), "first counted owner in configuration order");
+});
+
+test("all three signing owners stay recorded after a later finalizer on a two-of-three ruling", async () => {
+  const { w, owner2, owner3 } = await ownersWorld();
+  const t = await referredAutoClaimed(w);
+  const { ix, dispute } = await creatorFilesIx(w, t, 0);
+  expectOk(send(w.svm, ix, [w.buyer]), "creator files");
+  const signers = [owner3, owner2, w.admin];
+  const result = expectOk(send(w.svm, await directRulingIx(w, t, dispute, owner3, signers, true), signers), "three owners approve");
+  const expected = [w.admin.publicKey, owner2.publicKey, owner3.publicKey];
+  assert.deepEqual(findEvents(result, "RulingAttribution"), [{
+    subject: dispute, proposer: owner3.publicKey, owner_threshold: 2, resolvers: expected,
+  }]);
+  const finalizer = await makeProgram(w.admin).methods.applyInitiatorSlash()
+    .accounts({
+      dispute, initiatorAgent: w.buyerAgent, protocolConfig: w.protocolPda,
+      treasury: w.admin.publicKey, authority: w.admin.publicKey,
+    }).instruction();
+  expectOk(send(w.svm, finalizer, [w.admin]), "finalize the initiator outcome");
+  const d = decode(w.svm, "Dispute", dispute);
+  assert.equal(d.initiator_slash_applied, true);
+  assert.deepEqual(d.resolved_by, expected[0]);
+  assert.deepEqual(Buffer.from(w.svm.getAccount(dispute).data).subarray(590),
+    Buffer.concat([owner2.publicKey.toBuffer(), owner3.publicKey.toBuffer()]));
 });
 
 test("rev9 dispute bond: a non-owner proposes a direct ruling with two owners, never with one, and the initiator never (review R4-1; 560a578: UnauthorizedResolver)", async () => {
@@ -879,7 +903,19 @@ test("rev9 dispute bond: a non-owner proposes a direct ruling with two owners, n
     "InitiatorCannotResolve", "the initiator may not propose");
   assert.ok(decode(w.svm, "Dispute", dispute).status.Active !== undefined, "still Active");
   w.svm.expireBlockhash();
-  expectOk(send(w.svm, await directRulingIx(w, t, dispute, stranger, [owner2, owner3]), uniqueSigners(stranger, owner2, owner3)),
+  const before = w.svm.getAccount(dispute);
+  assert.equal(before.data.length, 590);
+  const result = expectOk(send(w.svm, await directRulingIx(w, t, dispute, stranger, [owner3, owner2, owner3]), [stranger, owner2, owner3]),
     "db:a non-owner proposes, two owners approve");
-  assert.ok(decode(w.svm, "Dispute", dispute).status.Resolved !== undefined, "Resolved");
+  const d = decode(w.svm, "Dispute", dispute);
+  assert.ok(d.status.Resolved !== undefined, "Resolved");
+  assert.deepEqual(d.resolved_by, owner2.publicKey);
+  const after = w.svm.getAccount(dispute);
+  assert.deepEqual(Buffer.from(after.data).subarray(590), owner3.publicKey.toBuffer());
+  assert.equal(BigInt(after.lamports) - BigInt(before.lamports), rent(w, 622) - rent(w, 590));
+  assert.deepEqual(findEvents(result, "DisputeResolved")[0].resolved_by, owner2.publicKey);
+  assert.deepEqual(findEvents(result, "RulingAttribution"), [{
+    subject: dispute, proposer: stranger.publicKey, owner_threshold: 2,
+    resolvers: [owner2.publicKey, owner3.publicKey],
+  }]);
 });

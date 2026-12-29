@@ -50,7 +50,7 @@ pub fn require_multisig_threshold(
     config: &ProtocolConfig,
     remaining_accounts: &[AccountInfo],
 ) -> Result<()> {
-    require_unconflicted_multisig_threshold(config, remaining_accounts, &[])
+    require_unconflicted_multisig_threshold(config, remaining_accounts, &[]).map(|_| ())
 }
 
 /// Revision 9: the conflicted-approver threshold. Identical to
@@ -61,12 +61,13 @@ pub fn require_multisig_threshold(
 /// Callers list the parties with a stake in the ruling: the task creator and
 /// the worker wallet (review R2-1: not the fee payees, which a party could
 /// choose). If fewer than the threshold of unconflicted owners can sign, the
-/// ruling cannot be made and the unruled default applies.
+/// ruling cannot be made and the unruled default applies. Returns every counted
+/// owner once, in configuration order, including approvals above the threshold.
 pub fn require_unconflicted_multisig_threshold(
     config: &ProtocolConfig,
     remaining_accounts: &[AccountInfo],
     conflicted: &[Pubkey],
-) -> Result<()> {
+) -> Result<Vec<Pubkey>> {
     let owners_len = config.multisig_owners_len as usize;
     let threshold = config.multisig_threshold as usize;
 
@@ -89,21 +90,21 @@ pub fn require_unconflicted_multisig_threshold(
         signer_keys.insert(*account.key);
     }
 
-    let mut approvals = 0usize;
+    let mut approvals = Vec::with_capacity(owners_len);
     for owner in config.multisig_owners[..owners_len].iter() {
         if owner == &Pubkey::default() {
             return Err(error!(CoordinationError::MultisigDefaultSigner));
         }
-        if signer_keys.contains(owner) && !conflicted.contains(owner) {
-            approvals += 1;
+        if signer_keys.remove(owner) && !conflicted.contains(owner) {
+            approvals.push(*owner);
         }
     }
 
-    if approvals < threshold {
+    if approvals.len() < threshold {
         return Err(error!(CoordinationError::MultisigNotEnoughSigners));
     }
 
-    Ok(())
+    Ok(approvals)
 }
 
 #[cfg(test)]
@@ -129,7 +130,7 @@ mod tests {
         owners: [Pubkey; 3],
         signers: &[Pubkey],
         conflicted: &[Pubkey],
-    ) -> Result<()> {
+    ) -> Result<Vec<Pubkey>> {
         let config = config_2_of_3(owners);
         let system = system_program::ID;
         let mut lamports: Vec<u64> = vec![1; signers.len()];
@@ -172,6 +173,27 @@ mod tests {
             &[owners[0], owners[2]]
         )
         .is_err());
+    }
+
+    #[test]
+    fn returns_only_counted_owners_in_configuration_order() {
+        let owners = [
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        let signers = [
+            owners[2],
+            Pubkey::new_unique(),
+            owners[1],
+            owners[0],
+            owners[2],
+        ];
+        assert_eq!(threshold_with(owners, &signers, &[]).unwrap(), owners);
+        assert_eq!(
+            threshold_with(owners, &signers, &[owners[1]]).unwrap(),
+            [owners[0], owners[2]]
+        );
     }
 
     #[test]

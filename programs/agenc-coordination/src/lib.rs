@@ -775,20 +775,17 @@ pub mod agenc_coordination {
         instructions::set_default_trust_list::handler(ctx, list_hash, list_uri)
     }
 
-    /// Resolve a dispute. A direct protocol-authority ruling requires configured
-    /// M-of-N owner approval; an assigned resolver must have been seated through
-    /// that same threshold-controlled roster. `approve` upholds the initiator's
-    /// requested resolution_type; `!approve` refunds the creator. No per-case
-    /// arbiter vote tally or quorum is consulted.
+    /// Resolve a dispute. On a direct ruling the configured owner threshold decides.
+    /// An assigned resolver may decide alone. Approval upholds the proposed
+    /// resolution. Rejection refunds the creator.
     ///
-    /// P6.4 accountable rulings: a reasoned ruling is REQUIRED — `rationale_hash` (a
-    /// 32-byte content hash of the off-chain rationale) and a bounded `rationale_uri`.
-    /// Both are persisted on the dispute alongside the deciding resolver, and the hash
-    /// + resolver are emitted in `DisputeResolved`.
+    /// The Dispute records the rationale hash, bounded URI and deciding keys.
+    /// DisputeResolved carries the hash and first resolver. RulingAttribution
+    /// identifies the proposer and every counted resolver.
     ///
-    /// Revision 9: the bond goes back to the filer on an approval (a Split
-    /// included) and its principal to the respondent on a rejection; owners with a
-    /// stake in the ruling do not count toward the direct M-of-N threshold.
+    /// The bond returns to the filer on approval, including a split. Its principal
+    /// goes to the respondent on rejection. The creator and worker wallet are
+    /// excluded from the direct owner threshold.
     #[cfg(not(feature = "mainnet-canary"))]
     pub fn resolve_dispute<'info>(
         ctx: Context<'_, '_, '_, 'info, ResolveDispute<'info>>,

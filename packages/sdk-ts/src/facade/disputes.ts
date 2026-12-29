@@ -217,8 +217,9 @@ async function appendDisputeRemainingAccounts<
  * initiator; two unconflicted owners decide, and neither the task's creator nor the
  * worker's wallet counts toward the threshold. A lone wallet's ruling fails with
  * `MultisigNotEnoughSigners` (no longer `UnauthorizedResolver`). The deciding
- * resolver + rationale hash are persisted on the dispute and emitted in
- * `DisputeResolved`.
+ * resolver (first counted owner for a threshold ruling) and rationale hash appear
+ * in `DisputeResolved`. The Dispute account records all counted owners, and
+ * `RulingAttribution` lists them in configuration order.
  *
  * Audit F-9: to sweep the defendant's TaskSubmission on exit (decrement the review
  * counters and return its rent to the worker authority), pass `taskSubmission` and —
@@ -304,6 +305,8 @@ export async function resolveDispute(input: ResolveDisputeInput) {
     32,
     "resolveDispute: rationaleHash",
   );
+  assertCanonicalHash32(stableRationaleHash, "resolveDispute: rationaleHash");
+  assertUtf8Within(rest.rationaleUri, 256, "resolveDispute: rationaleUri");
 
   const workerAuthority =
     workerBondAuthority ?? (rest.workerWallet as Address | undefined);
@@ -680,8 +683,8 @@ function assertUtf8Within(value: string, max: number, label: string): void {
  * it (`RejectionDisputeRequired`, 6421) and the ruling must land by the bond's
  * `rulingDeadline` (`RulingWindowClosed`, 6423). Approve pays the worker as on
  * accept and returns its bond; uphold refunds the buyer and gives it the bond.
- * Owners who are the creator, the worker wallet, or a live operator or referrer
- * payee do not count toward the threshold.
+ * The creator and worker wallet are excluded from the owner threshold. Other
+ * owners can count even when they receive an operator or referrer fee.
  */
 export type ResolveRejectFrozenInput = ResolveRejectFrozenAsyncInput & {
   /** Current ProtocolConfig M-of-N owner approvals, in remaining-account order. */

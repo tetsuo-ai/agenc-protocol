@@ -19,6 +19,7 @@ import {
   AGENC_EVENT_DECODERS,
   AGENC_COORDINATION_PROGRAM_ADDRESS,
   TASK_CREATED_EVENT_DISCRIMINATOR,
+  RULING_ATTRIBUTION_EVENT_DISCRIMINATOR,
   getTaskEncoder,
   TaskStatus,
   TaskType,
@@ -142,6 +143,21 @@ describe("generated event discriminator table", () => {
 });
 
 describe("hand-built event fixture round-trip", () => {
+  it("decodes every resolver in a threshold ruling", () => {
+    const encode = (key: Address) => getAddressEncoder().encode(key);
+    const blob = Uint8Array.from([
+      ...RULING_ATTRIBUTION_EVENT_DISCRIMINATOR,
+      ...encode(MINT), ...encode(CREATOR), 2,
+      2, 0, 0, 0, // Borsh vector length
+      ...encode(CREATOR), ...encode(MINT),
+    ]);
+    const event = decodeAgencEvent(inAgencContext(dataLine(blob)));
+    expect(event?.eventName).toBe("RulingAttribution");
+    expect(event?.data).toEqual({
+      subject: MINT, proposer: CREATOR, ownerThreshold: 2, resolvers: [CREATOR, MINT],
+    });
+  });
+
   it("decodes a hand-assembled TaskCreated blob (Some reward mint) field-by-field", () => {
     const blob = buildTaskCreatedBlob({ rewardMint: MINT });
     const event = decodeAgencEvent(

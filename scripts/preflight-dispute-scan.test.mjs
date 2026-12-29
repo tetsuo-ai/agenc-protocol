@@ -280,6 +280,29 @@ test("decodes the frozen dispute prefix and worker-loss predicate", () => {
   assert.equal(isResolvedUnappliedWorkerLoss(decoded), true);
 });
 
+test("decodes the counted owners after the fixed dispute prefix", () => {
+  const { account } = scenario({ pending: false });
+  const first = new PublicKey(Buffer.alloc(32, 1));
+  first.toBuffer().copy(account.data, 299 + account.data.readUInt32LE(295));
+  assert.deepEqual(decodeDispute(account.data).rulingOwners, []);
+  const owners = [first];
+  let data = account.data;
+  for (let n = 2; n <= 5; n++) {
+    owners.push(new PublicKey(Buffer.alloc(32, n)));
+    data = Buffer.concat([data, owners.at(-1).toBuffer()]);
+    const decoded = decodeDispute(data);
+    assert.deepEqual(decoded.rulingOwners, owners);
+    assert.equal(decoded.legacyLayout, false);
+  }
+  const duplicate = Buffer.concat([account.data, first.toBuffer()]);
+  assert.throws(() => decodeDispute(duplicate), /invalid threshold ruling owner record/);
+  const inactiveRuling = Buffer.from(data);
+  inactiveRuling[169] = 0; // Active disputes have no ruling.
+  assert.throws(() => decodeDispute(inactiveRuling), /invalid threshold ruling owner record/);
+  assert.throws(() => decodeDispute(data.subarray(0, 621)), /unexpected account size/);
+  assert.throws(() => decodeDispute(Buffer.concat([data, first.toBuffer()])), /unexpected account size/);
+});
+
 test("decodes Task reserved[2] and canonical TaskClaim binding fields", () => {
   const taskId = Buffer.alloc(32, 1);
   const creator = new PublicKey(Buffer.alloc(32, 2));

@@ -69,6 +69,8 @@ const TASK_MARKER_KNOWN_FLAGS = 0b11;
 const DISPUTE_PREFIX_SIZE = 263;
 const DISPUTE_PRE_CHUNK_SIZE = 587;
 const DISPUTE_CURRENT_SIZE = 590;
+// First owner occupies resolved_by. Every additional counted owner adds 32 bytes.
+const THRESHOLD_DISPUTE_SIZES = new Set([622, 654, 686, 718]);
 const TASK_SIZES = new Set([382, 432, 466]);
 const CLAIM_SIZE = 203;
 const AGENT_SIZE = 566;
@@ -123,13 +125,15 @@ function readBorshStringEnd(data, offset, field, maxLength) {
 
 export function decodeDispute(dataLike) {
   const data = Buffer.from(dataLike);
+  const thresholdRuling = THRESHOLD_DISPUTE_SIZES.has(data.length);
+  const currentLayout = data.length === DISPUTE_CURRENT_SIZE || thresholdRuling;
   if (
     data.length !== DISPUTE_PREFIX_SIZE &&
     data.length !== DISPUTE_PRE_CHUNK_SIZE &&
-    data.length !== DISPUTE_CURRENT_SIZE
+    !currentLayout
   ) {
     throw new Error(
-      `Dispute: unexpected account size ${data.length}; expected ${DISPUTE_PREFIX_SIZE} (legacy), ${DISPUTE_PRE_CHUNK_SIZE} (pre-chunk) or ${DISPUTE_CURRENT_SIZE} (current)`,
+      `Dispute: unexpected account size ${data.length}; expected ${DISPUTE_PREFIX_SIZE} (legacy), ${DISPUTE_PRE_CHUNK_SIZE} (pre-chunk) or ${DISPUTE_CURRENT_SIZE} (current) or a threshold ruling size (622, 654, 686, 718)`,
     );
   }
   assertDiscriminator(data, DISPUTE_DISCRIMINATOR, "Dispute");
@@ -158,6 +162,7 @@ export function decodeDispute(dataLike) {
   let peerWorkersTotal = 0;
   let peerWorkersSettled = 0;
   let pendingTerminalStatus = 0;
+  const rulingOwners = [];
   if (data.length !== DISPUTE_PREFIX_SIZE) {
     const resolverOffset = readBorshStringEnd(
       data,
@@ -166,7 +171,13 @@ export function decodeDispute(dataLike) {
       256,
     );
     requireBytes(data, resolverOffset, 32, "Dispute.resolved_by");
-    if (data.length === DISPUTE_CURRENT_SIZE) {
+    if (thresholdRuling) {
+      rulingOwners.push(new PublicKey(data.subarray(resolverOffset, resolverOffset + 32)));
+      for (let offset = DISPUTE_CURRENT_SIZE; offset < data.length; offset += 32) {
+        rulingOwners.push(new PublicKey(data.subarray(offset, offset + 32)));
+      }
+    }
+    if (currentLayout) {
       const peerOffset = resolverOffset + 32;
       requireBytes(data, peerOffset, 3, "Dispute peer settlement counters");
       peerWorkersTotal = data[peerOffset];
@@ -174,12 +185,20 @@ export function decodeDispute(dataLike) {
       pendingTerminalStatus = data[peerOffset + 2];
     }
   }
+  if (thresholdRuling) {
+    const ruled = status === STATUS_RESOLVED ||
+      (status === STATUS_SETTLEMENT_PENDING && pendingTerminalStatus === STATUS_RESOLVED);
+    const unique = new Set(rulingOwners.map((key) => key.toBase58()));
+    if (!ruled || unique.size !== rulingOwners.length || unique.has(PublicKey.default.toBase58())) {
+      throw new Error("Dispute: invalid threshold ruling owner record");
+    }
+  }
   if (peerWorkersSettled > peerWorkersTotal) {
     throw new Error("Dispute: settled peer count exceeds total");
   }
   if (
     status === STATUS_SETTLEMENT_PENDING &&
-    (data.length !== DISPUTE_CURRENT_SIZE ||
+    (!currentLayout ||
       peerWorkersSettled === peerWorkersTotal ||
       ![STATUS_RESOLVED, STATUS_EXPIRED].includes(pendingTerminalStatus))
   ) {
@@ -208,7 +227,8 @@ export function decodeDispute(dataLike) {
   }
   return {
     accountSize: data.length,
-    legacyLayout: data.length !== DISPUTE_CURRENT_SIZE,
+    legacyLayout: !currentLayout,
+    rulingOwners,
     peerWorkersTotal,
     peerWorkersSettled,
     pendingTerminalStatus,

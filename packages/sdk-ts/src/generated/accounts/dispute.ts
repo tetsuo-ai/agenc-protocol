@@ -167,9 +167,10 @@ export type Dispute = {
    */
   rationaleUri: string;
   /**
-   * The wallet that decided this dispute: either the threshold-approved protocol
-   * authority or a threshold-seated assigned resolver who signed
-   * `resolve_dispute`. Default pubkey until resolved.
+   * Assigned resolver or first counted owner in configuration order. On new
+   * threshold rulings the other counted keys follow the fixed 590-byte account
+   * allocation in that order. Older direct rulings stored the proposer here.
+   * Default pubkey until resolved.
    */
   resolvedBy: Address;
   /**
@@ -288,9 +289,10 @@ export type DisputeArgs = {
    */
   rationaleUri: string;
   /**
-   * The wallet that decided this dispute: either the threshold-approved protocol
-   * authority or a threshold-seated assigned resolver who signed
-   * `resolve_dispute`. Default pubkey until resolved.
+   * Assigned resolver or first counted owner in configuration order. On new
+   * threshold rulings the other counted keys follow the fixed 590-byte account
+   * allocation in that order. Older direct rulings stored the proposer here.
+   * Default pubkey until resolved.
    */
   resolvedBy: Address;
   /**

@@ -316,7 +316,9 @@ test("rev9 turn-down: no dispute, the buyer gets exactly the price and escrow re
   }
   warpTo(w, t.disputeDeadline + 1);
   const before = snapshot(w, t);
-  expectOk(send(w.svm, await expireIx(w, t, cranker), [cranker]), "undisputed refund one second after the window");
+  const expiry = expectOk(send(w.svm, await expireIx(w, t, cranker), [cranker]), "undisputed refund one second after the window");
+  assert.deepEqual(findEvents(expiry, "RulingAttribution"), []);
+  assert.deepEqual(findEvents(expiry, "RejectionDisputeSettled")[0].resolved_by, SystemProgram.programId);
   const d = deltas(w, t, before);
 
   assert.equal(status(w, t.task), "Cancelled", "task Cancelled (buyer refunded)");
@@ -468,7 +470,9 @@ test("rev9 turn-down: owners who are the creator or the worker wallet do not cou
       "MultisigNotEnoughSigners", `the ${conflicted} cannot carry its own ruling`);
     expectFail(send(w.svm, await resolveIx(w, t, true, [w.admin, w.admin]), [w.admin]),
       "MultisigNotEnoughSigners", "one owner listed twice counts once");
-    expectOk(send(w.svm, await resolveIx(w, t, true, [w.admin, owner2]), [w.admin, owner2]), "two unconflicted owners rule");
+    const result = expectOk(send(w.svm, await resolveIx(w, t, true, [party, w.admin, owner2]), [w.admin, owner2, party]),
+      "two unconflicted owners rule");
+    assert.deepEqual(findEvents(result, "RulingAttribution")[0].resolvers, [w.admin.publicKey, owner2.publicKey]);
     assert.equal(status(w, t.task), "Completed", "ruled");
   }
 });
@@ -482,7 +486,8 @@ test("rev9 turn-down: owners who are operator or referrer payees count toward th
   const w = await freshWorld({ moderationEnabled: true, operator: operatorKp.publicKey, operatorFeeBps: 1000 });
   w.svm.airdrop(referrerKp.publicKey, 1_000_000_000n);
   const owner2 = Keypair.generate();
-  await setMultisig(w.svm, [operatorKp.publicKey, referrerKp.publicKey, w.admin.publicKey, owner2.publicKey], 2);
+  // The proposer is outside the owner set. Both signing owners are fee payees.
+  await setMultisig(w.svm, [operatorKp.publicKey, referrerKp.publicKey, owner2.publicKey], 2);
   const t = await freeze(w, await hiredReviewTask(w, { referrer: referrerKp.publicKey, referrerFeeBps: 500 }));
   const task = decode(w.svm, "Task", t.task);
   assert.equal(task.operator.toBase58(), operatorKp.publicKey.toBase58(), "operator terms stamped");
@@ -490,8 +495,13 @@ test("rev9 turn-down: owners who are operator or referrer payees count toward th
   expectOk(send(w.svm, await disputeIx(w, t), [w.provider]), "dispute");
 
   const before = { operator: bal(w, operatorKp.publicKey), referrer: bal(w, referrerKp.publicKey) };
-  expectOk(send(w.svm, await resolveIx(w, t, true, [operatorKp, referrerKp]), txSigners(w.admin, operatorKp, referrerKp)),
+  const result = expectOk(send(w.svm, await resolveIx(w, t, true, [referrerKp, operatorKp, referrerKp]), txSigners(w.admin, operatorKp, referrerKp)),
     "two payee owners are two approvals");
+  assert.deepEqual(findEvents(result, "RulingAttribution"), [{
+    subject: t.task, proposer: w.admin.publicKey, owner_threshold: 2,
+    resolvers: [operatorKp.publicKey, referrerKp.publicKey],
+  }]);
+  assert.deepEqual(findEvents(result, "RejectionDisputeSettled")[0].resolved_by, operatorKp.publicKey);
   assert.equal(status(w, t.task), "Completed", "paid as on accept");
   assert.equal(bal(w, operatorKp.publicKey) - before.operator, BigInt(w.price) * 1000n / 10_000n, "operator leg paid");
   assert.equal(bal(w, referrerKp.publicKey) - before.referrer, BigInt(w.price) * 500n / 10_000n, "referrer leg paid");
@@ -786,23 +796,28 @@ test("rev9 turn-down: only a ruling on a revision 9 freeze emits RejectionDisput
   for (const approve of [true, false]) {
     {
       const w = await freshWorld({ moderationEnabled: true });
-      const { owner2 } = await multisig(w);
+      const { owner2, owner3 } = await multisig(w);
       const t = await frozenTask(w);
       await injectRevision8Freeze(w, t.submission, 3600);
-      const res = expectOk(send(w.svm, await resolveIx(w, t, approve, [w.admin, owner2]), [w.admin, owner2]),
+      const res = expectOk(send(w.svm, await resolveIx(w, t, approve, [owner3, owner2]), [w.admin, owner2, owner3]),
         `revision 8 freeze ruled, approve=${approve}`);
+      assert.deepEqual(findEvents(res, "RulingAttribution"), [{
+        subject: t.task, proposer: w.admin.publicKey, owner_threshold: 2,
+        resolvers: [owner2.publicKey, owner3.publicKey],
+      }]);
       assert.equal(findEvents(res, "RejectFrozenResolved").length, 1, "RejectFrozenResolved");
       assert.equal(findEvents(res, "RejectionDisputeSettled").length, 0, `revision 8, approve=${approve}: no RejectionDisputeSettled`);
     }
     {
       const w = await freshWorld({ moderationEnabled: true });
-      const { owner2 } = await multisig(w);
+      const { owner2, owner3 } = await multisig(w);
       const t = await frozenTask(w);
       expectOk(send(w.svm, await disputeIx(w, t), [w.provider]), "dispute");
-      const res = expectOk(send(w.svm, await resolveIx(w, t, approve, [w.admin, owner2]), [w.admin, owner2]),
+      const res = expectOk(send(w.svm, await resolveIx(w, t, approve, [owner3, owner2]), [w.admin, owner2, owner3]),
         `revision 9 freeze ruled, approve=${approve}`);
       const settled = findEvents(res, "RejectionDisputeSettled");
       assert.equal(settled.length, 1, `revision 9, approve=${approve}: RejectionDisputeSettled`);
+      assert.deepEqual(settled[0].resolved_by, owner2.publicKey);
       assert.equal(settled[0].bond_amount.toString(), BOND_FLOOR.toString(), "the bond it settled");
     }
   }
