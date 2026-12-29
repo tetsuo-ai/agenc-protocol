@@ -174,6 +174,20 @@ To verify a listing's advertised spec, a reader MUST:
    require it to equal **both** the on-chain `spec_hash` and
    `envelope.integrity.payloadHash`.
 
+Some listings were published with the payload itself as the served document,
+without an envelope. A reader MAY accept such a document only when all of this
+holds:
+
+- it has no `integrity` and no `payload` member (with either one, steps 2 and 3
+  apply and nothing else);
+- its members are `custom`, with a `listingMetadata` object, and optionally
+  `category` (a string) and `tags` (strings), and there are no others;
+- the served bytes are exactly the `json-stable-v1` canonical JSON of the
+  document, so their SHA-256 and the canonical-JSON SHA-256 are the same, and
+  both equal the on-chain `spec_hash`.
+
+New listings publish the envelope.
+
 The normative reference implementation of step 3 is `canonicalJobSpecJson` /
 `canonicalJobSpecHash` in `packages/sdk-ts/src/values/job-spec.ts` (`values`
 module of `@tetsuo-ai/marketplace-sdk`), validated against kit-generated

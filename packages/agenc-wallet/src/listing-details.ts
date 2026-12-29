@@ -12,7 +12,7 @@
 // it changes what the wallet signs.
 import type { ListedSupplier } from "./client/purchase-input.js";
 import { listedSupplier } from "./listing-supplier.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   fsyncSync,
@@ -93,6 +93,17 @@ function record(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** Whether a document is a listing's metadata and nothing else: the provider's words, a category and tags. */
+function isListingMetadata(document: Record<string, unknown>): boolean {
+  const { category, custom, tags } = document;
+  return (
+    Object.keys(document).every((key) => key === "category" || key === "custom" || key === "tags") &&
+    record(record(custom)?.listingMetadata) !== null &&
+    (category === undefined || typeof category === "string") &&
+    (tags === undefined || (Array.isArray(tags) && tags.every((tag) => typeof tag === "string")))
+  );
+}
+
 /**
  * The payload of a description document, only when it is the one the listing
  * committed to. The document is an envelope: `integrity` names how the payload
@@ -100,6 +111,12 @@ function record(value: unknown): Record<string, unknown> | null {
  * is hashed again here and has to equal both the hash in the envelope and the
  * hash the listing recorded. Anything else gives null: text that cannot be
  * tied to the listing is not shown as the provider's.
+ *
+ * Some listings were published with the payload itself as the file. Such a
+ * file names no hash, so it counts only when its own bytes have the hash the
+ * listing recorded, are the canonical form of what they say, and hold a
+ * listing's metadata and nothing else. A document with a part of an envelope
+ * is never read this way.
  */
 export async function verifiedListingPayload(
   bytes: Uint8Array,
@@ -114,17 +131,24 @@ export async function verifiedListingPayload(
   } catch {
     return null;
   }
-  const envelope = record(parsed);
-  const integrity = record(envelope?.integrity);
-  const payload = record(envelope?.payload);
-  if (
-    integrity === null ||
-    payload === null ||
-    integrity.algorithm !== "sha256" ||
-    integrity.canonicalization !== "json-stable-v1" ||
-    integrity.payloadHash !== specHashHex
-  ) {
-    return null;
+  const document = record(parsed);
+  if (document === null) return null;
+  let payload: Record<string, unknown> | null;
+  if (Object.hasOwn(document, "integrity") || Object.hasOwn(document, "payload")) {
+    const integrity = record(document.integrity);
+    payload = record(document.payload);
+    if (
+      integrity === null ||
+      payload === null ||
+      integrity.algorithm !== "sha256" ||
+      integrity.canonicalization !== "json-stable-v1" ||
+      integrity.payloadHash !== specHashHex
+    ) {
+      return null;
+    }
+  } else {
+    if (!isListingMetadata(document) || createHash("sha256").update(bytes).digest("hex") !== specHashHex) return null;
+    payload = document;
   }
   let derived: string;
   try {
