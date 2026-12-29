@@ -341,7 +341,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
   };
   /** Accept the delivery and pay the provider. */
   "jobs.approve": {
-    params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string; shown?: import("./job-exchange.js").ShownDelivery };
+    params: { jobId: string; rating?: number; ratingQuoteId?: string; quoteId?: string; shown?: import("./job-exchange.js").ShownDelivery; checkedFile?: string };
     result: { job: JobView };
   };
   /** Separate owner route. An older wallet must reject a pin it cannot enforce. */

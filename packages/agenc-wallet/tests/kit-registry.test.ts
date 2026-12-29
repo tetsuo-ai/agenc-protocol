@@ -50,7 +50,7 @@ describe("the marketplace registry finds a kit delivery", () => {
     expect(await probe(hosted)).toMatchObject({ state: "readable" });
     const result = await hosted.fetchResult({ proofHashHex: proof, resultData: pointer(kitPointer) });
     expect(result?.uri).toBe(`${REGISTRY}/${proof}`);
-    expect(Buffer.from(result!.bytes).toString()).toBe("the kit delivery");
+    expect(Buffer.from(result!.bytes!).toString()).toBe("the kit delivery");
   });
   it("reads a hash-only delivery from the registry too", async () => {
     const { hosted } = setup(missing, async () => bytes);

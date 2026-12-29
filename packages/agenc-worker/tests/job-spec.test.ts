@@ -1,8 +1,11 @@
+import https from "node:https";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 // Job-spec verification FAILS CLOSED: only a valid envelope whose canonical
 // payload hash matches both integrity.payloadHash and the on-chain commitment
 // is ever executed. agenc:// additionally requires an injected trusted
 // resolver; it is never treated as an empty-content bypass.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { address, type Address } from "@solana/kit";
 import {
   findTaskJobSpecPda,
@@ -461,4 +464,37 @@ describe("public-only job-spec downloader", () => {
     );
     await expect(fetcher("https://public.example/job")).rejects.toThrow(/exceeded 1 redirects/);
   });
+});
+
+it("keeps every hop of an HTTPS-only delivery public and encrypted", async () => {
+  for (const location of ["https://127.0.0.1/private", "http://download.test/plain"]) {
+    const asked: string[] = [];
+    const read = createPublicUriFetcher({
+      maxBytes: 16 * 1024 ** 2, httpsOnly: true,
+      resolver: async () => [{ address: "1.1.1.1", family: 4 }],
+      requester: async ({ url }) => {
+        asked.push(url.href);
+        return asked.length === 1 ? { kind: "redirect", location } : { kind: "success", bytes: NETWORK_BODY };
+      },
+    });
+    await expect(read("https://delivery.test/file")).rejects.toThrow();
+    expect(asked).toEqual(["https://delivery.test/file"]);
+  }
+});
+
+it.each([true, false])("signals an oversized response with a length header present = %s", async declared => {
+  const cap = 16 * 1024 ** 2;
+  const stream = Object.assign(new PassThrough(), { statusCode: 200, headers: declared ? { "content-length": String(cap + 1) } : {} });
+  const request = vi.spyOn(https, "get").mockImplementation(((_options: unknown, accept: (response: typeof stream) => void) => {
+    accept(stream);
+    return new EventEmitter();
+  }) as typeof https.get);
+  try {
+    const read = createPublicUriFetcher({ maxBytes: cap, resolver: async () => [{ address: "1.1.1.1", family: 4 }] });
+    const result = read("https://delivery.test/file");
+    if (!declared) stream.end(Buffer.alloc(cap + 1));
+    await expect(result).rejects.toMatchObject({ tooLarge: true });
+    expect(stream.destroyed).toBe(true);
+    if (declared) expect(stream.listenerCount("data")).toBe(0);
+  } finally { request.mockRestore(); }
 });

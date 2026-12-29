@@ -105,7 +105,7 @@ import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-
 import { deliveryNotice, type ReviewHistory } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
 import { MAX_REVISION_ROUNDS, decisionName, disputeReceiptMatches, type DisputeEvidence, lostText, noteEndedText, noteReceiptMatches, noteStateText, prepareReviewFiles, publishCheckedFiles, savedNote, reviewChargeCents, quoteReview, reviewAccounts, reviewRead, reviewAttachments, reviewNote } from "./review.js";
-import { unreadableDeliveryWords } from "./client/types.js";
+import { DELIVERY_UNREAD_WORDS, unreadableDeliveryWords } from "./client/types.js";
 import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
@@ -682,6 +682,8 @@ const UNREAD_LAST_TRIES_SECS = 15 * 60;
 const DECISION_LOOK_MARGIN_MS = 10 * 60_000;
 /** 0.1.31: a look at least this old is taken again before an automatic change request publishes or sends anything. */
 const FRESH_LOOK_MS = 60_000;
+const FILE_CHANGED = "The file at the provider's address changed or is gone. Nothing was paid.";
+const CHECK_FILE = "Check the file in Market before you pay.";
 /**
  * 0.1.31: a turn-down whose quote read gave up waits for the job's next pass only while that pass will have this much time
  * beside the landing margin: for its reads, the note and the send of either decision, and a few more tries.
@@ -707,6 +709,11 @@ interface AutomaticTurnDown {
 }
 /** Only a change request can ask the worker to upload again. */
 const UNREAD_WORDS = Object.freeze({
+  too_large: {
+    turnDown: DELIVERY_UNREAD_WORDS.too_large,
+    note: DELIVERY_UNREAD_WORDS.too_large,
+    notice: DELIVERY_UNREAD_WORDS.too_large,
+  },
   unpublished: {
     turnDown: AUTO_TURN_DOWN_NOTE,
     note: "Nothing was uploaded for this delivery, only its fingerprint. Upload it to be paid.",
@@ -7388,7 +7395,7 @@ export class AgencWallet {
         this.#patchJob(job.id, entry => { entry.requiredFileVerdict = { ...saved, missing: absent }; }, false);
       if (saved.reason && absent?.length !== 0) await warn(saved.reason, absent);
       this.#finishFileCheck(job.id);
-      if (publicFiles && saved.missing?.length && submission.submissionCount >= MAX_REVISION_ROUNDS) return "final";
+      if (publicFiles && saved.missing?.length && !job.result?.file && submission.submissionCount >= MAX_REVISION_ROUNDS) return "final";
       return;
     }
     const required = publicFiles ?? requiredDeliveryFiles(await this.#reviewOutputAgreement(job, privateInputs));
@@ -7441,6 +7448,7 @@ export class AgencWallet {
       }, false);
       this.#finishFileCheck(job.id);
     };
+    if ("bareFile" in found && found.bareFile) return finish(missing.length ? "Check the file in Market and decide." : undefined);
     if (!missing.length) {
       if (job.deliveryPointer?.legacyFileList && found.missing.some(name => !this.#verifiedFiles(job)?.includes(name)))
         return finish("The earlier app did not record file downloads. Review the delivery in Market.");
@@ -8522,13 +8530,13 @@ export class AgencWallet {
 
   async #paymentBytes(job: JobRecord) {
     const pointer = job.deliveryPointer;
-    if (!pointer || approvedPrivateInputs(job)) return;
+    if (!pointer || approvedPrivateInputs(job) || job.result?.file) return;
     const known = this.#publicBytes.get(pointer.hash);
     if (known) return known;
     const result = await this.#services.fetchResult({
       proofHashHex: pointer.hash, resultData: Buffer.from(pointer.dataBase64, "base64"),
     }).catch(() => null);
-    return result && this.#rememberBytes(pointer.hash, result.bytes) || undefined;
+    return result?.bytes && this.#rememberBytes(pointer.hash, result.bytes) || undefined;
   }
 
   async #loadResult(
@@ -8540,6 +8548,11 @@ export class AgencWallet {
   ): Promise<JobRecord["result"]> {
     try {
       const fetched = await this.#services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) });
+      if (fetched?.file) {
+        const uri = /^https:\/\/[^\s]+$/.test(fetched.uri) ? fetched.uri : null;
+        return { literalPreview: true, text: null, textTruncated: false, uri, hash: proofHashHex,
+          verified: true, files: [], file: fetched.file };
+      }
       if (fetched !== null && fetched.bytes.length > 0) {
         this.#rememberBytes(proofHashHex, fetched.bytes);
         let text: string | null = null;
@@ -9653,11 +9666,17 @@ export class AgencWallet {
     reviewerConnection?: string,
     shown?: ShownDelivery,
     binding?: BoundPost["binding"],
+    checkedFile?: string,
   ): Promise<JobView> {
     if (binding !== undefined && (!isOwner || agentId !== undefined || rating !== undefined || reviewerConnection !== undefined))
       throw new WalletError("NOT_ALLOWED", "Only the owner can review this public request.");
     if (this.#ownedJob(jobId, agentId).terms?.contest) return contestUnavailable("Review the contest payout quote in Jobs.");
     const initial = this.#ownedJob(jobId, agentId);
+    const requireFileCheck = (hash: string | null) => {
+      if (!isOwner || agentId !== undefined || !hash || checkedFile !== hash)
+        throw new WalletError("NOT_ALLOWED", CHECK_FILE);
+    };
+    if (initial.outcome !== "paid" && initial.result?.file) requireFileCheck(initial.result.hash);
     if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
     // Behind the owner's lock an agent pays alone only inside limits. Without the lock one that never had any pays as before.
     const limited = !isOwner && (this.ownerGuard !== undefined || this.#agentRecord(initial.agentId).standing !== undefined);
@@ -9686,9 +9705,12 @@ export class AgencWallet {
       if (!quote?.canPay || quote.id !== quoteId) {
         throw new WalletError("NOT_ALLOWED", "The delivery or payment terms changed. Open the job and review it again.");
       }
+      if (job.result?.file) requireFileCheck(quote.deliveryHash);
       const files = await this.#missingReviewFiles(job, provider, quote, undefined, isOwner ? "payment" : "review", look, delivery);
+      if (files?.bareFile) requireFileCheck(quote.deliveryHash);
+      const verifiedAt = this.#now();
       // Only a person who read it can take one text for the file the job names. An agent's payment stays strict.
-      if (files && !(files.textAsFile && isOwner)) requireOutputFiles(files.missing,
+      if (files && !files.bareFile && !(files.textAsFile && isOwner)) requireOutputFiles(files.missing,
         files.textAsFile ? "Its text may be that file. Only the owner can decide that and pay, in Market." : undefined);
       if (isOwner) {
         const display = files?.display;
@@ -9719,7 +9741,20 @@ export class AgencWallet {
           await this.#quotedSubmission(job, provider, fresh, final);
           await recheck(final);
         }
-        const signature = await withSigningLook(final, "approve", () => sendApproval(final ?? this.#chain, payer, job.task as Address, provider, quote, payees));
+        // A queued decision can outlive the fresh check. The SDK wraps errors from the signer.
+        let fileError: unknown;
+        // It inherits from the payer, whose key stays behind the payer's own check.
+        const signer: KeyPairSigner = !files?.bareFile ? payer : Object.create(payer, { signTransactions: { enumerable: true, value: async (...args: Parameters<KeyPairSigner["signTransactions"]>) => {
+          if (Math.abs(this.#now() - verifiedAt) > FRESH_LOOK_MS) {
+            try {
+              const fresh = await this.#missingReviewFiles(job, provider, quote, undefined, "payment");
+              if (!fresh?.bareFile) throw new WalletError("NOT_ALLOWED", FILE_CHANGED);
+            } catch (error) { fileError = error; throw error; }
+          }
+          return payer.signTransactions(...args);
+        } } });
+        const signature = await withSigningLook(final, "approve", () => sendApproval(final ?? this.#chain, signer, job.task as Address, provider, quote, payees))
+          .catch(error => { throw fileError ?? error; });
         this.#recordPaid(jobId, signature);
         await this.#notePaymentBack(jobId, payer.address, signature);
         this.#records.invalidate();
@@ -9856,11 +9891,19 @@ export class AgencWallet {
       return { missing: required ? missingFiles(evidence.files, required) : [], textAsFile: false, display: evidence };
     }
     const submission = await this.#quotedSubmission(job, provider, quote, look);
-    return checkPublicFiles(this.#services, quote.deliveryHash, Uint8Array.from(submission.account.resultData), required, {
+    const data = Uint8Array.from(submission.account.resultData);
+    const file = payment && job.result?.hash === quote.deliveryHash && job.result.file;
+    const checked = await checkPublicFiles(this.#services, quote.deliveryHash, data, required, {
+      ...(file && job.result?.uri === decodeResultPointer(data) && { providerOnly: true }),
       ...(delivery && job.deliveryPointer?.hash === quote.deliveryHash && { delivery }),
       payment, ...(mode === "change" && { automatic: "change", cached: job.result }),
       verified: this.#publicRead(job, deliveryReviewKey(quote.deliveryHash, quote.submissionCount, quote.claimGeneration, quote.reviewEndsAt / 1000)),
+    }).catch(error => {
+      if (file) throw new WalletError("NOT_ALLOWED", FILE_CHANGED);
+      throw error;
     });
+    if (file && !checked.bareFile) throw new WalletError("NOT_ALLOWED", FILE_CHANGED);
+    return checked;
   }
 
   /** The delivery a review quote is about, as the network holds it now. Refused when it changed since. */
@@ -9900,15 +9943,22 @@ export class AgencWallet {
     if (quote?.canPay) quote.claim = claim;
     if (look && quote) await this.#missingForReview(job, quote, rate, look);
     const files = look && quote?.canPay ? await reviewRead(this.#missingReviewFiles(job, provider, quote, agentId,
-      job.result?.files?.length ? "payment" : "review", look), termsWait()) : undefined;
+      job.result?.file || job.result?.files?.length ? "payment" : "review", look),
+      job.result?.file ? termsWait() ?? 33_000 : termsWait()) : undefined;
     if (quote && files !== undefined) {
       // A timeout or an inconclusive read leaves the terms intact, but cannot authorize payment.
       // A plain text in place of the one file can be paid by the person who read it, never by an agent.
-      quote.canPay = files === null ? null : files.missing.length === 0 || (files.textAsFile && agentId === undefined);
+      if (files === null && job.result?.file && job.result.hash === quote.deliveryHash) {
+        quote.canPay = false;
+        quote.paymentBlockedReason = FILE_CHANGED;
+      } else if (files?.bareFile) {
+        quote.canPay = agentId === undefined;
+        if (!quote.canPay) quote.paymentBlockedReason = CHECK_FILE;
+      } else quote.canPay = files === null ? null : files.missing.length === 0 || (files.textAsFile && agentId === undefined);
       if (files !== null) quote.missingRequiredFiles = files.missing;
       if (files?.textAsFile) quote.textAsFile = true;
       // The first status read can precede the background check that records the warning.
-      if (files?.missing.length && !job.requiredFileWarning && quote.actions.includes("change") &&
+      if (files?.missing.length && !files.bareFile && !job.requiredFileWarning && quote.actions.includes("change") &&
           !approvedPrivateInputs(job) && this.#services.postChangeRequest) {
         const now = this.#chainNowMs();
         if (quote.reviewEndsAt - now > REQUIRED_FILE_LANDING_MARGIN_SECS * 1000)

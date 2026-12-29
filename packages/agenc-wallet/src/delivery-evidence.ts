@@ -41,6 +41,8 @@ export function verifiedNames(files: readonly DeliveryFile[], hash: string, byte
 /** What a delivery lacks of the files its job names. */
 export interface RequiredFileCheck {
   missing: string[];
+  /** One verified file, without a manifest to establish a required name. */
+  bareFile?: true;
   /**
    * The delivery is one text without a file list, and that text can be the single file the job names. The
    * marketplace's command line hands a file in this way. A seller who forgot the file looks the same, so nothing
@@ -91,6 +93,7 @@ export function textMayBeFile(raw: string, files: readonly DeliveryFile[], requi
  * bound by its fingerprint: a file it did not list stays missing. So nobody switches a check off by taking a text down.
  */
 export function knownMissingFiles(result: JobResult | null, proofHashHex: string, required: readonly string[]): RequiredFileCheck | null {
+  if (result?.file) return null;
   // Older previews could discard a drawing's file list. Only a literal preview establishes a binary omission.
   if (!result?.verified || result.hash !== proofHashHex || (result.text === null && !result.literalPreview)) return null;
   const missing = missingFiles(result.files, required);
@@ -105,12 +108,13 @@ export async function missingPublicFiles(...args: Parameters<typeof checkPublicF
 
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
 export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[] | undefined,
-  options: { delivery?: Promise<Uint8Array | undefined>; onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean;
+  options: { delivery?: Promise<Uint8Array | undefined>; onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean; providerOnly?: boolean;
     automatic?: "change" | "reject"; cached?: JobResult | null; contest?: boolean; verified?: (name?: string) => void } = {}): Promise<RequiredFileCheck> {
   const { onMiss, payment } = options;
   let absent = false;
   const bytes = await options.delivery;
-  const result = bytes ? { bytes } : await services.fetchResult({ proofHashHex, resultData, onMiss: why => {
+  const result = bytes ? { bytes, file: undefined } : await services.fetchResult({ proofHashHex, resultData,
+    ...(options.providerOnly && { providerOnly: true }), onMiss: why => {
     absent = why === "unpublished";
     onMiss?.(why);
   } }).catch(unavailable);
@@ -119,6 +123,10 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
   if (!result && absent && options.automatic && !payment && required && cached?.verified && cached.hash === proofHashHex) {
     if (!cached.files.length) return knownMissingFiles(cached, proofHashHex, required) ?? unavailable();
     return checkListedFiles(services, cached.files, required, false, options);
+  }
+  if (result?.file) {
+    options.verified?.();
+    return { bareFile: true, missing: [...(required ?? [])], textAsFile: false, display: { text: null, files: [] } };
   }
   if (!result?.bytes.length || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
   options.verified?.();
@@ -193,7 +201,7 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
-  if (!result || digest(result.bytes) !== deliveryHash || result.bytes.length > 262144) return unavailable();
+  if (!result?.bytes || digest(result.bytes) !== deliveryHash || result.bytes.length > 262144) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch { return unavailable(); }
   verified?.();

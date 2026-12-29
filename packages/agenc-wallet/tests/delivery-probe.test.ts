@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
 import { createHostedServices } from "../src/services.js";
 
@@ -228,4 +228,98 @@ describe("a fresh wallet has fixed store objects as its control", () => {
     expect(await probe(hosted, "https://files.example/out.txt")).toMatchObject({ state: "readable" });
     expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
   });
+});
+
+const outside = "https://provider.test/download";
+const cap = 16 * 1024 ** 2;
+const inputFor = (body: Uint8Array) => ({ proofHashHex: createHash("sha256").update(body).digest("hex"), resultData: pointer(outside) });
+
+it("keeps only size and kind for a verified provider file, never raising either store's limit", async () => {
+  const body = Buffer.alloc(cap, 65);
+  body.write("PK\x03\x04");
+  const input = inputFor(body);
+  const hosted = createHostedServices({ publicFetcher: async () => body, artifactBaseUrl: STORE, artifactRegistryUrl: "https://registry.test" });
+  expect(await hosted.fetchFile(input.proofHashHex)).toBeNull();
+  expect(await hosted.fetchResult({ ...input, resultData: pointer(input.proofHashHex) })).toBeNull();
+  expect(await hosted.fetchResult(input)).toEqual({ file: { kind: "zip", bytes: cap }, uri: outside });
+  body[cap - 1] = 0;
+  expect(await hosted.fetchResult(input)).toBeNull();
+});
+
+it("names a file by its first bytes alone", async () => {
+  for (const [prefix, kind] of [
+    ["#! /bin/sh\n", "program"], ["MZ\0", "program"], ["\x7fELF", "program"], ["\xcf\xfa\xed\xfe", "program"],
+    ["xar!", "program"], ["\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "program"], ["koly", "program"],
+    ["ID3", "audio"], ["RIFF....WAVE", "audio"], ["....ftypisom", "video"], ["\x89PNG\r\n\x1a\n", "picture"],
+    ["%PDF-1.6", "pdf"], ["\0a", "other"], ["\xff", "other"],
+  ] as const) {
+    const body = Buffer.from(prefix + "\0\xff", "latin1");
+    const { hosted } = services(async () => body, null);
+    expect(await hosted.fetchResult(inputFor(body)), kind).toEqual({ file: { bytes: body.length, kind }, uri: outside });
+  }
+  const long = Buffer.from("#!/bin/sh\n" + "# a\n".repeat(80_000));
+  expect((await services(async () => long, null).hosted.fetchResult(inputFor(long)))?.file).toEqual({ bytes: long.length, kind: "program" });
+  const text = Buffer.alloc(256 * 1024, 97);
+  const { hosted } = services(async () => text, null);
+  expect((await hosted.fetchResult(inputFor(text)))?.bytes).toBe(text);
+});
+
+it.each(["BM25 ranks a page by its words.", "MZ-700 emulator, first look", "ID3 builds a tree", "GIF89a is an old format", "RIFF and WAVE", "#!/bin/sh\necho hello\n",
+  "%PDF-1.7 is the first line", "xar! is an archive", "Grüße, 你好"])("still reads a text as a text: %s", async words => {
+  const body = Buffer.from(words);
+  const answer = await services(async () => body, null).hosted.fetchResult(inputFor(body));
+  expect(answer?.file).toBeUndefined();
+  expect(answer?.bytes).toBe(body);
+});
+
+it("distinguishes oversize, wrong files, a replacement web page and a missing delivery", async () => {
+  const input = inputFor(bytes);
+  for (const [body, issue] of [[Buffer.alloc(cap + 1), "too_large"], [Buffer.from("<html>sign in</html>"), "mismatch"],
+    [Buffer.alloc(500_000), "mismatch"], [null, undefined]] as const) {
+    const { hosted } = services(async uri => {
+      if (uri === outside && body) return body;
+      throw statusError(404);
+    });
+    const check = await hosted.probeDelivery!(input);
+    expect(check.state).toBe("unreadable");
+    expect(check.workerIssue).toBe(issue);
+  }
+});
+
+it.each([2, 5])("bounds concurrent downloads and drops the buffers for %i jobs", async count => {
+  const input = inputFor(Buffer.alloc(cap, 49));
+  let active = 0, peak = 0;
+  const before = process.memoryUsage();
+  let buffers = 0;
+  const { hosted } = services(async () => {
+    peak = Math.max(peak, ++active);
+    const body = Buffer.alloc(cap, 49);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    buffers = Math.max(buffers, process.memoryUsage().arrayBuffers);
+    active--;
+    return body;
+  }, null);
+  const answers = await Promise.all(Array.from({ length: count }, () => hosted.fetchResult(input)));
+  console.log({ count, peak, bufferDelta: buffers - before.arrayBuffers, rssDelta: process.memoryUsage().rss - before.rss });
+  expect(peak).toBe(2);
+  expect(answers.every(a => a && !a.bytes && a.file?.bytes === cap)).toBe(true);
+  expect(JSON.stringify(answers).length).toBeLessThan(1024);
+});
+
+it("counts the queue in each file's 30 seconds, including a stalled download", async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const hosted = createHostedServices({ publicFetcher: (_uri, options) => new Promise((_resolve, reject) => {
+      calls++;
+      options!.signal.addEventListener("abort", () => reject(Error("timeout")));
+    }) });
+    const read = () => hosted.probeDelivery!(inputFor(bytes));
+    const pending = [read(), read(), read()];
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await Promise.all(pending)).map(answer => answer.workerIssue)).toEqual(Array(3).fill("unreachable"));
+    expect(calls).toBe(2);
+  } finally { vi.useRealTimers(); }
 });

@@ -54,7 +54,7 @@ export function finalFileMissing(job: JobRecord): boolean {
  */
 export function deliveryLack(job: JobRecord): DeliveryLack | null {
   const { result } = job;
-  if (job.role !== "buying" || job.terms?.contest || !result?.verified || result.text === null || result.textTruncated ||
+  if (job.role !== "buying" || job.terms?.contest || !result?.verified || result.file || result.text === null || result.textTruncated ||
       !job.deliveryPointer || result.hash !== job.deliveryPointer.hash) return null;
   if (!result.files?.length && onlyDeclines(job, result.text)) return "declined";
   return noPullRequestLink(job, result.text) ? "no_pull_request" : null;
@@ -477,7 +477,7 @@ export function jobView(
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
     ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash &&
-      { deliveryUnread: job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
+      { deliveryUnread: job.deliveryMiss.workerIssue === "too_large" ? "too_large" : job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
         : status === "delivered" && job.deliveryMiss.why === "mismatch" ? "unreachable" : job.deliveryMiss.why }),
     ...(status === "delivered" && lack !== null && { deliveryLack: lack }),
     ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {

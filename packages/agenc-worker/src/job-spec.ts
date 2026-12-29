@@ -54,6 +54,8 @@ export class JobSpecError extends Error {
   override name = "JobSpecError";
   /** The HTTP status the host answered with, when the failure is an answer (not a lost connection). */
   status?: number;
+  /** The declared or received body exceeded the caller's byte limit. */
+  tooLarge?: true;
 }
 
 /** A failure that carries the HTTP status the host answered with. */
@@ -357,9 +359,9 @@ export function defaultPinnedRequester(options: {
         ) {
           response.destroy();
           reject(
-            new JobSpecError(
+            Object.assign(new JobSpecError(
               `job spec exceeds the ${maxBytes}-byte cap (content-length ${declared})`,
-            ),
+            ), { tooLarge: true }),
           );
           return;
         }
@@ -369,7 +371,7 @@ export function defaultPinnedRequester(options: {
           length += chunk.length;
           if (length > maxBytes) {
             response.destroy(
-              new JobSpecError(`job spec exceeds the ${maxBytes}-byte cap`),
+              Object.assign(new JobSpecError(`job spec exceeds the ${maxBytes}-byte cap`), { tooLarge: true }),
             );
             return;
           }
@@ -392,6 +394,8 @@ export function defaultPinnedRequester(options: {
  */
 export function createPublicUriFetcher(options: {
   maxBytes: number;
+  /** Require HTTPS on the original address and every redirect. */
+  httpsOnly?: boolean;
   maxRedirects?: number;
   resolver?: HostResolver;
   requester?: PinnedHttpRequester;
@@ -423,6 +427,7 @@ export function createPublicUriFetcher(options: {
     for (let redirects = 0; ; redirects += 1) {
       if (request?.signal.aborted) throw new JobSpecUnreachableError("job-spec download cancelled");
       validateFetchUrl(current);
+      if (options.httpsOnly && current.protocol !== "https:") throw new JobSpecError("This download requires HTTPS.");
       let address: ResolvedAddress;
       try {
         address = await withAbort(resolvePublicAddress(current, resolver, options.firstPartyHosts), signal);

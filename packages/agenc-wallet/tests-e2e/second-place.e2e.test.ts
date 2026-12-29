@@ -62,7 +62,7 @@ async function seller(chosen = false, registry = true, pace = { pollIntervalMs: 
   const read = async () => {
     const { proofHash, resultData } = (await landed())!;
     const found = await services().fetchResult({ proofHashHex: Buffer.from(proofHash).toString("hex"), resultData: Uint8Array.from(resultData) });
-    return found && { text: Buffer.from(found.bytes).toString(), at: found.uri!.slice(0, REGISTRY.length) };
+    return found?.bytes && { text: Buffer.from(found.bytes).toString(), at: found.uri!.slice(0, REGISTRY.length) };
   };
   return { wallet, id, task, deadline, folder, places, time, sends, landed, read, runs: () => readFileSync(runs, "utf8").trim().split("\n").filter(Boolean).map(Number) };
 }

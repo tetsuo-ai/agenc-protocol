@@ -938,7 +938,7 @@ export class ChildHires {
     const { deliveryHash, resultData, round } = current;
     const result = await this.p.services.fetchResult({ proofHashHex: deliveryHash, resultData });
     if (
-      !result ||
+      !result?.bytes ||
       result.bytes.length > 262144 ||
       createHash("sha256").update(result.bytes).digest("hex") !== deliveryHash
     )

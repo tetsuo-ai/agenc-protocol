@@ -1,3 +1,8 @@
+import { crc32 } from "node:zlib";
+import { EarnHost } from "../src/earn.js";
+import { connectWallet } from "../src/client/socket-client.js";
+import { runMarketTool } from "../src/client/tools.js";
+import { agentToken, serveWallet } from "../src/server.js";
 // 0.1.29: a delivery on a job the person posted that cannot be read is warned about at once, looked at again, and,
 // with the setting on, turned down by itself near the end of its review time, through the same send as the Market
 // card's turn-down. The note of every turn-down is published so a reviewer can read it.
@@ -5,15 +10,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WalletState } from "../src/store.js";
 import { createHash } from "node:crypto";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { Address } from "@solana/kit";
-import { facade, findAgentPda, findTaskJobSpecPda, getTaskJobSpecDecoder } from "@tetsuo-ai/marketplace-sdk";
+import { facade, findAgentPda, findClaimPda, findTaskSubmissionPda, getTaskSubmissionDecoder, getTaskSubmissionEncoder, findTaskJobSpecPda, getTaskJobSpecDecoder } from "@tetsuo-ai/marketplace-sdk";
 import { AUTO_TURN_DOWN_NOTE } from "../src/delivery-readability.js";
-import { readProtocolConfig } from "../src/market.js";
+import { readListing, readProtocolConfig } from "../src/market.js";
 import { unreadableDeliveryWords } from "../src/client/types.js";
 import { PRACTICE_SERVICES } from "../src/sandbox.js";
 import { createHostedServices } from "../src/services.js";
-import { CENT, eventually, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
+import { CENT, eventually, ownerShown, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
 import { limitsFor } from "./standing-world.js";
 
 let w: World | undefined;
@@ -25,7 +30,7 @@ afterEach(async () => {
 const MIN = 60_000;
 
 /** A request taken by an outside worker that records only its delivery's fingerprint (published later, or never). */
-async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79, buyerId?: string, pointerInfo?: { url: string; requiresFile: boolean }) {
+async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79, buyerId?: string, pointerInfo?: { url: string; requiresFile: boolean; body?: Uint8Array }) {
   const { wallet, sandbox } = world;
   const request = { request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs,
     ...(pointerInfo?.requiresFile && { outputs: { requiredFiles: ["poem.txt"], allowTextOnly: false } }) };
@@ -41,7 +46,7 @@ async function fingerprintOnly(world: World, reviewWindowSecs: number, seed = 79
   const [pointer] = await findTaskJobSpecPda({ task });
   const { jobSpecHash } = getTaskJobSpecDecoder().decode((await sandbox.chain.readAccount(pointer))!);
   await client.send([await facade.claimTaskWithJobSpec({ task, worker: workerAgent, authority: worker, jobSpecHash: Uint8Array.from(jobSpecHash) })]);
-  const couplet = new TextEncoder().encode("The moon leans close to hear the sea\nAnd hums along in silver key");
+  const couplet = pointerInfo?.body ?? new TextEncoder().encode("The moon leans close to hear the sea\nAnd hums along in silver key");
   const proof = createHash("sha256").update(couplet).digest();
   const resultData = new Uint8Array(64);
   resultData.set(new TextEncoder().encode(pointerInfo?.url ?? proof.toString("hex")));
@@ -547,4 +552,226 @@ it("keeps a successful probe from the earlier wallet across the upgrade", async 
   w.wallet = await w.reopen({ services: w.sandbox.services });
   for (const gap of [1, 10, 60]) { pass(w, gap); await w.wallet.tick(); }
   expect((await w.wallet.getJob(delivered.id, true)).status).toBe("delivered");
+});
+
+// A ZIP with one uncompressed member and its central directory.
+function archive() {
+  const name = Buffer.from("notes.txt");
+  const content = Buffer.alloc(1_474_673 - 30 - 46 - 22 - name.length * 2, 65);
+  const local = Buffer.alloc(30), index = Buffer.alloc(46), end = Buffer.alloc(22);
+  local.write("PK\x03\x04"); local.writeUInt16LE(20, 4);
+  local.writeUInt32LE(crc32(content), 14);
+  local.writeUInt32LE(content.length, 18); local.writeUInt32LE(content.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  index.write("PK\x01\x02"); index.writeUInt16LE(20, 4);
+  local.copy(index, 6, 4);
+  end.write("PK\x05\x06"); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(index.length + name.length, 12);
+  end.writeUInt32LE(local.length + name.length + content.length, 16);
+  return Buffer.concat([local, name, content, index, name, end]);
+}
+
+const zip = archive();
+const file = { bytes: zip.length, kind: "zip" };
+const url = workerUrl.padEnd(64, "x");
+const hash = createHash("sha256").update(zip).digest("hex");
+const changedFile = "The file at the provider's address changed or is gone. Nothing was paid.";
+const checkFile = "Check the file in Market before you pay.";
+
+async function replaceSubmission(world: World, task: Address, bidder: Address,
+  changes: { submissionCount: number } | { proofHash: Uint8Array; resultData: Uint8Array }) {
+  const [claim] = await findClaimPda({ task, bidder });
+  const [pda] = await findTaskSubmissionPda({ claim });
+  const account = world.sandbox.market.svm.getAccount(pda);
+  if (!account.exists) throw Error("missing submission");
+  const previous = getTaskSubmissionDecoder().decode(account.data);
+  world.sandbox.market.svm.setAccount({ ...account, data: getTaskSubmissionEncoder().encode({ ...previous, ...changes }) } as never);
+}
+
+it("pays for an outside file on a hired service that allows text alone", async () => {
+  const hosted = createHostedServices({ publicFetcher: async uri => {
+    if (uri === url) return zip;
+    throw Object.assign(Error("absent"), { status: 404 });
+  } });
+  w = await startWorld({ services: base => ({ ...base, fetchResult: hosted.fetchResult, probeDelivery: hosted.probeDelivery! }) });
+  const { wallet, sandbox, listing } = w;
+  const agent = await wallet.createAgent("Buyer");
+  await wallet.setPolicy(agent.id, { askAboveCents: 100, refill: REVIEW_ALLOWANCE });
+  await wallet.fundAgent(agent.id, { usdCents: 300 });
+  const { job } = await wallet.hire({ agentId: agent.id, listing, request: "A short poem.",
+    outputs: { requiredFiles: [], allowTextOnly: true } });
+  expect(await sandbox.workOnce()).toBe(1);
+  await replaceSubmission(w, job.task as Address, (await readListing(sandbox.chain, listing))!.providerAgent,
+    { proofHash: Buffer.from(hash, "hex"), resultData: Buffer.from(url) });
+  await wallet.tick();
+  const view = await wallet.getJob(job.id, true);
+  expect(view).toMatchObject({ kind: "hire", canApprove: true, result: { hash, file, uri: url } });
+  expect(view.deliveryLack).toBeUndefined();
+  const quote = (await wallet.reviewRecord(job.id)).quote!;
+  expect(quote.canPay).toBe(true);
+  expect((await wallet.approveJob(job.id, undefined, true, undefined, quote.id, undefined, undefined,
+    await ownerShown(wallet, job.id, quote), undefined, hash)).status).toBe("paid");
+});
+
+async function outsideJob(mode: "owner" | "named" | "agent" | "limits" | "old" = "owner") {
+  let answer: Uint8Array | null = mode === "old" ? null : zip;
+  const control = Buffer.from("known store object");
+  const object = createHash("sha256").update(control).digest("hex");
+  let reads = 0;
+  const hosted = createHostedServices({
+    artifactBaseUrl: "https://store.test", artifactRegistryUrl: "https://registry.test",
+    fixedStoreObjects: { "https://store.test": [object] },
+    publicFetcher: async uri => {
+      if (uri.endsWith(object)) return control;
+      if (uri === workerUrl + "/wrong") return Buffer.from("another file");
+      if (uri === url) {
+        reads++;
+        if (answer) return answer;
+        throw Error("delivery exceeds the old size cap");
+      }
+      throw Object.assign(Error("absent"), { status: 404 });
+    },
+  });
+  const lines: string[] = [];
+  w = await startWorld({ config: { log: line => lines.push(line) },
+    services: base => ({ ...base, fetchResult: hosted.fetchResult, probeDelivery: hosted.probeDelivery! }) });
+  const { wallet } = w;
+  let buyer: string | undefined;
+  if (mode === "agent" || mode === "limits") {
+    const agent = await wallet.createAgent("Buyer");
+    buyer = agent.id;
+    w.sandbox.fund(agent.address as Address, SOL);
+    if (mode === "limits") await wallet.setLimits(buyer, await limitsFor(w, { work: null }));
+    else await wallet.setPolicy(buyer, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+  }
+  const made = await fingerprintOnly(w, 5 * 3600, 79, buyer, { url, body: zip, requiresFile: mode === "named" });
+  return { ...made, id: made.delivered.id, buyer, world: w, lines, reads: () => reads,
+    serve: (body: Uint8Array | null) => { answer = body; } };
+}
+
+it.each(["owner", "named"] as const)("checks an outside file for the person, from the socket to payment and after (%s)", async mode => {
+  const { world, id, delivered, reads, lines } = await outsideJob(mode);
+  const { wallet, dataDir } = world;
+  expect(delivered).toMatchObject({ status: "delivered", canApprove: true, result: { hash, uri: url, verified: true, text: null, files: [], file } });
+  expect(delivered.deliveryLack).toBeUndefined();
+  if (mode === "named") {
+    pass(world, 211);
+    await wallet.tick();
+    expect((await wallet.getJob(id, true)).requiredFileNotice).toContain("poem.txt");
+  }
+  const socketPath = join(dataDir, "wallet.sock");
+  const token = "offline-delivery-person-0123456789abcdef";
+  const server = await serveWallet({ wallet, socketPath, ownerToken: token, agentExists: a => wallet.hasAgent(a) });
+  const owner = await connectWallet({ socketPath, token });
+  try {
+    const before = reads();
+    const { quote } = await owner.call("jobs.reviewRecord", { jobId: id, termsOnly: true });
+    expect(reads()).toBeGreaterThan(before);
+    expect(quote?.canPay).toBe(true);
+    if (mode === "named") expect(quote?.missingRequiredFiles).toEqual(["poem.txt"]);
+    expect(quote?.fileChangeAt).toBeUndefined();
+    const params = { jobId: id, quoteId: quote!.id, shown: await ownerShown(wallet, id, quote!) };
+    for (const bad of [params, { ...params, checkedFile: "f".repeat(64) }])
+      await expect(owner.call("jobs.approve", bad)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: checkFile });
+    const paid = await owner.call("jobs.approve", { ...params, checkedFile: hash });
+    expect(paid.job.status).toBe("paid");
+    expect((await owner.call("jobs.delivery", { jobId: id })).result).toMatchObject({ hash, file, text: null });
+    for (const text of [JSON.stringify(paid), readFileSync(join(dataDir, "state.json"), "utf8"), lines.join("")]) {
+      expect(text.length).toBeLessThan(256 * 1024);
+      expect(text).not.toContain("A".repeat(512));
+    }
+  } finally { owner.close(); await server.close(); }
+});
+
+it.each(["changed", "gone", "new round", "signing delay"])("does not pay after the owner checked an outside file (%s)", async change => {
+  const { world, id, serve, delivered, balances } = await outsideJob();
+  const { wallet, sandbox } = world;
+  const quote = (await wallet.reviewRecord(id)).quote!;
+  expect(delivered.result).toMatchObject({ file });
+  const shown = await ownerShown(wallet, id, quote);
+  const before = await balances();
+  if (change === "new round") {
+    await replaceSubmission(world, delivered.task as Address, delivered.provider as Address, { submissionCount: 2 });
+  } else if (change === "signing delay") {
+    const clientFor = sandbox.chain.clientFor;
+    vi.spyOn(sandbox.chain, "clientFor").mockImplementation((payer, options) => {
+      if (options?.review) { world.clock.now += 61_000; serve(null); }
+      return clientFor(payer, options);
+    });
+  } else serve(change === "gone" ? null : Buffer.from("<html>sign in</html>"));
+  pass(world, 2);
+  await expect(wallet.approveJob(id, undefined, true, undefined, quote.id, undefined, undefined, shown, undefined, hash))
+    .rejects.toThrow(change === "new round" ? /changed/ : changedFile);
+  if (change !== "new round")
+    expect((await wallet.reviewRecord(id)).quote).toMatchObject({ canPay: false, paymentBlockedReason: changedFile });
+  expect(await balances()).toEqual(before);
+});
+
+it.each(["agent", "limits"] as const)("keeps an outside file out of chat approvals (%s)", async mode => {
+  const { world, buyer, id, balances } = await outsideJob(mode);
+  const { wallet, dataDir } = world;
+  const quote = (await wallet.reviewRecord(id)).quote!;
+  const before = await balances();
+  const socketPath = join(dataDir, "wallet.sock");
+  const token = "offline-delivery-agent-0123456789abcdef";
+  const server = await serveWallet({ wallet, socketPath, ownerToken: token, agentExists: a => wallet.hasAgent(a) });
+  const agent = await connectWallet({ socketPath, token: agentToken(token, buyer!), actAs: buyer! });
+  try {
+    const status = await runMarketTool(agent, buyer!, "market_status", { job_id: id });
+    expect(status.job?.can).not.toContain("approve");
+    expect(JSON.stringify(status)).toContain("Open the job in Market");
+    expect(status.job?.delivery).toMatchObject({ file });
+    await expect(agent.call("jobs.approve", { jobId: id, quoteId: quote.id, checkedFile: hash }))
+      .rejects.toMatchObject({ code: "NOT_ALLOWED", message: checkFile });
+    expect((await runMarketTool(agent, buyer!, "market_review", { job_id: id, action: "approve", quote_id: quote.id })).ok).toBe(false);
+    expect(await balances()).toEqual(before);
+  } finally { agent.close(); await server.close(); }
+});
+
+it.each([3, 2])("checks a 0.1.48 outside file miss on the first pass with under %i hours left", async hours => {
+  const { world, id, serve, balances } = await outsideJob("old");
+  if (hours === 2) world.wallet.turnDownUnreadableSetting(false);
+  const controls = [];
+  for (const [seed, path] of [[80, "/wrong"], [81, "/absent"]] as const)
+    controls.push((await fingerprintOnly(world, 5 * 3600, seed, undefined, { url: workerUrl + path, body: zip, requiresFile: false })).delivered.id);
+  for (const gap of [41, 60, ...(hours === 2 ? [61] : [])]) { pass(world, gap); await world.wallet.tick(); }
+  await world.wallet.close();
+  const state: WalletState = JSON.parse(readFileSync(join(world.dataDir, "state.json"), "utf8"));
+  const old = state.jobs[id]!;
+  expect(old).toMatchObject({ result: null, deliveryMiss: { hash, why: "unpublished", workerIssue: "unreachable" },
+    deliveryRead: { everReadable: false, warnedAt: expect.any(Number) } });
+  pass(world, hours === 3 ? 50 : 30);
+  const now = await world.sandbox.chain.clusterTime();
+  expect(Math.ceil((old.reviewDeadlineAt! - now) / 3600)).toBe(hours);
+  expect(old.deliveryRead!.nextAt).toBeGreaterThan(now * 1000);
+  serve(zip);
+  const before = await balances();
+  const wallet = world.wallet = await world.reopen();
+  await wallet.tick();
+  const first = (await wallet.listJobs({ role: "buying" }, true)).find(job => job.id === id)!;
+  expect(first).toMatchObject({ status: "delivered", canApprove: true, result: { hash, uri: url, file }, deliveryRead: { state: "readable" } });
+  expect(first.deliveryUnread).toBeUndefined();
+  pass(world, 12); await wallet.tick();
+  expect((await balances())[1]).toEqual(before[1]);
+  for (const other of controls)
+    expect((await wallet.getJob(other, true)).status).toBe(hours === 3 ? "in_review" : "changes_requested");
+  const quote = (await wallet.reviewRecord(id)).quote!;
+  expect(quote.canPay).toBe(true);
+  expect((await wallet.approveJob(id, undefined, true, undefined, quote.id, undefined, undefined,
+    await ownerShown(wallet, id, quote), undefined, hash)).status).toBe("paid");
+});
+
+it("shows an outside file in the provider's own view without its contents", async () => {
+  const { world, delivered } = await outsideJob();
+  const { wallet } = world;
+  const agent = await wallet.createAgent("Provider");
+  const task = delivered.task!;
+  const work = vi.spyOn(EarnHost.prototype, "jobs").mockReturnValue([{ task, state: "delivered", request: "Archive",
+    acceptance: [], resultHashHex: hash, resultUri: url, createdAt: 1, at: 1, rewardLamports: CENT, earnedLamports: null,
+    settlementSignature: null, title: null, listing: null, failure: null }]);
+  try {
+    expect(await wallet.getJob("earn_" + agent.id + "_" + task, true)).toMatchObject({
+      role: "working", canApprove: false, result: { file, hash, text: null, uri: url },
+    });
+  } finally { work.mockRestore(); }
 });

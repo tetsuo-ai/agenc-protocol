@@ -9,7 +9,10 @@
  * A verified copy at any address wins. Otherwise only the configured stores decide when there are any.
  */
 import { createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import type { UriFetcher } from "@tetsuo-ai/agenc-worker";
+import type { JobResult } from "./client/types.js";
+import { MAX_DELIVERY_FILE_BYTES } from "./client/delivery-files.js";
 
 /** The program's MAX_REVISION_ROUNDS (request_changes.rs): changes may be asked only while a delivery is one of the first
  * two. From the third delivery on, a job can only be accepted or turned down. */
@@ -27,7 +30,7 @@ export interface ReadCheck {
   /** The specific public omission this look established. */
   missing?: string[];
   /** What went wrong at the worker's own address, for the note only. */
-  workerIssue?: "mismatch" | "unreachable";
+  workerIssue?: "mismatch" | "unreachable" | "too_large";
   /** Why, in a few plain words, for the local log. */
   reason: string;
 }
@@ -60,8 +63,29 @@ export function judgeOutcome(outcome: ReadOutcome, proofHashHex: string | null):
   return { state: "readable", reason: "the delivery was read" };
 }
 
+export type FetchedResult =
+  | { bytes: Uint8Array; uri: string | null; file?: never }
+  | { file: NonNullable<JobResult["file"]>; uri: string; bytes?: never };
+
+/** Only signatures at the start of the file. Neither its address nor the host's content type identifies it. */
+function fileKind(bytes: Uint8Array): NonNullable<JobResult["file"]>["kind"] | undefined {
+  // A text stays a text, whatever its first letters are ("BM25 ranks", "MZ-700", a script): it is shown and read as before.
+  if (bytes.length <= MAX_DELIVERY_FILE_BYTES && !bytes.includes(0) && isUtf8(bytes)) return undefined;
+  const head = Buffer.from(bytes.subarray(0, 16)).toString("latin1");
+  if (/^(?:#!|MZ|\x7fELF|\xfe\xed\xfa[\xce\xcf]|[\xce\xcf]\xfa\xed\xfe|\xca\xfe\xba[\xbe\xbf]|[\xbe\xbf]\xba\xfe\xca)/.test(head) ||
+      /^(?:xar!|MSCF|\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1|koly|sprs|conectix|vhdxfile|KDMV|QFI\xfb)/.test(head)) return "program";
+  if (/^PK(?:\x03\x04|\x05\x06|\x07\x08)/.test(head)) return "zip";
+  if (head.startsWith("%PDF-")) return "pdf";
+  const riff = head.startsWith("RIFF") ? head.slice(8, 12) : "";
+  const brand = head.slice(4, 8) === "ftyp" ? head.slice(8, 12) : "";
+  if (/^(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|BM)/.test(head) || riff === "WEBP" || /^(avif|heic|mif1)/.test(brand)) return "picture";
+  if (/^(?:ID3|fLaC|OggS|\xff[\xe0-\xfd])/.test(head) || riff === "WAVE" || brand.startsWith("M4A")) return "audio";
+  if (brand || riff === "AVI " || head.startsWith("\x1a\x45\xdf\xa3")) return "video";
+  return "other";
+}
+
 type Probe = Pick<ReadCheck, "state" | "reason" | "workerIssue"> & {
-  result?: { bytes: Uint8Array; uri: string };
+  result?: FetchedResult;
   badContent?: boolean;
 };
 
@@ -82,27 +106,37 @@ export async function probeCandidates(
    * a wrong address, must not count against a delivery.
    */
   storeControl?: () => Promise<boolean>,
+  fetchWorker: UriFetcher = fetchBytes,
 ): Promise<Probe> {
   let store: Probe | undefined;
   let worker: Probe | undefined;
   const pending = new Set<AbortController>();
-  const read = async (uri: string, controller?: AbortController) => {
+  const read = async (uri: string, index: number, controller?: AbortController) => {
     let outcome: ReadOutcome;
+    let tooLarge = false;
     if (controller) pending.add(controller);
     try {
-      outcome = { kind: "bytes", bytes: await fetchBytes(uri, controller && { signal: controller.signal }) };
+      const fetch = isOwnStore(uri, index) ? fetchBytes : fetchWorker;
+      outcome = { kind: "bytes", bytes: await fetch(uri, controller && { signal: controller.signal }) };
     } catch (error) {
+      tooLarge = (error as { tooLarge?: unknown } | null)?.tooLarge === true;
       const status = (error as { status?: unknown } | null)?.status;
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
     } finally {
       if (controller) pending.delete(controller);
     }
     const answer = judgeOutcome(outcome, proofHashHex);
-    const result = answer.state === "readable" && outcome.kind === "bytes" ? { bytes: outcome.bytes, uri } : undefined;
-    return { answer, outcome, result };
+    // Drop even a mismatched body before waiting for another source.
+    let result: FetchedResult | undefined;
+    if (answer.state === "readable" && outcome.kind === "bytes") {
+      const { bytes } = outcome;
+      const kind = fileKind(bytes);
+      result = kind ? { file: { kind, bytes: bytes.length }, uri } : { bytes, uri };
+    }
+    return { answer, kind: outcome.kind, result, tooLarge };
   };
   // Race the worker against both stores. For ordinary store-only reads keep the registry as a fallback.
-  const parallel = candidates.every(isOwnStore) ? null : candidates.map(uri => read(uri, new AbortController()));
+  const parallel = candidates.every(isOwnStore) ? null : candidates.map((uri, i) => read(uri, i, new AbortController()));
   if (parallel) {
     const found = await Promise.any(parallel.map(async response => {
       const { answer, result } = await response;
@@ -115,16 +149,17 @@ export async function probeCandidates(
     }
   }
   for (const [index, uri] of candidates.entries()) {
-    const { answer, outcome, result } = await (parallel?.[index] ?? read(uri));
+    const { answer, kind, result, tooLarge } = await (parallel?.[index] ?? read(uri, index));
     if (result) return { ...answer, result };
     if (!isOwnStore(uri, index)) {
-      if (outcome.kind === "bytes") worker = { ...answer, workerIssue: "mismatch" };
+      if (tooLarge) worker = { ...answer, workerIssue: "too_large" };
+      else if (kind === "bytes") worker = { ...answer, workerIssue: "mismatch" };
       else if (answer.state === "unknown") worker = { ...answer, workerIssue: "unreachable" };
       else worker = answer;
       continue;
     }
     // A placeholder or broken copy at either of our stores is inconclusive, even beside a 404.
-    if (outcome.kind === "bytes") {
+    if (kind === "bytes") {
       if (store?.state !== "unknown") store = { ...answer, state: "unknown", badContent: true };
     } else if (!store || answer.state === "unknown") store = answer;
   }

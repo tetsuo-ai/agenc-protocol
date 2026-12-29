@@ -20,5 +20,5 @@ for (const [name, hex] of cases) {
   console.log(name, "probeDelivery", JSON.stringify(await hosted.probeDelivery!({ proofHashHex: hex, resultData })));
   let why = "";
   const r = await hosted.fetchResult({ proofHashHex: hex, resultData, onMiss: w => { why = w; } });
-  console.log(name, "fetchResult", r ? `${r.bytes.length} bytes from ${r.uri}` : `null (${why})`);
+  console.log(name, "fetchResult", r ? `${r.file?.bytes ?? r.bytes!.length} bytes from ${r.uri}` : `null (${why})`);
 }

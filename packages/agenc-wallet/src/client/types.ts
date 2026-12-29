@@ -471,6 +471,8 @@ export type JobStatus =
   | "failed";
 
 export interface JobResult {
+  /** One verified file, without a text preview or attachment list. */
+  file?: { bytes: number; kind: "zip" | "audio" | "video" | "picture" | "pdf" | "program" | "other" };
   /** The saved preview preserves the original text and splits files before checking for a drawing. */
   literalPreview?: true;
   /** The delivered text, when it could be fetched and is text. */
@@ -496,10 +498,11 @@ export interface JobResult {
  * could not be reached just now (the wallet looks again by itself), "mismatch" when what came back is not what the
  * provider recorded.
  */
-export type DeliveryUnread = "unpublished" | "unreachable" | "mismatch";
+export type DeliveryUnread = "unpublished" | "unreachable" | "mismatch" | "too_large";
 
 /** What a buyer reads about a delivery that cannot be shown (0.1.23: outside workers' deliveries showed only a fingerprint). */
 export const DELIVERY_UNREAD_WORDS: Readonly<Record<DeliveryUnread, string>> = Object.freeze({
+  too_large: "The file at the worker's address is larger than 16 MB, so Desktop can't check it.",
   unpublished: "The provider did not publish this delivery where Market can read it, so it cannot be shown here.",
   unreachable: "The delivery could not be fetched right now. Market tries again by itself.",
   mismatch: "What was found for this delivery is not what the provider recorded, so it is not shown.",

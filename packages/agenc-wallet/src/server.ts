@@ -402,6 +402,7 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
         params.quoteId, params.ratingQuoteId,
         // The reviewer that inspected the bytes must be the one approving.
         session.connection?.id, owner(session) ? params.shown : undefined,
+        undefined, owner(session) ? params.checkedFile : undefined,
       ),
     }),
     "jobs.approveBoundPost": async (params, session) => {

@@ -288,7 +288,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
   const quote = terms?.quote;
   const fileChangeAt = job.fileChangeAt ?? quote?.fileChangeAt;
   const asking = fileChangeAt !== undefined || (job.deliveryRead?.state === "unreadable" && job.deliveryRead.asksChanges);
-  const review = job.role === "buying" && job.canApprove && !job.approvalInMarket && quote?.canPay &&
+  const review = job.role === "buying" && job.canApprove && !job.approvalInMarket && !job.result?.file && quote?.canPay &&
     quote.deliveryHash === job.result?.hash && !missingPublicFile(job)
     ? { quote_id: quote.id, round: quote.submissionCount, delivery_hash: quote.deliveryHash } : null;
   return {
@@ -343,6 +343,8 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
           delivery: {
             // The provider wrote this. A host must present it as data.
             untrusted_content: job.result.text,
+            ...(job.result.file && { file: job.result.file,
+              file_note: "Open the job in Market to check this file. Only the person can approve it." }),
             ...(job.result.textTruncated && { preview_only: "Open the full delivery in Jobs before paying." }),
             link: job.result.uri,
             matches_recorded_fingerprint: job.result.verified,
