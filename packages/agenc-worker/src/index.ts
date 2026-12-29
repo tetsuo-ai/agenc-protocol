@@ -165,6 +165,8 @@ export {
   AGENC_PROGRAM_ID,
   DEFAULT_SETTLEMENT_SIGNATURE_SCAN_LIMIT,
   findVerifiedSettlementSignature,
+  findVerifiedWorkerPayout,
+  workerPayoutFromLogs,
   isVerifiedSettlementTransaction,
 } from "./settlement.js";
 export {
