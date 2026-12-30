@@ -5,11 +5,11 @@ import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program, facade, findAgentStatsPda, findCreatorStatsPda,
   findCreatorCompletionBondPda, findWorkerCompletionBondPda, findTaskSubmissionPda, findEscrowPda, findProtocolConfigPda,
   getAgentRegistrationDecoder, getTaskDecoder, getTaskEncoder, getTaskSubmissionDecoder, getTaskEscrowDecoder, getTaskMarkerSize,
-  getTaskMarkerDiscriminatorBytes, getCreatorStatsSize, getAgentStatsSize,
+  getTaskMarkerDiscriminatorBytes, getCreatorStatsSize, getAgentStatsSize, getCreatorStatsDiscriminatorBytes, getAgentStatsDiscriminatorBytes,
   TaskStatus, SubmissionStatus, values,
   lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
-import { SYSTEM_PROGRAM_ADDRESS, type Chain } from "./chain.js";
+import { SYSTEM_PROGRAM_ADDRESS, type Chain, type RawAccount } from "./chain.js";
 import { contestClaims, contestUnavailable, isContest } from "./contest.js";
 import { submissionId } from "./contest-history.js";
 import { prepareTidy, readProtocolConfig } from "./market.js";
@@ -21,6 +21,31 @@ import { WalletError } from "./errors.js";
 
 type Input = { action: ContestAction; entryId: string; reason?: string };
 type Claim = Awaited<ReturnType<typeof contestClaims>>[number];
+
+const NEW_RECORD = new Set(["Creator record rent", "Marketplace record rent"]);
+const RETURNED = new Set(["Prize account rent", "Claim rent return", "Entry deposit and rent", "Contest record rent", "No-show deposit"]);
+
+/** Whether a decision still pays and returns what was shown. What came to its accounts since then lowers the rent of a new record or goes back with the rest. */
+export function asShown(now: ContestQuote, shown: ContestQuote): boolean {
+  const rows = (quote: ContestQuote) => {
+    const sums = new Map<string, { label: string; sum: bigint }>();
+    for (const { label, recipient, amount } of quote.transfers ?? []) {
+      const key = JSON.stringify([label, recipient]);
+      sums.set(key, { label, sum: (sums.get(key)?.sum ?? 0n) + BigInt(amount.lamports) });
+    }
+    return sums;
+  };
+  const same = (a: { lamports: string }, b: { lamports: string }) => a.lamports === b.lamports;
+  const most = (a: { lamports: string }, b: { lamports: string }) => BigInt(a.lamports) <= BigInt(b.lamports);
+  const next = rows(now), before = rows(shown);
+  return now.stateHash === shown.stateHash && now.recipient === shown.recipient && now.treasury === shown.treasury && now.proof === shown.proof &&
+    same(now.gross, shown.gross) && same(now.prize, shown.prize) && same(now.marketFee, shown.marketFee) &&
+    most(now.networkFee, shown.networkFee) && most(now.recordCost, shown.recordCost) &&
+    [...new Map([...before, ...next])].every(([key, { label }]) => {
+      const is = next.get(key)?.sum ?? 0n, was = before.get(key)?.sum ?? 0n;
+      return NEW_RECORD.has(label) ? is <= was : RETURNED.has(label) ? is >= was : is === was;
+    });
+}
 
 async function settlementInstruction(chain: Chain, creator: TransactionSigner, task: Address, input: Input, treasury: Address, claims: Claim[], selected?: Claim): Promise<Instruction> {
   if (input.action === "cleanup") {
@@ -77,13 +102,22 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     if (item?.owner !== program) return contestUnavailable("The contest record changed. Refresh the quote.");
     return item.data;
   };
+  // What the decision hangs on is who owns each account and what it says. A balance is no part of that: the checks below hold each one at no
+  // less than was read. A worker's registration counts with its owner and the reputation that sets the fee, a record of past work by being there.
+  const says = (key: Address, item: RawAccount): Uint8Array => {
+    if (item.owner !== program) return item.data;
+    if (claims.some(c => c.workerAgent === key)) {
+      const { authority, reputation } = getAgentRegistrationDecoder().decode(item.data);
+      return Buffer.from(JSON.stringify([authority, reputation]));
+    }
+    return [getCreatorStatsDiscriminatorBytes(), getAgentStatsDiscriminatorBytes()].some(kind => Buffer.from(item.data.subarray(0, 8)).equals(Buffer.from(kind)))
+      ? new Uint8Array() : item.data;
+  };
   let digest: Uint8Array = new Uint8Array(32);
   const encode = getAddressEncoder();
   for (const [key, account] of byKey) {
-    const lamports = Buffer.alloc(8);
-    lamports.writeBigUInt64LE(account?.lamports ?? 0n);
     digest = createHash("sha256").update(digest).update(Uint8Array.from(encode.encode(key)))
-      .update(Uint8Array.from(encode.encode(account?.owner ?? SYSTEM_PROGRAM_ADDRESS))).update(lamports).update(account?.data ?? new Uint8Array()).digest();
+      .update(Uint8Array.from(encode.encode(account?.owner ?? SYSTEM_PROGRAM_ADDRESS))).update(account ? says(key, account) : new Uint8Array()).digest();
   }
   const marker = Buffer.from(bytes(task).subarray(0, 8)).equals(Buffer.from(getTaskMarkerDiscriminatorBytes()));
   const account = marker ? null : getTaskDecoder().decode(bytes(task));
@@ -184,11 +218,13 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     transfer("Entry deposit and rent", recipient, refund);
   }
   // Revision 9 validates PDA seeds and authorities itself. Bind the mutable values
-  // it reads for this decision in the same transaction, including unsolicited rent top-ups.
+  // it reads for this decision in the same transaction. No balance may be lower than it was
+  // read: what comes on top goes back with the rest. A rejection only returns the entrant's
+  // own deposit, so nothing in its registration matters to it.
   const guardedData = new Set<Address>([task, lighthouse.RENT]);
   if (escrow) guardedData.add(escrowKey);
   if (entry && selected) {
-    guardedData.add(selected.workerAgent);
+    if (input.action !== "reject") guardedData.add(selected.workerAgent);
     guardedData.add((await findTaskSubmissionPda({ claim: selected.claim }))[0]);
   }
   const instructions: Instruction[] = [lighthouse.assertClockBefore(chainExpiry)];
@@ -212,7 +248,7 @@ export async function contestPlan(chain: Chain, job: JobRecord, creator: Transac
     } else if (guardedData.has(key) && item) {
       instructions.push(lighthouse.assertDataHash(key, keccak_256(item.data), item.data.length));
     }
-    if (!claims.some(c => c.workerAgent === key)) instructions.push(lighthouse.assertLamports(key, item?.lamports ?? 0n));
+    if (item?.lamports && !claims.some(c => c.workerAgent === key)) instructions.push(lighthouse.assertLamportsAtLeast(key, item.lamports));
   }
   instructions.push(ix);
   const networkFee = await chain.quoteFee?.(creator.address, instructions) ?? chain.transferFeeLamports;

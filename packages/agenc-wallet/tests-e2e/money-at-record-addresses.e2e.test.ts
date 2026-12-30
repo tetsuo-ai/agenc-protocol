@@ -4,11 +4,14 @@ import { createHash } from "node:crypto";
 import { lamports, type Address } from "@solana/kit";
 import {
   facade, findAgentPda, findAgentStatsPda, findClaimPda, findCreatorCompletionBondPda, findCreatorStatsPda, findTaskJobSpecPda, findTaskValidationConfigPda,
-  findWorkerCompletionBondPda, getTaskDecoder, getTaskEncoder, getTaskJobSpecDecoder, lighthouse,
+  findEscrowPda, findTaskSubmissionPda, findWorkerCompletionBondPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder,
+  getTaskJobSpecDecoder, lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
+import type { RawAccount } from "../src/chain.js";
 import { readProtocolConfig } from "../src/market.js";
-import { accountsThrough, confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { feeQuote } from "../src/priority-fee.js";
+import { accountsThrough, confirmDecision, eventually, ownerShown, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
@@ -170,3 +173,120 @@ it("still refuses terms of an earlier delivery, and terms whose deadline, bond o
   await expect(press(shown.id)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("changed") });
   expect((await press((await terms(job.id))!.id)).status).toBe("in_review");
 }, 90_000);
+
+/** A contest with two entries, of which the first is not wanted. */
+async function contest(options: Parameters<typeof startWorld>[0] = {}) {
+  world = await startWorld(options);
+  const { wallet, sandbox } = world, deadline = await sandbox.chain.clusterTime() + 900, creator = wallet.mainAddress as Address;
+  const quoted = await wallet.quotePost({ request: "Enter a poem about rain.", acceptance: ["Use three lines."], reward: { lamports: "90000001" }, contestEntries: 3, reviewWindowSecs: 60, deadline });
+  const job = await wallet.decideApproval(quoted.approval!.id, true), task = job.task as Address;
+  const enter = async (seed: number, submits = true) => {
+    const entrant = await worker(seed), claim = await entrant.take(task);
+    if (submits) await entrant.handIn(task, `Rain, by ${entrant.agent}`);
+    return { ...entrant, claim, submission: (await findTaskSubmissionPda({ claim }))[0] };
+  };
+  const [stats] = await findCreatorStatsPda({ authority: creator }), [escrow] = await findEscrowPda({ task });
+  /** More money on every account of the contest, and on the record that is not there yet. */
+  const more = (...others: Address[]) => { for (const address of [task, escrow, ...others]) { sandbox.market.expireBlockhash(); sandbox.market.svm.airdrop(address, LEAST); } };
+  const quote = async (input: Parameters<typeof wallet.quoteContest>[1]) => (await wallet.quoteContest(job.id, input)).contestQuote!;
+  const entry = async (of: { agent: Address }) => (await wallet.getJob(job.id, true)).contestEntries!.find(e => e.worker === of.agent)!;
+  return { wallet, sandbox, job, task, creator, stats, escrow, enter, more, quote, entry };
+}
+
+it("settles a contest as it was shown when its accounts hold more money by then", async () => {
+  const { wallet, job, creator, stats, enter, more, quote, entry } = await contest(), [poor, good] = [await enter(81), await enter(82)];
+  const rejection = await quote({ action: "reject", entryId: (await entry(poor)).id, reason: "It has one line." });
+  more(stats, poor.claim, poor.submission);
+  world!.sandbox.advanceClock(61);
+  await poor.client.send([await facade.updateAgent({ authority: poor.signer, agent: poor.agent, endpoint: "https://moved.test" })]);
+  const [mine, theirs] = [await world!.balance(creator), await world!.balance(poor.signer.address)];
+  await wallet.decideContest(job.id, rejection.id, true);
+  expect((await entry(poor)).status).toBe("rejected");
+  expect(mine - await world!.balance(creator)).toBe(BigInt(rejection.networkFee.lamports) + BigInt(rejection.recordCost.lamports) - LEAST);
+  expect(await world!.balance(poor.signer.address) - theirs).toBe(BigInt(rejection.entryRefund.lamports) + 2n * LEAST);
+  const choice = await quote({ action: "winner", entryId: (await entry(good)).id });
+  more(good.claim, good.submission);
+  const before = await world!.balance(good.signer.address);
+  expect((await wallet.decideContest(job.id, choice.id, true, await ownerShown(wallet, job.id, choice))).status).toBe("paid");
+  expect(await world!.balance(good.signer.address) - before).toBe(BigInt(choice.prize.lamports) + BigInt(choice.entryRefund.lamports) + 2n * LEAST);
+}, 60_000);
+
+it("refunds a contest, returns a claim and tidies up as it was shown when more money lies there by then", async () => {
+  const { wallet, sandbox, job, creator, stats, enter, more, quote, entry } = await contest(), [good, absent] = [await enter(82), await enter(83, false)];
+  const choice = await quote({ action: "winner", entryId: (await entry(good)).id });
+  await wallet.decideContest(job.id, choice.id, true, await ownerShown(wallet, job.id, choice));
+  const recovery = await quote({ action: "reclaim", entryId: absent.claim }), theirs = await world!.balance(absent.signer.address);
+  more(absent.claim);
+  expect((await wallet.decideContest(job.id, recovery.id, true)).contestClaims).toHaveLength(0);
+  expect(await world!.balance(absent.signer.address) - theirs).toBe(BigInt(recovery.entryRefund.lamports) + LEAST);
+  const cleanup = await quote({ action: "cleanup", entryId: "" }), before = await world!.balance(creator);
+  sandbox.market.expireBlockhash();
+  sandbox.market.svm.airdrop(job.task as Address, LEAST);
+  await wallet.decideContest(job.id, cleanup.id, true);
+  expect(await world!.balance(creator) - before).toBe(BigInt(cleanup.transfers![0]!.amount.lamports) - BigInt(cleanup.networkFee.lamports) + LEAST);
+  await wallet.close();
+
+  const empty = await contest(), nobody = await empty.enter(84, false);
+  empty.sandbox.advanceClock(1_200);
+  await world!.wallet.tick();
+  const refund = await empty.quote({ action: "cancel", entryId: "" }), mine = await world!.balance(empty.creator);
+  empty.more(empty.stats, nobody.claim);
+  expect((await empty.wallet.decideContest(empty.job.id, refund.id, true)).status).toBe("refunded");
+  const back = refund.transfers!.filter(row => row.recipient === empty.creator).reduce((sum, row) => sum + BigInt(row.amount.lamports), 0n);
+  // What came to the prize account and to the record counts for the buyer. The contest's own record still holds its share.
+  expect(await world!.balance(empty.creator) - mine).toBe(back - BigInt(refund.networkFee.lamports) - BigInt(refund.recordCost.lamports) + 2n * LEAST);
+  expect(stats).not.toBe(empty.stats);
+}, 90_000);
+
+it("lets a contest decision land when money comes to its accounts while it is on its way", async () => {
+  let arrive: (() => void) | undefined;
+  const { wallet, job, stats, enter, more, quote, entry } = await contest({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    const run = arrive;
+    arrive = undefined;
+    run?.();
+    return base.sendAndConfirm(tx, guard);
+  } }) }), poor = await enter(81);
+  const rejection = await quote({ action: "reject", entryId: (await entry(poor)).id, reason: "It has one line." });
+  arrive = () => { for (const address of [job.task as Address, stats, poor.claim, poor.submission]) world!.sandbox.market.svm.airdrop(address, LEAST); };
+  await wallet.decideContest(job.id, rejection.id, true);
+  expect(arrive).toBeUndefined();
+  expect((await entry(poor)).status).toBe("rejected");
+}, 60_000);
+
+it("still refuses a contest decision when an account holds less or says something else than was shown", async () => {
+  const asIs = (_: Address, row: RawAccount | null) => row;
+  let seen: typeof asIs = asIs;
+  const { wallet, job, stats, escrow, enter, quote, entry } = await contest({ chain: base => accountsThrough(base, (key, row) => seen(key, row)) }), good = await enter(82);
+  const refused = async (input: Parameters<typeof quote>[0], then: typeof asIs) => {
+    seen = then;
+    const shown = await quote(input);
+    seen = asIs;
+    await expect(wallet.decideContest(job.id, shown.id, true, await ownerShown(wallet, job.id, shown))).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  };
+  const winner = { action: "winner" as const, entryId: (await entry(good)).id };
+  for (const richer of [escrow, good.claim, good.submission]) await refused(winner, (key, row) => key === richer && row ? { ...row, lamports: row.lamports + 1n } : row);
+  await refused(winner, (key, row) => key === good.agent && row
+    ? { ...row, data: new Uint8Array(getAgentRegistrationEncoder().encode({ ...getAgentRegistrationDecoder().decode(row.data), reputation: 9_600 })) } : row);
+  // The record this rejection makes was cheaper when it was shown.
+  await refused({ action: "reject", entryId: winner.entryId, reason: "It has one line." }, (key, row) => key === stats
+    ? { owner: "11111111111111111111111111111111" as Address, lamports: LEAST, data: new Uint8Array(), executable: false } : row);
+  const shown = await quote(winner);
+  expect((await wallet.decideContest(job.id, shown.id, true, await ownerShown(wallet, job.id, shown))).status).toBe("paid");
+}, 60_000);
+
+it("never pays more network fee for a contest decision than was shown, and less when the network asks less", async () => {
+  let price = 2_000n;
+  const sent: (bigint | undefined)[] = [];
+  const { wallet, job, enter, quote, entry } = await contest({ chain: base => ({ ...base,
+    quoteFee: async () => { const most = feeQuote.getStore()?.maximumPriorityFee; return 5_000n + (most !== undefined && most < price ? most : price); },
+    clientFor: (signer, options) => { sent.push(options?.expectedFee); return base.clientFor(signer, options); } }) }), [first, second] = [await enter(81), await enter(82)];
+  for (const [entrant, later, paid] of [[first, 90_000n, 7_000n], [second, 1_000n, 6_000n]] as const) {
+    price = 2_000n;
+    const shown = await quote({ action: "reject", entryId: (await entry(entrant)).id, reason: "It has one line." });
+    expect(shown.networkFee.lamports).toBe("7000");
+    price = later;
+    await wallet.decideContest(job.id, shown.id, true);
+    expect(sent.filter(fee => fee !== undefined).at(-1)).toBe(paid);
+    expect((await entry(entrant)).status).toBe("rejected");
+  }
+}, 60_000);

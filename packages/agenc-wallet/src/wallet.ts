@@ -131,7 +131,7 @@ import { MAIN_REWARD_SHORT, USDC, pendingCredit, readToken, requireUsdc, require
 import { type PriceInput, MAX_FRAME_BYTES, MAX_LISTING_DELIVERY_SECS, type MethodParams, type MethodResult, type AmountInput, type WalletEvent } from "./client/protocol.js";
 import { identifyEntry, entrantCosts, contestClaims, archiveContestEntries, contestPostCosts, liveContestEntries, sendContest, contestUnavailable } from "./contest.js";
 import { contestPage, contestReceipts } from "./contest-page.js";
-import { contestPlan } from "./contest-decision.js";
+import { asShown, contestPlan } from "./contest-decision.js";
 import { beforeContestExpiry, contestSigner } from "./contest-deadline.js";
 import type { ContestAction, ContestQuote } from "./client/types.js";
 import { ceilingLamports, jobNetworkFees, jobSpend, overJobLimit, purchaseStepFee, microcents, remainingJobMicrocents, reserveJobSpend, type JobDeposits } from "./job-money.js";
@@ -8376,7 +8376,7 @@ export class AgencWallet {
             });
           },
           confirmed: () => {},
-        }, async () => {
+        }, () => withFeeLimit(BigInt(q.networkFee.lamports), BASE_FEE_LAMPORTS, async () => {
           const signer = await this.#payerSigner(job, q.expiresAt);
           const file = (q.action === "winner" || q.action === "release") &&
             job.contestEntries?.find(entry => entry.id === q.entryId && entry.hash === q.proof)?.file;
@@ -8392,11 +8392,7 @@ export class AgencWallet {
           const readPlan = () => abortableTransport(signal, () => readFor("action", () =>
             contestPlan(this.#chain, job, payer, q, q.id, q.expiresAt, q.chainExpiry!, rate)));
           const plan = await readPlan();
-          if (plan.quote.stateHash !== q.stateHash || rate === null || rate > q.rate! ||
-              plan.quote.recipient !== q.recipient || plan.quote.treasury !== q.treasury || plan.quote.proof !== q.proof ||
-              plan.quote.networkFee.lamports !== q.networkFee.lamports || plan.quote.recordCost.lamports !== q.recordCost.lamports ||
-              JSON.stringify(plan.quote.transfers?.map(t => [t.label, t.recipient, t.amount.lamports])) !== JSON.stringify(q.transfers?.map(t => [t.label, t.recipient, t.amount.lamports])) ||
-              (this.#contestOverage(job, q) > BigInt(q.overageMicrocents ?? "0"))) {
+          if (rate === null || rate > q.rate! || !asShown(plan.quote, q) || (this.#contestOverage(job, q) > BigInt(q.overageMicrocents ?? "0"))) {
             throw new WalletError("PRICE_CHANGED", "The payout, allowance or fees changed. Review a new quote.");
           }
           await abortableTransport(signal, () => this.#requireContestFiles(job, plan.quote, { shown, checkedFile }));
@@ -8404,8 +8400,8 @@ export class AgencWallet {
           const need = BigInt(q.networkFee.lamports) + BigInt(q.recordCost.lamports) + await this.#floor();
           if (await this.#chain.getBalance(payer.address) < need) throw new WalletError("NOT_ENOUGH_MONEY", "The paying balance cannot cover these fees.");
           beforeContestExpiry(q.expiresAt, this.#now);
-          return (await this.#chain.clientFor(payer, { expectedFee: BigInt(q.networkFee.lamports) }).send(plan.instructions).catch(failed)).signature;
-        });
+          return (await this.#chain.clientFor(payer, { expectedFee: BigInt(plan.quote.networkFee.lamports) }).send(plan.instructions).catch(failed)).signature;
+        }));
         this.#confirmContest(job, signature);
       });
     });
