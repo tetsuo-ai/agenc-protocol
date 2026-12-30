@@ -1,17 +1,19 @@
 // The addresses of a job's records follow from public data, so anybody can send money there before a record exists or after it
 // was closed. That is no record: the wallet follows the worker who holds the job, and a contest is decided as without it.
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { lamports, type Address } from "@solana/kit";
+import { loadState } from "@tetsuo-ai/agenc-worker";
 import {
   facade, findAgentPda, findAgentStatsPda, findClaimPda, findCreatorCompletionBondPda, findCreatorStatsPda, findTaskJobSpecPda, findTaskValidationConfigPda,
   findEscrowPda, findTaskSubmissionPda, findWorkerCompletionBondPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder,
-  getTaskJobSpecDecoder, lighthouse,
+  getTaskJobSpecDecoder, lighthouse, values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
 import type { RawAccount } from "../src/chain.js";
 import { readProtocolConfig } from "../src/market.js";
 import { feeQuote } from "../src/priority-fee.js";
-import { accountsThrough, confirmDecision, eventually, ownerShown, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
+import { accountsThrough, CENT, confirmDecision, eventually, ownerShown, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
@@ -289,4 +291,56 @@ it("never pays more network fee for a contest decision than was shown, and less 
     expect(sent.filter(fee => fee !== undefined).at(-1)).toBe(paid);
     expect((await entry(entrant)).status).toBe("rejected");
   }
+}, 60_000);
+
+/** An agent of this wallet that picks its jobs by hand, and one open job. */
+async function picking(options: NonNullable<Parameters<typeof startWorld>[0]> = {}) {
+  world = await startWorld({ ...options, earn: { chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 100,
+    executor: { argv: [process.execPath, "-e", "process.stdout.write('Room output')", "{prompt}"], mode: "sandboxed", jobRoom: true, isolatedJobRoom: true, timeoutMs: 3000, envAllowlist: [] } } });
+  const { wallet, sandbox, dataDir } = world, { id, address } = await wallet.createAgent("Worker");
+  wallet.chooseWork(id, true);
+  const { task } = await sandbox.postOpenJob({ title: "A job", instructions: "Write one line.", rewardLamports: 50n * CENT, deadlineSeconds: 7200 });
+  await wallet.fundAgent(id, { usdCents: 2000 });
+  await wallet.setPolicy(id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  await setEarnWithApproval(wallet, id, true);
+  await eventually(async () => (await wallet.openWork(id).catch(() => null))?.jobs.length === 1);
+  const [agent] = await findAgentPda({ agentId: values.hexToBytes(loadState(path.join(dataDir, "earn", id)).agentIdHex!) });
+  const [claim] = await findClaimPda({ task: task as Address, bidder: agent }), [submission] = await findTaskSubmissionPda({ claim });
+  return { wallet, sandbox, id, task, worker: address as Address, claim, submission,
+    async take() {
+      await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
+      await eventually(async () => (await wallet.openWork(id)).held?.resultHash);
+    } };
+}
+
+it.each(["claim", "submit", "release"] as const)("does a %s as it was shown when its accounts hold more money by then", async action => {
+  const { wallet, sandbox, id, task, worker, claim, submission, take } = await picking(), { svm } = sandbox.market;
+  if (action !== "claim") await take();
+  const before = await sandbox.chain.getBalance(worker), quote = await wallet.quoteWork(id, task, action);
+  for (const address of action === "claim" ? [claim] : [claim, submission]) svm.airdrop(address, LEAST);
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  const net = await sandbox.chain.getBalance(worker) - before, shown = BigInt(quote.balances.find(row => row.account === worker)!.net.lamports);
+  // The rent of a new account is lower by what lay there, and what came to the claim goes back with the deposit.
+  expect(net).toBe(shown + (action === "submit" ? 2n : 1n) * LEAST);
+}, 60_000);
+
+it("lands a give-back when money comes to its claim while it is on its way", async () => {
+  let sent = () => {};
+  const { wallet, sandbox, id, task, worker, claim, take } = await picking({ transport: base => ({ ...base, sendAndConfirm: async (tx, guard) => { sent(); return base.sendAndConfirm(tx, guard); } }) });
+  await take();
+  const before = await sandbox.chain.getBalance(worker), quote = await wallet.quoteWork(id, task, "release");
+  sent = () => { sent = () => {}; sandbox.market.svm.airdrop(claim, lamports(1n)); };
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(await sandbox.chain.getBalance(worker) - before).toBe(BigInt(quote.balances.find(row => row.account === worker)!.net.lamports) + 1n);
+}, 60_000);
+
+it.each(["submit", "release"] as const)("still refuses a %s when the claim holds less than was shown", async action => {
+  const { wallet, sandbox, id, task, claim, submission, take } = await picking(), { svm } = sandbox.market;
+  await take();
+  const quote = await wallet.quoteWork(id, task, action), raw = svm.getAccount(claim);
+  if (!raw.exists) throw new Error("Missing claim");
+  svm.setAccount({ ...raw, lamports: lamports(raw.lamports - 1n) });
+  await expect(wallet.decideWork(quote.id, true)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: "The job or its quote changed. Review a new quote." });
+  expect(svm.getAccount(claim)).toMatchObject({ exists: true, lamports: raw.lamports - 1n });
+  expect(svm.getAccount(submission).exists).toBe(false);
 }, 60_000);

@@ -161,31 +161,55 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
  * spec say it, never a figure that only follows the dollar price. A take's
  * model allowance is the reward in cents at the current price, so it moves
  * with every price read; the reward itself stays in the terms (0.1.21: one
- * price read between the quote and the yes refused every yes).
+ * price read between the quote and the yes refused every yes). Neither does it
+ * hold it to the balances of the job's accounts, where anybody can send money:
+ * `transfersAsShown` weighs what they change. A ledger's version follows its
+ * balance and every other worker too. This worker's part of it is in the terms.
  */
 export function workAuthorizationTerms(job: OpenWork | HeldWork, action: WorkAction): string {
-  if (action === "release" && "release" in job) {
+  if ("specHash" in job) {
+    const { modelBudgetCents, ledgerVersion, simulation, rent, recordRent, futureRent, ledgerGrowth, ...takeTerms } = job;
+    return JSON.stringify(takeTerms);
+  }
+  const { ledgerVersion, release, submit, releaseState, ...held } = job;
+  const terms = { ...held, releaseState: releaseState && { ...releaseState, claimLamports: undefined } };
+  if (action === "release") {
     // Whether a separate delivery is possible has no bearing on a refund, and
     // neither has what the room did meanwhile: a result that landed, the
     // worker handing the decision to the owner after its last try, or the
     // time a correction would have had (practice 12-01: the room's third try
     // landed between the card and the yes, and the yes was refused).
-    const { submit, submitDeferred, canSubmit, resultHash, resultBytes, preview, ownerDecision, correctionEndsAt, ...releaseTerms } = job;
+    const { submitDeferred, canSubmit, resultHash, resultBytes, preview, ownerDecision, correctionEndsAt, ...releaseTerms } = terms;
     return JSON.stringify(releaseTerms);
   }
-  if ("modelBudgetCents" in job) {
-    const { modelBudgetCents, ...takeTerms } = job;
-    return JSON.stringify(takeTerms);
-  }
-  return JSON.stringify(job);
+  // Whether the buyer could receive a deposit that is given up has no bearing on a delivery.
+  const { releaseDeferred, ...submitTerms } = terms;
+  return JSON.stringify(submitTerms);
 }
 
+type Transfers = readonly { label: string; from: string; to: string; amount: { lamports: string; mint?: string | null } }[];
+const NEW_RENT = new Set(["Token ledger rent", "Claim rent", "Worker record rent", "Submission rent"]);
+const RETURNED = new Set(["Token ledger rent returned", "Ledger balance returned", "Vault rent returned", "Claim rent and remaining balance returned",
+  "Submission rent returned", "Escrow payment"]);
+
 /**
- * The transfers a quote showed, as the chain moves them: what, from whom, to
- * whom, the currency and how many base units. Their dollar figures follow the price, which is
- * read again for the yes, so they are left out; a different lamport amount,
- * account or transfer is still a different quote.
+ * Whether a step still moves what its quote showed: what, from whom, to whom, the currency and how many base units. What came
+ * to the job's accounts since then lowers the rent of a new one or goes back with the rest, so the rent that was shown is the
+ * most that is paid, and what was shown to come back is the least. The dollar figures follow the price, which is read again
+ * for the yes, so they are left out.
  */
-export function quotedTransfers(flows: readonly { label: string; from: string; to: string; amount: { lamports: string; mint?:string | null } }[]): string {
-  return JSON.stringify(flows.map(flow => [flow.label, flow.from, flow.to, flow.amount.mint ?? null, flow.amount.lamports]));
+export function transfersAsShown(now: Transfers, shown: Transfers): boolean {
+  const rows = (flows: Transfers) => {
+    const sums = new Map<string, { label: string; sum: bigint }>();
+    for (const { label, from, to, amount } of flows) {
+      const key = JSON.stringify([label, from, to, amount.mint ?? null]);
+      sums.set(key, { label, sum: (sums.get(key)?.sum ?? 0n) + BigInt(amount.lamports) });
+    }
+    return sums;
+  };
+  const next = rows(now), before = rows(shown);
+  return [...new Map([...before, ...next])].every(([key, { label }]) => {
+    const is = next.get(key)?.sum ?? 0n, was = before.get(key)?.sum ?? 0n;
+    return NEW_RENT.has(label) ? is <= was : RETURNED.has(label) ? is >= was : is === was;
+  });
 }

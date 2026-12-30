@@ -126,7 +126,7 @@ describe("USDC", () => {
   });
 });
 
-import { workerJob, quoteTransfers, quotedTransfers } from "../src/worker-jobs.js";
+import { workerJob, quoteTransfers, transfersAsShown } from "../src/worker-jobs.js";
 import { jobPayCents } from "../src/earn.js";
 import {
   workerMetas,
@@ -237,9 +237,8 @@ it("keeps the worker model budget, claim collateral and refunds independent of S
   };
   expect(quoteTransfers(larger as never, "claim", 123, "ledger").charge.units).toBe("5300");
   expect(() => quoteTransfers(larger as never, "claim", 123, "unbound")).toThrow();
-  expect(quotedTransfers(flows)).not.toBe(
-    quotedTransfers(flows.map((f) => ({ ...f, amount: { ...f.amount, mint: null } }))),
-  );
+  expect(transfersAsShown(flows, flows)).toBe(true);
+  expect(transfersAsShown(flows.map((f) => ({ ...f, amount: { ...f.amount, mint: null } })), flows)).toBe(false);
   for (const action of ["submit", "release"] as const) {
     const held = {
       ...details,
@@ -256,6 +255,22 @@ it("keeps the worker model budget, claim collateral and refunds independent of S
     expect(transfers.charge.lamports).toBe("5000");
     expect(transfers.flows.find((f) => f.amount.mint)?.to).toBe(action === "release" ? buyer : worker);
   }
+});
+
+it("holds a step to the transfers it showed: a rent at most, what comes back at least, all else the same", () => {
+  const flow = (label: string, lamports: string, to = "worker", from = "claim") => ({ label, from, to, amount: { lamports, mint: null } });
+  const shown = [flow("Network fee", "5000", "Network", "worker"), flow("Submission rent", "700", "submission", "worker"),
+    flow("Claim deposit returned or paid", "300"), flow("Claim rent and remaining balance returned", "200")];
+  const other = (label: string, change: Partial<ReturnType<typeof flow>> | null) =>
+    shown.flatMap(row => row.label !== label ? [row] : change ? [{ ...row, ...change }] : []);
+  const amount = (lamports: string) => ({ amount: { lamports, mint: null } });
+  for (const now of [shown, other("Submission rent", amount("1")), other("Submission rent", null), other("Claim rent and remaining balance returned", amount("201")),
+    [...shown, flow("Submission rent returned", "9", "worker", "submission")]]) expect(transfersAsShown(now, shown)).toBe(true);
+  for (const now of [other("Submission rent", amount("701")), other("Claim rent and remaining balance returned", amount("199")),
+    other("Claim rent and remaining balance returned", null), other("Claim rent and remaining balance returned", { to: "buyer" }),
+    other("Claim deposit returned or paid", amount("301")), other("Claim deposit returned or paid", { to: "buyer" }),
+    other("Network fee", amount("5001")), other("Network fee", amount("4999")), [...shown, flow("Claim deposit", "1", "claim", "worker")],
+    [...shown, flow("Worker record rent", "1", "record", "worker")]]) expect(transfersAsShown(now, shown)).toBe(false);
 });
 
 it("uses the immutable worker deposit and dispute bond and checks the ledger binding", async () => {

@@ -4264,6 +4264,32 @@ it("commits a panel decision and its job together even if the app stops at the f
   expect(await balance(main)).toBe(8_999_999n);
 });
 
+it.each(["submit", "release"] as const)("does a %s of a USDC job as it was shown when its accounts hold more money and the buyer's account changed by then", async action => {
+  const { setEarnWithApproval } = await import("./harness.js");
+  world = await startWorld({ ...(programPath && { programPath }), earn: { chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, pollIntervalMs: 100,
+    executor: { argv: reportArgv, jobRoom: true, isolatedJobRoom: true, mode: "sandboxed", timeoutMs: 10_000, envAllowlist: [] } } });
+  const { wallet, sandbox } = world, main = await seed(), worker = await wallet.createAgent("Worker"), who = worker.address as Address;
+  await fund(who, 300_000n);
+  await wallet.fundAgent(worker.id, { usdCents: 2000 });
+  await wallet.setPolicy(worker.id, { askAboveCents: 500, refill: { enabled: true, topUpToCents: 1, perDayCents: 500 } });
+  wallet.chooseWork(worker.id, true);
+  await setEarnWithApproval(wallet, worker.id, true);
+  const task = (await approvedPost(wallet, { ...input, reward: parseUsdc("1")! })).task! as Address;
+  await eventually(async () => (await wallet.openWork(worker.id).catch(() => null))?.jobs.some(row => row.task === task));
+  await wallet.decideWork((await wallet.quoteWork(worker.id, task, "claim")).id, true);
+  await eventually(async () => (await wallet.openWork(worker.id)).held?.canSubmit);
+  // After the first hour a give-back would pay the deposit to the buyer, so whether the buyer can receive it is read too.
+  if (action === "submit") sandbox.advanceClock(3601);
+  const quote = await wallet.quoteWork(worker.id, task, action), before = await sandbox.chain.getBalance(who);
+  const [bidder] = await findAgentPda({ agentId: values.hexToBytes(loadState(join(world.dataDir, "earn", worker.id)).agentIdHex!) });
+  const [claim] = await findClaimPda({ task, bidder }), [submission] = await findTaskSubmissionPda({ claim }), [book] = await facade.findTokenLedgerPda(task);
+  for (const account of [claim, submission, book]) sandbox.market.svm.airdrop(account, lamports(890_880n));
+  if (action === "submit") await fund(main, 9_000_000n, 2);
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(await balance(who)).toBe(300_000n);
+  expect(await sandbox.chain.getBalance(who) - before).toBe(BigInt(quote.balances.find(row => row.account === who)!.net.lamports) + 890_880n);
+}, 60_000);
+
 it.skipIf(!programPath)("restricts a chosen USDC job to the quoted deposit and pays only that task", async () => {
   const { setEarnWithApproval } = await import("./harness.js");
   world = await startWorld({programPath:programPath!});

@@ -519,7 +519,9 @@ function releaseInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms
  * released and taken again), the claim's balance and Rent (the surplus above
  * rent is the deposit, and a smaller surplus forfeits nothing), and the task's
  * dispute flag (set, a late release refunds the worker). The quote was
- * computed from exactly these values.
+ * computed from these values. Money that reaches the claim later goes back to
+ * the worker with the rest, so its balance only has to be no lower
+ * (`releaseGuards` has the one exception).
  */
 export interface ReleaseState { claimLamports: string; rentTerms: string; disputeOffset: number; disputeFlag: number }
 
@@ -544,13 +546,15 @@ function rentMinimum(terms: Buffer, space: number) {
 }
 
 function releaseGuards(window: ReturnType<typeof chosenReleaseWindow> | null, state: ReleaseState | null,
-  accounts: { task: Address; claimAccount: Address }) {
+  held: { task: Address; claimAccount: Address; deposit: string }) {
   if (!window || !state) return [];
+  // A late release takes the deposit from a claim that holds all of it. One that holds less must not be filled up on the way.
+  const balance = window.phase === "late" && held.deposit === "0" ? lighthouse.assertLamports : lighthouse.assertLamportsAtLeast;
   return [
     window.phase === "early" ? lighthouse.assertClockBefore(window.resumeAt) : lighthouse.assertClockAtLeast(window.resumeAt),
-    lighthouse.assertLamports(accounts.claimAccount, BigInt(state.claimLamports)),
+    balance(held.claimAccount, BigInt(state.claimLamports)),
     lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(state.rentTerms, "hex")),
-    lighthouse.assertBytes(accounts.task, state.disputeOffset, Buffer.from([state.disputeFlag])),
+    lighthouse.assertBytes(held.task, state.disputeOffset, Buffer.from([state.disputeFlag])),
   ];
 }
 

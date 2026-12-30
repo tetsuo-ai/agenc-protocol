@@ -219,14 +219,15 @@ describe("a work quote's yes after something that moves no lamports", () => {
     expect((await wallet.openWork(id)).held).toBeNull();
   }, 30000);
 
-  it("still refuses a yes when the lamports the card showed changed", async () => {
+  it("still refuses a yes when less comes back than the card showed", async () => {
     const { wallet, id, task, price } = await setup();
     await wallet.decideWork((await wallet.quoteWork(id, task, "claim")).id, true);
     await eventually(async () => (await wallet.openWork(id)).held?.canSubmit);
     const giveBack = await wallet.quoteWork(id, task, "release");
-    // Lamports sent to the claim account change what the release moves: a different quote.
-    const claimAccount = giveBack.flows.find(flow => flow.label === "Claim deposit returned or paid")!.from;
-    world!.sandbox.fund(claimAccount as Parameters<World["sandbox"]["fund"]>[0], 1_000n);
+    const claimAccount = giveBack.flows.find(flow => flow.label === "Claim deposit returned or paid")!.from as Parameters<World["sandbox"]["fund"]>[0];
+    const { svm } = world!.sandbox.market, raw = svm.getAccount(claimAccount);
+    if (!raw.exists) throw new Error("Missing claim");
+    svm.setAccount({ ...raw, lamports: raw.lamports - 1_000n } as never);
     price.usdPerSol = SANDBOX_USD_PER_SOL;
     await expect(wallet.decideWork(giveBack.id, true)).rejects.toThrow(/changed/);
     expect((await wallet.openWork(id)).held).not.toBeNull();
