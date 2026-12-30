@@ -4,11 +4,11 @@ import { createHash } from "node:crypto";
 import { lamports, type Address } from "@solana/kit";
 import {
   facade, findAgentPda, findAgentStatsPda, findClaimPda, findCreatorCompletionBondPda, findCreatorStatsPda, findTaskJobSpecPda, findTaskValidationConfigPda,
-  findWorkerCompletionBondPda, getTaskJobSpecDecoder,
+  findWorkerCompletionBondPda, getTaskDecoder, getTaskEncoder, getTaskJobSpecDecoder, lighthouse,
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
 import { readProtocolConfig } from "../src/market.js";
-import { eventually, startWorld, type World } from "./harness.js";
+import { accountsThrough, confirmDecision, eventually, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
 
 let world: World | undefined;
 afterEach(async () => { await world?.wallet.close(); world = undefined; });
@@ -96,3 +96,77 @@ it("refunds a contest nobody entered when somebody sent money to the buyer's rec
   const quote = (await wallet.refundJob(job.id, true)).contestQuote!;
   expect((await wallet.decideContest(job.id, quote.id, true)).status).toBe("refunded");
 }, 60_000);
+
+/** A job of the main balance whose worker handed in a delivery that can be decided. */
+async function handedIn(options: Parameters<typeof startWorld>[0] = {}) {
+  world = await startWorld(options);
+  const { wallet, clock } = world;
+  const { approval } = await wallet.quotePost({ request: "Write a rhyming couplet about the moon.", reward: { usdCents: 45 }, reviewWindowSecs: 5 * 3600 });
+  const job = await wallet.decideApproval(approval!.id, true), task = job.task as Address, hired = await worker(91);
+  await hired.take(task);
+  await eventually(async () => { clock.now += 60_000; await wallet.tick(); return (await wallet.getJob(job.id, true)).status === "working"; });
+  await hired.handIn(task, "The moon is round.");
+  await eventually(async () => { clock.now += 60_000; await wallet.tick(); return (await terms(job.id))?.actions.includes("reject"); });
+  return { job, task, hired };
+}
+const terms = async (jobId: string) => (await world!.wallet.reviewRecord(jobId, undefined, { termsOnly: true })).quote;
+
+it.each([["reject", "in_review"], ["change", "changes_requested"]] as const)("sends a %s as it was shown when a record that is not there yet holds money by then", async (action, status) => {
+  const { job, task } = await handedIn(), { wallet, sandbox } = world!, buyer = wallet.mainAddress as Address;
+  const shown = (await terms(job.id))!, [stats] = await findCreatorStatsPda({ authority: buyer }), bond = await facade.findRejectionDisputeBondPda(task);
+  for (const address of [stats, bond]) { expect(sandbox.market.svm.getAccount(address).exists).toBe(false); sandbox.market.svm.airdrop(address, LEAST); }
+  const now = (await terms(job.id))!;
+  expect(now.id).toBe(shown.id);
+  expect([now.rejectionTotal, now.disputeTotal].map(cost => BigInt(cost.lamports)))
+    .toEqual([shown.rejectionTotal, shown.disputeTotal].map(cost => BigInt(cost.lamports) - LEAST));
+  const before = await world!.balance(buyer);
+  expect((await wallet.confirmReview(job.id, { action, quoteId: shown.id, note: "It does not rhyme.", attachments: [] }, true)).status).toBe(status);
+  expect(before - await world!.balance(buyer)).toBe(BigInt(action === "reject" ? now.rejectionTotal.lamports : now.fee.lamports));
+}, 60_000);
+
+it("sends a dispute as it was shown when the address of its bond holds money by then", async () => {
+  world = await startWorld({ earn: { executor: { argv: [process.execPath, "-e", "process.stdout.write('Done work.')", "{prompt}"],
+    mode: "sandboxed", envAllowlist: [], timeoutMs: 30_000 }, pollIntervalMs: 150 } });
+  const { wallet, sandbox } = world, buyer = await wallet.createAgent("Buyer"), seller = await wallet.createAgent("My assistant");
+  await wallet.setPolicy(buyer.id, { askAboveCents: 1000, refill: REVIEW_ALLOWANCE });
+  await wallet.setPolicy(seller.id, { askAboveCents: 1000, refill: { enabled: true, topUpToCents: 1, perDayCents: 3000 } });
+  await wallet.fundAgent(buyer.id, { usdCents: 500 });
+  await setEarnWithApproval(wallet, seller.id, true, 10);
+  const { job } = await wallet.post({ agentId: buyer.id, request: "Write one line.", reward: { usdCents: 50 } });
+  await eventually(async () => (await wallet.getJob(job.id, true)).result?.text === "Done work.", 60_000);
+  await confirmDecision(wallet, job.id, "reject", "The line is missing a rhyme.");
+  const sold = (await wallet.listJobs({ role: "working", agentId: seller.id }, true))[0]!;
+  await wallet.fundAgent(seller.id, { usdCents: 200 });
+  const shown = (await terms(sold.id))!;
+  sandbox.market.svm.airdrop(await facade.findRejectionDisputeBondPda(job.task as Address), LEAST);
+  const before = await world.balance(seller.address);
+  await wallet.confirmReview(sold.id, { action: "dispute", quoteId: shown.id, note: "The brief asked for no rhyme.", attachments: [] }, true);
+  expect(before - await world.balance(seller.address)).toBe(BigInt(shown.disputeTotal.lamports) - LEAST);
+}, 120_000);
+
+it("still refuses terms of an earlier delivery, and terms whose deadline, bond or rent is another one", async () => {
+  let change: { deadline?: bigint; rewardAmount?: bigint } = {}, task: Address | undefined, dearer = false;
+  const { job, hired, ...made } = await handedIn({ chain: base => accountsThrough(base, (key, row) => {
+    if (key === task && row) return { ...row, data: new Uint8Array(getTaskEncoder().encode({ ...getTaskDecoder().decode(row.data), ...change })) };
+    if (key !== lighthouse.RENT || !row || !dearer) return row;
+    const data = Buffer.from(row.data);
+    data.writeBigUInt64LE(data.readBigUInt64LE() + 1n);
+    return { ...row, data: new Uint8Array(data) };
+  }) });
+  task = made.task;
+  const { wallet } = world!, shown = (await terms(job.id))!, account = getTaskDecoder().decode((await world!.sandbox.chain.readAccount(task))!);
+  const press = (quoteId: string) => wallet.confirmReview(job.id, { action: "reject", quoteId, note: "It does not rhyme.", attachments: [] }, true);
+  for (const other of [{ deadline: account.deadline + 60n }, { rewardAmount: account.rewardAmount * 100n }]) {
+    change = other;
+    await expect(press(shown.id)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("changed") });
+  }
+  change = {}; dearer = true;
+  await expect(press(shown.id)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("changed") });
+  dearer = false;
+  expect((await terms(job.id))!.id).toBe(shown.id);
+  await confirmDecision(wallet, job.id, "change", "Please make it rhyme.");
+  await hired.handIn(task, "The moon is round, it makes no sound.");
+  await eventually(async () => { world!.clock.now += 60_000; await wallet.tick(); return (await terms(job.id))?.actions.includes("reject"); });
+  await expect(press(shown.id)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("changed") });
+  expect((await press((await terms(job.id))!.id)).status).toBe("in_review");
+}, 90_000);

@@ -5,7 +5,7 @@ import { AGENC_COORDINATION_PROGRAM_ADDRESS, getDisputeRejectionDiscriminatorByt
   getRejectAndFreezeDiscriminatorBytes, getRejectAndFreezeInstructionDataDecoder, getRequestChangesDiscriminatorBytes, getRequestChangesInstructionDataDecoder,
   facade, findClaimPda, findCreatorStatsPda, findTaskSubmissionPda, findTaskValidationConfigPda, findWorkerStatsPda, getTaskClaimDecoder,
   getTaskClaimDiscriminatorBytes, getTaskValidationConfigDecoder, getTaskValidationConfigDiscriminatorBytes,
-  SubmissionStatus, TaskType, ValidationMode, TaskStatus, taskThread, values } from "@tetsuo-ai/marketplace-sdk";
+  SubmissionStatus, TaskType, ValidationMode, TaskStatus, taskThread, values, getAgentStatsSize, getCreatorStatsSize, getDisputeBondSize } from "@tetsuo-ai/marketplace-sdk";
 import type { PendingListingSend } from "./transport-scope.js";
 import type { Chain } from "./chain.js";
 import { deliveryFileProblem, deliveryFileType, MAX_DELIVERY_FILE_BYTES } from "./client/delivery-files.js";
@@ -258,8 +258,12 @@ export async function quoteReview(chain: Chain, jobId: string, task: Address, pr
   // A released and retaken claim reopens round one at the same addresses. The
   // generation tells the claims apart and the decision asserts it.
   const claimGeneration = Buffer.from(account.reserved).readBigUInt64LE(3).toString();
+  // What lies at the address of a record that is not there yet lowers its cost. These terms name the whole rent of each record, so a lower
+  // cost is no reason to ask again, and what was shown stays the most that is paid.
+  const rents = await Promise.all(([[getCreatorStatsSize(), record.creatorRecord?.exists], [getAgentStatsSize(), record.workerRecord?.exists],
+    [getDisputeBondSize(), false]] as const).map(async ([size, exists]) => exists ? "0" : String(await chain.getMinimumBalanceForRentExemption(size))));
   const id = createHash("sha256").update(JSON.stringify([jobId, task, provider, ...(mint ? [mint] : []), funding, actions, deliveryHash, submission.account.submissionCount, claimGeneration,
-    reviewEndsAt, reviewWindowSeconds, String(held?.expiresAt), String(account.deadline), String(record.lamports), String(disputeRent), String(bond), String(chain.transferFeeLamports)])).digest("hex");
+    reviewEndsAt, reviewWindowSeconds, String(held?.expiresAt), String(account.deadline), ...rents, String(bond), String(chain.transferFeeLamports)])).digest("hex");
   quote = { ...funding, ...(buying && { submissionBound: true }), id, actions, deliveryHash, submissionCount: submission.account.submissionCount, claimGeneration, canPay, reviewEndsAt, reviewWindowSeconds, bond: money(bond, rate,mint), fee: money(chain.transferFeeLamports, rate),
     ...(chain.transferFeeLamports > BASE_FEE_LAMPORTS && { maximumPriorityFee: money(chain.transferFeeLamports - BASE_FEE_LAMPORTS, rate) }),
     estimatedResubmitBy: due === null || now === null ? null : Math.max(due, now + Math.max(86400, reviewWindowSeconds)) * 1000,
