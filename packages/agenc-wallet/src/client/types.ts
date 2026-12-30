@@ -722,6 +722,10 @@ export interface JobView {
 
 /** A submitted contest entry, retained after its marketplace records close. */
 export interface ContestEntry {
+  /** A verified single file. Its name is not part of the proof. */
+  file?: JobResult["file"];
+  /** A definite miss on the public delivery, as distinct from a store outage. */
+  deliveryUnread?: DeliveryUnread;
   /** The saved preview preserves the original text and splits files before checking for a drawing. */
   literalPreview?: true;
   id: string;
@@ -743,6 +747,8 @@ export interface ContestEntry {
   reason?: string;
   settlement?: { signature: string; prize?: string; fee?: string; changes?: { address: string; lamports: string }[] };
 }
+
+export const CONTEST_FILE_OWNER = "The owner must check this file in Market before paying.";
 
 export type ContestAction = "winner" | "reject" | "release" | "cancel" | "reclaim" | "cleanup";
 export interface ContestTransfer {

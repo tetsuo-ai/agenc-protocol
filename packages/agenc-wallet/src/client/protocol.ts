@@ -320,7 +320,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     result: { job: JobView };
   };
   "jobs.decideContest": {
-    params: { jobId: string; quoteId: string; approve: boolean; shown?: import("./job-exchange.js").ShownDelivery };
+    params: { jobId: string; quoteId: string; approve: boolean; shown?: import("./job-exchange.js").ShownDelivery; checkedFile?: string };
     result: { job: JobView };
   };
   "jobs.get": { params: { jobId: string }; result: { job: JobView } };
@@ -332,8 +332,9 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
    * person to look at, not for an agent's context.
    */
   "jobs.file": {
-    params: { jobId: string; sha256: string };
-    result: { file: DeliveryFile & { base64: string } };
+    // For a delivery that is itself a file, start at offset zero and read sequentially on this connection.
+    params: { jobId: string; sha256: string; entryId?: string; offset?: number };
+    result: { file: DeliveryFile & { base64: string; offset?: number } };
   };
   /** Resolves when the job reaches one of `until`, or after `timeoutMs`. */
   "jobs.wait": {

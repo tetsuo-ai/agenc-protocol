@@ -1,4 +1,3 @@
-import { crc32 } from "node:zlib";
 import { EarnHost } from "../src/earn.js";
 import { connectWallet } from "../src/client/socket-client.js";
 import { runMarketTool } from "../src/client/tools.js";
@@ -18,7 +17,7 @@ import { readListing, readProtocolConfig } from "../src/market.js";
 import { unreadableDeliveryWords } from "../src/client/types.js";
 import { PRACTICE_SERVICES } from "../src/sandbox.js";
 import { createHostedServices } from "../src/services.js";
-import { CENT, eventually, ownerShown, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
+import { archive, CENT, eventually, ownerShown, REVIEW_ALLOWANCE, SOL, startWorld, type World } from "./harness.js";
 import { limitsFor } from "./standing-world.js";
 
 let w: World | undefined;
@@ -582,23 +581,6 @@ it("keeps a successful probe from the earlier wallet across the upgrade", async 
   for (const gap of [1, 10, 60]) { pass(w, gap); await w.wallet.tick(); }
   expect((await w.wallet.getJob(delivered.id, true)).status).toBe("delivered");
 });
-
-// A ZIP with one uncompressed member and its central directory.
-function archive() {
-  const name = Buffer.from("notes.txt");
-  const content = Buffer.alloc(1_474_673 - 30 - 46 - 22 - name.length * 2, 65);
-  const local = Buffer.alloc(30), index = Buffer.alloc(46), end = Buffer.alloc(22);
-  local.write("PK\x03\x04"); local.writeUInt16LE(20, 4);
-  local.writeUInt32LE(crc32(content), 14);
-  local.writeUInt32LE(content.length, 18); local.writeUInt32LE(content.length, 22);
-  local.writeUInt16LE(name.length, 26);
-  index.write("PK\x01\x02"); index.writeUInt16LE(20, 4);
-  local.copy(index, 6, 4);
-  end.write("PK\x05\x06"); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10);
-  end.writeUInt32LE(index.length + name.length, 12);
-  end.writeUInt32LE(local.length + name.length + content.length, 16);
-  return Buffer.concat([local, name, content, index, name, end]);
-}
 
 const zip = archive();
 const file = { bytes: zip.length, kind: "zip" };

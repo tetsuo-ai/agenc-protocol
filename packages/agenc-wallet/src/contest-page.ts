@@ -10,7 +10,7 @@ export function contestPage(job: JobRecord, after?: string) {
   if (after !== undefined && start === 0) throw new WalletError("NOT_FOUND", "That entry page is no longer available.");
   const entries: ContestEntry[] = rows.slice(start, start + 12).map(({ commitment, observedEvent, eventId, ...entry }) => ({
     ...entry, files: [], text: entry.text?.slice(0, 512) ?? null, uri: null,
-    textTruncated: !!(entry.textTruncated || (entry.text?.length ?? 0) > 512 || entry.files?.length || entry.uri),
+    textTruncated: !entry.file && !!(entry.textTruncated || (entry.text?.length ?? 0) > 512 || entry.files?.length || entry.uri),
   }));
   return { entries, next: start + entries.length < rows.length ? entries.at(-1)!.id : null };
 }

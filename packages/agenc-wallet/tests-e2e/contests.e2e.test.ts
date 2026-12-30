@@ -5,17 +5,19 @@ import type { WalletState } from "../src/store.js";
 import { type TransactionSigner, type Address } from "@solana/kit";
 import { createHash } from "node:crypto";
 import { JobSpecError, JobSpecUnreachableError, uploadResult } from "@tetsuo-ai/agenc-worker";
-import { findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskDiscriminatorBytes, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
+import { findTaskSubmissionPda, getTaskSubmissionDecoder, getTaskSubmissionEncoder, findTaskAttestorConfigPda, getTaskAttestorConfigSize, facade, findAgentPda, findTaskJobSpecPda, findClaimPda, getTaskDecoder, getTaskDiscriminatorBytes, getTaskJobSpecDecoder, values } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { inTransportScope } from "../src/transport-scope.js";
-import { serveWallet } from "../src/server.js";
+import { runMarketTool } from "../src/client/tools.js";
+import { agentToken, serveWallet } from "../src/server.js";
 import { connectWallet } from "../src/client/socket-client.js";
 import { contestRegistration } from "../src/contest.js";
 import type { ContestQuote } from "../src/client/types.js";
 import { withFiles, type DeliveryFile } from "../src/client/delivery-files.js";
 import { readProtocolConfig } from "../src/market.js";
 import { createHostedServices, sha256Hex } from "../src/services.js";
-import { ownerShown, confirmDecision, confirmPayout, startWorld, type World, SOL } from "./harness.js";
+import { GuardedWorld } from "./guarded-world.js";
+import { archive, ownerShown, confirmDecision, confirmPayout, startWorld, type World, SOL } from "./harness.js";
 
 let world: World;
 afterEach(async () => { await world?.wallet.close(); });
@@ -48,7 +50,7 @@ async function post(agent = false, contestEntries = 3, required?: typeof outputs
   return { task, hash: Uint8Array.from(hash), job, buyer };
 }
 
-async function enter(task: Address, hash: Uint8Array, submit = true, delivery?: string) {
+async function enter(task: Address, hash: Uint8Array, submit = true, delivery?: string | { body: Buffer; url: string }) {
   const { sandbox } = world;
   const authority = await sandbox.market.fundedSigner();
   const client = sandbox.chain.clientFor(authority);
@@ -57,8 +59,9 @@ async function enter(task: Address, hash: Uint8Array, submit = true, delivery?: 
   const [worker] = await findAgentPda({ agentId });
   await client.claimTaskWithJobSpec({ task, worker, authority, jobSpecHash: hash });
   const [claim] = await findClaimPda({ task, bidder: worker });
-  const proofHash = await storeDelivery(delivery ?? "A short poem about rain.");
-  const submitEntry = () => client.submitTaskResult({ task, worker, claim, authority, proofHash, resultData: new Uint8Array(64).fill(1) });
+  const proofHash = typeof delivery === "object" ? createHash("sha256").update(delivery.body).digest() : await storeDelivery(delivery ?? "A short poem about rain.");
+  const resultData = typeof delivery === "object" ? Buffer.from(delivery.url.padEnd(64, "\0")) : new Uint8Array(64).fill(1);
+  const submitEntry = () => client.submitTaskResult({ task, worker, claim, authority, proofHash, resultData });
   if (submit) await submitEntry();
   return { worker, authority: authority.address, async revise(body: string, url?: string) {
     const resultData = new Uint8Array(64);
@@ -628,18 +631,215 @@ it("keeps a contest entry verdict across background passes and verifies a fresh 
   expect(reads).toBeGreaterThan(1);
 });
 
-it.each(["winner", "release"] as const)("refuses a bare file with no file confirmation for a contest %s", async action => {
-  const body = "PK\x03\x04\0archive";
-  const hosted = createHostedServices({ artifactBaseUrl: "https://store.test", publicFetcher: async () => Buffer.from(body) });
+const zip = archive();
+const zipHash = sha256Hex(zip);
+const outside = "https://provider.test/work.zip";
+const checkFile = "Check the file in Market before you pay.";
+const changedFile = "The file at the provider's address changed or is gone. Nothing was paid.";
+
+async function fileContest(action: "winner" | "release", required?: typeof outputs, agent = false) {
+  let answer: Buffer | number = zip, reads = 0;
+  const hosted = createHostedServices({ artifactBaseUrl: "https://store.test", publicFetcher: async uri => {
+    if (uri !== outside) throw Object.assign(Error("absent"), { status: 404 });
+    reads++;
+    if (typeof answer === "number") throw Object.assign(Error("offline"), { status: answer });
+    return answer;
+  } });
   world = await startWorld({ services: base => ({ ...base, fetchResult: hosted.fetchResult }) });
-  const { wallet, sandbox } = world;
-  const { task, hash, job } = await post();
-  await enter(task, hash, true, body);
-  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
-  expect((await wallet.jobDelivery(job.id, true, undefined, entry.id)).file?.kind).toBe("zip");
+  const { task, hash, job, buyer } = await post(agent, 3, required);
+  const worker = await enter(task, hash, true, { body: zip, url: outside });
+  const { sandbox, wallet } = world;
   if (action === "release") sandbox.advanceClock(job.terms!.contest!.releaseAt - await sandbox.chain.clusterTime());
-  await expect(wallet.quoteContest(job.id, { entryId: entry.id, action })).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  const input = { jobId: job.id, entryId: entry.id, action };
+  const draft = async () => (await world.wallet.quoteContest(job.id, input)).contestQuote!;
+  return { job, buyer, worker, entry, input, draft, reads: () => reads,
+    balance: () => world.balance(worker.authority), serve: (body: Buffer | number) => { answer = body; } };
+}
+
+it("recovers a contest ZIP recorded as an address alone before the update", async () => {
+  const { job, serve, draft } = await fileContest("winner");
+  await world.wallet.close();
+  const path = join(world.dataDir, "state.json");
+  const state: WalletState = JSON.parse(readFileSync(path, "utf8"));
+  delete state.jobs[job.id]!.contestEntries![0]!.file;
+  writeFileSync(path, JSON.stringify(state));
+  serve(503);
+  const wallet = world.wallet = await world.reopen();
+  const read = async () => (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  expect(await read()).toMatchObject({ fileCheckUnavailable: true });
+  await expect(draft()).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
+  serve(404);
+  const missing = await read();
+  expect(missing).toMatchObject({ deliveryUnread: "unpublished" });
+  expect(missing.fileCheckUnavailable).toBeUndefined();
+  serve(zip);
+  expect(await read()).toMatchObject({ file: { kind: "zip", bytes: zip.length } });
+  expect((await draft()).proof).toBe(zipHash);
 });
+
+it("keeps a known missing name on a contest ZIP during an outage", async () => {
+  const { job, serve } = await fileContest("release", outputs);
+  serve(503);
+  const entry = (await world.wallet.getJob(job.id, true)).contestEntries![0]!;
+  expect(entry.missingRequiredFiles).toEqual(["welcome.txt"]);
+  expect(entry.fileCheckUnavailable).toBeUndefined();
+});
+
+it("refuses a contest ZIP confirmed through the bot's guarded owner call", async () => {
+  const hosted = createHostedServices({ publicFetcher: async () => zip });
+  const guarded = await GuardedWorld.start({ services: base => ({ ...base, fetchResult: hosted.fetchResult }) });
+  world = guarded.world;
+  try {
+    const { bot, agent } = await guarded.setUp();
+    world.sandbox.fund(agent.address as Address, SOL);
+    const { approval } = await bot.call("market.post", { ...brief, agentId: agent.id });
+    const job = (await guarded.run("approvals.decide", { approvalId: approval!.id, approve: true })).job;
+    const task = job.task as Address;
+    const [pointer] = await findTaskJobSpecPda({ task });
+    const spec = getTaskJobSpecDecoder().decode((await world.sandbox.chain.readAccount(pointer))!);
+    const worker = await enter(task, Uint8Array.from(spec.jobSpecHash), true, { body: zip, url: outside });
+    const entryId = (await world.wallet.getJob(job.id, true)).contestEntries![0]!.id;
+    const before = await world.balance(worker.authority);
+    const q = (await guarded.owner.call("jobs.quoteContest", { jobId: job.id, entryId, action: "winner" })).job.contestQuote!;
+    const yes = { jobId: job.id, quoteId: q.id, approve: true, checkedFile: zipHash, shown: await shownEntry(job.id, q) };
+    await expect(guarded.run("jobs.decideContest", yes)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringMatching(/owner.*check.*file.*Market/i) });
+    expect(await world.balance(worker.authority)).toBe(before);
+  } finally { await guarded.stop(); }
+});
+
+it.each(["winner", "release"] as const)("requires the owner's exact file check for a contest %s after restart", async action => {
+  const { job, entry, draft, reads, balance } = await fileContest(action, { ...outputs, requiredFiles: [] });
+  expect.soft(entry).toMatchObject({ file: { kind: "zip", bytes: zip.length }, hash: zipHash, files: [], text: null, textTruncated: false, missingRequiredFiles: [] });
+  const q = await draft();
+  expect(q.proof).toBe(zipHash);
+  await world.wallet.close();
+  const wallet = world.wallet = await world.reopen();
+  const { dataDir } = world;
+  const socketPath = join(dataDir, "wallet.sock");
+  const token = "offline-contest-person-0123456789abcdef";
+  const server = await serveWallet({ wallet, socketPath, ownerToken: token, agentExists: a => wallet.hasAgent(a) });
+  const owner = await connectWallet({ socketPath, token });
+  try {
+    const before = await balance();
+    const row = (await owner.call("jobs.get", { jobId: job.id })).job;
+    expect(row.contestEntries![0]!.file).toMatchObject({ kind: "zip", bytes: zip.length });
+    expect(row.contestQuote).toMatchObject({ id: q.id, proof: zipHash });
+    const shown = await shownEntry(job.id, q);
+    const params = { jobId: job.id, quoteId: q.id, approve: true, shown };
+    for (const bad of [params, { ...params, checkedFile: "f".repeat(64) }])
+      await expect(owner.call("jobs.decideContest", bad)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: checkFile });
+    const yes = { ...params, checkedFile: zipHash };
+    for (const changed of [{ entryId: "other" }, { round: shown.round + 1 }, { generation: "other" }, { displayHash: zipHash }])
+      await expect(owner.call("jobs.decideContest", { ...yes, shown: { ...shown, ...changed } })).rejects.toThrow(/full delivery/);
+    expect(await balance()).toBe(before);
+    const looked = reads();
+    const { job: paid } = await owner.call("jobs.decideContest", yes);
+    expect(reads()).toBeGreaterThan(looked);
+    expect(paid.contestReceipt).toMatchObject({ action, quoteId: q.id, proof: zipHash });
+    expect(await balance() - before).toBe(BigInt(q.prize.lamports) + BigInt(q.entryRefund.lamports));
+    expect((await owner.call("jobs.decideContest", yes)).job.contestReceipt?.signature).toBe(paid.contestReceipt!.signature);
+    expect(readFileSync(join(dataDir, "state.json"), "utf8").length).toBeLessThan(256 * 1024);
+  } finally { owner.close(); await server.close(); }
+});
+
+it("saves a contest ZIP in bounded owner reads and never uses the download for payment", async () => {
+  const { job, entry, draft, serve, reads } = await fileContest("winner");
+  const { wallet, dataDir } = world;
+  const socketPath = join(dataDir, "wallet.sock"), token = "offline-contest-download-0123456789abcdef";
+  const server = await serveWallet({ wallet, socketPath, ownerToken: token, agentExists: a => wallet.hasAgent(a) });
+  const owner = await connectWallet({ socketPath, token });
+  try {
+    const args = { jobId: job.id, entryId: entry.id, sha256: zipHash, offset: 0 };
+    await expect(owner.call("jobs.file", { ...args, entryId: "other" })).rejects.toThrow();
+    await expect(owner.call("jobs.file", { ...args, sha256: "f".repeat(64) })).rejects.toThrow();
+    const chunks: Buffer[] = [], start = reads();
+    while (args.offset < zip.length) {
+      const { file } = await owner.call("jobs.file", args);
+      expect(file).toMatchObject({ sha256: zipHash, offset: args.offset, bytes: zip.length });
+      const bytes = Buffer.from(file.base64, "base64");
+      expect(bytes.length).toBeGreaterThan(0);
+      chunks.push(bytes);
+      args.offset += bytes.length;
+    }
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(Buffer.concat(chunks).equals(zip)).toBe(true);
+    expect(reads() - start).toBe(1);
+    const q = await draft(), shown = await shownEntry(job.id, q);
+    serve(Buffer.from("different"));
+    await expect(owner.call("jobs.file", { ...args, offset: 0 })).rejects.toThrow(/changed/);
+    await expect(wallet.decideContest(job.id, q.id, true, shown, zipHash)).rejects.toThrow(changedFile);
+  } finally { owner.close(); await server.close(); }
+});
+
+for (const action of ["winner", "release"] as const) {
+  it.each(["changed", "gone", "silent", "new round", "signing delay", "new round before signing"])("blocks a contest ZIP " + action + " on %s", async change => {
+    const { job, worker, draft, balance, serve } = await fileContest(action);
+    const { wallet, sandbox } = world;
+    const q = await draft(), shown = await shownEntry(job.id, q), before = await balance();
+    const [claim] = await findClaimPda({ task: job.task as Address, bidder: worker.worker });
+    const [pda] = await findTaskSubmissionPda({ claim });
+    const nextRound = () => {
+      const account = sandbox.market.svm.getAccount(pda);
+      if (!account.exists) throw Error("missing submission");
+      const old = getTaskSubmissionDecoder().decode(account.data);
+      sandbox.market.svm.setAccount({ ...account, data: getTaskSubmissionEncoder().encode({ ...old, submissionCount: 2 }) } as never);
+    };
+    if (change === "new round") nextRound();
+    else if (change === "signing delay" || change === "new round before signing") {
+      const clientFor = sandbox.chain.clientFor;
+      vi.spyOn(sandbox.chain, "clientFor").mockImplementation((payer, options) => {
+        if (options?.expectedFee) {
+          world.clock.now += 61_000;
+          if (change === "signing delay") serve(404);
+          else nextRound();
+        }
+        return clientFor(payer, options);
+      });
+    } else serve(change === "silent" ? 503 : change === "gone" ? 404 : Buffer.from("changed"));
+    const pay = () => wallet.decideContest(job.id, q.id, true, shown, zipHash);
+    if (change === "silent") {
+      await expect(pay()).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true, message: expect.stringMatching(/store.*respond/i) });
+      expect(await balance()).toBe(before);
+      serve(zip);
+      expect((await pay()).status).toBe("paid");
+    } else {
+      await expect(pay()).rejects.toThrow(change.startsWith("new round") ? /entry changed/i : changedFile);
+      expect(await balance()).toBe(before);
+    }
+  });
+
+  it("keeps a named file required for a contest ZIP " + action, async () => {
+    const { entry, draft, balance } = await fileContest(action, outputs);
+    const before = await balance();
+    expect(entry.missingRequiredFiles).toEqual(["welcome.txt"]);
+    await expect(draft()).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringMatching(/welcome\.txt/) });
+    expect(await balance()).toBe(before);
+  });
+
+  it("keeps a contest ZIP " + action + " with the owner even when an agent supplies its hash", async () => {
+    const { job, entry, buyer, balance, input } = await fileContest(action, undefined, true);
+    const { wallet, dataDir } = world, before = await balance();
+    const socketPath = join(dataDir, "wallet.sock"), token = "offline-contest-agent-0123456789abcdef";
+    const server = await serveWallet({ wallet, socketPath, ownerToken: token, agentExists: a => wallet.hasAgent(a) });
+    const agent = await connectWallet({ socketPath, token: agentToken(token, buyer.id), actAs: buyer.id });
+    try {
+      const tool = await runMarketTool(agent, buyer.id, "market_review", { job_id: job.id, action, entry_id: entry.id, checkedFile: zipHash });
+      expect.soft(tool.message).toMatch(/owner.*check.*file.*Market/i);
+      const status = await runMarketTool(agent, buyer.id, "market_status", { job_id: job.id, entry_id: entry.id });
+      expect.soft(JSON.stringify(status)).toMatch(/owner.*check.*file.*Market/i);
+      const draft = { ...input, checkedFile: zipHash };
+      const q = (await agent.call("jobs.quoteContest", draft)).job.contestQuote!;
+      expect(q).not.toHaveProperty("checkedFile");
+      const shown = await shownEntry(job.id, q);
+      const yes = { jobId: job.id, quoteId: q.id, approve: true, shown, checkedFile: zipHash };
+      await expect(agent.call("jobs.decideContest", yes)).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringMatching(/owner.*check.*file.*Market/i) });
+      await expect(agent.call("jobs.file", { jobId: job.id, sha256: zipHash, entryId: entry.id, offset: 0 })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+      await expect(wallet.decideContest(job.id, q.id, true, shown)).rejects.toThrow(checkFile);
+      expect(await balance()).toBe(before);
+    } finally { agent.close(); await server.close(); }
+  });
+}
 
 it.each(["winner", "release"] as const)("retries a listed contest file before %s after a download and restart", async action => {
   let online = true;

@@ -12,7 +12,7 @@ import { outputAgreementFromSpec, requiredDeliveryFiles } from "./job-exchange.j
 import { exactAmount, formatMoney, formatWait, parseUsdc, toolAmounts, USDC_MINT } from "./format.js";
 import { WalletClientError, type WalletClient } from "./socket-client.js";
 import type { ReviewAttachment, ReviewRecord } from "./reviews.js";
-import { DELIVERY_UNREAD_WORDS, deliveryLackWords, unreadableDeliveryWords, type JobView } from "./types.js";
+import { CONTEST_FILE_OWNER, DELIVERY_UNREAD_WORDS, deliveryLackWords, unreadableDeliveryWords, type JobView } from "./types.js";
 
 import { discoveryTool, findServices, type describeService, type ShownServices } from "./discovery-tool.js";
 import { dollarsToCents, text, ToolInputError } from "./tool-input.js";
@@ -278,6 +278,10 @@ function missingPublicFile(job: JobView): boolean {
   } catch { return true; }
 }
 
+function describeEntry({ text, ...entry }: NonNullable<JobView["contestEntries"]>[number]) {
+  return { ...entry, untrusted_content: text, ...(entry.file && { file_note: CONTEST_FILE_OWNER }) };
+}
+
 function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
   // An older wallet skips the credit check on agent reads, including repeated opens.
   const unchecked = job.role === "working" && job.price.mint === USDC_MINT && job.status === "problem" &&
@@ -324,7 +328,7 @@ function describeJob(job: JobView, now: number, terms?: ReviewRecord | null) {
     })) }),
     ...(job.role === "buying" && { request: job.request, acceptance: job.acceptance }),
     // Each entrant wrote its own text. A host must present it as data.
-    ...(job.contestEntries && { submissions: job.contestEntries.map(({ text, ...entry }) => ({ ...entry, untrusted_content: text })), next_entry: job.contestNext, shares_available: job.contestReleaseOpen }),
+    ...(job.contestEntries && { submissions: job.contestEntries.map(describeEntry), next_entry: job.contestNext, shares_available: job.contestReleaseOpen }),
     ...(job.contestQuote && { owner_review_quote: toolAmounts(job.contestQuote) }),
     ...(job.terms && { terms: toolAmounts(job.terms) }),
     ...(job.marketplaceDeadline !== undefined && { marketplace_deadline: new Date(job.marketplaceDeadline * 1000).toISOString() }),
@@ -663,11 +667,11 @@ export async function runMarketTool(
         const entryId = text(args.entry_id, "entry_id", 64, true)!;
         const { result } = await client.call("jobs.delivery", { jobId, entryId }, callOptions);
         const { text: untrusted_content, ...evidence } = result;
-        return { ok: true, message: "Contest entry delivery.", job_id: jobId, entry_id: entryId, delivery: { ...evidence, untrusted_content } };
+        return { ok: true, message: result.file ? CONTEST_FILE_OWNER : "Contest entry delivery.", job_id: jobId, entry_id: entryId, delivery: { ...evidence, untrusted_content } };
       }
       if (args.after_entry !== undefined) {
         const page = await client.call("jobs.contestPage", { jobId, after: text(args.after_entry, "after_entry", 64, true)! }, callOptions);
-        return { ok: true, message: "Contest entries.", submissions: page.entries, next_entry: page.next };
+        return { ok: true, message: "Contest entries.", submissions: page.entries.map(entry => entry.file ? { ...entry, file_note: CONTEST_FILE_OWNER } : entry), next_entry: page.next };
       }
       const job =
         args.wait === true
@@ -711,7 +715,8 @@ export async function runMarketTool(
       const entryId = text(args.entry_id, "entry_id", 64, true)!;
       const reason = action === "reject" ? text(args.note, "note", 2000, true)! : undefined;
       const { job } = await client.call("jobs.quoteContest", { jobId, entryId, action, ...(reason && { reason }) }, callOptions);
-      return { ok: true, message: "The contest decision is drafted. The owner reviews the quote in Market Jobs.", job: describeJob(job, now()) };
+      const file = action !== "reject" && job.contestEntries?.find(entry => entry.id === entryId)?.file;
+      return { ok: true, message: "The contest decision is drafted. " + (file ? CONTEST_FILE_OWNER : "The owner reviews the quote in Market Jobs."), job: describeJob(job, now()) };
     }
     if (action === "rate" || (action === "approve" && args.rating !== undefined)) {
       // Stars cost a fee: show the quote for this exact score first, and send stars only with its ID.

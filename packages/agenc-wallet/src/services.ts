@@ -225,6 +225,8 @@ export interface MarketServices {
     confirmMissing?: boolean;
     /** A payment for a file shown at the provider's address must check that same address. */
     providerOnly?: boolean;
+    /** Only for an explicit Save. Previews and payment checks get metadata alone. */
+    includeFileBytes?: boolean;
   }): Promise<FetchedResult | null>;
   /**
    * Delivery publishing for an agent that earns, or null when unavailable. `agentPda` gives the agent's registration, for
@@ -557,7 +559,7 @@ export const DEFAULT_ATTEST_URL = "https://attest.agenc.ag";
 
 const INFO_TTL_MS = 10 * 60_000;
 const MAX_RESULT_BYTES = 256 * 1024;
-const MAX_PROVIDER_BYTES = 16 * 1024 * 1024;
+export const MAX_PROVIDER_BYTES = 16 * 1024 * 1024;
 
 /** Two downloads per service. Waiting for a turn consumes the same deadline as DNS, redirects and the body. */
 function providerDownloads(fetcher: UriFetcher): UriFetcher {
@@ -771,7 +773,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     return false;
   }
   // Role comes from the source of the address, even when the worker names a path on a store's host.
-  async function readDelivery(hash: string, data: Uint8Array, confirmMissing: boolean, providerOnly = false) {
+  async function readDelivery(hash: string, data: Uint8Array, confirmMissing: boolean, providerOnly = false, includeFileBytes = false) {
     const pointer = decodeResultPointer(data);
     const digest = digestFromPointer(pointer);
     const stores = artifactBaseUrl !== null || artifactRegistryUrl !== null;
@@ -786,7 +788,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     return probeCandidates(sources, hash, ownStoreFetcher, valid && stores
       ? { state: "unreadable", reason: "the pointer names another delivery" }
       : { state: "unknown", reason: "there is no delivery address to check" },
-      (_, i) => !worker || i > 0, confirmMissing && artifactBaseUrl !== null ? storeControl : undefined, providerFetcher);
+      (_, i) => !worker || i > 0, confirmMissing && artifactBaseUrl !== null ? storeControl : undefined, providerFetcher, includeFileBytes);
   }
   const storeControl = async (): Promise<boolean> => {
     if (artifactBaseUrl === null) return false;
@@ -1115,8 +1117,8 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       return answer;
     },
 
-    async fetchResult({ proofHashHex, resultData, onMiss, confirmMissing = false, providerOnly }) {
-      const answer = await readDelivery(proofHashHex, resultData, confirmMissing, providerOnly);
+    async fetchResult({ proofHashHex, resultData, onMiss, confirmMissing = false, providerOnly, includeFileBytes }) {
+      const answer = await readDelivery(proofHashHex, resultData, confirmMissing, providerOnly, includeFileBytes);
       if (answer.result) return answer.result;
       onMiss?.(answer.state === "unreadable" ? "unpublished" : answer.badContent ? "mismatch" : "unreachable", answer.workerIssue);
       return null;

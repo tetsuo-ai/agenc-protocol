@@ -105,7 +105,7 @@ import { assertionFailed, laterRentWithinApproval, readHireRent } from "./money-
 import { deliveryNotice, type ReviewHistory } from "./review-history.js";
 import type { HistoryLook } from "./settlement.js";
 import { MAX_REVISION_ROUNDS, decisionName, disputeReceiptMatches, type DisputeEvidence, lostText, noteEndedText, noteReceiptMatches, noteStateText, prepareReviewFiles, publishCheckedFiles, savedNote, reviewChargeCents, quoteReview, reviewAccounts, reviewRead, reviewAttachments, reviewNote } from "./review.js";
-import { DELIVERY_UNREAD_WORDS, unreadableDeliveryWords } from "./client/types.js";
+import { CONTEST_FILE_OWNER, DELIVERY_UNREAD_WORDS, unreadableDeliveryWords } from "./client/types.js";
 import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_REQUEST_WITHIN_MS, AUTO_TURN_DOWN_NOTE, AUTO_TURN_DOWN_WITHIN_MS, TURN_DOWN_NEEDS_OWNER, autoTurnDownGate, newWatch, nextReviewLook, recordCheck, turnDownCanOpenFirst, type ReadCheck, type ReadWatch } from "./delivery-readability.js";
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
@@ -261,6 +261,7 @@ import {
   normalizeJobSpecText,
   tidyText,
   type CatalogRow,
+  MAX_PROVIDER_BYTES,
   decodeResultPointer,
   deliveryMissError,
   type DeliveryMiss,
@@ -684,6 +685,33 @@ const DECISION_LOOK_MARGIN_MS = 10 * 60_000;
 const FRESH_LOOK_MS = 60_000;
 const FILE_CHANGED = "The file at the provider's address changed or is gone. Nothing was paid.";
 const CHECK_FILE = "Check the file in Market before you pay.";
+function requireFileCheck(hash: string | null | undefined, checkedFile: string | undefined) {
+  if (!hash || checkedFile !== hash) throw new WalletError("NOT_ALLOWED", CHECK_FILE);
+}
+
+function storeUnavailable() {
+  return new WalletError("NOT_AVAILABLE", "The store did not respond. Check the entry again.", { retryable: true });
+}
+
+function contestReadError(miss: DeliveryMiss | undefined, recordedFile: boolean) {
+  if (!miss || miss === "unreachable") return storeUnavailable();
+  if (recordedFile) return new WalletError("NOT_ALLOWED", FILE_CHANGED);
+  return new WalletError("NOT_FOUND", DELIVERY_UNREAD_WORDS[miss]);
+}
+
+/** Recheck a file at signing if the send was queued. Keep the payer's own key and deadline checks.
+ * The SDK wraps errors from the signer, so give the caller the original refusal. */
+function fileSigner(payer: KeyPairSigner, check?: () => Promise<void>) {
+  let refusal: unknown;
+  const signer: KeyPairSigner = !check ? payer : Object.create(payer, { signTransactions: {
+    enumerable: true, value: async (...args: Parameters<KeyPairSigner["signTransactions"]>) => {
+      try { await check(); } catch (error) { refusal = error; throw error; }
+      return payer.signTransactions(...args);
+    },
+  } });
+  return { signer, failed(error: unknown): never { throw refusal ?? error; } };
+}
+
 /**
  * 0.1.31: a turn-down whose quote read gave up waits for the job's next pass only while that pass will have this much time
  * beside the landing margin: for its reads, the note and the send of either decision, and a few more tries.
@@ -8109,22 +8137,28 @@ export class AgencWallet {
     const archived = await archiveContestEntries(this.#chain, previous, historyPage?.events ?? []);
     const required = requiredDeliveryFiles(publishedOutputs(job.jobSpec));
     const entries = await Promise.all(live.map(async ({ entry: snapshot, data }) => {
-      const { missingRequiredFiles: previousMissing, fileCheckUnavailable: _unavailable, ...entry } = identifyEntry(snapshot, archived);
+      const { missingRequiredFiles: previousMissing, fileCheckUnavailable: _unavailable, deliveryUnread: _unread, ...entry } = identifyEntry(snapshot, archived);
       const key = `contest:${job.id}:${entry.id}:${entry.hash}`;
-      const checkFiles = required !== undefined && (!background ||
+      // A file without a manifest cannot establish a required name, even if the store goes offline later.
+      const checkFiles = !entry.file && required !== undefined && (!background ||
         (previousMissing === undefined && !this.#fileChecksPaused() && this.#deliveryLooks.due(key, this.#now())));
       const verified = new Set(entry.verifiedFiles);
+      // Earlier versions kept only an address for a single file. Recover its metadata on the next look.
+      const needsPreview = !entry.literalPreview || (!entry.file && entry.text === null && !entry.files?.length && (!background || !entry.uri));
+      let miss: DeliveryMiss | undefined;
       const [result, missing] = await Promise.all([
-        entry.literalPreview && (entry.text !== null || entry.uri !== null || entry.files?.length) ? null : this.#loadResult(entry.hash, data),
+        needsPreview ? this.#loadResult(entry.hash, data, false, (why, worker) => { miss = worker ?? why; }) : null,
         checkFiles ? reviewRead(missingPublicFiles(this.#services, entry.hash, data, required, {
           contest: true, verified: name => { if (name) verified.add(name); },
-        }), fileCheckTimeout(data)) : previousMissing ?? null,
+        }), fileCheckTimeout(data)) : entry.file && required ? [...required] : previousMissing ?? null,
       ]);
       if (checkFiles && (background || missing !== null)) this.#deliveryLooks.note(key, missing === null ? "unreachable" : "found", this.#now());
-      return { ...entry, ...(result && { literalPreview: true as const, text: result.text, uri: result.uri, textTruncated: result.textTruncated, files: result.files }),
+      return { ...entry, ...(result && { literalPreview: true as const, text: result.text, uri: result.uri,
+          textTruncated: result.textTruncated, files: result.files, ...(result.file && { file: result.file }) }),
         ...(verified.size > 0 && { verifiedFiles: [...verified].sort() }),
         ...(missing !== null && { missingRequiredFiles: missing }),
-        ...(missing === null && required && { fileCheckUnavailable: true as const }) };
+        ...(miss && miss !== "unreachable" ? { deliveryUnread: miss }
+          : ((needsPreview && !result) || (missing === null && required)) && { fileCheckUnavailable: true as const }) };
     }));
     const history = archived.filter(e => !entries.some(l => l.id === e.id)).map(entry =>
       entry.status === "submitted" ? { ...entry, status: "closed" as const } : entry);
@@ -8259,16 +8293,27 @@ export class AgencWallet {
     });
   }
 
-  async #requireContestFiles(job: JobRecord, quote: ContestQuote, confirmation?: { shown: ShownDelivery | undefined }) {
+  async #requireContestFiles(job: JobRecord, quote: ContestQuote,
+    confirmation?: { shown: ShownDelivery | undefined; checkedFile: string | undefined }) {
     if (quote.action !== "winner" && quote.action !== "release") return;
     requireOrderText(job);
     const required = requiredDeliveryFiles(publishedOutputs(job.jobSpec));
     const entry = job.contestEntries?.find(entry => entry.id === quote.entryId && entry.hash === quote.proof);
     if (!entry) return contestUnavailable("The entry changed. Refresh the contest.");
-    const checked = await checkPublicFiles(this.#services, entry.hash, values.hexToBytes(entry.dataHex), required,
-      { payment: true, contest: true }).catch(() => {
-        throw new WalletError("NOT_AVAILABLE", "The entry or its files could not be verified. Retry when the store responds.", { retryable: true });
-      });
+    const data = values.hexToBytes(entry.dataHex);
+    if (entry.file && confirmation) {
+      if (this.#inChat) throw new WalletError("NOT_ALLOWED", CONTEST_FILE_OWNER);
+      requireFileCheck(quote.proof, confirmation.checkedFile);
+    }
+    let miss: DeliveryMiss | undefined;
+    const checked = await checkPublicFiles(this.#services, entry.hash, data, required, {
+      payment: true, contest: true, recordedFile: !!entry.file,
+      providerOnly: !!entry.file && entry.uri === decodeResultPointer(data), onMiss: why => { miss = why; },
+    }).catch(error => {
+      if (error instanceof WalletError && error.code === "NOT_ALLOWED") throw error;
+      throw contestReadError(miss, !!entry.file);
+    });
+    if (entry.file && !checked.bareFile) throw new WalletError("NOT_ALLOWED", FILE_CHANGED);
     if (checked.missing.length && quote.action === "release") {
       throw new WalletError("NOT_ALLOWED", "Selection ended. This entry lacks " + checked.missing.join(", ") +
         ". Checking again cannot add it. Only shares remain. Market cannot release this share. Contact support with the job and entry IDs.");
@@ -8297,7 +8342,7 @@ export class AgencWallet {
     return extra > 0n ? extra : 0n;
   }
 
-  async decideContest(jobId: string, quoteId: string, approve: boolean, shown?: ShownDelivery) {
+  async decideContest(jobId: string, quoteId: string, approve: boolean, shown?: ShownDelivery, checkedFile?: string) {
     const decide = () => this.#lock(`job:${jobId}`, async () => {
       await this.#reconcileContest(this.#ownedJob(jobId, undefined));
       const job = this.#jobRecord(jobId);
@@ -8332,10 +8377,21 @@ export class AgencWallet {
           },
           confirmed: () => {},
         }, async () => {
-          const payer = await this.#payerSigner(job, q.expiresAt);
+          const signer = await this.#payerSigner(job, q.expiresAt);
+          const file = (q.action === "winner" || q.action === "release") &&
+            job.contestEntries?.find(entry => entry.id === q.entryId && entry.hash === q.proof)?.file;
+          let verifiedAt: number;
+          const { signer: payer, failed } = fileSigner(signer, !file ? undefined : async () => {
+            if (Math.abs(this.#now() - verifiedAt) <= FRESH_LOOK_MS) return;
+            beforeContestExpiry(q.expiresAt, this.#now);
+            const fresh = await readPlan();
+            if (fresh.quote.stateHash !== q.stateHash) return contestUnavailable("The entry changed. Refresh the contest.");
+            await abortableTransport(signal, () => this.#requireContestFiles(job, fresh.quote, { shown, checkedFile }));
+          });
           const rate = await abortableTransport(signal, () => this.#freshRate(true));
-          const plan = await abortableTransport(signal, () => readFor("action", () =>
+          const readPlan = () => abortableTransport(signal, () => readFor("action", () =>
             contestPlan(this.#chain, job, payer, q, q.id, q.expiresAt, q.chainExpiry!, rate)));
+          const plan = await readPlan();
           if (plan.quote.stateHash !== q.stateHash || rate === null || rate > q.rate! ||
               plan.quote.recipient !== q.recipient || plan.quote.treasury !== q.treasury || plan.quote.proof !== q.proof ||
               plan.quote.networkFee.lamports !== q.networkFee.lamports || plan.quote.recordCost.lamports !== q.recordCost.lamports ||
@@ -8343,11 +8399,12 @@ export class AgencWallet {
               (this.#contestOverage(job, q) > BigInt(q.overageMicrocents ?? "0"))) {
             throw new WalletError("PRICE_CHANGED", "The payout, allowance or fees changed. Review a new quote.");
           }
-          await abortableTransport(signal, () => this.#requireContestFiles(job, plan.quote, { shown }));
+          await abortableTransport(signal, () => this.#requireContestFiles(job, plan.quote, { shown, checkedFile }));
+          verifiedAt = this.#now();
           const need = BigInt(q.networkFee.lamports) + BigInt(q.recordCost.lamports) + await this.#floor();
           if (await this.#chain.getBalance(payer.address) < need) throw new WalletError("NOT_ENOUGH_MONEY", "The paying balance cannot cover these fees.");
           beforeContestExpiry(q.expiresAt, this.#now);
-          return (await this.#chain.clientFor(payer, { expectedFee: BigInt(q.networkFee.lamports) }).send(plan.instructions)).signature;
+          return (await this.#chain.clientFor(payer, { expectedFee: BigInt(q.networkFee.lamports) }).send(plan.instructions).catch(failed)).signature;
         });
         this.#confirmContest(job, signature);
       });
@@ -8545,9 +8602,10 @@ export class AgencWallet {
     fullText = false,
     onMiss?: (why: DeliveryMiss, workerIssue?: ReadCheck["workerIssue"]) => void,
     required?: readonly string[],
+    providerOnly = false,
   ): Promise<JobRecord["result"]> {
     try {
-      const fetched = await this.#services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }) });
+      const fetched = await this.#services.fetchResult({ proofHashHex, resultData, ...(onMiss && { onMiss }), ...(providerOnly && { providerOnly }) });
       if (fetched?.file) {
         const uri = /^https:\/\/[^\s]+$/.test(fetched.uri) ? fetched.uri : null;
         return { literalPreview: true, text: null, textTruncated: false, uri, hash: proofHashHex,
@@ -9488,10 +9546,23 @@ export class AgencWallet {
     if (entryId !== undefined) {
       const e = job.contestEntries?.find(e => e.id === entryId);
       if (!e) throw new WalletError("NOT_FOUND", "That entry is not part of this contest.");
-      const result = await this.#loadResult(e.hash, values.hexToBytes(e.dataHex), true);
-      if (!result) throw new WalletError("NOT_AVAILABLE", "The entry has no readable hosted delivery.");
-      if (JSON.stringify(e.files ?? []) !== JSON.stringify(result.files)) {
-        this.#patchJob(jobId, record => { record.contestEntries!.find(entry => entry.id === e.id)!.files = result.files; });
+      let miss: DeliveryMiss | undefined;
+      const data = values.hexToBytes(e.dataHex);
+      const result = await this.#loadResult(e.hash, data, true, (why, worker) => { miss = worker ?? why; },
+        undefined, !!e.file && e.uri === decodeResultPointer(data));
+      if (!result) throw contestReadError(miss, !!e.file);
+      if (JSON.stringify(e.files ?? []) !== JSON.stringify(result.files) || (result.file && !e.file)) {
+        this.#patchJob(jobId, record => {
+          const entry = record.contestEntries!.find(entry => entry.id === e.id && entry.hash === e.hash);
+          if (!entry) return;
+          entry.files = result.files;
+          if (result.file) {
+            entry.file = result.file;
+            entry.uri = result.uri;
+            entry.literalPreview = true;
+            delete entry.deliveryUnread;
+          }
+        });
       }
       return result;
     }
@@ -9522,6 +9593,26 @@ export class AgencWallet {
     if (result === null) throw deliveryMissError(miss);
     this.#publicRead(job)();
     return result;
+  }
+
+  /** One explicit owner download. Only a recorded public delivery supplies the address and hash. */
+  async fileForSave(jobId: string, sha256: string, entryId?: string): Promise<Buffer> {
+    const job = this.#ownedJob(jobId, undefined);
+    const entry = entryId === undefined ? undefined : job.contestEntries?.find(row => row.id === entryId);
+    const recorded = entryId === undefined ? job.result : entry;
+    const resultData = entry ? values.hexToBytes(entry.dataHex) : job.deliveryPointer?.hash === sha256
+      ? Buffer.from(job.deliveryPointer.dataBase64, "base64") : undefined;
+    if (!recorded?.file || recorded.hash !== sha256 || !resultData || approvedPrivateInputs(job))
+      throw new WalletError("NOT_FOUND", "That file is not part of this delivery.");
+    let miss: DeliveryMiss | undefined;
+    const result = await this.#services.fetchResult({ proofHashHex: sha256, resultData, includeFileBytes: true,
+      providerOnly: recorded.uri === decodeResultPointer(resultData), onMiss: (why, worker) => { miss = worker ?? why; } }).catch(() => null);
+    if (!result && (!miss || miss === "unreachable"))
+      throw new WalletError("NOT_AVAILABLE", "The store did not respond. Choose Save to try again.", { retryable: true });
+    const bytes = result?.file && result.fileBytes;
+    if (!bytes?.length || bytes.length > MAX_PROVIDER_BYTES || recorded.file.bytes !== bytes.length || digest(bytes) !== sha256)
+      throw new WalletError("NOT_ALLOWED", "The file changed or is gone. Nothing was saved.");
+    return Buffer.from(bytes);
   }
 
   /** A file for a paired connection. A private delivery the main balance paid for stays with the owner, its files as its text. */
@@ -9672,11 +9763,8 @@ export class AgencWallet {
       throw new WalletError("NOT_ALLOWED", "Only the owner can review this public request.");
     if (this.#ownedJob(jobId, agentId).terms?.contest) return contestUnavailable("Review the contest payout quote in Jobs.");
     const initial = this.#ownedJob(jobId, agentId);
-    const requireFileCheck = (hash: string | null) => {
-      if (!isOwner || agentId !== undefined || !hash || checkedFile !== hash)
-        throw new WalletError("NOT_ALLOWED", CHECK_FILE);
-    };
-    if (initial.outcome !== "paid" && initial.result?.file) requireFileCheck(initial.result.hash);
+    const ownerCheck = isOwner && agentId === undefined ? checkedFile : undefined;
+    if (initial.outcome !== "paid" && initial.result?.file) requireFileCheck(initial.result.hash, ownerCheck);
     if (!isOwner && (!agentId || initial.payer !== "agent")) throw this.#reviewRequired(false);
     // Behind the owner's lock an agent pays alone only inside limits. Without the lock one that never had any pays as before.
     const limited = !isOwner && (this.ownerGuard !== undefined || this.#agentRecord(initial.agentId).standing !== undefined);
@@ -9705,9 +9793,9 @@ export class AgencWallet {
       if (!quote?.canPay || quote.id !== quoteId) {
         throw new WalletError("NOT_ALLOWED", "The delivery or payment terms changed. Open the job and review it again.");
       }
-      if (job.result?.file) requireFileCheck(quote.deliveryHash);
+      if (job.result?.file) requireFileCheck(quote.deliveryHash, ownerCheck);
       const files = await this.#missingReviewFiles(job, provider, quote, undefined, isOwner ? "payment" : "review", look, delivery);
-      if (files?.bareFile) requireFileCheck(quote.deliveryHash);
+      if (files?.bareFile) requireFileCheck(quote.deliveryHash, ownerCheck);
       const verifiedAt = this.#now();
       // Only a person who read it can take one text for the file the job names. An agent's payment stays strict.
       if (files && !files.bareFile && !(files.textAsFile && isOwner)) requireOutputFiles(files.missing,
@@ -9741,20 +9829,13 @@ export class AgencWallet {
           await this.#quotedSubmission(job, provider, fresh, final);
           await recheck(final);
         }
-        // A queued decision can outlive the fresh check. The SDK wraps errors from the signer.
-        let fileError: unknown;
-        // It inherits from the payer, whose key stays behind the payer's own check.
-        const signer: KeyPairSigner = !files?.bareFile ? payer : Object.create(payer, { signTransactions: { enumerable: true, value: async (...args: Parameters<KeyPairSigner["signTransactions"]>) => {
-          if (Math.abs(this.#now() - verifiedAt) > FRESH_LOOK_MS) {
-            try {
-              const fresh = await this.#missingReviewFiles(job, provider, quote, undefined, "payment");
-              if (!fresh?.bareFile) throw new WalletError("NOT_ALLOWED", FILE_CHANGED);
-            } catch (error) { fileError = error; throw error; }
-          }
-          return payer.signTransactions(...args);
-        } } });
+        const { signer, failed } = fileSigner(payer, !files?.bareFile ? undefined : async () => {
+          if (Math.abs(this.#now() - verifiedAt) <= FRESH_LOOK_MS) return;
+          const fresh = await this.#missingReviewFiles(job, provider, quote, undefined, "payment");
+          if (!fresh?.bareFile) throw new WalletError("NOT_ALLOWED", FILE_CHANGED);
+        });
         const signature = await withSigningLook(final, "approve", () => sendApproval(final ?? this.#chain, signer, job.task as Address, provider, quote, payees))
-          .catch(error => { throw fileError ?? error; });
+          .catch(failed);
         this.#recordPaid(jobId, signature);
         await this.#notePaymentBack(jobId, payer.address, signature);
         this.#records.invalidate();

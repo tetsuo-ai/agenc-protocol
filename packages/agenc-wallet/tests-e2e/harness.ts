@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { crc32 } from "node:zlib";
 import { getCompiledTransactionMessageDecoder, isOffCurveAddress, type Address } from "@solana/kit";
 import { getServiceListingDecoder, lighthouse } from "@tetsuo-ai/marketplace-sdk";
 import { expect } from "vitest";
@@ -227,4 +228,21 @@ export async function confirmPayout(wallet: AgencWallet, jobId: string, rating?:
 export async function confirmDecision(wallet: AgencWallet, jobId: string, action: "change" | "reject" | "dispute",
   note = "The delivered work is missing the requested heading.") {
   return wallet.confirmReview(jobId, await wallet.draftReview(jobId, action, note), true);
+}
+
+// A ZIP with one uncompressed member and its central directory.
+export function archive() {
+  const name = Buffer.from("notes.txt");
+  const content = Buffer.alloc(1_474_673 - 30 - 46 - 22 - name.length * 2, 65);
+  const local = Buffer.alloc(30), index = Buffer.alloc(46), end = Buffer.alloc(22);
+  local.write("PK\x03\x04"); local.writeUInt16LE(20, 4);
+  local.writeUInt32LE(crc32(content), 14);
+  local.writeUInt32LE(content.length, 18); local.writeUInt32LE(content.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  index.write("PK\x01\x02"); index.writeUInt16LE(20, 4);
+  local.copy(index, 6, 4);
+  end.write("PK\x05\x06"); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(index.length + name.length, 12);
+  end.writeUInt32LE(local.length + name.length + content.length, 16);
+  return Buffer.concat([local, name, content, index, name, end]);
 }

@@ -1,3 +1,4 @@
+import { CONTEST_FILE_OWNER } from "./client/types.js";
 import { runMarketTool, MARKET_TOOLS } from "./client/tools.js";
 import { ShownServices } from "./client/discovery-tool.js";
 // The wallet behind a local socket: newline-delimited JSON over a Unix domain
@@ -116,6 +117,8 @@ export interface WalletServer {
 
 interface Session {
   connection?: ConnectionScope;
+  /** At most one verified download, never used in a payment. */
+  download?: { key: string; bytes: Buffer; next: number; timer: NodeJS.Timeout };
   role: "owner" | "agent";
   agentId: string | null;
   /** Aborted when the connection ends. */
@@ -373,7 +376,11 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     "jobs.contestReceipts": async (params, session) => wallet.contestReceipts(text(params.jobId, "job"), params.after, scope(session)),
     "jobs.contestQuote": async (params, session) => wallet.savedContestQuote(text(params.jobId, "job"), text(params.quoteId, "quote"), scope(session)),
     "jobs.quoteContest": async (params, session) => ({ job: await wallet.quoteContest(text(params.jobId, "job"), params, scope(session)) }),
-    "jobs.decideContest": async params => ({ job: await wallet.decideContest(text(params.jobId, "job"), text(params.quoteId, "quote"), params.approve === true, params.shown) }),
+    "jobs.decideContest": async (params, session) => {
+      if (!owner(session) || session.connection || session.agentId !== null) throw new WalletError("NOT_ALLOWED", CONTEST_FILE_OWNER);
+      return { job: await wallet.decideContest(text(params.jobId, "job"), text(params.quoteId, "quote"),
+        params.approve === true, params.shown, params.checkedFile) };
+    },
     "jobs.get": async (params, session) => ({
       job: await wallet.getJob(text(params.jobId, "job"), owner(session), scope(session)),
     }),
@@ -381,9 +388,34 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       result: await wallet.jobDelivery(text(params.jobId, "job"), owner(session), scope(session), params.entryId),
     }),
     "jobs.file": async (params, session) => {
-      const id = text(params.jobId,"job");
-      await wallet.getJob(id,owner(session),scope(session));
-      return {file:await featureCall(wallet,"jobFile",id,text(params.sha256,"file"),scope(session))};
+      const id = text(params.jobId, "job"), sha256 = text(params.sha256, "file");
+      if (params.offset === undefined) {
+        await wallet.getJob(id, owner(session), scope(session));
+        return { file: await featureCall(wallet, "jobFile", id, sha256, scope(session)) };
+      }
+      if (!owner(session) || session.connection || session.agentId !== null || wallet.ownerGuard)
+        throw new WalletError("NOT_ALLOWED", CONTEST_FILE_OWNER);
+      const { offset, entryId } = params;
+      const key = JSON.stringify([id, entryId ?? null, sha256]);
+      if (offset === 0) {
+        const bytes = await wallet.fileForSave(id, sha256, entryId);
+        session.gone?.throwIfAborted();
+        clearTimeout(session.download?.timer);
+        const timer = setTimeout(() => { delete session.download; }, 60_000).unref();
+        session.download = { key, bytes, next: 0, timer };
+      }
+      const download = session.download;
+      if (!download || key !== download.key || offset !== download.next)
+        throw new WalletError("NOT_AVAILABLE", "This download ended. Save the file again.");
+      // Leave space for base64 and the envelope in the one MiB frame.
+      const piece = download.bytes.subarray(offset, offset + MAX_FRAME_BYTES / 2);
+      download.next += piece.length;
+      if (download.next === download.bytes.length) {
+        clearTimeout(download.timer);
+        delete session.download;
+      }
+      return { file: { offset, sha256, name: "delivery", type: "application/octet-stream",
+        bytes: download.bytes.length, base64: piece.toString("base64") } };
     },
     "jobs.wait": (params, session) =>
       wallet.waitJob(
@@ -670,7 +702,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
             ok: false,
             error: {
               code: "NOT_ALLOWED",
-              message: ["jobs.askChanges", "jobs.dispute", "jobs.confirmReview"].includes(request.method)
+              message: request.method === "jobs.decideContest" && Object.hasOwn(request.params ?? {}, "checkedFile") ? CONTEST_FILE_OWNER :
+                ["jobs.askChanges", "jobs.dispute", "jobs.confirmReview"].includes(request.method)
                 ? "Review the current delivery and confirm this decision in Market."
                 : "Only the owner of this balance can do that.",
             },
@@ -749,6 +782,8 @@ export async function serveWallet(options: ServeWalletOptions): Promise<WalletSe
     socket.on("close", () => {
       gone.abort();
       clearTimeout(helloTimer);
+      clearTimeout(session?.download?.timer);
+      if (session) delete session.download;
       unsubscribe?.();
       sockets.delete(socket);
     });

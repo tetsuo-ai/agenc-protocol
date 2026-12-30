@@ -114,9 +114,9 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
   let absent = false;
   const bytes = await options.delivery;
   const result = bytes ? { bytes, file: undefined } : await services.fetchResult({ proofHashHex, resultData,
-    ...(options.providerOnly && { providerOnly: true }), onMiss: why => {
+    ...(options.providerOnly && { providerOnly: true }), onMiss: (why, worker) => {
     absent = why === "unpublished";
-    onMiss?.(why);
+    onMiss?.(options.contest ? worker ?? why : why);
   } }).catch(unavailable);
   // Only definite withdrawal permits reusing a verified manifest. Recheck the listed bytes on every decision.
   const cached = options.cached;
@@ -125,8 +125,11 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
     return checkListedFiles(services, cached.files, required, false, options);
   }
   if (result?.file) {
-    // Only the owner review of a recorded file can confirm its hash. Contests have no such step.
-    if (payment && !options.recordedFile) return unavailable();
+    // Only the owner review of a recorded file can confirm its hash.
+    if (payment && !options.recordedFile) {
+      if (options.contest) throw new WalletError("NOT_ALLOWED", "Check the file in Market before you pay.");
+      return unavailable();
+    }
     options.verified?.();
     return { bareFile: true, missing: [...(required ?? [])], textAsFile: false, display: { text: null, files: [] } };
   }

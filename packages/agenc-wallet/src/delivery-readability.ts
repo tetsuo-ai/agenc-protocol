@@ -65,7 +65,7 @@ export function judgeOutcome(outcome: ReadOutcome, proofHashHex: string | null):
 
 export type FetchedResult =
   | { bytes: Uint8Array; uri: string | null; file?: never }
-  | { file: NonNullable<JobResult["file"]>; uri: string; bytes?: never };
+  | { file: NonNullable<JobResult["file"]>; uri: string; bytes?: never; fileBytes?: Uint8Array };
 
 /** Only signatures at the start of the file. Neither its address nor the host's content type identifies it. */
 function fileKind(bytes: Uint8Array): NonNullable<JobResult["file"]>["kind"] | undefined {
@@ -107,6 +107,7 @@ export async function probeCandidates(
    */
   storeControl?: () => Promise<boolean>,
   fetchWorker: UriFetcher = fetchBytes,
+  includeFileBytes = false,
 ): Promise<Probe> {
   let store: Probe | undefined;
   let worker: Probe | undefined;
@@ -131,7 +132,7 @@ export async function probeCandidates(
     if (answer.state === "readable" && outcome.kind === "bytes") {
       const { bytes } = outcome;
       const kind = fileKind(bytes);
-      result = kind ? { file: { kind, bytes: bytes.length }, uri } : { bytes, uri };
+      result = kind ? { file: { kind, bytes: bytes.length }, uri, ...(includeFileBytes && { fileBytes: bytes }) } : { bytes, uri };
     }
     return { answer, kind: outcome.kind, result, tooLarge };
   };
