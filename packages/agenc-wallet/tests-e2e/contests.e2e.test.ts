@@ -628,6 +628,19 @@ it("keeps a contest entry verdict across background passes and verifies a fresh 
   expect(reads).toBeGreaterThan(1);
 });
 
+it.each(["winner", "release"] as const)("refuses a bare file with no file confirmation for a contest %s", async action => {
+  const body = "PK\x03\x04\0archive";
+  const hosted = createHostedServices({ artifactBaseUrl: "https://store.test", publicFetcher: async () => Buffer.from(body) });
+  world = await startWorld({ services: base => ({ ...base, fetchResult: hosted.fetchResult }) });
+  const { wallet, sandbox } = world;
+  const { task, hash, job } = await post();
+  await enter(task, hash, true, body);
+  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  expect((await wallet.jobDelivery(job.id, true, undefined, entry.id)).file?.kind).toBe("zip");
+  if (action === "release") sandbox.advanceClock(job.terms!.contest!.releaseAt - await sandbox.chain.clusterTime());
+  await expect(wallet.quoteContest(job.id, { entryId: entry.id, action })).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+});
+
 it.each(["winner", "release"] as const)("retries a listed contest file before %s after a download and restart", async action => {
   let online = true;
   world = await withFileStore([welcomeFile], () => online ? welcome : 404);

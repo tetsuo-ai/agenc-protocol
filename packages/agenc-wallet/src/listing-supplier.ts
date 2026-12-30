@@ -4,7 +4,7 @@ import type { ListedSupplier } from "./client/purchase-input.js";
 import { record } from "./hosted-http.js";
 
 /** Normalize the same public policy fields as the child hire before binding a parent quote. */
-export function listedSupplier(value: unknown): ListedSupplier {
+export function listedSupplier(value: unknown): ListedSupplier | undefined {
   const terms = record(value);
   const p = record(terms?.policy);
   const seconds = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 604800;
@@ -15,7 +15,7 @@ export function listedSupplier(value: unknown): ListedSupplier {
       !/^[1-9][0-9]{0,19}$/.test(p.maxDebitLamports) || BigInt(p.maxDebitLamports) > 0xffffffffffffffffn ||
       !seconds(p.returnBeforeSecs) || !seconds(p.reviewWindowSecs) ||
       (p.sharing !== "public-brief" && p.sharing !== "buyer-approved-input"))
-    throw new Error("The supplier funding terms are invalid.");
+    return undefined;
   const policy: ListedSupplier["policy"] = { allowedListings: [...p.allowedListings].sort(), maxDebitLamports: p.maxDebitLamports,
     returnBeforeSecs: p.returnBeforeSecs, reviewWindowSecs: p.reviewWindowSecs, sharing: p.sharing };
   return { version: 1, payingSeller: terms.payingSeller, policy, digest: createHash("sha256").update(JSON.stringify(policy)).digest("hex") };

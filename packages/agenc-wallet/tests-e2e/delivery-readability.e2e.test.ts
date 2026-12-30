@@ -73,6 +73,35 @@ function pass(world: World, minutes: number) {
 
 const workerUrl = "https://worker.test/delivery";
 
+it("refuses a cached non-text delivery at owner approval even when its hash matches", async () => {
+  const body = Buffer.from([0xff, 0x80]);
+  const fetchResult = vi.fn(async () => ({ bytes: body, uri: null }));
+  w = await startWorld({
+    chain: (base, sandbox) => ({ ...base, prepareSigning: async () =>
+      ({ at: Date.now(), price: 0n, latest: await sandbox.market.transport.getLatestBlockhash() }) }),
+    services: base => ({ ...base, fetchResult }),
+  });
+  const { wallet } = w;
+  const { delivered, balances } = await fingerprintOnly(w, 3600, 79, undefined, { url: workerUrl, body, requiresFile: false });
+  const quote = (await wallet.reviewRecord(delivered.id)).quote!;
+  const shown = await ownerShown(wallet, delivered.id, quote);
+  const before = await balances();
+  fetchResult.mockClear();
+  await expect(wallet.approveJob(delivered.id, undefined, true, undefined, quote.id, undefined, undefined, shown))
+    .rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
+  expect(fetchResult).not.toHaveBeenCalled();
+  expect(await balances()).toEqual(before);
+});
+
+it("does not count bytes with a NUL as text for an agent's inspection", async () => {
+  const body = Buffer.from("notes\0more");
+  w = await startWorld({ services: base => ({ ...base, fetchResult: async () => ({ bytes: body, uri: null }) }) });
+  const agent = await w.wallet.createAgent("Buyer");
+  w.sandbox.fund(agent.address as Address, SOL);
+  const { delivered } = await fingerprintOnly(w, 3600, 79, agent.id, { url: workerUrl, body, requiresFile: false });
+  await expect(w.wallet.readDeliveryChunk(delivered.id, agent.id, "text", 0)).rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+});
+
 it.each(["timeout", "503", "other page"].flatMap(failure => [false, true].map(late => ({ failure, late }))))(
   "the worker's address cannot block decisions, but one verified copy at signing protects it ($failure, late $late)", async ({ failure, late }) => {
   const control = Buffer.from("store control");
@@ -577,6 +606,25 @@ const url = workerUrl.padEnd(64, "x");
 const hash = createHash("sha256").update(zip).digest("hex");
 const changedFile = "The file at the provider's address changed or is gone. Nothing was paid.";
 const checkFile = "Check the file in Market before you pay.";
+
+it("requires a recorded file when a provider first returns a file at approval", async () => {
+  const body = Buffer.from([0xff, 0x80]);
+  const hosted = createHostedServices({ publicFetcher: async () => body });
+  let asFile = false;
+  w = await startWorld({ services: base => ({ ...base,
+    fetchResult: async input => asFile ? hosted.fetchResult(input) : { bytes: body, uri: url },
+  }) });
+  const { wallet } = w;
+  const { delivered, balances } = await fingerprintOnly(w, 3600, 79, undefined, { url, body, requiresFile: false });
+  expect(delivered.result?.file).toBeUndefined();
+  const quote = (await wallet.reviewRecord(delivered.id)).quote!;
+  const shown = await ownerShown(wallet, delivered.id, quote);
+  const before = await balances();
+  asFile = true;
+  await expect(wallet.approveJob(delivered.id, undefined, true, undefined, quote.id, undefined, undefined, shown, undefined, shown.hash))
+    .rejects.toMatchObject({ code: "NOT_AVAILABLE" });
+  expect(await balances()).toEqual(before);
+});
 
 async function replaceSubmission(world: World, task: Address, bidder: Address,
   changes: { submissionCount: number } | { proofHash: Uint8Array; resultData: Uint8Array }) {

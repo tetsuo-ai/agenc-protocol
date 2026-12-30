@@ -38,17 +38,17 @@ export interface FulfilmentTerms {
 
 /** Only a hash-verified metadata document can supply purchase requirements. */
 function fulfilmentTerms(raw: unknown, childHire?: unknown): FulfilmentTerms | undefined {
-  if (raw == null && childHire === undefined) return undefined;
-  const value = record(raw ?? {});
-  if (!value) throw new Error("Invalid listing fulfilment terms.");
-  const { minimumMarginCents, modelCapCents, minimumModelCents } = value;
-  if (minimumModelCents !== undefined && (typeof minimumModelCents !== 'number' || !Number.isSafeInteger(minimumModelCents) || minimumModelCents < 1)) throw new Error('Invalid minimum model budget.');
-  if (minimumMarginCents !== undefined && (typeof minimumMarginCents !== "number" || !Number.isSafeInteger(minimumMarginCents) || minimumMarginCents < 0))
-    throw new Error("Invalid seller margin.");
-  if (modelCapCents !== undefined && (typeof modelCapCents !== "number" || !Number.isSafeInteger(modelCapCents) || modelCapCents < 1))
-    throw new Error("Invalid model budget.");
-  return { ...(minimumModelCents !== undefined && {minimumModelCents}), ...(minimumMarginCents !== undefined && { minimumMarginCents }), ...(modelCapCents !== undefined && { modelCapCents }),
-    ...(value.privateInputs === true && { privateInputs: true }), ...(childHire !== undefined && { supplier: listedSupplier(childHire) }) };
+  const { minimumMarginCents, modelCapCents, minimumModelCents, privateInputs } = record(raw) ?? {};
+  const cents = (value: unknown, min: number): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= min;
+  const terms: FulfilmentTerms = {};
+  if (cents(minimumMarginCents, 0)) terms.minimumMarginCents = minimumMarginCents;
+  if (cents(minimumModelCents, 1)) terms.minimumModelCents = minimumModelCents;
+  if (cents(modelCapCents, 1)) terms.modelCapCents = modelCapCents;
+  if (privateInputs === true) terms.privateInputs = true;
+  const supplier = listedSupplier(childHire);
+  if (supplier) terms.supplier = supplier;
+  return Object.keys(terms).length ? terms : undefined;
 }
 
 export interface ListingDetails {

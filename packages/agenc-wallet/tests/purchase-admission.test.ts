@@ -17,7 +17,10 @@ it("reads the normalized seller-funded policy from the verified listing and pres
   const admission = await purchaseAdmission({ childPolicyDigest: checked.digest }, {}, true, checked.digest);
   expect(purchaseCriteria(["One file"], admission)).toEqual(["One file", "Allow one seller-funded supplier under policy " + checked.digest]);
   await expect(purchaseAdmission({ childPolicyDigest: "0".repeat(64) }, {}, true, checked.digest)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
-  expect(() => listingDetails({ custom: { listingMetadata: { childHire: { ...supplier, payingSeller: "unknown" } } } })).toThrow();
+  const invalid = listingDetails({ custom: { listingMetadata: { childHire: { ...supplier, payingSeller: "unknown" } } } });
+  expect(invalid.fulfilment).toBeUndefined();
+  await expect(purchaseAdmission({ childPolicyDigest: checked.digest }, {}, true, invalid.fulfilment?.supplier?.digest))
+    .rejects.toMatchObject({ code: "PRICE_CHANGED" });
 });
 
 it("requires approved local staging for a commitment and rejects a fabricated public criterion", async () => {

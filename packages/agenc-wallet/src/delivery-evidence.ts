@@ -109,7 +109,7 @@ export async function missingPublicFiles(...args: Parameters<typeof checkPublicF
 /** Verify every listed required file before acting on any omissions. An inconclusive read blocks the whole decision. */
 export async function checkPublicFiles(services: MarketServices, proofHashHex: string, resultData: Uint8Array, required: readonly string[] | undefined,
   options: { delivery?: Promise<Uint8Array | undefined>; onMiss?: (why: DeliveryMiss) => void; checked?: Map<string, boolean> | undefined; payment?: boolean; providerOnly?: boolean;
-    automatic?: "change" | "reject"; cached?: JobResult | null; contest?: boolean; verified?: (name?: string) => void } = {}): Promise<RequiredFileCheck> {
+    automatic?: "change" | "reject"; cached?: JobResult | null; recordedFile?: boolean; contest?: boolean; verified?: (name?: string) => void } = {}): Promise<RequiredFileCheck> {
   const { onMiss, payment } = options;
   let absent = false;
   const bytes = await options.delivery;
@@ -125,18 +125,21 @@ export async function checkPublicFiles(services: MarketServices, proofHashHex: s
     return checkListedFiles(services, cached.files, required, false, options);
   }
   if (result?.file) {
+    // Only the owner review of a recorded file can confirm its hash. Contests have no such step.
+    if (payment && !options.recordedFile) return unavailable();
     options.verified?.();
     return { bareFile: true, missing: [...(required ?? [])], textAsFile: false, display: { text: null, files: [] } };
   }
   if (!result?.bytes.length || result.bytes.length > 262144 || digest(result.bytes) !== proofHashHex) return unavailable();
-  options.verified?.();
+  // Match the hosted reader even when a cached copy supplies the bytes.
+  if (payment && result.bytes.includes(0)) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch {
-    // Verified binary bytes cannot carry the public text manifest. Never authorize a payment on that basis.
-    if (options.automatic && required) return { missing: missingFiles([], required), textAsFile: false };
-    if (payment && !required) return { missing: [], textAsFile: false, display: { text: null, files: [] } };
-    return unavailable();
+    if (payment || !options.automatic || !required) return unavailable();
+    options.verified?.();
+    return { missing: missingFiles([], required), textAsFile: false };
   }
+  options.verified?.();
   const { text, files } = deliveryParts(raw);
   const textAsFile = !!required && textMayBeFile(raw, files, required);
   return checkListedFiles(services, files, required, textAsFile, options, text);
@@ -201,7 +204,7 @@ export async function verifiedEvidence(current: Awaited<ReturnType<typeof curren
   const { binding, pointer } = current;
   const { deliveryHash } = binding;
   const result = await services.fetchResult({ proofHashHex: deliveryHash, resultData: pointer }).catch(() => null);
-  if (!result?.bytes || digest(result.bytes) !== deliveryHash || result.bytes.length > 262144) return unavailable();
+  if (!result?.bytes || digest(result.bytes) !== deliveryHash || result.bytes.length > 262144 || result.bytes.includes(0)) return unavailable();
   let raw: string;
   try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.bytes); } catch { return unavailable(); }
   verified?.();

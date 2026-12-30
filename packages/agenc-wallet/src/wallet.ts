@@ -9894,6 +9894,7 @@ export class AgencWallet {
     const data = Uint8Array.from(submission.account.resultData);
     const file = payment && job.result?.hash === quote.deliveryHash && job.result.file;
     const checked = await checkPublicFiles(this.#services, quote.deliveryHash, data, required, {
+      recordedFile: !!file,
       ...(file && job.result?.uri === decodeResultPointer(data) && { providerOnly: true }),
       ...(delivery && job.deliveryPointer?.hash === quote.deliveryHash && { delivery }),
       payment, ...(mode === "change" && { automatic: "change", cached: job.result }),

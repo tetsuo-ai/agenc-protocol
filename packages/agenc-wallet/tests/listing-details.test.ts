@@ -313,6 +313,28 @@ describe("tidying what a provider wrote", () => {
     expect(listingDetails({ custom: "no", tags: "meme" }).tags).toEqual([]);
   });
 
+  it.each([
+    ["a list", []],
+    ["a string", "fast"],
+    ["a bad margin", { minimumMarginCents: -1 }],
+    ["a fractional minimum", { minimumModelCents: 2.5 }],
+    ["a zero cap", { modelCapCents: 0 }],
+    ["a private input flag of the wrong type", { privateInputs: "true" }],
+  ] as const)("ignores malformed fulfilment in a listing and its cache (%s)", (_, fulfilment) => {
+    const metadata = { longDescription: "A short poem." };
+    const expected = listingDetails({ custom: { listingMetadata: metadata } });
+    expect(listingDetails({ custom: { listingMetadata: { ...metadata, fulfilment } } })).toEqual(expected);
+    expect(tidyDetails({ ...expected, fulfilment })).toEqual(expected);
+  });
+
+  it("keeps valid terms when a supplier or another optional field is invalid", () => {
+    const terms = { privateInputs: true, minimumMarginCents: 0, minimumModelCents: 5 };
+    const fulfilment = { ...terms, modelCapCents: "10" };
+    const details = listingDetails({ custom: { listingMetadata: { fulfilment, childHire: [] } } });
+    expect(details.fulfilment).toEqual(terms);
+    expect(tidyDetails({ ...details, fulfilment: { ...terms, supplier: false } })).toEqual(details);
+  });
+
   it("clips everything a provider controls", () => {
     const details = listingDetails({
       tags: Array.from({ length: 30 }, (_, index) => `tag-${index}`),
@@ -578,6 +600,18 @@ describe("remembering descriptions", () => {
     expect(cache.get(HASH)!.tags).toEqual([]);
     expect(cache.get("not-a-hash")).toBeUndefined();
     expect(cache.get("b".repeat(64))).toBeUndefined();
+  });
+
+  it("keeps the rest of the cache after an invalid supplier", () => {
+    const file = path.join(folder(), "descriptions.json");
+    const next = "c".repeat(64);
+    writeFileSync(file, JSON.stringify({ version: 2, entries: {
+      [HASH]: { details: { ...DETAILS, fulfilment: { supplier: {} } } },
+      [next]: { details: DETAILS },
+    } }));
+    const cache = openDetailsCache({ file });
+    expect(cache.get(HASH)).toEqual(DETAILS);
+    expect(cache.get(next)).toEqual(DETAILS);
   });
 
   it("drops the descriptions nobody has asked for the longest when it is full", async () => {

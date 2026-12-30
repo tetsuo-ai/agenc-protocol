@@ -93,6 +93,21 @@ const asDelivered = (body: string, required: readonly string[], check: typeof ch
 };
 const summary = "Pull request 27 is ready.\nThree lines about the change.";
 
+it.each([
+  ["invalid UTF-8", Buffer.from([0xff, 0x80])],
+  ["a NUL byte", Buffer.from("notes\0more")],
+] as const)("requires text for payment without a recorded file (%s)", async (_, binary) => {
+  const check = (body: Buffer, prefetched: boolean) => checkPublicFiles(
+    { ...createHostedServices(), fetchResult: async () => ({ bytes: body, uri: null }) },
+    sha256Hex(body), Buffer.from(sha256Hex(body)), undefined,
+    { payment: true, ...(prefetched && { delivery: Promise.resolve(body) }) },
+  );
+  for (const prefetched of [true, false]) {
+    expect(await check(bytes, prefetched)).toMatchObject({ missing: [], display: { text: bytes.toString(), files: [] } });
+    await expect(check(binary, prefetched)).rejects.toMatchObject(retry);
+  }
+});
+
 // 0.1.37: the marketplace's command line hands in one file as the delivery itself, without a list.
 it.each(["result.md", "notes.txt", "rows.csv", "data.json"])("a plain text may be the one required file %s, and still counts as missing it", async name => {
   expect(await asDelivered(summary, [name])).toEqual({ missing: [name], textAsFile: true });
