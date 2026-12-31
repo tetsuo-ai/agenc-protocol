@@ -46,13 +46,15 @@ it("keeps an unreadable current description out of the saved approval", async ()
   expect(state.approvals[approval!.id]!.service!.summary).toBeNull();
 });
 
-it.each(["in an envelope", "from before the envelope", "changed by its host"])("lists, quotes and pays for a service with a description %s", async kind => {
+it.each(["in an envelope", "on the seller's own server", "changed on its way"])("lists, quotes and pays for a service with a description %s", async kind => {
   const description = { category: "writing", custom: { listingMetadata: {
     buyerInputs: ["The screen"], deliverables: ["One help text"], displayName: "Help text", longDescription: "Short help for one screen.",
   } }, tags: ["writing"] };
   const file = JSON.stringify(description), payloadHash = createHash("sha256").update(file).digest("hex");
   const page = kind === "in an envelope" ? JSON.stringify({ integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash }, payload: description })
-    : kind === "from before the envelope" ? file : file.replace("Short help", "Other help");
+    : kind === "on the seller's own server" ? file : file.replace("Short help", "Other help");
+  // The marketplace keeps a copy of a text whose address is the seller's. Nobody asks that address.
+  const asked: string[] = [], host = kind === "in an envelope" ? "https://agenc.ag/specs/" : "https://seller.invalid/";
   world = await startWorld({ services(base) {
     const hosted = createHostedServices({
       siteUrl: "https://catalog.invalid",
@@ -61,10 +63,11 @@ it.each(["in an envelope", "from before the envelope", "changed by its host"])("
         return Response.json({ total: rows.length, items: rows.map(row => ({
           state: 0, pda: row.listing, providerAgent: row.providerAgent, name: row.name,
           priceMint: null, priceLamports: row.priceLamports.toString(), defaultDeadlineSecs: row.deliverySecs,
-          specHash: row.specHashHex, specUri: "https://spec.invalid/" + row.specHashHex,
+          specHash: row.specHashHex, specUri: host + row.specHashHex,
         })) });
       },
       publicFetcher: async uri => {
+        asked.push(new URL(uri).host);
         if (!uri.endsWith(payloadHash)) throw new Error("Description unavailable");
         return new TextEncoder().encode(page);
       },
@@ -73,7 +76,7 @@ it.each(["in an envelope", "from before the envelope", "changed by its host"])("
   } });
   const { wallet, sandbox } = world;
   const listing = await sandbox.addService({ ...HAIKU, name: "Help text", description });
-  const good = kind !== "changed by its host";
+  const good = kind !== "changed on its way";
   const found = (await wallet.find({ query: "help text" })).services.find(row => row.listing === listing);
   expect(found!.summary).toBe(good ? "Short help for one screen." : null);
   const agent = await wallet.createAgent("Buyer");
@@ -86,6 +89,7 @@ it.each(["in an envelope", "from before the envelope", "changed by its host"])("
     await expect(wallet.decideApproval(approval!.id, true)).rejects.toThrow("The current provider terms could not be verified.");
     expect(await world.balance(wallet.mainAddress)).toBe(before);
   }
+  expect(new Set(asked)).toEqual(new Set(["agenc.ag"]));
 });
 
 it("replays the raw acceptance fingerprint from an older journal after restart", async () => {
