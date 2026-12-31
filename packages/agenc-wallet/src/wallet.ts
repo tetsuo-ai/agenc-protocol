@@ -1,3 +1,4 @@
+import { reviewBeforeFunding } from "./contentReview.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { boundPostPayees, type BoundPost } from "./bound-post.js";
 import { contactText, parseContact } from "./client/public-contact.js";
@@ -4365,6 +4366,7 @@ export class AgencWallet {
   }
 
   async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string, price?: PriceLook) {
+    reviewBeforeFunding(record.jobSpec);
     const [protocol] = await findProtocolConfigPda();
     const funding = async (payer: "main" | "agent") => {
       const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
@@ -5511,6 +5513,9 @@ export class AgencWallet {
   }
 
   async #purchaseSend(job: JobRecord, step: "hire" | "approval" | "activate" | "cancel", send: () => Promise<string>, gate?: StandingGate) {
+    // A saved approval may have been created by an earlier version. Recovery,
+    // cancellations and refunds on already-funded orders must stay available.
+    if (step === "hire") reviewBeforeFunding(job.jobSpec);
     const ownScope = !!job.terms?.contest || !!childForJob(this.#store.state, job);
     const payer = job.payer === "main" ? this.mainAddress : this.#agentRecord(job.agentId).address;
     const dispatch = ownScope ? () => this.#spendingJob.run(job.id, send) : () => inTransportScope({
@@ -5957,6 +5962,7 @@ export class AgencWallet {
   }
 
   async #checkBeforePublish(job: JobRecord, look = this.#chain) {
+    reviewBeforeFunding(job.jobSpec);
     if (!job.approvedCosts?.networkFees || job.approvedCosts.expiresAt <= this.#now() ||
         !job.terms || job.terms.deadline <= await look.clusterTime({ fresh: true })) {
       throw new WalletError("NOT_AVAILABLE", "This quote has expired. Request a new quote.");
@@ -13302,6 +13308,7 @@ export class AgencWallet {
       const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, previous, mint);
       quotedTerms = terms;
       const spec = this.#sellerSpec(agent, { name, summary, ...terms }, previous, price);
+      reviewBeforeFunding(spec, true);
       quotedSpec = spec;
       action = this.#quotedOfferKey(offerId, name, summary, price, terms, input.enableEarns, input.setupId, "mint" in input.price ? input.price.mint : undefined);
       const completed = input.setupId && Object.hasOwn(agent.serviceSetups ?? {}, input.setupId) ? agent.serviceSetups![input.setupId] : undefined;
@@ -13511,6 +13518,12 @@ export class AgencWallet {
         throw new WalletError("PRICE_CHANGED", "The service or earning settings changed. Review a new quote.");
       }
       const rows = entry.quote.sellerFunding;
+      // An earlier app may have saved a setup quote. Check the actual offer
+      // before either token or SOL funding, including a direct approval.
+      for (const offer of entry.offers) {
+        if (offer.wanted && !offer.listed) reviewBeforeFunding(offer.spec, true);
+      }
+      if (confirm && "offer" in confirm.effect) reviewBeforeFunding(confirm.effect.offer.spec, true);
       const quoted = BigInt(entry.quote.fromMain.lamports);
       let usdc = BigInt(rows?.usdcFromMain?.lamports ?? "0");
       let missing: bigint;
@@ -13585,6 +13598,8 @@ export class AgencWallet {
   }
 
   async #fundEarning(agent: AgentRecord, offer?: OfferRecord, current?: () => void, cost?: RenewalCost): Promise<void> {
+    // A renewal is paid only after the marketplace's own check has passed these words again. Its answer counts, not the copy of its rules in here.
+    if (offer?.wanted && !cost) reviewBeforeFunding(offer.spec, true);
     await this.#lock(`funding:${agent.id}`, async () => {
       const chainExpires = await this.#chain.clusterTime() + 300;
       const quote = await this.#earningQuote(this.#agentRecord(agent.id), undefined, undefined, false, undefined,
@@ -14460,6 +14475,7 @@ export class AgencWallet {
     else if (!fundingQuoteId) throw new WalletError("APPROVAL_REQUIRED","Review the USDC service and its SOL costs in Market.");
     const terms = resolveTerms(input.deliverySecs === undefined ? input.terms : { ...input.terms, deliverySecs: input.deliverySecs }, current, mint);
     const spec = this.#sellerSpec(agent, { name, summary, ...terms }, current, priceLamports);
+    reviewBeforeFunding(spec, true);
     if (!fundingQuoteId) {
       if (terms.servicePin || terms.modelCapCents || terms.minimumMarginCents || terms.childPolicy)
         throw new WalletError("APPROVAL_REQUIRED", "Review the rehearsed service and spending limits in Market.");
@@ -14624,6 +14640,7 @@ export class AgencWallet {
    * nowhere to publish it.
    */
   async #publishedOffer(agent: AgentRecord, offer: OfferRecord): Promise<string | null> {
+    reviewBeforeFunding(offer.spec, true);
     const known = offer.specUri ?? null;
     if (known !== null) return known;
     const uri = await this.#services.publishListing({
