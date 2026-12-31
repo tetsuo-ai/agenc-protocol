@@ -27,7 +27,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function open(readRawAccounts?: Chain["readRawAccounts"], agents = ["A", "B"]) {
+async function open(readRawAccounts?: Chain["readRawAccounts"], agents = ["A", "B"], prices = fixedPrice(100)) {
   let now = 1_800_000_000_000;
   const polls = new PollPolicy(() => now);
   const dir = mkdtempSync(join(tmpdir(), "market-open-"));
@@ -57,7 +57,7 @@ async function open(readRawAccounts?: Chain["readRawAccounts"], agents = ["A", "
   const log = vi.fn<(line: string) => void>();
   const config: WalletConfig = {
     chain, polls, log, dataDir: dir, now: () => now, unlockSecret: Buffer.alloc(32),
-    prices: fixedPrice(100), services: { resultUploader: () => null } as unknown as MarketServices,
+    prices, services: { resultUploader: () => null } as unknown as MarketServices,
   };
   const wallet = await AgencWallet.open(config);
   wallets.push(wallet);
@@ -119,7 +119,7 @@ it.each([429, 503, "held"] as const)("distinguishes a busy balance read (%s) fro
   expect((await wallet.overview()).rpcBusy).toBe(true);
   for (const error of [new Error("fetch failed"), new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
     { statusCode: 500, headers: new Headers(), message: "Unavailable" })]) {
-    batch.mockRejectedValueOnce(error);
+    batch.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
     const down = await wallet.overview({ fresh: true });
     expect(down.offline).toBe(true);
     expect(down.rpcBusy).toBeUndefined();
@@ -455,7 +455,7 @@ it("logs once and shows offline balances when a read fails after a payout invali
   batch.mockImplementationOnce(async () => {
     notify(before.agents[0]!.id, { type: "paid", task: "job", mint: USDC, earnedLamports: 1n, signature: null });
     throw new Error("offline");
-  });
+  }).mockRejectedValueOnce(new Error("offline"));
   const failed = await wallet.overview({ fresh: true });
   expect(failed.offline).toBe(true);
   expect(failed.main.balance.lamports).toBe("100");
@@ -547,4 +547,87 @@ it("a fresh overview keeps a registration read less than 30 s ago and reads it a
   await wallet.overview({ fresh: true });
   // Both agents read again.
   expect(registration.mock.calls.length).toBe(first + 2);
+});
+
+it.each(["recovered", "down"])("tries one lost balance read quietly on the panel (%s)", async state => {
+  const { wallet, advance, getBalances, log } = await open(undefined, []);
+  wallet.setPolls({ looking: true });
+  await wallet.overview({ fresh: true });
+  advance(300_000);
+  getBalances.mockClear();
+  getBalances.mockRejectedValueOnce(new Error("lost"));
+  if (state === "down") getBalances.mockRejectedValueOnce(new Error("offline"));
+  vi.useFakeTimers();
+  try {
+    const received = vi.fn();
+    void wallet.overview().then(received);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(received).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(received).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ offline: state === "down" }));
+    expect(log).toHaveBeenCalledTimes(state === "down" ? 1 : 0);
+    expect(getBalances).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
+it("waits for a slow answer and never repeats a read that failed slowly", async () => {
+  const { wallet, advance, getBalances, log } = await open(undefined, []);
+  wallet.setPolls({ looking: true });
+  await wallet.overview({ fresh: true });
+  vi.useFakeTimers();
+  try {
+    for (const lost of [false, true]) {
+      advance(300_000);
+      getBalances.mockClear();
+      getBalances.mockImplementationOnce(() => new Promise((resolve, reject) => {
+        setTimeout(() => lost ? reject(new Error("offline")) : resolve([777n]), 8_000);
+      }));
+      const received = vi.fn();
+      void wallet.overview().then(received);
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(received).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ offline: lost }));
+      expect(received.mock.lastCall![0].main.balance.lamports).toBe("777");
+      expect(getBalances).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledTimes(lost ? 1 : 0);
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["SOL", "USDC"])("notices the first %s on the next visible panel interval", async currency => {
+  const { wallet, main, setSol, setUsdc, advance, batch, getBalances } = await panel();
+  setSol(0n);
+  await setUsdc(main, 0n);
+  expect((await wallet.overview({ fresh: true })).main.balance.lamports).toBe("0");
+  if (currency === "SOL") setSol(2_000_000n);
+  else await setUsdc(main, 1_000_000n);
+  advance(19_999);
+  await wallet.overview();
+  expect(batch).toHaveBeenCalledTimes(1);
+  advance(1);
+  const updated = (await wallet.overview()).main;
+  expect(currency === "SOL" ? updated.balance.lamports : updated.usdcBalance?.units).toBe(currency === "SOL" ? "2000000" : "1000000");
+  advance(20_000);
+  await wallet.overview();
+  expect(batch).toHaveBeenCalledTimes(2);
+  expect(getBalances).not.toHaveBeenCalled();
+});
+
+it("waits ten seconds after a panel price failure and five minutes after success", async () => {
+  let rate: number | null = null;
+  const solUsd = vi.fn(async () => rate);
+  const { wallet, advance } = await open(undefined, [], { solUsd });
+  expect((await wallet.overview()).solUsd).toBeNull();
+  const calls = solUsd.mock.calls.length;
+  rate = 99;
+  advance(9_999);
+  expect((await wallet.overview()).solUsd).toBeNull();
+  expect(solUsd).toHaveBeenCalledTimes(calls);
+  advance(1);
+  expect((await wallet.overview()).solUsd).toBe(99);
+  advance(299_999);
+  expect((await wallet.overview()).solUsd).toBe(99);
+  expect(solUsd).toHaveBeenCalledTimes(calls + 1);
 });

@@ -594,7 +594,7 @@ it.each(["before", "after"])("leaves the SOL of a post on its way alone when a c
   expect(await balance(request.recipient)).toBe(1_000_001n);
 });
 
-it("keeps a signed claim funded when the agent pays to collect its credit", async () => {
+it.each(["a pending claim", "the quoted balance"])("protects %s when the agent pays to collect its credit", async guard => {
   let drop = false, deliver: (() => Promise<unknown>) | undefined;
   const worker = await workingWorld({
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
@@ -622,6 +622,16 @@ it("keeps a signed claim funded when the agent pays to collect its credit", asyn
   const request = { task, recipient, units: "300000" };
   const early = await live.quoteCredit(request);
   expect(early.payer).toBe(recipient);
+  if (guard === "the quoted balance") {
+    const sol = await world.balance(recipient);
+    put(recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, sol - 1n);
+    await expect(live.confirmTransfer(early.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    expect(await outstandingCredit(world.sandbox.chain, task as Address, recipient)).toBe(300_000n);
+    world.sandbox.fund(recipient, 2n);
+    expect((await live.confirmTransfer(early.id)).state).toBe("confirmed");
+    expect(await balance(recipient)).toBe(300_000n);
+    return;
+  }
   const claim = await live.quoteWork(id, next.task, "claim");
   drop = true;
   await expect(live.decideWork(claim.id, true)).rejects.toThrow();

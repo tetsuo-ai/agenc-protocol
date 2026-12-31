@@ -1,6 +1,6 @@
 // A service priced in USDC needs its claim deposit in USDC with the agent. The question that moves the SOL for the service
 // brings it along: one line of its own, one yes, one transaction.
-import { getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
+import { getCompiledTransactionMessageDecoder, lamports, type Address } from "@solana/kit";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { formatMoney, parseUsdc } from "../src/client/format.js";
 import type { EarnFundingQuote } from "../src/client/types.js";
@@ -157,6 +157,37 @@ it("moves neither the SOL nor the USDC when the transfer does not go out", async
   answer = "answers";
   expect([await usdcOf(world.sandbox, main), await usdcOf(world.sandbox, agent.address), await world.balance(main)]).toEqual([1_000_000n, 0n, sol]);
 }, 60_000);
+
+it.each(["SOL", "USDC"])("checks the quoted %s balance even when only the transfer is approved", async currency => {
+  const { wallet, agent, main } = await seller(1_000_000n, 1n);
+  const { setupId: _, ...plain } = offer;
+  const token = currency === "USDC";
+  const service = token ? plain : { ...plain, price: { lamports: "10000000" } };
+  const ask = () => wallet.quoteEarn(agent.id, service, undefined, undefined, token);
+  const address = agent.address as Address, { svm } = world.sandbox.market;
+  world.sandbox.fund(address, 2_000_000n);
+  const row = svm.getAccount(address);
+  if (!row.exists) throw Error("Agent missing");
+  const change = async (delta: bigint) => {
+    if (token) await setUsdc(world.sandbox, address, 1n + delta);
+    else svm.setAccount({ ...row, lamports: lamports(row.lamports + delta) });
+  };
+  const before = await world.balance(main);
+  const first = await ask();
+  await change(-1n);
+  await expect(wallet.approveEarnFunding(first.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(paid).toHaveLength(0);
+  expect(await world.balance(main)).toBe(before);
+  expect(await usdcOf(world.sandbox, main)).toBe(1_000_000n);
+  await change(0n);
+  const second = await ask();
+  await change(1n);
+  await wallet.approveEarnFunding(second.quoteId);
+  expect(paid).toHaveLength(1);
+  expect(await world.balance(address)).toBe(BigInt(second.requiredBalance.lamports));
+  expect(before - await world.balance(main)).toBeLessThanOrEqual(BigInt(second.totalFromMain.lamports));
+  if (token) expect(await usdcOf(world.sandbox, main)).toBe(700_002n);
+});
 
 it("moves no more than what is still missing when only the transfer is approved", async () => {
   const { wallet, agent, main } = await seller(1_000_000n);

@@ -3,15 +3,15 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { Address } from "@solana/kit";
-import { getServiceListingDecoder, getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
+import { findProtocolConfigPda, getServiceListingDecoder, getServiceListingEncoder } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { ShownServices } from "../src/client/discovery-tool.js";
 import { USDC_MINT } from "../src/client/format.js";
 import { connectWallet, type WalletClient } from "../src/client/socket-client.js";
 import { runMarketTool } from "../src/client/tools.js";
 import { serveWallet, type WalletServer } from "../src/server.js";
-import { CENT, startWorld, type World } from "./harness.js";
-import { buyingWorld, limitsFor, priceInUsdc } from "./standing-world.js";
+import { accountsThrough, CENT, startWorld, type World } from "./harness.js";
+import { buyingWorld, giveUsdc, limitsFor, openUsdc, priceInUsdc, usdcOf } from "./standing-world.js";
 
 let world: World | undefined;
 const closers: Array<() => unknown> = [];
@@ -35,8 +35,8 @@ function resave(w: World, change: { price?: bigint; words?: number; deliverySecs
 }
 
 /** An agent with money of its own that may spend up to 5.00 alone. The practice service costs 20 cents. */
-async function buyer() {
-  world = await startWorld({ ordersAsWritten: true });
+async function buyer(options: Parameters<typeof startWorld>[0] = {}) {
+  world = await startWorld({ ordersAsWritten: true, ...options });
   const { wallet } = world;
   const agent = await wallet.createAgent("Buyer");
   await wallet.fundAgent(agent.id, { usdCents: 1_000 });
@@ -128,8 +128,8 @@ it.each(["SOL", "USDC"] as const)("under standing limits an order in %s goes out
 
 describe("market_hire after market_find", () => {
   /** An agent's own connection, and one conversation of its tools. */
-  async function chat() {
-    const made = await buyer();
+  async function chat(rate = () => 100) {
+    const made = await buyer({ config: { prices: { solUsd: async () => rate() } } });
     const token = randomBytes(32).toString("hex"), socketPath = join(made.world.dataDir, "sock", "wallet.sock");
     const server: WalletServer = await serveWallet({ wallet: made.wallet, ownerToken: token, socketPath, agentExists: id => made.wallet.hasAgent(id) });
     const client: WalletClient = await connectWallet({ socketPath, token, actAs: made.agent.id });
@@ -137,11 +137,48 @@ describe("market_hire after market_find", () => {
     const shown = new ShownServices();
     const tool = (name: "market_find" | "market_hire", args: Record<string, unknown>, conversation = shown) =>
       runMarketTool(client, made.agent.id, name, args, { approvalWaitMs: 1, shown: conversation });
-    const find = () => tool("market_find", { query: made.world.listing });
+    const find = (args = {}) => tool("market_find", { query: made.world.listing, ...args });
     const hire = (more: Record<string, unknown> = {}, conversation?: ShownServices) =>
       tool("market_hire", { service: made.world.listing, request: "A haiku about rain.", ...more }, conversation);
     return { ...made, find, hire };
   }
+
+  it("keeps a SOL price across a dollar move and still enforces the buyer's own dollar limit", async () => {
+    let rate = 100;
+    const { world, agent, find, hire } = await chat(() => rate);
+    expect(await find({ max_price_usd: 0.201 })).toMatchObject({ max_price_usd: 0.201, services: [{ max_price_usd: 0.201 }] });
+    const service = (await find()).services![0]!;
+    expect(service).toMatchObject({ price: "$0.20", price_lamports: PRICE });
+    const before = await world.balance(agent.address);
+    world.clock.now += 60_000;
+    rate = 101;
+    expect(await hire({ max_price_usd: 0.20 })).toMatchObject({ ok: false });
+    expect(await world.balance(agent.address)).toBe(before);
+    expect(service).not.toHaveProperty("max_price_usd");
+    world.sandbox.fund(agent.address as Address, 1n);
+    expect(await hire()).toMatchObject({ ok: true, job: { status: "waiting" } });
+  });
+
+  it("keeps the USDC units and any fractional dollar limit through chat approval", async () => {
+    let rate = 100;
+    const { world, wallet, find, hire } = await chat(() => rate);
+    await openUsdc(world);
+    priceInUsdc(world, 2_000_001n);
+    const found = await find({ max_price_usd: 2.001 });
+    expect(found).toMatchObject({ services: [{ price_mint: USDC_MINT, price_units: "2000001", max_price_usd: 2.001 }] });
+    const service = (await find()).services![0]!;
+    if (!("price_mint" in service)) throw Error("No USDC price");
+    const pin = { price_mint: service.price_mint, price_units: service.price_units, price_decimals: service.price_decimals };
+    rate = 101;
+    world.clock.now += 60_000;
+    expect(await hire({ ...pin, max_price_usd: 2 })).toMatchObject({ ok: false });
+    expect(await wallet.listApprovals()).toHaveLength(0);
+    expect(await hire(pin)).toMatchObject({ job: { status: "needs_approval" } });
+    const [order] = await wallet.listApprovals();
+    await giveUsdc(world, wallet.mainAddress, 50_000_001n);
+    expect((await wallet.decideApproval(order!.id, true)).status).toBe("waiting");
+    expect(await usdcOf(world, wallet.mainAddress)).toBe(48_000_000n);
+  });
 
   it("hires at the price and the terms the agent saw", async () => {
     const { find, hire } = await chat();
@@ -176,4 +213,28 @@ describe("market_hire after market_find", () => {
     expect(await world.balance(agent.address)).toBe(before);
     expect(await hire({ max_price_usd: 0.2 }, new ShownServices())).toMatchObject({ ok: true, job: { status: "waiting" } });
   });
+});
+
+it.each(["quote", "list"])("recovers a missing fee on the next %s without another successful chain read", async path => {
+  const [protocol] = await findProtocolConfigPda();
+  let reads = 0, count = false;
+  const { world, wallet, order } = await buyer({ chain: base => accountsThrough(base, (key, row) => {
+    if (count && key === protocol && ++reads === 1) throw new Error("fee unavailable");
+    return row;
+  }) });
+  count = true;
+  const list = async () => (await wallet.find({ query: world.listing })).services[0]!.marketFee;
+  expect(await list()).toBeFalsy();
+  expect(await list()).toBeFalsy();
+  expect(reads).toBe(1);
+  if (path === "quote") {
+    expect((await wallet.hire(order, true)).approval).toBeTruthy();
+  } else {
+    world.clock.now += 5_000;
+    expect(await list()).toBeTruthy();
+  }
+  expect(reads).toBe(2);
+  world.clock.now += 590_000;
+  expect(await list()).toBeTruthy();
+  expect(reads).toBe(2);
 });

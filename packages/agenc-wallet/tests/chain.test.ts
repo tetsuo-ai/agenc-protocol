@@ -557,11 +557,11 @@ describe("telling a busy network from a no", () => {
 });
 
 describe("reading many accounts", () => {
-  function counter(short = false) {
+  function counter(short = false, limit?: RpcLimit) {
     type ReadCall = { method: string; params: [string | string[], unknown] };
     const batches: ReadCall[] = [];
     const keys = Array.from({ length: 101 }, (_, i) => getAddressDecoder().decode(new Uint8Array(32).fill(i + 1)));
-    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0, ...(limit && { limit }),
       transport: async ({ payload }) => {
         const { method, params, id } = payload as ReadCall & { id: string };
         const group = Array.isArray(params[0]) ? params[0] : [params[0]];
@@ -630,6 +630,17 @@ describe("reading many accounts", () => {
     expect(batches).toStrictEqual([group.slice(0, 8), group.slice(8, 16), group.slice(16)].map(part =>
       ({ method: "getMultipleAccounts", params: [part, config] })));
     expect(rows.map(row => row?.lamports ?? null)).toEqual(group.map((_, i) => i === 1 ? null : BigInt(i + 1)));
+  });
+
+  it("fits a request in one batch until the connection needs its reserve", async () => {
+    const limit = new RpcLimit({ ratePerSecond: Infinity, burst: 1 });
+    const { chain, batches, keys } = counter(false, limit);
+    const group = keys.slice(0, 17);
+    const read = () => readFor("request", () => chain.readRawAccounts(group, 123));
+    const first = await read();
+    limit.observeReserve(new Headers({ "x-agenc-rpc-reserve-remaining": "1" }));
+    expect(await read()).toEqual(first);
+    expect(batches.map(row => row.params[0])).toEqual([group, group.slice(0, 8), group.slice(8, 16), group.slice(16)]);
   });
 
   it("uses a data slice only for background balances", async () => {

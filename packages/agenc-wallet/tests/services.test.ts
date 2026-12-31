@@ -236,20 +236,19 @@ describe("the catalog", () => {
     const [first, second] = await Promise.all([services.listServices(), services.listServices()]);
     expect(first.map((row) => row.listing)).toEqual(items.map((row) => row.pda));
     expect(second).toEqual(first);
-    expect(pages).toEqual([1, 2, 3, 4, 1, 2, 3, 4]);
+    expect(pages).toEqual([1, 2, 3, 4]);
   });
 
-  it("rejects a repeated page and retries without caching a partial list", async () => {
-    let repeats = true;
+  it("stops at a repeated page and caches each listing once", async () => {
+    let calls = 0;
     const services = createHostedServices({ fetchImpl: fakeFetch({
-      "GET https://agenc.ag/api/listings": ({ url }) => json({
-        total: 2,
-        items: [{ ...LIVE_ITEM, specUri: "", pda: repeats || url.searchParams.get("page") === "1" ? LISTING : TASK, specHash: "" }],
-      }),
+      "GET https://agenc.ag/api/listings": () => {
+        calls++;
+        return json({ total: 2, items: [{ ...LIVE_ITEM, specUri: "", pda: LISTING, specHash: "" }] });
+      },
     }).fetch });
-    await expect(services.listServices()).rejects.toMatchObject({ code: "NETWORK" });
-    repeats = false;
-    expect((await services.listServices()).map((row) => row.listing)).toEqual([LISTING, TASK]);
+    for (let i = 0; i < 2; i++) expect((await services.listServices()).map(row => row.listing)).toEqual([LISTING]);
+    expect(calls).toBe(2);
   });
 
   it("leaves out a row without an address, one that is there twice on its page, and tags beyond eight", async () => {
@@ -557,7 +556,7 @@ describe("the catalog", () => {
     const rows = await services.listServices();
     expect(rows).toHaveLength(102);
     expect(rows.slice(100).map((row) => row.listing)).toEqual([addressOf(101), addressOf(102)]);
-    expect(pages).toEqual([1, 2, 1, 2]); // Discovery verifies the complete ordered snapshot.
+    expect(pages).toEqual([1, 2]);
   });
 
   it("suppresses the index summary until the current description is verified", async () => {

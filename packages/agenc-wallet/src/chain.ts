@@ -77,6 +77,9 @@ const POST_POLL_MS = 1_050;
 const MAX_MULTIPLE_ACCOUNTS = 100;
 // Larger account batches cannot use the marketplace proxy's settlement reserve. A person's own provider has none (`accountsAtOnce`).
 const MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS = 8;
+// A new USDC request needs 16 accounts plus the moderation config on a cold start.
+// Settlement and cancellation still fit the proxy's eight-account reserve.
+const REQUEST_ACCOUNTS = 17;
 
 /** A wallet with no data needs this much to exist at all (0-byte account). */
 export const WALLET_RENT_FLOOR_SPACE = 0;
@@ -328,11 +331,11 @@ export function historyNotOffered(error: unknown): boolean {
 const SEND_PATH_METHODS = new Set(["sendTransaction", "getSignatureStatuses", "getEpochInfo"]);
 
 // Scope display and poll priority to the read, never to a pass that may settle.
-const readPurpose = new AsyncLocalStorage<"poll" | "display" | "action">();
+const readPurpose = new AsyncLocalStorage<"poll" | "display" | "action" | "request">();
 export function pollRead<T>(read: () => Promise<T>): Promise<T> {
   return readPurpose.run("poll", read);
 }
-export function readFor<T>(purpose: "display" | "action", read: () => Promise<T>): Promise<T> {
+export function readFor<T>(purpose: "display" | "action" | "request", read: () => Promise<T>): Promise<T> {
   return readPurpose.run(purpose, read);
 }
 
@@ -611,8 +614,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
   /** The limit of the connection that the caller's next call takes. */
   const inUse = () => standIn?.elsewhere ? other!.limit : limit;
   /** So many accounts go into one call there. */
-  const accountsAtOnce = (purpose: string | undefined) =>
-    purpose === "action" && !inUse().personal ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+  const accountsAtOnce = (purpose: string | undefined) => {
+    const active = inUse();
+    if (active.personal) return MAX_MULTIPLE_ACCOUNTS;
+    if (purpose === "request" && !active.paused && !active.savingReserve) return REQUEST_ACCOUNTS;
+    return purpose === "action" || purpose === "request" ? MARKETPLACE_RPC_ACTION_MAX_MULTIPLE_ACCOUNTS : MAX_MULTIPLE_ACCOUNTS;
+  };
   const rpc = createSolanaRpcFromTransport(scopedRpcTransport((config => {
     const attempt = signedRpc.getStore();
     if (!attempt) return batches().statuses(config);
@@ -632,9 +639,10 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     statuses: batchStatuses(baseRpc),
     confirmations: batchStatuses(baseRpc),
     action: new Map<AbortSignal | undefined, Batch>(),
+    request: new Map<AbortSignal | undefined, Batch>(),
     display: new Map<AbortSignal | undefined, Batch>(),
     poll: new Map<AbortSignal | undefined, Batch>(),
-    clocks: { action: newClocks(), display: newClocks(), poll: newClocks() },
+    clocks: { action: newClocks(), request: newClocks(), display: newClocks(), poll: newClocks() },
   });
   // The first caller dispatches the batch. Never let a settlement take an
   // approval's retry budget or make an approved read wait out its pause.
@@ -1185,7 +1193,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     getBalances: (accounts) =>
       network(async () => {
         // The proxy excludes dataSlice from the action reserve.
-        if (readContext().purpose === "action")
+        const purpose = readContext().purpose;
+        if (purpose === "action" || purpose === "request")
           return (await chain.readRawAccounts(accounts)).map(row => row?.lamports ?? 0n);
         const out: bigint[] = [];
         for (let start = 0; start < accounts.length; start += MAX_MULTIPLE_ACCOUNTS) {

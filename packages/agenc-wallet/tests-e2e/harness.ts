@@ -5,9 +5,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { crc32 } from "node:zlib";
-import { getCompiledTransactionMessageDecoder, isOffCurveAddress, type Address } from "@solana/kit";
+import { getCompiledTransactionMessageDecoder, isOffCurveAddress, lamports, type Address } from "@solana/kit";
 import { getServiceListingDecoder, lighthouse } from "@tetsuo-ai/marketplace-sdk";
 import { expect } from "vitest";
+import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID } from "../src/pricing.js";
 import { APPROVAL_FEE_LAMPORTS, approvalCost } from "../src/approval.js";
 import { transactionAccounts } from "../src/work-simulation.js";
 import type { Chain, RawAccount } from "../src/chain.js";
@@ -16,6 +17,17 @@ import { startSandbox, type HouseService, type Sandbox, type StartSandboxOptions
 import type { MarketServices } from "../src/services.js";
 import { AgencWallet, type WalletConfig } from "../src/wallet.js";
 import { runExecutor } from "@tetsuo-ai/agenc-worker";
+
+/** One valid price at the clock used by the test. */
+export function seedSolPrice(svm: Sandbox["market"]["svm"], seconds = svm.getClock().unixTimestamp) {
+  const price = Buffer.alloc(134);
+  price.set(Buffer.from("22f123639d7ef4cd", "hex"));
+  price[40] = 1;
+  price.set(Buffer.from(PYTH_SOL_USD_FEED_ID, "hex"), 41);
+  price.writeBigInt64LE(100n, 73);
+  price.writeBigInt64LE(seconds, 93);
+  svm.setAccount({ address: PYTH_SOL_USD_ACCOUNT, data: Uint8Array.from(price), programAddress: PYTH_RECEIVER_PROGRAM, lamports: lamports(5_000_000n), executable: false, space: BigInt(price.length) });
+}
 
 /** A local stand-in for the host's verified isolated room: it admits the
  * verified terms and runs the configured executor for every turn. */

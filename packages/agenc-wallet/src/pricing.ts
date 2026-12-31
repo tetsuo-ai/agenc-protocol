@@ -37,6 +37,7 @@ const PRICE_UPDATE_DISCRIMINATOR = "22f123639d7ef4cd";
 /** A price older than this is not shown as current. */
 const MAX_PRICE_AGE_SECS = 15 * 60;
 export const PRICE_CACHE_MS = 60_000;
+export const PRICE_RETRY_MS = 10_000;
 
 /**
  * Decode a Pyth `PriceUpdateV2` account. Returns null unless every check
@@ -105,10 +106,15 @@ export function pythPrice(
     cached = { at: now(), value };
     return value;
   };
+  const remainingMs = () => {
+    if (!cached) return 0;
+    const age = now() - cached.at;
+    return age < 0 ? 0 : Math.max(0, (cached.value === null ? PRICE_RETRY_MS : PRICE_CACHE_MS) - age);
+  };
   return {
-    remainingMs: () => cached ? Math.max(0, Math.min(PRICE_CACHE_MS, cached.at + PRICE_CACHE_MS - now())) : 0,
+    remainingMs,
     async solUsd(readOptions) {
-      if (!readOptions?.fresh && cached !== null && now() - cached.at < PRICE_CACHE_MS) return cached.value;
+      if (!readOptions?.fresh && cached !== null && remainingMs() > 0) return cached.value;
       if (readOptions?.fresh) return read();
       if (reading !== null) return reading;
       const mine = read();

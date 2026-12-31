@@ -255,7 +255,7 @@ import {
 } from "./market.js";
 import { busyServiceText, hireRefundAt } from "./hire-wait-words.js";
 import { listingIsFull } from "./listing-slot.js";
-import { addPrice, centsToLamports, incomingPrice, lamportsToCents, outgoingPrice, PRICE_CACHE_MS, pricesOfDay, type PriceSource } from "./pricing.js";
+import { addPrice, centsToLamports, incomingPrice, lamportsToCents, outgoingPrice, PRICE_CACHE_MS, PRICE_RETRY_MS, pricesOfDay, type PriceSource } from "./pricing.js";
 import { createRecordKeeper, type RecordKeeper } from "./records.js";
 import {
   buildJobSpec,
@@ -491,6 +491,8 @@ const YES_FIRST_MS = 30_000;
 const IDLE_BALANCE_PASS_MS = 30 * 60_000;
 /** A read that failed (the figures shown are old ones) is tried again soon, as before. */
 const OFFLINE_BALANCE_CACHE_MS = 4_000;
+/** A balance read that is lost this soon is tried once more before the panel says that the network is away. */
+const QUICK_FAILURE_MS = 5_000;
 /** The dollar figure beside amounts the panel shows is kept this long. Amounts that bind money never use it. */
 const DISPLAY_RATE_TTL_MS = 5 * 60_000;
 /** An agent's marketplace record, as the overview shows it, is kept this long. */
@@ -574,7 +576,7 @@ const RESTORED_READ_MS = 5_000;
 /** How long the marketplace's fee rate is used before it is read again. */
 const FEE_RATE_TTL_MS = 10 * 60_000;
 /** After the fee rate could not be read, how long before it is tried again. */
-const FEE_RATE_RETRY_MS = 60_000;
+const FEE_RATE_RETRY_MS = 5_000;
 /** A paying wallet that has no marketplace record yet: its first-record cost is read again after this long (was 60 s). */
 const RECORD_COST_TTL_MS = 5 * 60_000;
 /** The marketplace's catalog hides a service priced below this. */
@@ -1367,9 +1369,9 @@ export class AgencWallet {
   readonly #discovery: ServiceDiscovery;
   readonly #contacts = new MarketContacts();
   readonly #records: RecordKeeper;
-  /** The marketplace's fee rate in basis points, as last read (null: it could not be). */
   #currentSolUsd: number | null = null;
-  #feeRate: { at: number; bps: number | null } | null = null;
+  /** A list can show the last fee even if the latest check failed. */
+  #feeRate: { until: number; bps: number | null } | null = null;
   readonly #polls: PollPolicy;
   /** By agent, transactions of its wallet that registered nothing (`#registeredBefore`). */
   readonly #otherSteps = new Map<string, Set<string | undefined>>();
@@ -1780,6 +1782,7 @@ export class AgencWallet {
     const value = raw !== null && Number.isFinite(raw) && raw > 0 ? raw : null;
     this.#currentSolUsd = value;
     if (value !== null) {
+      this.#displayFailure = undefined;
       this.#observedSolUsd = value;
       // The first price of a day has only the storefront's to be compared with, where there is one.
       const { prices: source } = this.#config;
@@ -1808,18 +1811,23 @@ export class AgencWallet {
   /** The same for SOL that comes in. */
   #priceIn(rate: number): number { return incomingPrice(rate, this.#dayPrices()); }
 
+  #displayFailure: number | undefined;
   /** The rate used for DISPLAY: fresh when possible, else recent, else null. */
   async #displayRate(): Promise<number | null> {
-    const fresh = await this.#freshRate().catch(() => null);
-    if (fresh !== null) return fresh;
+    const age = this.#now() - (this.#displayFailure ?? -Infinity);
+    if (age < 0 || age >= PRICE_RETRY_MS) {
+      const fresh = await this.#freshRate().catch(() => null);
+      if (fresh !== null) return fresh;
+      this.#displayFailure = this.#now();
+    }
     const last = this.#store.state.lastSolUsd;
     return last !== null && this.#now() - last.ts < STALE_PRICE_MS ? last.value : null;
   }
 
-  #displayRateKept: { at: number; value: number | null } | null = null;
+  #displayRateKept: { at: number; value: number | null; ttl: number } | null = null;
   #cachedPanelRate(now: number): number | null {
     const kept = this.#displayRateKept;
-    return kept && now >= kept.at && now - kept.at < DISPLAY_RATE_TTL_MS ? kept.value : null;
+    return kept && now >= kept.at && now - kept.at < kept.ttl ? kept.value : null;
   }
 
 
@@ -1832,11 +1840,14 @@ export class AgencWallet {
    */
   async #panelRate(): Promise<number | null> {
     if (this.#polls.held()) return this.#displayRateKept?.value ?? null;
-    const kept = this.#cachedPanelRate(this.#now());
-    if (kept !== null) return kept;
+    const kept = this.#displayRateKept;
+    const now = this.#now();
+    if (kept && now >= kept.at && now - kept.at < kept.ttl) return kept.value;
     const shown = await listingRequest(() => this.#config.prices.solUsd({ display: true })).catch(() => null);
-    const value = shown !== null && Number.isFinite(shown) && shown > 0 ? shown : await this.#displayRate();
-    this.#displayRateKept = { at: this.#now(), value };
+    const available = shown !== null && Number.isFinite(shown) && shown > 0;
+    const value = available ? shown : await this.#displayRate();
+    const ttl = !available && this.#displayFailure !== undefined ? PRICE_RETRY_MS : DISPLAY_RATE_TTL_MS;
+    this.#displayRateKept = { at: this.#now(), value, ttl };
     return value;
   }
 
@@ -1894,6 +1905,12 @@ export class AgencWallet {
   #usdcEnabled = false;
   #lastEmptyCheck = -Infinity;
 
+  /** A wallet still waiting for its first deposit checks both currencies on the visible panel's next turn. */
+  #awaitingDeposit() {
+    return this.#polls.marketVisible && this.#balances?.values.get(MAIN_KEY) === 0n &&
+      !this.#balances.usdc?.get(MAIN_KEY)?.units;
+  }
+
   /** Add tokens only when the whole panel fits in one getMultipleAccounts. */
   async #panelKeys(wallets: { address: Address }[], refresh = false, tokenOwners?: readonly Address[]) {
     const keys = wallets.map(w => w.address);
@@ -1901,7 +1918,7 @@ export class AgencWallet {
     if (!this.#chain.readRawAccounts || keys.length + owners.length + 2 > 100) return { keys };
     // Desktop can ask for a fresh overview before it reports window presence.
     // Only passive reads wait for a visible Market and the empty-account cooldown.
-    if (!refresh && (!this.#polls.marketVisible || this.#now() - this.#lastEmptyCheck < 600_000)) return { keys };
+    if (!refresh && (!this.#polls.marketVisible || (this.#now() - this.#lastEmptyCheck < 600_000 && !this.#awaitingDeposit()))) return { keys };
     const [entry, bump] = await allowlist();
     return { keys: [...keys, ...await Promise.all(owners.map(ata)), entry, USDC], bump };
   }
@@ -1937,9 +1954,10 @@ export class AgencWallet {
     const force = mode !== "cached";
     // While AgenC's connection steps in, what the wallet's own check could not read on the person's provider says nothing.
     const standIn = this.#chain.standIn !== undefined;
-    if (!force && this.#balances !== null && !(standIn && this.#balances.offline) &&
-        this.#now() - this.#balances.at < (this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS : BALANCE_CACHE_MS)) {
-      return Promise.resolve(this.#balances);
+    if (!force && this.#balances !== null && !(standIn && this.#balances.offline)) {
+      const ttl = this.#balances.offline ? OFFLINE_BALANCE_CACHE_MS :
+        this.#awaitingDeposit() ? Math.min(BALANCE_CACHE_MS, this.#polls.promptTickMs()) : BALANCE_CACHE_MS;
+      if (this.#now() - this.#balances.at < ttl) return Promise.resolve(this.#balances);
     }
     // A timer never spends the daily reserve. Keep the SOL fallback, but
     // don't extend the lifetime of a token balance for the duration of a hold.
@@ -1987,6 +2005,8 @@ export class AgencWallet {
   async #readBalancesNow(read: { mode: BalanceRead; remaining: number } | "payment", from?: Address, to?: Address, reserveOwners?: readonly Address[], look = this.#chain) {
     const mode = read === "payment" ? read : read.mode;
     const remaining = read === "payment" ? 0 : read.remaining;
+    const visible = mode === "panel" || (mode !== "payment" && this.#polls.marketVisible);
+    const started = Date.now();
     const refresh = mode !== "cached" && mode !== "pass";
     const wallets = from ? (to ? [from, to] : [from]).map(address => ({ id: address, address })) : this.#walletIds();
     let revision = this.#balanceRevision;
@@ -2035,8 +2055,15 @@ export class AgencWallet {
       const busy = rpcBusy(error, true);
       // A fresh panel can open before Desktop reports visibility. Only that
       // request or a visible timer may retry. Rebuild the batch after waiting.
-      const visible = mode === "panel" || (mode === "cached" && this.#polls.marketVisible);
-      if (remaining > 0 && visible && busy?.retryAt !== undefined && !this.#polls.held()) {
+      // A read that failed slowly was tried long enough. A slow answer is waited for: a slow network is not away.
+      if (!busy && remaining === 2 && visible && read !== "payment" && Date.now() - started < QUICK_FAILURE_MS &&
+          !this.#polls.backingOff() && !this.#chain.rpcPaused) {
+        const wait = 500 - (Date.now() - started);
+        if (wait > 0) await new Promise(resolve => setTimeout(resolve, Math.min(wait, 500)));
+        if (!this.#closed && !this.#polls.backingOff() && !this.#chain.rpcPaused && (mode === "panel" || this.#polls.marketVisible))
+          return this.#readBalancesNow({ mode: read.mode, remaining: 0 });
+      }
+      if (remaining > 0 && (mode === "panel" || (mode === "cached" && visible)) && busy?.retryAt !== undefined && !this.#polls.held()) {
         const wait = busy.retryAt - this.#now();
         if (wait > 0 && wait <= DEFAULT_PAUSE_MS) {
           await new Promise(resolve => setTimeout(resolve, wait));
@@ -2504,7 +2531,10 @@ export class AgencWallet {
     // These are preview costs only. Every binding quote reads them afresh.
     const permanent = cached && !cached.firstRecordRent && cached.cancellationRent === 0n;
     if (!this.#polls.held() && !permanent && (cached === null || this.#now() - cached.at >= POST_COST_TTL_MS) && this.#postCostReading === null) {
-      this.#postCostReading = orderAccounts(this.mainAddress, undefined, false).then(accounts => atOnce(this.#chain, accounts))
+      // A recent request price already includes all the records needed for this preview.
+      const look = this.#recentPriceLook()?.then(price => price.chain) ??
+        orderAccounts(this.mainAddress, undefined, false).then(accounts => atOnce(this.#chain, accounts));
+      this.#postCostReading = look
         .then(look => requestDeposits(look, this.mainAddress))
         .then((deposits) => {
           this.#postCostCache = { at: this.#now(), ...deposits };
@@ -2726,8 +2756,7 @@ export class AgencWallet {
     const fresh = options.fresh === true;
     // The balance immediately following a request quote belongs to that
     // price check. Do not leave it waiting for the panel's next free turn.
-    const price = this.#priceLook, now = this.#now();
-    return fresh && price && price.revision === this.#balanceRevision && now >= price.at && now - price.at < PRICE_LOOK_MS
+    return fresh && this.#recentPriceLook()
       ? askedFor(() => this.#panelOverview(fresh)) : this.#panelOverview(fresh);
   }
 
@@ -2736,20 +2765,23 @@ export class AgencWallet {
     // Somebody waits for this, so its calls wait in line and take no free turn, on a personal connection either. The wallet's own
     // checks let them go first. Balances that are left out read as a network that cannot be reached.
     // Display costs use the network's rent rule, independent of balances and prices.
-    const [balances, rate, costs] = await Promise.all([
-      this.#readBalances(fresh ? "panel" : "cached"),
-      this.#rateBeside(),
-      this.#inChat ? { offer: null, words: null } : this.#serviceCosts(),
-    ]);
+    const reading = this.#readBalances(fresh ? "panel" : "cached");
+    const display = Promise.all([this.#rateBeside(), this.#inChat ? { offer: null, words: null } : this.#serviceCosts()]);
+    const balances = await reading;
+    // A lost connection can stall prices and rent too. Show the outage without waiting for more network reads.
+    const [rate, costs] = balances.offline
+      ? await reviewRead(display, 300) ?? [this.#cachedPanelRate(this.#now()), this.#serviceCostLamports ?? { offer: null, words: null }]
+      : await display;
     // A window that was just shown saw a figure the last history read did not: the next pass reads the history.
     if (fresh && !balances.offline && this.#historySeen?.key !== this.#balanceKey(balances)) this.#balanceReadDue = true;
     const state = this.#store.state;
     const ordered = this.#orderedAgents(state);
-    const facts = await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
-    if (!this.#inChat && !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length)) await this.#marketFeeBps();
+    const facts = balances.offline ? ordered.map(agent => this.#registrations.get(agent.id)?.facts)
+      : await Promise.all(ordered.map((agent) => this.#registrationFacts(agent)));
+    if (!balances.offline && !this.#inChat && !this.#polls.held() && ordered.some((agent) => agentOffers(agent).length)) await this.#marketFeeBps();
     const agents = ordered.map((agent, index) => this.#agentView(agent, balances, { rate, facts: facts[index] ?? null, costs }));
     return this.#overviewView(state, balances, agents, {
-      rate, postCost: this.#inChat ? null : this.#postCost(rate), sendPause: this.#chain.sendPause,
+      rate, postCost: this.#inChat || balances.offline ? null : this.#postCost(rate), sendPause: this.#chain.sendPause,
     });
   }
 
@@ -3382,11 +3414,11 @@ export class AgencWallet {
       ]);
       const fresh = await this.#creditTerms(request, id, expiresAt, look);
       const own = this.#paysCredit(recipient);
-      // The main balance left before rent returns is shown on the card.
+      // The card shows what the payer keeps, including when an agent pays its own fee.
       const terms = ({ retainedSol, rent, fee, maximumDebit, createRecipientAccount, ...fixed }: CreditQuote) => operationFingerprint([fixed]);
       const fingerprint = terms(quote);
       if (fingerprint !== terms(fresh.quote) || !accountCostsAsShown(fresh.quote, quote) ||
-          (own === "main" && !atMost(quote.retainedSol, fresh.quote.retainedSol)) ||
+          !atMost(quote.retainedSol, fresh.quote.retainedSol) ||
           rentTerms !== (await readHireRent(look ?? this.#chain)).hex)
         throw new WalletError("PRICE_CHANGED", "The collection terms changed. Review a new quote.");
       checkExpiry();
@@ -3841,21 +3873,21 @@ export class AgencWallet {
    * The marketplace's fee rate, in basis points: its share of every price.
    * Null when it cannot be read.
    */
-  async #marketFeeBps(chain = this.#chain): Promise<number | null> {
-    const known = this.#feeRate;
-    if (known !== null && this.#now() - known.at < (known.bps === null ? FEE_RATE_RETRY_MS : FEE_RATE_TTL_MS)) {
-      return known.bps;
-    }
+  async #marketFeeBps(look?: Chain): Promise<number | null> {
+    // A hire already has the config in its own batch. A list's earlier failure cannot veto it.
+    if (!look && this.#feeRate && this.#now() < this.#feeRate.until) return this.#feeRate.bps;
     let bps: number | null = null;
     try {
-      const config = await readProtocolConfig(chain);
+      const config = await readProtocolConfig(look ?? this.#chain);
       bps = config.protocolFeeBps >= 0 && config.protocolFeeBps <= 10_000 ? config.protocolFeeBps : null;
     } catch {
       bps = null;
     }
-    // A rate read before stays good when a later read fails.
-    this.#feeRate = { at: this.#now(), bps: bps ?? (known?.bps ?? null) };
-    return bps ?? known?.bps ?? null;
+    // A list can keep its last figure. A quote must verify its own fee.
+    const shown = bps ?? this.#feeRate?.bps ?? null;
+    const ttl = bps === null ? FEE_RATE_RETRY_MS : FEE_RATE_TTL_MS;
+    this.#feeRate = { until: this.#now() + ttl, bps: shown };
+    return look ? bps : shown;
   }
 
   /** Everything a list of services is described with, besides the services themselves. */
@@ -4241,21 +4273,30 @@ export class AgencWallet {
     // The price first: it asks for the clock as well, and both looks then share it.
     const keys = [...accounts, protocol, ...service, ...more];
     const fundingTask = task ?? (signing ? await taskAddressFor(payer, values.hexToBytes(job.taskIdHex)) : undefined);
-    const [rate, chain] = await Promise.all([this.#freshRate(true),
+    const read = () => Promise.all([this.#freshRate(true),
       signing ? signingLook(this.#chain, keys, payer, fundingTask) : atOnce(this.#chain, keys)]);
+    const [rate, chain] = await (task && isRequest(job) ? readFor("request", read) : read());
     return { chain, rate };
+  }
+
+  #recentPriceLook(token = false) {
+    const kept = this.#priceLook, now = this.#now();
+    if (kept && (!token || kept.token) && kept.revision === this.#balanceRevision && now >= kept.at && now - kept.at < PRICE_LOOK_MS) return kept.look;
+    return undefined;
   }
 
   /** What a price of a request from the main balance goes by: the balance, the marketplace's settings and the price of SOL. A yes reads it all afresh. */
   #lookAtPrice(token: boolean): Promise<PriceLook> {
-    const kept = this.#priceLook, now = this.#now();
-    if (kept && (!token || kept.token) && kept.revision === this.#balanceRevision && now >= kept.at && now - kept.at < PRICE_LOOK_MS) return kept.look;
+    const kept = this.#recentPriceLook(token);
+    if (kept) return kept;
+    const now = this.#now();
     const look = (async () => {
       // Leave space for the clock and price in the eight-account batch on SOL quotes.
       const payer = this.mainAddress as Address, [[protocol], order] = await Promise.all([findProtocolConfigPda(), orderAccounts(payer, undefined, false)]);
       const accounts = [...order, protocol];
       if (token) accounts.push((await allowlist())[0], USDC, await ata(payer));
-      const [rate, chain] = await Promise.all([this.#freshRate(true), atOnce(this.#chain, accounts)]);
+      const read = () => Promise.all([this.#freshRate(true), atOnce(this.#chain, accounts)]);
+      const [rate, chain] = await (token ? readFor("request", read) : read());
       return { rate, chain, accounts };
     })();
     this.#priceLook = { at: now, revision: this.#balanceRevision, token, look };
@@ -5899,6 +5940,8 @@ export class AgencWallet {
   // it, discard on a slow upload, another debit or a wait for this payer.
   #readWhilePublishing(job: JobRecord, payer: Address, checks?: OrderChecks) {
     if (!checks || !this.#chain.prepareSigning || job.terms?.contest || childForJob(this.#store.state, job)) return;
+    // A paced USDC read can expire while the brief is being published. Take it under the payer lock.
+    if (job.mint === USDC && isRequest(job) && !this.#chain.personal) return;
     // A speculative balance read would expire in the payer queue.
     if (currentApproval()?.posting && this.#yeses > 1) return;
     if (this.#locks.has("creation:" + payer) || this.#creationWait(payer)) return;
@@ -8921,9 +8964,8 @@ export class AgencWallet {
     // A verified pointer can be downloaded on its own schedule. Collecting deposits needs the chain.
     if (observed || job.tidied || job.task === null || (!ownerRetry && job.outcome === "paid" && this.#polls.held())) return;
     if (job.terms?.contest) return;
-    // A paid hire stays open for a while so it can be rated. A request has
-    // no service to rate, so it is tidied at once.
-    if (!isRequest(job) && job.outcome === "paid" && job.rating === null) {
+    // Only a hire with an independent SOL fee can earn stars. Requests and USDC hires can return their deposits now.
+    if (!isRequest(job) && job.mint !== USDC && job.outcome === "paid" && job.rating === null) {
       const window = this.#config.rateWindowMs ?? 60 * 60_000;
       // Stars paid with the approval are still being sent: wait for them.
       const rating = this.#store.state.requestedRatings?.[job.id];
@@ -13466,11 +13508,15 @@ export class AgencWallet {
         missing = BigInt(fresh.fromMain.lamports);
         usdc = BigInt(fresh.sellerFunding?.usdcFromMain?.lamports ?? "0");
       } else {
+        // A transfer alone still promises the quoted balance. Never send the old maximum into a larger gap.
         const balance = await this.#chain.getBalance(agent.address as Address);
+        if (balance < BigInt(entry.quote.agentBalance.lamports))
+          throw new WalletError("PRICE_CHANGED", "The funding figures changed. Review a new quote.");
         missing = entry.target > balance ? entry.target - balance : 0n;
         if (usdc > 0n) {
           const now = BigInt(rows!.usdcDeposits!.lamports) - (await this.#readBalancesNow("payment", agent.address as Address)).usdc;
-          usdc = now < usdc ? now > 0n ? now : 0n : usdc;
+          if (now > usdc) throw new WalletError("PRICE_CHANGED", "The funding figures changed. Review a new quote.");
+          usdc = now > 0n ? now : 0n;
         }
       }
       const amount = missing < quoted ? missing : quoted;
@@ -13486,7 +13532,7 @@ export class AgencWallet {
       if (amount + usdc > 0n) {
         await this.#withListingTransport(agent.id, this.#listingAbort.signal, () =>
           this.#mainToAgent(agent, amount, `Approved funding for ${agent.name} to earn.`,
-            { approved: true, admitted, usdc, ...(decision && { exact: entry.quote, decision }) }));
+            { approved: true, admitted, usdc, exact: entry.quote, ...(decision && { decision }) }));
       } else if (decision) {
         confirm?.admitted?.();
         this.#store.update((draft) => recordSellerDecision(draft.agents[agent.id]!, decision, true));

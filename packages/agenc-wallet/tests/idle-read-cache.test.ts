@@ -33,19 +33,24 @@ describe("the price read", () => {
     expect(reads).toBe(3);
   });
 
-  it("keeps a failed read for the cache time, as before, and reads again after it", async () => {
+  it("retries a failed price in ten seconds and keeps a good price for a minute", async () => {
     let reads = 0;
     let at = PUBLISHED * 1000;
     const source = pythPrice(
-      { readRawAccount: async () => { reads += 1; throw new Error("down"); } },
+      { readRawAccount: async () => { if (++reads === 1) throw new Error("down"); return { owner: PYTH_RECEIVER_PROGRAM, data: ACCOUNT, lamports: 1n }; } },
       { now: () => at },
     );
     expect(await Promise.all([source.solUsd(), source.solUsd()])).toEqual([null, null]);
     expect(reads).toBe(1);
     expect(await source.solUsd()).toBeNull();
     expect(reads).toBe(1);
-    at += 61_000;
+    at += 9_999;
     expect(await source.solUsd()).toBeNull();
+    expect(source.remainingMs?.()).toBe(1);
+    at++;
+    expect(await source.solUsd()).toBeGreaterThan(0);
+    at += 59_999;
+    expect(await source.solUsd()).toBeGreaterThan(0);
     expect(reads).toBe(2);
     void PYTH_SOL_USD_FEED_ID;
   });

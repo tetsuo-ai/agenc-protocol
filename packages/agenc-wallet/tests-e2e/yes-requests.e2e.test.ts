@@ -12,27 +12,27 @@ import {
 import {
   AgencError, getAuthorityRateLimitEncoder, getProtocolConfigDecoder, getProtocolConfigEncoder,
   facade, findClaimPda, findCreateTaskHumanlessAuthorityRateLimitPda, findCreatorStatsPda, findProtocolConfigPda, findTaskJobSpecPda,
-  findTaskModerationPda, findTaskSubmissionPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskDiscriminatorBytes, getTaskModerationDiscriminatorBytes, getTaskJobSpecDecoder, values,
+  findModerationConfigPda, findTaskModerationPda, findTaskSubmissionPda, findTaskValidationConfigPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskDiscriminatorBytes, getTaskModerationDiscriminatorBytes, getTaskJobSpecDecoder, values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { approvedSend, askedFor, shownFor, signedRpc } from "../src/approved-send.js";
 import { reviewAccounts } from "../src/review.js";
-import { sendDisputeTurnDown } from "../src/market.js";
+import { creatorRecordCost, FEE_HEADROOM_LAMPORTS, sendDisputeTurnDown } from "../src/market.js";
 import { priorityFee, wireBudget } from "../src/priority-fee.js";
 import { signingLook, withSigningLook, RENT } from "../src/at-once.js";
 import { WalletError } from "../src/errors.js";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS, type Chain } from "../src/chain.js";
 import { parseUsdc } from "../src/client/format.js";
 import type { WalletEvent } from "../src/client/protocol.js";
-import { PYTH_RECEIVER_PROGRAM, PYTH_SOL_USD_ACCOUNT, PYTH_SOL_USD_FEED_ID, pythPrice } from "../src/pricing.js";
+import { PYTH_SOL_USD_ACCOUNT, pythPrice } from "../src/pricing.js";
 import type { MarketServices } from "../src/services.js";
 import { allowlist, ata, tokenFunds, USDC } from "../src/token.js";
 import { pendingDebit } from "../src/child-reservations.js";
 import type { StateStore, WalletState } from "../src/store.js";
 import { AgencWallet } from "../src/wallet.js";
-import { ownerShown } from "./harness.js";
+import { confirmPayout, ownerShown, seedSolPrice } from "./harness.js";
 import { startupHire } from "./startup-hire.js";
 import { networkClock } from "./button-network.js";
 import { vmRpc } from "./startup-rpc.js";
@@ -62,13 +62,7 @@ function blocks(ms: number) {
 /** A person's wallet beside a marketplace with a service in USDC and one in SOL. It writes down what it is asked for. */
 async function market(receipt?: { signature: string; final: boolean }, timing?: Pick<ReturnType<typeof networkClock>, "request" | "reply">, pace?: RpcLimit, chainClock?: ReturnType<typeof blocks>) {
   const fixture = await startupHire(), { svm, sandbox, table, worker, providerAgent, setBalance } = fixture, { moderator } = sandbox.market;
-  const price = Buffer.alloc(134);
-  price.set(Buffer.from("22f123639d7ef4cd", "hex"));
-  price[40] = 1;
-  price.set(Buffer.from(PYTH_SOL_USD_FEED_ID, "hex"), 41);
-  price.writeBigInt64LE(100n, 73);
-  price.writeBigInt64LE(svm.getClock().unixTimestamp, 93);
-  svm.setAccount({ address: PYTH_SOL_USD_ACCOUNT, data: Uint8Array.from(price), programAddress: PYTH_RECEIVER_PROGRAM, lamports: lamports(5_000_000n), executable: false, space: BigInt(price.length) });
+  seedSolPrice(svm);
   const listingId = new Uint8Array(32).fill(6), specHash = new Uint8Array(32).fill(7);
   await sandbox.market.clientFor(worker).createServiceListing({ authority: worker, providerAgent, listingId, name: "Salt poem", category: "writing", tags: [],
     specHash, specUri: "agenc://job-spec/sha256/".padEnd(64, "b"), price: 30_000_000n, priceMint: null, requiredCapabilities: 1n, defaultDeadlineSecs: 3600n, maxOpenJobs: 2, operator: SYSTEM_PROGRAM_ADDRESS, operatorFeeBps: 0 });
@@ -291,7 +285,7 @@ it("shows what a hire or a posted job costs after few requests, too", async () =
 
 it.each(["slow", "missing until final"] as const)("reports payment at confirmation with the transaction body %s", async body => {
   const receipt = { signature: "", final: false };
-  const { wallet, yes, hire, deliver, on, sent } = await market(receipt);
+  const { wallet, yes, hire, deliver, on, sent, journal, sends } = await market(receipt);
   const job = await wallet.decideApproval((await hire("USDC")).id, true);
   await deliver(job.task as Address);
   await wallet.getJob(job.id, true);
@@ -352,9 +346,14 @@ it.each(["slow", "missing until final"] as const)("reports payment at confirmati
   expect(activity.filter(a => a.kind === "paid")).toHaveLength(1);
   expect(activity.filter(a => a.kind === "tidied" && a.signature === receipt.signature)).toHaveLength(1);
   expect(returns).toMatchObject([{ entry: { kind: "tidied", signature: receipt.signature } }]);
-  // The original answer could have been lost. The same approval still returns the paid job.
+  // A USDC hire also closes after payment. A replay sends neither instruction again.
+  await wallet.tick();
+  const signatures = journal().jobs[job.id]!.signatures;
+  expect(signatures.accept).toBe(receipt.signature);
+  expect(signatures.close).toBeTruthy();
+  expect(sends.slice(before).map(send => send.signature)).toEqual([receipt.signature, signatures.close]);
   expect((await pay()).status).toBe("paid");
-  expect(sent() - before).toBe(1);
+  expect(sent() - before).toBe(2);
 });
 
 it.each([["pay", 13, 3], ["change", 11, 2], ["reject", 11, 4]] as const)("a decision about a delivery (%s) asks little, too, and looks at the delivery again before its signature", async (action, most, after) => {
@@ -981,7 +980,7 @@ it("checks sponsored USDC returns against Main's open debits at quote and signat
 
 // Advance the limiter and the wire on the same clock. Give local signing
 // and address derivation time to run between network answers.
-async function postingList(size: number, own: boolean, delay = false, blockMs = 220) {
+async function postingList(size: number, own: boolean, delay = false, blockMs = 220, token = false) {
   let now = Date.now();
   const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
   const timers = new Map<() => void, number>();
@@ -1037,13 +1036,15 @@ async function postingList(size: number, own: boolean, delay = false, blockMs = 
     const prices = async (from: number) => {
       const list = [];
       for (let i = from; i < size; i++) list.push((await askedFor(() => wallet.quotePost({
-        request: `Write a poem about island ${i}.`, reward: { usdCents: 50 }, idempotencyKey: `list-${from}-${i}`,
+        request: `Write a poem about island ${i}.`, reward: token ? parseUsdc("1.00")! : { usdCents: 50 }, idempotencyKey: `list-${from}-${i}`,
       }))).approval!);
       await shownFor(() => wallet.overview({ fresh: true }));
       return list;
     };
     const [first, ...others] = await prices(0);
     expect(first!.firstRecordRent).toBeTruthy();
+    if (token) await f.setBalance(f.main, 10_000_001n);
+    else if (size === 1) f.sandbox.fund(f.main, 1n);
     expect((await wallet.decideApproval(first!.id, true)).publicationVerified).toBe(true);
     // The panel reprices the remaining rows once. Each group can start as
     // soon as all the funding sends in the preceding group are acknowledged.
@@ -1069,6 +1070,17 @@ async function postingList(size: number, own: boolean, delay = false, blockMs = 
     const lives = [...chainClock.lives.values()].sort((a, b) => a - b);
     const median = (lives[Math.floor(lives.length / 2)]! + lives[Math.floor((lives.length - 1) / 2)]!) / 2;
     process.stdout.write(JSON.stringify({ size, own, blockMs, delayed: [...delayed.values()], verified: open.length, min: lives[0], median, left: String(f.svm.getBalance(f.main)), counts, calls, first: open[0], second: open[1], last: open.at(-1), done: now - start }, null, 2) + "\n");
+    if (token) {
+      expect(await f.balance(f.main)).toBe(9_000_001n);
+      expect.soft(calls).toBeLessThanOrEqual(18);
+      const task = f.journal().jobs[first!.jobId]!.task as Address;
+      const { book, escrow, vault } = await tokenFunds(task);
+      const seen = lastLook(f.asked.slice(0, f.asked.findIndex(q => q.method === "sendTransaction")));
+      expect(seen).toEqual(expect.arrayContaining([task, f.main, await ata(f.main), USDC, (await allowlist())[0], RENT, book, escrow, vault,
+        CLOCK, PYTH_SOL_USD_ACCOUNT, (await findProtocolConfigPda())[0], (await findModerationConfigPda())[0],
+        (await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: f.main }))[0], (await findCreatorStatsPda({ authority: f.main }))[0],
+        (await findTaskJobSpecPda({ task }))[0], (await findTaskValidationConfigPda({ task }))[0]]));
+    }
     expect(lives[0]).toBeGreaterThanOrEqual(15_000);
     expect(lives).toHaveLength(3 * size);
     expect(jobs.map(j => j.status)).toEqual(Array(size - 1).fill("waiting"));
@@ -1078,7 +1090,8 @@ async function postingList(size: number, own: boolean, delay = false, blockMs = 
     for (const tag of [getTaskDiscriminatorBytes(), getTaskModerationDiscriminatorBytes()])
       expect(accounts.filter(account => account.exists && tag.every((byte, i) => byte === account.data[i]))).toHaveLength(size);
     const deposits = quotes.reduce((sum, q) => sum + BigInt(q.total!.lamports) - BigInt(q.networkFees!.lamports) - BigInt(q.cancellationRent!.lamports), 0n);
-    expect(f.svm.getBalance(f.main)).toBe(before - deposits - f.sends.reduce((sum, send) => sum + BigInt(send.fee), 0n));
+    const received = size === 1 && !token ? 1n : 0n;
+    expect(f.svm.getBalance(f.main)).toBe(before + received - deposits - f.sends.reduce((sum, send) => sum + BigInt(send.fee), 0n));
     expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
     if (delay) expect([...delayed.values()]).toEqual(["hire", "approval", "activate"]);
     else {
@@ -1093,12 +1106,13 @@ async function postingList(size: number, own: boolean, delay = false, blockMs = 
       expect(calls).toBeLessThanOrEqual(size === 1 ? 20 : perPost * size + separate.length);
     }
     expect(counts.getTransaction ?? 0).toBe(0);
-    if (!own) expect(f.asked.filter(q => q.method === "getMultipleAccounts").every(q => q.keys.length <= 8)).toBe(true);
+    if (!own) expect(f.asked.filter(q => q.method === "getMultipleAccounts").every(q => q.keys.length <= (token ? 17 : 8))).toBe(true);
   } finally { clearInterval(tick); clock.mockRestore(); }
 }
 
 it.each([[1, true], [5, true], [12, true], [12, false], [54, true], [54, false]] as const)(
   "counts the Solana calls for %i requests (own %s)", (size, own) => postingList(size, own));
+it("posts one USDC request in at most eighteen calls including the panel quote", () => postingList(1, false, false, 220, true));
 it("posts all twelve when three signed sends age in the queue", () => postingList(12, false, true));
 it("posts 54 over AgenC with a block every 200 ms", () => postingList(54, false, false, 200));
 
@@ -1563,4 +1577,51 @@ it("charges a repeated signature once on a stale node", async () => {
     expect(before - f.svm.getBalance(f.main)!).toBe(10_200n);
     expect(taskCount(f)).toBe(0);
   } finally { old.mockRestore(); }
+});
+
+it.each(["SOL", "USDC"] as const)("refuses a short %s payment before hiring or posting", async currency => {
+  const f = await market();
+  const token = currency === "USDC";
+  const hire = await f.hire(currency);
+  const post = await poem(f, "salt", token);
+  const payer = f.svm.getAccount(f.main);
+  if (!payer.exists) throw Error("No buyer");
+  for (const quote of [hire, post]) {
+    const short = BigInt(quote.price.units!) - 1n;
+    if (token) await f.setBalance(f.main, short);
+    else f.svm.setAccount({ ...payer, lamports: lamports(short) });
+    await expect(f.wallet.decideApproval(quote.id, true)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
+    expect(f.sent()).toBe(0);
+  }
+});
+
+it.each(["USDC", "SOL"] as const)("only waits for eligible stars before collecting a paid %s hire", async currency => {
+  const { wallet, hire, deliver, journal, svm, main, chain } = await market();
+  const order = await hire(currency);
+  const payer = svm.getAccount(main);
+  if (!payer.exists) throw Error("No buyer");
+  svm.setAccount({ ...payer, lamports: lamports(payer.lamports + 1n) });
+  const job = await wallet.decideApproval(order.id, true);
+  expect(job.status).toBe("waiting");
+  const task = job.task as Address;
+  await deliver(task, currency === "SOL");
+  await wallet.getJob(job.id, true);
+  const to = (await generateKeyPairSigner()).address;
+  const retained = async () => BigInt((await wallet.quoteTransfer({ kind: "withdraw", asset: "SOL", amount: "all", to })).retained.lamports);
+  const kept = await retained();
+  const paid = await confirmPayout(wallet, job.id);
+  expect(paid.status).toBe("paid");
+  const afterPayment = svm.getBalance(main)!;
+  await wallet.tick();
+  const after = await retained();
+  // "All" still covers a USDC transfer. Only the open job's fee room and first cancellation record fall away.
+  const forTokens = svm.minimumBalanceForRentExemption(0n) + svm.minimumBalanceForRentExemption(165n) + chain.transferFeeLamports;
+  expect(kept).toBe(forTokens + FEE_HEADROOM_LAMPORTS + await creatorRecordCost(chain, main));
+  expect(after).toBe(currency === "USDC" ? forTokens : kept);
+  expect(svm.getBalance(main)! > afterPayment).toBe(currency === "USDC");
+  const saved = journal().jobs[job.id]!;
+  expect(saved.tidied).toBe(currency === "USDC");
+  const read = await facade.readTask(key => chain.readAccountInfo(key), task);
+  if (currency === "USDC") expect(read.kind).toBe("closed");
+  else expect(read.kind === "task" && facade.isHireRatingFeeQualified(read.task)).toBe(true);
 });

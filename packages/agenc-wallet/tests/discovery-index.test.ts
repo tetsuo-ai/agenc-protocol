@@ -52,28 +52,33 @@ describe("the hosted discovery index", () => {
     },
   );
 
-  it.each(["overlap", "early end", "new slot", "changed page"])("never publishes an incomplete or mixed catalog after %s", async (fault) => {
-    let broken = true;
-    let calls = 0;
-    let firstPages = 0;
-    const adapter = createHostedServices({ fetchImpl: async (input) => {
-      calls++;
+  it.each([
+    ["every counted row is there", [200, 201, 200], [1, 2, 3]],
+    ["a page adds none", [200, 201, 205, 205], [1, 2, 3, 4]],
+  ])("reads through moving counts, slots and overlapping rows until %s", async (_end, totals, read) => {
+    const asked: number[] = [];
+    const pages = [rows.slice(0, 100), rows.slice(99, 199), [rows[198], rows[199]], [rows[199]]];
+    const adapter = createHostedServices({ fetchImpl: async input => {
       const page = Number(new URL(String(input)).searchParams.get("page"));
-      const items = rows.slice((page - 1) * 100, page * 100);
-      if (broken && page === 2 && fault === "early end") items.length = 0;
-      if (broken && page === 2 && fault === "overlap") items[0] = rows[99]!;
-      if (page === 1) firstPages++;
-      if (broken && page === 1 && firstPages % 2 === 0 && fault === "changed page") items.reverse();
-      return Response.json({ page, total: rows.length, items,
-        ...(fault === "changed page" ? {} : { slot: broken && fault === "new slot" ? page : 99 }) });
+      asked.push(page);
+      return Response.json({ page, items: pages[page - 1], total: totals[page - 1], slot: page });
+    } });
+    for (let i = 0; i < 2; i++)
+      expect((await adapter.listServices()).map(row => row.listing)).toEqual(rows.map(row => row.pda));
+    expect(asked).toEqual(read);
+  });
+
+  it("stops at an empty page even if the count says more, but never publishes a failed page", async () => {
+    const asked: number[] = [];
+    const adapter = createHostedServices({ fetchImpl: async input => {
+      const page = Number(new URL(String(input)).searchParams.get("page"));
+      asked.push(page);
+      if (asked.length === 2) return new Response(null, { status: 503 });
+      return Response.json({ page, total: 200, items: page === 1 ? rows.slice(0, 100) : [] });
     } });
     await expect(adapter.listServices()).rejects.toMatchObject({ code: "NETWORK" });
-    expect(calls).toBe(fault === "changed page" ? 6 : 4);
-    broken = false;
-    expect((await adapter.listServices()).map((row) => row.listing)).toEqual(rows.map((row) => row.pda));
-    const verified = calls;
-    await adapter.listServices();
-    expect(calls).toBe(verified);
+    expect(await adapter.listServices()).toHaveLength(100);
+    expect(asked).toEqual([1, 2, 2]);
   });
 
   it("bounds the whole scan, resumes at the interrupted page, and reads a cold ID while it is busy", async () => {

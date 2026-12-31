@@ -69,7 +69,7 @@ export class ShownServices {
   }
 }
 
-export function describeService(service: ServiceView) {
+export function describeService(service: ServiceView, buyerLimitUsd?: number) {
   return {
     id: service.listing,
     provider_id: service.provider,
@@ -95,7 +95,8 @@ export function describeService(service: ServiceView) {
       ? { currency: "SOL", price_lamports: service.price.lamports }
       : { currency: service.price.mint === USDC_MINT && service.price.decimals === 6 ? "USDC" : "unsupported",
           price_mint: service.price.mint, price_units: service.price.units ?? service.price.lamports, price_decimals: service.price.decimals }),
-    ...(service.maxPriceCents !== undefined && { max_price_usd: service.maxPriceCents / 100 }),
+    // The converted price can move. Only repeat a dollar limit the buyer supplied.
+    ...(buyerLimitUsd !== undefined && { max_price_usd: buyerLimitUsd }),
     listing_version: service.listingVersion,
     ...describeSeller(service, Date.now()),
     ...(service.maxOpenJobs !== undefined && { max_open_jobs: service.maxOpenJobs, delivery_secs: service.deliverySecs,
@@ -242,6 +243,7 @@ export async function findServices(client: { call(method: "market.find", params:
   if (needsDiscovery(params) && answer.discovery !== DISCOVERY_CAPABILITY) throw new ToolInputError(DISCOVERY_UPDATE);
   const { services, total, networkFee, pending, recordsUnavailable } = answer;
   shown?.note(services);
+  const buyerLimitUsd = maxPriceCents === undefined ? undefined : args.max_price_usd as number;
   const end = offset + services.length;
   const messages: string[] = [];
   if (services.length > 0) {
@@ -267,7 +269,7 @@ export async function findServices(client: { call(method: "market.find", params:
     pending: !!pending, records_unavailable: !!recordsUnavailable,
     next_offset: answer.cursor && services.length > 0 && end < total ? end : null,
     next_cursor: end < total ? answer.cursor ?? null : null,
-    ...(maxPriceCents !== undefined ? { max_price_usd: args.max_price_usd as number } : {}),
-    services: services.map(describeService),
+    ...(buyerLimitUsd !== undefined && { max_price_usd: buyerLimitUsd }),
+    services: services.map(service => describeService(service, buyerLimitUsd)),
   };
 }

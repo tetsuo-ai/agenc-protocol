@@ -9,6 +9,7 @@ import { getServiceListingDecoder, getServiceListingEncoder, ListingState } from
 import { startSandbox, type Sandbox } from "../src/sandbox.js";
 import { createPublicCatalog } from "../src/public-discovery.js";
 import { pythPrice } from "../src/pricing.js";
+import { seedSolPrice } from "./harness.js";
 import type { Chain } from "../src/chain.js";
 import type { CatalogRow, MarketServices } from "../src/services.js";
 
@@ -68,6 +69,8 @@ async function world() {
   const clock = { now: 1_800_000_000_000 };
   vi.spyOn(Date, "now").mockImplementation(() => clock.now);
   const catalog: MarketServices = { ...sandbox.services, listServices: async () => site.map((row) => ({ ...row })) };
+  // The normal read budget assumes a working feed. A missing price is retried sooner.
+  seedSolPrice(sandbox.market.svm, BigInt(clock.now / 1000));
   const count = counted(sandbox.chain);
   const search = createPublicCatalog(count.chain, catalog, pythPrice(count.chain, { now: () => clock.now }), () => clock.now);
   const names = async () => (await search({ limit: 50 })).services.map((service) => service.name).sort();
