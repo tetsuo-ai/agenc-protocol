@@ -1352,3 +1352,149 @@ it("public payment evidence keeps the most recently used 16384 checks in at most
     expect(publicSettlements(file).settledFacts.size).toBe(16384);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it("continues a paid jobs search past the first page when the shared payment list is down", async () => {
+  const task = at(20);
+  const { source, asked } = await world({
+    accounts: [[PROVIDER, agentData(OWNER, { finished: 0 })],
+      [OTHER_PROVIDER, agentData(OTHER_OWNER, { finished: 1 })], [task, markerOf()]],
+    finished: { [OTHER_PROVIDER]: [task] }, hires: [[task, OTHER_LISTING, OTHER_PROVIDER]],
+  });
+  const input = source();
+  input.services.settlements = async () => { throw Error("offline"); };
+  const search = catalog(input, [offer(ROW, 10), offer(OTHER_ROW, 20)]);
+  const filters = { minPaidJobs: 1, limit: 1, sort: "price_low" } as const;
+  const first = await search(filters);
+  const next = await search({ ...filters, orderCursor: first.recordCursor! });
+  expect({ asked, total: next.total, pending: !!next.pending }).toEqual({ asked: [OTHER_PROVIDER], total: 1, pending: false });
+});
+
+it.each(["empty", "failed"] as const)("shows only seller completions when payments are down and the old list is %s", async mode => {
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 7 })]],
+    finished: { [PROVIDER]: mode === "failed" ? Error("down") : [] } });
+  const input = source();
+  input.services.settlements = async () => { throw Error("down"); };
+  const raw = vi.fn(input.chain.readRawAccounts);
+  input.chain.readRawAccounts = raw;
+  const search = catalog(input, [offer(ROW, 10), offer(OTHER_ROW, 20)]);
+  const page = await search({});
+  expect(page.services[0]).toMatchObject({ record: "unavailable", sellerFinished: 7, offeredBy: null });
+  expect(page.services[1]?.record).toBe("unavailable");
+  expect(page.services[1]).not.toHaveProperty("sellerFinished");
+  const calls = raw.mock.calls.length;
+  expect((await search({ recordCursor: page.recordCursor! })).services[0]).toMatchObject({ sellerFinished: 7 });
+  expect(raw).toHaveBeenCalledTimes(calls);
+  expect(await search({ minPaidJobs: 1 })).toMatchObject({ total: 0, recordsUnavailable: true });
+});
+
+it("checks only matching sellers in price order and reaches a third page during an outage", async () => {
+  const last = at(45), task = at(46);
+  const { source, asked } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+    [last, agentData(OWNER, { finished: 1 })], [task, markerOf()]],
+    finished: { [last]: [task] }, hires: [[task, at(47), last]] });
+  const input = source();
+  input.services.settlements = async () => { throw Error("down"); };
+  const search = catalog(input, [offer({ ...ROW, providerAgent: last, listing: at(47) }, 30),
+    offer(OTHER_ROW, 20), offer(ROW, 10)]);
+  const filters = { minPaidJobs: 1, limit: 1, sort: "price_low" } as const;
+  const first = await search(filters);
+  expect(asked).toEqual([PROVIDER]);
+  const second = await search({ ...filters, orderCursor: first.recordCursor! });
+  expect(asked).toEqual([PROVIDER, OTHER_PROVIDER]);
+  const third = await search({ ...filters, orderCursor: second.recordCursor! });
+  expect(asked).toEqual([PROVIDER, OTHER_PROVIDER, last]);
+  expect(third.services[0]?.provider).toBe(last);
+  expect(third.pending).toBeFalsy();
+});
+
+it("rechecks an old payment missing the suggested service once, only on open", async () => {
+  const task = at(41);
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 1 })], [task, markerOf()]] });
+  const input = source();
+  const paid = { worker: PROVIDER, priceLamports: PRICE, feeLamports: PRICE / 20n };
+  input.services.settlements = async () => [{ task, worker: PROVIDER, buyer: BUYER, price: PRICE, fee: PRICE / 20n,
+    listing: LISTING, at: 1, signature: signatureOf(1) }];
+  input.settledFacts = new Map([[`${task}:${PROVIDER}`, { ...paid, listing: null }]]);
+  const read = vi.fn<NonNullable<Chain["findSettlement"]>>(async () => ({ ...paid, listing: LISTING }));
+  input.chain.findSettlement = read;
+  const keeper = createRecordKeeper(input);
+  const before = await keeper.read([ROW], 5000);
+  expect(before.record?.listings.size).toBe(0);
+  expect(read).not.toHaveBeenCalled();
+  expect(keeper.prove(PROVIDER)).toBe(true);
+  await vi.waitFor(() => expect(keeper.prove(PROVIDER)).toBe(false));
+  expect(keeper.peek([ROW]).record?.listings.get(LISTING)?.jobs).toBe(1);
+  expect(read).toHaveBeenCalledExactlyOnceWith(task, BUYER, expect.objectContaining({ listing: true, worker: PROVIDER }));
+});
+
+it("spaces a seller across page edges without changing search, price order or the set of services", async () => {
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 0 })],
+    [OTHER_PROVIDER, agentData(OTHER_OWNER, { finished: 0 })]] });
+  // Taking both cheap alternatives first would leave six of the same seller together.
+  const rows = Array.from({ length: 8 }, (_, i) => ({ ...offer({ ...(i < 2 ? OTHER_ROW : ROW), listing: at(40 + i) }, i + 1), name: "Poem" }));
+  const input = source();
+  input.services.settlements = async () => [];
+  const search = catalog(input, [...rows].reverse());
+  const first = await search({ limit: 2 });
+  const shown = [...first.services];
+  for (let offset = 2; offset < rows.length; offset += 2)
+    shown.push(...(await search({ limit: 2, offset, cursor: first.cursor! })).services);
+  expect(shown.map(row => row.provider)).toEqual([PROVIDER, PROVIDER, OTHER_PROVIDER, PROVIDER, PROVIDER, OTHER_PROVIDER, PROVIDER, PROVIDER]);
+  const ids = shown.map(row => row.listing);
+  expect((await search({ sort: "relevance" })).services.map(s => s.listing)).toEqual(ids);
+  expect((await search({ orderCursor: first.recordCursor! })).services.map(s => s.listing)).toEqual(ids);
+  expect(ids.slice().sort()).toEqual(rows.map(row => row.listing).sort());
+  for (const params of [{ sort: "price_low" }, { query: "poem" }] as const)
+    expect((await search(params)).services.map(s => s.listing)).toEqual(rows.map(row => row.listing));
+});
+
+it("keeps the registration count even when the subsequent task batch fails", async () => {
+  const task = at(39);
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 6 })]],
+    finished: { [PROVIDER]: [task] } });
+  const input = source(), raw = input.chain.readRawAccounts;
+  input.services.settlements = async () => { throw Error("down"); };
+  input.chain.readRawAccounts = async keys => {
+    if (keys.includes(task)) throw Error("down");
+    return raw(keys);
+  };
+  const page = await catalog(input, [offer(ROW, 10)])({});
+  expect(page.services[0]).toMatchObject({ record: "unavailable", sellerFinished: 6 });
+});
+
+it("keeps a proved service sale apart from a larger seller completion count", async () => {
+  const task = at(39);
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 6 })], [task, markerOf()]],
+    finished: { [PROVIDER]: [task] }, hires: [[task, LISTING]] });
+  const input = source();
+  input.services.settlements = async () => { throw Error("down"); };
+  const search = catalog(input, [offer(ROW, 10)]);
+  expect((await search({})).services[0]).toMatchObject({
+    sellerFinished: 6, record: "ready", jobsDone: 1, offeredBy: { jobsDone: 1 },
+  });
+  expect((await search({ minPaidJobs: 2 })).total).toBe(0);
+});
+
+it("keeps a proved payment and the seller's other sales when old hire history is missing", async () => {
+  const task = at(41), other = at(42);
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 2 })], [task, markerOf()], [other, markerOf()]] });
+  const input = source(), key = `${task}:${PROVIDER}`;
+  const proof = { worker: PROVIDER, priceLamports: PRICE, feeLamports: PRICE / 20n, listing: null };
+  input.services.settlements = async () => [task, other].map((id, i) => ({ task: id, worker: PROVIDER, buyer: BUYER,
+    price: PRICE, fee: PRICE / 20n, listing: LISTING, at: 2 - i, signature: signatureOf(i) }));
+  input.settledFacts = new Map([[key, proof]]);
+  const read = vi.fn<NonNullable<Chain["findSettlement"]>>(async id => {
+    if (id === task) return null;
+    throw Error("history unavailable");
+  });
+  input.chain.findSettlement = read;
+  const keeper = createRecordKeeper(input);
+  await keeper.read([ROW], 5000);
+  expect(keeper.prove(PROVIDER)).toBe(true);
+  await vi.waitFor(() => expect(keeper.prove(PROVIDER)).toBe(false));
+  expect(input.settledFacts.get(key)).toEqual(proof);
+  const record = keeper.peek([ROW]).record!;
+  expect(record.providers.get(PROVIDER)).toMatchObject({ jobs: 2, paidLamports: PRICE * 2n });
+  expect(record.listings.get(LISTING)?.jobs).toBe(1);
+  expect(read).toHaveBeenCalledTimes(2);
+});

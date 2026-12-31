@@ -884,6 +884,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
 
   const services: MarketServices = {
     checkWords: reviewBeforeFunding,
+    sameScannerRules: async () => true,
     servicePayload(hash) {
       const bytes = jobSpecs.get(hash);
       return bytes && JSON.parse(new TextDecoder().decode(bytes)).payload;

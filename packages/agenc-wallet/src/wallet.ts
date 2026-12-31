@@ -1,4 +1,4 @@
-import { wordChecks, WordCheckError } from "./contentReview.js";
+import { checkDraftWords, wordChecks, WordCheckError } from "./contentReview.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { boundPostPayees, type BoundPost } from "./bound-post.js";
 import { contactText, parseContact } from "./client/public-contact.js";
@@ -4139,7 +4139,12 @@ export class AgencWallet {
     // A direct hire can skip discovery. Bring the public terms read forward so any verified
     // description is available with the buyer's question, before the upload.
     const fresh = params.privateCommitment !== undefined || params.childPolicyDigest !== undefined;
-    if (!form && (fresh || (this.#services.servicePayload && !await this.#services.servicePayload(hashHex)))) {
+    let missing = false;
+    if (!form && !fresh && this.#services.servicePayload) {
+      try { missing = !await this.#services.servicePayload(hashHex); }
+      catch { missing = true; }
+    }
+    if (!form && (fresh || missing)) {
       const row = (await this.#services.listServices({ listing }).catch(() => [])).find(row => row.listing === listing);
       // Without an answer, what is already known of these exact terms still counts.
       listingRow = row ?? (fresh ? undefined : listingRow);
@@ -4467,6 +4472,19 @@ export class AgencWallet {
         this.#chain.warmPrice(owner, isRequest(job) ? undefined : await taskAddressFor(owner, values.hexToBytes(job.taskIdHex)));
       }
     } else {
+      // Keep drafts local. Only a refusal needs the public rules version.
+      // Approval still asks the scanner, even after a clean local check.
+      if (job.agentId && !replaces) {
+        try { await this.#checkJobWords(job, checkDraftWords); }
+        catch (error) {
+          if (error instanceof WordCheckError && error.code === "NOT_ALLOWED") {
+            let current = false;
+            try { current = await this.#services.sameScannerRules?.() === true; }
+            catch { /* Leave the decision to the approval check. */ }
+            if (current) throw error;
+          }
+        }
+      }
       this.#store.update(draft => {
         draft.jobs[job.id] = job;
         if (replaces) {
@@ -5983,7 +6001,7 @@ export class AgencWallet {
     });
   }
 
-  async #checkJobWords(job: JobRecord) {
+  async #checkJobWords(job: JobRecord, check = this.#checkWords) {
     // At recovery the published payload, if any, is the one the payment commits to.
     const published = job.phase === "hiring" || !!job.jobSpecUri;
     const spec = published ? job.jobSpec : (this.#services.jobPayload ?? buildJobSpec)({
@@ -5992,10 +6010,10 @@ export class AgencWallet {
     });
     const seller = async () => {
       const words = await this.#services.servicePayload?.(job.listingSpecHashHex);
-      if (words) await this.#checkWords({ kind: "service", spec: words }, job.listingSpecHashHex);
+      if (words) await check({ kind: "service", spec: words }, job.listingSpecHashHex);
     };
     const results = await Promise.allSettled([
-      this.#checkWords({ kind: "job", spec }, published ? job.jobSpecHashHex : undefined),
+      check({ kind: "job", spec }, published ? job.jobSpecHashHex : undefined),
       isRequest(job) ? undefined : seller(),
     ]);
     // Finish both questions. A refusal still explains what to change if the other check timed out.

@@ -87,11 +87,14 @@ function knownRecord(known: KnownRecord, row: CatalogRow): TrustRecord | null {
   if (row.recordPending) return null;
   const record = known.record;
   if (record === null || !record.facts.has(row.providerAgent) || record.unread.has(row.providerAgent)) return null;
-  return record.listings.get(row.listing) ?? EMPTY_RECORD;
+  const listing = record.listings.get(row.listing);
+  if (!listing?.jobs && known.finished?.has(row.providerAgent)) return null;
+  return listing ?? EMPTY_RECORD;
 }
 
 function recordLoading(known: KnownRecord, row: CatalogRow) {
-  return row.recordPending || (known.reading && !known.record?.unread.has(row.providerAgent));
+  return row.recordPending || (known.reading && !known.record?.facts.has(row.providerAgent) &&
+    !known.record?.unread.has(row.providerAgent));
 }
 
 export function serviceView(row: CatalogRow, context: ServiceContext, publicNetwork: boolean): ServiceView {
@@ -99,6 +102,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
   const record = knownRecord(context.known, row);
   const facts = record === null ? null : context.known.record!.facts.get(row.providerAgent)!;
   const listing = record ?? EMPTY_RECORD;
+  const sellerFinished = row.recordPending ? undefined : context.known.finished?.get(row.providerAgent);
   let offeredBy: ProviderView | null = null;
   if (record !== null && facts !== null) {
     const provider = context.known.record!.providers.get(row.providerAgent) ?? EMPTY_RECORD;
@@ -150,6 +154,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
     buyers: listing.buyers,
     record: record !== null ? "ready" : recordLoading(context.known, row) ? "loading" : "unavailable",
     provider: row.providerAgent,
+    ...(sellerFinished && sellerFinished > (offeredBy?.jobsDone ?? 0) && { sellerFinished }),
     offeredBy,
     deliverySecs: row.deliverySecs,
   };
@@ -166,6 +171,43 @@ function selectedOrder(sort: ServiceSort | undefined, a: CatalogRow, b: CatalogR
   if (sort === "rating") return (trust(b).rating ?? 0) - (trust(a).rating ?? 0);
   if (sort === "paid_jobs") return trust(b).jobs - trust(a).jobs;
   return 0;
+}
+
+/** Space the full ranking before paging. Keep each seller's own order. */
+function spaceSellers(rows: CatalogRow[]): CatalogRow[] {
+  const positions = new Map<string, number[]>();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const seller = rows[i]!.providerAgent;
+    const list = positions.get(seller) ?? [];
+    list.push(i);
+    positions.set(seller, list);
+  }
+  if (![...positions.values()].some(list => list.length > 2)) return rows;
+  const result: CatalogRow[] = [];
+  while (positions.size > 1) {
+    const n = result.length;
+    const blocked = n >= 2 && result[n - 1]!.providerAgent === result[n - 2]!.providerAgent
+      ? result[n - 1]!.providerAgent : undefined;
+    let next = rows.length;
+    for (const [seller, list] of positions) {
+      if (seller === blocked) continue;
+      const first = list[list.length - 1]!;
+      // Spending another separator now would force a run of three later.
+      if (list.length > 2 * (rows.length - n - list.length)) {
+        next = first;
+        break;
+      }
+      next = Math.min(next, first);
+    }
+    const row = rows[next]!;
+    result.push(row);
+    const list = positions.get(row.providerAgent)!;
+    list.pop();
+    if (!list.length) positions.delete(row.providerAgent);
+  }
+  // With only one seller left there may be no possible separator.
+  for (const list of positions.values()) while (list.length) result.push(rows[list.pop()!]!);
+  return result;
 }
 
 /** Private to the public catalog and its local caller. */
@@ -302,8 +344,9 @@ export class ServiceDiscovery {
     if (row.details !== "ready") row.summary = null;
     const result = serviceView(row, { rate, feeBps, known: { reading: false, record: null }, byProvider: new Map() }, this.source.publicNetwork);
     if (!verified) return result;
-    const { rating, ratingCount, jobsDone, paid, paidUsdc, buyers, offeredBy, record } = verified.view;
-    return { ...result, rating, ratingCount, jobsDone, paid, ...(paidUsdc && { paidUsdc }), buyers, offeredBy, record };
+    const { rating, ratingCount, jobsDone, paid, paidUsdc, buyers, offeredBy, record, sellerFinished } = verified.view;
+    return { ...result, rating, ratingCount, jobsDone, paid, ...(paidUsdc && { paidUsdc }), buyers, offeredBy, record,
+      ...(sellerFinished && { sellerFinished }) };
   }
 
   currentCatalogRow(terms: ListingTerms) {
@@ -349,7 +392,8 @@ export class ServiceDiscovery {
       this.snapshots.set(cursor, { expires: this.source.now() + 5 * 60_000, criteria, ranking });
     }
     if (!local && records) {
-      records.prioritize(pageRows);
+      // A slow filtered search still needs the candidates chosen before the records arrived.
+      if (params.cursor || !(params.minPaidJobs || params.minRating)) records.prioritize(pageRows);
       // A later page may contain sellers deferred during a site outage.
       if (params.cursor && pageRows.some(row => knownRecord(context.known, row) === null))
         void records.read(ranking.all.filter(row => !row.recordPending), 0, context.feeBps);
@@ -529,20 +573,25 @@ export class ServiceDiscovery {
     if (this.source.records) {
       // If the shared payment list is down, spend the older history lookups
       // only on sellers this page can show. A minimum needs the record first.
-      const { minPaidJobs: _jobs, minRating: _rating, ...filters } = params;
-      const preview = this.select(filters, rows, maxLamports, {
-        known: this.source.records.peek(rows), rate, feeBps: null, byProvider: new Map(),
-      }, unchecked, prior);
+      const preview = this.select(params, rows, maxLamports, {
+        known: this.source.records.peek(rows.filter(row => !row.recordPending)), rate, feeBps: null, byProvider: new Map(),
+      }, unchecked, prior, true);
       const offset = Math.max(0, Math.trunc(params.offset ?? 0));
       const size = Math.min(MAX_FIND_LIMIT, Math.max(1, Math.trunc(params.limit ?? 8)));
-      this.source.records.prioritize(preview.rows.slice(offset, offset + size));
+      // A minimum can exclude the entire preview page. Check one page of unknown sellers per pass.
+      if (minPaidJobs || minRating) {
+        const known = preview.context.known.record;
+        const unseen = preview.rows.filter(row => !row.recordPending && !known?.facts.has(row.providerAgent) &&
+          !known?.unread.has(row.providerAgent));
+        this.source.records.prioritize(unseen.length ? unseen.slice(0, size) : preview.rows.slice(offset, offset + size));
+      } else this.source.records.prioritize(preview.rows.slice(offset, offset + size));
     }
     const context = await this.source.context(rows, rate);
     return this.select(params, rows, maxLamports, context, unchecked, prior);
   }
 
   private select(params: DiscoveryQuery, rows: CatalogRow[], maxLamports: bigint | null,
-    context: ServiceContext, unchecked: boolean, prior?: Ranking): Ranking {
+    context: ServiceContext, unchecked: boolean, prior?: Ranking, preview = false): Ranking {
     const sortBy = prior?.sortBy ?? context.known;
     const { provider, minRating, minPaidJobs } = params;
     const tag = params.tag?.trim().toLowerCase();
@@ -562,15 +611,7 @@ export class ServiceDiscovery {
         if ((category || tag) && row.details === "loading") pending = true;
         if (category && row.category?.toLowerCase() !== category) return false;
         if (tag && !row.tags.some((value) => value.toLowerCase() === tag)) return false;
-        if (!trustFiltered) return true;
-        const record = knownRecord(context.known, row);
-        if (record === null) {
-          if (recordLoading(context.known, row)) pending = true;
-          else recordsUnavailable = true;
-          return false;
-        }
-        return (minPaidJobs === undefined || record.jobs >= minPaidJobs)
-          && (minRating === undefined || (record.rating !== null && record.rating >= minRating));
+        return true;
       })
       .map((row) => {
         if (words.length === 0) return { row, hits: 0, inName: 0 };
@@ -597,12 +638,25 @@ export class ServiceDiscovery {
           }
         }
         return { row, hits, inName };
+      })
+      .filter(({ row, hits }) => {
+        if (words.length && !hits) return false;
+        if (!trustFiltered || preview) return true;
+        const record = knownRecord(context.known, row);
+        if (record === null) {
+          if (recordLoading(context.known, row)) pending = true;
+          else recordsUnavailable = true;
+          return false;
+        }
+        return (minPaidJobs === undefined || record.jobs >= minPaidJobs)
+          && (minRating === undefined || (record.rating !== null && record.rating >= minRating));
       });
     // A search of several words shows the services that match the most of
     // them: all of them when any service does, the nearest ones otherwise.
     // One stray word in a long description does not make a match.
     const most = matched.reduce((best, entry) => Math.max(best, entry.hits), 0);
-    const scored = matched.filter((entry) => words.length === 0 || (most > 0 && entry.hits === most));
+    // A lower-scoring match can still win if all stronger matches fail the minimum.
+    const scored = preview && trustFiltered ? matched : matched.filter(entry => entry.hits === most);
     // Then by what buyers really paid and said, weighed by money: many good
     // paid jobs rank above one excellent cheap one (trust.ts).
     const recordOf = (row: CatalogRow): TrustRecord => knownRecord(sortBy, row) ?? EMPTY_RECORD;
@@ -631,6 +685,8 @@ export class ServiceDiscovery {
       const positions = new Map(prior.rows.map((row, i) => [row.listing, i]));
       scored.sort((a, b) => (positions.get(a.row.listing) ?? prior.rows.length) - (positions.get(b.row.listing) ?? prior.rows.length));
     }
-    return { rows: scored.map(({ row }) => row), all: rows, maxLamports, sortBy, context, pending, recordsUnavailable, unchecked };
+    const ranked = scored.map(({ row }) => row);
+    const browse = !query && (!params.sort || params.sort === "relevance");
+    return { rows: browse ? spaceSellers(ranked) : ranked, all: rows, maxLamports, sortBy, context, pending, recordsUnavailable, unchecked };
   }
 }

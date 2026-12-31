@@ -1,6 +1,10 @@
 // Shared with the public issuer. The wallet only evaluates locally.
 import { screenService, reviewText } from "./serviceRules.js";
 import { scanListing } from "./listingScanner.js";
+
+/** The public scanner hashes this descriptor to identify the rules below. */
+export const SCANNER_RULES = "agenc-moderation-api:scanner:policy-rules:task-safety-policy-v6:public-service:v3";
+
 /**
  * Deterministic marketplace moderation (task-safety-policy-v6).
  * Scan requests for abusive actions. Workers run ordinary development tasks

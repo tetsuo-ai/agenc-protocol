@@ -54,10 +54,17 @@ function unavailable() {
   return new WordCheckError("NOT_AVAILABLE", "Market couldn't check the wording. Nothing was spent. Try again in a moment.");
 }
 
-/** Practice mode and the temporary compatibility path for older scanners only. */
+/** Evaluate the bundled rules without sending any words. */
 export async function reviewBeforeFunding({ kind, spec }: WordQuestion): Promise<WordAnswer> {
   const { verdict, reasons, truncated } = scanPayload(spec, kind === "service");
   return { specHash: (await values.canonicalJobSpecHash(spec)).hex, verdict: truncated ? "suspicious" : verdict, reasons };
+}
+
+/** Drafts never populate the scanner's approval cache. */
+export async function checkDraftWords(input: WordQuestion, expectedHash?: string) {
+  const answer = await reviewBeforeFunding(input);
+  if (expectedHash !== undefined && answer.specHash !== expectedHash) return;
+  if (answer.verdict !== "clean") throw refusal(input.kind, answer.reasons?.[0], input.kind === "service");
 }
 
 /** Per open wallet. Keep decisions by digest, never the text or a failed attempt. */

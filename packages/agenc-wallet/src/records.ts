@@ -200,6 +200,8 @@ interface Seller {
 
 interface Pass {
   index?: ReturnType<typeof settlementIndex>;
+  /** Seller counts the payment list could not account for, even if a later read fails. */
+  incomplete?: Map<string, number>;
   /** The order on screen can change while the lists are coming in. */
   order: () => readonly string[];
   list: (facts: ProviderFacts) => Promise<readonly string[]>;
@@ -318,6 +320,12 @@ async function readSellers(source: RecordSource, rows: readonly RecordRow[], pas
       publish(agent);
       continue;
     }
+    if (pass.index && (wallet === null || !Number.isSafeInteger(finished))) {
+      // A missing or unreadable registration is not a checked zero.
+      sellers.get(agent)!.failed = true;
+      publish(agent);
+      continue;
+    }
     counts.set(agent, finished);
     if (!finished && (pass.index || !ratedAgents.has(agent))) publish(agent);
   }
@@ -327,13 +335,15 @@ async function readSellers(source: RecordSource, rows: readonly RecordRow[], pas
     if (done.has(agent)) return;
     const seller = sellers.get(agent)!;
     const named = hints.get(agent);
-    if (seller.facts.finished > (named?.size ?? 0) && services.finishedJobs) {
-      // Only a displayed seller spends lookups when the site is down.
-      if (pass.index && !pass.order().includes(agent)) {
-        seller.deferred = true;
-        publish(agent);
-        return;
-      }
+    if (seller.facts.finished <= (named?.size ?? 0)) return;
+    pass.incomplete?.set(agent, seller.facts.finished);
+    // Only the prioritized sellers spend lookups when the site is down.
+    if (pass.index && !pass.order().includes(agent)) {
+      seller.deferred = true;
+      publish(agent);
+      return;
+    }
+    if (services.finishedJobs) {
       try {
         lists.set(agent, await pass.list(seller.facts));
       } catch {
@@ -564,6 +574,8 @@ async function readSellers(source: RecordSource, rows: readonly RecordRow[], pas
 function paymentProofs(source: RecordSource, now: () => number) {
   const proofs = source.settledFacts ?? new Map<string, SettlementFacts | null>();
   const distrust = new Set<string>();
+  // Older caches kept the payment without checking the earlier hire.
+  const checkedHires = new Set<string>();
   const running = new Map<string, Promise<void>>();
   const retry = new Map<string, number>();
   const keyOf = ({ job }: Sale) => paymentKey(job.task, job.provider);
@@ -604,16 +616,25 @@ function paymentProofs(source: RecordSource, now: () => number) {
     if (running.has(agent)) return running.get(agent);
     const read = source.chain.findSettlement?.bind(source.chain);
     if (!read || (retry.get(agent) ?? 0) > now()) return;
-    const newest = seller.sales.slice(0, SETTLEMENT_LOOKUPS_PER_READ).filter(sale => !proofs.has(keyOf(sale)));
+    const newest = seller.sales.slice(0, SETTLEMENT_LOOKUPS_PER_READ).filter(sale => {
+      const key = keyOf(sale), paid = proofs.get(key);
+      return paid === undefined || (paid?.listing === null && sale.listing === null &&
+        sale.job.listing !== null && !checkedHires.has(key));
+    });
     if (!newest.length) return;
     const work = readFor("display", async () => {
       for (const sale of newest) {
         const { job, hint } = sale;
         const key = keyOf(sale);
         const paid = await read(job.task as Address, job.buyer as Address, {
-          worker: agent as Address, includeFrozen: true, listing: sale.listing === null,
+          worker: agent as Address, includeFrozen: true,
+          // Only a suggested hire needs another lookup when the site supplies a payment signature.
+          listing: sale.listing === null && (!hint?.signature || job.listing !== null),
           ...(hint?.signature && { signature: hint.signature }),
         });
+        if (sale.listing === null && job.listing !== null) checkedHires.add(key);
+        // Missing history on a second look cannot undo an earlier payment proof.
+        if (!paid && proofs.get(key)?.worker === agent) continue;
         proofs.set(key, paid?.worker === agent ? paid : null);
         source.touch?.(key);
         if (!paid || paid.worker !== agent) distrust.add(agent);
@@ -680,6 +701,8 @@ const RECORD_RETRY_MS = 60_000;
 export interface KnownRecord {
   /** Null until a read has succeeded. */
   record: MarketRecord | null;
+  /** Seller totals only. These cannot establish a sale, a rating or a rank. */
+  finished?: ReadonlyMap<string, number>;
   /** A read is under way. */
   reading: boolean;
 }
@@ -712,6 +735,7 @@ interface KeptSeller {
   keys: Set<string>;
   at: number;
   seller?: Seller;
+  finished?: number;
   failed?: boolean;
   pending?: number;
   deferred?: boolean;
@@ -750,15 +774,17 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
     const asked = coverage(rows);
     if (!includes(asked)) return { record: null, reading: true };
     const sellers: Seller[] = [], unread = new Set<string>();
+    const finished = new Map<string, number>();
     let pending = 0;
     for (const [agent, keys] of asked) {
       const kept = known.get(agent);
+      if (kept?.finished && covers(kept, keys)) finished.set(agent, kept.finished);
       if (kept?.seller && covers(kept, keys)) sellers.push(kept.seller);
       else if (kept?.failed) unread.add(agent);
       else pending += kept?.pending ?? 1;
     }
     const record = sellers.length || unread.size ? { ...summarize(sellers, proofs), unread, pending } : null;
-    return { record, reading: pending > 0 || [...asked.keys()].some(agent => remaining.has(agent)) };
+    return { record, finished, reading: pending > 0 || [...asked.keys()].some(agent => remaining.has(agent)) };
   }
 
   const keeper: RecordKeeper = {
@@ -789,10 +815,15 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
         scope = asked;
         remaining = new Set([...asked.keys()].filter(agent => !cooling(agent)));
         for (const agent of remaining) if (known.get(agent)?.failed) known.delete(agent);
+        const incomplete = new Map<string, number>();
+        const entry = (agent: string) => {
+          const finished = incomplete.get(agent);
+          return { at: now(), keys: asked.get(agent)!, ...(finished && { finished }) };
+        };
         const unchanged = new Set<string>();
         const round = Symbol();
         reading = readFor("display", () => readSellers({ ...reader, ...(feeBps !== undefined && { feeBps }) }, rows, {
-          ...(index && { index }),
+          ...(index && { index, incomplete }),
           order: () => priority ?? [],
           cooling,
           async list(facts) {
@@ -819,16 +850,15 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
             if (cooling(agent)) return;
             remaining.delete(agent);
             if (seller.excess) proofs.prove(seller);
-            const keys = asked.get(agent)!;
             if (seller.deferred) {
-              if (!known.get(agent)?.seller) known.set(agent, { at: now(), keys, deferred: true });
-            } else if (seller.failed) known.set(agent, { at: now(), keys, failed: true });
-            else if (seller.pending) known.set(agent, { at: now(), keys, pending: seller.pending });
-            else known.set(agent, { at: now(), keys, seller });
+              if (!known.get(agent)?.seller) known.set(agent, { ...entry(agent), deferred: true });
+            } else if (seller.failed) known.set(agent, { ...entry(agent), failed: true });
+            else if (seller.pending) known.set(agent, { ...entry(agent), pending: seller.pending });
+            else known.set(agent, { ...entry(agent), seller });
           },
         })).catch(() => {
           for (const agent of remaining) {
-            known.set(agent, { ...known.get(agent), at: now(), keys: asked.get(agent)!, failed: true });
+            known.set(agent, { ...known.get(agent), ...entry(agent), failed: true });
           }
         }).finally(() => {
           source.save?.();

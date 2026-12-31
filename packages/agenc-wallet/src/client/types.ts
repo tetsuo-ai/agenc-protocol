@@ -404,6 +404,8 @@ export interface ServiceView {
    * could not be read, and the fields above say nothing.
    */
   record: "ready" | "loading" | "unavailable";
+  /** When payments are unavailable, jobs the seller finished across all services and requests. */
+  sellerFinished?: number;
   /** The provider's agent address. */
   provider: string;
   /** The agent behind the service, or null while that is not known. */

@@ -442,6 +442,16 @@ describe("both ends of a finished job", () => {
     expect(reads).toEqual(["closed", end.signature, start.signature]);
   });
 
+  it("reads just the payment and the earlier hire for a suggested service", async () => {
+    const { rpc, reads, lists } = play([closed, accepted, ...middle, hired]);
+    const hint = { signature: accepted.signature, worker: WORKER };
+    expect(await readSettlementFacts(rpc, PAID_TASK, BUYER, hint)).toEqual({ ...paid, listing: null });
+    expect(lists).toEqual([]);
+    expect(await readSettlementFacts(rpc, PAID_TASK, BUYER, { ...hint, listing: true })).toEqual(paid);
+    expect(lists).toHaveLength(1);
+    expect(reads).toEqual(["accepted", "hired"]);
+  });
+
   it("passes strangers on either side and skips a failed oldest transaction", async () => {
     const foreign = byProgram(hire).map(line => line.replace(PROGRAM, at(7)));
     const wrong = { ...post, accounts: post.accounts.map(key => key === BUYER ? at(7) : key) };
@@ -667,6 +677,9 @@ describe("what a settlement paid (revision 9)", () => {
     });
     // What the first look read on this connection is not asked for again.
     expect(fetched).toEqual(["hired"]);
+    // The payment and the hire are separate transactions even when the site supplies the payment signature.
+    expect(await readSettlementFacts(rpc, PAID_TASK, BUYER, { signature: "settled", worker: WORKER, listing: true }))
+      .toMatchObject({ worker: WORKER, listing: LISTING });
   });
 });
 

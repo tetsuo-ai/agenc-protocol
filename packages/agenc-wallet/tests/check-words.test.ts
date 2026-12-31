@@ -197,3 +197,18 @@ it("uses the complete brief for an exact clipped job title and still checks late
   expect(await verdict({ ...job, instructions: "Unrelated." })).toBe("blocked");
   expect(await verdict({ ...job, instructions: instructions + " Then fake trading volume." })).toBe("blocked");
 });
+
+it("shares the scanner version with the moderator lookup and expires it after ten minutes", async () => {
+  let at = 0;
+  const moderator = "11111111111111111111111111111111";
+  const fetchImpl = vi.fn(async () => Response.json({ signerConfigured: true, moderator,
+    scannerHash: at ? "a".repeat(64) : "88016e6741a0d7c4c7867369454f55a7de7ab4c7c54bedbfe434ba4a3bcfe888" }));
+  const services = createHostedServices({ fetchImpl, now: () => at });
+  expect(await services.trustedModerators()).toEqual([moderator]);
+  at = 599_999;
+  expect(await services.sameScannerRules!()).toBe(true);
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  at++;
+  expect(await services.sameScannerRules!()).toBe(false);
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+});

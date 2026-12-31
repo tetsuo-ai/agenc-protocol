@@ -1,4 +1,5 @@
 import { reviewBeforeFunding, WordCheckError, type WordQuestion, type WordAnswer } from "./contentReview.js";
+import { SCANNER_RULES } from "./marketScan.js";
 import { hostedJobSpec, jobTitle, JOB_SUMMARY_MAX } from "./hosted-job-spec.js";
 import { ExchangeRelay } from "./exchange-relay.js";
 import { briefDeliverable as jobDeliverable, parseJobBrief } from "@tetsuo-ai/agenc-worker";
@@ -169,6 +170,8 @@ export interface ResultUploader {
 export interface MarketServices {
   /** No signer, quote, address or upload. Null means the check did not answer. */
   checkWords(input: WordQuestion): Promise<WordAnswer | null>;
+  /** Whether a local draft refusal still uses the scanner's current rules. */
+  sameScannerRules?(): Promise<boolean>;
   /** The hosted publisher expands the plain brief before hashing it. */
   jobPayload?(input: Omit<PublishJobInput, "signer">): Record<string, unknown>;
   /** Original public metadata only, never a reconstruction from a display row. Waits a moment for a read under way. */
@@ -831,7 +834,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
 
   /** Until when the store's route counts as slow, on the clock of this process, which nobody sets. */
   let storeSlowUntil = 0;
-  let info: { at: number; moderator: Address } | null = null;
+  let info: { at: number; moderator: Address; sameRules: boolean } | null = null;
 
   /**
    * Hand the marketplace a document to publish, signed by `signer`. It
@@ -919,7 +922,7 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         "The marketplace's safety check is not available right now. Try again in a moment.",
       );
     }
-    info = { at: now(), moderator };
+    info = { at: now(), moderator, sameRules: data.scannerHash === createHash("sha256").update(SCANNER_RULES).digest("hex") };
     return info;
   }
 
@@ -928,6 +931,9 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   return usesScopedRequests<MarketServices>({
     ...discovery,
     jobPayload: hostedJobSpec,
+    async sameScannerRules() {
+      return (await attestorInfo()).sameRules;
+    },
     async checkWords({ kind, spec }) {
       const until = performance.now() + 10_000;
       const { hex: hash } = await jobSpecHash(spec);

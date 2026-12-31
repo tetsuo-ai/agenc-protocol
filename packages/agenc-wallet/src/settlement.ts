@@ -441,7 +441,7 @@ const ENDED_MARGIN_SECS = 60;
  * address in a transaction, so what is looked for can lie deep. Rows from after the job's end are passed over unread, one
  * look reads `most` transactions at most, and `look` keeps the place for the next one. Null when this look did not find
  * it. The whole history is read when `look.before` is gone then.
- * Only a fresh list that fits in one look can switch to its oldest unread row.
+ * Only a complete range that fits in one look can switch to its oldest unread row.
  */
 export async function lookThrough<T>(
   rpc: SettlementHistoryRpc,
@@ -459,7 +459,8 @@ export async function lookThrough<T>(
     const list = () => rpc.getSignaturesForAddress(task, { limit: HISTORY_ROWS, commitment, ...(before && { before }) }).send();
     const { rows, keep } = before ? { rows: await list(), keep() {} } : await newestRows(rpc, task, commitment, list);
     if (ended === undefined && rows.length > most) ended = await look.endedBy?.() ?? null;
-    const whole = page === 0 && !before && !look.known && rows.length < HISTORY_ROWS && rows.length <= most;
+    // A verified payment can start a fresh read of just the rows before it.
+    const whole = page === 0 && before === look.known && rows.length < HISTORY_ROWS && rows.length <= most;
     for (let newest = 0, oldest = rows.length - 1; newest <= oldest;) {
       const fromOldest = whole && oldestFirst?.() === true;
       const { signature, err, blockTime } = rows[fromOldest ? oldest-- : newest++]!;
@@ -501,20 +502,24 @@ export async function readSettlementFacts(
 ): Promise<SettlementFacts | null> {
   // A signature is a shortcut, never evidence on its own. A contest may
   // have several payouts in the same history, even in one transaction.
+  let facts: SettlementFacts | null = null;
   const hinted = options.signature;
   if (hinted && !look?.before) {
     const tx = await readTransaction(rpc, hinted, "confirmed").catch(() => null);
     if (tx) {
       const paid = await settlementFactsIn(tx, task, hinted, creator, options.includeFrozen, options.worker);
-      if (paid) {
-        const listing = hiredListingFromLogs(logsOf(tx) ?? [], task, creator, paid.worker);
-        return listing ? { ...paid, listing } : paid;
-      }
       look ??= {};
       look.known = hinted;
+      if (paid) {
+        const listing = hiredListingFromLogs(logsOf(tx) ?? [], task, creator, paid.worker);
+        if (listing) return { ...paid, listing };
+        if (!options.listing) return paid;
+        // The payment proves the worker. Only the earlier hire names the service.
+        facts = paid;
+        look.before = hinted as Signature;
+      }
     }
   }
-  let facts: SettlementFacts | null = null;
   const whole = await lookThrough(rpc, task, options.limit ?? SETTLEMENT_HISTORY_LIMIT, async (transaction, signature, fromOldest) => {
     if (facts === null) {
       facts = await settlementFactsIn(transaction, task, signature, creator, options.includeFrozen, options.worker);

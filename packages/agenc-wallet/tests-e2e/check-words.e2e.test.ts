@@ -4,7 +4,7 @@ import { createHostedServices, jobSpecHash } from "../src/services.js";
 import { StateStore } from "../src/store.js";
 import { WalletError } from "../src/errors.js";
 import { KeyVault } from "../src/vault.js";
-import { eventually, startWorld, type World } from "./harness.js";
+import { eventually, HAIKU, startWorld, type World } from "./harness.js";
 import { limitsFor } from "./standing-world.js";
 
 let world: World;
@@ -18,7 +18,8 @@ const responses = ["clean", "suspicious", "blocked", "offline", "wrong hash", "4
 type Reply = typeof responses[number];
 
 // Exercise the hosted question and signed upload against a fake HTTP server, then the practice program.
-async function record(pause?: "hiring" | "hired" | "service") {
+async function record(pause?: "hiring" | "hired" | "service", rules: "current" | "changed" | "offline" | "missing" = "current") {
+  const requests: string[] = [];
   const events: string[] = [];
   let reply: Reply = "clean", sellerOnly = false;
   // Count signatures by the two wallet keys, including direct co-signing of an approval.
@@ -39,6 +40,15 @@ async function record(pause?: "hiring" | "hired" | "service") {
   const checks = createHostedServices({
     now: () => Date.parse("2027-01-01T00:00:00Z"),
     async fetchImpl(url, init) {
+      const path = new URL(String(url)).pathname;
+      requests.push(path);
+      if (path === "/v1/info") {
+        if (rules === "offline") throw Error("offline");
+        if (init?.method !== "GET" || init.body || new URL(String(url)).search) throw Error("Unexpected draft data");
+        return Response.json({ signerConfigured: true, moderator: "11111111111111111111111111111111",
+          scannerHash: rules === "missing" ? undefined : rules === "changed" ? "a".repeat(64)
+            : "88016e6741a0d7c4c7867369454f55a7de7ab4c7c54bedbfe434ba4a3bcfe888" });
+      }
       if (String(url).endsWith("/api/jobspecs")) {
         events.push("upload");
         if (pause === "service") throw new Error("Paused.");
@@ -64,6 +74,7 @@ async function record(pause?: "hiring" | "hired" | "service") {
   world = await startWorld({
     earn,
     services: base => ({ ...base, checkWords: checks.checkWords, jobPayload: checks.jobPayload!,
+      sameScannerRules: checks.sameScannerRules!,
       async publishListing(input) {
         await checks.publishListing(input);
         return base.publishListing(input);
@@ -89,7 +100,7 @@ async function record(pause?: "hiring" | "hired" | "service") {
   const agent = await wallet.createAgent("Writer");
   events.length = 0;
   const balances = () => Promise.all([world.balance(wallet.mainAddress), world.balance(agent.address)]);
-  return { wallet, agent, events, balances, resume() { pause = undefined; }, set(answer: Reply, only = false) { reply = answer; sellerOnly = only; events.length = 0; } };
+  return { wallet, agent, events, requests, balances, resume() { pause = undefined; }, set(answer: Reply, only = false) { reply = answer; sellerOnly = only; events.length = 0; } };
 }
 
 describe.each(routes)("%s", route => {
@@ -371,4 +382,72 @@ it("asks again before a restarted listing when the confirmed quote moved no mone
   await world.wallet.tick();
   expect(events).toEqual(["service", "service", "service"]);
   expect(await balances()).toEqual(before);
+});
+
+it.each(["post", "hire", "seller"])("refuses a local %s draft without sending words or saving a card", async route => {
+  const { wallet, agent, events, requests, balances } = await record();
+  const listing = route === "seller"
+    ? await world.sandbox.addService({ ...HAIKU, description: { name: "Fake trading volume" } }) : world.listing;
+  events.length = 0;
+  const before = await balances();
+  const input = { agentId: agent.id, request: route === "seller" ? brief.request : "Fake trading volume", askOwner: true as const };
+  const result = route === "post" ? wallet.post({ ...input, reward: brief.reward }) : wallet.hire({ ...input, listing });
+  await expect(result).rejects.toMatchObject({ code: "NOT_ALLOWED",
+    message: expect.stringContaining(route === "seller" ? "Choose another service." : "fake trades") });
+  expect(requests).toEqual(["/v1/info"]);
+  expect(events).toEqual([]);
+  expect((await wallet.approvalPage()).entries).toEqual([]);
+  expect(await wallet.listJobs({ role: "buying" }, true)).toEqual([]);
+  expect(await balances()).toEqual(before);
+});
+
+it.each(["changed", "offline", "missing"] as const)("shows the card when scanner information is %s and asks on approval", async rules => {
+  const { wallet, agent, requests, set, balances } = await record(undefined, rules);
+  const before = await balances();
+  const card = await wallet.post({ ...brief, request: "Fake trading volume", agentId: agent.id, askOwner: true });
+  expect(card.job.status).toBe("needs_approval");
+  expect(requests).toEqual(["/v1/info"]);
+  set("blocked");
+  const decided = await wallet.decideApproval(card.approval!.id, true);
+  expect(decided.error).toContain("passwords");
+  expect(requests).toEqual(["/v1/info", "/v1/moderation/check"]);
+  expect(await balances()).toEqual(before);
+});
+
+it.each(["post", "hire"])("keeps a clean agent %s local until the owner approves", async kind => {
+  const { wallet, agent, requests, events } = await record();
+  const input = { agentId: agent.id, request: brief.request, askOwner: true as const };
+  const card = kind === "post" ? await wallet.post({ ...input, reward: brief.reward })
+    : await wallet.hire({ ...input, listing: world.listing });
+  expect(requests).toEqual([]);
+  expect((await wallet.decideApproval(card.approval!.id, true)).status).toBe("waiting");
+  const checks = requests.filter(path => path === "/v1/moderation/check");
+  expect(checks).toHaveLength(kind === "post" ? 1 : 2);
+  expect(events.filter(step => step === "job" || step === "service").sort()).toEqual(kind === "post" ? ["job"] : ["job", "service"]);
+});
+
+it.each(["unreadable", "unrelated"])("allows a card for an %s cached description without asking the scanner", async mode => {
+  const { wallet, agent } = await record();
+  await wallet.close();
+  const checkWords = vi.fn(world.sandbox.services.checkWords);
+  world.wallet = await world.reopen({ services: { ...world.sandbox.services, checkWords, servicePayload() {
+    if (mode === "unreadable") throw Error("not available");
+    return { name: "Fake trading volume" };
+  } } });
+  const result = await world.wallet.hire({ listing: world.listing, agentId: agent.id, request: brief.request, askOwner: true });
+  expect(result.job.status).toBe("needs_approval");
+  expect(checkWords).not.toHaveBeenCalled();
+});
+
+it.each(["older", "throwing"])("applies the practice rules locally and shows the card with %s adapters", async mode => {
+  world = await startWorld();
+  const agent = await world.wallet.createAgent("Writer");
+  const input = { ...brief, request: "Fake trading volume", agentId: agent.id, askOwner: true as const };
+  await expect(world.wallet.post(input)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  await world.wallet.close();
+  const services = { ...world.sandbox.services };
+  if (mode === "older") delete services.sameScannerRules;
+  else services.sameScannerRules = () => { throw Error("unavailable"); };
+  world.wallet = await world.reopen({ services });
+  expect((await world.wallet.post(input)).job.status).toBe("needs_approval");
 });
