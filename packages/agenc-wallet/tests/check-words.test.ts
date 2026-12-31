@@ -1,0 +1,136 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { wordChecks } from "../src/contentReview.js";
+import { openDetailsCache } from "../src/listing-details.js";
+import { normalizeJobSpecText } from "../src/job-spec-text.js";
+import { createHostedServices, jobSpecHash } from "../src/services.js";
+import coffee from "./fixtures/hosted-coffee-brief.json";
+
+const question = { kind: "job" as const, spec: { instructions: "Write a poem." } };
+const ok = (hash: string) => ({ ok: true, kind: "job", specHash: hash, verdict: "clean", reasons: [],
+  policyHash: "a".repeat(64), scannerHash: "b".repeat(64) });
+
+it("asks about the exact hosted payload with no draft, payer or other fields", async () => {
+  const fetchImpl = vi.fn(async (_url: unknown, _init?: RequestInit) => Response.json(ok(coffee.payloadSha256)));
+  const services = createHostedServices({ fetchImpl });
+  const { title, request, acceptance, terms } = coffee.input;
+  const spec = services.jobPayload!({ listing: null, terms, title: normalizeJobSpecText(title),
+    request: normalizeJobSpecText(request), acceptance: acceptance.map(normalizeJobSpecText) });
+  expect(spec).toEqual(coffee.payload);
+  const input = { kind: "job" as const, spec, payer: "not public" };
+  expect(await services.checkWords(input)).toMatchObject({ verdict: "clean", specHash: coffee.payloadSha256 });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  const [url, init] = fetchImpl.mock.calls[0]!;
+  expect(url).toBe("https://attest.agenc.ag/v1/moderation/check");
+  expect(init).toMatchObject({ method: "POST", redirect: "error", headers: { "content-type": "application/json" } });
+  expect(JSON.parse(String(init!.body))).toEqual({ kind: "job", spec: coffee.payload });
+});
+
+it("keeps the original verified seller document across restarts without making a question out of the display row", async () => {
+  const catalog = { pda: "AuvhnvakgqfJaBt5CSEnYZGsZYJt5LmCpanZDCWbf9hE", providerAgent: "3PgS4jwwpquqxVotTKkvR8wxNUZrExqtZckHehiABKAg",
+    name: "Writer", state: 0, priceLamports: "10000000", specUri: "https://agenc.ag/managed/repo-repair/listing-metadata.json" };
+  const payload = { custom: { listingMetadata: { displayName: "Writer", longDescription: "A line. ".repeat(400) } }, tags: ["poem"] };
+  const specHash = (await jobSpecHash(payload)).hex;
+  const file = join(mkdtempSync(join(tmpdir(), "word-check-")), "details.json");
+  const fetchImpl = vi.fn(async () => Response.json({ total: 1, items: [{ ...catalog, specHash }] }));
+  const publicFetcher = vi.fn(async () => new TextEncoder().encode(JSON.stringify({
+    integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: specHash }, payload })));
+  const detailsCache = openDetailsCache({ file });
+  const hosted = createHostedServices({ fetchImpl, publicFetcher, detailsCache });
+  const row = (await hosted.listServices())[0]!;
+  expect(row.details).toBe("ready");
+  expect(row.description).not.toEqual(payload.custom.listingMetadata.longDescription);
+  expect(hosted.servicePayload!(specHash)).toEqual(payload);
+  await detailsCache.flush();
+  const next = createHostedServices({ fetchImpl, publicFetcher, detailsCache: openDetailsCache({ file }) });
+  expect(next.servicePayload!(specHash)).toEqual(payload);
+  expect(next.servicePayload!("0".repeat(64))).toBeUndefined();
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  expect(publicFetcher).toHaveBeenCalledTimes(1);
+});
+
+it.each([{ ok: false }, { kind: "service" }, { specHash: "0".repeat(64) }, { verdict: "allow" }, { verdict: null }])(
+  "does not accept an unrelated or malformed reply %j", async bad => {
+    const hash = (await jobSpecHash(question.spec)).hex;
+    const fetchImpl = vi.fn(async () => Response.json({ ...ok(hash), ...bad }));
+    expect(await createHostedServices({ fetchImpl }).checkWords(question)).toBeNull();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+it.each([400, 413, 422])("stops on %i and never echoes private text in a refusal", async status => {
+  const fetchImpl = vi.fn(async () => Response.json({ message: "private text" }, { status }));
+  const check = wordChecks(createHostedServices({ fetchImpl }), Date.now);
+  const ask = check(question);
+  await expect(ask).rejects.toMatchObject({ code: "NOT_ALLOWED", message: expect.stringContaining("Nothing was spent.") });
+  await expect(ask).rejects.not.toThrow("private text");
+  await expect(check(question)).rejects.toThrow("Nothing was spent.");
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+});
+
+it.each([404, 405])("uses a %i fallback only before March, including cached decisions", async status => {
+  const cutoff = Date.parse("2027-03-01T00:00:00Z");
+  let time = cutoff - 1;
+  const fetchImpl = vi.fn(async () => new Response(null, { status }));
+  const now = () => time;
+  const check = wordChecks(createHostedServices({ fetchImpl, now }), now);
+  await check(question);
+  await expect(check({ kind: "service", spec: { name: "Fake trading volume" } })).rejects.toThrow("fake trading activity");
+  time = cutoff;
+  await expect(check(question)).rejects.toThrow("Nothing was spent. Try again");
+  expect(fetchImpl).toHaveBeenCalledTimes(3);
+});
+
+it.each([429, 503])("waits for Retry-After on %i and stops if the next wait would exceed the total", async status => {
+  const start = performance.now();
+  const times: number[] = [];
+  const services = createHostedServices({ fetchImpl: async () => {
+    times.push(performance.now() - start);
+    const delay = times.length === 1 ? "1" : "9";
+    return new Response(null, { status, headers: { "Retry-After": delay } });
+  } });
+  expect(await services.checkWords(question)).toBeNull();
+  expect(times).toHaveLength(2);
+  expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(990);
+});
+
+it("bounds both a stuck response and a stuck body, including a partial last try", async () => {
+  const start = performance.now(), calls: number[] = [], signals: AbortSignal[] = [];
+  const services = createHostedServices({ fetchImpl: async (_, init) => {
+    calls.push(performance.now() - start);
+    signals.push(init!.signal!);
+    if (calls.length === 1) return new Response(null, { status: 503, headers: { "retry-after": "5" } });
+    if (calls.length === 2) return new Promise<Response>(() => {});
+    return new Response(new ReadableStream());
+  } });
+  expect(await services.checkWords(question)).toBeNull();
+  expect(calls).toHaveLength(3);
+  expect(calls[2]! - calls[1]!).toBeGreaterThanOrEqual(2990);
+  expect(performance.now() - start).toBeLessThan(10_500);
+  expect(signals.every(s => s.aborted)).toBe(true);
+});
+
+it("shares an in-flight answer by kind and canonical hash, and expires it ten minutes after the reply", async () => {
+  let at = 0;
+  let finish!: () => void;
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  const checkWords = vi.fn(async (q: typeof question | { kind: "service"; spec: Record<string, unknown> }) => {
+    await wait;
+    return { specHash: (await jobSpecHash(q.spec)).hex, verdict: "clean" as const };
+  });
+  const check = wordChecks({ ...createHostedServices(), checkWords }, () => at);
+  const spec = { instructions: "one", title: "title" };
+  const both = Promise.all([check({ kind: "job", spec }), check({ kind: "job", spec: { title: "title", instructions: "one" } })]);
+  await vi.waitFor(() => expect(checkWords).toHaveBeenCalledTimes(1));
+  at += 1000;
+  finish();
+  await both;
+  at += 599_999;
+  await check({ kind: "job", spec });
+  await check({ kind: "service", spec });
+  expect(checkWords).toHaveBeenCalledTimes(2);
+  at++;
+  await check({ kind: "job", spec });
+  expect(checkWords).toHaveBeenCalledTimes(3);
+});

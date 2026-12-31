@@ -11,6 +11,7 @@ import { balanceChanges, transactionAccounts, workSimulationMessage } from "./wo
 //
 // Nothing here touches a network or real funds. It needs the optional
 // `litesvm` native module (loaded only when a sandbox is started).
+import { reviewBeforeFunding } from "./contentReview.js";
 import { listingDetails } from "./listing-details.js";
 import { SERVICE_STATES } from "./client/discovery.js";
 import type { ReviewedDelivery } from "./client/reviews.js";
@@ -882,6 +883,11 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
   }
 
   const services: MarketServices = {
+    checkWords: reviewBeforeFunding,
+    servicePayload(hash) {
+      const bytes = jobSpecs.get(hash);
+      return bytes && JSON.parse(new TextDecoder().decode(bytes)).payload;
+    },
     async listServices(filters) {
       const rows: CatalogRow[] = [];
       for (const entry of listed) {

@@ -22,12 +22,11 @@ const second = getAddressDecoder().decode(new Uint8Array(32).fill(75));
 let world: World;
 /** The copy of the marketplace's rules inside this version of the wallet, as if it held every text. */
 const rules = vi.hoisted(() => ({ hold: false }));
-vi.mock("../src/contentReview.js", async original => {
-  const review = await original<typeof import("../src/contentReview.js")>();
-  const { WalletError: Refusal } = await import("../src/errors.js");
-  return { ...review, reviewBeforeFunding(spec: Record<string, unknown>, listing = false) {
-    if (rules.hold) throw new Refusal("NOT_ALLOWED", "This service does not meet the marketplace rules. Nothing was spent.");
-    review.reviewBeforeFunding(spec, listing);
+vi.mock("../src/marketScan.js", async original => {
+  const review = await original<typeof import("../src/marketScan.js")>();
+  return { ...review, scanPayload(...args: Parameters<typeof review.scanPayload>) {
+    const verdict = review.scanPayload(...args);
+    return rules.hold ? { ...verdict, verdict: "blocked" } : verdict;
   } };
 });
 afterEach(async () => { rules.hold = false; await world?.wallet.close(); });
@@ -415,7 +414,8 @@ it("keeps a live service on offer and renews it while the rules inside this vers
   expect(await s.view()).toMatchObject({ status: "live", renewal: null });
   expect((await s.view()).approvalEndsAt).toBeGreaterThan(s.seconds() + 29 * DAY);
   // New words are held back before anything is uploaded or paid.
-  await expect(world.wallet.quoteEarn(s.agent.id, { ...service, summary: "Two friendly lines about anything you name.",
-    enableEarns: true, setupId: "again" })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  const input = { ...service, summary: "Two friendly lines about anything you name.", enableEarns: true as const, setupId: "again" };
+  const quote = await world.wallet.quoteEarn(s.agent.id, input);
+  await expect(world.wallet.setOffer(s.agent.id, input, undefined, quote.quoteId)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
   expect(await s.view()).toMatchObject({ status: "live", renewal: null });
 });

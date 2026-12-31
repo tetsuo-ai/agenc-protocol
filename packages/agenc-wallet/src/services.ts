@@ -1,3 +1,5 @@
+import { reviewBeforeFunding, WordCheckError, type WordQuestion, type WordAnswer } from "./contentReview.js";
+import { hostedJobSpec, jobTitle, JOB_SUMMARY_MAX } from "./hosted-job-spec.js";
 import { ExchangeRelay } from "./exchange-relay.js";
 import { briefDeliverable as jobDeliverable, parseJobBrief } from "@tetsuo-ai/agenc-worker";
 import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./client/types.js";
@@ -165,6 +167,12 @@ export interface ResultUploader {
 }
 
 export interface MarketServices {
+  /** No signer, quote, address or upload. Null means the check did not answer. */
+  checkWords(input: WordQuestion): Promise<WordAnswer | null>;
+  /** The hosted publisher expands the plain brief before hashing it. */
+  jobPayload?(input: Omit<PublishJobInput, "signer">): Record<string, unknown>;
+  /** Original public metadata only, never a reconstruction from a display row. */
+  servicePayload?(hash: string): Record<string, unknown> | undefined;
   readonly exchangeRelay?: ExchangeRelay;
   /**
    * Hireable offers. For discovery, keep all listing IDs until the caller has filtered
@@ -569,6 +577,8 @@ export interface HostedServicesOptions {
 export const DEFAULT_SITE_URL = "https://agenc.ag";
 export const DEFAULT_ATTEST_URL = "https://attest.agenc.ag";
 
+// Allow older scanners during rollout only, so an outdated wallet cannot keep deciding indefinitely.
+const OLD_SCANNER_UNTIL = Date.parse("2027-03-01T00:00:00Z");
 const INFO_TTL_MS = 10 * 60_000;
 const MAX_RESULT_BYTES = 256 * 1024;
 export const MAX_PROVIDER_BYTES = 16 * 1024 * 1024;
@@ -917,6 +927,49 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     requestJson(fetchImpl, siteUrl + path, { method: "GET" }, { timeoutMs, maxBytes: 2 * 1024 * 1024 }), publicFetcher);
   return usesScopedRequests<MarketServices>({
     ...discovery,
+    jobPayload: hostedJobSpec,
+    async checkWords({ kind, spec }) {
+      const until = performance.now() + 10_000;
+      const { hex: hash } = await jobSpecHash(spec);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const left = Math.floor(until - performance.now());
+        if (left <= 0) break;
+        const reply = await requestJson(fetchImpl, `${attestUrl}/v1/moderation/check`,
+          { method: "POST", body: { kind, spec } }, { timeoutMs: Math.min(3_000, left), maxBytes: 64 * 1024 })
+          .catch(() => null);
+        if (performance.now() >= until) break;
+        if (!reply) continue;
+        const { status, body, headers } = reply;
+        if (status === 404 || status === 405) {
+          if (now() >= OLD_SCANNER_UNTIL) return null;
+          return { ...await reviewBeforeFunding({ kind, spec }), validUntil: OLD_SCANNER_UNTIL };
+        }
+        if (status === 400 || status === 413 || status === 422) {
+          // Never echo a server message that may contain the request itself.
+          const subject = kind === "job" ? "request" : "service description";
+          const issue = status === 413 ? "is too long. Shorten it" : "couldn't be checked as written. Change the wording";
+          throw new WordCheckError("NOT_ALLOWED", `This ${subject} ${issue} and try again. Nothing was spent.`);
+        }
+        if (status === 429 || status === 503) {
+          const wait = retryDelay(headers, now()) ?? 0;
+          if (attempt === 2 || wait >= until - performance.now()) break;
+          if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+          continue;
+        }
+        if (status !== 200) {
+          if (status >= 500) continue;
+          break;
+        }
+        const data = record(body);
+        if (data?.ok !== true || data.kind !== kind || data.specHash !== hash ||
+            (data.verdict !== "clean" && data.verdict !== "blocked" && data.verdict !== "suspicious")) continue;
+        const reason = Array.isArray(data.reasons) ? record(data.reasons[0]) : null;
+        return { specHash: hash, verdict: data.verdict,
+          reasons: typeof reason?.category === "string" ? [{ category: reason.category,
+            ...(typeof reason.ruleId === "string" && { ruleId: reason.ruleId }) }] : [] };
+      }
+      return null;
+    },
     exchangeRelay: new ExchangeRelay(new URL(siteUrl).origin, fetchImpl),
     ...(artifactBaseUrl !== null && artifactUploadUrl !== null ? {
       async postChangeRequest(this: MarketServices, envelope: taskThread.TaskThreadEnvelope, signer: KeyPairSigner, options?: PublishOptions) {
@@ -1241,9 +1294,6 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
   });
 }
 
-/** The marketplace keeps this much of a request as its summary; the rest goes in the details. */
-const JOB_SUMMARY_MAX = 240;
-
 export { normalizeJobSpecText } from "./job-spec-text.js";
 
 const BRIEF_DIFFERS = "The published brief differs from the quote. Request a new quote.";
@@ -1282,11 +1332,6 @@ function asksForMore(
  */
 export function inPublishedForm(input: Pick<PublishJobInput, "terms" | "title" | "request" | "acceptance" | "listing">): boolean {
   return [jobTitle(input), input.request, ...input.acceptance, jobDeliverable(input.terms)].every(isJobSpecText);
-}
-
-/** A hire is titled after the service; a posted request carries its own title. */
-function jobTitle(input: { title: string; listing: Address | null }): string {
-  return input.listing === null ? input.title : `Hire: ${input.title}`;
 }
 
 /**

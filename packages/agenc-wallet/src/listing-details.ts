@@ -466,7 +466,9 @@ export function summarize(name: string, description: string | null): string | nu
 /** Remembers checked descriptions by the hash they were checked against. */
 export interface DetailsCache {
   get(specHashHex: string): ListingDetails | undefined;
-  set(specHashHex: string, details: ListingDetails): void;
+  /** The display fields lose words. Check this original against the listing hash again before use. */
+  payload?(specHashHex: string): Record<string, unknown> | undefined;
+  set(specHashHex: string, details: ListingDetails, payload?: Record<string, unknown>): void;
   /** Write anything not yet saved. Resolves once it is on disk, or at once for a cache in memory. */
   flush(): Promise<void>;
 }
@@ -492,7 +494,7 @@ export function openDetailsCache(
   const file = options.file ?? null;
   const now = options.now ?? Date.now;
   const log = options.log ?? (() => undefined);
-  const entries = new Map<string, { details: ListingDetails; seenAt: number }>();
+  const entries = new Map<string, { details: ListingDetails; seenAt: number; payload?: Record<string, unknown> }>();
   let dirty = false;
   let timer: NodeJS.Timeout | null = null;
 
@@ -507,7 +509,8 @@ export function openDetailsCache(
           const details = tidyDetails(row?.details);
           if (details === null) continue;
           const seenAt = typeof row?.seenAt === "number" && Number.isFinite(row.seenAt) ? row.seenAt : 0;
-          entries.set(hash, { details, seenAt });
+          const payload = record(row?.payload);
+          entries.set(hash, { details, seenAt, ...(payload && { payload }) });
           if (entries.size >= CACHE_MAX_ENTRIES) break;
         }
       }
@@ -530,7 +533,15 @@ export function openDetailsCache(
       entries.clear();
       for (const [hash, entry] of kept) entries.set(hash, entry);
     }
-    const text = JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(kept) });
+    // The full documents can be much larger than the display fields. Stay within the reader's limit.
+    let bytes = 64;
+    const stored = kept.filter(([hash, entry]) => {
+      const length = hash.length + 4 + Buffer.byteLength(JSON.stringify(entry));
+      if (bytes + length > CACHE_MAX_BYTES) return false;
+      bytes += length;
+      return true;
+    });
+    const text = JSON.stringify({ version: CACHE_VERSION, entries: Object.fromEntries(stored) });
     const directory = path.dirname(file);
     const temporary = path.join(
       directory,
@@ -585,9 +596,10 @@ export function openDetailsCache(
       }
       return entry.details;
     },
-    set(specHashHex, details) {
+    payload: hash => entries.get(hash)?.payload,
+    set(specHashHex, details, payload) {
       if (!HEX64.test(specHashHex)) return;
-      entries.set(specHashHex, { details, seenAt: now() });
+      entries.set(specHashHex, { details, seenAt: now(), ...(payload && { payload }) });
       schedule();
     },
     async flush() {

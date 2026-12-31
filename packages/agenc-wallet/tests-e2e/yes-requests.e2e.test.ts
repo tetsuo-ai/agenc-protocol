@@ -60,10 +60,12 @@ function blocks(ms: number) {
 }
 
 /** A person's wallet beside a marketplace with a service in USDC and one in SOL. It writes down what it is asked for. */
-async function market(receipt?: { signature: string; final: boolean }, timing?: Pick<ReturnType<typeof networkClock>, "request" | "reply">, pace?: RpcLimit, chainClock?: ReturnType<typeof blocks>) {
+async function market(receipt?: { signature: string; final: boolean }, timing?: Pick<ReturnType<typeof networkClock>, "request" | "reply">, pace?: RpcLimit, chainClock?: ReturnType<typeof blocks>, checkWords?: MarketServices["checkWords"]) {
   const fixture = await startupHire(), { svm, sandbox, table, worker, providerAgent, setBalance } = fixture, { moderator } = sandbox.market;
   seedSolPrice(svm);
-  const listingId = new Uint8Array(32).fill(6), specHash = new Uint8Array(32).fill(7);
+  const description = { name: "Salt poem", summary: "A short report." };
+  const listingId = new Uint8Array(32).fill(6), specHash = checkWords
+    ? (await values.canonicalJobSpecHash(description)).bytes : new Uint8Array(32).fill(7);
   await sandbox.market.clientFor(worker).createServiceListing({ authority: worker, providerAgent, listingId, name: "Salt poem", category: "writing", tags: [],
     specHash, specUri: "agenc://job-spec/sha256/".padEnd(64, "b"), price: 30_000_000n, priceMint: null, requiredCapabilities: 1n, defaultDeadlineSecs: 3600n, maxOpenJobs: 2, operator: SYSTEM_PROGRAM_ADDRESS, operatorFeeBps: 0 });
   const [poem] = await facade.findListingPda({ providerAgent, listingId });
@@ -153,6 +155,7 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
   const open = () => AgencWallet.open({ dataDir, unlockSecret: Buffer.from(secret), chain, prices: pythPrice(chain),
     waitForCreation: async ms => { clock.waits.push(ms); await clock.pause(ms); },
     now: () => clock.now() + clock.ahead, services: { ...sandbox.services,
+    ...(checkWords && { checkWords, servicePayload: (hash: string) => hash === values.bytesToHex(specHash) ? description : undefined }),
     trustedModerators: async () => [moderator.address],
     async postChangeRequest(...args) {
       await timing?.request("postNote");
@@ -225,6 +228,30 @@ const lastLook = (step: Asked[]) => {
   expect(methods.lastIndexOf("getLatestBlockhash")).toBeGreaterThan(from);
   return step.slice(from + 1).filter(({ method }) => /^get(AccountInfo|MultipleAccounts)$/.test(method)).flatMap(({ keys }) => keys);
 };
+
+it.each(["post", "hire"])("overlaps the 300 ms word check with the first reads of a %s", async kind => {
+  const events: string[] = [];
+  const { wallet, hire, yes, on } = await market(undefined, undefined, undefined, undefined, async input => {
+    events.push(input.kind);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    events.push("answer");
+    return { specHash: (await values.canonicalJobSpecHash(input.spec)).hex, verdict: "clean" };
+  });
+  const quote = kind === "post" ? (await wallet.quotePost({ request: "Write one line about salt.", reward: { usdCents: 50 } })).approval! : await hire("SOL");
+  expect(events).toEqual([]);
+  on(() => { events.push("rpc"); });
+  const start = performance.now();
+  const { value, steps, counts } = await yes(() => wallet.decideApproval(quote.id, true));
+  const requests = steps.flat().filter(c => ["attest", "publish"].includes(c.method)).map(c => c.method);
+  const words = events.filter(e => e === "job" || e === "service");
+  console.log(kind, "ms", Math.round(performance.now() - start), "Solana", counts.reduce((a,b) => a+b),
+    "marketplace", [...words, ...requests].join(" "));
+  expect(value.status, value.error ?? "").toBe("waiting");
+  expect(words.sort()).toEqual(kind === "post" ? ["job"] : ["job", "service"]);
+  expect(events.indexOf("rpc")).toBeLessThan(events.indexOf("answer"));
+  expect(events.lastIndexOf("service")).toBeLessThan(events.indexOf("answer"));
+  expect(requests).toEqual(["publish", "attest"]);
+});
 
 it("a hire in USDC asks little of the network, and looks at everything again before each signature", async () => {
   const { wallet, main, listing, listingSpecHash, sandbox, yes, hire } = await market(), approval = await hire("USDC");

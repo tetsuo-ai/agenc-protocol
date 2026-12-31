@@ -129,7 +129,7 @@ function explorerTerms(listing: Record<string, unknown>, terms: Record<string, u
 }
 
 export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, publicFetcher: UriFetcher):
-    Pick<MarketServices, "listServices" | "finishedJobs" | "settlements"> {
+    Pick<MarketServices, "servicePayload" | "listServices" | "finishedJobs" | "settlements"> {
   const now = options.now ?? Date.now;
   const detailsCache = options.detailsCache ?? openDetailsCache({ now });
   const detailsWaitMs = Math.max(0, options.detailsWaitMs ?? DEFAULT_DETAILS_WAIT_MS);
@@ -163,7 +163,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
       if (payload === null) {
         detailsFailedAt.set(key, { at: now(), unreachable: false });
       } else {
-        detailsCache.set(specHashHex, listingDetails(payload));
+        detailsCache.set(specHashHex, listingDetails(payload), payload);
         detailsFailedAt.delete(key);
       }
     } catch (error) {
@@ -180,9 +180,11 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   /** A listed service with whatever is known of its description, starting to read it when nothing is. */
   function describe(entry: ListedService, selected: boolean): CatalogRow {
     const { specHashHex, specUri } = entry;
-    const known = specHashHex === null ? undefined : detailsCache.get(specHashHex);
-    if (known !== undefined) return describedRow(entry, known, "ready");
     if (specHashHex === null) return describedRow(entry, NO_DETAILS, "unavailable");
+    const known = detailsCache.get(specHashHex);
+    // Older disk entries contain only the display fields. Refresh the selected listing once.
+    if (known !== undefined && (!selected || !detailsCache.payload || detailsCache.payload(specHashHex)))
+      return describedRow(entry, known, "ready");
     const key = `${specHashHex} ${specUri}`;
     const failed = detailsFailedAt.get(key);
     const retryMs = selected && failed?.unreachable ? SELECTED_RETRY_MS : DETAILS_RETRY_MS;
@@ -354,6 +356,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
       return turn;
     },
 
+    servicePayload: hash => detailsCache.payload?.(hash),
     async listServices(filters) {
       const state = filters?.state ?? "active";
       let index = indexes.get(state);
