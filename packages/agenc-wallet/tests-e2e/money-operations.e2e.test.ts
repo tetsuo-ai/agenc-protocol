@@ -57,7 +57,7 @@ it("sends SOL to a wallet, also one that is new or belongs to several people, an
   }
 });
 
-it("rechecks all, keeps separate intentional partial transfers, and quotes the exact final credit", async () => {
+it("sends all that was shown, keeps separate intentional partial transfers, and quotes the exact final credit", async () => {
   w = await startWorld();
   const { wallet, sandbox } = w;
   const a = await wallet.createAgent("Writer");
@@ -67,14 +67,16 @@ it("rechecks all, keeps separate intentional partial transfers, and quotes the e
     expect(pair[0].signature).toBe(pair[1].signature);
   }
   const request = { kind: "reclaim", asset: "SOL", agentId: a.id, amount: "all" } as const;
-  const stale = await wallet.quoteTransfer(request);
-  sandbox.fund(a.address as Address, 1000000n);
-  await expect(wallet.confirmTransfer(stale.id)).rejects.toThrow(/figures/);
   const before = await w.balance(wallet.mainAddress);
   const q = await wallet.quoteTransfer(request);
+  // Money that arrives after the quote never refuses it. It stays with the agent, the transfer sends what was shown.
+  sandbox.fund(a.address as Address, 1000000n);
   await wallet.confirmTransfer(q.id);
   expect(await w.balance(wallet.mainAddress) - before).toBe(BigInt(q.credit.lamports));
-  expect(await w.balance(a.address)).toBe(BigInt(q.retained.lamports));
+  expect(await w.balance(a.address)).toBe(BigInt(q.retained.lamports) + 1000000n);
+  const rest = await wallet.quoteTransfer(request);
+  await wallet.confirmTransfer(rest.id);
+  expect(await w.balance(a.address)).toBe(BigInt(rest.retained.lamports));
 });
 
 it("distinguishes an oversized SOL return from a shortfall for fees and the reserve", async () => {
