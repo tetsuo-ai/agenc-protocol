@@ -594,7 +594,7 @@ async function main(): Promise<number> {
   }
   if (command === "provision") return provision(values);
   if (command === "init") return init(values);
-  if (command === "public-discovery") return (await import("./public-discovery.js")).servePublicCatalog();
+  if (command === "public-discovery") return (await import("./public-discovery.js")).servePublicCatalog(values.file);
   if (command === "serve") return serve(values);
   if (command === "status") return status(values);
   if (command === "restore") return restore(values);

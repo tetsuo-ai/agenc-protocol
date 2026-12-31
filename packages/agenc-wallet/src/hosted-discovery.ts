@@ -132,7 +132,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   const detailsCache = options.detailsCache ?? openDetailsCache({ now });
   const detailsWaitMs = Math.max(0, options.detailsWaitMs ?? DEFAULT_DETAILS_WAIT_MS);
   const finishedGapMs = Math.max(0, options.finishedGapMs ?? DEFAULT_FINISHED_GAP_MS);
-  const finished = new Map<string, ReturnType<typeof finishedIndex>>();
+  const finished = new Map<string, { completed: number | undefined; index: ReturnType<typeof finishedIndex> }>();
   /** The last read of finished jobs, which the next one waits for. */
   let finishedTurn: Promise<unknown> = Promise.resolve();
   /** When the marketplace was last asked for a list of finished jobs (the real clock). */
@@ -314,12 +314,11 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   }
 
   return {
-    async finishedJobs(provider) {
-      let index = finished.get(provider);
-      if (!index) {
-        index = finishedIndex(provider);
-        finished.set(provider, index);
-      }
+    async finishedJobs(provider, completed) {
+      // A new completion on the chain supersedes even a recent hosted list.
+      const prior = finished.get(provider);
+      const index = prior && (completed === undefined || prior.completed === completed) ? prior.index : finishedIndex(provider);
+      if (prior?.index !== index) finished.set(provider, { completed, index });
       const cached = index.cached();
       if (cached) return cached;
       // One read at a time, and never two closer together than the gap.

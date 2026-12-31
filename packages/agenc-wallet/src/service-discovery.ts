@@ -8,7 +8,7 @@ import { sellerOnline } from "./client/listing-exchange.js";
 import type { ProviderView, ServiceView } from "./client/types.js";
 import { WalletError } from "./errors.js";
 import type { ListingNow } from "./listing-now.js";
-import type { KnownRecord, RecordRow } from "./records.js";
+import type { KnownRecord, RecordKeeper, RecordRow } from "./records.js";
 import { distinctOffers, type CatalogRow, type MarketServices } from "./services.js";
 import { sellerProceeds } from "./seller-terms.js";
 import { microcents } from "./job-money.js";
@@ -90,6 +90,10 @@ function knownRecord(known: KnownRecord, row: CatalogRow): TrustRecord | null {
   return record.listings.get(row.listing) ?? EMPTY_RECORD;
 }
 
+function recordLoading(known: KnownRecord, row: CatalogRow) {
+  return row.recordPending || (known.reading && !known.record?.unread.has(row.providerAgent));
+}
+
 export function serviceView(row: CatalogRow, context: ServiceContext, publicNetwork: boolean): ServiceView {
   const { rate, feeBps } = context;
   const record = knownRecord(context.known, row);
@@ -144,7 +148,7 @@ export function serviceView(row: CatalogRow, context: ServiceContext, publicNetw
     paid: money(listing.paidLamports, rate),
     ...(listing.paidUsdcUnits && { paidUsdc: money(listing.paidUsdcUnits, null, USDC_MINT) }),
     buyers: listing.buyers,
-    record: record !== null ? "ready" : (context.known.reading || row.recordPending) ? "loading" : "unavailable",
+    record: record !== null ? "ready" : recordLoading(context.known, row) ? "loading" : "unavailable",
     provider: row.providerAgent,
     offeredBy,
     deliverySecs: row.deliverySecs,
@@ -164,7 +168,18 @@ function selectedOrder(sort: ServiceSort | undefined, a: CatalogRow, b: CatalogR
   return 0;
 }
 
+/** Private to the public catalog and its local caller. */
+export interface CatalogQuery extends DiscoveryQuery {
+  /** Check only the records of this snapshot. */
+  recordCursor?: string;
+  /** A fresh list that uses the same records for sorting as the open list. */
+  orderCursor?: string;
+}
+
 interface Ranking {
+  all: CatalogRow[];
+  maxLamports: bigint | null;
+  sortBy: KnownRecord;
   rows: CatalogRow[];
   context: ServiceContext;
   pending: boolean;
@@ -247,6 +262,7 @@ export class ServiceDiscovery {
     fillTerms: (page: CatalogRow[]) => Promise<CatalogRow[]>;
     listServices: MarketServices["listServices"];
     ownServices: (listed: CatalogRow[]) => Promise<CatalogRow[]>;
+    records?: RecordKeeper;
     context: (rows: CatalogRow[], rate: number | null) => Promise<ServiceContext>;
     /**
      * The listings as the chain has them now (listing-now.ts), for a list read
@@ -293,45 +309,63 @@ export class ServiceDiscovery {
     return row?.specHashHex === Buffer.from(terms.specHash).toString("hex") && row.providerAgent === terms.providerAgent ? row : undefined;
   }
 
-  async search(params: DiscoveryQuery): Promise<{ page: Omit<DiscoveryPage, "networkFee">; rate: number | null }> {
+  async search(params: CatalogQuery): Promise<{ page: Omit<DiscoveryPage, "networkFee"> & { recordCursor?: string }; rate: number | null }> {
     const offset = Math.max(0, Math.trunc(params.offset ?? 0));
     const limit = Math.min(MAX_FIND_LIMIT, Math.max(1, Math.trunc(params.limit ?? 8)));
     const criteria = JSON.stringify([params.query?.trim(), params.provider, params.maxPriceCents, params.minRating,
       params.minPaidJobs, params.tag, params.category, params.state, params.sort]);
-    let cursor = params.cursor;
+    const records = this.source.records;
+    const local = params.recordCursor !== undefined;
+    let cursor = params.recordCursor ?? params.cursor;
     let ranking: Ranking;
     if (cursor !== undefined) {
       const saved = this.snapshots.get(cursor);
-      if (!saved || saved.expires <= this.source.now() || saved.criteria !== criteria) {
+      if (!saved || saved.expires <= this.source.now() || saved.criteria !== criteria || (local && !records)) {
         throw new WalletError("BAD_REQUEST", "This search has expired or its filters changed. Start the search again.");
       }
       ranking = saved.ranking;
-    } else {
-      ranking = await this.rank(params);
-      if (offset + limit < ranking.rows.length) {
-        cursor = randomUUID();
-        for (const [key, saved] of this.snapshots) if (saved.expires <= this.source.now()) this.snapshots.delete(key);
-        if (this.snapshots.size >= 16) this.snapshots.delete(this.snapshots.keys().next().value!);
-        this.snapshots.set(cursor, { expires: this.source.now() + 5 * 60_000, criteria, ranking });
+      if (records) {
+        const known = records.peek(ranking.all.filter(row => !row.recordPending));
+        const context = { ...ranking.context, known };
+        if (local && !offset && ranking.pending && (params.minRating || params.minPaidJobs)) {
+          // A minimum can admit new matches. Leave the old pagination cursor intact.
+          ranking = this.select(params, ranking.all, ranking.maxLamports, context, ranking.unchecked, ranking);
+          if (ranking.rows.length !== saved.ranking.rows.length ||
+            ranking.rows.some((row, i) => row.listing !== saved.ranking.rows[i]?.listing)) cursor = undefined;
+        } else ranking = { ...ranking, context };
       }
+    } else {
+      const prior = params.orderCursor && this.snapshots.get(params.orderCursor);
+      ranking = await this.rank(params, prior && prior.criteria === criteria ? prior.ranking : undefined);
     }
     const { context, rows } = ranking;
-    const slice = await this.source.fillTerms(rows.slice(offset, offset + limit));
+    const pageRows = rows.slice(offset, offset + limit);
+    if (!cursor && (offset + limit < rows.length || records)) {
+      cursor = randomUUID();
+      for (const [key, saved] of this.snapshots) if (saved.expires <= this.source.now()) this.snapshots.delete(key);
+      if (this.snapshots.size >= 16) this.snapshots.delete(this.snapshots.keys().next().value!);
+      this.snapshots.set(cursor, { expires: this.source.now() + 5 * 60_000, criteria, ranking });
+    }
+    if (!local) records?.prioritize(pageRows);
+    // A check of the records only reads memory. In particular it must never
+    // refresh terms or ask whether the seller is online.
+    const slice = local ? pageRows : await this.source.fillTerms(pageRows);
     const services = slice.map((row) => {
-      const view = this.rememberListing(row, context);
+      const view = local ? serviceView(row, context, this.source.publicNetwork) : this.rememberListing(row, context);
       if (row.mint && params.maxPriceCents !== undefined) view.maxPriceCents = params.maxPriceCents;
       if (!row.mint && context.rate !== null) view.maxPriceCents = params.maxPriceCents ?? Number(microcents(row.priceLamports, context.rate)) / 1_000_000;
       return view;
     });
     const selected = slice[0];
-    if (selected && services[0] && selected.listing === params.query?.trim() && this.source.availability) {
+    if (!local && selected && services[0] && selected.listing === params.query?.trim() && this.source.availability) {
       const availability = await this.source.availability(selected).catch(() => undefined);
       if (availability) services[0].availability = availability;
     }
     return { rate: context.rate, page: {
       services,
       total: rows.length,
-      ...(cursor ? { cursor } : {}),
+      ...(cursor && (params.cursor || offset + limit < rows.length || offset) ? { cursor } : {}),
+      ...(records && cursor ? { recordCursor: cursor } : {}),
       ...(ranking.pending ? { pending: true } : {}),
       ...(ranking.recordsUnavailable ? { recordsUnavailable: true } : {}),
       ...(ranking.unchecked ? { unchecked: true } : {}),
@@ -431,7 +465,7 @@ export class ServiceDiscovery {
     }
   }
 
-  private async rank(params: DiscoveryQuery): Promise<Ranking> {
+  private async rank(params: DiscoveryQuery, prior?: Ranking): Promise<Ranking> {
     const { provider, minRating, minPaidJobs } = params;
     if (provider !== undefined && (typeof provider !== "string" || !isAddress(provider))) {
       throw new WalletError("BAD_REQUEST", "Enter the full provider ID.");
@@ -453,11 +487,8 @@ export class ServiceDiscovery {
     }
     if (params.state !== undefined && !SERVICE_STATES.includes(params.state)) throw new WalletError("BAD_REQUEST", "Unknown listing state.");
     if (params.sort !== undefined && !SERVICE_SORTS.includes(params.sort)) throw new WalletError("BAD_REQUEST", "Unknown service sort order.");
-    const tag = params.tag?.trim().toLowerCase();
-    const category = params.category?.trim().toLowerCase();
     const query = (params.query ?? "").trim();
     const exact = isAddress(query);
-    const words = exact ? [] : searchWords(query);
     // The price of SOL is read beside the list: only a price limit needs it first.
     const reading = this.source.rate();
     reading.catch(() => {});
@@ -485,8 +516,20 @@ export class ServiceDiscovery {
       (row) => (!exact || row.listing === query) && (provider === undefined || row.providerAgent === provider)
         && (maxLamports === null || row.priceLamports <= (row.mint ? priceCeiling(params.maxPriceCents!,1)/1000n : maxLamports)));
     const context = await this.source.context(rows, await reading);
+    return this.select(params, rows, maxLamports, context, unchecked, prior);
+  }
+
+  private select(params: DiscoveryQuery, rows: CatalogRow[], maxLamports: bigint | null,
+    context: ServiceContext, unchecked: boolean, prior?: Ranking): Ranking {
+    const sortBy = prior?.sortBy ?? context.known;
+    const { provider, minRating, minPaidJobs } = params;
+    const tag = params.tag?.trim().toLowerCase();
+    const category = params.category?.trim().toLowerCase();
+    const query = (params.query ?? "").trim();
+    const exact = isAddress(query);
+    const words = exact ? [] : searchWords(query);
     const trustFiltered = minRating !== undefined || minPaidJobs !== undefined;
-    let pending = trustFiltered && (context.known.record?.pending ?? 0) > 0;
+    let pending = false;
     let recordsUnavailable = false;
     const matched = rows
       .filter((row) => !exact || row.listing === query)
@@ -500,7 +543,7 @@ export class ServiceDiscovery {
         if (!trustFiltered) return true;
         const record = knownRecord(context.known, row);
         if (record === null) {
-          if (context.known.reading || row.recordPending) pending = true;
+          if (recordLoading(context.known, row)) pending = true;
           else recordsUnavailable = true;
           return false;
         }
@@ -540,7 +583,7 @@ export class ServiceDiscovery {
     const scored = matched.filter((entry) => words.length === 0 || (most > 0 && entry.hits === most));
     // Then by what buyers really paid and said, weighed by money: many good
     // paid jobs rank above one excellent cheap one (trust.ts).
-    const recordOf = (row: CatalogRow): TrustRecord => knownRecord(context.known, row) ?? EMPTY_RECORD;
+    const recordOf = (row: CatalogRow): TrustRecord => knownRecord(sortBy, row) ?? EMPTY_RECORD;
     const now = this.source.now();
     scored.sort(
       (a, b) =>
@@ -557,6 +600,11 @@ export class ServiceDiscovery {
         (a.row.priceLamports < b.row.priceLamports ? -1 : a.row.priceLamports > b.row.priceLamports ? 1 : 0) ||
         (a.row.listing < b.row.listing ? -1 : a.row.listing > b.row.listing ? 1 : 0),
     );
-    return { rows: scored.map(({ row }) => row), context, pending, recordsUnavailable, unchecked };
+    if (trustFiltered && prior) {
+      // Newly qualifying rows go below existing matches, even at a page boundary.
+      const positions = new Map(prior.rows.map((row, i) => [row.listing, i]));
+      scored.sort((a, b) => (positions.get(a.row.listing) ?? prior.rows.length) - (positions.get(b.row.listing) ?? prior.rows.length));
+    }
+    return { rows: scored.map(({ row }) => row), all: rows, maxLamports, sortBy, context, pending, recordsUnavailable, unchecked };
   }
 }

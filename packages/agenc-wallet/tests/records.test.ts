@@ -1,7 +1,13 @@
 // Reading the record a buyer sees, against a chain made of hand-built
 // accounts: the marketplace's list of finished jobs is believed only about
 // who did a job, and the job's own record decides whether it counts.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPublicCatalog } from "../src/public-discovery.js";
+import { RPC_UNITS, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
+import { createHostedServices, type CatalogRow, type MarketServices } from "../src/services.js";
 import { getAddressDecoder, type Address } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
@@ -252,6 +258,7 @@ async function world(setup: {
   };
   const source = (firstParty: FirstParty = NO_FIRST_PARTY): RecordSource => ({ chain, services, firstParty });
   return {
+    accounts,
     asked,
     looked,
     source,
@@ -604,7 +611,8 @@ describe("jobs the marketplace's list forgot", () => {
     });
     const keeper = createRecordKeeper(source(), () => 0);
     const first = await keeper.read([ROW], 5_000);
-    expect(first.record?.listings.get(LISTING)).toMatchObject({ jobs: SETTLEMENT_LOOKUPS_PER_READ });
+    expect(first.record?.listings.has(LISTING)).toBeFalsy();
+    expect(first.reading).toBe(true);
     // No time has passed, and the record is read again all the same.
     const second = await keeper.read([ROW], 5_000);
     expect(second.record?.listings.get(LISTING)).toMatchObject({ jobs: count });
@@ -634,4 +642,355 @@ describe("jobs the marketplace's list forgot", () => {
     expect(done[TASK_STATUS_OFFSET]).toBe(TaskStatus.Completed);
     expect(taskData({ status: TaskStatus.InProgress })[TASK_STATUS_OFFSET]).toBe(TaskStatus.InProgress);
   });
+});
+
+function pause() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function offer(row: RecordRow, price: number): CatalogRow {
+  return { ...row, listing: row.listing as Address, providerAgent: row.providerAgent as Address, name: String(price),
+    category: null, summary: null, description: null, tags: [], inputs: [], outputs: [], terms: [], details: "ready",
+    priceLamports: BigInt(price), rating: null, ratingCount: 0, jobsDone: 0, deliverySecs: 60,
+    listingVersion: "1", maxOpenJobs: 4, operatorFeeBps: 0, operator: null };
+}
+
+function catalog(input: RecordSource, rows: CatalogRow[], file?: string) {
+  const chain = { ...input.chain, transferFeeLamports: 5000n, getMinimumBalanceForRentExemption: async () => 1n };
+  return createPublicCatalog(chain, { ...input.services, listServices: async () => rows } as MarketServices,
+    { solUsd: async () => 100 }, Date.now, file);
+}
+
+describe("seller records as they arrive", () => {
+  it("reads the first screen first on a slow chain and scans all descriptions together", async () => {
+    const sellers = Array.from({ length: 12 }, (_, i) => ({ agent: at(10 + i), task: at(30 + i), listing: at(50 + i) }));
+    const rows = sellers.flatMap(({ agent, listing }, i) => [listing, at(70 + i), at(90 + i)].map((id, j) =>
+      offer({ listing: id, providerAgent: agent, specHashHex: idToSpec(i + 12 * j) }, 100 - i + j * 100)));
+    function idToSpec(id: number) { return Buffer.alloc(32, id).toString("hex"); }
+    const { source, asked } = await world({
+      accounts: sellers.flatMap(({ agent, task }, i): [Address, Uint8Array][] =>
+        [[agent, agentData(OWNER, { finished: 2 })], [task, taskData({ spec: idToSpec(i) })]]),
+      finished: Object.fromEntries(sellers.map(({ agent, task }) => [agent, [task]])),
+      hires: sellers.map(({ agent, task, listing }) => [task, listing, agent]),
+      settled: {},
+    });
+    const input = source(), { chain, services } = input;
+    const calls: Record<string, number> = {};
+    const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, Math.ceil(ms)));
+    const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), now: () => Date.now(), sleep: wait });
+    const sent: { at: number; units: number }[] = [];
+    let peak = 0;
+    async function ask(method: string) {
+      await limit.run(async () => {
+        calls[method] = (calls[method] ?? 0) + 1;
+        sent.push({ at: Date.now(), units: RPC_UNITS[method]! });
+        const used = sent.filter(call => Date.now() - call.at < 60_000).reduce((sum, call) => sum + call.units, 0);
+        peak = Math.max(peak, used);
+        await wait(150);
+        limit.observeLeft(new Headers({ "x-ratelimit-remaining": String(360 - used) }));
+      }, { wait: "display", method });
+    }
+    const raw = chain.readRawAccounts, settle = chain.findSettlement!, finished = services.finishedJobs!;
+    const scan = chain.gpa as import("@tetsuo-ai/marketplace-sdk").ProgramAccountsTransport;
+    const get = scan.getProgramAccounts;
+    scan.getProgramAccounts = async query => { await ask("getProgramAccounts"); return get(query); };
+    chain.readRawAccounts = async keys => { await ask("getMultipleAccounts"); return raw(keys); };
+    let nextList = 0;
+    services.finishedJobs = async agent => {
+      const ms = nextList;
+      nextList += 1200;
+      await wait(ms);
+      calls.finishedJobs = (calls.finishedJobs ?? 0) + 1;
+      await wait(150);
+      return finished(agent);
+    };
+    const seen: Address[] = [];
+    let historyEnd = 0;
+    chain.findSettlement = async (...args) => {
+      seen.push(args[0]);
+      await ask("getSignaturesForAddress");
+      for (let i = 0; i < 6; i++) await ask("getTransaction");
+      historyEnd = Date.now();
+      return settle(...args);
+    };
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: 0 });
+    try {
+      const search = catalog(input, rows);
+      const query = { sort: "price_low", limit: 3 } as const;
+      const reading = search(query);
+      for (let i = 0; i < 50; i++) await vi.advanceTimersByTimeAsync(100);
+      const page = await reading;
+      const screen = page.services.map(row => row.provider);
+      expect(screen).toEqual(sellers.slice(-3).reverse().map(s => s.agent));
+      let first = 0, screenDone = 0, all = 0;
+      // Only local checks of the snapshot. Before progressive reads, the first answer
+      // for any row was the end of the last history lookup.
+      const last = await (async () => {
+        for (let i = 0; i < 1500; i++) {
+          await vi.advanceTimersByTimeAsync(100);
+          if (!page.recordCursor) continue;
+          const current = await search({ ...query, recordCursor: page.recordCursor, limit: 50 });
+          const ready = current.services.filter(s => s.record === "ready");
+          if (ready.length && !first) first = Date.now();
+          if (!screenDone && screen.every(agent => ready.some(s => s.provider === agent))) screenDone = Date.now();
+          if (ready.length === rows.length) { all = Date.now(); return current; }
+        }
+        return undefined;
+      })();
+      const units = Object.entries(calls).reduce((n, [name, count]) => n + (RPC_UNITS[name] ?? 0) * count, 0);
+      console.log({ historyEnd, first, screenDone, all, calls, units, peak });
+      expect(peak).toBeLessThanOrEqual(360);
+      expect(asked.slice(0, 3)).toEqual(screen);
+      expect(seen.slice(0, 3)).toEqual(sellers.slice(-3).reverse().map(s => s.task));
+      expect(last?.services.slice(0, 3).map(s => s.provider)).toEqual(screen);
+      expect(last?.services.every(s => s.offeredBy?.jobsDone === 1)).toBe(true);
+      expect(first).toBeGreaterThan(0);
+      expect(screenDone).toBeLessThan(all);
+      expect(calls.getProgramAccounts).toBe(2);
+      expect(calls.getMultipleAccounts).toBeLessThanOrEqual(5);
+      expect(calls.getSignaturesForAddress).toBe(12);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps a contested job out until all lists answer, and gives a rated one only to its seller", async () => {
+    const [rated, other] = [at(31), at(32)];
+    const { source, asked } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+      [at(10), agentData(at(11))], [rated, taskData({})], [other, taskData({})]],
+      ratings: [ratingData(rated, OTHER_LISTING, 4)], finished: { [PROVIDER]: [rated, other], [OTHER_PROVIDER]: [rated, other] } });
+    const input = source({ ...NO_FIRST_PARTY, wallets: new Set([at(11)]) });
+    const list = input.services.finishedJobs!;
+    const gate = pause();
+    input.services.finishedJobs = async agent => { if (agent === OTHER_PROVIDER) await gate.promise; return list(agent); };
+    const rows = [ROW, OTHER_ROW, { ...ROW, listing: at(12), providerAgent: at(10) }];
+    const keeper = createRecordKeeper(input);
+    const reading = keeper.read(rows, 5000);
+    await vi.waitFor(() => expect(asked).toEqual([PROVIDER]));
+    const during = await keeper.read(rows, 0);
+    gate.resolve();
+    const done = await reading;
+    expect(during.record?.facts.has(at(10))).toBe(true);
+    expect(during.record?.facts.has(PROVIDER)).toBe(false);
+    expect(done.record?.providers.has(PROVIDER)).toBe(false);
+    expect(done.record?.listings.get(OTHER_LISTING)).toMatchObject({ jobs: 1, rating: 4 });
+    expect(asked).toEqual([PROVIDER, OTHER_PROVIDER]);
+  });
+
+  it("finishes other sellers past a failed history or list and retries only the failures after a minute", async () => {
+    const [one, two, three] = [at(40), at(41), at(42)];
+    const third = { ...ROW, listing: at(13), providerAgent: at(12) };
+    const rows = [ROW, OTHER_ROW, third];
+    const lists = { [PROVIDER]: [one, two], [OTHER_PROVIDER]: [three], [at(12)]: new Error("busy") } as Record<string, string[] | Error>;
+    const { source, asked } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+      [at(12), agentData(at(11))], [one, taskData({})], [two, taskData({})], [three, taskData({})]],
+      finished: lists, hires: [[one, LISTING], [two, LISTING], [three, OTHER_LISTING, OTHER_PROVIDER]] });
+    let now = 0;
+    const input = source(), settle = input.chain.findSettlement!, calls: string[] = [];
+    input.chain.findSettlement = async (...args) => {
+      calls.push(args[0]);
+      if (args[0] === two && !now) throw new Error("busy");
+      return settle(...args);
+    };
+    const keeper = createRecordKeeper(input, () => now);
+    const first = await keeper.read(rows, 5000);
+    expect(first.record?.listings.get(OTHER_LISTING)?.jobs).toBe(1);
+    expect(first.record?.listings.has(LISTING)).toBe(false);
+    expect(first.record?.unread).toEqual(new Set([PROVIDER, at(12)]));
+    lists[at(12)] = [];
+    now = 59999;
+    await keeper.read(rows, 5000);
+    expect(asked).toHaveLength(3);
+    now++;
+    const next = await keeper.read(rows, 5000);
+    expect(next.record?.unread.size).toBe(0);
+    expect(next.record?.providers.get(PROVIDER)?.jobs).toBe(2);
+    expect(asked.filter(agent => agent === OTHER_PROVIDER)).toHaveLength(1);
+    expect(calls.sort()).toEqual([one, two, two, three].sort());
+  });
+
+  it("keeps unchanged sellers across five minutes but still picks up new ratings", async () => {
+    const ratings: Uint8Array[] = [];
+    const task = at(39);
+    const { source, asked } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [task, taskData({})]],
+      finished: { [PROVIDER]: [task] }, hires: [[task, LISTING]], ratings });
+    let now = 0;
+    const keeper = createRecordKeeper(source(), () => now);
+    expect((await keeper.read([ROW], 5000)).record?.providers.get(PROVIDER)?.rating).toBeNull();
+    now += 300000;
+    ratings.push(ratingData(task, LISTING, 5));
+    expect((await keeper.read([ROW], 0)).record?.providers.get(PROVIDER)?.jobs).toBe(1);
+    expect((await keeper.read([ROW], 5000)).record?.providers.get(PROVIDER)?.rating).toBe(5);
+    expect(asked).toEqual([PROVIDER]);
+  });
+
+  it("caches only public settlement fields across starts and discards a damaged or oversized file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "seller-record-")), file = join(dir, "cache");
+    try {
+      const task = at(39);
+      const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [task, taskData({})]],
+        finished: { [PROVIDER]: [task] }, hires: [[task, LISTING]] });
+      const input = source(), settle = input.chain.findSettlement!;
+      let lookups = 0;
+      input.chain.findSettlement = async (...args) => {
+        lookups++;
+        return { ...(await settle(...args))!, deferredWallets: [BUYER] };
+      };
+      async function start() {
+        const search = catalog(input, [offer(ROW, 10)], file);
+        await vi.waitFor(async () => expect((await search({})).services[0]).toMatchObject({ record: "ready", jobsDone: 1 }));
+      }
+      await start();
+      await start();
+      expect(lookups).toBe(1);
+      const text = readFileSync(file, "utf8");
+      expect(text).not.toContain(BUYER);
+      expect(text).not.toContain(OWNER);
+      expect(text).toContain(task);
+      for (const damaged of ["{", text.replace(LISTING, OTHER_LISTING), text + " ".repeat(512 * 1024)]) {
+        writeFileSync(file, damaged);
+        await start();
+      }
+      expect(lookups).toBe(4);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+it("keeps a rating sort fixed through a stalled history and sorts the next search on complete records", async () => {
+  const [a, b] = [at(20), at(21)];
+  const marker = Uint8Array.from(getTaskMarkerEncoder().encode({ creator: BUYER, status: TaskStatus.Completed,
+    flags: 0, closedAt: 1n, reserved: new Uint8Array(6) }));
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+    [a, marker], [b, marker]], ratings: [ratingData(a, LISTING, 3), ratingData(b, OTHER_LISTING, 5)],
+    hires: [[a, LISTING], [b, OTHER_LISTING, OTHER_PROVIDER]] });
+  const input = source(), settle = input.chain.findSettlement!;
+  const gate = pause();
+  input.chain.findSettlement = async (...args) => { if (args[0] === a) await gate.promise; return settle(...args); };
+  const search = catalog(input, [offer(ROW, 10), offer(OTHER_ROW, 20)]);
+  const params = { sort: "rating", limit: 1 } as const;
+  const first = await search(params);
+  const local = { ...params, limit: 2, recordCursor: first.recordCursor! };
+  try {
+    expect(first.services[0]?.listing).toBe(LISTING);
+    await vi.waitFor(async () => expect((await search(local)).services.map(s => s.record)).toEqual(["loading", "ready"]));
+    expect((await search({ ...params, cursor: first.cursor!, offset: 1 })).services[0]).toMatchObject({ listing: OTHER_LISTING, rating: 5 });
+  } finally { gate.resolve(); }
+  await vi.waitFor(async () => expect((await search(local)).services.map(s => s.rating)).toEqual([3, 5]));
+  expect((await search({ ...params, orderCursor: first.recordCursor! })).services[0]?.listing).toBe(LISTING);
+  expect((await search(params)).services[0]?.listing).toBe(OTHER_LISTING);
+});
+
+it("reuses unchanged evidence and reads a new completion inside the hosted list's ten minutes", async () => {
+  const [a, b] = [at(20), at(21)];
+  const { accounts, source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 1 })],
+    [a, taskData({})], [b, taskData({})]], hires: [[a, LISTING], [b, LISTING]] });
+  const input = source(), jobs = [a], read = input.chain.readRawAccounts;
+  let now = 0, batches = 0, lists = 0;
+  input.chain.readRawAccounts = async keys => {
+    if (keys.includes(a)) batches++;
+    return read(keys);
+  };
+  input.services = createHostedServices({ now: () => now, finishedGapMs: 0, fetchImpl: async () => {
+    lists++;
+    return Response.json({ total: jobs.length, items: jobs.map(pda => ({ pda, status: "settled", providerAgent: PROVIDER })) });
+  } });
+  const keeper = createRecordKeeper(input, () => now);
+  const count = async () => (await keeper.read([ROW], 5000)).record?.providers.get(PROVIDER)?.jobs;
+  expect(await count()).toBe(1);
+  now += 300000;
+  expect(await count()).toBe(1);
+  expect([batches, lists]).toEqual([1, 1]);
+  jobs.push(b);
+  accounts.get(PROVIDER)!.data = agentData(OWNER, { finished: 2 });
+  keeper.invalidate();
+  expect(await count()).toBe(2);
+  expect(lists).toBe(2);
+});
+
+it("keeps local record checks off the network across a settings expiry", async () => {
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 0 })]] });
+  let now = 0, rents = 0;
+  const chain = { ...source().chain, transferFeeLamports: 5000n,
+    getMinimumBalanceForRentExemption: async () => { rents++; return 1n; } };
+  const search = createPublicCatalog(chain, { listServices: async () => [offer(ROW, 10)] } as MarketServices,
+    { solUsd: async () => 100 }, () => now);
+  await search({});
+  now += 590000;
+  const before = await search({});
+  now += 20000;
+  await search({ recordCursor: before.recordCursor! });
+  expect(rents).toBe(1);
+});
+
+it("does not turn a failed worker lookup into a failure for the next description", async () => {
+  const [a, b] = [at(20), at(21)];
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+    [a, taskData({})], [b, taskData({ spec: OTHER_SPEC })]],
+    settled: { [a]: new Error("busy"), [b]: OTHER_PROVIDER }, hires: [[b, OTHER_LISTING, OTHER_PROVIDER]] });
+  const known = await createRecordKeeper(source()).read([ROW, OTHER_ROW], 5000);
+  expect(known.record?.unread).toEqual(new Set([PROVIDER]));
+  expect(known.record?.listings.get(OTHER_LISTING)?.jobs).toBe(1);
+});
+
+it("reconciles independent searches before showing either claim on the same job", async () => {
+  const task = at(55);
+  const { source, asked } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+    [task, taskData({})]], finished: { [PROVIDER]: [task], [OTHER_PROVIDER]: [task] } });
+  const keeper = createRecordKeeper(source());
+  expect((await keeper.read([ROW], 5000)).record?.providers.get(PROVIDER)?.jobs).toBe(1);
+  expect((await keeper.read([OTHER_ROW], 5000)).record?.providers.get(OTHER_PROVIDER)?.jobs).toBe(1);
+  const both = [ROW, OTHER_ROW];
+  const before = await keeper.read(both, 0);
+  expect(before.record?.providers.size ?? 0).toBe(0);
+  const after = await keeper.read(both, 5000);
+  expect(after.record?.providers.size).toBe(0);
+  expect(after.record?.facts.size).toBe(2);
+  // Compare the two fresh lists without asking for either one twice.
+  expect(asked).toEqual([PROVIDER, OTHER_PROVIDER]);
+});
+
+it("answers a narrower read while an unrelated seller is still waiting", async () => {
+  const task = at(55), gate = pause();
+  const { source, asked } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 0 })],
+    [OTHER_PROVIDER, agentData(OTHER_OWNER)], [task, taskData({})]], finished: { [OTHER_PROVIDER]: [task] } });
+  const input = source();
+  input.chain.findSettlement = async () => { await gate.promise; return null; };
+  const keeper = createRecordKeeper(input);
+  const all = keeper.read([ROW, OTHER_ROW], 5000);
+  try {
+    await vi.waitFor(() => expect(asked.length).toBe(1));
+    const known = await keeper.read([ROW], 100);
+    expect(known.record?.facts.has(PROVIDER)).toBe(true);
+    expect(known.reading).toBe(false);
+  } finally { gate.resolve(); await all; }
+});
+
+it("adds matches below the open page when a minimum number of jobs is set", async () => {
+  const [a, b] = [at(20), at(21)];
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+    [a, taskData({})], [b, taskData({})]], finished: { [PROVIDER]: [a], [OTHER_PROVIDER]: [b] },
+    hires: [[a, LISTING], [b, OTHER_LISTING, OTHER_PROVIDER]] });
+  const input = source(), settle = input.chain.findSettlement!, gate = pause();
+  input.chain.findSettlement = async (...args) => { if (args[0] === a) await gate.promise; return settle(...args); };
+  const search = catalog(input, [offer(ROW, 10), offer(OTHER_ROW, 20)]);
+  const query = { minPaidJobs: 1, limit: 1, sort: "rating" } as const;
+  const first = await search(query);
+  let cursor: string | undefined;
+  try {
+    expect(first.pending).toBe(true);
+    await vi.waitFor(async () => {
+      const partial = await search({ ...query, recordCursor: first.recordCursor! });
+      expect(partial.services[0]?.listing).toBe(OTHER_LISTING);
+      cursor = partial.recordCursor;
+    });
+  } finally { gate.resolve(); }
+  const next = await vi.waitFor(async () => {
+    const next = await search({ ...query, recordCursor: cursor! });
+    expect(next.total).toBe(2);
+    return next;
+  });
+  expect(next.services[0]?.listing).toBe(OTHER_LISTING);
+  expect(next.pending).toBeFalsy();
+  expect((await search({ ...query, orderCursor: next.recordCursor! })).services[0]?.listing).toBe(OTHER_LISTING);
+  expect((await search(query)).services[0]?.listing).toBe(LISTING);
 });

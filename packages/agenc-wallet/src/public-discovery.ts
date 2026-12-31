@@ -3,13 +3,14 @@ import { readAvailability } from "./listing-inquiry.js";
 import { getTaskMarkerSize } from "@tetsuo-ai/marketplace-sdk";
 import { shownFor } from "./approved-send.js";
 import { createRpcChain, type Chain } from "./chain.js";
-import { DISCOVERY_CAPABILITY, type DiscoveryQuery } from "./client/discovery.js";
+import { DISCOVERY_CAPABILITY } from "./client/discovery.js";
 import { createHostedServices, type MarketServices } from "./services.js";
+import { publicSettlements } from "./record-cache.js";
 import { createRecordKeeper } from "./records.js";
 import { firstPartyAccounts } from "./first-party.js";
 import { fillCatalogTerms } from "./seller-terms.js";
 import { readListingsNow } from "./listing-now.js";
-import { recordRow, ServiceDiscovery } from "./service-discovery.js";
+import { recordRow, ServiceDiscovery, type CatalogQuery } from "./service-discovery.js";
 import { readProtocolConfig } from "./market.js";
 import { pythPrice, type PriceSource } from "./pricing.js";
 import { jobNetworkFees } from "./job-money.js";
@@ -36,21 +37,21 @@ function keptFor<T>(ttlMs: number, now: () => number, read: () => Promise<T>): (
   };
 }
 
-export function createPublicCatalog(chain: Chain, services: MarketServices, prices: PriceSource, now: () => number = Date.now) {
-  const records = createRecordKeeper({ chain, services, firstParty: firstPartyAccounts(chain.network) }, now);
+export function createPublicCatalog(chain: Chain, services: MarketServices, prices: PriceSource, now: () => number = Date.now, file?: string) {
+  const records = createRecordKeeper({ chain, services, firstParty: firstPartyAccounts(chain.network),
+    ...(file && chain.network === "mainnet" && publicSettlements(file)) }, now);
   const feeBps = keptFor(SETTINGS_TTL_MS, now, () => readProtocolConfig(chain).then(config => config.protocolFeeBps));
   const markerRent = keptFor(SETTINGS_TTL_MS, now, () => chain.getMinimumBalanceForRentExemption(getTaskMarkerSize()));
   const discovery = new ServiceDiscovery({
-    publicNetwork: chain.network === "mainnet", now, rate: () => prices.solUsd(),
+    records, publicNetwork: chain.network === "mainnet", now, rate: () => prices.solUsd(),
     listServices: filters => services.listServices(filters), fillTerms: rows => fillCatalogTerms(chain, rows),
     // The site's list can be minutes behind the chain: each search checks what it may show (service-discovery.ts).
     listings: addresses => readListingsNow(chain, addresses),
     ownServices: async () => [], availability: row => readAvailability(chain, row.listing, row.listingVersion),
     context: async (rows, rate) => {
-      const [known, fee] = await Promise.all([
-        records.read(rows.filter(row => !row.recordPending).map(recordRow), 4000),
-        feeBps().catch(() => null),
-      ]);
+      // Once the fee is in, the page can set its order immediately after starting the read.
+      const fee = await feeBps().catch(() => null);
+      const known = await records.read(rows.filter(row => !row.recordPending).map(recordRow), 0);
       const byProvider = new Map<string, { listing: string; name: string }[]>();
       for (const row of rows) {
         const list = byProvider.get(row.providerAgent) ?? [];
@@ -60,20 +61,23 @@ export function createPublicCatalog(chain: Chain, services: MarketServices, pric
       return { known, feeBps: fee, rate, byProvider };
     },
   });
-  return async (params: DiscoveryQuery) => {
-    if (params.offset && !params.cursor) throw new Error("Start the search again for a new cursor.");
+  let lastRent: bigint | undefined;
+  return async (params: CatalogQuery) => {
+    if (params.offset && !params.cursor && !params.recordCursor) throw new Error("Start the search again for a new cursor.");
     const { page, rate } = await discovery.search(params);
-    const rent = await markerRent();
+    if (params.recordCursor === undefined) lastRent = await markerRent();
+    if (lastRent === undefined) throw new Error("Start the search again.");
+    const rent = lastRent;
     return { ...page, discovery: DISCOVERY_CAPABILITY, networkFee: money(rent + jobNetworkFees(chain), rate) };
   };
 }
 
-export async function servePublicCatalog() {
+export async function servePublicCatalog(file?: string) {
   if (!process.send) throw new Error("Public discovery requires a local IPC connection.");
   const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://marketplace.agenc.tech/api/rpc" });
-  const search = createPublicCatalog(chain, createHostedServices(), pythPrice(chain));
+  const search = createPublicCatalog(chain, createHostedServices(), pythPrice(chain), Date.now, file);
   let active = 0;
-  process.on("message", async (request: { id: string; query: DiscoveryQuery }) => {
+  process.on("message", async (request: { id: string; query: CatalogQuery }) => {
     if (!request || typeof request.id !== "string" || !request.query) return;
     if (active >= 8) { process.send?.({ id: request.id, error: "Too many searches. Try again." }); return; }
     active++;

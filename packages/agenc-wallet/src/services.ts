@@ -178,7 +178,7 @@ export interface MarketServices {
    * its own record on the chain (records.ts). Throws when the list cannot be
    * read right now. Absent where the network keeps no such list.
    */
-  finishedJobs?(provider: Address): Promise<string[]>;
+  finishedJobs?(provider: Address, completed?: number): Promise<string[]>;
   /**
    * Attestation signers this wallet accepts besides the cluster's own
    * moderation authority, most preferred first.

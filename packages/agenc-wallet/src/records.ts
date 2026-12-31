@@ -29,6 +29,7 @@
 //
 // The jobs are then weighed by money (trust.ts), and the marketplace's own
 // accounts are left out (first-party.ts).
+import { createHash } from "node:crypto";
 import type { Address } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
@@ -50,7 +51,7 @@ import {
   resolveProgramAccountsTransport,
   TaskStatus,
 } from "@tetsuo-ai/marketplace-sdk";
-import type { Chain, RawAccount } from "./chain.js";
+import { readFor, type Chain, type RawAccount } from "./chain.js";
 import type { MarketServices } from "./services.js";
 import { HistoryGoesOn, type SettlementFacts } from "./settlement.js";
 import { USDC_MINT } from "./client/format.js";
@@ -186,6 +187,8 @@ export interface RecordSource {
    * when its history holds none. Kept from one read to the next too.
    */
   settledFacts?: Map<string, SettlementFacts | null>;
+  /** Optional local cache of public settlements. */
+  save?: () => void;
 }
 
 // Where a job's record keeps what the scan for tidied jobs filters on: its
@@ -200,14 +203,22 @@ const TASK_CREATED_AT_OFFSET = 188;
 /** How many tidied jobs one read looks up the agent of. */
 export const SETTLEMENT_LOOKUPS_PER_READ = 24;
 
-/** What the chain says about finished jobs the marketplace's list does not name. */
-interface SettledJobs {
-  /** By job: the agent the transaction that paid for it paid. */
-  workers: Map<string, string>;
-  /** Agents whose jobs could not be looked up this time. */
-  unread: Set<string>;
-  /** Jobs left to look up on a later read. */
+interface Seller {
+  facts: ProviderFacts;
+  jobs: PaidJob[];
+  /** Shared attribution evidence at the time these jobs were checked. */
+  evidence?: string;
+  failed: boolean;
   pending: number;
+}
+
+interface Pass {
+  /** The order on screen can change while the lists are coming in. */
+  order: () => readonly string[];
+  list: (facts: ProviderFacts) => Promise<readonly string[]>;
+  reuse?: (agent: string, evidence: string) => PaidJob[] | undefined;
+  cooling: (agent: string) => boolean;
+  publish: (seller: Seller) => void;
 }
 
 function postedAt(data: Uint8Array): bigint {
@@ -215,85 +226,29 @@ function postedAt(data: Uint8Array): bigint {
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength).readBigInt64LE(TASK_CREATED_AT_OFFSET);
 }
 
-/**
- * Find the finished jobs that name one of `searched`'s descriptions (by
- * description: the agents whose services have it) and are not in `skip`,
- * and look up which agent each one paid, newest first.
- */
-async function readSettledJobs(
-  source: RecordSource,
-  searched: ReadonlyMap<string, readonly string[]>,
-  skip: ReadonlySet<string>,
-): Promise<SettledJobs> {
-  const out: SettledJobs = { workers: new Map(), unread: new Set(), pending: 0 };
-  const find = source.chain.findSettlementWorker;
-  if (find === undefined || searched.size === 0) return out;
-
-  const scan = resolveProgramAccountsTransport(source.chain.gpa);
-  const candidates = new Map<string, { agents: Set<string>; at: bigint }>();
-  for (const [spec, agents] of searched) {
-    let found: Array<{ address: Address; data: Uint8Array }>;
-    try {
-      found = await scan.getProgramAccounts({
-        filters: [
-          { memcmp: { offset: 0, bytes: Uint8Array.from(getTaskDiscriminatorBytes()) } },
-          { memcmp: { offset: TASK_STATUS_OFFSET, bytes: Uint8Array.of(TaskStatus.Completed) } },
-          { memcmp: { offset: TASK_DESCRIPTION_OFFSET, bytes: Uint8Array.from(Buffer.from(spec, "hex")) } },
-        ],
-      });
-    } catch {
-      for (const agent of agents) out.unread.add(agent);
-      continue;
-    }
-    for (const { address, data } of found) {
-      if (skip.has(address)) continue;
-      const entry = candidates.get(address) ?? { agents: new Set<string>(), at: postedAt(data) };
-      for (const agent of agents) entry.agents.add(agent);
-      candidates.set(address, entry);
-    }
+/** One scan for all missing jobs. The first 32 description bytes are the same comparison the RPC used to do per hash. */
+async function forgotten(chain: Chain, searched: Map<string, Set<string>>, skip: Set<string>) {
+  const candidates = new Map<string, Set<string>>();
+  if (!chain.findSettlementWorker || !searched.size) return candidates;
+  const found = await resolveProgramAccountsTransport(chain.gpa).getProgramAccounts({
+    filters: [
+      { memcmp: { offset: 0, bytes: Uint8Array.from(getTaskDiscriminatorBytes()) } },
+      { memcmp: { offset: TASK_STATUS_OFFSET, bytes: Uint8Array.of(TaskStatus.Completed) } },
+    ],
+  });
+  const matches = found.flatMap(({ address, data }) => {
+    if (skip.has(address)) return [];
+    const agents = searched.get(Buffer.from(data.subarray(TASK_DESCRIPTION_OFFSET, TASK_DESCRIPTION_OFFSET + 32)).toString("hex"));
+    return agents ? [{ address, agents, at: postedAt(data) }] : [];
+  });
+  for (const { address, agents } of matches.sort((a, b) => a.at > b.at ? -1 : a.at < b.at ? 1 : 0)) {
+    candidates.set(address, agents);
   }
-
-  const cache = source.settledBy ?? new Map<string, string | null>();
-  const newestFirst = [...candidates].sort(([, a], [, b]) => (a.at > b.at ? -1 : a.at < b.at ? 1 : 0));
-  let lookups = 0;
-  let failed = false;
-  for (const [task, { agents }] of newestFirst) {
-    let worker = cache.get(task);
-    if (worker === undefined) {
-      if (failed) {
-        // The history cannot be read right now: these agents' records are not known.
-        for (const agent of agents) out.unread.add(agent);
-        continue;
-      }
-      if (lookups >= SETTLEMENT_LOOKUPS_PER_READ) {
-        out.pending += 1;
-        continue;
-      }
-      lookups += 1;
-      try {
-        worker = await find(task as Address);
-      } catch (error) {
-        // A long history: the next read goes on with it. Until then these records lack a job.
-        if (error instanceof HistoryGoesOn) out.pending += 1;
-        else failed = true;
-        for (const agent of agents) out.unread.add(agent);
-        continue;
-      }
-      cache.set(task, worker);
-    }
-    // Only the agent the job paid, and only when one of its services has the
-    // description the job names.
-    if (worker !== null && agents.has(worker)) out.workers.set(task, worker);
-  }
-  return out;
+  return candidates;
 }
 
-/**
- * Read the record of every service in `rows` and of the agents behind them.
- * Throws only when the chain cannot be read at all; an agent whose finished
- * jobs cannot be listed right now is named in `unread`.
- */
-export async function readMarketRecord(source: RecordSource, rows: readonly RecordRow[]): Promise<MarketRecord> {
+/** One pass shares the evidence that can change attribution. Only complete sellers reach the catalog. */
+async function readSellers(source: RecordSource, rows: readonly RecordRow[], pass: Pass) {
   const { chain, services, firstParty } = source;
   const agents = [...new Set(rows.map((row) => row.providerAgent))];
   const listingProvider = new Map(rows.map((row) => [row.listing, row.providerAgent]));
@@ -302,16 +257,13 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
   const statsAddresses = await Promise.all(
     agents.map(async (agent) => (await findAgentStatsPda({ creatorAgent: agent as Address }))[0]),
   );
-  const [registrations, statsAccounts] = await Promise.all([
-    chain.readRawAccounts(agents as Address[]),
-    chain.readRawAccounts(statsAddresses),
-  ]);
+  const registrations = await chain.readRawAccounts([...(agents as Address[]), ...statsAddresses]);
   const facts = new Map<string, ProviderFacts>();
   agents.forEach((agent, index) => {
     const registration = decoded(registrations[index] ?? null, getAgentRegistrationDiscriminatorBytes(), (data) =>
       getAgentRegistrationDecoder().decode(data),
     );
-    const stats = decoded(statsAccounts[index] ?? null, getAgentStatsDiscriminatorBytes(), (data) =>
+    const stats = decoded(registrations[agents.length + index] ?? null, getAgentStatsDiscriminatorBytes(), (data) =>
       getAgentStatsDecoder().decode(data),
     );
     facts.set(agent, {
@@ -357,158 +309,237 @@ export async function readMarketRecord(source: RecordSource, rows: readonly Reco
     });
   }
 
-  // The jobs each agent finished, as the marketplace lists them. An agent
-  // that never finished one, or that is the marketplace's own, is not asked.
-  const unread = new Set<string>();
-  const lists = await Promise.all(
-    agents.map(async (agent): Promise<readonly string[]> => {
-      const known = facts.get(agent)!;
-      if (known.finished === 0 || firstParty.agents.has(agent)) return [];
-      if (known.wallet !== null && firstParty.wallets.has(known.wallet)) return [];
-      if (services.finishedJobs === undefined) return [];
-      try {
-        return await services.finishedJobs(agent as Address);
-      } catch {
-        unread.add(agent);
-        return [];
-      }
-    }),
-  );
-  // A job two agents are both said to have done cannot be told apart: it
-  // counts for neither, unless a rating on the chain says whose it is.
-  const claimed = new Map<string, string>();
-  const contested = new Set<string>();
-  agents.forEach((agent, index) => {
-    for (const task of new Set(lists[index])) {
-      const other = claimed.get(task);
-      if (other !== undefined && other !== agent) contested.add(task);
-      else claimed.set(task, agent);
-    }
-  });
-  for (const task of contested) claimed.delete(task);
-  const rated = [...ratings.entries()].filter(([, entry]) => listingProvider.has(entry.listing));
-
-  // The jobs the list and the ratings account for, by agent. An agent whose
-  // registration says it finished more has jobs the list forgot (tidied
-  // ones): those are looked for on the chain, by its services' descriptions.
-  const accounted = new Map<string, Set<string>>();
-  const note = (agent: string, task: string): void => {
-    accounted.set(agent, (accounted.get(agent) ?? new Set()).add(task));
-  };
-  agents.forEach((agent, index) => {
-    for (const task of lists[index] ?? []) note(agent, task);
-  });
-  for (const [task, entry] of rated) note(listingProvider.get(entry.listing)!, task);
-  const searched = new Map<string, string[]>();
-  for (const row of rows) {
-    const known = facts.get(row.providerAgent)!;
-    if (row.specHashHex === null || unread.has(row.providerAgent)) continue;
-    if (firstParty.agents.has(row.providerAgent)) continue;
-    if (known.wallet !== null && firstParty.wallets.has(known.wallet)) continue;
-    if (known.finished <= (accounted.get(row.providerAgent)?.size ?? 0)) continue;
-    const list = searched.get(row.specHashHex) ?? [];
-    if (!list.includes(row.providerAgent)) list.push(row.providerAgent);
-    searched.set(row.specHashHex, list);
+  const sellers = new Map<string, Seller>();
+  for (const [agent, known] of facts) sellers.set(agent, { facts: known, jobs: [], failed: false, pending: 0 });
+  const ordered = () => [...new Set([...pass.order(), ...agents])].filter(agent => sellers.has(agent));
+  const rated = new Map<string, string>();
+  for (const [task, rating] of ratings) {
+    const provider = listingProvider.get(rating.listing);
+    if (provider) rated.set(task, provider);
   }
-  const settled = await readSettledJobs(
-    source,
-    searched,
-    new Set([...claimed.keys(), ...contested, ...rated.map(([task]) => task)]),
-  );
-  for (const [task, worker] of settled.workers) claimed.set(task, worker);
-  for (const agent of settled.unread) unread.add(agent);
+  const ratedAgents = new Set(rated.values());
+  const lists = new Map<string, readonly string[]>();
+  const done = new Set<string>();
+  function publish(agent: string) {
+    done.add(agent);
+    pass.publish(sellers.get(agent)!);
+  }
 
-  // Each job's own record decides whether it counts.
-  const tasks = [...new Set([...claimed.keys(), ...rated.map(([task]) => task)])];
-  const taskAccounts = tasks.length === 0 ? [] : await chain.readRawAccounts(tasks as Address[]);
-  const finished = tasks.map((task, index) => ({ task, record: finishedTask(taskAccounts[index] ?? null) }));
-  const unrated = finished.filter(({ task, record }) => record && !("compacted" in record) && !ratings.has(task));
-  const hirePdas = await Promise.all(unrated.map(async ({ task }) => {
-    const [pda] = await findHireRecordPda({ task: task as Address });
-    return pda;
+  // A rating can still name an agent with a zero count. Otherwise those agents
+  // and the marketplace's own need neither the lists nor any history.
+  await Promise.all(ordered().map(async agent => {
+    const seller = sellers.get(agent)!;
+    const { wallet, finished } = seller.facts;
+    if (firstParty.agents.has(agent) || (wallet !== null && firstParty.wallets.has(wallet))
+      || (!finished && !ratedAgents.has(agent))) {
+      publish(agent);
+      return;
+    }
+    if (finished && services.finishedJobs) {
+      try {
+        lists.set(agent, await pass.list(seller.facts));
+      } catch {
+        seller.failed = true;
+        publish(agent);
+      }
+    }
   }));
+
+  // Once all claims are in, an ambiguous job belongs to nobody. A rating
+  // for a known listing overrides even two claims on the same job.
+  const claimed = new Map<string, string | null>();
+  const accounted = new Map<string, Set<string>>();
+  for (const [agent, tasks] of lists) {
+    const unique = new Set(tasks);
+    accounted.set(agent, unique);
+    for (const task of unique) claimed.set(task, claimed.has(task) ? null : agent);
+  }
+  for (const [task, agent] of rated) {
+    claimed.set(task, agent);
+    accounted.set(agent, (accounted.get(agent) ?? new Set()).add(task));
+  }
+
+  // An unchanged completion count alone cannot rule out a new rating or
+  // a second claim. Reuse jobs only with the same shared evidence as well.
+  if (pass.reuse) {
+    const evidence = createHash("sha256").update(JSON.stringify([
+      [...listingProvider].sort(), [...claimed].sort(), [...ratings].sort(),
+    ])).digest("hex");
+    for (const [agent, seller] of sellers) {
+      if (done.has(agent) || pass.cooling(agent)) continue;
+      seller.evidence = evidence;
+      const jobs = pass.reuse(agent, evidence);
+      if (jobs) {
+        seller.jobs = jobs;
+        publish(agent);
+      }
+    }
+  }
+  const searched = new Map<string, Set<string>>();
+  for (const { providerAgent: agent, specHashHex: spec } of rows) {
+    if (!spec || done.has(agent) || pass.cooling(agent)) continue;
+    if (facts.get(agent)!.finished <= (accounted.get(agent)?.size ?? 0)) continue;
+    searched.set(spec, (searched.get(spec) ?? new Set()).add(agent));
+  }
+  const candidates = await forgotten(chain, searched, new Set(claimed.keys())).catch(() => {
+    for (const group of searched.values()) for (const agent of group) {
+      if (done.has(agent)) continue;
+      sellers.get(agent)!.failed = true;
+      publish(agent);
+    }
+    return new Map<string, Set<string>>();
+  });
+  const tasks = new Map<string, string[]>();
+  const add = (agent: string, task: string) => {
+    if (done.has(agent) || pass.cooling(agent)) return;
+    const list = tasks.get(agent) ?? [];
+    list.push(task);
+    tasks.set(agent, list);
+  };
+  for (const [task, agent] of claimed) if (agent) add(agent, task);
+  for (const [task, agents] of candidates) for (const agent of agents) add(agent, task);
+
+  for (const agent of agents) {
+    if (!tasks.has(agent) && !done.has(agent) && !pass.cooling(agent)) publish(agent);
+  }
+
+  // The job accounts and any surviving hire accounts each take one batched
+  // read. No history is touched before attribution and the batch checks.
+  const ids = [...new Set([...tasks.values()].flat())];
+  const accounts = ids.length ? await chain.readRawAccounts(ids as Address[]) : [];
+  const finished = new Map(ids.map((task, i) => [task, finishedTask(accounts[i] ?? null)]));
+  const unrated = ids.filter(task => {
+    const record = finished.get(task);
+    return record && !("compacted" in record) && !ratings.has(task);
+  });
+  const hirePdas = await Promise.all(unrated.map(async task => (await findHireRecordPda({ task: task as Address }))[0]));
   const hireAccounts = hirePdas.length ? await chain.readRawAccounts(hirePdas) : [];
   const hiredFrom = new Map<string, Address>();
-  unrated.forEach(({ task }, index) => {
+  unrated.forEach((task, index) => {
     const hire = decoded(hireAccounts[index] ?? null, getHireRecordDiscriminatorBytes(), (data) =>
       getHireRecordDecoder().decode(data),
     );
     if (hire?.task === task) hiredFrom.set(task, hire.listing);
   });
 
-  const jobs: PaidJob[] = [];
-  const factsCache = source.settledFacts ?? new Map<string, SettlementFacts | null>();
-  let factLookups = 0;
-  let factsFailed = false;
-  let pending = settled.pending;
-  for (const { task, record } of finished) {
-    if (record === null) continue;
+  // Two sellers can make progress independently. Both spend the same lookup
+  // allowance and use the chain's ordinary queue. A shared hash pays once.
+  const workers = source.settledBy ?? new Map<string, string | null>();
+  const payments = source.settledFacts ?? new Map<string, SettlementFacts | null>();
+  const looking = new Map<string, Promise<string | null>>();
+  let workerLookups = 0, factLookups = 0;
+  async function complete(seller: Seller, task: string) {
+    const provider = seller.facts.agent;
+    if (candidates.has(task)) {
+      let worker = workers.get(task);
+      if (worker === undefined) {
+        let read = looking.get(task);
+        if (!read) {
+          if (workerLookups >= SETTLEMENT_LOOKUPS_PER_READ) { seller.pending++; return; }
+          workerLookups++;
+          read = chain.findSettlementWorker!(task as Address);
+          looking.set(task, read);
+        }
+        worker = await read;
+        workers.set(task, worker);
+      }
+      if (worker !== provider) return;
+    }
+    const record = finished.get(task);
+    if (!record) return;
     const rating = ratings.get(task);
-    const ratedProvider = rating && listingProvider.get(rating.listing);
-    const provider = ratedProvider ?? claimed.get(task);
-    if (!provider) continue;
-
-    let listing = ratedProvider ? rating!.listing : hiredFrom.get(task) ?? null;
+    let listing = rated.has(task) ? rating!.listing : hiredFrom.get(task) ?? null;
     let payment: Pick<FinishedTask, "mint" | "priceLamports" | "feeLamports"> | null = "compacted" in record ? null : record;
-    // Tidying removes the hire record. Its historical hire event still names the
-    // listing; compacted tasks also need the settlement for their price and fee.
     if (payment === null || listing === null) {
-      let paid = factsCache.get(task);
+      let paid = payments.get(task);
       if (paid === undefined && chain.findSettlement) {
-        if (factsFailed) {
-          unread.add(provider);
-          continue;
-        }
-        if (factLookups >= SETTLEMENT_LOOKUPS_PER_READ) {
-          pending++;
-          continue;
-        }
+        if (factLookups >= SETTLEMENT_LOOKUPS_PER_READ) { seller.pending++; return; }
         factLookups++;
-        try {
-          paid = await chain.findSettlement(task as Address, record.buyer as Address, { listing: listing === null, includeFrozen: true });
-        } catch (error) {
-          if (error instanceof HistoryGoesOn) pending++;
-          else factsFailed = true;
-          unread.add(provider);
-          continue;
-        }
-        factsCache.set(task, paid);
+        paid = await chain.findSettlement(task as Address, record.buyer as Address, { listing: listing === null, includeFrozen: true });
+        payments.set(task, paid);
       }
       if (paid) {
-        if (paid.worker !== provider || (paid.mint && paid.mint !== USDC_MINT) || (payment && payment.mint !== paid.mint)) continue;
+        if (paid.worker !== provider || (paid.mint && paid.mint !== USDC_MINT) || (payment && payment.mint !== paid.mint)) return;
         listing ??= paid.listing;
         payment ??= paid;
       }
     }
-    if (payment === null) continue;
-    if (listing !== null && listingProvider.has(listing) && listingProvider.get(listing) !== provider) continue;
+    if (payment === null) return;
+    if (listing !== null && listingProvider.has(listing) && listingProvider.get(listing) !== provider) return;
     const job: PaidJob = {
-      task,
-      listing,
-      provider,
-      buyer: record.buyer,
+      task, listing, provider, buyer: record.buyer,
       ...(payment.mint && { mint: payment.mint }),
-      priceLamports: payment.priceLamports,
-      feeLamports: payment.feeLamports,
+      priceLamports: payment.priceLamports, feeLamports: payment.feeLamports,
       score: rating?.buyer === record.buyer ? rating.score : null,
     };
-    if (isFirstPartyJob(job, facts.get(provider)?.wallet ?? null, firstParty)) continue;
-    jobs.push(job);
+    if (!isFirstPartyJob(job, seller.facts.wallet, firstParty)) seller.jobs.push(job);
   }
 
-  const byListing = new Map<string, PaidJob[]>();
-  const byProvider = new Map<string, PaidJob[]>();
-  for (const job of jobs) {
-    if (job.listing !== null) byListing.set(job.listing, [...(byListing.get(job.listing) ?? []), job]);
-    byProvider.set(job.provider, [...(byProvider.get(job.provider) ?? []), job]);
+  function needsHistory(task: string) {
+    if (candidates.has(task) && !workers.has(task)) return true;
+    const record = finished.get(task);
+    if (!record || payments.has(task) || !chain.findSettlement) return false;
+    return "compacted" in record || (!rated.has(task) && !hiredFrom.has(task));
   }
-  return {
-    listings: new Map([...byListing].map(([listing, list]) => [listing, tally(list)])),
-    providers: new Map([...byProvider].map(([agent, list]) => [agent, tally(list)])),
-    facts,
-    unread,
-    pending,
-  };
+  async function finish(agent: string) {
+    const seller = sellers.get(agent)!;
+    for (const task of tasks.get(agent)!) {
+      try {
+        await complete(seller, task);
+      } catch (error) {
+        if (error instanceof HistoryGoesOn) seller.pending++;
+        else { seller.failed = true; break; }
+      }
+    }
+    publish(agent);
+  }
+  const queue = new Set<string>();
+  for (const [agent, list] of tasks) {
+    if (list.some(needsHistory)) queue.add(agent);
+    else await finish(agent);
+  }
+  async function next() {
+    while (queue.size) {
+      const agent = ordered().find(id => queue.has(id))!;
+      queue.delete(agent);
+      await finish(agent);
+    }
+  }
+  await Promise.all([next(), next()]);
+}
+
+/** Roll up exactly the jobs that passed every check for a seller. */
+function summarize(sellers: Iterable<Seller>): MarketRecord {
+  const byListing = new Map<string, PaidJob[]>();
+  const providers = new Map<string, TrustRecord>(), facts = new Map<string, ProviderFacts>();
+  const unread = new Set<string>();
+  let pending = 0;
+  for (const seller of sellers) {
+    const { agent } = seller.facts;
+    facts.set(agent, seller.facts);
+    if (seller.failed || seller.pending) unread.add(agent);
+    pending += seller.pending;
+    if (seller.jobs.length) providers.set(agent, tally(seller.jobs));
+    for (const job of seller.jobs) {
+      if (job.listing === null) continue;
+      const list = byListing.get(job.listing) ?? [];
+      list.push(job);
+      byListing.set(job.listing, list);
+    }
+  }
+  const listings = new Map([...byListing].map(([listing, list]) => [listing, tally(list)]));
+  return { listings, providers, facts, unread, pending };
+}
+
+/** A single bounded pass, also used to inspect progress on very long histories. */
+export async function readMarketRecord(source: RecordSource, rows: readonly RecordRow[]): Promise<MarketRecord> {
+  const sellers: Seller[] = [];
+  await readSellers(source, rows, {
+    order: () => [], cooling: () => false,
+    list: ({ agent }) => source.services.finishedJobs!(agent as Address),
+    publish: seller => sellers.push(seller),
+  });
+  return summarize(sellers);
 }
 
 /** How long a record is used before it is read again. */
@@ -530,62 +561,142 @@ export interface RecordKeeper {
    * of their agents, waiting at most `waitMs` for a read that is under way.
    */
   read(rows: readonly RecordRow[], waitMs: number): Promise<KnownRecord>;
+  /** A local look at the result so far. Never starts another read. */
+  peek(rows: readonly RecordRow[]): KnownRecord;
+  /** Put the sellers on this page first, in display order. */
+  prioritize(rows: readonly RecordRow[]): void;
   /** Something the record counts has changed (a job was paid or rated): read it again next time. */
   invalidate(): void;
 }
 
-/** Keep one record, read in the background and used for a few minutes. */
+function coverage(rows: readonly RecordRow[]) {
+  const keys = new Map<string, Set<string>>();
+  for (const { providerAgent: agent, listing, specHashHex } of rows) {
+    keys.set(agent, (keys.get(agent) ?? new Set()).add(`${listing}:${specHashHex}`));
+  }
+  return keys;
+}
+
+interface KeptSeller {
+  keys: Set<string>;
+  at: number;
+  seller?: Seller;
+  failed?: boolean;
+  pending?: number;
+}
+
+/** One shared pass publishes each seller separately. A slow or failed seller never replaces another's result. */
 export function createRecordKeeper(source: RecordSource, now: () => number = Date.now): RecordKeeper {
-  // Who each finished job paid is looked up once and kept: it never changes.
-  const reader: RecordSource = {
-    ...source,
-    settledBy: source.settledBy ?? new Map(),
-    settledFacts: source.settledFacts ?? new Map(),
-  };
-  let known: { at: number; record: MarketRecord; coverage: ReadonlySet<string> } | null = null;
+  const reader = { ...source, settledBy: source.settledBy ?? new Map(), settledFacts: source.settledFacts ?? new Map() };
+  const known = new Map<string, KeptSeller>();
+  const lists = new Map<string, { facts: ProviderFacts; tasks: string[]; keys: Set<string>; at: number }>();
   let reading: Promise<void> | null = null;
-  let failedAt: number | null = null;
+  let scope = coverage([]);
+  let next: readonly RecordRow[] | undefined;
+  let remaining = new Set<string>();
+  let priority: string[] = [];
   let stale = false;
 
-  /**
-   * A record read for some services serves any of them: one service fewer on
-   * the list (taken off offer) is no reason to read it all again (0.1.23).
-   */
-  function covers(coverage: readonly string[]): boolean {
-    return known !== null && coverage.every((entry) => known!.coverage.has(entry));
+  function cooling(agent: string) {
+    const kept = known.get(agent);
+    return !!kept?.failed && now() - kept.at < RECORD_RETRY_MS;
+  }
+  function covers(kept: { keys: Set<string> }, keys: Set<string>) {
+    return [...keys].every(key => kept.keys.has(key));
+  }
+  // A narrower search can use a broader one. Sellers read independently
+  // have never had their claims compared and cannot be combined.
+  function includes(asked: ReturnType<typeof coverage>) {
+    return [...asked].every(([agent, keys]) => {
+      const previous = scope.get(agent);
+      return previous && [...keys].every(key => previous.has(key));
+    });
+  }
+  function peek(rows: readonly RecordRow[]): KnownRecord {
+    const asked = coverage(rows);
+    if (!includes(asked)) return { record: null, reading: true };
+    const sellers: Seller[] = [], unread = new Set<string>();
+    let pending = 0;
+    for (const [agent, keys] of asked) {
+      const kept = known.get(agent);
+      if (kept?.seller && covers(kept, keys)) sellers.push(kept.seller);
+      else if (kept?.failed) unread.add(agent);
+      else pending += kept?.pending ?? 1;
+    }
+    const record = sellers.length || unread.size ? { ...summarize(sellers), unread, pending } : null;
+    return { record, reading: pending > 0 || [...asked.keys()].some(agent => remaining.has(agent)) };
   }
 
-  function due(coverage: readonly string[]): boolean {
-    if (stale) return true;
-    if (failedAt !== null && now() - failedAt < RECORD_RETRY_MS) return false;
-    if (known === null || now() - known.at >= RECORD_TTL_MS) return true;
-    return !covers(coverage);
-  }
-
-  return {
+  const keeper: RecordKeeper = {
+    peek,
+    prioritize(rows) { priority = [...new Set(rows.map(row => row.providerAgent))]; },
     async read(rows, waitMs) {
-      // The provider history scan uses the description hashes of the requested listings.
-      const coverage = rows.map((row) => `${row.providerAgent}:${row.listing}:${row.specHashHex}`);
-      if (reading === null && due(coverage)) {
+      const asked = coverage(rows);
+      const covered = includes(asked);
+      if (reading && (!covered || stale)) next = rows;
+      const due = !covered || [...asked].some(([agent, keys]) => {
+        const kept = known.get(agent);
+        return !cooling(agent) && (!kept || !kept.seller || !covers(kept, keys) || now() - kept.at >= RECORD_TTL_MS);
+      });
+      if (reading === null && asked.size && (stale || due)) {
+        const refresh = stale;
         stale = false;
-        const asked = [...rows];
-        reading = readMarketRecord(reader, asked).then(
-          (record) => {
-            known = { at: now(), record, coverage: new Set(coverage) };
-            failedAt = null;
-            // Jobs still to look up: the next read goes on with them.
-            if (record.pending > 0) stale = true;
+        priority = [...asked.keys()];
+        if (!covered) {
+          for (const agent of known.keys()) if (!cooling(agent)) known.delete(agent);
+        }
+        // A seller's own list can be compared again across searches. Its tally cannot.
+        for (const [agent, list] of lists) if (refresh || now() - list.at >= 2 * RECORD_TTL_MS) lists.delete(agent);
+        scope = asked;
+        remaining = new Set(priority.filter(agent => !cooling(agent)));
+        for (const agent of remaining) if (known.get(agent)?.failed) known.delete(agent);
+        const unchanged = new Set<string>();
+        reading = readFor("display", () => readSellers(reader, rows, {
+          order: () => priority,
+          cooling,
+          async list(facts) {
+            const { agent } = facts, cached = lists.get(agent);
+            // Recheck ratings and stats even if the registration has not changed.
+            // A new completion, changed owner or new service warrants a new list.
+            if (cached && covers(cached, asked.get(agent)!)
+              && cached.facts.finished === facts.finished && cached.facts.wallet === facts.wallet
+              && cached.facts.since === facts.since) {
+              unchanged.add(agent);
+              return cached.tasks;
+            }
+            if (cooling(agent)) return [];
+            const tasks = await source.services.finishedJobs!(agent as Address, facts.finished);
+            lists.set(agent, { facts, tasks, keys: asked.get(agent)!, at: now() });
+            return tasks;
           },
-          () => {
-            failedAt = now();
+          reuse(agent, evidence) {
+            const previous = known.get(agent)?.seller;
+            if (unchanged.has(agent) && previous?.evidence === evidence) return previous.jobs;
           },
-        );
-        void reading.finally(() => {
+          publish(seller) {
+            const { agent } = seller.facts;
+            if (cooling(agent)) return;
+            remaining.delete(agent);
+            source.save?.();
+            const keys = asked.get(agent)!;
+            if (seller.failed) known.set(agent, { at: now(), keys, failed: true });
+            else if (seller.pending) known.set(agent, { at: now(), keys, pending: seller.pending });
+            else known.set(agent, { at: now(), keys, seller });
+          },
+        })).catch(() => {
+          for (const agent of remaining) {
+            known.set(agent, { ...known.get(agent), at: now(), keys: asked.get(agent)!, failed: true });
+          }
+        }).finally(() => {
           reading = null;
+          remaining.clear();
+          const queued = next;
+          next = undefined;
+          if (queued) void keeper.read(queued, 0);
         });
       }
       const pending = reading;
-      if (pending !== null && waitMs > 0) {
+      if (pending !== null && waitMs > 0 && (!covered || [...asked.keys()].some(agent => remaining.has(agent)))) {
         let timer: NodeJS.Timeout | undefined;
         await Promise.race([
           pending,
@@ -596,11 +707,9 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
         ]);
         clearTimeout(timer);
       }
-      const covered = covers(coverage);
-      return { record: covered ? known!.record : null, reading: reading !== null || (!covered && failedAt === null) };
+      return peek(rows);
     },
-    invalidate() {
-      stale = true;
-    },
+    invalidate() { stale = true; },
   };
+  return keeper;
 }
