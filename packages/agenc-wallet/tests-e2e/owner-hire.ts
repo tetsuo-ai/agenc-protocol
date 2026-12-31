@@ -225,6 +225,11 @@ export async function ownerHire(fixture: Hire, rpc: Rpc, chain: Chain, mode: "co
     wallet = await AgencWallet.open(config);
     await verify();
     expect((await approve()).status).toBe("paid");
+    // USDC hires earn no stars, so the job's deposits return without the wait for a rating.
+    await vi.waitFor(() => expect(state().jobs[job.id]).toMatchObject({ outcome: "paid", tidied: true }), { timeout: 20_000 });
+    const closed = rpc.sends.at(-1)!;
+    expect(closed.postBalances[0]! - closed.preBalances[0]!).toBeGreaterThan(5_000_000);
+    await verify();
     expect(await balance(payer)).toBe(8_000_000n);
     expect(rpc.sends.filter(row => row.keys.includes(table) || row.keys.includes(USDC) && row.keys.includes(fixture.operator) &&
       row.keys.includes(fixture.treasury))).toHaveLength(1);

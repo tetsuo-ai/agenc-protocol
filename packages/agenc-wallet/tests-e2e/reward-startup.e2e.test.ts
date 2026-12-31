@@ -160,7 +160,7 @@ function expand(tx: Transaction, { table, addresses }: Pick<Hire, "table" | "add
 }
 
 function checkOwnerPackets(fixture: Hire, rpc: Rpc) {
-  const legs = ["hire", "moderate", "activate", "claim", "submit", "approve"];
+  const legs = ["hire", "moderate", "activate", "claim", "submit", "approve", "close"];
   expect(rpc.sends).toHaveLength(legs.length);
   for (const [index, sent] of rpc.sends.entries()) {
     const { msg, plain } = expand(sent.tx, fixture);
