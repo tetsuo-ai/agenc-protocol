@@ -5,7 +5,7 @@ import {
   getListingModerationDecoder, getListingModerationEncoder, getListingModerationSize, getModerationAttestorEncoder,
   getServiceListingDecoder,
 } from "@tetsuo-ai/marketplace-sdk";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { WalletError } from "../src/errors.js";
 import { listingHandlers } from "../src/listing-handlers.js";
 import { eventually, REVIEW_ALLOWANCE, setEarnWithApproval, setOfferWithApproval, startWorld, type World } from "./harness.js";
@@ -20,7 +20,17 @@ const earn = {
 const service = { name: "Writer", summary: "One friendly line about anything you name.", price: { usdCents: 30 } };
 const second = getAddressDecoder().decode(new Uint8Array(32).fill(75));
 let world: World;
-afterEach(async () => { await world?.wallet.close(); });
+/** The copy of the marketplace's rules inside this version of the wallet, as if it held every text. */
+const rules = vi.hoisted(() => ({ hold: false }));
+vi.mock("../src/contentReview.js", async original => {
+  const review = await original<typeof import("../src/contentReview.js")>();
+  const { WalletError: Refusal } = await import("../src/errors.js");
+  return { ...review, reviewBeforeFunding(spec: Record<string, unknown>, listing = false) {
+    if (rules.hold) throw new Refusal("NOT_ALLOWED", "This service does not meet the marketplace rules. Nothing was spent.");
+    review.reviewBeforeFunding(spec, listing);
+  } };
+});
+afterEach(async () => { rules.hold = false; await world?.wallet.close(); });
 
 async function registerSecond() {
   const { svm } = world.sandbox.market;
@@ -388,4 +398,24 @@ it("waits for the chain if a retry after refusal returns without a new record", 
   await s.retry();
   expect(s.asks).toHaveLength(2);
   expect(await s.view()).toMatchObject({ status: "live", renewal: "waiting" });
+});
+
+it("keeps a live service on offer and renews it while the rules inside this version would hold its words", async () => {
+  const s = await seller();
+  await s.ends(3 * DAY + 600);
+  rules.hold = true;
+  await s.restart(60);
+  expect(await s.view()).toMatchObject({ status: "live", renewal: null });
+  expect(s.asks).toHaveLength(0);
+  const before = await world.balance(s.agent.address);
+  await s.pass(600);
+  await s.pass(60);
+  expect(s.asks).toHaveLength(1);
+  expect(before - await world.balance(s.agent.address)).toBe(10_000n);
+  expect(await s.view()).toMatchObject({ status: "live", renewal: null });
+  expect((await s.view()).approvalEndsAt).toBeGreaterThan(s.seconds() + 29 * DAY);
+  // New words are held back before anything is uploaded or paid.
+  await expect(world.wallet.quoteEarn(s.agent.id, { ...service, summary: "Two friendly lines about anything you name.",
+    enableEarns: true, setupId: "again" })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  expect(await s.view()).toMatchObject({ status: "live", renewal: null });
 });

@@ -14644,9 +14644,10 @@ export class AgencWallet {
    * nowhere to publish it.
    */
   async #publishedOffer(agent: AgentRecord, offer: OfferRecord): Promise<string | null> {
-    reviewBeforeFunding(offer.spec, true);
     const known = offer.specUri ?? null;
     if (known !== null) return known;
+    // Only new words are held back here. A service that is on the marketplace keeps the approval it has.
+    reviewBeforeFunding(offer.spec, true);
     const uri = await this.#services.publishListing({
       spec: offer.spec,
       specHashHex: offer.specHashHex,
