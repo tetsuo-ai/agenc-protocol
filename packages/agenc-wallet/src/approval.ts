@@ -52,7 +52,14 @@ import type { ApprovalPayment, MarketServices, ModerationBudgetRequest } from ".
 /** What an approval is for: a job's request, or a service's description. */
 export type ApprovalTarget =
   | { kind: "task"; task: Address; hash: Uint8Array }
-  | { kind: "listing"; listing: Address; hash: Uint8Array };
+  | { kind: "listing"; listing: Address; hash: Uint8Array; renewAfter?: number };
+
+/** The marketplace website stops accepting undated listing approvals at the end of its migration period. */
+export const UNDATED_LISTING_END = Date.parse("2027-01-30T11:45:25Z") / 1000;
+
+export function listingApprovalEnd(expiresAt: bigint): number {
+  return expiresAt === 0n ? UNDATED_LISTING_END : Number(expiresAt);
+}
 
 function moderationRecord(target: ApprovalTarget, moderator: Address) {
   return target.kind === "task"
@@ -293,6 +300,8 @@ export async function checkApprovalTransaction(
   if (!sameBytes(fields.discriminator, discriminator)) refuse("the second step is not an approval");
   if (!sameBytes(fields.jobSpecHash, target.hash)) refuse("the approval is for other words");
   if (fields.status !== STATUS_CLEAN) refuse("the approval does not pass the words");
+  if (target.kind === "listing" && target.renewAfter !== undefined && listingApprovalEnd(fields.expiresAt) <= target.renewAfter)
+    refuse("the approval would not extend this service");
   if (fields.expiresAt !== 0n) {
     const now = await expected.clusterTime?.();
     if (now === undefined || fields.expiresAt < BigInt(now) + MIN_RECORD_SECS) refuse("the approval runs out too soon");

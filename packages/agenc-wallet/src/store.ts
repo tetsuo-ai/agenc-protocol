@@ -37,6 +37,8 @@ const MAX_KEPT_WAITING_BYTES = 5 * 1024 * 1024;
 export const MAX_WORK_RECORD_CACHE_BYTES = 4 * 1024 * 1024;
 const MAX_WORK_RECORDS = 1_000;
 
+export type RenewalCost = { deposit: string; fee: string };
+
 /**
  * A service an earning agent offers for others to hire.
  *
@@ -88,11 +90,19 @@ export interface OfferRecord {
   status: "getting_ready" | "being_checked" | "live" | "paused" | "problem" | "awaiting_approval";
   /** The reason for a problem or a funding approval request. */
   error: string | null;
+  /** Chain seconds. Keep the first migration slot through restarts, for these words on this listing only. */
+  approval?: { endsAt: number; renewAt: number };
+  /** Only a matching record past this end completes the renewal. A payment alone never does. */
+  renewal?: {
+    from: number;
+    state: "waiting" | "needs_money" | "refused" | null;
+    cost?: RenewalCost;
+  };
   /** When the marketplace's safety check was last asked, to space out retries. */
   lastCheckAt: number | null;
   /**
    * The sentence the safety check refused this exact description with. It is
-   * not asked again until the description changes.
+   * not asked again until the description changes or the owner retries a renewal.
    */
   refused: string | null;
   /**
@@ -556,6 +566,8 @@ export interface ActivityRecord {
 }
 
 export interface WalletState extends ChildHireState {
+  /** Wallet clock in milliseconds, shared by automatic service renewals across restarts. */
+  lastRenewalAt?: number;
   /** Turn down a delivery that cannot be read, by itself, near its review time. On unless false (0.1.29). */
   turnDownUnreadable?: boolean;
   moneyArchiveId?: string;

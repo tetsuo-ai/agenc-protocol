@@ -1008,6 +1008,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
           listing: input.listing,
           jobSpecHash: hash.bytes,
           ...CLEAN,
+          expiresAt: svm.getClock().unixTimestamp + 30n * 86_400n,
         })) as Instruction,
       );
     },

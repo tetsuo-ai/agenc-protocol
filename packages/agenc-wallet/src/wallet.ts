@@ -184,6 +184,7 @@ import {
   DEFAULT_REVIEW_WINDOW_SECS,
   FEE_HEADROOM_LAMPORTS,
   findListingGate,
+  offerApproval,
   candidateModerators,
   type ListingModerators,
   findTaskGate,
@@ -286,6 +287,7 @@ import {
   type ChainTaskStatus,
   type JobRecord,
   type OfferRecord,
+  type RenewalCost,
   type WalletState,
   agentOffers,
   wantedDeliverySecs,
@@ -596,6 +598,18 @@ const RETIRED_AGAIN = "The marketplace says this service was taken off for good.
 const UNATTENDED = "Your bot takes no orders for this service right now. It goes back on offer when it does.";
 /** The marketplace's safety check is asked at most this often per service. */
 const OFFER_CHECK_RETRY_MS = 60_000;
+type ApprovalRead = Awaited<ReturnType<typeof offerApproval>>;
+
+/** Chain seconds. A late upgrade never puts the migration behind the normal three-day window. */
+function approvalSchedule(listing: string, previous: OfferRecord["approval"], read: ApprovalRead): OfferRecord["approval"] {
+  if (!read?.latest) return undefined;
+  const { endsAt, undated } = read.latest;
+  const due = endsAt - 3 * DAY_SECS;
+  if (!undated) return { endsAt, renewAt: due };
+  if (previous?.endsAt === endsAt) return previous;
+  const spread = createHash("sha256").update(listing).digest().readUIntBE(0, 3) % (2 * DAY_SECS);
+  return { endsAt, renewAt: Math.min(due, read.now + spread) };
+}
 /**
  * What the safety checks of one service may cost in a day: so many payments, and so much in all. A passed check is paid
  * once, so only a check that does not last or an owner who rewrites the words often comes near.
@@ -1307,6 +1321,8 @@ export class AgencWallet {
   /** When the fast reads last read each service's check result, and any at all (wallet clock). */
   readonly #gateReadAt = new Map<string, number>();
   #lastGateReadAt = Number.NEGATIVE_INFINITY;
+  /** Give each due service a turn before a missing answer gets a second try. */
+  readonly #renewalQueue = new Set<string>();
   #gateReading = false;
   /** The moderators the fast reads use, read at most every OFFER_MODERATORS_TTL_MS. */
   #moderators: { at: number; value: ListingModerators } | null = null;
@@ -2345,6 +2361,8 @@ export class AgencWallet {
     const terms = storedTerms(offer);
     return {
       id: offer.id,
+      approvalEndsAt: offer.approval?.endsAt ?? null,
+      renewal: status === "live" && offer.wanted && offer.approval ? offer.renewal?.state ?? null : null,
       listing: offer.listing,
       name: offer.name,
       summary: offer.summary,
@@ -3150,7 +3168,10 @@ export class AgencWallet {
         this.#note(draft, { kind: "note", text: `${agent.name} now offers “${operation.name}”.`, agentId, signature });
       } else {
         for (const offer of agentOffers(agent)) {
-          if (offer.listing && operation.listings.includes(offer.listing)) offer.signatures[operation.kind] = signature;
+          if (!offer.listing || !operation.listings.includes(offer.listing)) continue;
+          offer.signatures[operation.kind] = signature;
+          // Confirmation can follow the send by hours. Let the account read catch up first.
+          if (operation.kind === "approval" && offer.renewal) offer.approvalAttemptAt = this.#now();
         }
       }
     });
@@ -4787,7 +4808,7 @@ export class AgencWallet {
     payer: KeyPairSigner,
     payment: ApprovalPayment,
     target: ApprovalTarget,
-    sending: (lamports: bigint) => void,
+    sending: (lamports: bigint, deposit: bigint) => void | Promise<void>,
     prices?: Map<string, bigint>,
     maximumFee = approvalFeeLimit(this.#chain),
     /** The look this payment was checked in, a moment ago. */
@@ -4806,7 +4827,7 @@ export class AgencWallet {
     const check = () => signApproval(look, payer, payment, target, maximumFee);
     const ready = prices ? await feeQuote.run({ prices }, check) : await check();
     const lamports = ready.depositLamports + ready.feeLamports;
-    sending(lamports);
+    await sending(lamports, ready.depositLamports);
     const signature = target.kind === "listing"
       ? await withListingOperation({ kind: "approval", listings: [target.listing],
           lamports: lamports.toString() }, () => this.#chain.sendSigned(ready.transaction))
@@ -13030,7 +13051,8 @@ export class AgencWallet {
   readonly #ownerOf = (account: Address) => this.#ownersIn(this.#chain)(account);
 
   /** Live funding plan. No signer, upload or transaction is used. `bringsUsdc`: the question shows the USDC that its yes moves. */
-  async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string, bringsUsdc = false, admission?: EarnFundingQuote["serviceAdmission"]): Promise<EarnFundingQuote> {
+  async #earningQuote(agent: AgentRecord, offers = agentOffers(agent), quotedOfferId?: string, bringsUsdc = false, admission?: EarnFundingQuote["serviceAdmission"],
+    renewal?: { id: string; cost: RenewalCost }): Promise<EarnFundingQuote> {
     const rate = await this.#freshRate().catch(() => null);
     const registration = await this.#earn.registration(agent.id);
     if (registration !== null && isRetiredAgent(registration.account)) {
@@ -13142,15 +13164,24 @@ export class AgencWallet {
         if (Number(account.state) === LISTING_STATE_PAUSED) listings += FEE_HEADROOM_LAMPORTS;
         else if (reducesListingCapacity(account.maxOpenJobs, terms.maxOpenJobs)) listings += 2n * FEE_HEADROOM_LAMPORTS;
       }
+      // One verified renewal replaces this service's check in the quote. Other live services
+      // need no funding just because they too are due. Never add a second setup reserve.
+      if (renewal?.id === offer.id) {
+        const { deposit, fee } = renewal.cost;
+        moderationRent += BigInt(deposit);
+        setupFees += BigInt(fee);
+        checks += BigInt(deposit) + BigInt(fee);
+        continue;
+      }
       const gate =
         account === null || retired || registration === null
-          ? null
-          : await findListingGate(this.#chain, this.#services, {
+          ? { latest: null }
+          : await offerApproval(this.#chain, this.#services, {
               listing: offer.listing as Address,
               specHash: values.hexToBytes(offer.specHashHex),
               providerAgent: registration.address,
             }, await this.#moderatorsIn(this.#chain));
-      if (gate === null) {
+      if (gate?.latest === null) {
         const cost = await approvalCost(this.#chain, "listing");
         moderationRent += cost - approvalFeeLimit(this.#chain);
         setupFees += approvalFeeLimit(this.#chain);
@@ -13304,7 +13335,10 @@ export class AgencWallet {
     const admission = price !== null && quotedTerms ? await this.#serviceAdmission(agentId, price, quotedTerms, quotedSpec,mint) : undefined;
     const chainExpires = await this.#chain.clusterTime() + 300;
     await this.#earn.knowRegistration(agentId, agent.address as Address, () => this.#registeredBefore(agentId));
-    const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id, bringsUsdc, admission);
+    // A transfer-only quote for a failed renewal. No service edit or change to Earns.
+    const cost = !input && offerId ? offers.find(o => o.id === offerId && o.status === "live" && o.wanted)?.renewal?.cost : undefined;
+    const quote = await this.#earningQuote(agent, offers, input && offers.at(-1)?.id, bringsUsdc, admission,
+      cost && offerId ? { id: offerId, cost } : undefined);
     quote.confirmAction = true;
     const total = BigInt(quote.totalFromMain.lamports);
     if (total > 0n) {
@@ -13550,10 +13584,11 @@ export class AgencWallet {
     return { agent, replayed: false };
   }
 
-  async #fundEarning(agent: AgentRecord, offer?: OfferRecord, current?: () => void): Promise<void> {
+  async #fundEarning(agent: AgentRecord, offer?: OfferRecord, current?: () => void, cost?: RenewalCost): Promise<void> {
     await this.#lock(`funding:${agent.id}`, async () => {
       const chainExpires = await this.#chain.clusterTime() + 300;
-      const quote = await this.#earningQuote(this.#agentRecord(agent.id));
+      const quote = await this.#earningQuote(this.#agentRecord(agent.id), undefined, undefined, false, undefined,
+        cost && offer ? { id: offer.id, cost } : undefined);
       const amount = BigInt(quote.fromMain.lamports);
       if (amount > 0n && offer?.fundingConfirmed)
         throw new WalletError("APPROVAL_REQUIRED", "The action needs more funding. Review a new quote.");
@@ -14715,6 +14750,19 @@ export class AgencWallet {
         return await this.#withListingTransport(agentId, signal, async () => {
           const pendingOffers = await this.#reconcileListingSends(agentId);
           if (pendingOffers === null) return false;
+          // A stuck sibling can leave a completed service marked for days.
+          // Revisit it when its approval comes due, even on an interrupted pass.
+          const completed = agentOffers(this.#agentRecord(agentId)).filter(o => o.reconciledForLive && o.approval);
+          if (!shutdown && completed.length) {
+            const now = await this.#chain.clusterTime({ fresh: true }).catch(() => null);
+            if (now !== null && completed.some(o => o.approval!.renewAt <= now)) {
+              this.#store.update(draft => {
+                for (const o of agentOffers(draft.agents[agentId]!)) {
+                  if (o.reconciledForLive && o.approval && o.approval.renewAt <= now) delete o.reconciledForLive;
+                }
+              });
+            }
+          }
           // Only an additional uncertain send needs to interrupt this pass.
           const interrupted = () => shutdown || signal.aborted || this.#agentRecord(agentId).earn.pendingListingSends?.some(
             ({ operation }) => !pendingOffers.has(fundedOfferId(operation) ?? ""),
@@ -15182,6 +15230,9 @@ export class AgencWallet {
         entry.listed = false;
         entry.lastCheckAt = null;
         entry.signatures = {};
+        delete entry.approval;
+        delete entry.renewal;
+        entry.refused = null;
         entry.replacedAt = at;
       });
       return true;
@@ -15263,13 +15314,101 @@ export class AgencWallet {
 
     // On the marketplace with the right price and words. Buyers can hire it
     // once it carries the safety check for exactly these words.
-    const gate = await findListingGate(this.#chain, this.#services, {
-      listing,
-      specHash: new Uint8Array(account.specHash),
-      providerAgent,
-    });
-    if (gate !== null) return settle("live");
+    const gate = await this.#readOfferApproval(agent, offer, listing, providerAgent);
+    if (gate === null || gate.latest) {
+      settle("live");
+      if (!gate?.latest || gate.now < gate.latest.renewAt || offer.refused !== null ||
+          account.authority !== agent.address || account.providerAgent !== providerAgent) return false;
+      return this.#askOfferCheck(agent, offer, listing, specUri, { from: gate.latest.endsAt, accepted: gate.accepted });
+    }
     if (offer.refused !== null) return settle("problem", offer.refused);
+    return this.#askOfferCheck(agent, offer, listing, specUri, { settle });
+  }
+
+  /** A service's existing approval remains in force throughout its renewal. */
+  async #readOfferApproval(agent: AgentRecord, offer: OfferRecord, listing: Address, providerAgent: Address) {
+    const read = await offerApproval(this.#chain, this.#services, {
+      listing, providerAgent, specHash: values.hexToBytes(offer.specHashHex),
+    });
+    const latest = approvalSchedule(listing, offer.approval, read);
+    const extended = latest && offer.renewal && latest.endsAt > offer.renewal.from;
+    if (latest?.endsAt !== offer.approval?.endsAt || latest?.renewAt !== offer.approval?.renewAt ||
+        extended || (latest && offer.renewal?.state === null)) {
+      this.#patchOffer(agent.id, offer.id, entry => {
+        if (entry.listing !== listing || entry.specHashHex !== offer.specHashHex) return;
+        if (latest) entry.approval = latest;
+        else delete entry.approval;
+        if (extended) {
+          delete entry.renewal;
+          entry.refused = null;
+        } else if (latest && entry.renewal?.state === null) {
+          // A reply, even a confirmed payment, did not extend the approval.
+          entry.renewal.state = "waiting";
+        }
+      });
+      this.#emit({ type: "overview" });
+    }
+    return read && { ...read, latest };
+  }
+
+  /** Owner button. Recheck just these saved words, never submit the editor's draft or resume a paused service. */
+  async renewOffer(agentId: string, offerId: string): Promise<void> {
+    this.#checkBusinessConsent();
+    await this.#lock(`seller-confirm:${agentId}`, () => this.#lock(`offer:${agentId}`, () =>
+      this.#withListingTransport(agentId, this.#listingAbort.signal, async () => {
+        if (!await this.#reconcileListingSends(agentId)) return;
+        const agent = this.#agentRecord(agentId);
+        const offer = agentOffers(agent).find(o => o.id === offerId);
+        if (!offer?.renewal || !offer.listing || !offer.specUri || offer.status !== "live" || !this.#wantsLive(agent, offer) ||
+            agent.earn.pendingListingSends?.length) return;
+        const provider = await this.#earn.marketplaceAgent(agentId);
+        if (!provider) return;
+        const listing = offer.listing as Address;
+        const account = await readListing(this.#chain, listing);
+        if (!account || account.providerAgent !== provider || account.authority !== agent.address ||
+            Number(account.state) !== LISTING_STATE_ACTIVE || values.bytesToHex(new Uint8Array(account.specHash)) !== offer.specHashHex) return;
+        const gate = await this.#readOfferApproval(agent, offer, listing, provider);
+        if (!gate?.latest || gate.latest.endsAt > offer.renewal.from || gate.now < gate.latest.renewAt) return;
+        const retry = { from: gate.latest.endsAt, accepted: gate.accepted, manual: true };
+        if (await this.#askOfferCheck(agent, offer, listing, offer.specUri, retry)) {
+          const latest = agentOffers(this.#agentRecord(agentId)).find(o => o.id === offerId)!;
+          await this.#readOfferApproval(agent, latest, listing, provider);
+        }
+      })));
+  }
+
+  /** At most one automatic renewal a minute across sellers. A withdrawn or stuck head cannot block the queue. */
+  #renewalTurn(listing: string, now: number): boolean {
+    const elapsed = now - (this.#store.state.lastRenewalAt ?? -Infinity);
+    this.#renewalQueue.add(listing);
+    if (elapsed < OFFER_CHECK_RETRY_MS || this.#renewalQueue.values().next().value !== listing) return false;
+    this.#renewalQueue.delete(listing);
+    this.#store.update(state => { state.lastRenewalAt = now; });
+    return true;
+  }
+
+  async #askOfferCheck(agent: AgentRecord, offer: OfferRecord, listing: Address, specUri: string,
+    check: { from: number; accepted: Set<Address>; manual?: boolean } |
+      { settle: (status: OfferRecord["status"], error?: string) => false }): Promise<boolean> {
+    const { id: agentId } = agent, { id: offerId } = offer;
+    const renewal = "from" in check ? check : null;
+    const from = renewal ? Math.max(offer.renewal?.from ?? 0, renewal.from) : null;
+    const current = () => {
+      const currentAgent = this.#agentRecord(agentId);
+      const row = agentOffers(currentAgent).find(o => o.id === offerId);
+      if (!row || row.listing !== listing || row.specHashHex !== offer.specHashHex || !this.#wantsLive(currentAgent, row))
+        throw new WalletError("NOT_AVAILABLE", "This service changed.");
+    };
+    let cost: RenewalCost | undefined;
+    const failed = (state: "waiting" | "needs_money" | "refused", refused?: string) => {
+      this.#patchOffer(agentId, offerId, entry => {
+        if (entry.listing !== listing || entry.specHashHex !== offer.specHashHex) return;
+        if (from !== null) entry.renewal = { from, state, ...(state === "needs_money" && cost && { cost }) };
+        if (refused) entry.refused = refused;
+      });
+      this.#emit({ type: "overview" });
+      return false;
+    };
     const now = this.#now();
     const paidAt = offer.approvalAttemptAt ?? null;
     const payments = (offer.checkPayments ?? []).filter((row) => Math.abs(now - row.at) < DAY_SECS * 1000);
@@ -15279,22 +15418,37 @@ export class AgencWallet {
       // A payment for the check that was already sent may still be landing. One that did not last is not repeated at once.
       (paidAt !== null && now - paidAt < Math.min(OFFER_CHECK_LONGEST_WAIT_MS, APPROVAL_SETTLE_MS * 2 ** Math.max(0, again - 1)))
     ) {
-      return settle("being_checked");
+      if ("settle" in check) return check.settle("being_checked");
+      if (check.manual && offer.refused !== null) {
+        // Keep the owner's retry for the first permitted pass.
+        this.#patchOffer(agentId, offerId, entry => { entry.refused = null; });
+        return failed("waiting");
+      }
+      return false;
     }
-    if (payments.length >= OFFER_CHECKS_PER_DAY) return settle("problem", OFFER_CHECKS_SPENT);
+    if (payments.length >= OFFER_CHECKS_PER_DAY)
+      return "settle" in check ? check.settle("problem", OFFER_CHECKS_SPENT) : failed("waiting");
+    current();
+    if (renewal && !renewal.manual && !this.#renewalTurn(listing, now)) return false;
     this.#patchOffer(agentId, offerId, (entry) => {
-      // The first ask for these words starts the window of quick reads.
-      if (entry.lastCheckAt === null) entry.checkFastUntil = now + OFFER_CHECK_FAST_WINDOW_MS;
       entry.lastCheckAt = now;
-      entry.status = "being_checked";
-      entry.error = null;
+      if (from !== null) {
+        // An automatic retry must not dismiss the owner's open funding review.
+        if (entry.renewal?.state !== "needs_money" || renewal?.manual) entry.renewal = { from, state: null };
+        entry.refused = null;
+      } else {
+        if (offer.lastCheckAt === null) entry.checkFastUntil = now + OFFER_CHECK_FAST_WINDOW_MS;
+        entry.status = "being_checked";
+        entry.error = null;
+      }
     });
     this.#emit({ type: "overview" });
     // The agent pays for the check of its own description. Its wallet was
     // funded for that when the listing was made; top it up if that is gone.
-    await this.#fundEarning(agent, offer);
+    if (!renewal) await this.#fundEarning(agent, offer);
     try {
-      const target = { kind: "listing" as const, listing, hash: values.hexToBytes(offer.specHashHex) };
+      const target = { kind: "listing" as const, listing, hash: values.hexToBytes(offer.specHashHex),
+        ...(from !== null && { renewAfter: from }) };
       const budget = await quoteModerationBudget(this.#chain, this.#services, agent.address as Address, target);
       const payment = await this.#services.attestListing({
         ...(budget && { computeBudget: budget.request }),
@@ -15305,17 +15459,26 @@ export class AgencWallet {
         payer: agent.address as Address,
       });
       if (payment !== null) {
+        if (renewal && !renewal.accepted.has(payment.moderator)) return failed("waiting");
         await this.#payApproval(
           await this.#signer(agent.keyId),
           payment,
           target,
-          (lamports) => {
+          async (lamports, deposit) => {
             if (payments.reduce((sum, row) => sum + BigInt(row.lamports), lamports) > OFFER_CHECK_LAMPORTS_PER_DAY) {
               const spent = new WalletError("NOT_AVAILABLE", OFFER_CHECKS_SPENT);
               this.#personSteps.add(spent);
               throw spent;
             }
+            if (renewal) {
+              // No top-up for a refusal or a bad payment. Fund just the verified fee and any new record.
+              current();
+              cost = { deposit: String(deposit), fee: String(lamports - deposit) };
+              await this.#fundEarning(agent, offer, current, cost);
+              current();
+            }
             this.#patchOffer(agentId, offerId, (entry) => {
+              if (from !== null) entry.renewal = { from, state: null };
               entry.approvalAttemptAt = this.#now();
               entry.checkPayments = [...payments, { at: this.#now(), hash: offer.specHashHex, lamports: lamports.toString() }];
             });
@@ -15324,6 +15487,14 @@ export class AgencWallet {
         );
       }
     } catch (error) {
+      if (renewal) {
+        if (error instanceof WalletError && error.code === "NOT_ALLOWED") return failed("refused", error.message);
+        const money = (error instanceof WalletError && ["NOT_ENOUGH_MONEY", "APPROVAL_REQUIRED"].includes(error.code)) ||
+          /insufficient (funds|lamports)|InsufficientFunds/i.test(String(error));
+        failed(money ? "needs_money" : "waiting");
+        if (this.#agentRecord(agentId).earn.pendingListingSends?.length || this.#chain.rpcPaused || rpcBusy(error)) throw error;
+        return false;
+      }
       if (error instanceof WalletError && error.code === "NOT_ALLOWED") {
         const sentence = error.message;
         this.#patchOffer(agentId, offerId, (entry) => {
@@ -15641,6 +15812,7 @@ export class AgencWallet {
       this.#log(`refill: ${describeError(error)}`);
     });
     if (this.#store.state.businessRecovery?.requiresConsent) return;
+    const turn = this.#renewalQueue.values().next().value;
     for (const agent of Object.values(this.#store.state.agents)) {
       if (agent.earn.pendingEnable) {
         await this.#recoverEnable(agent.id).catch(error => this.#log(`earning preference: ${describeError(error)}`));
@@ -15650,6 +15822,10 @@ export class AgencWallet {
         await this.#advanceOffer(agent.id, "background");
       }
     }
+    // A paused or unavailable service missed its turn. Give the next one a chance,
+    // even when hours pass between looks. Never skip a turn just because the clock moved.
+    if (turn && startedAt - (this.#store.state.lastRenewalAt ?? -Infinity) >= OFFER_CHECK_RETRY_MS)
+      this.#renewalQueue.delete(turn);
   }
 
   /** Notice money that arrived in the main balance from outside. */
@@ -16257,9 +16433,9 @@ export class AgencWallet {
       const cached = this.#moderators;
       const moderators = cached !== null && this.#now() - cached.at < OFFER_MODERATORS_TTL_MS ? cached.value
         : (this.#moderators = { at: this.#now(), value: await candidateModerators(this.#chain, this.#services) }).value;
-      const gate = await findListingGate(this.#chain, this.#services, {
+      const gate = await offerApproval(this.#chain, this.#services, {
         listing, specHash: values.hexToBytes(offer.specHashHex), providerAgent }, moderators);
-      if (gate === null) return;
+      if (gate && !gate.latest) return;
       await this.#lock(`offer:${agentId}`, async () => {
         if (this.#closed) return;
         const agent = this.#agentRecord(agentId);
@@ -16276,6 +16452,14 @@ export class AgencWallet {
         this.#patchOffer(agentId, offer.id, (entry) => {
           // Turned off while the listing was read: the pass that follows pauses it, never live first.
           if (!entry.wanted || entry.status !== "being_checked" || entry.specHashHex !== offer.specHashHex) return;
+          const approval = approvalSchedule(listing, entry.approval, gate);
+          if (approval) {
+            entry.approval = approval;
+            if (entry.renewal && approval.endsAt > entry.renewal.from) {
+              delete entry.renewal;
+              entry.refused = null;
+            }
+          }
           entry.status = "live";
           entry.error = null;
           delete entry.fundingConfirmed;

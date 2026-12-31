@@ -1,6 +1,8 @@
 import type { ListingExchangeView, ListingHeartbeat, ListingQuestion, ListingReply, SignedListing } from "./listing-exchange.js";
 
 export interface ListingMethods {
+  /** Retry a live service's renewal without changing the saved offer or its funding permissions. */
+  "earn.renew": { params: { agentId: string; offerId: string }; result: {} };
   /** Owner only. Announce the key listener's lifetime or recheck one blocked seller. */
   "earn.checkRoom": { params: { ready: boolean } | { agentId: string }; result: {} };
   /**

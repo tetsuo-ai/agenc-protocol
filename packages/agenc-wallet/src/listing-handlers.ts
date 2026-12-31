@@ -13,6 +13,11 @@ export function listingHandlers(wallet: AgencWallet) {
     return id;
   };
   return {
+    "earn.renew": async (p: ListingMethods["earn.renew"]["params"], session: { role: string }) => {
+      if (session.role !== "owner") throw new WalletError("NOT_ALLOWED", "Only the owner can renew a service.");
+      await wallet.renewOffer(seller(p, session), service(p.offerId));
+      return {};
+    },
     "earn.attend": async (p: ListingMethods["earn.attend"]["params"], session: { role: string; agentId?: string | null }) =>
       wallet.attend(seller(p, session), p.seconds, p.offers),
     "earn.withdraw": async (p: ListingMethods["earn.withdraw"]["params"], session: { role: string; agentId?: string | null }) =>

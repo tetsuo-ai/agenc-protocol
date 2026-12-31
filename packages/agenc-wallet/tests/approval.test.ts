@@ -620,3 +620,13 @@ describe("an approval this wallet refuses to sign", () => {
     );
   });
 });
+
+it("never pays to overwrite a service approval with the same or an earlier end", async () => {
+  const end = Date.parse("2027-01-30T11:45:25Z") / 1000;
+  const expected = { ...LISTING_EXPECTED, target: { ...LISTING_TARGET, renewAfter: end },
+    clusterTime: async () => end - 14 * 86400 };
+  for (const expiry of [0n, BigInt(end), BigInt(end - 1)])
+    await refused(await build([await listingApproval(expiry)]), expected);
+  await expect(checkApprovalTransaction(await build([await listingApproval(BigInt(end + 1))]), expected))
+    .resolves.toMatchObject({ depositLamports: 0n });
+});

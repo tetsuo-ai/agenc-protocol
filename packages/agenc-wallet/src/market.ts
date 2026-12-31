@@ -1,5 +1,5 @@
 import { BASE_FEE_LAMPORTS } from "./network-fee.js";
-import { approvalFeeLimit } from "./approval.js";
+import { approvalFeeLimit, listingApprovalEnd } from "./approval.js";
 import { trimTrailingZeros } from "./client/format.js";
 import { jobNetworkFees, type JobDeposits } from "./job-money.js";
 // Chain-facing marketplace steps for the buyer side: read a listing, resolve
@@ -335,6 +335,38 @@ export async function candidateModerators(
   const trusted = await services.trustedModerators();
   const candidates = [root.authority, ...trusted.filter((entry) => entry !== root.authority)];
   return { root, candidates };
+}
+
+/** The seller needs the longest coverage, including a record at the old address.
+ * The buyer still takes the first gate the hire instruction can use. */
+export async function offerApproval(
+  chain: Chain, services: MarketServices,
+  terms: Pick<ListingTerms, "listing" | "specHash" | "providerAgent">,
+  moderators?: ListingModerators,
+) {
+  const { root, candidates } = moderators ?? await candidateModerators(chain, services);
+  if (!root.enabled) return null;
+  const now = await chain.clusterTime({ fresh: true });
+  const { listing, specHash: jobSpecHash } = terms;
+  const read = (key: Address) => readProgramAccount(chain, key, getListingModerationDiscriminatorBytes(),
+    data => getListingModerationDecoder().decode(data));
+  const [legacy] = await facade.findLegacyListingModerationPda({ listing, jobSpecHash });
+  const old = await read(legacy);
+  const accepted = new Set<Address>();
+  let latest: { endsAt: number; undated: boolean } | null = null;
+  for (const moderator of candidates) {
+    if (moderator !== root.authority && !await isLiveAttestor(chain, moderator)) continue;
+    accepted.add(moderator);
+    const [current] = await findListingModerationPda({ listing, jobSpecHash, moderator });
+    for (const record of [await read(current), old]) {
+      if (!record || !recordIsUsable(record, now) || record.listing !== listing || record.moderator !== moderator ||
+          record.providerAgent !== terms.providerAgent || !bytesEqual(record.jobSpecHash, jobSpecHash)) continue;
+      const endsAt = listingApprovalEnd(record.expiresAt);
+      if (endsAt > now && (!latest || endsAt > latest.endsAt || (endsAt === latest.endsAt && record.expiresAt !== 0n)))
+        latest = { endsAt, undated: record.expiresAt === 0n };
+    }
+  }
+  return { latest, now, accepted };
 }
 
 /**

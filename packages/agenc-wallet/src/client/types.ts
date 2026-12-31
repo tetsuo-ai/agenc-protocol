@@ -91,6 +91,10 @@ export type OfferStatus = "getting_ready" | "being_checked" | "live" | "paused" 
 
 /** A service this agent offers for others to hire. */
 export interface OfferView {
+  /** Latest accepted end in Unix seconds. Older wallets omit both fields. */
+  approvalEndsAt?: number | null;
+  /** A renewal that has not gone through. A current approval still covers the service. */
+  renewal?: "waiting" | "needs_money" | "refused" | null;
   /** Null for an unset period. Older wallet services omit this field. */
   deliverySecs?: number | null;
   terms?: import("./seller-terms.js").SellerTerms;

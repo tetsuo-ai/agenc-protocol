@@ -69,7 +69,7 @@ export const OWNER_RULES: Readonly<Record<Exclude<WalletMethod, LimitMethod>, Ow
   "jobs.retireRegistration": "secret", "jobs.bindRoom": "secret",
   "jobs.acknowledgeDeliveryChunk": "secret",
   "work.choose": "secret", "work.correct": "secret", "work.write": "secret", "work.startManual": "secret",
-  "earn.approveFunding": "secret", "earn.offer": "secret", "earn.checkRoom": "secret",
+  "earn.approveFunding": "secret", "earn.offer": "secret", "earn.renew": "secret", "earn.checkRoom": "secret",
   "listings.preferences": "secret", "listings.message": "secret", "listings.heartbeat": "secret",
   "child.policy": "secret", "child.authorizeShare": "secret", "child.refresh": "secret", "child.request": "secret", "child.imported": "secret",
   "connections.invite": "secret", "connections.revoke": "secret", "connections.handoff": "secret", "connections.redeem": "secret",

@@ -28,7 +28,11 @@ export function saveSellerOffer(agent: AgentRecord, offer: OfferRecord): void {
     offer = { ...offer, listing: previous.listing, listed: previous.listed, signatures: previous.signatures };
     // A new price or new words change nothing about it. A shorter time to deliver ends it.
     if (previous.whileAsleep && offer.wanted && wantedDeliverySecs(offer) >= WHILE_ASLEEP_LEAST_SECS) offer.whileAsleep = true;
+    if (previous.checkPayments) offer.checkPayments = previous.checkPayments;
     if (previous.specHashHex === offer.specHashHex) {
+      if (previous.approval) offer.approval = previous.approval;
+      if (previous.renewal) offer.renewal = previous.renewal;
+      offer.approvalAttemptAt = previous.approvalAttemptAt ?? null;
       offer.specUri = previous.specUri ?? null;
       offer.refused = previous.refused;
       offer.lastCheckAt = previous.lastCheckAt;
